@@ -35,6 +35,7 @@ fn reads_the_attribute_form() {
         XmpData {
             rating: Some(Rating::Stars(3)),
             label: Some(Label::Green),
+            label_cleared: false,
             orientation: Some(6),
             develop: None,
             sidecar_for_extension: Some("CR3".into()),
@@ -259,4 +260,124 @@ fn merging_takes_develop_settings_as_one_field() {
     assert_eq!(develop.number("Exposure2012"), Some(2.0));
     assert_eq!(develop.number("Contrast2012"), None);
     assert_eq!(merge(None, None), XmpData::default());
+}
+
+#[test]
+fn already_applied_settings_are_not_pending_edits() {
+    for value in ["True", "true"] {
+        let attributes = format!(r#"crs:AlreadyApplied="{value}" crs:Exposure2012="+1.00""#);
+        assert_eq!(read(&attributes, "").develop, None, "{value}");
+        let body = format!(
+            "<crs:AlreadyApplied>{value}</crs:AlreadyApplied><crs:Exposure2012>1</crs:Exposure2012>"
+        );
+        assert_eq!(read("", &body).develop, None, "element {value}");
+    }
+    let pending = develop(r#"crs:AlreadyApplied="False" crs:Exposure2012="+1.00""#, "");
+    assert_eq!(pending.number("Exposure2012"), Some(1.0));
+}
+
+#[test]
+fn an_empty_label_is_cleared() {
+    for data in [
+        read(r#"xmp:Label="""#, ""),
+        read("", "<xmp:Label></xmp:Label>"),
+        read("", "<xmp:Label/>"),
+    ] {
+        assert_eq!((data.label, data.label_cleared), (None, true));
+    }
+    assert!(!read("", "").label_cleared);
+    assert!(!read(r#"xmp:Label="Red""#, "").label_cleared);
+}
+
+#[test]
+fn merging_labels() {
+    let embedded = || Some(read(r#"xmp:Label="Red""#, ""));
+    let label = |attributes: &str| {
+        let merged = merge(Some(read(attributes, "")), embedded());
+        (merged.label, merged.label_cleared)
+    };
+    assert_eq!(label(r#"xmp:Label="""#), (None, true));
+    assert_eq!(label(""), (Some(Label::Red), false));
+    assert_eq!(label(r#"xmp:Label="Blue""#), (Some(Label::Blue), false));
+}
+
+#[test]
+fn rejects_content_outside_the_root_element() {
+    let whole = sidecar("", "");
+    for extra in [
+        "<a/>",
+        "<a></a>",
+        "junk",
+        "&amp;",
+        "<![CDATA[x]]>",
+        whole.as_str(),
+    ] {
+        let result = parse(format!("{whole}{extra}").as_bytes());
+        assert!(
+            matches!(result, Err(XmpError::Malformed(_))),
+            "{extra}: {result:?}"
+        );
+    }
+    let allowed = format!("{whole} \r\n\t<!-- c --><?xpacket end=\"w\"?>\n\0\0");
+    assert!(parse(allowed.as_bytes()).is_ok());
+}
+
+#[test]
+fn rejects_an_empty_or_unreadable_crop() {
+    let crop = |edges: &str| {
+        let attributes = format!(r#"crs:Exposure2012="0" crs:HasCrop="True" {edges}"#);
+        develop(&attributes, "").crop
+    };
+    for edges in [
+        r#"crs:CropLeft="0.5" crs:CropRight="0.5""#,
+        r#"crs:CropLeft="0.9" crs:CropRight="0.1""#,
+        r#"crs:CropTop="0.5" crs:CropBottom="0.5""#,
+        r#"crs:CropTop="0.9" crs:CropBottom="0.1""#,
+        r#"crs:CropLeft="wide""#,
+        r#"crs:CropTop="NaN""#,
+        r#"crs:CropRight="inf""#,
+        r#"crs:CropBottom="""#,
+    ] {
+        assert_eq!(crop(edges), None, "{edges}");
+    }
+    let outside = crop(r#"crs:CropLeft="-0.001" crs:CropRight="1.001""#).unwrap();
+    assert_eq!((outside.left, outside.right), (-0.001, 1.001));
+}
+
+#[test]
+fn ignores_non_finite_numbers() {
+    for value in ["NaN", "inf", "-inf"] {
+        let attributes = format!(r#"xmp:Rating="{value}" crs:Exposure2012="{value}""#);
+        let curve = format!(
+            "<crs:ToneCurvePV2012><rdf:Seq><rdf:li>0, 0</rdf:li>\
+             <rdf:li>255, {value}</rdf:li></rdf:Seq></crs:ToneCurvePV2012>"
+        );
+        let data = read(&attributes, &curve);
+        assert_eq!(data.rating, None, "{value}");
+        let found = data.develop.unwrap();
+        assert_eq!(found.number("Exposure2012"), None, "{value}");
+        assert!(found.curves.is_empty(), "{value}");
+    }
+}
+
+#[test]
+fn reads_every_top_level_description() {
+    let text = sidecar(r#"xmp:Rating="2" crs:Exposure2012="+1.00""#, "").replace(
+        "</rdf:RDF>",
+        r#"<rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+    xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+    xmp:Label="Red" crs:Contrast2012="+5"/></rdf:RDF>"#,
+    );
+    let data = parse(text.as_bytes()).unwrap();
+    assert_eq!(data.rating, Some(Rating::Stars(2)));
+    assert_eq!(data.label, Some(Label::Red));
+    let found = data.develop.unwrap();
+    assert_eq!(found.number("Exposure2012"), Some(1.0));
+    assert_eq!(found.number("Contrast2012"), Some(5.0));
+}
+
+#[test]
+fn decodes_entities_in_attribute_values() {
+    let data = read(r#"xmp:Label="Tom &amp; &quot;J&#x41;&#66;&quot;""#, "");
+    assert_eq!(data.label, Some(Label::Other("Tom & \"JAB\"".into())));
 }

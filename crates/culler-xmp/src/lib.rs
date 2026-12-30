@@ -62,6 +62,8 @@ impl Develop {
 pub struct XmpData {
     pub rating: Option<Rating>,
     pub label: Option<Label>,
+    /// The label property is present but empty: the user removed the label.
+    pub label_cleared: bool,
     /// EXIF orientation, 1 to 8.
     pub orientation: Option<u8>,
     pub develop: Option<Develop>,

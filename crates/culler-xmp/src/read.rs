@@ -78,7 +78,10 @@ pub fn parse(bytes: &[u8]) -> Result<XmpData, XmpError> {
         let value = property.value;
         match property.name.uri.as_deref() {
             Some(ns::XMP) if local == "Rating" => data.rating = value.and_then(rating),
-            Some(ns::XMP) if local == "Label" => data.label = value.and_then(label),
+            Some(ns::XMP) if local == "Label" => {
+                data.label = value.and_then(label);
+                data.label_cleared = value == Some("");
+            }
             Some(ns::TIFF) if local == "Orientation" => {
                 data.orientation = value
                     .and_then(|v| v.parse().ok())
@@ -99,7 +102,12 @@ pub fn parse(bytes: &[u8]) -> Result<XmpData, XmpError> {
     }
 
     develop.crop = read_crop(&develop.fields);
-    data.develop = Some(develop).filter(has_edits);
+    // Applied settings are already in the pixels, as in an exported JPEG.
+    let applied = develop
+        .fields
+        .get("AlreadyApplied")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    data.develop = Some(develop).filter(|d| !applied && has_edits(d));
     Ok(data)
 }
 
@@ -137,9 +145,16 @@ fn is_bookkeeping(name: &str) -> bool {
 pub fn merge(sidecar: Option<XmpData>, embedded: Option<XmpData>) -> XmpData {
     let sidecar = sidecar.unwrap_or_default();
     let embedded = embedded.unwrap_or_default();
+    // A cleared label is a value too, so it must not fall through.
+    let (label, label_cleared) = if sidecar.label.is_some() || sidecar.label_cleared {
+        (sidecar.label, sidecar.label_cleared)
+    } else {
+        (embedded.label, embedded.label_cleared)
+    };
     XmpData {
         rating: sidecar.rating.or(embedded.rating),
-        label: sidecar.label.or(embedded.label),
+        label,
+        label_cleared,
         orientation: sidecar.orientation.or(embedded.orientation),
         develop: sidecar.develop.or(embedded.develop),
         sidecar_for_extension: sidecar
@@ -229,13 +244,21 @@ fn read_crop(fields: &BTreeMap<String, String>) -> Option<Crop> {
     if !fields.get("HasCrop")?.eq_ignore_ascii_case("true") {
         return None;
     }
-    let edge = |name: &str, default| fields.get(name).and_then(|v| number(v)).unwrap_or(default);
-    Some(Crop {
-        left: edge("CropLeft", 0.0),
-        top: edge("CropTop", 0.0),
-        right: edge("CropRight", 1.0),
-        bottom: edge("CropBottom", 1.0),
-        angle: edge("CropAngle", 0.0),
+    // A missing edge is the edge of the image; an unreadable one voids the crop.
+    let edge = |name: &str, default| fields.get(name).map_or(Some(default), |v| number(v));
+    let left = edge("CropLeft", 0.0)?;
+    let top = edge("CropTop", 0.0)?;
+    let right = edge("CropRight", 1.0)?;
+    let bottom = edge("CropBottom", 1.0)?;
+    (left < right && top < bottom).then(|| Crop {
+        left,
+        top,
+        right,
+        bottom,
+        angle: fields
+            .get("CropAngle")
+            .and_then(|v| number(v))
+            .unwrap_or(0.0),
     })
 }
 
@@ -260,7 +283,11 @@ fn tree(text: &str) -> Result<Element, XmpError> {
     let mut open: Vec<Element> = Vec::new();
     let mut root = None;
     loop {
-        let closed = match reader.read_event().map_err(malformed)? {
+        let event = reader.read_event().map_err(malformed)?;
+        if open.is_empty() && is_stray(&event) {
+            return Err(malformed("content outside the root element"));
+        }
+        let closed = match event {
             Event::Start(start) => {
                 if open.len() == MAX_DEPTH {
                     return Err(malformed("elements nested too deeply"));
@@ -300,7 +327,8 @@ fn tree(text: &str) -> Result<Element, XmpError> {
         if let Some(element) = closed {
             match open.last_mut() {
                 Some(parent) => parent.children.push(element),
-                None => root = Some(element),
+                None if root.is_none() => root = Some(element),
+                None => return Err(malformed("more than one root element")),
             }
         }
     }
@@ -308,6 +336,19 @@ fn tree(text: &str) -> Result<Element, XmpError> {
         return Err(malformed("unexpected end of file"));
     }
     root.ok_or_else(|| malformed("no root element"))
+}
+
+/// Whether `event` is character data, which may not appear outside the root.
+/// White space and the NUL padding of embedded packets are harmless.
+fn is_stray(event: &Event<'_>) -> bool {
+    match event {
+        Event::Text(text) => !text
+            .xml10_content()
+            .chars()
+            .all(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | '\0')),
+        Event::CData(_) | Event::GeneralRef(_) => true,
+        _ => false,
+    }
 }
 
 fn element(resolver: &NamespaceResolver, start: &BytesStart<'_>) -> Result<Element, XmpError> {
