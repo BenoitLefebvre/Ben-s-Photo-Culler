@@ -1,0 +1,259 @@
+# Culling App (Plan 1 of 3) Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** A usable Mac app that browses folders, shows RAW and other photos with their crop and edits, and rates them through XMP sidecars.
+
+**Architecture:** A Cargo workspace. `culler-core` and `culler-xmp` are pure logic. `culler-image` decodes files, with all C libraries confined to a restartable helper process. `culler-develop` turns edit settings into pixels on the CPU. `culler-app` is the egui interface plus job scheduling, cache and sidecar saving.
+
+**Tech Stack:** Rust 1.100, edition 2024; eframe/egui 0.38 (wgpu backend), LibRaw 0.22 through our own C++ shim (`cc`), libheif-rs 3.1, image 0.25, zune-jpeg 0.5, jpeg-decoder 0.3, fast_image_resize 6, moxcms 0.9, nom-exif 3.8, quick-xml 0.43, notify 9, blake3 1, directories 6, crossbeam-channel 0.5, tempfile 3.
+
+**Spec:** `docs/superpowers/specs/2026-12-30-photo-culler-design.md`
+
+**The three plans:** (1) this one. (2) Stage 2: full RAW development on the GPU, tuned to Lightroom exports. (3) Compare view, copy/move/Trash, `.app` bundle with bundled libraries. Until plan 2, edited photos show stage 1 only.
+
+## Global Constraints
+
+- Original photos are never modified. Nothing is ever written beside photos except `.xmp` sidecars and their short-lived temporary files.
+- A sidecar write changes only `xmp:Rating`, `xmp:Label` and `xmp:MetadataDate`. Every other byte survives.
+- Tests write only to temporary folders. Real samples are copies found through the environment variable `CULLER_SAMPLES`; tests needing them are `#[ignore]`d and must fail, not pass silently, if it is unset.
+- No local path, shoot name, person's name or sample photo in any committed file.
+- `unsafe` is allowed only in `culler-image` and in `culler-app/src/platform/macos.rs`.
+- macOS-only code lives only in `culler-app/src/platform/`.
+- The UI thread never reads files, decodes, or waits on a lock held during I/O.
+- Crop and orientation apply in every place a photo is displayed: grid, details, loupe.
+- Working output and cache are Display P3, 8-bit.
+- `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` pass at every commit.
+- Work on branch `culling-app`. Commit messages end with `Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>`.
+
+## Review Focus
+
+1. macOS `._NAME.CR3` companion files on exFAT drives: ignored, never shown as broken photos (Task 4).
+2. Drive unplugged while ratings are being saved: the error is shown and the old rating returns on screen (Task 8).
+3. Several ratings pressed quickly on one photo: the last one is on disk (Task 8).
+4. Accented, apostrophe and mixed-case names (`Été d'or.cr3`, `.Cr3`): scanned, paired and saved correctly (Task 4).
+5. A photo still being copied into the folder: shows a placeholder, then loads when complete (Task 9).
+
+---
+
+### Task 1: Workspace and LibRaw gate
+
+**Files:** Create `Cargo.toml`, the five crates under `crates/`, `crates/culler-image/build.rs`, `crates/culler-image/shim/libraw_shim.{h,cpp}`, `crates/culler-image/src/{lib,raw}.rs`; test `crates/culler-image/tests/raw_samples.rs`.
+
+**Interfaces — Produces:**
+```rust
+// culler-image
+pub struct PixelBuf { pub width: u32, pub height: u32, pub rgb: Vec<u8> }       // tightly packed RGB8
+pub struct LinearBuf { pub width: u32, pub height: u32, pub rgb: Vec<u16> }     // linear, D65 sRGB primaries
+pub struct ThumbInfo { pub index: i32, pub width: u32, pub height: u32, pub is_jpeg: bool }
+pub struct RawInfo { pub width: u32, pub height: u32, pub orientation: u8 /* EXIF 1-8 */, pub thumbs: Vec<ThumbInfo>,
+  pub make: String, pub model: String, pub lens: String, pub iso: f32, pub shutter: f32, pub aperture: f32, pub focal: f32,
+  pub captured_unix: i64, pub as_shot_mul: [f32; 4] }
+pub enum ImageError { Unsupported(String), Corrupt(String), Io(std::io::Error), NoPreview }
+pub mod raw { pub struct RawFile; impl RawFile {
+  pub fn open(path: &Path) -> Result<RawFile, ImageError>;
+  pub fn info(&self) -> &RawInfo;
+  pub fn thumb(&mut self, index: i32) -> Result<Vec<u8> /* JPEG bytes */, ImageError>;
+  pub fn decode(&mut self, half: bool) -> Result<LinearBuf, ImageError>;  // unrotated, camera white balance
+} }
+```
+
+- [ ] **Step 1:** Install LibRaw (`brew install libraw`). Link `libraw_r` by pkg-config. The shim exposes plain C functions with our own struct, so Rust never depends on LibRaw's struct layout. Every shim function catches C++ exceptions and returns an error code. Non-JPEG thumbnails are listed with `is_jpeg: false`.
+- [ ] **Step 2:** Write the ignored sample tests. For every CR3 and RAF in `CULLER_SAMPLES`: `open` succeeds; `width > 5000`; `make` and `model` are non-empty; at least one JPEG thumb has a long edge of 1600 or more and begins `FF D8`; `decode(true)` returns non-empty data whose mean is above 0 and below 65535. Also a normal test: opening a text file renamed `.cr3` returns `Err`, and a zero-length file returns `Err`.
+- [ ] **Step 3:** Implement `RawFile`. `decode` uses `gamm = {1,1}`, `no_auto_bright = 1`, `output_bps = 16`, `use_camera_wb = 1`, `output_color = 1`, `user_flip = 0`.
+- [ ] **Step 4:** Run `CULLER_SAMPLES=<dir> cargo test -p culler-image -- --include-ignored`. **Gate: if either camera fails, stop and report.** Record decode times in the task report.
+- [ ] **Step 5:** Commit.
+
+### Task 2: Read XMP
+
+**Files:** `crates/culler-xmp/src/{lib,read}.rs`; tests in `crates/culler-xmp/tests/read.rs` with hand-written fixtures in `tests/fixtures/`.
+
+**Interfaces — Produces:**
+```rust
+pub enum Rating { Rejected, Stars(u8) }            // Stars(0) = unrated
+pub enum Label { Red, Yellow, Green, Blue, Purple, Other(String) }
+pub struct Crop { pub left: f32, pub top: f32, pub right: f32, pub bottom: f32, pub angle: f32 }
+pub struct Develop { pub crop: Option<Crop>, pub fields: BTreeMap<String, String>, pub curves: BTreeMap<String, Vec<(f32, f32)>>,
+  pub look_name: Option<String>, pub has_masks: bool, pub has_healing: bool }
+pub struct XmpData { pub rating: Option<Rating>, pub label: Option<Label>, pub orientation: Option<u8>,
+  pub develop: Option<Develop>, pub sidecar_for_extension: Option<String> }
+pub enum XmpError { Malformed(String), Encoding }
+pub fn parse(bytes: &[u8]) -> Result<XmpData, XmpError>;
+pub fn merge(sidecar: Option<XmpData>, embedded: Option<XmpData>) -> XmpData; // sidecar wins per field; develop is one field
+impl Develop { pub fn number(&self, name: &str) -> Option<f32>; }             // "+0.70" -> 0.70
+```
+
+- [ ] **Step 1:** Write failing tests: attribute form; element form; a file whose prefix for the XMP namespace is not `xmp`; `xmp:Rating="-1"` gives `Rejected`; rating `7` clamps to `Stars(5)`; `Select`, `Second`, `Approved`, `Review`, `To Do` give Red, Yellow, Green, Blue, Purple; an unknown label gives `Other`; `crs:Exposure2012="+0.70"` gives `0.70`; crop is `None` when `crs:HasCrop="False"`; `ToneCurvePV2012` becomes ordered points; values nested inside `crs:Look` are not mistaken for top-level ones; truncated XML gives `Malformed`; UTF-16 gives `Encoding`; a UTF-8 BOM is accepted; merging a rating-only sidecar with embedded edits keeps both.
+- [ ] **Step 2:** Implement with quick-xml, resolving namespaces by URI. Field names in `fields` omit the `crs:` prefix. Only properties of the top-level `rdf:Description` elements count.
+- [ ] **Step 3:** Tests pass. Commit.
+
+### Task 3: Write XMP without loss
+
+**Files:** `crates/culler-xmp/src/write.rs`; test `crates/culler-xmp/tests/write.rs`.
+
+**Interfaces — Consumes:** Task 2 types. **Produces:**
+```rust
+pub struct Change { pub rating: Option<Rating>, pub label: Option<Option<Label>> }  // outer None = leave alone
+pub fn apply(existing: Option<&[u8]>, change: &Change, now_iso: &str, extension: &str) -> Result<Vec<u8>, XmpError>;
+```
+
+- [ ] **Step 1:** Write failing tests: for each fixture, blanking the values of the three allowed properties before and after gives identical bytes; updating works in attribute and element form; a missing property is added to the first top-level `rdf:Description`, declaring the namespace if absent; `Stars(0)` writes `xmp:Rating="0"` and a cleared label writes an empty value (so an embedded value does not reappear); `Rejected` writes `-1`; labels write `Red`, `Yellow`, `Green`, `Blue`, `Purple`; `existing: None` produces a minimal valid packet with `photoshop:SidecarForExtension`; malformed input returns `Err`; CRLF line endings survive; applying then parsing returns the values set. An ignored test repeats the byte check on every `.xmp` in `CULLER_SAMPLES`.
+- [ ] **Step 2:** Implement by locating byte ranges with quick-xml and splicing. Never re-serialize the document. XML-escape inserted values.
+- [ ] **Step 3:** Tests pass. Commit.
+
+### Task 4: Photo model, scan and pairing
+
+**Files:** `crates/culler-core/src/{lib,kind,scan,photo}.rs`; test `crates/culler-core/tests/scan.rs`.
+
+**Interfaces — Consumes:** `culler_xmp::{XmpData, Rating, Label, Develop}`. **Produces:**
+```rust
+pub enum FileKind { Raw, Jpeg, Heif, Png, Tiff, WebP, Gif, Bmp, Avif, Psd }
+pub fn kind_of(path: &Path) -> Option<FileKind>;     // by extension, case-insensitive
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd)] pub struct PhotoId(pub u32);
+pub struct SidecarPath { pub path: PathBuf, pub exists: bool }
+pub struct Photo { pub id: PhotoId, pub primary: PathBuf, pub paired: Vec<PathBuf>, pub kind: FileKind, pub size: u64,
+  pub modified: SystemTime, pub sidecar: SidecarPath, pub xmp: XmpData, pub captured: Option<i64>, pub problem: Option<String> }
+pub fn scan(folder: &Path, recursive: bool) -> std::io::Result<Vec<Photo>>;  // xmp left default
+pub fn subfolders(folder: &Path) -> std::io::Result<Vec<PathBuf>>;           // visible, name-sorted
+pub fn resolve_sidecar(primary: &Path, siblings: &[PathBuf], belongs_to: impl Fn(&Path) -> Option<String>) -> SidecarPath;
+```
+
+RAW extensions: 3fr ari arw bay cap cr2 cr3 crw dcr dcs dng drf eip erf fff gpr iiq k25 kdc mef mos mrw nef nrw orf pef ptx pxn raf raw rw2 rwl rwz sr2 srf srw x3f.
+
+- [ ] **Step 1:** Write failing tests in temporary folders: RAW+JPEG and RAW+HEIC with one base name become one photo with the RAW primary; JPEG+PSD stay two photos; `._A.CR3` and dotfiles are skipped; `Été d'or.cr3` pairs with `Été d'or.JPG`; `A.Cr3` is RAW; `A.xmp` is chosen over `A.CR3.xmp`, and the second is used if the first is absent; when `A.xmp` belongs to `PSD`, `A.jpg` resolves to `A.jpg.xmp`; unreadable subfolders are skipped in a recursive scan; a missing folder is `Err`; symlink loops end.
+- [ ] **Step 2:** Implement. `scan` opens a sidecar only when two unpaired files share its base name. Tests pass. Commit.
+
+### Task 5: Sort, filter, selection and undo
+
+**Files:** `crates/culler-core/src/{view,selection,undo}.rs`; tests beside them.
+
+**Interfaces — Consumes:** `Photo`, `PhotoId`. **Produces:**
+```rust
+pub enum SortKey { Captured, Name, Rating, Size, Modified }  pub struct Sort { pub key: SortKey, pub descending: bool }
+pub enum RatingFilter { Any, AtLeast(u8), Exactly(u8), Unrated }
+pub enum RejectFilter { Any, Hide, Only }
+pub struct Filter { pub rating: RatingFilter, pub labels: BTreeSet<String>, pub reject: RejectFilter, pub kinds: BTreeSet<FileKind>, pub edited: Option<bool> }
+pub fn visible(photos: &[Photo], filter: &Filter, sort: Sort, keep: &HashSet<PhotoId>) -> Vec<PhotoId>;
+pub struct Selection; // click, toggle, extend_to, move_by(dx, dy, columns, extend), focused() -> Option<PhotoId>, ids() -> Vec<PhotoId>
+pub struct Edit { pub items: Vec<(PhotoId, Marks, Marks)> }  pub struct Marks { pub rating: Rating, pub label: Option<Label> }
+pub struct UndoStack; // push(Edit), undo() -> Option<Edit>, redo() -> Option<Edit>
+```
+
+- [ ] **Step 1:** Write failing tests: names sort naturally (`IMG_2` before `IMG_10`); unknown capture times sort last, ties break by name; a rejected photo is not `Unrated` and fails `AtLeast(1)`; `keep` retains photos that no longer match; moving down from the second-last row lands on the last photo; moves clamp at both ends; shift-extending then shrinking works; a selection hidden by a filter change is dropped; pushing after an undo clears redo; one undo reverts a whole multi-photo rating.
+- [ ] **Step 2:** Implement. Tests pass. Commit.
+
+### Task 6: Geometry and stage 1 develop
+
+**Files:** `crates/culler-develop/src/{lib,geometry,params,cpu}.rs`; tests beside them.
+
+**Interfaces — Consumes:** `culler_xmp::{Crop, Develop}`, `culler_image::PixelBuf`. **Produces:**
+```rust
+pub struct Geometry { pub orientation: u8, pub crop: Option<Crop> }
+pub fn output_size(src: (u32, u32), g: &Geometry) -> (u32, u32);
+pub fn apply_geometry(src: &PixelBuf, g: &Geometry, max_edge: Option<u32>) -> PixelBuf;
+pub struct Params { /* exposure, contrast, highlights, shadows, whites, blacks, temperature, tint, vibrance, saturation, parametric + point curves, hsl[8] */ }
+impl Params { pub fn from_develop(d: &Develop) -> Params; pub fn is_identity(&self) -> bool; }
+pub enum Badge { None, Approx, Partial }  pub fn badge(d: Option<&Develop>) -> Badge;
+pub fn not_shown(d: &Develop) -> Vec<&'static str>;
+pub fn develop_preview(src: &PixelBuf, p: &Params, as_shot_kelvin: Option<f32>) -> PixelBuf;
+```
+
+Crop rules, verified against the user's real angled crops: crop values are fractions of the image *before* orientation. With image size `W,H`, angle `a`, `dx = (right-left)*W`, `dy = (bottom-top)*H`: width is `dx*cos a + dy*sin a`, height is `-dx*sin a + dy*cos a`. (left, top) and (right, bottom) are opposite corners of the rotated rectangle. Crop is applied first, then orientation.
+
+- [ ] **Step 1:** Write failing geometry tests: all eight orientations on a 2x3 image with distinct pixels; crop is taken before orientation 8; an angled crop built from an 8:5 rectangle rotated by 3.32 degrees returns a ratio of 1.6 within 0.003, likewise for -3.85; crop values slightly outside 0 to 1 are clamped; a zero-area crop is ignored; a crop applies equally to a small preview of a larger image; `max_edge` never enlarges.
+- [ ] **Step 2:** Write failing develop tests: identity params return the input within 1 level; exposure +1 doubles linear mid-gray within 5 percent; each of the other sliders moves mean brightness or saturation in the expected direction; gray stays gray under contrast, highlights, shadows, whites, blacks and exposure; vibrance changes a muted color more than a vivid one; output is monotonic over a gray ramp for sliders at both extremes. `badge`: no edits gives `None`; edits with look `Adobe Color` give `Approx`; masks or another look give `Partial`; settings all at defaults give `None`.
+- [ ] **Step 3:** Implement in linear light with rayon. White balance is relative to the as-shot value, and is skipped when `WhiteBalance` is `As Shot` or the as-shot value is unknown. Geometry runs before develop, to process fewer pixels.
+- [ ] **Step 4:** Tests pass. Commit.
+
+### Task 7: Decoding service and helper process
+
+**Files:** `crates/culler-image/src/{decode,color,meta,protocol,client}.rs`, `crates/culler-image/src/bin/culler-decoder.rs`; test `crates/culler-image/tests/service.rs`.
+
+**Interfaces — Consumes:** Task 1. **Produces:**
+```rust
+pub enum Want { Preview { min_edge: u32 }, Full }
+pub struct Decoded { pub pixels: PixelBuf /* Display P3, unrotated, uncropped */, pub full_size: (u32, u32), pub orientation: u8, pub as_shot_kelvin: Option<f32>, pub from_preview: bool }
+pub struct Metadata { pub captured: Option<i64>, pub camera: String, pub lens: String, pub iso: Option<f32>, pub shutter: Option<f32>, pub aperture: Option<f32>,
+  pub focal: Option<f32>, pub exposure_bias: Option<f32>, pub flash: Option<bool>, pub white_balance: Option<String>, pub gps: Option<(f64, f64)>,
+  pub dimensions: (u32, u32), pub tags: Vec<(String, String)>, pub embedded_xmp: Option<Vec<u8>> }
+pub struct DecoderPool; impl DecoderPool {
+  pub fn new(helper: PathBuf, workers: usize) -> Self;
+  pub fn image(&self, path: &Path, want: Want) -> Result<Decoded, ImageError>;   // blocking; call from worker threads
+  pub fn metadata(&self, path: &Path) -> Result<Metadata, ImageError>; }
+```
+
+- [ ] **Step 1:** Write failing tests with generated files: JPEG, PNG, TIFF, WebP, GIF, BMP decode to the right size; an Adobe RGB or P3 tagged JPEG converts differently from an untagged one; 16-bit PNG and grayscale work; transparent PNG is composited on mid-gray; a truncated JPEG returns an image or `Err`, never hangs; a file whose extension is wrong is detected by content; EXIF orientation and capture time are read; embedded XMP is extracted from a JPEG; a helper made to abort by a hidden test request yields `Corrupt` for that file and the next request succeeds; a request over 60 seconds kills that helper. Ignored: every file in `CULLER_SAMPLES` decodes with `min_edge: 512`, and metadata has a capture time and camera.
+- [ ] **Step 2:** Implement. For RAW, `Preview` picks the smallest JPEG thumb with a long edge at or above `min_edge`, otherwise the largest; with none, it decodes at half size. JPEG previews use DCT scaling when more than twice `min_edge`. The helper reads length-prefixed requests on stdin and answers on stdout; it exits when stdin closes. HEIC and AVIF use libheif in the helper; PSD uses the flattened composite. Full RAW decodes are limited to 2 at once.
+- [ ] **Step 3:** Tests pass. Commit.
+
+### Task 8: Sidecar store
+
+**Files:** `crates/culler-app/src/sidecars.rs` (the crate also gets a `lib.rs`); test `crates/culler-app/tests/sidecars.rs`.
+
+**Interfaces — Consumes:** Tasks 2 to 4. **Produces:**
+```rust
+pub enum SidecarEvent { Loaded(PhotoId, XmpData), Saved(PhotoId), Failed { id: PhotoId, message: String, on_disk: Option<XmpData> } }
+pub struct SidecarStore; impl SidecarStore {
+  pub fn new(events: Sender<SidecarEvent>) -> Self;
+  pub fn load(&self, id: PhotoId, path: PathBuf);
+  pub fn save(&self, id: PhotoId, path: PathBuf, extension: String, change: Change);
+  pub fn flush(&self, timeout: Duration) -> bool; }          // called on quit
+```
+
+- [ ] **Step 1:** Write failing tests: a save creates the file; a save after an external edit keeps the external edit; 50 rapid saves on one photo end with the last value and one valid file; two quick changes, one of rating and one of label, both land; a malformed sidecar is left byte-identical and reports `Failed`; a read-only folder reports `Failed` with the on-disk value and leaves no temporary file; a folder removed mid-save reports `Failed` and does not recreate it; permissions of an existing sidecar are kept.
+- [ ] **Step 2:** Implement: one writer thread, pending changes merged per path, a temporary file named `.NAME.xmp.culler-tmp` in the same folder, `sync_all`, then rename. Tests pass. Commit.
+
+### Task 9: Cache, scheduler and folder watching
+
+**Files:** `crates/culler-app/src/{cache,jobs,watch,library}.rs`; test `crates/culler-app/tests/library.rs`.
+
+**Interfaces — Consumes:** Tasks 4 to 8. **Produces:**
+```rust
+pub enum Size { Grid /* 512 */, Large /* 2560 */, Full }
+pub enum Look { Edited, Original }     // Original still applies orientation and crop
+pub enum ImageState { Missing, Loading, Ready(Arc<PixelBuf>), Failed(String) }
+pub struct Library; impl Library {
+  pub fn new(cfg: LibraryConfig, wake: Arc<dyn Fn() + Send + Sync>) -> Self;
+  pub fn open(&mut self, folder: PathBuf, recursive: bool);
+  pub fn poll(&mut self) -> bool;                      // non-blocking, applies finished work; true if anything changed
+  pub fn photos(&self) -> &[Photo];
+  pub fn metadata(&self, id: PhotoId) -> Option<Arc<Metadata>>;
+  pub fn image(&mut self, id: PhotoId, size: Size, look: Look) -> ImageState;   // requests if missing
+  pub fn set_priority(&mut self, focused: Option<PhotoId>, visible: &[PhotoId], near: &[PhotoId]);
+  pub fn mark(&mut self, ids: &[PhotoId], change: Change);  pub fn undo(&mut self);  pub fn redo(&mut self);
+  pub fn errors(&self) -> &[String];  pub fn progress(&self) -> (usize, usize);  pub fn shutdown(&mut self); }
+```
+
+- [ ] **Step 1:** Write failing tests with generated photos: opening 200 files gives 200 photos before any image is decoded; a rating shows in `photos()` at once and is then on disk; a failed save restores the old rating and adds an error; an edited sidecar changed on disk produces a new image, a rating change does not; the cropped image has the crop's shape for both looks; a second open is served from cache with no decode; focused, then visible, then near photos are decoded first; opening another folder drops old work; a half-copied file fails, then loads once complete; cache size stays within its limit, oldest removed first; a corrupt cache file is re-created.
+- [ ] **Step 2:** Implement. The cache key is blake3 of path, size, modified time, look, orientation, crop and develop fields, `RENDERER_VERSION` and size. Images are stored as JPEG quality 92; `Full` is not stored. Memory holds at most 1.5 GB of pixels, least recently used removed first. Watching is debounced by 300 ms, and the app's own temporary files are ignored. Workers: CPU count minus 2, at least 2.
+- [ ] **Step 3:** Tests pass. Commit.
+
+### Task 10: Window, folders and grid
+
+**Files:** `crates/culler-app/src/{main,app,theme,settings,textures}.rs`, `src/ui/{folders,grid,toolbar,status}.rs`, `src/platform/{mod,macos}.rs`; test `crates/culler-app/tests/ui.rs` using `egui_kittest`.
+
+**Interfaces — Consumes:** `Library`, `Selection`, `visible`. **Produces:** `CullerApp { library, selection, filter, sort, settings, mode: Mode }`, `enum Mode { Grid, Loupe }`, `enum Command { ... }` with `fn command_for(key: Key, mods: Modifiers) -> Option<Command>` and `fn run(&mut self, Command)`; `Textures::get(&mut self, ctx, id, size, look) -> Option<TextureHandle>`.
+
+- [ ] **Step 1:** Write failing tests: every key in the spec's table maps to its command, except `C` (plan 3); `3` rates the whole selection; pressing `6` twice clears the label; `X` twice clears the rejection; typing in a text field triggers no command; a 6,000-photo grid lays out only visible rows plus one on each side; a rated photo that leaves the filter stays until the focus moves; no commands fire with an empty folder.
+- [ ] **Step 2:** Implement the three resizable panels, lazy folder tree (home, Pictures, volumes, favorites), include-subfolders toggle, sort and filter bar, thumbnail size slider and status bar. Cells show image, name, stars, label, reject, pair mark and badge. Rejected photos are dimmed. Neutral dark gray theme. Failed photos show their reason on hover. An empty folder, a disconnected volume and "no photos match the filter" each have their own message. Settings persist: last folder, panel widths, thumbnail size, sort, favorites, auto-advance (off).
+- [ ] **Step 3:** Tag the window's Metal layer as Display P3 in `platform/macos.rs`. Free textures that scroll far out of view. Repaint only when `poll` or input requires it.
+- [ ] **Step 4:** Tests pass. Commit.
+
+### Task 11: Details and loupe
+
+**Files:** `crates/culler-app/src/ui/{details,loupe}.rs`; extend `tests/ui.rs`.
+
+**Interfaces — Consumes:** Task 10; `badge`, `not_shown`.
+
+- [ ] **Step 1:** Write failing tests: details for a photo with no EXIF shows file facts and no empty rows; shutter `0.004` prints `1/250 s` and `2.0` prints `2 s`; a multi-selection shows its count and total size; Space enters the loupe and Esc returns to the same photo; next stops at the last photo; `Z` toggles fit and 100 percent; `O` switches look and shows which one is active; zoom resets on photo change.
+- [ ] **Step 2:** Implement. Details follows the spec's Details section, with clickable stars and labels and selectable text. The loupe shows the best image already available, then `Large`, then `Full` at 100 percent with a loading mark; it prefetches one photo each way. 100 percent means one image pixel per physical screen pixel, centered on the pointer, with drag to pan.
+- [ ] **Step 3:** Tests pass. Commit.
+
+### Task 12: Real-shoot check
+
+**Files:** `crates/culler-app/src/bin/culler-bench.rs`, `README.md`.
+
+- [ ] **Step 1:** `culler-bench <folder>` measures time to photo list, time to first 50 grid images, images per second and peak memory, using a temporary cache. It never writes to the folder. It stops after 60 seconds.
+- [ ] **Step 2:** Run it on the reference shoot. Compare with the spec: list within 1 second, memory under 4 GB. Report the numbers as measured, including misses.
+- [ ] **Step 3:** Launch the app on a copied sample folder and take a screenshot. Check visually: cropped photos are cropped, portrait photos are upright, edits are visible, ratings match the sidecars.
+- [ ] **Step 4:** README: how to build and run, keys, what the edited badge means, and that ratings on standalone JPEG, DNG, TIFF and PSD files may not reach Adobe apps. Commit.

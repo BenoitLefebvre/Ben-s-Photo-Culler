@@ -115,6 +115,8 @@ Work order: the photo being viewed, then visible cells, then the next and previo
 At 100% zoom, an embedded preview smaller than the photo is replaced by a full decode, with a visible loading mark.
 
 ### Edits applied
+Decided: crop is applied whenever edits are applied to a preview, in the grid, details, loupe and compare, at both stages. The camera-original view (`O`) keeps the crop and orientation (call).
+
 Exposure, contrast, highlights, shadows, whites, blacks (the `2012` fields); temperature and tint; vibrance and saturation; crop and crop angle; parametric and point tone curves; per-color hue, saturation and luminance. The first two groups, with vibrance, saturation and crop, are what the user's files use and must be tuned first. Process versions older than 2012 get crop and rotation only and say so.
 
 ### Edits not applied
