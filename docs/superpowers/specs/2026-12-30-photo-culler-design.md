@@ -81,6 +81,9 @@ A virtualized grid with adjustable size. Each cell shows the image, name, stars,
 | Date modified | each day, newest first |
 | Orientation | landscape, portrait, square |
 | Aspect ratio | common ratios such as 3:2, 4:3, 16:9, 1:1, and other |
+| Camera | each camera model, unknown |
+| Lens | each lens, unknown |
+| ISO | each value, lowest first, unknown |
 
 - Only values that occur in the open folder are listed.
 - Any combination can be checked, for example 3 and 5 stars without 4. Checks within a section add up; sections narrow each other. Nothing checked in a section means no limit.
@@ -89,7 +92,7 @@ A virtualized grid with adjustable size. Each cell shows the image, name, stars,
 - The menu stays open while checking, and the grid updates at once.
 - Builder's calls: Labels, Ratings and File type start open, the others shut, and the app remembers this. A shut section with a check in it says so. Counts cover the whole open folder and follow new ratings. A checked option stays listed even when its count falls to 0, so it can be unchecked. The button shows clearly that a filter is on, with the active choices named beside it where there is room. A long section scrolls with the panel.
 - Orientation and aspect ratio are those of the photo as shown, after rotation and crop. A RAW+JPEG pair counts under both of its types. Keywords and copyright come from the sidecar, or from the file when the sidecar has none.
-- Color mode, keywords, copyright, capture date, orientation and aspect ratio need each photo to be read first. Until that is done the section says how many are left, and photos not yet read stay hidden while a check in that section is on.
+- Color mode, keywords, copyright, capture date, orientation, aspect ratio, camera, lens and ISO need each photo to be read first. Until that is done the section says how many are left, and photos not yet read stay hidden while a check in that section is on.
 
 **Subfolders in the grid** (requested by the user): when the open folder has subfolders, each appears as a folder icon with its name, before the photos and in name order. The builder's calls:
 
