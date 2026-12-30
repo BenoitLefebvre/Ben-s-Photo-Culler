@@ -847,6 +847,53 @@ fn a_huge_jpeg_file_takes_little_memory() {
     assert_modest(&f, &path);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn exif_named_by_many_entries_is_copied_once() {
+    let f = Fixture::new();
+    let mut tiff = TiffWriter::new();
+    let long = vec![b'x'; 65_000];
+    let long: Vec<_> = (0..20).map(|_| Value::Bytes(&long)).collect();
+    let values = (40_000..).zip(long);
+    let mut entries = vec![(0x8827, Value::Shorts(&[400]))];
+    entries.extend(values);
+    let exif = [tiff.directory(&entries)];
+    let mut entries = vec![(272, Value::Text("Foo X-1"))];
+    entries.extend((0..990).map(|_| (0x8769, Value::Longs(&exif))));
+    let first = tiff.directory(&entries);
+    let path = f.write("a.tif", tiff.finish(first));
+    assert_modest(&f, &path);
+    let metadata = f.pool.metadata(&path).unwrap();
+    assert_eq!(metadata.camera, "Foo X-1");
+    assert_eq!(metadata.iso, Some(400.0));
+}
+
+/// The decoder needs only a few of the chunks before the pixels.
+#[cfg(target_os = "macos")]
+#[test]
+fn many_unknown_png_chunks_are_not_kept() {
+    use std::os::unix::fs::FileExt;
+    const LEN: u32 = 65_000;
+    const COUNT: u64 = 9_000;
+    const HEADER_END: u64 = 33;
+    let f = Fixture::new();
+    let png = encoded(&red_blue(64, 40), ImageFormat::Png);
+    let (start, rest) = png.split_at(HEADER_END as usize);
+    let step = u64::from(LEN) + 12;
+    let end = HEADER_END + COUNT * step;
+    let path = sparse(&f, "a.png", start, end);
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    let mut header = LEN.to_be_bytes().to_vec();
+    header.extend(b"teSt");
+    for i in 0..COUNT {
+        file.write_all_at(&header, HEADER_END + i * step).unwrap();
+    }
+    file.write_all_at(rest, end).unwrap();
+    assert_modest(&f, &path);
+    let decoded = f.pool.image(&path, FULL).unwrap();
+    assert_red_blue("a.png", &decoded, (64, 40));
+}
+
 /// Many programs put the directory of a TIFF after its pixels.
 #[cfg(target_os = "macos")]
 #[test]
@@ -1104,6 +1151,27 @@ fn a_helper_that_takes_too_much_memory_ends() {
     assert_eq!(pids(f.dir.path()).len(), 2);
     pool.metadata(&good).unwrap();
     assert_eq!(pids(f.dir.path()).len(), 3);
+}
+
+/// The memory of an image that was sent does not go back to the system.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_large_reply_does_not_count_for_the_next_photo() {
+    let f = Fixture::new();
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    // Damaged photos are shown as far as they go, at their full size.
+    let mut jpeg = encoded(&red_blue(64, 40), ImageFormat::Jpeg);
+    let size = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap() + 5;
+    jpeg[size..size + 2].copy_from_slice(&15_000u16.to_be_bytes());
+    jpeg[size + 2..size + 4].copy_from_slice(&15_000u16.to_be_bytes());
+    let large = pool.image(&f.write("a.jpg", jpeg), FULL).unwrap();
+    assert_eq!(large.pixels.rgb.len(), 675_000_000);
+    drop(large);
+    // This one takes 400 MB for a while, which is allowed.
+    let photo = encoded(&red_blue(16, 16), ImageFormat::Png);
+    let slow = f.write("slow.test-command", photo);
+    pool.image(&slow, Want::Preview { min_edge: 8 }).unwrap();
+    assert_eq!(pids(f.dir.path()).len(), 2);
 }
 
 #[test]

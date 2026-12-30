@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 /// Longer than any path a system accepts.
 const MAX_REQUEST: usize = 8 << 10;
 /// Metadata, with an XMP packet of at most 16 MB.
-const MAX_REPLY: usize = 64 << 20;
+pub(crate) const MAX_REPLY: usize = 64 << 20;
 /// Matches the largest image that is decoded.
 const MAX_PIXEL_BYTES: u64 = 1_200_000_000;
 

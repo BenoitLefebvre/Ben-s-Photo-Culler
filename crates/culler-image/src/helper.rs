@@ -2,7 +2,9 @@
 //! library, or a file that takes forever, cannot take the app down.
 
 use crate::decode::{Budget, Stop};
-use crate::protocol::{Reply, Request, SPENT, TOO_LARGE_STATUS, read_request, write_reply};
+use crate::protocol::{
+    MAX_REPLY, Reply, Request, SPENT, TOO_LARGE_STATUS, read_request, write_reply,
+};
 use crate::{decode, meta};
 use std::fs::File;
 use std::io::{self, BufWriter};
@@ -38,7 +40,7 @@ pub fn helper_main() -> ! {
             run_test_command(&request);
         }
         let reply = answer(&request);
-        let id = if is_spent(&reply) { id | SPENT } else { id };
+        let id = if is_spent() { id | SPENT } else { id };
         if write_reply(&mut output, id, &reply).is_err() {
             break;
         }
@@ -81,15 +83,14 @@ fn watch() {
         .spawn(watch);
 }
 
-/// Whether much memory is left over from the last photo. The system does not
-/// get it back until this process ends, and it would count for the next photo.
-fn is_spent(reply: &Reply) -> bool {
-    const MAX_LEFT: u64 = 500_000_000;
-    let in_use = match reply {
-        Reply::Image(image) => image.pixels.rgb.len() as u64,
-        _ => 0,
-    };
-    footprint().is_some_and(|bytes| bytes > MAX_LEFT + in_use)
+/// Whether this process should not take another photo, because of the memory it
+/// has. Freed memory counts, and so does the image about to be sent: the system
+/// does not get either back until the process ends.
+fn is_spent() -> bool {
+    /// No photo starts with more than this.
+    const MAX_AT_START: u64 = 500_000_000;
+    // Writing the reply can take this much more.
+    footprint().is_some_and(|bytes| bytes > MAX_AT_START - MAX_REPLY as u64)
 }
 
 /// The memory that the system charges this process for.
@@ -157,6 +158,11 @@ fn run_test_command(request: &Request) {
     if path.ends_with("fill.test-command") {
         let memory = vec![1u8; 1_500_000_000];
         std::thread::sleep(Duration::from_secs(1));
+        drop(std::hint::black_box(memory));
+    }
+    if path.ends_with("slow.test-command") {
+        let memory = vec![1u8; 400_000_000];
+        std::thread::sleep(Duration::from_millis(500));
         drop(std::hint::black_box(memory));
     }
     if path.ends_with("print.test-command") {

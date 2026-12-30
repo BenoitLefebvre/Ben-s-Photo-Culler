@@ -46,8 +46,8 @@ pub(crate) struct PlainPng {
 }
 
 pub(crate) fn png(file: File) -> io::Result<(PlainPng, Embedded)> {
-    /// Those that matter for the pixels have less than a kilobyte.
-    const MAX_KEPT: u64 = 1 << 16;
+    /// The palette, the largest of those that the decoder needs, has less.
+    const MAX_KEPT: u64 = 1 << 10;
     let mut start = vec![0; 8];
     file.read_exact_at(&mut start, 0)?;
     let mut found = Embedded::default();
@@ -66,8 +66,9 @@ pub(crate) fn png(file: File) -> io::Result<(PlainPng, Embedded)> {
             b"iTXt" if found.xmp.is_none() => {
                 found.xmp = data().and_then(|data| png_xmp(&data));
             }
-            b"iTXt" | b"tEXt" | b"zTXt" | b"eXIf" => {}
-            _ if len <= MAX_KEPT => {
+            b"IHDR" | b"PLTE" | b"tRNS"
+                if len <= MAX_KEPT && start.len() + MAX_KEPT as usize <= MAX_BLOCK =>
+            {
                 let whole = read_block(&file, at, len + 12);
                 start.extend(whole.ok_or(io::ErrorKind::UnexpectedEof)?);
             }
