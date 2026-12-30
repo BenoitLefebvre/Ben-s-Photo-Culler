@@ -84,6 +84,7 @@ fn kinds_follow_the_extension_in_any_case() {
         ("A.bmp", FileKind::Bmp),
         ("A.avif", FileKind::Avif),
         ("A.psd", FileKind::Psd),
+        ("A.PSB", FileKind::Psd),
     ] {
         assert_eq!(kind_of(Path::new(file)), Some(kind), "{file}");
     }
@@ -429,4 +430,19 @@ fn subfolders_are_visible_folders_sorted_by_name() {
         .map(|p| name(p).to_owned())
         .collect();
     assert_eq!(names, ["a", "b", "C", "d"]);
+}
+
+#[test]
+fn subfolders_sort_like_photos() {
+    let summer = "\u{c9}t\u{e9} d'or";
+    let dir = folder(&[
+        "Shoot 10/x",
+        "Shoot 2/x",
+        "f/x",
+        "\u{c9}t\u{e9} d'or/x",
+        "e/x",
+    ]);
+    let found = subfolders(dir.path()).unwrap();
+    let names: Vec<_> = found.iter().map(|p| name(p)).collect();
+    assert_eq!(names, ["e", summer, "f", "Shoot 2", "Shoot 10"]);
 }

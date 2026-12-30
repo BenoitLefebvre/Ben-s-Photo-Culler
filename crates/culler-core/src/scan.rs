@@ -7,6 +7,7 @@ use std::time::SystemTime;
 use culler_xmp::XmpData;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::view::name_key;
 use crate::{FileKind, Photo, PhotoId, SidecarPath, kind_of};
 
 /// Lists the photos in `folder`, sorted by path, with `xmp` left at its
@@ -27,7 +28,8 @@ pub fn scan(folder: &Path, recursive: bool) -> io::Result<Vec<Photo>> {
     Ok(photos)
 }
 
-/// The visible folders directly inside `folder`, sorted by name.
+/// The visible folders directly inside `folder`, in the order that photos have
+/// when sorted by name.
 pub fn subfolders(folder: &Path) -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for entry in visible_entries(folder)? {
@@ -39,7 +41,7 @@ pub fn subfolders(folder: &Path) -> io::Result<Vec<PathBuf>> {
             found.push(entry.path());
         }
     }
-    found.sort_by_cached_key(|path| (file_name_key(path), path.clone()));
+    found.sort_by_cached_key(|path| (name_key(path), path.clone()));
     Ok(found)
 }
 

@@ -30,7 +30,7 @@ pub fn kind_of(path: &Path) -> Option<FileKind> {
         "gif" => FileKind::Gif,
         "bmp" => FileKind::Bmp,
         "avif" => FileKind::Avif,
-        "psd" => FileKind::Psd,
+        "psd" | "psb" => FileKind::Psd,
         _ => return None,
     })
 }

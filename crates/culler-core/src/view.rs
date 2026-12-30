@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 
 use culler_xmp::{Label, Rating};
 use unicode_normalization::UnicodeNormalization;
@@ -76,7 +77,7 @@ pub fn visible(
             let held = held.get(&photo.id);
             held.or_else(|| filter.matches(photo).then_some(photo))
         })
-        .map(|photo| (name_key(photo), photo))
+        .map(|photo| (name_key(&photo.primary), photo))
         .collect();
     shown.sort_unstable_by(|(a_name, a), (b_name, b)| {
         let directed = |order: Ordering| {
@@ -155,10 +156,10 @@ fn label_name(label: &Label) -> &str {
 
 /// Compares names without accents first. Those that differ only in an accent
 /// follow one another, the plain one first.
-type NameKey = (Vec<u8>, String);
+pub(crate) type NameKey = (Vec<u8>, String);
 
-fn name_key(photo: &Photo) -> NameKey {
-    let name = photo.primary.file_name().unwrap_or_default();
+pub(crate) fn name_key(path: &Path) -> NameKey {
+    let name = path.file_name().unwrap_or_default();
     // Decomposed, so that the accents are characters of their own.
     let folded = name
         .to_string_lossy()

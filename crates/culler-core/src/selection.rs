@@ -92,28 +92,41 @@ impl Selection {
     /// `extend` the range to it. With nothing focused, it goes on from the last
     /// focused photo, or if there was none, focuses the first one.
     pub fn move_by(&mut self, dx: isize, dy: isize, columns: usize, extend: bool) {
-        let Some(last) = self.visible.len().checked_sub(1) else {
+        let Some(&first) = self.visible.first() else {
             return;
         };
-        let Some(from) = self
-            .focus
-            .or(self.last_focus)
-            .and_then(|focus| self.position(focus))
-        else {
-            return self.click(self.visible[0]);
+        let Some(from) = self.cursor() else {
+            return self.click(first);
         };
-        let columns = columns.max(1);
-        // Rows first, keeping the column; a short last row ends at `last`.
-        let row = (from / columns)
-            .saturating_add_signed(dy)
-            .min(last / columns);
-        let below = (row * columns + from % columns).min(last);
-        let to = self.visible[below.saturating_add_signed(dx).min(last)];
+        let to = self.visible[step(from, self.visible.len(), dx, dy, columns)];
         if extend {
             self.extend_to(to);
         } else {
             self.click(to);
         }
+    }
+
+    /// Selects every photo in the list. The focus stays, or if there was none,
+    /// goes to the first one.
+    pub fn select_all(&mut self) {
+        self.selected = self.visible.iter().copied().collect();
+        self.focus = self.focus.or(self.visible.first().copied());
+        self.anchor = self.anchor.or(self.focus);
+    }
+
+    /// Selects nothing, as at the start.
+    pub fn clear(&mut self) {
+        let visible = std::mem::take(&mut self.visible);
+        *self = Self {
+            visible,
+            ..Self::default()
+        };
+    }
+
+    /// Where in the list the arrow keys go on from.
+    pub fn cursor(&self) -> Option<usize> {
+        let from = self.focus.or(self.last_focus)?;
+        self.position(from)
     }
 
     pub fn focused(&self) -> Option<PhotoId> {
@@ -149,6 +162,19 @@ impl Selection {
                 .find(|&id| wanted(id))
         })
     }
+}
+
+/// Where an arrow key goes in a grid of `count` cells, `columns` wide, from the
+/// cell `from`: `dy` rows, keeping the column, and `dx` cells along the list. It
+/// stops at the ends. `count` must not be 0.
+pub fn step(from: usize, count: usize, dx: isize, dy: isize, columns: usize) -> usize {
+    let (last, columns) = (count - 1, columns.max(1));
+    let row = (from / columns)
+        .saturating_add_signed(dy)
+        .min(last / columns);
+    // A short last row ends at `last`.
+    let below = (row * columns + from % columns).min(last);
+    below.saturating_add_signed(dx).min(last)
 }
 
 #[cfg(test)]
@@ -379,5 +405,34 @@ mod tests {
         s.extend_to(PhotoId(3));
         s.set_visible(list(&[9, 8, 7, 6, 5, 4, 3, 2, 1, 0]));
         assert_is(&s, 3, &[3, 2]);
+    }
+
+    #[test]
+    fn everything_can_be_selected_and_nothing() {
+        let mut s = ten();
+        s.click(PhotoId(4));
+        s.select_all();
+        assert_is(&s, 4, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        s.extend_to(PhotoId(5));
+        assert_is(&s, 5, &[4, 5]);
+        s.clear();
+        assert_eq!((s.focused(), s.cursor()), (None, None));
+        assert_eq!(s.ids(), []);
+        assert_eq!(s.visible().len(), 10);
+        s.select_all();
+        assert_eq!((s.focused(), s.ids().len()), (Some(PhotoId(0)), 10));
+        let mut empty = Selection::default();
+        empty.select_all();
+        assert_eq!(empty.focused(), None);
+    }
+
+    #[test]
+    fn the_arrow_keys_know_where_to_go_on_from() {
+        let mut s = ten();
+        assert_eq!(s.cursor(), None);
+        s.click(PhotoId(4));
+        assert_eq!(s.cursor(), Some(4));
+        s.toggle(PhotoId(4));
+        assert_eq!(s.cursor(), Some(4));
     }
 }

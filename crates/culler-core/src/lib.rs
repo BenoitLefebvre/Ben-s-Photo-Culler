@@ -12,6 +12,6 @@ mod view;
 pub use kind::{FileKind, kind_of};
 pub use photo::{Photo, PhotoId, SidecarPath};
 pub use scan::{file_name_key, resolve_sidecar, scan, subfolders};
-pub use selection::Selection;
+pub use selection::{Selection, step};
 pub use undo::{Edit, Item, Step, UndoStack, Values};
 pub use view::{Filter, RatingFilter, RejectFilter, Sort, SortKey, visible};

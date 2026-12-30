@@ -551,6 +551,14 @@ fn psd_uses_the_flattened_image() {
     let metadata = f.pool.metadata(&f.dir.path().join("exif.psd")).unwrap();
     assert_eq!(metadata.captured, Some(CAPTURED));
 
+    // PSB, for very large images, has wider lengths.
+    let mut large = psd(3, 8, 3, 0, &plain);
+    large[5] = 2;
+    large.splice(38..38, [0; 4]);
+    let decoded = f.decode("large.psb", large, FULL);
+    assert_eq!(decoded.full_size, (3, 2));
+    assert_near(pixel(&decoded.pixels, 2, 1), [184, 50, 42], 2);
+
     let gray16 = [0x80, 0x80].repeat(6);
     let decoded = f.decode("gray.psd", psd(1, 16, 1, 0, &gray16), FULL);
     assert_near(pixel(&decoded.pixels, 0, 0), [128; 3], 2);
