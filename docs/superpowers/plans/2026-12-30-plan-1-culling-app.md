@@ -249,6 +249,16 @@ Requirements: the spec's "Subfolders in the grid", except dropping photos on a t
 - [ ] **Step 2:** Implement. Icons come from macOS (`NSWorkspace`), are fetched without blocking the window even when a drive is asleep or gone, and are cached by path and refreshed when a volume returns. A neutral vector folder stands in until then and on other systems. Names in the panel stay aligned while icons load; test this with an injected icon source.
 - [ ] **Step 3:** Render frames of the folder panel with home, Pictures, a volume and favorites, and frames with tiles beside landscape and portrait photos at small and large sizes, and look at them. Tests pass. Commit.
 
+### Task 10c: Filter menu
+
+**Files:** `crates/culler-core/src/view.rs`, `crates/culler-app/src/app.rs`, `src/ui/toolbar.rs`, a new `src/ui/filter.rs`; tests in `view.rs` and `crates/culler-app/tests/ui.rs`.
+
+Requirements: the spec's "Filter menu".
+
+- [ ] **Step 1:** Write failing tests: 3 and 5 checked shows both and not 4; ratings and labels narrow each other; "No rating" and "Rejected" are separate; only occurring values are listed, with exact counts; rating a photo updates the counts, while it stays in place until the focus moves; a checked option with no photos left stays listed; the menu stays open after a check; no rating key acts while it is open; "Clear filters" shows everything; a changed filter never changes which photo a later key rates without the highlight showing it.
+- [ ] **Step 2:** Implement. `Filter` holds sets of ratings, labels, kinds and edit states. Counts are computed once per change, not per frame, for 6,500 photos.
+- [ ] **Step 3:** Render frames with the menu open, with few and with many options, at 900x600 and larger, and look at them. Tests pass. Commit.
+
 ### Task 11: Details and loupe
 
 **Files:** `crates/culler-app/src/ui/{details,loupe}.rs`, `src/{app,command,settings}.rs`, a zoom module without egui drawing in it; extend `tests/ui.rs`.

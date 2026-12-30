@@ -64,7 +64,14 @@ Home, Pictures and mounted volumes as roots, with user-pinned favorites. Folders
 Each row shows the icon macOS has for that folder or volume (requested by the user): home, Pictures, external drives, memory cards, and custom icons included. The same icons are used for folder tiles in the grid. They load without blocking the window, with a plain folder shape until then, and are sharp at 1x and 2x.
 
 ### Thumbnails
-A virtualized grid with adjustable size. Each cell shows the image, name, stars, label color, reject mark, RAW+JPEG mark and edited badge. Sort by capture time (default), name, rating, size or date modified. Filter by minimum or exact rating, unrated, label, rejected, file type and edited state. When a rating makes a photo leave the active filter, it stays until the selection moves on.
+A virtualized grid with adjustable size. Each cell shows the image, name, stars, label color, reject mark, RAW+JPEG mark and edited badge. Sort by capture time (default), name, rating, size or date modified. Filter by any combination of ratings, unrated, label, rejected, file type and edited state. When a rating makes a photo leave the active filter, it stays until the selection moves on.
+
+**Filter menu** (requested by the user, modeled on BridgeCraft; replaces the minimum-rating filter and the separate filter buttons): one Filter button opens a menu of checkboxes, each with its number of photos, for example "5 stars (158)".
+
+- Only values that occur in the open folder are listed: each star rating, no rating, rejected; each label, no label; file types; edited, not edited. A section with a single possible value that says nothing, such as one file type, is left out for types and edits.
+- Any combination can be checked, for example 3 and 5 stars without 4. Checks within a section add up; sections narrow each other. Nothing checked in a section means no limit.
+- The menu stays open while checking, and the grid updates at once. "Clear filters" is at the bottom.
+- Builder's calls: counts cover the whole open folder and follow new ratings; a checked option stays listed even when its count falls to 0; the button shows clearly that a filter is on, with the active choices named beside it where there is room; opening another folder keeps the checks, and options that do not occur there stay visible with (0) so they can be unchecked.
 
 **Subfolders in the grid** (requested by the user): when the open folder has subfolders, each appears as a folder icon with its name, before the photos and in name order. The builder's calls:
 
