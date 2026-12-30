@@ -15,6 +15,7 @@ use super::marks;
 use crate::app::CullerApp;
 use crate::command::Command;
 use crate::library::Size;
+use crate::settings::THUMBNAIL_SIZES;
 use crate::theme;
 
 /// Around all cells and between them.
@@ -27,6 +28,12 @@ const NAME_ROW: f32 = 22.0;
 const MARK_ROW: f32 = 18.0;
 /// Width that one star can be clicked in.
 const STAR: f32 = 16.0;
+
+/// Room for two columns of the smallest thumbnails.
+pub fn least_width(ui: &Ui) -> f32 {
+    let bar = ui.spacing().scroll.allocated_width();
+    bar + GAP + 2.0 * (THUMBNAIL_SIZES.start() + GAP)
+}
 
 /// Where the cells are, relative to the top left corner of all of them.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -168,8 +175,8 @@ impl GridState {
 enum Action {
     Select(PhotoId, egui::Modifiers),
     Open(PhotoId),
-    /// A click on a star or on the cross of a photo.
-    Mark(PhotoId, Command),
+    /// A click on a star or on the cross of a photo, which says to rate so.
+    Rate(PhotoId, Rating),
 }
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
@@ -217,25 +224,12 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     app.grid.offset = output.state.clamped_offset().y;
 
     match action {
-        Some(Action::Select(id, modifiers)) => app.change_selection(|selection, _| {
-            if modifiers.command {
-                selection.toggle(id);
-            } else if modifiers.shift {
-                selection.extend_to(id);
-            } else {
-                selection.click(id);
-            }
-        }),
+        Some(Action::Select(id, modifiers)) => app.click(id, modifiers),
         Some(Action::Open(id)) => {
-            app.change_selection(|selection, _| selection.click(id));
+            app.click(id, egui::Modifiers::NONE);
             app.run(Command::ToggleLoupe);
         }
-        Some(Action::Mark(id, command)) => {
-            if !app.selection.contains(id) {
-                app.change_selection(|selection, _| selection.click(id));
-            }
-            app.run(command);
-        }
+        Some(Action::Rate(id, rating)) => app.rate_by_click(id, rating),
         None => {}
     }
 }
@@ -319,10 +313,10 @@ fn show_cell(
     let row = Rect::from_min_max(pos2(inside.left(), image_area.bottom()), inside.max);
     let (name_row, mark_row) = row.split_top_bottom_at_y(row.top() + NAME_ROW);
     show_name(ui, photo, &name, name_row, id, is_hovered);
-    let clicked = show_marks(ui, photo, mark_row, id, is_hovered);
+    let clicked = show_marks(ui, app, photo, mark_row, is_hovered);
 
-    if let Some(command) = clicked {
-        *action = Some(Action::Mark(id, command));
+    if let Some(rating) = clicked {
+        *action = Some(Action::Rate(id, rating));
     } else if response.double_clicked() {
         *action = Some(Action::Open(id));
     } else if response.clicked() {
@@ -412,8 +406,16 @@ fn tip(ui: &Ui, area: Rect, id: Id, text: &str) {
 }
 
 /// The stars, the cross and the label. Under the pointer, all of them show and
-/// can be clicked: the result is the command that was clicked.
-fn show_marks(ui: &Ui, photo: &Photo, row: Rect, id: PhotoId, is_hovered: bool) -> Option<Command> {
+/// can be clicked: the result is the rating that was clicked, for all photos
+/// that the tooltip speaks of.
+fn show_marks(
+    ui: &Ui,
+    app: &CullerApp,
+    photo: &Photo,
+    row: Rect,
+    is_hovered: bool,
+) -> Option<Rating> {
+    let id = photo.id;
     let painter = ui.painter();
     if let Some(label) = &photo.xmp.label {
         let size = vec2(20.0, 10.0);
@@ -441,23 +443,28 @@ fn show_marks(ui: &Ui, photo: &Photo, row: Rect, id: PhotoId, is_hovered: bool) 
         let left = row.left() - 1.5 + f32::from(place) * STAR;
         Rect::from_min_size(pos2(left, row.top()), vec2(STAR, row.height()))
     };
+    let targets = match is_hovered {
+        true => app.targets_of_click(id),
+        false => Vec::new(),
+    };
+    let many =
+        (targets.len() > 1).then(|| format!("{} photos", super::status::count(targets.len())));
     let mut clicked = None;
-    let mut target = |place: u8, text: String, command: Command| -> Option<Response> {
+    let mut target = |place: u8, mark: Rating| -> Option<Response> {
         let id = Id::unique(("rate", id, place));
         let response = is_hovered.then(|| ui.interact(area(place), id, Sense::CLICK))?;
+        let rating = app.or_clear(&targets, mark);
+        let text = mark_text(mark, rating, many.as_deref());
         response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &text));
-        if response.clicked() {
-            clicked = Some(command);
+        // The second click of a double click would take back the first, or if
+        // that moved the photos, change another one.
+        if response.clicked() && !response.double_clicked() && !response.triple_clicked() {
+            clicked = Some(rating);
         }
         Some(response.on_hover_text(text))
     };
 
-    let text = if is_rejected {
-        "Not rejected"
-    } else {
-        "Reject"
-    };
-    let cross = target(CROSS, format!("{text} (X)"), Command::ToggleReject);
+    let cross = target(CROSS, Rating::Rejected);
     let is_pointed_at =
         |response: &Option<Response>| response.as_ref().is_some_and(Response::hovered);
     let color = match (is_rejected, is_pointed_at(&cross)) {
@@ -475,16 +482,7 @@ fn show_marks(ui: &Ui, photo: &Photo, row: Rect, id: PhotoId, is_hovered: bool) 
         );
     }
 
-    let places = (1..=5).map(|star| {
-        // The rating that is there is taken back.
-        let (text, command) = if star == stars {
-            ("Clear rating (0)".to_owned(), Command::Rate(0))
-        } else {
-            let ending = if star == 1 { "" } else { "s" };
-            (format!("{star} star{ending} ({star})"), Command::Rate(star))
-        };
-        is_pointed_at(&target(star, text, command))
-    });
+    let places = (1..=5).map(|star| is_pointed_at(&target(star, Rating::Stars(star))));
     let pointed_at = (1..=5u8).zip(places.collect::<Vec<_>>());
     let pointed_at = pointed_at
         .filter(|(_, is)| *is)
@@ -501,6 +499,21 @@ fn show_marks(ui: &Ui, photo: &Photo, row: Rect, id: PhotoId, is_hovered: bool) 
         }
     }
     clicked
+}
+
+/// What a click on the mark for `mark` does, if it gives `rating` to one photo
+/// or to `many`.
+fn mark_text(mark: Rating, rating: Rating, many: Option<&str>) -> String {
+    let photos = |word: &str| many.map_or(String::new(), |many| format!("{word}{many}"));
+    match (mark, rating) {
+        (Rating::Rejected, Rating::Rejected) => format!("Reject{} (X)", photos(" ")),
+        (Rating::Rejected, _) => format!("Take back rejection{} (X)", photos(" of ")),
+        (_, Rating::Stars(stars @ 1..)) => {
+            let ending = if stars == 1 { "" } else { "s" };
+            format!("{stars} star{ending}{} ({stars})", photos(" for "))
+        }
+        _ => format!("Clear rating{} (0)", photos(" of ")),
+    }
 }
 
 /// The largest rectangle of the shape of `size` in the middle of `area`.

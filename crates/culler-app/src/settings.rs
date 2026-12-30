@@ -2,12 +2,14 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use culler_core::{Sort, SortKey};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 pub const THUMBNAIL_SIZES: std::ops::RangeInclusive<f32> = 130.0..=420.0;
 pub const FOLDERS_WIDTHS: std::ops::RangeInclusive<f32> = 160.0..=420.0;
@@ -70,16 +72,39 @@ enum SortKeyName {
 }
 
 impl Settings {
-    /// The settings in `file`. The defaults if there is none or it is damaged.
+    /// The settings in `file`, with defaults for what is missing or damaged. If
+    /// nothing in it can be read, it is renamed, so that it is not lost when
+    /// the settings are next saved.
     fn read(file: &Path) -> Self {
-        let bytes = std::fs::read(file).unwrap_or_default();
-        let mut settings: Self = serde_json::from_slice(&bytes).unwrap_or_default();
+        let mut settings = Self::default();
+        match std::fs::read(file).map(|bytes| serde_json::from_slice(&bytes)) {
+            Ok(Ok(fields)) => settings = Self::from_fields(fields),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(Err(_)) | Err(_) => {
+                let _ = std::fs::rename(file, file.with_extension("damaged.json"));
+            }
+        }
         for (value, range) in [
             (&mut settings.folders_width, FOLDERS_WIDTHS),
             (&mut settings.details_width, DETAILS_WIDTHS),
             (&mut settings.thumbnail_size, THUMBNAIL_SIZES),
         ] {
             *value = value.clamp(*range.start(), *range.end());
+        }
+        settings
+    }
+
+    fn from_fields(fields: Map<String, Value>) -> Self {
+        let mut settings = Self::default();
+        let mut good = Map::new();
+        for (name, value) in fields {
+            good.insert(name.clone(), value);
+            match serde_json::from_value(Value::Object(good.clone())) {
+                Ok(read) => settings = read,
+                Err(_) => {
+                    good.remove(&name);
+                }
+            }
         }
         settings
     }
@@ -99,20 +124,51 @@ pub struct SettingsFile {
     saved: Settings,
     changes: Option<Sender<Settings>>,
     writer: Option<JoinHandle<()>>,
+    /// Why the last change could not be saved, or that it could.
+    results: Receiver<Option<String>>,
+    problem: Option<String>,
+    wake: Arc<OnceLock<Wake>>,
 }
+
+type Wake = Arc<dyn Fn() + Send + Sync>;
 
 impl SettingsFile {
     /// Reads `file`, so not for the window's thread once the window is open.
     pub fn open(file: PathBuf) -> (Settings, Self) {
         let settings = Settings::read(&file);
         let (changes, received) = unbounded();
-        let writer = thread::spawn(move || write_changes(&file, &received));
+        let (sender, results) = unbounded();
+        let wake = Arc::new(OnceLock::<Wake>::new());
+        let to_wake = Arc::clone(&wake);
+        let report = move |problem| {
+            let _ = sender.send(problem);
+            if let Some(wake) = to_wake.get() {
+                wake();
+            }
+        };
+        let writer = thread::spawn(move || write_changes(&file, &received, report));
         let this = Self {
             saved: settings.clone(),
             changes: Some(changes),
             writer: Some(writer),
+            results,
+            problem: None,
+            wake,
         };
         (settings, this)
+    }
+
+    /// `wake` is called, from another thread, when `problem` may have changed.
+    pub fn when_it_fails(&self, wake: Wake) {
+        let _ = self.wake.set(wake);
+    }
+
+    /// Why the last change could not be saved.
+    pub fn problem(&mut self) -> Option<&str> {
+        if let Some(last) = self.results.try_iter().last() {
+            self.problem = last;
+        }
+        self.problem.as_deref()
     }
 
     /// Saves `settings` in the background if they are new.
@@ -140,13 +196,18 @@ impl Drop for SettingsFile {
     }
 }
 
-fn write_changes(file: &Path, changes: &Receiver<Settings>) {
+/// Calls `report` when a write fails, and when one works again.
+fn write_changes(file: &Path, changes: &Receiver<Settings>, report: impl Fn(Option<String>)) {
+    let mut has_failed = false;
     for mut settings in changes {
         while let Ok(newer) = changes.recv_timeout(QUIET) {
             settings = newer;
         }
-        if let Err(error) = settings.write(file) {
-            eprintln!("The settings could not be saved: {error}");
+        let result = settings.write(file);
+        if has_failed || result.is_err() {
+            has_failed = result.is_err();
+            let problem = |error| format!("The settings could not be saved: {error}.");
+            report(result.err().map(problem));
         }
     }
 }
@@ -203,5 +264,38 @@ mod tests {
         let settings = Settings::read(&path);
         assert_eq!(settings.thumbnail_size, *THUMBNAIL_SIZES.end());
         assert_eq!(settings.folders_width, Settings::default().folders_width);
+    }
+
+    #[test]
+    fn a_bad_field_loses_only_itself() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        let text = r#"{"favorites": ["/a"], "thumbnail_size": "x", "auto_advance": true,
+            "sort": {"key": "Beauty", "descending": true}}"#;
+        std::fs::write(&path, text).unwrap();
+        let expected = Settings {
+            favorites: vec!["/a".into()],
+            auto_advance: true,
+            ..Settings::default()
+        };
+        assert_eq!(SettingsFile::open(path.clone()).0, expected);
+        let files = std::fs::read_dir(folder.path()).unwrap();
+        assert_eq!(files.count(), 1, "the file is not set aside for that");
+    }
+
+    #[test]
+    fn an_unreadable_file_is_set_aside() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        let damaged = r#"{"favorites": ["/a", "#;
+        std::fs::write(&path, damaged).unwrap();
+        let (mut settings, mut file) = SettingsFile::open(path.clone());
+        assert_eq!(settings, Settings::default());
+        settings.auto_advance = true;
+        file.save(&settings);
+        drop(file);
+        assert_eq!(SettingsFile::open(path).0, settings);
+        let aside = folder.path().join("settings.damaged.json");
+        assert_eq!(std::fs::read_to_string(aside).unwrap(), damaged);
     }
 }

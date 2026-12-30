@@ -16,6 +16,8 @@ use culler_core::subfolders;
 /// How often to look for volumes that came or went.
 const VOLUMES_INTERVAL: Duration = Duration::from_secs(2);
 
+const GONE: &str = "This folder is not available.";
+
 pub const PRIVACY_HINT: &str = "macOS may be blocking access. You can allow it in \
     System Settings > Privacy & Security > Files and Folders.";
 
@@ -39,14 +41,16 @@ pub type ListVolumes = Arc<dyn Fn() -> Vec<Root> + Send + Sync>;
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
 enum News {
-    Folder(PathBuf, Result<Vec<PathBuf>, String>),
+    /// The number is that of the request.
+    Folder(PathBuf, u64, Result<Vec<PathBuf>, String>),
     Volumes(Vec<Root>),
 }
 
 #[derive(Default)]
 struct Node {
     is_open: bool,
-    is_loading: bool,
+    /// The request whose answer is awaited.
+    awaited: Option<u64>,
     /// What was in it when last listed, or why that is not known.
     listing: Option<Result<Vec<PathBuf>, String>>,
 }
@@ -55,6 +59,8 @@ pub struct Tree {
     places: Vec<Root>,
     volumes: Vec<Root>,
     nodes: HashMap<PathBuf, Node>,
+    /// How many requests to list a folder were made.
+    requests: u64,
     /// The folder that is to become visible, until its volume is there.
     revealing: Option<PathBuf>,
     news: Receiver<News>,
@@ -108,6 +114,7 @@ impl Tree {
             places,
             volumes: Vec::new(),
             nodes: HashMap::new(),
+            requests: 0,
             revealing: None,
             news,
             sender,
@@ -120,19 +127,32 @@ impl Tree {
     pub fn poll(&mut self) {
         while let Ok(news) = self.news.try_recv() {
             match news {
-                News::Folder(path, listing) => {
-                    if let Some(node) = self.nodes.get_mut(&path) {
-                        node.is_loading = false;
+                News::Folder(path, request, listing) => {
+                    if let Some(node) = self.nodes.get_mut(&path)
+                        && node.awaited == Some(request)
+                    {
+                        node.awaited = None;
                         node.listing = Some(listing);
                     }
                 }
                 News::Volumes(volumes) => {
-                    let gone = |path: &Path| {
+                    // Which folders are open is remembered, for when it returns.
+                    let mut returned = Vec::new();
+                    for (path, node) in &mut self.nodes {
                         let is_on = |volumes: &[Root]| volumes.iter().any(|root| root.holds(path));
-                        is_on(&self.volumes) && !is_on(&volumes)
-                    };
-                    self.nodes.retain(|path, _| !gone(path));
+                        match (is_on(&self.volumes), is_on(&volumes)) {
+                            (true, false) => {
+                                node.awaited = None;
+                                node.listing = Some(Err(GONE.into()));
+                            }
+                            (false, true) if node.is_open => returned.push(path.clone()),
+                            _ => {}
+                        }
+                    }
                     self.volumes = volumes;
+                    for path in returned {
+                        self.list(&path);
+                    }
                     if let Some(path) = self.revealing.take() {
                         self.reveal(&path);
                     }
@@ -176,15 +196,17 @@ impl Tree {
 
     fn list(&mut self, path: &Path) {
         let node = self.nodes.entry(path.to_owned()).or_default();
-        if node.is_loading {
+        if node.awaited.is_some() {
             return;
         }
-        node.is_loading = true;
+        self.requests += 1;
+        let request = self.requests;
+        node.awaited = Some(request);
         let (path, sender) = (path.to_owned(), self.sender.clone());
         let wake = Arc::clone(&self.wake);
         thread::spawn(move || {
             let listing = subfolders(&path).map_err(|error| explain(&error));
-            let _ = sender.send(News::Folder(path, listing));
+            let _ = sender.send(News::Folder(path, request, listing));
             wake();
         });
     }
@@ -255,7 +277,7 @@ pub fn name(path: &Path) -> String {
 fn explain(error: &io::Error) -> String {
     match error.kind() {
         io::ErrorKind::PermissionDenied => format!("Access was refused. {PRIVACY_HINT}"),
-        io::ErrorKind::NotFound => "This folder is not available.".into(),
+        io::ErrorKind::NotFound => GONE.into(),
         _ => format!("This folder cannot be read: {error}."),
     }
 }
@@ -396,8 +418,18 @@ mod tests {
         assert_eq!(tree.rows(&[]), []);
         *mounted.lock().unwrap() = vec![root(drive.path())];
         until(&mut tree, &[], |rows| names(rows).contains(&(1, "shoot")));
+        // A favorite on it says that it is gone.
+        let favorites = [drive.path().to_owned()];
         mounted.lock().unwrap().clear();
         until(&mut tree, &[], <[Row]>::is_empty);
-        assert!(tree.nodes.is_empty());
+        let rows = tree.rows(&favorites);
+        assert_eq!(names(&rows)[2], (1, "This folder is not available."));
+        // When it returns, the same folders are open, with what is in them now.
+        fs::create_dir(drive.path().join("another")).unwrap();
+        *mounted.lock().unwrap() = vec![root(drive.path())];
+        until(&mut tree, &[], |rows| {
+            let names = names(rows);
+            names.contains(&(1, "shoot")) && names.contains(&(1, "another"))
+        });
     }
 }

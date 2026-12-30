@@ -12,7 +12,7 @@ use culler_app::library::Look;
 use culler_app::quit::Quit;
 use culler_core::{RatingFilter, SortKey};
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Key, Modifiers, vec2};
+use eframe::egui::{Key, Modifiers, TextureId, pos2, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
 use window::{CMD, Window};
@@ -292,7 +292,10 @@ fn clicks_select_and_stars_rate() {
     // On one of the selected photos, a star counts for all of them.
     window.cell("e.jpg").hover();
     window.harness.run();
-    window.harness.get_by_label("4 stars (4)").click();
+    window
+        .harness
+        .get_by_label("4 stars for 2 photos (4)")
+        .click();
     window.harness.run();
     assert_eq!(window.rating("d"), STARS(4));
     assert_eq!(window.rating("e"), STARS(4));
@@ -522,4 +525,145 @@ fn nothing_is_drawn_while_nothing_happens() {
     // It is not that requests are no longer counted.
     fixture.photo("d.jpg", BLUE);
     window.until("the new photo", |_| requests.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn the_original_look_is_announced() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    let note = "Original look, without edits";
+    window.press(Key::ArrowRight);
+    assert!(window.harness.query_by_label(note).is_none());
+    window.press(Key::O);
+    window.harness.get_by_label(note);
+    window.press(Key::Space);
+    window.harness.get_by_label(note);
+    window.click("Show edits");
+    assert_eq!(window.app().look, Look::Edited);
+    assert!(window.harness.query_by_label(note).is_none());
+}
+
+#[test]
+fn two_columns_remain_in_a_small_window() {
+    let fixture = five();
+    let mut config = fixture.window_config();
+    config.settings.folders_width = 420.0;
+    config.settings.details_width = 520.0;
+    config.settings.thumbnail_size = 130.0;
+    let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| app.selection.visible().len() == 5);
+    window.harness.run();
+    let top = |window: &Window, name| window.cell(name).rect().top();
+    assert_eq!(top(&window, "a.jpg"), top(&window, "b.jpg"));
+
+    // Both come back when there is room again.
+    window.harness.set_size(vec2(1500.0, 600.0));
+    window.harness.run();
+    window.harness.run();
+    let settings = &window.app().settings;
+    assert_eq!(settings.folders_width, 420.0);
+    assert_eq!(settings.details_width, 520.0);
+    let first = window.cell("a.jpg").rect();
+    assert!((first.left() - 426.0).abs() < 3.0, "{first:?}");
+    let last = window.cell("c.jpg").rect();
+    assert!(last.right() < 1500.0 - 520.0, "{last:?}");
+}
+
+#[test]
+fn a_panel_can_be_dragged_and_hidden_and_keeps_its_width() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    let edge = pos2(window.app().settings.folders_width - 1.0, 400.0);
+    window.harness.hover_at(edge);
+    window.harness.run();
+    window.harness.drag_at(edge);
+    window.harness.run();
+    window.harness.hover_at(edge + vec2(60.0, 0.0));
+    window.harness.run();
+    window.harness.drop_at(edge + vec2(60.0, 0.0));
+    window.harness.run();
+    let width = window.app().settings.folders_width;
+    assert!((width - 280.0).abs() < 4.0, "{width}");
+    window.click("Hide the folders");
+    window.click("Show the folders");
+    window.harness.run_steps(30);
+    assert_eq!(window.app().settings.folders_width, width);
+    let left = window.cell("a.jpg").rect().left();
+    assert!((left - width - 6.0).abs() < 3.0, "{left}");
+}
+
+#[test]
+fn few_images_are_sent_to_the_graphics_chip_in_one_frame() {
+    let fixture = Fixture::new();
+    for number in 10..34 {
+        let path = fixture.path(&format!("{number}.jpg"));
+        RgbImage::from_pixel(900, 600, Rgb(RED)).save(path).unwrap();
+    }
+    let mut window = fixture.loaded_window(24);
+    window.harness.set_size(vec2(2000.0, 1200.0));
+    window.app().settings.thumbnail_size = 130.0;
+    window.harness.run();
+    // At this size, all images on screen are sent again, in full.
+    window.app().settings.thumbnail_size = 290.0;
+    let textures = window.harness.ctx.tex_manager();
+    let mut known: HashMap<TextureId, usize> = HashMap::new();
+    let mut sent = Vec::new();
+    for _ in 0..30 {
+        let textures = textures.read();
+        let all = textures.allocated();
+        let now: HashMap<_, _> = all.map(|(id, meta)| (*id, meta.bytes_used())).collect();
+        drop(textures);
+        let new = now.iter().filter(|(id, _)| !known.contains_key(*id));
+        sent.push(new.map(|(_, bytes)| bytes).sum::<usize>());
+        known = now;
+        window.harness.step();
+    }
+    // What was there before.
+    sent.remove(0);
+    // One more may be begun below the limit.
+    let most = *sent.iter().max().unwrap();
+    assert!(most <= 6_000_000 + 512 * 342 * 4, "{sent:?}");
+    assert!(sent.iter().sum::<usize>() > 7_000_000, "{sent:?}");
+}
+
+#[test]
+fn a_missing_decoder_does_not_hide_that_the_folder_is_gone() {
+    let fixture = five();
+    let mut config = listed_only(&fixture);
+    config.problem = missing_decoder(&config.library.decoder);
+    let folder = fixture.path("shoot");
+    fs::create_dir(&folder).unwrap();
+    fixture.photo("shoot/a.jpg", RED);
+    let mut window = fixture.window_with(config);
+    window.app().open(folder.clone());
+    window.until("the photo", |app| app.selection.visible().len() == 1);
+    fs::rename(&folder, fixture.path("elsewhere")).unwrap();
+    window.until_text("Its drive may be disconnected");
+    window
+        .harness
+        .get_by_label_contains("“culler-decoder” is missing");
+}
+
+#[test]
+fn settings_that_cannot_be_saved_are_mentioned() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    let folder = fixture.cache.path().join("config");
+    fs::create_dir_all(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    window.app().settings.thumbnail_size = 222.0;
+    window.until_text("The settings could not be saved");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    window.app().settings.thumbnail_size = 223.0;
+    let start = Instant::now();
+    while window
+        .harness
+        .query_by_label_contains("The settings could not be saved")
+        .is_some()
+    {
+        assert!(start.elapsed() < LIMIT);
+        window.harness.step();
+        thread::sleep(Duration::from_millis(5));
+    }
 }

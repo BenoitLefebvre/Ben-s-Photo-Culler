@@ -1,7 +1,7 @@
 //! Which photos the grid shows, and in what order.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use culler_xmp::{Label, Rating};
 use unicode_normalization::UnicodeNormalization;
@@ -57,8 +57,9 @@ pub struct Filter {
     pub edited: Option<bool>,
 }
 
-/// The photos that pass `filter`, and those in `keep` whether they do or not,
-/// in `sort` order.
+/// The photos that pass `filter`, and those in `held` whether they do or not,
+/// in `sort` order. A held photo sorts as the earlier version of it given
+/// there, so that a new rating does not move it.
 ///
 /// Names compare naturally, ignoring case and, unless nothing else differs,
 /// accents. They break ties in ascending order.
@@ -67,11 +68,14 @@ pub fn visible(
     photos: &[Photo],
     filter: &Filter,
     sort: Sort,
-    keep: &HashSet<PhotoId>,
+    held: &HashMap<PhotoId, Photo>,
 ) -> Vec<PhotoId> {
     let mut shown: Vec<(NameKey, &Photo)> = photos
         .iter()
-        .filter(|photo| keep.contains(&photo.id) || filter.matches(photo))
+        .filter_map(|photo| {
+            let held = held.get(&photo.id);
+            held.or_else(|| filter.matches(photo).then_some(photo))
+        })
         .map(|photo| (name_key(photo), photo))
         .collect();
     shown.sort_unstable_by(|(a_name, a), (b_name, b)| {
@@ -239,7 +243,7 @@ pub(crate) mod tests {
 
     fn sorted(photos: &[Photo], key: SortKey, descending: bool) -> Vec<PhotoId> {
         let sort = Sort { key, descending };
-        visible(photos, &Filter::default(), sort, &HashSet::new())
+        visible(photos, &Filter::default(), sort, &HashMap::new())
     }
 
     fn filtered(photos: &[Photo], filter: Filter) -> Vec<PhotoId> {
@@ -247,7 +251,7 @@ pub(crate) mod tests {
             key: SortKey::Name,
             descending: false,
         };
-        visible(photos, &filter, sort, &HashSet::new())
+        visible(photos, &filter, sort, &HashMap::new())
     }
 
     fn by_rating(rating: RatingFilter) -> Filter {
@@ -403,19 +407,43 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn keep_retains_photos_that_no_longer_match_in_their_sorted_place() {
+    fn held_photos_stay_in_their_place_whatever_their_rating_is_now() {
         let photos = rated(&[
             Some(Rating::Stars(5)),
             Some(Rating::Rejected),
             Some(Rating::Stars(5)),
             None,
         ]);
-        let keep = HashSet::from([PhotoId(1)]);
+        let before = Photo {
+            xmp: XmpData::default(),
+            ..photos[1].clone()
+        };
+        let held = HashMap::from([(PhotoId(1), before)]);
         let filter = by_rating(RatingFilter::AtLeast(5));
         let sort = Sort {
             key: SortKey::Name,
             descending: false,
         };
-        assert_eq!(visible(&photos, &filter, sort, &keep), ids(&[0, 1, 2]));
+        assert_eq!(visible(&photos, &filter, sort, &held), ids(&[0, 1, 2]));
+
+        // Rejected sorts before unrated, but this one was unrated before.
+        let sort = Sort {
+            key: SortKey::Rating,
+            descending: false,
+        };
+        let all = Filter::default();
+        assert_eq!(visible(&photos, &all, sort, &held), ids(&[1, 3, 0, 2]));
+        let descending = Sort {
+            descending: true,
+            ..sort
+        };
+        assert_eq!(
+            visible(&photos, &all, descending, &HashMap::new()),
+            ids(&[0, 2, 3, 1])
+        );
+        assert_eq!(
+            visible(&photos, &all, descending, &held),
+            ids(&[0, 2, 1, 3])
+        );
     }
 }

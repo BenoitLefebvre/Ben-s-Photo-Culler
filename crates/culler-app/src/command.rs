@@ -1,7 +1,7 @@
 //! What the keys do.
 
 use culler_xmp::Label;
-use eframe::egui::{self, Event, Key, Modifiers};
+use eframe::egui::{self, Event, Key, Modifiers, Popup};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -75,21 +75,23 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
 }
 
 /// The commands of the keys pressed since the last frame. None while a text
-/// field is in use, and no moving around while another control is.
+/// field is in use or a menu or dialog is open. While another control has the
+/// focus, the keys that would operate it are left to it.
 pub fn pressed(ctx: &egui::Context) -> Vec<Command> {
-    if ctx.text_edit_focused() {
+    let has_dialog = ctx.memory(|memory| memory.top_modal_layer().is_some());
+    if ctx.text_edit_focused() || Popup::is_any_open(ctx) || has_dialog {
         return Vec::new();
     }
     let has_control = ctx.memory(|memory| memory.focused().is_some());
-    let has_popup = ctx.any_popup_open();
     ctx.input(|input| {
         let commands = input.events.iter().filter_map(command_of);
         commands
-            .filter(|command| match command {
-                Command::Move { .. } | Command::ToggleLoupe => !has_control && !has_popup,
-                // It closes the popup or leaves the control.
-                Command::Back => !has_control && !has_popup,
-                _ => true,
+            .filter(|command| {
+                let is_for_control = matches!(
+                    command,
+                    Command::Move { .. } | Command::ToggleLoupe | Command::Back
+                );
+                !(has_control && is_for_control)
             })
             .collect()
     })

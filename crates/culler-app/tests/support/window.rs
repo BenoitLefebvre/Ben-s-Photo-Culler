@@ -4,6 +4,7 @@
 use culler_app::app::{Config, CullerApp};
 use culler_app::settings::SettingsFile;
 use culler_app::tree::Root;
+use culler_app::unsaved::Unsaved;
 use eframe::egui::accesskit::Role;
 use eframe::egui::{self, Event, Key, Modifiers, Vec2, vec2};
 use egui_kittest::kittest::Queryable;
@@ -57,6 +58,8 @@ impl Fixture {
             }],
             volumes: Arc::new(Vec::new),
             problem: None,
+            pending_saves: Arc::new(|_| 0),
+            unsaved: Unsaved::open(self.cache.path().join("unsaved.txt")),
         }
     }
 
@@ -129,6 +132,30 @@ impl Window {
     pub fn cell<'a>(&'a self, text: &'a str) -> Node<'a> {
         self.harness
             .get_by_role_and_label(Role::ListBoxOption, text)
+    }
+
+    /// Clicks what `text` describes, long after the previous click.
+    #[track_caller]
+    pub fn click(&mut self, text: &str) {
+        self.harness.run_steps(30);
+        self.harness.get_by_label(text).click();
+        self.harness.run();
+    }
+
+    /// Clicks the cell of a photo.
+    #[track_caller]
+    pub fn click_cell(&mut self, text: &str, modifiers: Modifiers) {
+        self.harness.run_steps(30);
+        self.cell(text).click_modifiers(modifiers);
+        self.harness.run();
+    }
+
+    /// Clicks a star or the cross of the photo described by `cell`.
+    #[track_caller]
+    pub fn click_mark(&mut self, cell: &str, mark: &str) {
+        self.cell(cell).hover();
+        self.harness.run();
+        self.click(mark);
     }
 
     pub fn press(&mut self, key: Key) {

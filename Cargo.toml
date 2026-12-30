@@ -27,7 +27,7 @@ notify = "9"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-core-graphics = "0.3"
-objc2-foundation = "0.3"
+objc2-foundation = { version = "0.3", features = ["objc2-core-services"] }
 objc2-quartz-core = "0.3"
 pkg-config = "0.3"
 quick-xml = "0.43"

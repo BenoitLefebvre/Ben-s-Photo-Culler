@@ -15,4 +15,5 @@ mod textures;
 mod theme;
 pub mod tree;
 mod ui;
+pub mod unsaved;
 mod watch;

@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 
 use super::marks;
-use crate::app::{CullerApp, pending_saves};
+use crate::app::CullerApp;
 use crate::quit::Quit;
 use crate::settings::THUMBNAIL_SIZES;
 use crate::theme;
@@ -89,8 +89,9 @@ pub fn with_hint(fault: &str) -> String {
 pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     let mut lines = Vec::new();
     lines.extend(app.problem.clone());
+    lines.extend(app.settings_problem().map(str::to_owned));
     // Without photos, the fault is in the middle of the window.
-    if app.problem.is_none() && !app.library.photos().is_empty() {
+    if !app.library.photos().is_empty() {
         lines.extend(app.library.fault().map(with_hint));
     }
     let errors = app.library.errors();
@@ -100,6 +101,18 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     if errors.len() > SHOWN {
         lines.push(format!("And {} more.", count(errors.len() - SHOWN)));
     }
+    let lost = app.unsaved.lines();
+    if let Some(lost) = lost {
+        let ending = if lost.is_empty() { "." } else { ":" };
+        lines.push(format!(
+            "Some ratings were not saved when the app was closed last time{ending}"
+        ));
+        lines.extend(lost.iter().take(SHOWN).cloned());
+        if lost.len() > SHOWN {
+            lines.push(format!("And {} more.", count(lost.len() - SHOWN)));
+        }
+    }
+    let can_dismiss = has_errors || lost.is_some();
     if lines.is_empty() {
         return;
     }
@@ -107,20 +120,21 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
         ui.horizontal_top(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(16.0, 18.0), egui::Sense::hover());
             marks::warning(ui.painter(), rect.center(), 6.5, theme::TEXT);
-            let button = if has_errors { 80.0 } else { 0.0 };
+            let button = if can_dismiss { 80.0 } else { 0.0 };
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width() - button);
                 for line in lines {
                     ui.add(Label::new(line).wrap());
                 }
             });
-            if has_errors
+            if can_dismiss
                 && ui
                     .button("Dismiss")
                     .on_hover_text("These ratings and labels were not saved")
                     .clicked()
             {
                 app.library.dismiss_errors();
+                app.unsaved.dismiss();
             }
         });
     });
@@ -130,7 +144,7 @@ pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {
     if !app.quit.is_open() {
         return;
     }
-    let pending = pending_saves(&app.library);
+    let pending = (app.pending_saves)(&app.library);
     let failed = app.library.errors().len();
     let frame = Frame::popup(ui.style()).inner_margin(18);
     let modal = Modal::new(Id::unique("quit")).frame(frame);

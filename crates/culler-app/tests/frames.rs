@@ -135,6 +135,8 @@ fn made_up_photos() {
         .hover_at(rect.left_bottom() + vec2(60.0, -14.0));
     grid.harness.run_steps(60);
     save(&mut grid, "06-hovered-stars-2x");
+    grid.press(Key::O);
+    save(&mut grid, "12-original-look");
     grid.press(Key::Space);
     grid.until("the large image", all_loaded);
     save(&mut grid, "07-loupe");
@@ -153,6 +155,8 @@ fn made_up_photos() {
     small.app().filter.reject = RejectFilter::Hide;
     small.app().filter.labels.insert("Red".into());
     small.press(Key::Num5);
+    small.app().settings.folders_width = 420.0;
+    small.app().settings.details_width = 520.0;
     save(&mut small, "11-small-filtered-1x");
 
     let mut large = window(&fixture, (2560.0, 1400.0), 1.0);

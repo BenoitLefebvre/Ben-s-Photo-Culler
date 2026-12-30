@@ -16,13 +16,16 @@ pub struct Folders {
 mod macos;
 
 #[cfg(target_os = "macos")]
-pub use macos::{folders, prepare_window, tag_display_p3, volumes};
+pub use macos::{folders, name_app, prepare_window, tag_display_p3, volumes};
 
 #[cfg(not(target_os = "macos"))]
-pub use other::{folders, prepare_window, tag_display_p3, volumes};
+pub use other::{folders, name_app, prepare_window, tag_display_p3, volumes};
 
 #[cfg(not(target_os = "macos"))]
 mod other {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
     use super::Folders;
     use crate::tree::Root;
 
@@ -36,7 +39,9 @@ mod other {
         })
     }
 
-    pub fn prepare_window(_: &eframe::CreationContext<'_>) {}
+    pub fn name_app(_: &str) {}
+
+    pub fn prepare_window(_: &eframe::CreationContext<'_>, _: Arc<AtomicBool>) {}
 
     pub fn tag_display_p3(_: &eframe::Frame) {}
 
