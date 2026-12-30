@@ -50,6 +50,16 @@ impl UndoStack {
         self.done.push(edit.clone());
         Some(edit)
     }
+
+    /// Removes a photo from every edit, because its last change was not saved.
+    pub fn forget(&mut self, photo: PhotoId) {
+        for edits in [&mut self.done, &mut self.undone] {
+            for edit in &mut *edits {
+                edit.items.retain(|(id, ..)| *id != photo);
+            }
+            edits.retain(|edit| !edit.items.is_empty());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -109,5 +119,22 @@ mod tests {
         stack.undo();
         stack.push(Edit::default());
         assert_eq!(stack.redo(), Some(edit(&[1], 1)));
+    }
+
+    #[test]
+    fn a_forgotten_photo_is_in_no_edit() {
+        let mut stack = UndoStack::default();
+        stack.push(edit(&[1, 2], 1));
+        stack.push(edit(&[1], 2));
+        stack.push(edit(&[2, 1], 3));
+        stack.push(edit(&[1], 4));
+        stack.undo();
+        stack.undo();
+        stack.forget(PhotoId(1));
+        assert_eq!(stack.redo(), Some(edit(&[2], 3)));
+        assert_eq!(stack.redo(), None);
+        assert_eq!(stack.undo(), Some(edit(&[2], 3)));
+        assert_eq!(stack.undo(), Some(edit(&[2], 1)));
+        assert_eq!(stack.undo(), None);
     }
 }
