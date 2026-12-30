@@ -39,7 +39,10 @@ pub fn develop_preview(src: &PixelBuf, p: &Params, as_shot_kelvin: Option<f32>) 
             {
                 let mut c = develop.exposed(pixel);
                 if let Some(gains) = &gains {
-                    let gain = gains.at(x, root_luma(c));
+                    // Up to where the first channel is full: beyond that, the
+                    // others would catch up and the color would fade.
+                    let room = c[0].max(c[1]).max(c[2]).recip();
+                    let gain = gains.at(x, root_luma(c)).min(room);
                     c = c.map(|v| (v * gain).min(1.0));
                 }
                 for (out, v) in out.iter_mut().zip(develop.finished(c)) {
@@ -231,7 +234,8 @@ fn parametric(v: f32, p: &Parametric) -> f32 {
     })
 }
 
-/// A smooth curve through points that never overshoots them.
+/// A smooth curve through points that never overshoots them. With fewer than
+/// two points it is a straight line.
 struct PointCurve {
     /// Position, value and slope.
     knots: Vec<(f32, f32, f32)>,
@@ -245,6 +249,9 @@ impl PointCurve {
             .collect();
         points.sort_by(|a, b| a.0.total_cmp(&b.0));
         points.dedup_by_key(|p| p.0);
+        if points.len() < 2 {
+            points.clear();
+        }
         let slopes: Vec<f32> = points
             .windows(2)
             .map(|w| (w[1].1 - w[0].1) / (w[1].0 - w[0].0))
@@ -977,6 +984,31 @@ mod tests {
         let out = color([60, 60, 60], &p);
         assert!(out[0].abs_diff(60) <= 1 && out[1].abs_diff(60) <= 1);
         assert!(out[2].abs_diff(195) <= 1, "{out:?}");
+    }
+
+    #[test]
+    fn single_point_curve_is_a_straight_line() {
+        for curve in [vec![(90.0, 40.0)], vec![(90.0, 40.0), (90.0, 80.0)]] {
+            // Contrast, so that the settings as a whole are not skipped.
+            let contrast = set(|p| &mut p.contrast, 20.0);
+            let p = Params {
+                curve,
+                ..contrast.clone()
+            };
+            assert_eq!(develop(&ramp(), &p), develop(&ramp(), &contrast));
+        }
+    }
+
+    #[test]
+    fn shadows_keep_saturated_colors() {
+        let ratios = |c: [u8; 3]| [0, 1].map(|i| linear(c[i]) / linear(c[2]));
+        for source in [[60, 90, 255], [30, 40, 180]] {
+            let out = color(source, &set(|p| &mut p.shadows, 100.0));
+            assert!(out[2] >= source[2], "{out:?}");
+            for (was, is) in ratios(source).into_iter().zip(ratios(out)) {
+                assert!((is / was - 1.0).abs() < 0.08, "{source:?}: {out:?}");
+            }
+        }
     }
 
     #[test]

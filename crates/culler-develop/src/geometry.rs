@@ -131,26 +131,26 @@ fn turned_crop(src: &PixelBuf, frame: &Frame, (width, height): (u32, u32)) -> Pi
         frame.width / f64::from(width),
         frame.height / f64::from(height),
     );
-    let shrink = step_x.min(step_y).max(1.0);
-
     // Shrink the area around the crop first, with proper averaging, so that
-    // turning it is a plain interpolation.
+    // turning it is a plain interpolation. The steps only differ for crops so
+    // thin that their size rounds up to a pixel.
+    let (shrink_x, shrink_y) = (step_x.max(1.0), step_y.max(1.0));
     let (across_x, across_y) = (frame.width * frame.cos, frame.width * frame.sin);
     let (down_x, down_y) = (-frame.height * frame.sin, frame.height * frame.cos);
-    let margin = 3.0 * shrink;
-    let span = |start: f64, a: f64, b: f64, limit: u32| {
+    let span = |start: f64, a: f64, b: f64, shrink: f64, limit: u32| {
+        let margin = 3.0 * shrink;
         let low = start + a.min(0.0) + b.min(0.0) - margin;
         let high = start + a.max(0.0) + b.max(0.0) + margin;
         let limit = f64::from(limit);
         // The crop starts inside the image, so at least one pixel remains.
         (low.floor().max(0.0), high.ceil().min(limit))
     };
-    let (x0, x1) = span(frame.left, across_x, down_x, src.width);
-    let (y0, y1) = span(frame.top, across_y, down_y, src.height);
+    let (x0, x1) = span(frame.left, across_x, down_x, shrink_x, src.width);
+    let (y0, y1) = span(frame.top, across_y, down_y, shrink_y, src.height);
     let shrunk;
-    let (area, x0, y0, scale_x, scale_y) = if shrink > 1.0 {
-        let pixels = |length: f64| ((length / shrink).round() as u32).max(1);
-        let size = (pixels(x1 - x0), pixels(y1 - y0));
+    let (area, x0, y0, scale_x, scale_y) = if shrink_x > 1.0 || shrink_y > 1.0 {
+        let pixels = |length: f64, shrink: f64| ((length / shrink).round() as u32).max(1);
+        let size = (pixels(x1 - x0, shrink_x), pixels(y1 - y0, shrink_y));
         shrunk = resize(src, (x0, y0, x1 - x0, y1 - y0), size);
         let scale_x = f64::from(size.0) / (x1 - x0);
         let scale_y = f64::from(size.1) / (y1 - y0);
@@ -208,6 +208,10 @@ fn catmull_rom(t: f32) -> [f32; 4] {
 }
 
 /// Scales the `left, top, width, height` area of an image to `size`.
+///
+/// This averages the stored, sRGB encoded values. Averaging linear light would
+/// be more exact where fine light and dark detail alternates, but needs 16 bits
+/// per channel and is slower, for a difference that is hard to see in a photo.
 fn resize(src: &PixelBuf, area: (f64, f64, f64, f64), (width, height): (u32, u32)) -> PixelBuf {
     let view = ImageRef::new(src.width, src.height, &src.rgb, PixelType::U8x3)
         .expect("a PixelBuf holds width x height pixels");
@@ -398,11 +402,28 @@ mod tests {
                 }
                 QUARTERS[usize::from(u > 0.0) + 2 * usize::from(v > 0.0)]
             });
-            let g = crop_of((600, 400), centre, size, angle);
-            for max_edge in [None, Some(160)] {
+            let upright = crop_of((600, 400), centre, size, angle);
+            for (max_edge, orientation) in [
+                (None, 1),
+                (Some(160), 1),
+                (None, 6),
+                (Some(160), 6),
+                (None, 8),
+                (Some(160), 8),
+            ] {
+                let g = Geometry {
+                    orientation,
+                    ..upright
+                };
                 let out = apply_geometry(&src, &g, max_edge);
                 let scale = if max_edge.is_some() { 2 } else { 1 };
-                assert_eq!((out.width, out.height), (320 / scale, 200 / scale));
+                let (width, height) = (320 / scale, 200 / scale);
+                let expected = if orientation == 1 {
+                    (width, height)
+                } else {
+                    (height, width)
+                };
+                assert_eq!((out.width, out.height), expected);
                 for y in 0..out.height {
                     for x in 0..out.width {
                         let (cx, cy) = (out.width / 2, out.height / 2);
@@ -412,11 +433,17 @@ mod tests {
                         if near(x, cx) || near(y, cy) {
                             continue;
                         }
-                        let want = QUARTERS[usize::from(x > cx) + 2 * usize::from(y > cy)];
+                        // Which half of the drawn rectangle this shows.
+                        let (right, lower) = match orientation {
+                            6 => (y > cy, x < cx),
+                            8 => (y < cy, x > cx),
+                            _ => (x > cx, y > cy),
+                        };
+                        let want = QUARTERS[usize::from(right) + 2 * usize::from(lower)];
                         let got = at(&out, x, y);
                         assert!(
                             got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3),
-                            "{angle} {max_edge:?} at {x},{y}: {got:?}, not {want:?}"
+                            "{angle} {max_edge:?} {orientation} at {x},{y}: {got:?}, not {want:?}"
                         );
                     }
                 }
@@ -442,6 +469,17 @@ mod tests {
                 assert!((got - want).abs() <= 1.0, "{x},{y}: {got}, not {want}");
             }
         }
+    }
+
+    /// A crop reduced to a line is shrunk far more along it than across it.
+    #[test]
+    fn thin_angled_crop_averages_its_detail() {
+        let src = image(1000, 60, |x, _| [if x / 5 % 2 == 0 { 0 } else { 255 }; 3]);
+        let g = crop_of((1000, 60), (500.0, 30.0), (900.0, 4.0), 2.0);
+        let out = apply_geometry(&src, &g, Some(50));
+        assert_eq!((out.width, out.height), (50, 1));
+        let levels = reds(&out);
+        assert!(levels.iter().all(|v| v.abs_diff(128) < 45), "{levels:?}");
     }
 
     #[test]

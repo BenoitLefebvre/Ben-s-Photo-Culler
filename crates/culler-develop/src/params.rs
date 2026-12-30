@@ -70,11 +70,9 @@ impl Params {
         let custom_white = d
             .fields
             .get("WhiteBalance")
-            .is_some_and(|mode| mode != "As Shot");
-        let grayscale = d
-            .fields
-            .get("ConvertToGrayscale")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            .is_none_or(|mode| mode != "As Shot");
+        // How a color becomes a gray is not reproduced, only that it does.
+        let is_colorless = is_grayscale(d) || d.look_name.as_deref() == Some("Adobe Monochrome");
         let split = |name: &str, default| d.number(name).unwrap_or(default);
         let mut parametric = Parametric {
             shadows: number("ParametricShadows"),
@@ -100,7 +98,7 @@ impl Params {
             temperature: d.number("Temperature").filter(|_| custom_white),
             tint: d.number("Tint").filter(|_| custom_white),
             vibrance: number("Vibrance"),
-            saturation: if grayscale {
+            saturation: if is_colorless {
                 -100.0
             } else {
                 number("Saturation")
@@ -150,13 +148,20 @@ const HSL_COLORS: [&str; 8] = [
 ];
 
 /// Whether a point curve changes nothing. Curves are flat beyond their end
-/// points, so a straight one must reach both ends.
+/// points, so a straight one must reach both ends. A single point does not
+/// make a curve and counts as straight.
 pub(crate) fn is_straight(curve: &[(f32, f32)]) -> bool {
-    match curve {
-        [] => true,
-        [first, .., last] => first.0 <= 0.0 && last.0 >= 255.0 && curve.iter().all(|(x, y)| x == y),
-        [_] => false,
-    }
+    let (Some(first), Some(last)) = (curve.first(), curve.last()) else {
+        return true;
+    };
+    curve.iter().all(|point| point.0 == first.0)
+        || (first.0 <= 0.0 && last.0 >= 255.0 && curve.iter().all(|(x, y)| x == y))
+}
+
+fn is_grayscale(d: &Develop) -> bool {
+    d.fields
+        .get("ConvertToGrayscale")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
 }
 
 /// Settings from before 2012 mean something else and are not developed.
@@ -164,29 +169,49 @@ fn is_older_process(d: &Develop) -> bool {
     d.number("ProcessVersion").is_some_and(|v| v < 6.0)
 }
 
-/// Whether a photo with an older process version was edited, going by the
-/// settings of that time and their defaults for RAW files.
-fn has_older_edits(d: &Develop) -> bool {
-    const SETTINGS: [(&str, f32); 7] = [
-        ("Exposure", 0.0),
-        ("Shadows", 5.0),
-        ("Brightness", 50.0),
-        ("Contrast", 25.0),
-        ("HighlightRecovery", 0.0),
-        ("FillLight", 0.0),
-        ("Clarity", 0.0),
-    ];
-    let changed = |(name, default)| d.number(name).is_some_and(|v| v != 0.0 && v != default);
-    is_older_process(d) && (SETTINGS.into_iter().any(changed) || !Params::read(d).is_identity())
+/// Whether any setting that only older process versions use was changed. The
+/// defaults differ between RAW files and others.
+fn has_older_tone(d: &Develop) -> bool {
+    let is = |name: &str, value: f32| d.number(name).is_none_or(|v| v == value);
+    let plain = is("Brightness", 0.0) && is("Contrast", 0.0);
+    let raw = is("Brightness", 50.0) && is("Contrast", 25.0);
+    let shadows = is("Shadows", 5.0) || (plain && is("Shadows", 0.0));
+    let sliders = ["Exposure", "HighlightRecovery", "FillLight", "Clarity"];
+    !(plain || raw) || !shadows || sliders.iter().any(|name| !is(name, 0.0)) || has_older_curve(d)
 }
 
-/// Whether sharpening differs from what Lightroom does by default, which is
-/// 40 for RAW files and none for others.
+/// Whether the point curve of older process versions was changed.
+fn has_older_curve(d: &Develop) -> bool {
+    /// The default for RAW files.
+    const MEDIUM_CONTRAST: [(f32, f32); 6] = [
+        (0.0, 0.0),
+        (32.0, 22.0),
+        (64.0, 56.0),
+        (128.0, 128.0),
+        (192.0, 196.0),
+        (255.0, 255.0),
+    ];
+    let name = d.fields.get("ToneCurveName").map(String::as_str);
+    let is_default = match (name, d.curves.get("ToneCurve")) {
+        (Some("Medium Contrast" | "Linear"), _) | (None, None) => true,
+        (_, Some(points)) => is_straight(points) || points[..] == MEDIUM_CONTRAST,
+        (Some(_), None) => false,
+    };
+    let is_changed = |name| d.curves.get(name).is_some_and(|c| !is_straight(c));
+    !is_default
+        || ["ToneCurveRed", "ToneCurveGreen", "ToneCurveBlue"]
+            .into_iter()
+            .any(is_changed)
+}
+
+/// Whether sharpening differs from what Lightroom does by default: 40 for RAW
+/// files, 25 with older process versions, and none for other files.
 fn is_sharpened(d: &Develop) -> bool {
     let differs = |name, default| d.number(name).is_some_and(|v| v != default);
     let amount = d.number("Sharpness").unwrap_or(0.0);
+    let is_default = amount == 40.0 || (amount == 25.0 && is_older_process(d));
     amount != 0.0
-        && (amount != 40.0
+        && (!is_default
             || differs("SharpenRadius", 1.0)
             || differs("SharpenDetail", 25.0)
             || differs("SharpenEdgeMasking", 0.0))
@@ -198,8 +223,8 @@ pub enum Badge {
     None,
     /// The edits are shown approximately.
     Approx,
-    /// Whole edits are missing: masks, healing, a creative look, or anything
-    /// from an older process version.
+    /// Whole edits are missing: masks, healing, a creative look, a black and
+    /// white mix, or anything from an older process version.
     Partial,
 }
 
@@ -226,7 +251,14 @@ const MASKS: &str = "Masks";
 const HEALING: &str = "Healing";
 const CREATIVE_LOOK: &str = "Creative look";
 const LENS_CORRECTIONS: &str = "Lens corrections";
-const PARTIAL: [&str; 4] = [OLDER_PROCESS, MASKS, HEALING, CREATIVE_LOOK];
+const BLACK_AND_WHITE: &str = "Black and white";
+const PARTIAL: [&str; 5] = [
+    OLDER_PROCESS,
+    MASKS,
+    HEALING,
+    CREATIVE_LOOK,
+    BLACK_AND_WHITE,
+];
 
 /// Settings that hide an edit when they differ from their neutral value.
 /// Only edits a user makes on purpose belong here: Lightroom sharpens and
@@ -267,19 +299,6 @@ const NOT_SHOWN: &[(&str, &[(&str, f32)])] = &[
             ("BlueSaturation", 0.0),
         ],
     ),
-    (
-        "Black and white mix",
-        &[
-            ("GrayMixerRed", 0.0),
-            ("GrayMixerOrange", 0.0),
-            ("GrayMixerYellow", 0.0),
-            ("GrayMixerGreen", 0.0),
-            ("GrayMixerAqua", 0.0),
-            ("GrayMixerBlue", 0.0),
-            ("GrayMixerPurple", 0.0),
-            ("GrayMixerMagenta", 0.0),
-        ],
-    ),
     ("Noise reduction", &[("LuminanceSmoothing", 0.0)]),
     (
         "Perspective",
@@ -313,13 +332,13 @@ pub fn not_shown(d: &Develop) -> Vec<&'static str> {
     let creative_look = d
         .look_name
         .as_ref()
-        .is_some_and(|name| !DEFAULT_LOOKS.contains(&name.as_str()));
+        .is_some_and(|name| name != DEFAULT_LOOK);
     let differs = |&(name, neutral): &(&str, f32)| d.number(name).is_some_and(|v| v != neutral);
-    [
-        (OLDER_PROCESS, has_older_edits(d)),
+    let mut names: Vec<_> = [
         (MASKS, d.has_masks),
         (HEALING, d.has_healing),
         (CREATIVE_LOOK, creative_look),
+        (BLACK_AND_WHITE, is_grayscale(d)),
         ("Sharpening", is_sharpened(d)),
     ]
     .into_iter()
@@ -329,11 +348,23 @@ pub fn not_shown(d: &Develop) -> Vec<&'static str> {
             .map(|(name, settings)| (*name, settings.iter().any(differs))),
     )
     .filter_map(|(name, active)| active.then_some(name))
-    .collect()
+    .collect();
+
+    // Nothing but the crop of an older version is shown.
+    let is_edited = || {
+        names.iter().any(|&name| name != LENS_CORRECTIONS)
+            || has_older_tone(d)
+            || !Params::read(d).is_identity()
+    };
+    if is_older_process(d) && is_edited() {
+        names.insert(0, OLDER_PROCESS);
+    }
+    names
 }
 
-/// Adobe's default looks for color and for black and white photos.
-const DEFAULT_LOOKS: [&str; 2] = ["Adobe Color", "Adobe Monochrome"];
+/// The look Lightroom gives every photo. Previews resemble it.
+const DEFAULT_LOOK: &str = "Adobe Color";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +444,16 @@ mod tests {
             ..Params::default()
         };
         assert!(straight.is_identity());
+        // Not enough points to draw a line through.
+        for curve in [vec![(90.0, 40.0)], vec![(90.0, 40.0), (90.0, 80.0)]] {
+            let mut p = Params {
+                curve: curve.clone(),
+                ..Params::default()
+            };
+            assert!(p.is_identity());
+            p.channel_curves[1] = curve;
+            assert!(p.is_identity());
+        }
     }
 
     #[test]
@@ -460,12 +501,24 @@ mod tests {
         let p = Params::from_develop(&with("Temperature", "4000"));
         assert_eq!((p.temperature, p.tint), (None, None));
         assert!(p.is_identity());
+
+        // Without a mode, a temperature or tint can only have been chosen.
+        let custom = Params::from_develop(&develop(&[("Temperature", "6100")]));
+        assert_eq!((custom.temperature, custom.tint), (Some(6100.0), None));
+        let custom = Params::from_develop(&develop(&[("Tint", "-5")]));
+        assert_eq!((custom.temperature, custom.tint), (None, Some(-5.0)));
     }
 
     #[test]
-    fn black_and_white_is_shown_without_color() {
-        let p = Params::from_develop(&with("ConvertToGrayscale", "True"));
-        assert_eq!(p.saturation, -100.0);
+    fn black_and_white_has_no_color_and_a_partial_badge() {
+        let grayscale = with("ConvertToGrayscale", "True");
+        let mut look = defaults();
+        look.look_name = Some("Adobe Monochrome".into());
+        for (d, name) in [(grayscale, "Black and white"), (look, "Creative look")] {
+            assert_eq!(Params::from_develop(&d).saturation, -100.0, "{name}");
+            assert_eq!(badge(Some(&d)), Badge::Partial, "{name}");
+            assert!(not_shown(&d).contains(&name), "{name}");
+        }
     }
 
     #[test]
@@ -480,6 +533,79 @@ mod tests {
             assert_eq!(badge(Some(&d)), Badge::Partial);
         }
         assert!(!Params::from_develop(&with("Exposure2012", "1")).is_identity());
+    }
+
+    #[test]
+    fn active_settings_of_older_versions_are_partial() {
+        type Curve = &'static [(f32, f32)];
+        /// Fields, points of `ToneCurve`, and whether that is an edit.
+        type Case = (&'static [(&'static str, &'static str)], Curve, bool);
+        const MEDIUM: Curve = &[
+            (0.0, 0.0),
+            (32.0, 22.0),
+            (64.0, 56.0),
+            (128.0, 128.0),
+            (192.0, 196.0),
+            (255.0, 255.0),
+        ];
+        const STRAIGHT: Curve = &[(0.0, 0.0), (255.0, 255.0)];
+        const CUSTOM: Curve = &[(0.0, 0.0), (100.0, 140.0), (255.0, 255.0)];
+        const NONE: Curve = &[];
+        let cases: &[Case] = &[
+            (&[], NONE, false),
+            (&[("Brightness", "+50"), ("Contrast", "+25")], NONE, false),
+            (&[("Brightness", "0"), ("Contrast", "0")], NONE, false),
+            (&[("Brightness", "0"), ("Contrast", "+25")], NONE, true),
+            (&[("Brightness", "+50"), ("Contrast", "0")], NONE, true),
+            (&[("Brightness", "+70"), ("Contrast", "+25")], NONE, true),
+            (&[("Brightness", "+50"), ("Shadows", "5")], NONE, false),
+            (&[("Brightness", "0"), ("Shadows", "0")], NONE, false),
+            (&[("Brightness", "+50"), ("Shadows", "0")], NONE, true),
+            (&[("Shadows", "20")], NONE, true),
+            (&[("ToneCurveName", "Medium Contrast")], MEDIUM, false),
+            (&[("ToneCurveName", "Linear")], STRAIGHT, false),
+            (&[("ToneCurveName", "Medium Contrast")], NONE, false),
+            (&[("ToneCurveName", "Custom")], MEDIUM, false),
+            (&[("ToneCurveName", "Custom")], CUSTOM, true),
+            (&[("ToneCurveName", "Strong Contrast")], NONE, true),
+            (&[], MEDIUM, false),
+            (&[], CUSTOM, true),
+            (&[("PostCropVignetteAmount", "-30")], NONE, true),
+            (&[("SplitToningShadowSaturation", "20")], NONE, true),
+            (&[("Sharpness", "25")], NONE, false),
+            (&[("Sharpness", "80")], NONE, true),
+            (&[("Exposure", "+0.50")], NONE, true),
+            (&[("FillLight", "10")], NONE, true),
+            (&[("HighlightRecovery", "10")], NONE, true),
+            (&[("Clarity", "10")], NONE, true),
+            (&[("Vibrance", "+10")], NONE, true),
+            (&[("ConvertToGrayscale", "True")], NONE, true),
+            (&[("WhiteBalance", "Custom")], NONE, true),
+            (&[("CropLeft", "0.1"), ("HasCrop", "True")], NONE, false),
+            (&[("VignetteAmount", "30")], NONE, false),
+        ];
+        for version in ["5.0", "5.7"] {
+            for (fields, curve, active) in cases {
+                let mut d = with("ProcessVersion", version);
+                for (name, value) in *fields {
+                    d.fields.insert(name.to_string(), value.to_string());
+                }
+                if !curve.is_empty() {
+                    d.curves.insert("ToneCurve".into(), curve.to_vec());
+                }
+                let case = format!("{version} {fields:?} {curve:?}");
+                let expected = if *active { Badge::Partial } else { Badge::None };
+                assert_eq!(badge(Some(&d)), expected, "{case}");
+                let listed = not_shown(&d).contains(&"Older process version");
+                assert_eq!(listed, *active, "{case}");
+                assert!(Params::from_develop(&d).is_identity(), "{case}");
+            }
+        }
+        let mut channel = with("ProcessVersion", "5.7");
+        channel
+            .curves
+            .insert("ToneCurveRed".into(), CUSTOM.to_vec());
+        assert_eq!(badge(Some(&channel)), Badge::Partial);
     }
 
     #[test]
@@ -566,7 +692,6 @@ mod tests {
             ("PerspectiveUpright", "1", "Perspective"),
             ("PerspectiveScale", "95", "Perspective"),
             ("RedHue", "5", "Calibration"),
-            ("GrayMixerRed", "-8", "Black and white mix"),
             ("HDREditMode", "1", "HDR"),
             ("IncrementalTemperature", "+8", "White balance"),
         ] {
