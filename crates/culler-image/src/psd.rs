@@ -1,8 +1,8 @@
 //! Photoshop files: the flattened image that Photoshop stores after the layers.
 
-use crate::ImageError;
-use crate::PixelBuf;
 use crate::color::{self, Converter, Finisher, Rows, Source};
+use crate::decode::{self, Budget, Stop};
+use crate::{ImageError, PixelBuf, embedded};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
@@ -26,16 +26,21 @@ pub(crate) struct PsdFile {
 const GRAY: u16 = 1;
 const RGB: u16 = 3;
 const CMYK: u16 = 4;
-/// Profiles, EXIF and XMP are far smaller.
-const MAX_RESOURCES: u64 = 256 << 20;
+/// More than Photoshop writes. Damaged files can have millions.
+const MAX_RESOURCES: usize = 10_000;
 
 /// Where the rows of the wanted channels are, one channel after another.
 struct Layout {
     channels: usize,
     row_len: usize,
-    is_packed: bool,
-    /// The start of each row, and the end of the last.
-    offsets: Vec<u64>,
+    rows: RowPlaces,
+}
+
+enum RowPlaces {
+    /// All of the same length, from here on.
+    Even(u64),
+    /// PackBits: the start of each row, and the end of the last.
+    Packed(Vec<u64>),
 }
 
 fn cut_short() -> ImageError {
@@ -80,6 +85,12 @@ impl PsdFile {
             image_at: 0,
             file,
         };
+        let max_side = if is_large { 300_000 } else { 30_000 };
+        if psd.width.max(psd.height) > max_side || psd.channels > 56 {
+            return Err(ImageError::Corrupt(
+                "the Photoshop file is larger than Photoshop allows".into(),
+            ));
+        }
         // Damage after this point leaves the size known, for the metadata.
         let _ = psd.read_resources(resources);
         let layers_at = after(resources)?;
@@ -90,33 +101,28 @@ impl PsdFile {
         Ok(psd)
     }
 
-    fn read_resources(&mut self, (at, len): (u64, u64)) -> Option<()> {
-        if len > MAX_RESOURCES {
-            return None;
-        }
-        let bytes = read_at(&self.file, at, len as usize).ok()?;
-        let mut rest = bytes.as_slice();
-        let mut take = |len: usize| -> Option<&[u8]> {
-            let (taken, after) = rest.split_at_checked(len)?;
-            rest = after;
-            Some(taken)
-        };
-        loop {
-            take(4)?;
-            let id = number(take(2)?);
-            // The name and the data are both padded to an even length.
-            let name_len = take(1)?[0];
-            take(usize::from(name_len) | 1)?;
-            let len = number(take(4)?) as usize;
-            let data = take(len)?;
+    fn read_resources(&mut self, (mut at, len): (u64, u64)) -> Option<()> {
+        let end = at.checked_add(len)?;
+        for _ in 0..MAX_RESOURCES {
+            if at >= end {
+                break;
+            }
+            // A mark, the kind, and a name padded to an even length.
+            let start = read_at(&self.file, at, 7).ok()?;
+            let id = number(&start[4..6]);
+            at += 7 + u64::from(start[6] | 1);
+            let len = number(&read_at(&self.file, at, 4).ok()?);
+            at += 4;
+            let data = || embedded::read_block(&self.file, at, len);
             match id {
-                1039 => self.icc = Some(data.to_vec()),
-                1058 => self.exif = Some(data.to_vec()),
-                1060 => self.xmp = Some(data.to_vec()),
+                1039 => self.icc = data(),
+                1058 => self.exif = data(),
+                1060 => self.xmp = data(),
                 _ => {}
             }
-            take(len % 2)?;
+            at += len.next_multiple_of(2);
         }
+        Some(())
     }
 
     fn layout(&self) -> Result<Layout, ImageError> {
@@ -138,35 +144,60 @@ impl PsdFile {
         let rows = self.height as usize * channels;
         let compression = number(&read_at(&self.file, self.image_at, 2)?);
         let start = self.image_at + 2;
-        let mut offsets = Vec::new();
-        match compression {
-            0 => offsets.extend((0..=rows as u64).map(|row| start + row * row_len as u64)),
+        let (places, end) = match compression {
+            0 => {
+                let end = start + rows as u64 * row_len as u64;
+                (RowPlaces::Even(start), end)
+            }
             1 => {
                 // One length for each row of every channel, all before the rows.
                 let size = if self.is_large { 4 } else { 2 };
-                let all = usize::from(self.channels) * self.height as usize * size;
-                let table = read_at(&self.file, start, all)?;
-                let mut at = start + all as u64;
-                offsets.push(at);
-                for len in table.chunks_exact(size).take(rows) {
-                    at += number(len);
-                    offsets.push(at);
+                let table = read_at(&self.file, start, rows * size)?;
+                let all = u64::from(self.channels) * u64::from(self.height) * size as u64;
+                let mut at = start + all;
+                let mut places = Vec::with_capacity(rows + 1);
+                places.push(at);
+                for len in table.chunks_exact(size).map(number) {
+                    // Compression can make a row longer, but not by much.
+                    if len > 2 * row_len as u64 + 128 {
+                        return Err(ImageError::Corrupt("a row is too long".into()));
+                    }
+                    at += len;
+                    places.push(at);
                 }
+                (RowPlaces::Packed(places), at)
             }
             other => return unsupported(format!("Photoshop compression {other}")),
+        };
+        if end > self.file.metadata()?.len() {
+            return Err(cut_short());
         }
         Ok(Layout {
             channels,
             row_len,
-            is_packed: compression == 1,
-            offsets,
+            rows: places,
         })
+    }
+
+    /// What decoding takes at most, in bytes.
+    fn memory(&self, layout: &Layout, by: u32) -> u64 {
+        let row_places = match &layout.rows {
+            RowPlaces::Even(_) => 0,
+            RowPlaces::Packed(places) => size_of_val(places.as_slice()),
+        };
+        let rows = color::strip_rows(by).min(self.height) as usize;
+        // For each pixel of a strip: every channel in 16 bits, one of them as
+        // stored, RGB in 16 bits, and what `Finisher` holds.
+        let packed_row = 2 * layout.row_len + 128;
+        let row = self.width as usize * (layout.channels * 2 + 6 + 15) + packed_row;
+        decode::result_bytes((self.width, self.height), by) + (row_places + rows * row) as u64
     }
 
     /// The flattened image in Display P3, `by` times smaller. Reads a few rows
     /// at a time, so it needs little more memory than the result.
-    pub(crate) fn decode(&self, by: u32) -> Result<PixelBuf, ImageError> {
+    pub(crate) fn decode(&self, by: u32, budget: &Budget) -> Result<PixelBuf, Stop> {
         let layout = self.layout()?;
+        budget.check(self.memory(&layout, by))?;
         let source = self.icc.clone().map_or(Source::Srgb, Source::Icc);
         let converter = Converter::new(&source);
         let mut finisher = Finisher::new(&converter, by);
@@ -198,13 +229,17 @@ impl PsdFile {
         let mut unpacked = Vec::new();
         for channel in 0..layout.channels {
             let first = channel * self.height as usize + top;
-            let offsets = &layout.offsets[first..=first + count];
-            let len = offsets[count] - offsets[0];
-            let bytes = read_at(&self.file, offsets[0], len as usize)?;
-            for row in offsets.windows(2) {
-                let [from, to] = [row[0], row[1]].map(|at| (at - offsets[0]) as usize);
+            let place = |row: usize| match &layout.rows {
+                RowPlaces::Even(start) => start + (row * layout.row_len) as u64,
+                RowPlaces::Packed(places) => places[row],
+            };
+            let start = place(first);
+            let len = place(first + count) - start;
+            let bytes = read_at(&self.file, start, len as usize)?;
+            for row in first..first + count {
+                let [from, to] = [row, row + 1].map(|row| (place(row) - start) as usize);
                 let mut row = &bytes[from..to];
-                if layout.is_packed {
+                if matches!(layout.rows, RowPlaces::Packed(_)) {
                     unpack(row, layout.row_len, &mut unpacked)?;
                     row = &unpacked;
                 }

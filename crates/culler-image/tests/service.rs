@@ -132,9 +132,11 @@ impl TiffWriter {
         at
     }
 
-    /// Adds a directory and gives its place. Tags must be in order.
+    /// Adds a directory and gives its place. Tags must be in order. Those
+    /// without a value are left out.
     fn directory(&mut self, entries: &[(u16, Value)]) -> u32 {
-        let mut directory = (entries.len() as u16).to_le_bytes().to_vec();
+        let mut directory = vec![0; 2];
+        let mut written = 0u16;
         for (tag, value) in entries {
             let (kind, size, mut bytes): (u16, usize, Vec<u8>) = match value {
                 Value::Bytes(v) => (1, 1, v.to_vec()),
@@ -146,6 +148,10 @@ impl TiffWriter {
                     (5, 8, numbers.flat_map(u32::to_le_bytes).collect())
                 }
             };
+            if bytes.is_empty() {
+                continue;
+            }
+            written += 1;
             let count = (bytes.len() / size) as u32;
             if bytes.len() > 4 {
                 bytes = self.data(&bytes).to_le_bytes().to_vec();
@@ -156,6 +162,7 @@ impl TiffWriter {
             directory.extend(count.to_le_bytes());
             directory.extend(bytes);
         }
+        directory[..2].copy_from_slice(&written.to_le_bytes());
         directory.extend([0; 4]);
         self.data(&directory)
     }
@@ -209,13 +216,35 @@ fn unreadable_raw(preview: Option<&RgbImage>) -> Vec<u8> {
     tiff.finish(first)
 }
 
-/// A DNG file of even gray without a preview. `scale` is how much wider and
-/// taller than stored its pixels are.
-fn gray_dng(width: u32, height: u32, scale: [(u32, u32); 2]) -> Vec<u8> {
+/// Where the pixels start in files from `dng_start`.
+const SENSOR_AT: u32 = 1 << 16;
+
+/// A DNG file up to its pixels, which have 16 bits. `scale` is how much wider
+/// and taller than stored they are.
+fn dng_start(
+    width: u32,
+    height: u32,
+    scale: [(u32, u32); 2],
+    preview: Option<&RgbImage>,
+) -> Vec<u8> {
     let mut tiff = TiffWriter::new();
-    let gray = 8000u16.to_le_bytes();
-    let sensor = gray.repeat((width * height) as usize);
-    let at = tiff.data(&sensor);
+    let mut inside = Vec::new();
+    if let Some(preview) = preview {
+        let jpeg = encoded(preview, ImageFormat::Jpeg);
+        let at = tiff.data(&jpeg);
+        inside.push(tiff.directory(&[
+            (254, Value::Longs(&[1])),
+            (256, Value::Longs(&[preview.width()])),
+            (257, Value::Longs(&[preview.height()])),
+            (258, Value::Shorts(&[8, 8, 8])),
+            (259, Value::Shorts(&[7])),
+            (262, Value::Shorts(&[6])),
+            (273, Value::Longs(&[at])),
+            (277, Value::Shorts(&[3])),
+            (278, Value::Longs(&[preview.height()])),
+            (279, Value::Longs(&[jpeg.len() as u32])),
+        ]));
+    }
     let first = tiff.directory(&[
         (254, Value::Longs(&[0])),
         (256, Value::Longs(&[width])),
@@ -225,11 +254,12 @@ fn gray_dng(width: u32, height: u32, scale: [(u32, u32); 2]) -> Vec<u8> {
         (262, Value::Shorts(&[32803])),
         (271, Value::Text("Foo Cameras")),
         (272, Value::Text("X-1")),
-        (273, Value::Longs(&[at])),
+        (273, Value::Longs(&[SENSOR_AT])),
         (274, Value::Shorts(&[1])),
         (277, Value::Shorts(&[1])),
         (278, Value::Longs(&[height])),
-        (279, Value::Longs(&[sensor.len() as u32])),
+        (279, Value::Longs(&[width * height * 2])),
+        (330, Value::Longs(&inside)),
         (33421, Value::Shorts(&[2, 2])),
         (33422, Value::Bytes(&[0, 1, 1, 2])),
         (50706, Value::Bytes(&[1, 4, 0, 0])),
@@ -237,7 +267,120 @@ fn gray_dng(width: u32, height: u32, scale: [(u32, u32); 2]) -> Vec<u8> {
         (50717, Value::Longs(&[65535])),
         (50718, Value::Ratios(&scale)),
     ]);
-    tiff.finish(first)
+    let mut bytes = tiff.finish(first);
+    assert!(bytes.len() <= SENSOR_AT as usize);
+    bytes.resize(SENSOR_AT as usize, 0);
+    bytes
+}
+
+/// A DNG file of even gray without a preview.
+fn gray_dng(width: u32, height: u32, scale: [(u32, u32); 2]) -> Vec<u8> {
+    let mut bytes = dng_start(width, height, scale, None);
+    let gray = 8000u16.to_le_bytes();
+    bytes.extend(gray.repeat((width * height) as usize));
+    bytes
+}
+
+fn crc(bytes: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = crc >> 1 ^ if crc & 1 == 1 { 0xEDB8_8320 } else { 0 };
+        }
+    }
+    !crc
+}
+
+/// Adds a chunk to a PNG, before its pixels.
+fn with_png_chunk(png: &[u8], kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    const HEADER_END: usize = 33;
+    let mut out = png[..HEADER_END].to_vec();
+    out.extend((data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend(kind);
+    out.extend(data);
+    let crc = crc(&out[start..]);
+    out.extend(crc.to_be_bytes());
+    out.extend(&png[HEADER_END..]);
+    out
+}
+
+/// Packs codes of any number of bits, lowest bit first.
+#[derive(Default)]
+struct BitWriter {
+    out: Vec<u8>,
+    waiting: u64,
+    count: u32,
+}
+
+impl BitWriter {
+    fn put(&mut self, value: u32, bits: u32) {
+        self.waiting |= u64::from(value) << self.count;
+        self.count += bits;
+        while self.count >= 8 {
+            self.out.push(self.waiting as u8);
+            self.waiting >>= 8;
+            self.count -= 8;
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.put(0, 7);
+        self.out
+    }
+}
+
+/// `1 + 258 * runs` zeros, compressed as in PNG.
+fn compressed_zeros(runs: u32) -> Vec<u8> {
+    let mut bits = BitWriter::default();
+    bits.put(0b011, 3); // the last block, with the standard codes
+    bits.put(0b0000_1100, 8); // a zero
+    for _ in 0..runs {
+        bits.put(0b1010_0011, 8); // 258 more
+        bits.put(0, 5); // of the byte before
+    }
+    bits.put(0, 7);
+    let mut out = vec![0x78, 0x01];
+    out.extend(bits.finish());
+    let sum = (1 + 258 * runs) % 65521;
+    out.extend((sum << 16 | 1).to_be_bytes());
+    out
+}
+
+/// A GIF with a tiny screen and one evenly colored frame of any size.
+fn gif_with_frame(width: u16, height: u16) -> Vec<u8> {
+    let mut out = b"GIF89a".to_vec();
+    out.extend([16, 0, 16, 0, 0x80, 0, 0]);
+    out.extend([200, 30, 30, 0, 0, 0]);
+    out.extend([0x2C, 0, 0, 0, 0]);
+    out.extend(width.to_le_bytes());
+    out.extend(height.to_le_bytes());
+    out.extend([0, 2]);
+    let mut bits = BitWriter::default();
+    let mut left = u32::from(width) * u32::from(height);
+    bits.put(4, 3); // empty the table
+    loop {
+        bits.put(0, 3); // one pixel
+        left -= 1;
+        // Each code stands for one pixel more than the one before.
+        for code in 6..4095u32 {
+            if left > 0 {
+                bits.put(code, u32::BITS - code.leading_zeros());
+                left = left.saturating_sub(code - 4);
+            }
+        }
+        if left == 0 {
+            break;
+        }
+        bits.put(4, 12); // the table is full
+    }
+    for block in bits.finish().chunks(255) {
+        out.push(block.len() as u8);
+        out.extend(block);
+    }
+    out.extend([0, 0x3B]);
+    out
 }
 
 /// The start of a PNG with 16-bit RGB or RGBA pixels, which are missing.
@@ -252,14 +395,8 @@ fn png_header(width: u32, height: u32, has_alpha: bool) -> Vec<u8> {
     let mut bytes = out.into_inner();
     bytes[16..20].copy_from_slice(&width.to_be_bytes());
     bytes[20..24].copy_from_slice(&height.to_be_bytes());
-    let mut crc = u32::MAX;
-    for &byte in &bytes[12..29] {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = crc >> 1 ^ if crc & 1 == 1 { 0xEDB8_8320 } else { 0 };
-        }
-    }
-    bytes[29..33].copy_from_slice(&(!crc).to_be_bytes());
+    let crc = crc(&bytes[12..29]);
+    bytes[29..33].copy_from_slice(&crc.to_be_bytes());
     bytes
 }
 
@@ -586,6 +723,287 @@ fn damaged_and_foreign_files_never_stop_the_service() {
     assert_eq!(pids(f.dir.path()).len(), 1, "the helper was restarted");
 }
 
+/// A request as the helper gets it, without permission for large images.
+/// `code` is 0 for a preview, 1 for a full image and 2 for metadata.
+fn request(path: &Path, code: u8, min_edge: u32) -> Vec<u8> {
+    let path = path.to_str().unwrap();
+    let mut request = (path.len() as u32 + 14).to_le_bytes().to_vec();
+    request.extend(1u64.to_le_bytes());
+    request.push(code);
+    request.extend(min_edge.to_le_bytes());
+    request.push(0);
+    request.extend(path.as_bytes());
+    request
+}
+
+/// The most memory, in MB, that a helper of its own takes for one request.
+#[cfg(target_os = "macos")]
+fn peak(f: &Fixture, path: &Path, code: u8) -> u64 {
+    let input = f.write("request", request(path, code, 512));
+    let output = Command::new("/usr/bin/time")
+        .args(["-l", HELPER])
+        .stdin(std::fs::File::open(input).unwrap())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stderr);
+    let line = text.lines().find(|l| l.contains("peak memory footprint"));
+    let bytes = line.unwrap().split_whitespace().next().unwrap();
+    bytes.parse::<u64>().unwrap() / 1_000_000
+}
+
+/// Checks that neither a preview nor metadata takes much without permission.
+#[cfg(target_os = "macos")]
+#[track_caller]
+fn assert_modest(f: &Fixture, path: &Path) {
+    let peaks = [0, 2].map(|code| peak(f, path, code));
+    println!("preview {} MB, metadata {} MB", peaks[0], peaks[1]);
+    assert!(peaks.iter().all(|&mb| mb < 400), "{peaks:?} MB");
+}
+
+/// 42 bytes that promise 400 million rows.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_tiny_psd_of_many_rows_takes_little_memory() {
+    let f = Fixture::new();
+    let mut psd = b"8BPS\0\x01\0\0\0\0\0\0\0\x03".to_vec();
+    psd.extend(400_000_000u32.to_be_bytes());
+    psd.extend(1u32.to_be_bytes());
+    psd.extend([0, 8, 0, 3]);
+    psd.extend([0; 16]);
+    assert_eq!(psd.len(), 42);
+    let path = f.write("a.psd", psd);
+    assert_modest(&f, &path);
+    assert!(f.pool.image(&path, FULL).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_huge_color_profile_is_ignored() {
+    let f = Fixture::new();
+    let mut profile = b"p\0\0".to_vec();
+    profile.extend(compressed_zeros(4_000_000));
+    let png = encoded(&red_blue(16, 16), ImageFormat::Png);
+    let path = f.write("a.png", with_png_chunk(&png, b"iCCP", &profile));
+    assert_modest(&f, &path);
+    let decoded = f.pool.image(&path, FULL).unwrap();
+    assert_red_blue("a.png", &decoded, (16, 16));
+}
+
+/// A file of the given length that takes little space on disk.
+fn sparse(f: &Fixture, name: &str, start: &[u8], len: u64) -> PathBuf {
+    let path = f.write(name, start);
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_len(len).unwrap();
+    path
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn one_large_jpeg_named_by_many_directories_is_read_once() {
+    const LEN: u32 = 100_000_000;
+    let f = Fixture::new();
+    let mut tiff = TiffWriter::new();
+    let at = 1 << 16;
+    // The lengths differ, so that the entries do too.
+    let mut directories: Vec<_> = (0..29)
+        .map(|i| tiff.directory(&[(513, Value::Longs(&[at])), (514, Value::Longs(&[LEN - i]))]))
+        .collect();
+    let more = directories.split_off(15);
+    directories.push(tiff.directory(&[(330, Value::Longs(&more))]));
+    let first = tiff.directory(&[
+        (271, Value::Text("Foo Cameras")),
+        (330, Value::Longs(&directories)),
+    ]);
+    let mut bytes = tiff.finish(first);
+    bytes.resize(at as usize, 0);
+    bytes.extend(encoded(&red_blue(900, 600), ImageFormat::Jpeg));
+    let path = sparse(&f, "a.nef", &bytes, u64::from(at + LEN));
+    assert_modest(&f, &path);
+    let decoded = f.pool.image(&path, Want::Preview { min_edge: 512 });
+    assert_red_blue("a.nef", &decoded.unwrap(), (900, 600));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_gif_frame_larger_than_its_screen_counts() {
+    let f = Fixture::new();
+    let gif = gif_with_frame(16_000, 16_000);
+    assert!(gif.len() < 500_000);
+    let path = f.write("a.gif", gif);
+    assert_modest(&f, &path);
+    // The same kind of file at a harmless size, to know that it is valid.
+    let decoded = f.decode("b.gif", gif_with_frame(1600, 1600), FULL);
+    assert_eq!(decoded.full_size, (16, 16));
+    assert_near(pixel(&decoded.pixels, 9, 9), [184, 50, 42], 8);
+}
+
+/// The length counts before the file is read.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_huge_jpeg_file_takes_little_memory() {
+    let f = Fixture::new();
+    let jpeg = encoded(&red_blue(64, 40), ImageFormat::Jpeg);
+    let path = sparse(&f, "a.jpg", &jpeg, 2_000_000_000);
+    assert_modest(&f, &path);
+}
+
+/// Many programs put the directory of a TIFF after its pixels.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_large_tiff_takes_little_memory_until_permitted() {
+    let f = Fixture::new();
+    let (width, height) = (15_000, 15_000);
+    let len = width * height * 3;
+    let mut tiff = TiffWriter::new();
+    let first = tiff.directory(&[
+        (256, Value::Longs(&[width])),
+        (257, Value::Longs(&[height])),
+        (258, Value::Shorts(&[8, 8, 8])),
+        (259, Value::Shorts(&[1])),
+        (262, Value::Shorts(&[2])),
+        (271, Value::Text("Foo")),
+        (273, Value::Longs(&[8])),
+        (277, Value::Shorts(&[3])),
+        (278, Value::Longs(&[height])),
+        (279, Value::Longs(&[len])),
+    ]);
+    // The bits per sample come just before the directory.
+    let mut end = tiff.finish(first).split_off(8);
+    let entry = end.windows(4).position(|w| w == [2, 1, 3, 0]).unwrap();
+    end[entry + 8..entry + 12].copy_from_slice(&(8 + len).to_le_bytes());
+    let mut header = b"II*\0".to_vec();
+    header.extend((first + len).to_le_bytes());
+    let path = sparse(&f, "a.tif", &header, u64::from(8 + len));
+    let mut file = std::fs::File::options().append(true).open(&path).unwrap();
+    std::io::Write::write_all(&mut file, &end).unwrap();
+    assert_modest(&f, &path);
+    let metadata = f.pool.metadata(&path).unwrap();
+    assert_eq!(metadata.dimensions, (width, height));
+    assert_eq!(metadata.camera, "Foo");
+}
+
+/// EXIF is copied out of TIFF files above a certain size.
+#[test]
+fn exif_is_read_from_large_tiff_files() {
+    let f = Fixture::new();
+    let image = red_blue(700, 700);
+    let mut tiff = TiffWriter::new();
+    let pixels = tiff.data(&image);
+    let exif = tiff.directory(&[
+        (0x8827, Value::Shorts(&[400])),
+        (0x9003, Value::Text("2024:02:03 04:05:06")),
+    ]);
+    let first = tiff.directory(&[
+        (256, Value::Longs(&[700])),
+        (257, Value::Longs(&[700])),
+        (258, Value::Shorts(&[8, 8, 8])),
+        (259, Value::Shorts(&[1])),
+        (262, Value::Shorts(&[2])),
+        (272, Value::Text("Foo X-1")),
+        (273, Value::Longs(&[pixels])),
+        (274, Value::Shorts(&[6])),
+        (277, Value::Shorts(&[3])),
+        (278, Value::Longs(&[700])),
+        (279, Value::Longs(&[700 * 700 * 3])),
+        (0x8769, Value::Longs(&[exif])),
+    ]);
+    let decoded = f.decode("a.tif", tiff.finish(first), FULL);
+    assert_eq!(decoded.orientation, 6);
+    assert_red_blue("a.tif", &decoded, (700, 700));
+    let metadata = f.pool.metadata(&f.dir.path().join("a.tif")).unwrap();
+    assert_eq!(metadata.captured, Some(CAPTURED));
+    assert_eq!(metadata.camera, "Foo X-1");
+    assert_eq!(metadata.iso, Some(400.0));
+}
+
+/// A color profile and XMP come out of every format that can hold them.
+#[test]
+fn embedded_blocks_are_found_in_png_webp_and_tiff() {
+    let f = Fixture::new();
+    // Red and blue change places, which nothing else would do.
+    let mut profile = moxcms::ColorProfile::new_srgb();
+    std::mem::swap(&mut profile.red_colorant, &mut profile.blue_colorant);
+    let icc = profile.encode().unwrap();
+    let image = red_blue(64, 40);
+    let xmp = b"<x:xmpmeta/>";
+    let raw = |encoder: &mut dyn FnMut(&mut Vec<u8>)| {
+        let mut out = Vec::new();
+        encoder(&mut out);
+        out
+    };
+    let png = raw(&mut |out| {
+        let mut encoder = image::codecs::png::PngEncoder::new(out);
+        encoder.set_icc_profile(icc.clone()).unwrap();
+        encoder
+            .write_image(&image, 64, 40, ExtendedColorType::Rgb8)
+            .unwrap();
+    });
+    let mut text = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
+    text.extend(xmp);
+    let png = with_png_chunk(&png, b"iTXt", &text);
+
+    let mut webp = raw(&mut |out| {
+        let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(out);
+        encoder.set_icc_profile(icc.clone()).unwrap();
+        encoder
+            .write_image(&image, 64, 40, ExtendedColorType::Rgb8)
+            .unwrap();
+    });
+    webp.extend(b"XMP ");
+    webp.extend((xmp.len() as u32).to_le_bytes());
+    webp.extend(xmp);
+    let len = webp.len() as u32 - 8;
+    webp[4..8].copy_from_slice(&len.to_le_bytes());
+
+    let mut tiff = TiffWriter::new();
+    let pixels = tiff.data(&image);
+    let first = tiff.directory(&[
+        (256, Value::Longs(&[64])),
+        (257, Value::Longs(&[40])),
+        (258, Value::Shorts(&[8, 8, 8])),
+        (259, Value::Shorts(&[1])),
+        (262, Value::Shorts(&[2])),
+        (273, Value::Longs(&[pixels])),
+        (277, Value::Shorts(&[3])),
+        (278, Value::Longs(&[40])),
+        (279, Value::Longs(&[64 * 40 * 3])),
+        (700, Value::Bytes(xmp)),
+        (34675, Value::Bytes(&icc)),
+    ]);
+    let tiff = tiff.finish(first);
+
+    for (name, bytes) in [("a.png", png), ("a.webp", webp), ("a.tif", tiff)] {
+        let decoded = f.decode(name, bytes, FULL);
+        let left = pixel(&decoded.pixels, 2, 2);
+        assert!(left[2] > left[0] + 50, "{name}: {left:?}");
+        let metadata = f.pool.metadata(&f.dir.path().join(name)).unwrap();
+        assert_eq!(metadata.embedded_xmp.as_deref(), Some(&xmp[..]), "{name}");
+    }
+}
+
+/// 162 megapixels would take more than 3 GB.
+#[test]
+fn a_raw_too_large_to_develop_shows_its_preview() {
+    let f = Fixture::new();
+    let (width, height) = (13_000, 12_500);
+    let len = u64::from(SENSOR_AT + width * height * 2);
+    let square = [(1, 1), (1, 1)];
+    let start = dng_start(width, height, square, Some(&red_blue(936, 900)));
+    let path = sparse(&f, "a.dng", &start, len);
+    let decoded = f.pool.image(&path, FULL).unwrap();
+    assert!(decoded.from_preview);
+    assert_eq!(decoded.full_size, (width, height));
+    assert_red_blue("a.dng", &decoded, (936, 900));
+
+    let start = dng_start(width, height, square, None);
+    let path = sparse(&f, "b.dng", &start, len);
+    let result = f.pool.image(&path, FULL);
+    let Err(ImageError::Unsupported(why)) = result else {
+        panic!("expected it to be refused, got {result:?}");
+    };
+    assert!(why.contains("GB of memory"), "{why}");
+}
+
 /// A stand-in for the helper: a shell script.
 fn script(dir: &Path, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -614,6 +1032,15 @@ fn pids(dir: &Path) -> Vec<String> {
 fn is_running(pid: &str) -> bool {
     let status = Command::new("kill").args(["-0", pid]).output().unwrap();
     status.status.success()
+}
+
+#[track_caller]
+fn wait_for_end(pid: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while is_running(pid) {
+        assert!(Instant::now() < deadline, "the helper is still running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -650,6 +1077,47 @@ fn a_crash_on_the_first_file_is_still_blamed_on_the_file() {
     assert_eq!(pids(f.dir.path()).len(), 2);
 }
 
+/// For files that take far more memory than they should by the estimate.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_helper_that_takes_too_much_memory_ends() {
+    let f = Fixture::new();
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    let photo = encoded(&red_blue(16, 16), ImageFormat::Png);
+    let fill = f.write("fill.test-command", &photo);
+    // 1.5 GB are fine with permission. They do not count for the photos that
+    // follow, because those get a new helper.
+    pool.image(&fill, FULL).unwrap();
+    wait_for_end(&pids(f.dir.path())[0]);
+    let good = f.write("a.png", &photo);
+    for _ in 0..3 {
+        pool.metadata(&good).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert_eq!(pids(f.dir.path()).len(), 2);
+    // Without permission they are not, and it is not tried again.
+    let result = pool.image(&fill, Want::Preview { min_edge: 8 });
+    let Err(ImageError::Unsupported(why)) = result else {
+        panic!("expected it to be refused, got {result:?}");
+    };
+    assert!(why.contains("too large to open"), "{why}");
+    assert_eq!(pids(f.dir.path()).len(), 2);
+    pool.metadata(&good).unwrap();
+    assert_eq!(pids(f.dir.path()).len(), 3);
+}
+
+#[test]
+fn a_helper_that_never_answers_is_found_out_early() {
+    let f = Fixture::new();
+    let pool = DecoderPool::new(script(f.dir.path(), "exec sleep 60"), 1)
+        .with_start_limit(Duration::from_millis(300));
+    let photo = f.write("a.png", encoded(&red_blue(16, 16), ImageFormat::Png));
+    let started = Instant::now();
+    assert_decoder_blamed("sleep", pool.image(&photo, FULL));
+    assert_decoder_blamed("sleep", pool.metadata(&photo));
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
 #[test]
 fn what_libraries_print_does_not_disturb_the_replies() {
     let f = Fixture::new();
@@ -668,12 +1136,7 @@ fn what_libraries_print_does_not_disturb_the_replies() {
 fn a_stuck_helper_ends_with_its_parent() {
     let f = Fixture::new();
     let path = f.write("hang.test-command", "");
-    let path = path.to_str().unwrap();
-    let mut request = (path.len() as u32 + 14).to_le_bytes().to_vec();
-    request.extend(1u64.to_le_bytes());
-    request.extend([1, 0, 0, 0, 0, 1]);
-    request.extend(path.as_bytes());
-    let request = f.write("request", request);
+    let request = f.write("request", request(&path, 1, 0));
     let body = format!(
         "'{}' < '{}' > /dev/null &\nread -r _",
         helper_with_test_commands(f.dir.path()).display(),
@@ -689,11 +1152,7 @@ fn a_stuck_helper_ends_with_its_parent() {
     assert!(is_running(&pid), "the helper did not hang");
     drop(parent.stdin.take());
     parent.wait().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while is_running(&pid) {
-        assert!(Instant::now() < deadline, "the helper is still running");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for_end(&pid);
 }
 
 #[test]
@@ -737,11 +1196,7 @@ fn a_request_over_the_time_limit_kills_its_helper() {
     };
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     assert!(started.elapsed() < Duration::from_secs(10));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while is_running(&pids(f.dir.path())[0]) {
-        assert!(Instant::now() < deadline, "the helper is still running");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for_end(&pids(f.dir.path())[0]);
     let good = f.write("a.png", encoded(&red_blue(16, 16), ImageFormat::Png));
     pool.image(&good, FULL).unwrap();
 }
@@ -767,6 +1222,31 @@ fn at_most_two_full_images_decode_at_once() {
         // Those of large images do, but without keeping a helper busy.
         pool.image(&large, Want::Preview { min_edge: 8 })
             .unwrap_err();
+        assert!(started.elapsed() > Duration::from_millis(500));
+    });
+}
+
+#[test]
+fn a_raw_preview_made_at_half_size_takes_a_permit() {
+    let f = Fixture::new();
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 4)
+        .with_time_limit(Duration::from_secs(2));
+    let hang = f.write("hang.test-command", "");
+    let square = [(1, 1), (1, 1)];
+    let without = f.write("a.dng", gray_dng(200, 120, square));
+    let mut with = dng_start(200, 120, square, Some(&red_blue(100, 60)));
+    with.resize(with.len() + 200 * 120 * 2, 0);
+    let with = f.write("b.dng", with);
+    let want = Want::Preview { min_edge: 64 };
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| pool.image(&hang, FULL));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        let started = Instant::now();
+        assert!(pool.image(&with, want).unwrap().from_preview);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(!pool.image(&without, want).unwrap().from_preview);
         assert!(started.elapsed() > Duration::from_millis(500));
     });
 }

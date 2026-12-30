@@ -11,8 +11,11 @@ pub(crate) struct Contents {
     has_make: bool,
     /// Size of the largest image made of sensor data.
     pub raw_size: Option<(u32, u32)>,
-    /// Place and length of each JPEG.
+    /// Place and length of each JPEG, in no order.
     pub jpegs: Vec<(u64, usize)>,
+    /// Place and length of the color profile and XMP of the first image.
+    pub icc: Option<(u64, u64)>,
+    pub xmp: Option<(u64, u64)>,
 }
 
 impl Contents {
@@ -48,6 +51,15 @@ impl Reader<'_> {
         }
     }
 
+    /// The opposite of `number`.
+    fn bytes_of(&self, number: u32) -> [u8; 4] {
+        if self.is_big_endian {
+            number.to_be_bytes()
+        } else {
+            number.to_le_bytes()
+        }
+    }
+
     /// The whole numbers in an entry, at most 16.
     fn values(&self, entry: &[u8; 12]) -> io::Result<Vec<u32>> {
         let size = match self.number(&entry[2..4]) {
@@ -78,8 +90,15 @@ pub(crate) fn scan(file: &File) -> io::Result<Contents> {
     };
     let mut contents = Contents::default();
     let mut waiting = vec![reader.number(&header[4..8])];
-    for _ in 0..MAX_DIRECTORIES {
-        let Some(at) = waiting.pop() else { break };
+    let mut seen = Vec::new();
+    while let Some(at) = waiting.pop() {
+        if seen.len() == MAX_DIRECTORIES {
+            break;
+        }
+        if seen.contains(&at) {
+            continue;
+        }
+        seen.push(at);
         // One damaged directory does not hide the others.
         let _ = scan_directory(&reader, at.into(), &mut contents, &mut waiting);
     }
@@ -106,6 +125,17 @@ fn scan_directory(
     for entry in entries.as_chunks::<12>().0 {
         let tag = reader.number(&entry[..2]);
         contents.has_make |= tag == 271;
+        // Bytes of either type.
+        let is_block = matches!(reader.number(&entry[2..4]), 1 | 7);
+        let len = reader.number(&entry[4..8]);
+        if is_block && len > 4 {
+            let place = (reader.number(&entry[8..12]).into(), len.into());
+            match tag {
+                700 => _ = contents.xmp.get_or_insert(place),
+                34675 => _ = contents.icc.get_or_insert(place),
+                _ => {}
+            }
+        }
         let Ok(values) = reader.values(entry) else {
             continue;
         };
@@ -137,8 +167,85 @@ fn scan_directory(
             && (4..=MAX_JPEG).contains(&(len as usize))
             && reader.bytes(at.into(), 3)? == [0xFF, 0xD8, 0xFF]
         {
-            contents.jpegs.push((at.into(), len as usize));
+            let (at, len) = (u64::from(at), len as usize);
+            match contents.jpegs.iter_mut().find(|known| known.0 == at) {
+                Some(known) => known.1 = known.1.max(len),
+                None => contents.jpegs.push((at, len)),
+            }
         }
     }
     Ok(())
+}
+
+/// Copies the directories that hold EXIF, with their values, into a small file
+/// of its own. In the original they can be behind gigabytes of pixels.
+pub(crate) fn exif_only(file: &File) -> Option<Vec<u8>> {
+    let mut start = [0; 8];
+    file.read_exact_at(&mut start, 0).ok()?;
+    let reader = Reader {
+        file,
+        is_big_endian: start[0] == b'M',
+    };
+    let first = reader.number(&start[4..8]);
+    let mut out = start.to_vec();
+    let at = copy_directory(&reader, first, &mut out, 0).ok()?;
+    out[4..8].copy_from_slice(&reader.bytes_of(at));
+    Some(out)
+}
+
+/// Gives the place of the copy.
+fn copy_directory(reader: &Reader, at: u32, out: &mut Vec<u8>, depth: u32) -> io::Result<u32> {
+    /// Longer values are not shown anyway.
+    const MAX_VALUE: u64 = 1 << 16;
+    let count = reader.number(&reader.bytes(at.into(), 2)?) as usize;
+    if at == 0 || count > MAX_ENTRIES || depth > 2 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let entries = reader.bytes(u64::from(at) + 2, count * 12)?;
+    let mut copied = Vec::new();
+    for entry in entries.as_chunks::<12>().0 {
+        let mut entry = *entry;
+        let size = match reader.number(&entry[2..4]) {
+            1 | 2 | 6 | 7 => 1,
+            3 | 8 => 2,
+            4 | 9 | 11 | 13 => 4,
+            5 | 10 | 12 => 8,
+            _ => continue,
+        };
+        let len = u64::from(reader.number(&entry[4..8])) * size;
+        let value = reader.number(&entry[8..12]);
+        // EXIF, GPS and interoperability.
+        let place = if matches!(reader.number(&entry[..2]), 34665 | 34853 | 40965) {
+            let Ok(place) = copy_directory(reader, value, out, depth + 1) else {
+                continue;
+            };
+            place
+        } else if len > 4 {
+            let Some(bytes) = (len <= MAX_VALUE)
+                .then(|| reader.bytes(value.into(), len as usize).ok())
+                .flatten()
+            else {
+                continue;
+            };
+            let place = out.len() as u32;
+            out.extend(bytes);
+            out.resize(out.len().next_multiple_of(2), 0);
+            place
+        } else {
+            copied.push(entry);
+            continue;
+        };
+        entry[8..12].copy_from_slice(&reader.bytes_of(place));
+        copied.push(entry);
+    }
+    let place = out.len() as u32;
+    let count = reader.bytes_of(copied.len() as u32);
+    out.extend(if reader.is_big_endian {
+        &count[2..]
+    } else {
+        &count[..2]
+    });
+    out.extend(copied.as_flattened());
+    out.extend([0; 4]); // no further directory
+    Ok(place)
 }

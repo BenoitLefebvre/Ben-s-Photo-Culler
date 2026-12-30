@@ -1,10 +1,11 @@
 //! The messages between the app and its helper process.
 //!
 //! A request is its length (u32), its number (u64), what is wanted (u8), the
-//! smallest long edge (u32), whether the image may be large (u8) and the path. A reply is its length (u32), the number of the request
-//! it answers (u64) and its content; the pixels of an image come after that,
-//! uncounted, because their number follows from the size of the image. All
-//! numbers are little-endian.
+//! smallest long edge (u32), whether the image may be large (u8) and the path.
+//! A reply is its length (u32), the number of the request it answers (u64),
+//! perhaps with `SPENT`, and its content; the pixels of an image come after
+//! that, uncounted, because their number follows from the size of the image.
+//! All numbers are little-endian.
 //!
 //! Neither side trusts the other: every length is checked against a limit
 //! before anything is read into memory.
@@ -46,6 +47,11 @@ pub(crate) enum Reply {
 fn malformed(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("malformed {what}"))
 }
+
+/// Added to the number in a reply if the helper should be replaced by a new one.
+pub(crate) const SPENT: u64 = 1 << 63;
+/// The helper's exit status when a photo took far more memory than expected.
+pub(crate) const TOO_LARGE_STATUS: i32 = 77;
 
 /// Fails if the request is too long to send.
 pub(crate) fn check_request(request: &Request) -> io::Result<()> {

@@ -210,9 +210,10 @@ pub(crate) fn working_bytes(width: u32, height: u32, depth: u32, by: u32) -> u64
     let strip = strip_rows(by);
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let strips = height.div_ceil(strip).min(threads as u32);
+    let rows = (u64::from(strip) * u64::from(strips)).min(height.into());
     // RGB before and after its conversion, and then in 8 bits.
     let row = u64::from(width) * 3 * u64::from(2 * depth + 1);
-    row * u64::from(strip) * u64::from(strips)
+    row * rows
 }
 
 /// Finishes a whole image, using every core. See [`Finisher`].

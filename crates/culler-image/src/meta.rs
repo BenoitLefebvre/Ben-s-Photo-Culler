@@ -1,18 +1,18 @@
 //! What a photo says about itself: EXIF, camera details and embedded XMP.
 //! Runs in the helper process.
 
-use crate::decode::{self, Kind, raster_decoder};
-use crate::{ImageError, Metadata, RawInfo};
+use crate::decode::{self, Kind, LARGE, raster_decoder, raster_error};
+use crate::embedded::MAX_BLOCK;
+use crate::{ImageError, Metadata, RawInfo, tiff};
 use image::ImageDecoder;
 use nom_exif::{EntryValue, Exif, ExifTag, IfdIndex, IfdKind, MediaParser, MediaSource};
 use std::fs::File;
 use std::io::BufReader;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 /// Longer values are data for programs, not text for people.
 const MAX_TAG_LEN: usize = 300;
-/// Far more than any real packet.
-const MAX_XMP_LEN: usize = 16 << 20;
 
 /// Gives whatever can be read, which for damaged photos may be only a part.
 /// Fails if that is nothing at all.
@@ -45,13 +45,10 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
             (Some(size), file.xmp())
         }
         Some(Kind::Psd(psd)) => (Some((psd.width, psd.height)), psd.xmp.take()),
-        Some(Kind::Raster(format)) => match raster_decoder(path, *format) {
-            Ok(mut decoder) => {
-                let xmp = decoder.xmp_metadata().ok().flatten();
-                (Some(decoder.dimensions()), xmp)
-            }
+        Some(Kind::Raster(format)) => match raster_decoder(path, *format, LARGE) {
+            Ok((decoder, embedded)) => (Some(decoder.dimensions()), embedded.xmp),
             Err(err) => {
-                problem = Some(err);
+                problem = Some(raster_error(err));
                 (None, None)
             }
         },
@@ -71,7 +68,7 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
         .unwrap_or_default();
     metadata.embedded_xmp = xmp
         .map(trim_xmp)
-        .filter(|x| !x.is_empty() && x.len() <= MAX_XMP_LEN);
+        .filter(|x| !x.is_empty() && x.len() <= MAX_BLOCK);
     match problem {
         Some(err) if exif.is_none() && size.is_none() && metadata.embedded_xmp.is_none() => {
             Err(err)
@@ -111,7 +108,13 @@ pub(crate) fn read_exif(path: &Path, kind: Option<&Kind>) -> Option<Exif> {
         Some(Kind::Psd(psd)) => Some(psd.exif.clone()?),
         Some(Kind::Heif(file)) => Some(file.exif()?),
         _ if std::fs::metadata(path).ok()?.len() < SMALL_FILE => Some(read()?),
-        _ => None,
+        _ => {
+            let file = File::open(path).ok()?;
+            let mut start = [0; 4];
+            file.read_exact_at(&mut start, 0).ok()?;
+            let is_tiff = matches!(&start, b"II*\0" | b"MM\0*");
+            is_tiff.then(|| tiff::exif_only(&file)).flatten()
+        }
     };
     let iter = match bytes {
         Some(bytes) => parser.parse_exif(MediaSource::from_memory(bytes).ok()?),

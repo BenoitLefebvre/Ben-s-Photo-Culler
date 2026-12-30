@@ -163,6 +163,7 @@ name = "culler-image"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "fdeflate",
  "image",
  "libc",
  "libheif-rs",
