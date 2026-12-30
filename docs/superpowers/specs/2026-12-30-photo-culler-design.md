@@ -59,12 +59,17 @@ Creating or changing develop edits, cloud sync, AI picking, a catalog to import 
 All three panels are resizable, and the side panels can be hidden. Dark neutral theme (call), so the interface does not tint how color is judged.
 
 ### Folders
-The left panel has two tabs at its top (requested by the user, as in Bridge and BridgeCraft): **Folders** and **Favorites**.
+**Path bar** (requested by the user): a bar across the window, directly above the panels, shows the full path of the open folder, for example "Drive › Photos › 2026 › Shoot". Each part is a button that opens that folder.
 
-- Folders: home, Pictures and mounted volumes as roots.
+- Builder's calls: the path starts at the volume, with its icon and name. A path too long for the bar shortens in the middle to a "…" button that lists the hidden parts, so the volume and the last folders stay visible. Right-click offers "Copy path". On a disconnected drive the path stays visible. With "Include subfolders" on, it shows the folder that was opened.
+
+The left panel has three tabs at its top (requested by the user, as in Bridge and BridgeCraft): **Favorites**, **Places** and **Volumes**.
+
+- Places: home and Pictures as roots.
+- Volumes: the mounted volumes as roots.
 - Favorites: the folders the user has added, for quick access. A favorite opens with one click and expands to show its subfolders, like any other folder.
-- A folder is added with the button on its row, by right-clicking it in either tab or on its tile in the grid, with "Add current folder" in the Favorites tab, or by dragging a folder from Finder onto that tab. It is removed the same way. Removing a favorite never touches the folder itself.
-- Builder's calls: favorites keep the order they were added in and can be dragged into another; two with the same name also show their parent folder; a favorite on a disconnected drive stays listed, dimmed, and works again when the drive returns; an empty Favorites tab says how to add one; the tab in use is remembered; switching tabs never changes the open folder.
+- A folder is added with the button on its row, by right-clicking it in any tab or on its tile in the grid, with "Add current folder" in the Favorites tab, or by dragging a folder from Finder onto that tab. It is removed the same way. Removing a favorite never touches the folder itself.
+- Builder's calls: favorites keep the order they were added in and can be dragged into another; two with the same name also show their parent folder; a favorite on a disconnected drive stays listed, dimmed, and works again when the drive returns; an empty Favorites tab says how to add one; the tab in use is remembered; switching tabs never changes the open folder. When a folder is opened from the path bar or the grid, the panel shows it in the current tab if that tab contains it, and otherwise switches to Places or Volumes.
 
 Folders expand lazily. Selecting one shows only its own photos; a toggle includes subfolders. The last folder reopens at launch. A disconnected volume shows a clear message and recovers when it returns.
 
