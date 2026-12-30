@@ -64,6 +64,15 @@ Home, Pictures and mounted volumes as roots, with user-pinned favorites. Folders
 ### Thumbnails
 A virtualized grid with adjustable size. Each cell shows the image, name, stars, label color, reject mark, RAW+JPEG mark and edited badge. Sort by capture time (default), name, rating, size or date modified. Filter by minimum or exact rating, unrated, label, rejected, file type and edited state. When a rating makes a photo leave the active filter, it stays until the selection moves on.
 
+**Subfolders in the grid** (requested by the user): when the open folder has subfolders, each appears as a folder icon with its name, before the photos and in name order. The builder's calls:
+
+- Double-click, or Enter when it has the focus, opens the folder; the folder panel follows. A button and Cmd+Up go to the parent folder. Going back up puts the focus on the folder just left.
+- Folder tiles have the size of a photo cell and are always listed first, whatever the photo sort. Photo filters do not hide them. They are not counted as photos.
+- Arrow keys reach them. Rating, label and reject keys do nothing on a folder, and a folder is never part of a photo selection.
+- They are hidden while "Include subfolders" is on, since those photos are already shown. Hidden folders and app or library packages are left out.
+- A folder with only subfolders shows its tiles instead of "No photos here". Folders that appear or disappear on disk update the grid.
+- Photos can be dropped on a folder tile, as on the folder panel.
+
 ### Details
 Preview; file name, folder, size, dimensions, file dates; camera, lens, focal length, aperture, shutter, ISO, exposure compensation, flash, white balance, capture time, GPS as text; rating and label controls; a summary of develop edits, including those not shown. A collapsed section lists all remaining EXIF tags. Selected text can be copied.
 
