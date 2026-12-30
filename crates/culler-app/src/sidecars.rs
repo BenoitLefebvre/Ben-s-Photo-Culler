@@ -15,17 +15,23 @@ use culler_xmp::{Change, XmpData};
 
 use disk::{Problem, Step};
 
-/// How long dropping the store waits for the remaining saves.
+/// Time limits, shorter or longer in tests.
 #[derive(Clone, Copy)]
-struct DropLimits {
-    /// Without any save finishing, as on a drive that no longer answers.
-    stalled: Duration,
-    total: Duration,
+struct Limits {
+    /// How long dropping the store waits without any save finishing, as on a
+    /// drive that no longer answers.
+    drop_stalled: Duration,
+    /// How long dropping the store waits in all.
+    drop_total: Duration,
+    /// How long a sidecar must have been without a byte to count as empty.
+    /// Until then, another app may be about to write it.
+    empty_age: Duration,
 }
 
-const DROP_LIMITS: DropLimits = DropLimits {
-    stalled: Duration::from_secs(10),
-    total: Duration::from_secs(60),
+const LIMITS: Limits = Limits {
+    drop_stalled: Duration::from_secs(10),
+    drop_total: Duration::from_secs(60),
+    empty_age: Duration::from_secs(10),
 };
 
 /// What happened to the sidecar at `path`.
@@ -41,10 +47,17 @@ const DROP_LIMITS: DropLimits = DropLimits {
 /// number of the newest change. A key press changes the values on screen,
 /// calls `save` and keeps the returned number. An event is *outdated* if its
 /// `change` is less than that number: the result of the newest change is
-/// still to come. Then, in the order the events arrive:
+/// still to come.
+///
+/// At first nothing is confirmed. Call `load`, and do not `save` a rating or
+/// label of the photo until the answer has arrived: only then is it known what
+/// a failure has to go back to, and whose sidecar it is.
+///
+/// Then, in the order the events arrive:
 ///
 /// - `Loaded`: the data is confirmed. Unless outdated, show it.
-/// - `Saved`: unless outdated, clear any earlier error of the path.
+/// - `Saved`: nothing to change on screen. Keep the message of an earlier
+///   failure visible until the user has read it.
 /// - `Failed`: show the message even if outdated, since it is not repeated.
 ///   If there is `on_disk`, it is confirmed. Unless outdated, show the
 ///   confirmed values.
@@ -76,7 +89,8 @@ pub enum SidecarEvent {
         path: PathBuf,
         id: PhotoId,
         change: u64,
-        /// The content of the sidecar. A missing or zero-byte one is empty.
+        /// The content of the sidecar. It is empty if the file is missing, or
+        /// has been without a byte for 10 seconds.
         data: XmpData,
     },
     /// Everything asked for is in the file.
@@ -118,7 +132,7 @@ pub enum SidecarEvent {
 /// from the UI thread.
 pub struct SidecarStore {
     shared: Arc<Shared>,
-    drop_limits: DropLimits,
+    limits: Limits,
 }
 
 impl SidecarStore {
@@ -126,12 +140,12 @@ impl SidecarStore {
     ///
     /// If `events` is a bounded channel: a full one would block the callers.
     pub fn new(events: Sender<SidecarEvent>) -> Self {
-        Self::with_hook(events, DROP_LIMITS, |_, _| {})
+        Self::with_hook(events, LIMITS, |_, _| {})
     }
 
     fn with_hook(
         events: Sender<SidecarEvent>,
-        drop_limits: DropLimits,
+        limits: Limits,
         hook: impl Fn(Step, &Path) + Send + Sync + 'static,
     ) -> Self {
         assert!(events.capacity().is_none(), "the channel must be unbounded");
@@ -140,15 +154,13 @@ impl SidecarStore {
             changed: Condvar::new(),
             events,
             hook: Box::new(hook),
+            empty_age: limits.empty_age,
         });
         for run in [Shared::write_sidecars, Shared::load_sidecars] {
             let shared = Arc::clone(&shared);
             thread::spawn(move || run(&shared));
         }
-        Self {
-            shared,
-            drop_limits,
-        }
+        Self { shared, limits }
     }
 
     /// Reads the sidecar at `path`.
@@ -163,20 +175,11 @@ impl SidecarStore {
     ///
     /// An empty change is ignored: nothing is written, no event is sent, and
     /// the number is that of the newest earlier change to the path, or 0.
-    ///
-    /// # Panics
-    ///
-    /// In debug builds, if a change to this path by a photo with another id
-    /// is not settled yet.
     pub fn save(&self, id: PhotoId, path: PathBuf, extension: String, change: Change) -> u64 {
         let mut state = self.shared.lock();
         if change == Change::default() {
             return state.newest_change(&path);
         }
-        debug_assert!(
-            state.unsettled(&path).all(|(other, _)| other == id),
-            "two photos share a sidecar"
-        );
         if state.loading.as_ref() == Some(&path) {
             state.loading = None;
         }
@@ -227,11 +230,11 @@ impl Drop for SidecarStore {
         self.shared.changed.notify_all();
         while state.is_saving() {
             let finished = state.finished;
-            let left = self.drop_limits.total.saturating_sub(start.elapsed());
+            let left = self.limits.drop_total.saturating_sub(start.elapsed());
             let (next, timeout) = self
                 .shared
                 .changed
-                .wait_timeout_while(state, left.min(self.drop_limits.stalled), |state| {
+                .wait_timeout_while(state, left.min(self.limits.drop_stalled), |state| {
                     state.is_saving() && state.finished == finished
                 })
                 .unwrap_or_else(PoisonError::into_inner);
@@ -252,6 +255,7 @@ struct Shared {
     changed: Condvar,
     events: Sender<SidecarEvent>,
     hook: Hook,
+    empty_age: Duration,
 }
 
 #[derive(Default)]
@@ -279,14 +283,11 @@ impl State {
         self.writing.is_some() || !self.saves.is_empty()
     }
 
-    /// The photo and number of the changes to `path` being written or waiting.
-    fn unsettled(&self, path: &Path) -> impl Iterator<Item = (PhotoId, u64)> {
+    /// The number of the newest change to `path` being written or waiting.
+    fn unsettled_change(&self, path: &Path) -> Option<u64> {
+        let waiting = self.saves.get(path).map(|save| save.number);
         let writing = self.writing.as_ref().filter(|w| w.path == path);
-        let waiting = self.saves.get(path);
-        writing
-            .map(|w| (w.id, w.number))
-            .into_iter()
-            .chain(waiting.map(|w| (w.id, w.number)))
+        waiting.or(writing.map(|w| w.number))
     }
 
     fn settled_change(&self, path: &Path) -> u64 {
@@ -294,16 +295,14 @@ impl State {
     }
 
     fn newest_change(&self, path: &Path) -> u64 {
-        self.unsettled(path)
-            .last()
-            .map_or_else(|| self.settled_change(path), |(_, number)| number)
+        self.unsettled_change(path)
+            .unwrap_or_else(|| self.settled_change(path))
     }
 }
 
 /// The save in progress.
 struct Writing {
     path: PathBuf,
-    id: PhotoId,
     number: u64,
 }
 
@@ -354,16 +353,13 @@ impl Shared {
             };
             state.writing = Some(Writing {
                 path: path.clone(),
-                id: save.id,
                 number: save.number,
             });
             drop(state);
 
-            let result = guarded(|| {
-                disk::save(&path, &save.extension, &save.change, &|step| {
-                    (self.hook)(step, &path);
-                })
-            });
+            let hook = |step| (self.hook)(step, &path);
+            let result =
+                guarded(|| disk::save(&path, &save.extension, &save.change, self.empty_age, &hook));
             let (on_disk, failed) = match result {
                 Ok(data) => {
                     let failed = save.failed.and_then(|f| f.without(&save.change));
@@ -377,7 +373,8 @@ impl Shared {
                         },
                         message: message("The change to", &path, "was not saved", &problem),
                     };
-                    (guarded(|| disk::read(&path)).ok(), Some(failed))
+                    let on_disk = guarded(|| disk::read(&path, self.empty_age)).ok();
+                    (on_disk, Some(failed))
                 }
             };
 
@@ -453,15 +450,15 @@ impl Shared {
                 state = self.wait(state);
                 continue;
             };
-            if state.unsettled(&path).next().is_some() {
+            if state.unsettled_change(&path).is_some() {
                 state.held_loads.push((id, path));
                 continue;
             }
             state.loading = Some(path.clone());
             drop(state);
 
-            let result = guarded(|| disk::read(&path));
-            (self.hook)(Step::AfterLoad, &path);
+            let hook = |step| (self.hook)(step, &path);
+            let result = guarded(|| disk::load(&path, self.empty_age, &hook));
 
             state = self.lock();
             if state.loading.take().is_none() {
@@ -534,9 +531,10 @@ mod tests {
     use super::*;
 
     const LIMIT: Duration = Duration::from_secs(60);
-    const PATIENT: DropLimits = DropLimits {
-        stalled: LIMIT,
-        total: LIMIT,
+    const PATIENT: Limits = Limits {
+        drop_stalled: LIMIT,
+        drop_total: LIMIT,
+        empty_age: LIMIT,
     };
     const ID: PhotoId = PhotoId(1);
 
@@ -564,7 +562,7 @@ mod tests {
     }
 
     impl Paused {
-        fn new(folder: &TempDir, step: Step, drop_limits: DropLimits) -> Self {
+        fn new(folder: &TempDir, step: Step, limits: Limits) -> Self {
             let (sender, events) = unbounded();
             let (arrive, reached) = unbounded();
             let (resume, resumed) = unbounded();
@@ -577,7 +575,7 @@ mod tests {
             };
             Self {
                 folder: folder.path().to_owned(),
-                store: SidecarStore::with_hook(sender, drop_limits, hook),
+                store: SidecarStore::with_hook(sender, limits, hook),
                 events,
                 reached,
                 resume,
@@ -760,17 +758,17 @@ mod tests {
             one.go_on();
             let data = one.saved(1);
             assert_eq!((data.rating, &data.label), (Some(Rating::Stars(3)), &None));
-            assert_eq!(disk::read(&path).unwrap(), data);
+            assert_eq!(disk::read(&path, LIMIT).unwrap(), data);
 
             // The second finds the file changed and starts again.
             two.go_on();
             two.await_step();
-            assert_eq!(disk::read(&path).unwrap(), data);
+            assert_eq!(disk::read(&path, LIMIT).unwrap(), data);
             two.go_on();
             let data = two.saved(1);
             assert_eq!(data.rating, Some(Rating::Stars(3)));
             assert_eq!(data.label, Some(Label::Red));
-            assert_eq!(disk::read(&path).unwrap(), data);
+            assert_eq!(disk::read(&path, LIMIT).unwrap(), data);
             assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
         }
     }
@@ -792,9 +790,17 @@ mod tests {
     #[test]
     fn dropping_the_store_does_not_wait_forever() {
         let short = Duration::from_millis(10);
-        for (stalled, total) in [(short, LIMIT), (LIMIT, short)] {
+        for (drop_stalled, drop_total) in [(short, LIMIT), (LIMIT, short)] {
             let folder = tempfile::tempdir().unwrap();
-            let p = Paused::new(&folder, Step::BeforeCommit, DropLimits { stalled, total });
+            let p = Paused::new(
+                &folder,
+                Step::BeforeCommit,
+                Limits {
+                    drop_stalled,
+                    drop_total,
+                    empty_age: LIMIT,
+                },
+            );
             p.save(rate(3));
             p.await_step();
             let start = Instant::now();
@@ -890,17 +896,31 @@ mod tests {
         SidecarStore::new(bounded(1).0);
     }
 
-    #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "two photos share a sidecar")]
-    fn notices_two_photos_with_one_sidecar() {
+    fn reports_a_sidecar_that_was_just_emptied() {
         let folder = tempfile::tempdir().unwrap();
-        let p = Paused::at_commit(&folder);
-        p.save(rate(3));
-        p.await_step();
-        // Dropped first when this panics, so that the paused save can end.
-        let _resume = p.resume;
-        p.store
-            .save(PhotoId(2), p.folder.join("A.xmp"), "CR3".into(), rate(4));
+        let (sender, events) = unbounded();
+        let store = SidecarStore::with_hook(sender, PATIENT, |_, _| {});
+        let path = folder.path().join("A.xmp");
+        fs::write(&path, "").unwrap();
+        store.load(ID, path.clone());
+        let loading = events.recv_timeout(LIMIT).unwrap();
+        store.save(ID, path.clone(), "CR3".into(), rate(3));
+        let saving = events.recv_timeout(LIMIT).unwrap();
+        let reason = "the file was just emptied, and another app may be saving it.";
+        for (event, start) in [
+            (loading, "“A.xmp” could not be read: "),
+            (saving, "The change to “A.xmp” was not saved: "),
+        ] {
+            let SidecarEvent::Failed {
+                message, on_disk, ..
+            } = event
+            else {
+                panic!("expected a failure, got {event:?}")
+            };
+            assert_eq!(message, format!("{start}{reason}"));
+            assert_eq!(on_disk, None);
+        }
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
     }
 }

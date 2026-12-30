@@ -17,8 +17,9 @@ use tempfile::{NamedTempFile, TempPath};
 
 /// How often to start again when another app keeps changing the file.
 const ATTEMPTS: u32 = 5;
-/// The first pause between attempts. Later ones are longer.
-const PAUSE: Duration = Duration::from_millis(20);
+/// The first pause between attempts. Later ones are longer. All together must
+/// stay under half a second, since other sidecars wait meanwhile.
+const PAUSE: Duration = Duration::from_millis(40);
 
 /// Temporary files are named `.NAME.xmp.RANDOM.culler-tmp`, so that two
 /// writers never touch each other's.
@@ -36,7 +37,7 @@ pub(super) enum Step {
     BeforeApply,
     /// A save has everything ready but the replacement of the file.
     BeforeCommit,
-    /// A load has read the file but not reported it.
+    /// A load has read the file but not used it.
     AfterLoad,
 }
 
@@ -49,6 +50,8 @@ pub(super) enum Problem {
     NotAFile,
     /// The file changed during every attempt.
     Busy,
+    /// The file has no content, but had some a moment ago or is about to.
+    Emptied,
     /// Something was not found, although the folder is there.
     TemporaryGone,
     /// A panic: a mistake in this app.
@@ -80,6 +83,7 @@ impl Problem {
             Self::Link => "it is a link to another file",
             Self::NotAFile => "it is not a regular file",
             Self::Busy => "another app keeps changing the file",
+            Self::Emptied => "the file was just emptied, and another app may be saving it",
             Self::TemporaryGone => "another app removed the temporary file needed for it",
             Self::Internal => "this app made an internal error",
             Self::Io(error) => match error.kind() {
@@ -93,43 +97,64 @@ impl Problem {
     }
 }
 
-/// Reads a sidecar. A missing one is empty, unless its folder is missing too:
-/// then nothing is known about it. One without a single byte is empty as well.
-pub(super) fn read(path: &Path) -> Result<XmpData, Problem> {
-    let bytes = match read_bytes(path) {
+/// Reads a sidecar for display. Waits a little if another app seems to be
+/// writing it.
+pub(super) fn load(
+    path: &Path,
+    empty_age: Duration,
+    hook: &dyn Fn(Step),
+) -> Result<XmpData, Problem> {
+    for attempt in 0..ATTEMPTS {
+        thread::sleep(PAUSE * attempt);
+        let result = read(path, empty_age);
+        hook(Step::AfterLoad);
+        if !matches!(result, Err(Problem::Emptied)) {
+            return result;
+        }
+    }
+    Err(Problem::Emptied)
+}
+
+/// Reads a sidecar once. A missing one is empty, unless its folder is missing
+/// too: then nothing is known about it. One without a single byte is empty if
+/// it has been so for `empty_age`.
+pub(super) fn read(path: &Path, empty_age: Duration) -> Result<XmpData, Problem> {
+    let version = match read_version(path) {
         Err(Problem::Io(error)) if error.kind() == ErrorKind::NotFound => {
             fs::metadata(folder(path))?;
             return Ok(XmpData::default());
         }
         result => result?,
     };
-    if bytes.is_empty() {
-        return Ok(XmpData::default());
+    match version.content(empty_age)? {
+        Some(bytes) => Ok(parse(bytes)?),
+        None => Ok(XmpData::default()),
     }
-    Ok(parse(&bytes)?)
 }
 
-fn read_bytes(path: &Path) -> Result<Vec<u8>, Problem> {
+fn read_version(path: &Path) -> Result<Version, Problem> {
     if !fs::metadata(path)?.is_file() {
         return Err(Problem::NotAFile);
     }
-    Ok(fs::read(path)?)
+    Ok(Version::read(&File::open(path)?)?)
 }
 
 /// Applies `change` to the sidecar at `path`, and returns its new content.
-/// On an error the sidecar is as it was.
+/// On an error the sidecar is as it was. For `empty_age`, see `read`.
 pub(super) fn save(
     path: &Path,
     extension: &str,
     change: &Change,
+    empty_age: Duration,
     hook: &dyn Fn(Step),
 ) -> Result<XmpData, Problem> {
-    let data = try_save(path, extension, change, hook).map_err(|problem| match problem {
-        Problem::Io(error) if error.kind() == ErrorKind::NotFound && folder(path).is_dir() => {
-            Problem::TemporaryGone
-        }
-        other => other,
-    })?;
+    let data =
+        try_save(path, extension, change, empty_age, hook).map_err(|problem| match problem {
+            Problem::Io(error) if error.kind() == ErrorKind::NotFound && folder(path).is_dir() => {
+                Problem::TemporaryGone
+            }
+            other => other,
+        })?;
     remove_leftovers(path);
     Ok(data)
 }
@@ -138,19 +163,24 @@ fn try_save(
     path: &Path,
     extension: &str,
     change: &Change,
+    empty_age: Duration,
     hook: &dyn Fn(Step),
 ) -> Result<XmpData, Problem> {
+    let mut problem = Problem::Busy;
     for attempt in 0..ATTEMPTS {
         thread::sleep(PAUSE * attempt);
         let existing = Existing::open(path)?;
         hook(Step::BeforeApply);
-        // An empty file holds nothing to keep. A power cut can leave one, but
-        // so does an app that is about to write, so look at it twice.
-        let bytes = existing.as_ref().map(|e| e.version.bytes.as_slice());
-        if attempt == 0 && bytes.is_some_and(<[u8]>::is_empty) {
-            continue;
-        }
-        let bytes = bytes.filter(|bytes| !bytes.is_empty());
+        let content = existing.as_ref().map(|e| e.version.content(empty_age));
+        let bytes = match content.transpose() {
+            Ok(bytes) => bytes.flatten(),
+            // Replacing the file now would discard what the app writes next.
+            Err(emptied) => {
+                problem = emptied;
+                continue;
+            }
+        };
+        problem = Problem::Busy;
         let now = Local::now().to_rfc3339_opts(SecondsFormat::Secs, false);
         let new = match apply(bytes, change, &now, &extension.to_uppercase()) {
             Ok(new) => new,
@@ -177,7 +207,7 @@ fn try_save(
             return Ok(data);
         }
     }
-    Err(Problem::Busy)
+    Err(problem)
 }
 
 /// What tells one state of a file from another without reading it.
@@ -218,6 +248,30 @@ struct Version {
 }
 
 impl Version {
+    fn read(mut file: &File) -> io::Result<Self> {
+        // Taken before reading, so that a change while reading shows.
+        let stamp = Stamp::new(&file.metadata()?);
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Self { stamp, bytes })
+    }
+
+    /// The bytes, or `None` for a file that is empty and stays so. A power cut
+    /// can leave one, and it holds nothing to lose. But an app that saves in
+    /// place empties the file first, so a recently changed one is refused. A
+    /// time in the future counts as recent.
+    fn content(&self, empty_age: Duration) -> Result<Option<&[u8]>, Problem> {
+        if !self.bytes.is_empty() {
+            return Ok(Some(&self.bytes));
+        }
+        let age = self.stamp.modified.and_then(|time| time.elapsed().ok());
+        if age.is_some_and(|age| age >= empty_age) {
+            Ok(None)
+        } else {
+            Err(Problem::Emptied)
+        }
+    }
+
     /// Whether the file at `path` is still in this state. Some drives store
     /// times too coarsely to show a quick change, so this compares the
     /// content too.
@@ -249,12 +303,8 @@ impl Existing {
         }
         // Renaming could replace even a locked file, so ask for write access
         // although this handle is only read.
-        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-        // Taken before reading, so that a change while reading shows.
-        let stamp = Stamp::new(&file.metadata()?);
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let version = Version { stamp, bytes };
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let version = Version::read(&file)?;
         Ok(Some(Self { file, version }))
     }
 }
@@ -382,7 +432,7 @@ fn folder(path: &Path) -> &Path {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
 
     use culler_xmp::{Label, Rating};
@@ -393,6 +443,9 @@ mod tests {
         rating: Some(Rating::Stars(5)),
         label: None,
     };
+
+    /// Longer than any test takes, so that a file just written is recent.
+    const AGE: Duration = Duration::from_secs(60 * 60);
 
     fn sidecar(folder: &Path) -> PathBuf {
         folder.join("A.xmp")
@@ -416,7 +469,7 @@ mod tests {
     fn save_five(path: &Path, step: Step, act: impl Fn()) -> (Result<XmpData, Problem>, u32) {
         let acted = Cell::new(false);
         let commits = Cell::new(0);
-        let result = save(path, "CR3", &FIVE, &|at| {
+        let result = save(path, "CR3", &FIVE, AGE, &|at| {
             if at == Step::BeforeCommit {
                 commits.set(commits.get() + 1);
             }
@@ -447,7 +500,7 @@ mod tests {
             assert_eq!(commits, 2);
             assert_eq!(data.rating, Some(Rating::Stars(5)));
             assert_eq!(data.label, Some(Label::Other("by another app".to_owned())));
-            assert_eq!(read(&path).unwrap(), data);
+            assert_eq!(read(&path, AGE).unwrap(), data);
             assert_eq!(count(folder.path()), 1);
         }
     }
@@ -508,20 +561,26 @@ mod tests {
     }
 
     #[test]
-    fn a_file_without_a_byte_counts_as_missing() {
+    fn a_file_that_has_long_been_empty_counts_as_missing() {
         let folder = tempfile::tempdir().unwrap();
         let path = sidecar(folder.path());
         fs::write(&path, "").unwrap();
-        assert_eq!(read(&path).unwrap(), XmpData::default());
-        let (result, _) = save_five(&path, Step::BeforeApply, || {});
-        let data = result.unwrap();
+        set_modified(&path, SystemTime::now() - 2 * AGE);
+        assert_eq!(read(&path, AGE).unwrap(), XmpData::default());
+        let data = save_five(&path, Step::BeforeApply, || {}).0.unwrap();
         assert_eq!(data.rating, Some(Rating::Stars(5)));
         assert_eq!(data.sidecar_for_extension.as_deref(), Some("CR3"));
-        assert_eq!(read(&path).unwrap(), data);
+        assert_eq!(read(&path, AGE).unwrap(), data);
+    }
 
+    #[test]
+    fn a_file_with_only_white_space_is_damaged() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = sidecar(folder.path());
         fs::write(&path, " \n").unwrap();
+        set_modified(&path, SystemTime::now() - 2 * AGE);
         assert!(matches!(
-            read(&path),
+            read(&path, AGE),
             Err(Problem::Xmp(XmpError::Malformed(_)))
         ));
         assert!(save_five(&path, Step::BeforeApply, || {}).0.is_err());
@@ -529,19 +588,64 @@ mod tests {
     }
 
     #[test]
-    fn waits_for_an_app_that_has_just_emptied_the_file() {
+    fn never_replaces_a_file_emptied_recently() {
         let folder = tempfile::tempdir().unwrap();
         let path = sidecar(folder.path());
-        fs::write(&path, "").unwrap();
-        let (result, commits) = save_five(&path, Step::BeforeApply, || {
-            fs::write(&path, labelled("complete")).unwrap();
-        });
-        assert_eq!(
-            result.unwrap().label,
-            Some(Label::Other("complete".to_owned()))
-        );
-        // No replacement was even prepared for the empty state.
-        assert_eq!(commits, 1);
+        for time in [SystemTime::now(), SystemTime::now() + 2 * AGE] {
+            fs::write(&path, "").unwrap();
+            set_modified(&path, time);
+            let (result, commits) = save_five(&path, Step::BeforeApply, || {});
+            assert!(matches!(result, Err(Problem::Emptied)), "{result:?}");
+            assert_eq!(commits, 0);
+            assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+            assert_eq!(count(folder.path()), 1);
+            let result = load(&path, AGE, &|_| {});
+            assert!(matches!(result, Err(Problem::Emptied)), "{result:?}");
+        }
+        assert!((0..ATTEMPTS).map(|n| PAUSE * n).sum::<Duration>() < Duration::from_millis(500));
+    }
+
+    /// The other app empties the file when everything is ready for the
+    /// rename, and writes only after the save has found it empty twice.
+    #[test]
+    fn keeps_what_an_app_writes_after_emptying_the_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = sidecar(folder.path());
+        fs::write(&path, labelled("before")).unwrap();
+        let writer = RefCell::new(None);
+        let reads = Cell::new(0);
+        let data = save(&path, "CR3", &FIVE, AGE, &|step| match step {
+            Step::BeforeCommit if reads.get() == 1 => {
+                *writer.borrow_mut() = Some(File::create(&path).unwrap());
+            }
+            Step::BeforeApply => {
+                reads.set(reads.get() + 1);
+                if reads.get() == 3 {
+                    let mut file = writer.take().unwrap();
+                    file.write_all(&labelled("edited")).unwrap();
+                }
+            }
+            _ => {}
+        })
+        .unwrap();
+        assert_eq!(reads.get(), 4);
+        assert_eq!(data.rating, Some(Rating::Stars(5)));
+        assert_eq!(data.label, Some(Label::Other("edited".to_owned())));
+        assert_eq!(read(&path, AGE).unwrap(), data);
+    }
+
+    #[test]
+    fn a_load_waits_for_an_app_that_has_emptied_the_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = sidecar(folder.path());
+        let writer = RefCell::new(Some(File::create(&path).unwrap()));
+        let data = load(&path, AGE, &|_| {
+            if let Some(mut file) = writer.take() {
+                file.write_all(&labelled("edited")).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(data.label, Some(Label::Other("edited".to_owned())));
     }
 
     #[test]
@@ -575,7 +679,7 @@ mod tests {
         })
         .0
         .unwrap();
-        assert_eq!(read(&path).unwrap().rating, Some(Rating::Stars(5)));
+        assert_eq!(read(&path, AGE).unwrap().rating, Some(Rating::Stars(5)));
         let prefix = temporary_prefix(&path);
         assert!(prefix.ends_with("é.xmp."), "{prefix}");
         assert!(prefix.len() + RANDOM + SUFFIX.len() <= LONGEST_NAME);
@@ -600,7 +704,7 @@ mod tests {
         let path = sidecar(folder.path());
         let calls = Cell::new(0);
         let last = || labelled(&"x".repeat(calls.get() as usize));
-        let result = save(&path, "CR3", &FIVE, &|step| {
+        let result = save(&path, "CR3", &FIVE, AGE, &|step| {
             if step == Step::BeforeCommit {
                 calls.set(calls.get() + 1);
                 fs::write(&path, last()).unwrap();
@@ -629,7 +733,7 @@ mod tests {
                 panic!("saved into nothing")
             };
             assert!(problem.reason().contains("folder is missing"));
-            assert!(read(&path).is_err());
+            assert!(read(&path, AGE).is_err());
             assert!(!folder.exists());
         }
     }
