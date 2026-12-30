@@ -1,5 +1,7 @@
 # BenPhotoCuller: design
 
+The name shown to the user is "Ben's Photo Culler".
+
 Date: 2026-12-30. Status: approved 2026-12-30.
 
 "Decided" marks what the user asked for or chose. "Call" marks the designer's proposal, open to correction.
@@ -84,6 +86,16 @@ In the grid, a rating applies to the whole selection. An option (off by default)
 
 ### Finishing
 Copy or move the selected or filtered photos to a chosen folder, with sidecars and paired files. A copy is checked by size and content hash; a move across volumes deletes the source only after that check. Name collisions are resolved up front by a choice of skip or add a suffix; never overwrite. "Move rejects to Trash" names the count and folder and asks for confirmation. There is no permanent delete.
+
+### Working with files and other apps
+Requested by the user: open photos in other apps, drag them out, create folders, and drag photos between folders. The rest of this section is the builder's call.
+
+- **Open in:** a menu, also on right click, lists the apps on the computer that can open the selected photos, the default first, plus "Other..." and recently used apps. It opens the original files, all in one request. A command shows the photos in Finder.
+- **Drag out:** dragging selected photos onto another app or a Finder window hands over the original image files, never a cached preview. Sidecars are not included, since most apps would reject them; an app that reads sidecars finds them beside the original. For a RAW+JPEG pair, the RAW is handed over. The other app can copy the files but not move them.
+- **New folder:** from the folder panel, inside the chosen folder. Renaming is possible right after creating. An existing or invalid name is explained, never overwritten.
+- **Drag to a folder:** dropping on the folder panel moves photos within a drive and copies them to another drive, as Finder does. Option always copies, and Command always moves. The pointer shows the action and the number of photos. Sidecars and paired files go along. Copies, collisions and moves follow the rules under Finishing.
+- Moves and copies can be undone with Cmd+Z while the files are unchanged. Progress is shown, and stopping midway leaves every photo complete in one place.
+- Dragging a photo that is not selected drags that photo alone.
 
 ## Formats
 

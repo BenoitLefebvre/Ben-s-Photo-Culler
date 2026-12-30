@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-30-photo-culler-design.md`
 
-**The three plans:** (1) this one. (2) Stage 2: full RAW development on the GPU, tuned to Lightroom exports. (3) Compare view, copy/move/Trash, `.app` bundle with bundled libraries and an `.icns` made from the user's `icon.svg`. Until plan 2, edited photos show stage 1 only.
+**The three plans:** (1) this one. (2) Stage 2: full RAW development on the GPU, tuned to Lightroom exports. (3) Compare view, copy/move/Trash, "Open in", dragging photos to other apps and between folders, new folders, `.app` bundle with bundled libraries and an `.icns` made from the user's `icon.svg`. Until plan 2, edited photos show stage 1 only.
 
 ## Global Constraints
 
