@@ -130,7 +130,7 @@ fn ignores_settings_nested_in_a_look() {
 
 #[test]
 fn has_no_crop_unless_has_crop_is_true() {
-    let edges = r#"crs:CropLeft="0.1" crs:CropRight="0.9""#;
+    let edges = r#"crs:Exposure2012="0" crs:CropLeft="0.1" crs:CropRight="0.9""#;
     assert_eq!(
         develop(&format!(r#"crs:HasCrop="False" {edges}"#), "").crop,
         None
@@ -151,21 +151,47 @@ fn detects_masks_and_healing() {
     ] {
         let found = develop("", &container(name, item));
         assert!(found.has_masks && !found.has_healing, "{name}");
-        assert!(!develop("", &container(name, "")).has_masks, "empty {name}");
+        assert_eq!(read("", &container(name, "")).develop, None, "empty {name}");
     }
     for name in ["RetouchAreas", "RetouchInfo"] {
         let found = develop("", &container(name, item));
         assert!(found.has_healing && !found.has_masks, "{name}");
-        assert!(
-            !develop("", &container(name, "")).has_healing,
-            "empty {name}"
-        );
+        assert_eq!(read("", &container(name, "")).develop, None, "empty {name}");
     }
 }
 
+const BOOKKEEPING: &str = r#"crs:RawFileName="IMG_0001.CR3" crs:Version="17.0"
+    crs:ProcessVersion="15.4" crs:HasSettings="False" crs:HasCrop="False"
+    crs:AlreadyApplied="False" crs:UUID="0123" crs:SupportsAmount="True"
+    crs:CropTop="0" crs:CropConstrainToWarp="0""#;
+
 #[test]
-fn a_raw_file_name_alone_is_not_an_edit() {
-    assert_eq!(read(r#"crs:RawFileName="IMG_0001.CR3""#, "").develop, None);
+fn bookkeeping_alone_is_not_an_edit() {
+    assert_eq!(read(BOOKKEEPING, "").develop, None);
+    assert_eq!(read("", "<crs:RetouchInfo/>").develop, None);
+}
+
+#[test]
+fn merging_bookkeeping_keeps_embedded_edits() {
+    let merged = merge(
+        Some(read(BOOKKEEPING, "")),
+        Some(read(r#"crs:Exposure2012="+1.00""#, "")),
+    );
+    assert_eq!(merged.develop.unwrap().number("Exposure2012"), Some(1.0));
+}
+
+#[test]
+fn a_zero_adjustment_is_a_deliberate_edit() {
+    let attributes = format!(r#"{BOOKKEEPING} crs:Exposure2012="0.00""#);
+    let found = develop(&attributes, "");
+    assert_eq!(found.number("Exposure2012"), Some(0.0));
+    assert_eq!(found.fields["ProcessVersion"], "15.4");
+}
+
+#[test]
+fn a_crop_alone_is_an_edit() {
+    let found = develop(r#"crs:HasCrop="True" crs:CropLeft="0.25""#, "");
+    assert_eq!(found.crop.unwrap().left, 0.25);
 }
 
 #[test]

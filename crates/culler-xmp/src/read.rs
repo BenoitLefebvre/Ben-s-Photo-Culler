@@ -67,7 +67,6 @@ pub fn parse(bytes: &[u8]) -> Result<XmpData, XmpError> {
     let root = tree(decode(bytes)?)?;
     let mut data = XmpData::default();
     let mut develop = Develop::default();
-    let mut edited = false;
 
     let descriptions = root
         .find(ns::RDF, "RDF")
@@ -88,10 +87,7 @@ pub fn parse(bytes: &[u8]) -> Result<XmpData, XmpError> {
             Some(ns::PHOTOSHOP) if local == "SidecarForExtension" => {
                 data.sidecar_for_extension = value.map(str::to_owned);
             }
-            // Names the photo; says nothing about how to develop it.
-            Some(ns::CRS) if local == "RawFileName" => {}
             Some(ns::CRS) => {
-                edited = true;
                 if let Some(value) = value {
                     develop.fields.insert(local.to_owned(), value.to_owned());
                 } else if let Some(element) = property.element {
@@ -102,11 +98,38 @@ pub fn parse(bytes: &[u8]) -> Result<XmpData, XmpError> {
         }
     }
 
-    if edited {
-        develop.crop = read_crop(&develop.fields);
-        data.develop = Some(develop);
-    }
+    develop.crop = read_crop(&develop.fields);
+    data.develop = Some(develop).filter(has_edits);
     Ok(data)
+}
+
+/// Whether the settings change the picture. A sidecar that only holds
+/// bookkeeping must not hide the edits embedded in the photo.
+fn has_edits(develop: &Develop) -> bool {
+    develop.crop.is_some()
+        || !develop.curves.is_empty()
+        || develop.look_name.is_some()
+        || develop.has_masks
+        || develop.has_healing
+        || develop
+            .fields
+            .iter()
+            .any(|(name, value)| !value.is_empty() && !is_bookkeeping(name))
+}
+
+/// The `Crop*` settings only count through `Develop::crop`, which needs `HasCrop`.
+fn is_bookkeeping(name: &str) -> bool {
+    matches!(
+        name,
+        "RawFileName"
+            | "Version"
+            | "ProcessVersion"
+            | "HasSettings"
+            | "HasCrop"
+            | "AlreadyApplied"
+            | "UUID"
+    ) || name.starts_with("Supports")
+        || name.starts_with("Crop")
 }
 
 /// Combines a photo's sidecar with the XMP embedded in it. The sidecar wins
