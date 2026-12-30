@@ -1,0 +1,13 @@
+[package]
+name = "culler-image"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+pkg-config.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

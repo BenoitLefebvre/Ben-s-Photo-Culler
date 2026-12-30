@@ -1,0 +1,233 @@
+//! RAW files, read through LibRaw.
+
+use crate::{ImageError, LinearBuf, RawInfo, ThumbInfo};
+use std::ffi::{CStr, CString, c_char, c_int};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr::NonNull;
+
+/// The C interface declared in `shim/libraw_shim.h`.
+mod ffi {
+    use super::{c_char, c_int};
+
+    pub const MAX_THUMBS: usize = 8;
+
+    // LibRaw error codes that get their own `ImageError`.
+    pub const FILE_UNSUPPORTED: c_int = -2;
+    pub const NO_THUMBNAIL: c_int = -5;
+    pub const UNSUPPORTED_THUMBNAIL: c_int = -6;
+    pub const NONEXISTENT_THUMBNAIL: c_int = -9;
+    pub const IO_ERROR: c_int = -100009;
+
+    #[repr(C)]
+    pub struct Raw {
+        _opaque: [u8; 0],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Thumb {
+        pub width: u32,
+        pub height: u32,
+        pub is_jpeg: i32,
+    }
+
+    #[repr(C)]
+    pub struct Info {
+        pub width: u32,
+        pub height: u32,
+        pub flip: i32,
+        pub thumb_count: i32,
+        pub thumbs: [Thumb; MAX_THUMBS],
+        pub make: [c_char; 64],
+        pub model: [c_char; 64],
+        pub lens: [c_char; 128],
+        pub iso: f32,
+        pub shutter: f32,
+        pub aperture: f32,
+        pub focal: f32,
+        pub captured_unix: i64,
+        pub as_shot_mul: [f32; 4],
+    }
+
+    unsafe extern "C" {
+        pub fn shim_open(path: *const c_char, out: *mut *mut Raw, info: *mut Info) -> c_int;
+        pub fn shim_close(raw: *mut Raw);
+        pub fn shim_thumb_jpeg(
+            raw: *mut Raw,
+            index: c_int,
+            data: *mut *const u8,
+            len: *mut usize,
+        ) -> c_int;
+        pub fn shim_decode(
+            raw: *mut Raw,
+            half: c_int,
+            width: *mut u32,
+            height: *mut u32,
+            channels: *mut u32,
+        ) -> c_int;
+        pub fn shim_decode_copy(raw: *mut Raw, dst: *mut u16, row_bytes: usize) -> c_int;
+        pub fn shim_error_text(code: c_int) -> *const c_char;
+    }
+}
+
+/// An open RAW file.
+pub struct RawFile {
+    handle: NonNull<ffi::Raw>,
+    info: RawInfo,
+}
+
+impl RawFile {
+    pub fn open(path: &Path) -> Result<RawFile, ImageError> {
+        // LibRaw does not say why a file cannot be opened; the system does.
+        std::fs::File::open(path)?;
+        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::from)?;
+
+        let mut handle = std::ptr::null_mut();
+        let mut info = std::mem::MaybeUninit::<ffi::Info>::uninit();
+        // SAFETY: the path is NUL-terminated and both outputs are writable.
+        check(unsafe { ffi::shim_open(c_path.as_ptr(), &mut handle, info.as_mut_ptr()) })?;
+        let handle = NonNull::new(handle).expect("shim_open succeeded without a handle");
+        // SAFETY: shim_open fills the whole struct when it succeeds.
+        let info = convert_info(unsafe { info.assume_init_ref() });
+        Ok(RawFile { handle, info })
+    }
+
+    pub fn info(&self) -> &RawInfo {
+        &self.info
+    }
+
+    /// The JPEG bytes of the preview with this [`ThumbInfo::index`]. Gives
+    /// `NoPreview` if there is no such preview or it is not a JPEG.
+    pub fn thumb(&mut self, index: i32) -> Result<Vec<u8>, ImageError> {
+        if !self.info.thumbs.iter().any(|t| t.index == index) {
+            return Err(ImageError::NoPreview);
+        }
+        let mut data = std::ptr::null();
+        let mut len = 0;
+        // SAFETY: the handle is open and both outputs are writable.
+        check(unsafe { ffi::shim_thumb_jpeg(self.handle.as_ptr(), index, &mut data, &mut len) })?;
+        // SAFETY: on success `data` is non-null and holds `len` bytes, valid
+        // until the next call on this handle.
+        Ok(unsafe { std::slice::from_raw_parts(data, len) }.to_vec())
+    }
+
+    /// Develops the image, unrotated, with the camera's white balance.
+    /// `half` halves both dimensions and is much faster.
+    pub fn decode(&mut self, half: bool) -> Result<LinearBuf, ImageError> {
+        let (mut width, mut height, mut channels) = (0, 0, 0);
+        // SAFETY: the handle is open and all outputs are writable.
+        check(unsafe {
+            ffi::shim_decode(
+                self.handle.as_ptr(),
+                half.into(),
+                &mut width,
+                &mut height,
+                &mut channels,
+            )
+        })?;
+        let row = width as usize * channels as usize;
+        let mut samples = vec![0u16; row * height as usize];
+        // SAFETY: `samples` holds `height` rows of `row` 16-bit samples, the
+        // size LibRaw just reported for this image.
+        check(unsafe {
+            ffi::shim_decode_copy(self.handle.as_ptr(), samples.as_mut_ptr(), row * 2)
+        })?;
+        let rgb = match channels {
+            3 => samples,
+            // Monochrome cameras.
+            1 => samples.iter().flat_map(|&v| [v; 3]).collect(),
+            n => return Err(ImageError::Unsupported(format!("{n} color channels"))),
+        };
+        Ok(LinearBuf { width, height, rgb })
+    }
+}
+
+impl Drop for RawFile {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from shim_open and is closed only here.
+        unsafe { ffi::shim_close(self.handle.as_ptr()) }
+    }
+}
+
+fn check(code: c_int) -> Result<(), ImageError> {
+    if code == 0 {
+        return Ok(());
+    }
+    // SAFETY: LibRaw returns a static string for every code.
+    let text = unsafe { CStr::from_ptr(ffi::shim_error_text(code)) }
+        .to_string_lossy()
+        .into_owned();
+    Err(match code {
+        ffi::FILE_UNSUPPORTED => ImageError::Unsupported(text),
+        ffi::NO_THUMBNAIL | ffi::UNSUPPORTED_THUMBNAIL | ffi::NONEXISTENT_THUMBNAIL => {
+            ImageError::NoPreview
+        }
+        ffi::IO_ERROR => ImageError::Io(std::io::Error::other(text)),
+        _ => ImageError::Corrupt(text),
+    })
+}
+
+fn convert_info(info: &ffi::Info) -> RawInfo {
+    let thumbs = info.thumbs[..info.thumb_count as usize]
+        .iter()
+        .zip(0..)
+        .map(|(t, index)| ThumbInfo {
+            index,
+            width: t.width,
+            height: t.height,
+            is_jpeg: t.is_jpeg != 0,
+        })
+        .collect();
+    RawInfo {
+        width: info.width,
+        height: info.height,
+        orientation: exif_orientation(info.flip),
+        thumbs,
+        make: text(&info.make),
+        model: text(&info.model),
+        lens: text(&info.lens),
+        iso: info.iso,
+        shutter: info.shutter,
+        aperture: info.aperture,
+        focal: info.focal,
+        captured_unix: info.captured_unix,
+        as_shot_mul: info.as_shot_mul,
+    }
+}
+
+fn text(chars: &[c_char]) -> String {
+    let bytes: Vec<u8> = chars
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).trim().to_owned()
+}
+
+/// LibRaw's flip code has one bit each for mirroring columns (1), mirroring
+/// rows (2) and swapping the axes (4). A few cameras give degrees instead.
+fn exif_orientation(flip: i32) -> u8 {
+    match flip {
+        1 => 2,
+        2 => 4,
+        3 | 180 => 3,
+        4 => 5,
+        5 | 270 => 8,
+        6 | 90 => 6,
+        7 => 7,
+        _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exif_orientation;
+
+    #[test]
+    fn flip_codes_become_exif_orientations() {
+        let converted: Vec<u8> = (0..8).map(exif_orientation).collect();
+        assert_eq!(converted, [1, 2, 4, 3, 5, 8, 6, 7]);
+        assert_eq!([90, 180, 270].map(exif_orientation), [6, 3, 8]);
+    }
+}
