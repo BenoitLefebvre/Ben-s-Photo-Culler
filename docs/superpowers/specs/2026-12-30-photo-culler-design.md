@@ -1,0 +1,172 @@
+# BenPhotoCuller: design
+
+Date: 2026-12-30. Status: draft, awaiting approval.
+
+"Decided" marks what the user asked for or chose. "Call" marks the designer's proposal, open to correction.
+
+## Intent
+
+A desktop photo culling app written in Rust, in the spirit of Adobe Bridge, BridgeCraft and PhotoCuller. The assumed purpose (call): get through a large shoot quickly, then take the keepers into an Adobe editor with ratings intact.
+
+Reference workload, measured on the user's drive: one shoot with about 6,450 RAW files (6,246 Canon EOS R5 Mark II CR3, about 200 Fujifilm GFX100S II RAF at roughly 100 megapixels), of which 360 have `.xmp` sidecars. 158 are rated 5 and 158 are cropped; 358 have Camera Raw edits. The files are on an external drive.
+
+## Goals
+
+- Decided: folders on the left, thumbnails in the middle, details on the right (preview image, file details, EXIF).
+- Decided: RAW files from all cameras, plus other image formats.
+- Decided: XMP sidecars drive viewing, rating and display.
+- Decided: display applies ratings, labels, rotation and crop (A) and also develop edits such as exposure and white balance (B).
+- Decided: staged rendering (approach 3 below).
+- Call: keyboard-first culling that stays responsive on the reference shoot.
+
+## Non-goals for version one
+
+Creating or changing develop edits, cloud sync, AI picking, a catalog to import into, Windows and Linux builds, exact matching of Adobe rendering, printing, video playback.
+
+## Anti-goals
+
+- Losing or damaging anything: an original photo changed, or an Adobe edit dropped from a sidecar.
+- An interface that waits on decoding or on the external drive.
+- An approximate rendering presented as exact.
+
+## Constraints
+
+- No library supports every camera. LibRaw has the broadest coverage. An unsupported RAW still appears, using its embedded preview if it has one, otherwise a placeholder with the reason.
+- Adobe's color processing is private, so develop edits are approximated.
+- macOS on Apple silicon first. The core stays free of macOS-only code outside a small platform module.
+
+## Approaches
+
+1. **Adjust the camera's JPEG.** Fast and simple. Cannot recover clipped highlights; white balance and strong exposure changes look wrong.
+2. **Develop every edited RAW.** Closest to Lightroom. Edited thumbnails arrive slowly, especially from GFX files.
+3. **Both, in stages (picked by the user).** Show 1 immediately, replace it with 2 in the background. Fast and closer to Lightroom, at the cost of the most code and a possible one-time color shift.
+
+## What the user sees
+
+```
+┌ Folders ───┬ Filter: ★3+  Label  Rejects  Sort ┬ Details ────┐
+│ ▾ Pictures │ [img] [img] [img] [img]           │ [ preview ] │
+│   ▾ 2026   │ ★★★   ★     ✕     ★★★★★           │ name, size  │
+│     Shoot1 │ [img] [img] [img] [img]           │ camera,lens │
+│     Shoot2 │                                   │ ISO, f/,1/s │
+├────────────┴───────────────────────────────────┴─────────────┤
+│ 6,447 photos · 158 rated · 3 selected · loading 412          │
+└──────────────────────────────────────────────────────────────┘
+```
+
+All three panels are resizable, and the side panels can be hidden. Dark neutral theme (call), so the interface does not tint how color is judged.
+
+### Folders
+Home, Pictures and mounted volumes as roots, with user-pinned favorites. Folders expand lazily. Selecting one shows only its own photos; a toggle includes subfolders. The last folder reopens at launch. A disconnected volume shows a clear message and recovers when it returns.
+
+### Thumbnails
+A virtualized grid with adjustable size. Each cell shows the image, name, stars, label color, reject mark, RAW+JPEG mark and edited badge. Sort by capture time (default), name, rating, size or date modified. Filter by minimum or exact rating, unrated, label, rejected, file type and edited state. When a rating makes a photo leave the active filter, it stays until the selection moves on.
+
+### Details
+Preview; file name, folder, size, dimensions, file dates; camera, lens, focal length, aperture, shutter, ISO, exposure compensation, flash, white balance, capture time, GPS as text; rating and label controls; a summary of develop edits, including those not shown. A collapsed section lists all remaining EXIF tags. Selected text can be copied.
+
+### Full-screen and compare
+Space opens a loupe with next/previous. `Z` toggles fit and 100%. Compare shows 2 to 4 selected photos with synchronized zoom and pan; rating applies to the focused one.
+
+### Keys
+
+| Key | Action |
+|---|---|
+| Arrows, Shift+arrows, Cmd+click | move, extend and toggle selection |
+| `1`-`5`, `0` | rate, clear rating or rejection |
+| `X` | toggle reject |
+| `6`-`9` | red, yellow, green, blue label; pressing again clears it |
+| Space, `Z`, `C`, Esc | loupe, 100% zoom, compare, back |
+| `O` | switch between camera original and edited look |
+| Cmd+Z, Shift+Cmd+Z | undo and redo rating, label and reject changes |
+
+In the grid, a rating applies to the whole selection. An option (off by default) advances to the next photo after rating a single one.
+
+### Finishing
+Copy or move the selected or filtered photos to a chosen folder, with sidecars and paired files. A copy is checked by size and content hash; a move across volumes deletes the source only after that check. Name collisions are resolved up front by a choice of skip or add a suffix; never overwrite. "Move rejects to Trash" names the count and folder and asks for confirmation. There is no permanent delete.
+
+## Formats
+
+- RAW: everything the bundled LibRaw supports, including CR2, CR3, NEF, ARW, RAF, DNG, ORF, RW2 and PEF.
+- Others: JPEG, PNG, TIFF, HEIC/HEIF, AVIF, WebP, GIF (first frame), BMP, and PSD through its flattened composite.
+- An undecodable file gets a placeholder and a readable reason. It never stops the folder from loading.
+
+## Sidecars
+
+- Path: Adobe's convention, `NAME.xmp` beside `NAME.CR3`. When reading, `NAME.CR3.xmp` is also accepted if the first is absent. New sidecars use the Adobe convention.
+- Files with the same base name in one folder where one is RAW and one is JPEG or HEIC form a pair, shown as one photo and rated together through the shared sidecar. The RAW is the image displayed.
+- Other files that share a base name (for example a JPEG and a PSD) stay separate photos. `photoshop:SidecarForExtension` says which one an existing sidecar belongs to. The app never writes one file's rating to a sidecar owned by another; it uses `NAME.EXT.xmp` for the second file.
+- Read: `xmp:Rating`, `xmp:Label`, `tiff:Orientation` and the `crs:` fields below. Both attribute and element forms are valid XMP and must be read. If there is no sidecar, XMP embedded in the image is read. When both exist they are merged by group (call): rating, label, orientation, and all develop edits with crop as one group. The sidecar wins for each group it contains, so a new rating-only sidecar does not hide edits embedded in a DNG.
+- Write: only rating, label and `xmp:MetadataDate`. Reject is `xmp:Rating="-1"`, as Bridge does. Labels are written as Red, Yellow, Green and Blue, Lightroom Classic's default names, because all 358 edited reference sidecars were saved by Lightroom Classic 16.0.1 (call); Bridge's default names are recognized on reading, and unknown label text is preserved and shown in gray.
+- Everything else in the file, including unknown namespaces, must survive a write unchanged.
+- Saves happen immediately on a background thread, by writing a temporary file in the same folder and renaming it over the old one. Before writing, the app re-reads a sidecar that changed on disk and applies its change to the new content.
+- A malformed sidecar is never overwritten: the photo shows a warning and rating it is refused with the reason. A failed save (read-only or full disk) shows a persistent error and restores the previous rating on screen.
+- Originals are never modified. Consequence: Adobe apps normally keep metadata for JPEG, DNG, TIFF and PSD inside the file, so ratings written to a sidecar for those formats may not carry over. The help text says so.
+- Folder watching picks up sidecars changed by other apps.
+
+## Image pipeline
+
+1. **Stage 0:** cached result if valid.
+2. **Stage 1:** embedded preview, oriented and cropped, with edits approximated on it. For photos without edits this is the final result, unless there is no usable preview, in which case the RAW is decoded.
+3. **Stage 2:** for edited RAWs, LibRaw decodes to linear sensor color at the resolution needed, then a develop pass on the graphics chip through `wgpu` applies the edits. The result replaces stage 1.
+
+Work order: the photo being viewed, then visible cells, then the next and previous photos, then the rest of the folder. Work that is no longer wanted is cancelled or dropped. The number of simultaneous RAW decodes is limited by available memory, since GFX files are very large.
+
+At 100% zoom, an embedded preview smaller than the photo is replaced by a full decode, with a visible loading mark.
+
+### Edits applied
+Exposure, contrast, highlights, shadows, whites, blacks (the `2012` fields); temperature and tint; vibrance and saturation; crop and crop angle; parametric and point tone curves; per-color hue, saturation and luminance. The first two groups, with vibrance, saturation and crop, are what the user's files use and must be tuned first. Process versions older than 2012 get crop and rotation only and say so.
+
+### Edits not applied
+Masks, healing, lens corrections, perspective, texture, clarity, dehaze, grain, vignette, color grading, noise reduction, sharpening, creative looks and AI edits. Details lists the active ones by name. Lens corrections are on in every edited file in the reference shoot, so they appear in Details only and do not change the badge.
+
+### Badge
+Any photo shown with develop edits has an "Edited (approx.)" badge. If masks, healing, a creative look or AI edits are active, it reads "Edited (partial)". Adobe's default profiles, such as the "Adobe Color" look in the reference sidecars, do not count as a creative look: the baseline rendering is tuned to resemble Adobe Color.
+
+### Color (call)
+Images are color managed: embedded profiles (sRGB, Adobe RGB, Display P3 and others) are honored, the working output and cache are Display P3, and the window is tagged so macOS converts to the actual display. Images without a profile are treated as sRGB.
+
+### Cache
+In the user's cache folder, never beside the photos. The key covers file path, size, modification time, the develop fields of the sidecar, renderer version and output size. A rating change must not invalidate an image. Default limit 10 GB, least recently used removed first, with a clear button.
+
+## Structure
+
+A Cargo workspace:
+
+| Crate | Responsibility |
+|---|---|
+| `culler-core` | photo model, folder scan, pairing, sort and filter, undo, file operations |
+| `culler-xmp` | read sidecars and edit them without loss |
+| `culler-image` | format detection, previews, decoding, metadata; LibRaw behind a safe interface |
+| `culler-develop` | edit parameters to pixels, with a CPU reference version used in tests |
+| `culler-app` | egui interface, job scheduling, cache, settings |
+
+Only `culler-image` contains unsafe code. A crash in LibRaw on a corrupt file would end the app, so RAW decoding runs in a helper process that can be restarted; the file is then marked unreadable.
+
+LibRaw is bundled with the app, not expected on the machine. The deliverable is a `.app` that runs locally; signing and notarization for distribution are out of scope.
+
+## Success criteria
+
+Targets on this Mac with the reference shoot (calls, to be measured, not yet demonstrated):
+
+- The grid is usable within 1 second of opening the folder, with file names and placeholders; thumbnails then fill in, visible ones first.
+- Scrolling holds 60 frames per second while loading.
+- A rating shows within one frame and is on disk within 1 second.
+- Moving to a prefetched photo in the loupe shows an image within 100 ms.
+- Memory stays under 4 GB.
+- Lightroom Classic shows the ratings and labels the app writes, and all prior edits remain. This needs a manual check by the user. Photos already in a Lightroom catalog need its "Read Metadata from File" command first; the help text says so. How Lightroom treats a `-1` rejection must be checked too, since its own reject flags are not stored in XMP.
+- For a sample of the user's edited photos, the user judges the stage 2 result close enough to cull by, beside an Adobe export.
+
+## Testing
+
+- Sidecars: round-trip tests on copies of real files, comparing everything except the changed fields; malformed, attribute-form, element-form and externally changed files.
+- Develop: CPU reference tests for each edit, GPU against CPU within a tolerance, and image comparison against Lightroom exports if the user supplies some. With exports, tuning to them is an early milestone; without them, the first version uses untuned standard math and the user's review comes later.
+- Decoding: at least one real file for each main format, plus truncated files.
+- File operations: collisions, cross-volume moves, full disk, read-only folders.
+- The builder reads the reference shoot and copies a small sample for tests (call). Sample photos and sidecars show real people and contain contact details, so they are never committed or uploaded.
+- All tests use copies in temporary folders. None write to the user's photo drive.
+- First build task: confirm that LibRaw decodes both reference cameras. If it does not, stop and tell the user before continuing.
+
+## Left to the builder
+
+Crate versions, how LibRaw and libheif (both LGPL) are bound and bundled, exact develop math, cache storage format, thread counts, icon and spacing details.

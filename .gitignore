@@ -1,0 +1,4 @@
+/target/
+.DS_Store
+# local sample photos, never committed
+/samples/
