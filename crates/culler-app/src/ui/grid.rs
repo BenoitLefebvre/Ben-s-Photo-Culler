@@ -13,7 +13,6 @@ use eframe::egui::{
 
 use super::marks;
 use crate::app::CullerApp;
-use crate::command::Command;
 use crate::library::Size;
 use crate::settings::THUMBNAIL_SIZES;
 use crate::theme;
@@ -225,10 +224,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
 
     match action {
         Some(Action::Select(id, modifiers)) => app.click(id, modifiers),
-        Some(Action::Open(id)) => {
-            app.click(id, egui::Modifiers::NONE);
-            app.run(Command::ToggleLoupe);
-        }
+        Some(Action::Open(id)) => app.double_click(id),
         Some(Action::Rate(id, rating)) => app.rate_by_click(id, rating),
         None => {}
     }

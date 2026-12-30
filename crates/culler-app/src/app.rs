@@ -144,6 +144,16 @@ pub struct CullerApp {
     /// where it is, and nothing takes the place of a photo that a key is meant
     /// for.
     held: HashMap<PhotoId, Photo>,
+    /// The photo that was clicked last, even if that took it out of the
+    /// selection. A double click opens it.
+    clicked: Option<PhotoId>,
+    /// The pointer was used, and another click may follow. Until then nothing
+    /// that a click causes may move the cells: see `settle`.
+    is_settling: bool,
+    /// The focus has moved, so that photos are held that need not be.
+    is_release_due: bool,
+    /// The focus has moved by a click, and may be out of view.
+    is_reveal_due: bool,
     /// The focus that was highlighted when the last frame was done.
     seen_focus: Option<PhotoId>,
     /// Where each photo was in the library when last looked up.
@@ -183,6 +193,10 @@ impl CullerApp {
             unsaved: config.unsaved,
             is_unsaved: Arc::default(),
             held: HashMap::new(),
+            clicked: None,
+            is_settling: false,
+            is_release_due: false,
+            is_reveal_due: false,
             seen_focus: None,
             index: HashMap::new(),
             is_listed: false,
@@ -208,6 +222,10 @@ impl CullerApp {
         self.textures.clear();
         self.is_listed = false;
         self.held.clear();
+        self.clicked = None;
+        self.is_settling = false;
+        self.is_release_due = false;
+        self.is_reveal_due = false;
         self.seen_focus = None;
         self.refresh();
     }
@@ -267,13 +285,14 @@ impl CullerApp {
             Some(columns) => selection.move_by(dx, dy, columns, extend),
             None => selection.move_by(dx + dy, 0, 1, false),
         });
+        self.release();
         self.grid.reveal_focus();
     }
 
     pub(crate) fn click(&mut self, id: PhotoId, modifiers: egui::Modifiers) {
         // Also one that is taken out of the selection: the user points at it.
         self.hold(&[id]);
-        self.change_selection_but_hold(Some(id), |selection| {
+        self.change_selection(|selection| {
             if modifiers.command {
                 selection.toggle(id);
             } else if modifiers.shift {
@@ -282,31 +301,84 @@ impl CullerApp {
                 selection.click(id);
             }
         });
+        self.clicked = Some(id);
+        self.is_settling = true;
     }
 
+    /// Opens the photo that the first of the two clicks was on. `seen` is the
+    /// one that is there now.
+    pub(crate) fn double_click(&mut self, seen: PhotoId) {
+        let id = self.clicked.unwrap_or(seen);
+        self.click(id, egui::Modifiers::NONE);
+        // Else it has been deleted since.
+        if self.selection.focused() == Some(id) {
+            self.run(Command::ToggleLoupe);
+        }
+    }
+
+    /// Changes the selection. If that moves the focus, the photos that were held
+    /// before are to be released: at once after a key, later after a click.
     fn change_selection(&mut self, change: impl FnOnce(&mut Selection)) {
-        self.change_selection_but_hold(None, change);
-    }
-
-    /// Changes the selection. If that moves the focus, the other photos are no
-    /// longer held in place, except for `clicked`.
-    fn change_selection_but_hold(
-        &mut self,
-        clicked: Option<PhotoId>,
-        change: impl FnOnce(&mut Selection),
-    ) {
         let before = self.selection.focused();
         change(&mut self.selection);
         self.hold(&self.selection.ids());
         if self.selection.focused() != before {
-            let count = self.held.len();
-            let selection = &self.selection;
-            self.held
-                .retain(|&id, _| selection.contains(id) || clicked == Some(id));
-            if self.held.len() != count {
-                self.refresh();
-            }
+            self.clicked = None;
+            self.is_release_due = true;
         }
+    }
+
+    /// If the focus has moved, only what is selected or was clicked last is
+    /// still held in place.
+    fn release(&mut self) {
+        if !std::mem::take(&mut self.is_release_due) {
+            return;
+        }
+        let count = self.held.len();
+        let (selection, clicked) = (&self.selection, self.clicked);
+        self.held
+            .retain(|&id, _| selection.contains(id) || clicked == Some(id));
+        if self.held.len() != count {
+            self.refresh();
+        }
+    }
+
+    /// Whether the cells have to stay where they are for the pointer. If not,
+    /// does what was put off for it.
+    ///
+    /// Releasing photos closes the gaps they leave, and scrolling moves all
+    /// cells. If that happened right after a click, the second half of a double
+    /// click, or a quick click on another photo, would reach a cell that slid
+    /// under the pointer. So it waits until no button is down, a next click would
+    /// not make a double click, and the pointer has come to rest: while it
+    /// moves, the user is aiming at a cell. A key needs no such wait, because it
+    /// acts on the selection, wherever that is.
+    fn settle(&mut self, ctx: &egui::Context) -> bool {
+        if !self.is_settling {
+            return false;
+        }
+        let delay = ctx.options(|options| options.input_options.max_double_click_delay) as f32;
+        let (is_down, since) = ctx.input(|input| {
+            let pointer = &input.pointer;
+            let since = pointer.time_since_last_click();
+            let since = since.min(pointer.time_since_last_movement());
+            (pointer.any_down(), since)
+        });
+        if is_down {
+            // Letting go draws a frame.
+            return true;
+        }
+        if since <= delay {
+            let rest = Duration::from_secs_f32(delay - since) + Duration::from_millis(1);
+            ctx.request_repaint_after(rest);
+            return true;
+        }
+        self.is_settling = false;
+        self.release();
+        if std::mem::take(&mut self.is_reveal_due) {
+            self.grid.reveal_focus();
+        }
+        false
     }
 
     /// From now on, `ids` keep their place.
@@ -354,24 +426,30 @@ impl CullerApp {
     fn rate_by_key(&mut self, rating: Rating) {
         // The photo may have been scrolled away.
         self.grid.reveal_focus();
-        self.rate(&self.targets(), rating);
+        if self.rate(&self.targets(), rating) {
+            self.release();
+        }
     }
 
     /// Rates the photo whose mark was clicked, or the selection it is part of.
     pub(crate) fn rate_by_click(&mut self, id: PhotoId, rating: Rating) {
         let targets = self.targets_of_click(id);
+        self.is_settling = true;
+        self.clicked = None;
         if !self.selection.contains(id) {
             self.click(id, egui::Modifiers::NONE);
         }
-        self.rate(&targets, rating);
+        self.is_reveal_due |= self.rate(&targets, rating);
     }
 
-    fn rate(&mut self, targets: &[PhotoId], rating: Rating) {
-        // Before anything can move.
+    /// Returns whether that moved the focus to the next photo.
+    fn rate(&mut self, targets: &[PhotoId], rating: Rating) -> bool {
+        // Before anything can move, and held so that it is still there after.
         let next = match targets {
             [single] if self.settings.auto_advance => self.after(*single),
             _ => None,
         };
+        self.hold(next.as_slice());
         let change = Change {
             rating: Some(rating),
             label: None,
@@ -380,14 +458,16 @@ impl CullerApp {
         self.refresh();
         if let Some(next) = next {
             self.change_selection(|selection| selection.click(next));
-            self.grid.reveal_focus();
         }
+        next.is_some()
     }
 
+    /// The next photo on screen that has not been deleted meanwhile.
     fn after(&self, id: PhotoId) -> Option<PhotoId> {
         let shown = self.selection.visible();
         let at = shown.iter().position(|&other| other == id)?;
-        shown.get(at + 1).copied()
+        let mut others = shown[at + 1..].iter().copied();
+        others.find(|&id| self.photo(id).is_some())
     }
 
     pub fn photo(&self, id: PhotoId) -> Option<&Photo> {
@@ -456,6 +536,7 @@ impl CullerApp {
             self.is_listed |= self.library.errors().len() == errors;
             self.is_stale = true;
         }
+        let is_still = self.settle(ctx);
         if !self.is_stale {
             return;
         }
@@ -464,6 +545,9 @@ impl CullerApp {
             || !photos
                 .iter()
                 .all(|photo| self.index.contains_key(&photo.id));
+        if is_still && !is_other_list {
+            return;
+        }
         match SORT_INTERVAL.checked_sub(self.sorted_at.elapsed()) {
             Some(wait) if !is_other_list => ctx.request_repaint_after(wait),
             _ => self.refresh(),

@@ -6,9 +6,10 @@ mod support;
 mod window;
 
 use culler_app::app::{CullerApp, Mode};
+use culler_app::command::Command;
 use culler_app::library::Look;
 use culler_core::{RatingFilter, SortKey};
-use eframe::egui::{self, Event, Key, Modifiers, PointerButton, vec2};
+use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, vec2};
 use egui_kittest::kittest::Queryable;
 use support::*;
 use window::{CMD, Window};
@@ -52,6 +53,7 @@ fn a_key_rates_the_kept_photo_that_was_clicked() {
     let mut window = two_just_rated(&fixture, false);
     window.click_cell("a.jpg, 3 stars", Modifiers::NONE);
     assert_eq!(window.selected(), ["a"]);
+    window.harness.run_steps(8);
     assert_eq!(window.shown(), ["a", "c", "d", "e"], "b is released");
     window.press(Key::Num5);
     assert_eq!(window.rating("a"), STARS(5));
@@ -171,33 +173,38 @@ fn the_same_key_counts_for_a_mixed_selection_before_it_takes_back() {
     assert_eq!(window.rating("b"), STARS(0));
 }
 
-/// Clicks twice in a row at the place of a mark, whatever is there then.
-fn double_click(window: &mut Window, mark: &str) {
-    window.harness.run_steps(30);
-    let pos = window.harness.get_by_label(mark).rect().center();
+/// Clicks at `pos`, whatever is there. The next click can make this one a
+/// double click if it is one or two calls away.
+fn click_at(window: &mut Window, pos: Pos2, modifiers: Modifiers) {
     // A frame takes a quarter of a second here.
     let options = |options: &mut egui::Options| {
         options.input_options.max_double_click_delay = 1.0;
     };
     window.harness.ctx.options_mut(options);
-    for _ in 0..2 {
-        let click = [true, false].map(|pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        });
-        window
-            .harness
-            .input_mut()
-            .events
-            .push(Event::PointerMoved(pos));
-        window.harness.input_mut().events.extend(click);
-        window.harness.step();
-        // In between, what is there now shows its marks.
-        window.harness.step();
-    }
-    window.harness.run();
+    let click = [true, false].map(|pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers,
+    });
+    let events = &mut window.harness.input_mut().events;
+    events.push(Event::PointerMoved(pos));
+    events.push(Event::ModifiersChanged(modifiers));
+    events.extend(click);
+    window.harness.step();
+    let released = Event::ModifiersChanged(Modifiers::NONE);
+    window.harness.input_mut().events.push(released);
+    // What is there now shows its marks.
+    window.harness.step();
+}
+
+/// Clicks twice in a row at the place of a mark, whatever is there then.
+fn double_click(window: &mut Window, mark: &str) {
+    window.harness.run_steps(30);
+    let pos = window.harness.get_by_label(mark).rect().center();
+    click_at(window, pos, Modifiers::NONE);
+    click_at(window, pos, Modifiers::NONE);
+    window.harness.run_steps(8);
 }
 
 #[test]
@@ -322,4 +329,201 @@ fn a_key_brings_the_photo_that_it_rates_into_view() {
     assert!(window.harness.query_by_label("11.jpg").is_none());
     window.press(Key::Num3);
     assert!(window.cell("10.jpg, 3 stars").rect().top() >= 0.0);
+}
+
+/// Shows only photos without a rating, with `a` focused and just rated.
+fn first_just_rated(fixture: &Fixture) -> Window {
+    let mut window = fixture.loaded_window(5);
+    window.app().filter.rating = RatingFilter::Unrated;
+    window.press(Key::ArrowRight);
+    window.press(Key::Num3);
+    window.harness.run_steps(8);
+    assert_eq!(window.shown(), ["a", "b", "c", "d", "e"]);
+    window
+}
+
+#[test]
+fn a_double_click_opens_the_photo_that_was_clicked() {
+    let fixture = five();
+    let mut window = first_just_rated(&fixture);
+    let pos = window.cell("b.jpg").rect().center();
+    click_at(&mut window, pos, Modifiers::NONE);
+    click_at(&mut window, pos, Modifiers::NONE);
+    assert_eq!(window.app().mode, Mode::Loupe);
+    assert_eq!(window.selected(), ["b"]);
+    window.harness.run_steps(8);
+    assert_eq!(window.selected(), ["b"]);
+    assert_eq!(window.shown(), ["b", "c", "d", "e"]);
+}
+
+/// How long after a click another one still makes a double click.
+fn set_double_click_delay(window: &Window, seconds: f64) {
+    window.harness.ctx.options_mut(|options| {
+        options.input_options.max_double_click_delay = seconds;
+    });
+}
+
+fn click_again(window: &mut Window, pos: Pos2) {
+    let click = [true, false].map(|pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    });
+    window.harness.input_mut().events.extend(click);
+    window.harness.step();
+}
+
+#[test]
+fn a_double_click_opens_that_photo_even_if_another_is_deleted_meanwhile() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    let pos = window.cell("b.jpg").rect().center();
+    click_at(&mut window, pos, Modifiers::NONE);
+    set_double_click_delay(&window, 1000.0);
+    fs::remove_file(fixture.path("a.jpg")).unwrap();
+    window.until("the new list", |app| app.selection.visible().len() == 4);
+    window.harness.step();
+    click_again(&mut window, pos);
+    assert_eq!(window.app().mode, Mode::Loupe);
+    assert_eq!(window.selected(), ["b"]);
+}
+
+#[test]
+fn a_double_click_on_a_photo_that_is_deleted_meanwhile_opens_no_other() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    let pos = window.cell("b.jpg").rect().center();
+    click_at(&mut window, pos, Modifiers::NONE);
+    set_double_click_delay(&window, 1000.0);
+    fs::remove_file(fixture.path("b.jpg")).unwrap();
+    window.until("the new list", |app| app.selection.visible().len() == 4);
+    window.harness.step();
+    click_again(&mut window, pos);
+    assert_eq!(window.app().mode, Mode::Grid);
+}
+
+#[test]
+fn a_rating_from_another_program_moves_nothing_right_after_a_click() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.app().filter.rating = RatingFilter::Unrated;
+    let pos = window.cell("b.jpg").rect().center();
+    click_at(&mut window, pos, Modifiers::NONE);
+    set_double_click_delay(&window, 1000.0);
+    fixture.write("a.xmp", sidecar("xmp:Rating=\"4\""));
+    window.until("the rating", |app| {
+        app.library.photos()[0].xmp.rating == STARS(4)
+    });
+    // Longer than the grid waits to sort.
+    std::thread::sleep(Duration::from_millis(400));
+    window.harness.step();
+    assert_eq!(window.shown(), ["a", "b", "c", "d", "e"]);
+    set_double_click_delay(&window, 0.1);
+    window.until("the new list", |app| app.selection.visible().len() == 4);
+}
+
+#[test]
+fn nothing_moves_while_the_pointer_does_after_a_click() {
+    let fixture = five();
+    let mut window = first_just_rated(&fixture);
+    let pos = window.cell("b.jpg").rect().center();
+    let target = window.cell("d.jpg").rect().center();
+    click_at(&mut window, pos, Modifiers::NONE);
+    set_double_click_delay(&window, 0.3);
+    for step in 1..=10 {
+        let on_the_way = pos.lerp(target, step as f32 / 10.0);
+        window.harness.event(Event::PointerMoved(on_the_way));
+        window.harness.step();
+    }
+    click_again(&mut window, target);
+    assert_eq!(window.selected(), ["d"]);
+    window.harness.run_steps(8);
+    assert_eq!(window.shown(), ["b", "c", "d", "e"]);
+}
+
+#[test]
+fn quick_clicks_on_several_photos_reach_those_that_were_seen() {
+    for (modifiers, expected) in [
+        (Modifiers::NONE, vec!["d"]),
+        (CMD, vec!["b", "d"]),
+        (SHIFT, vec!["b", "c", "d"]),
+    ] {
+        let fixture = five();
+        let mut window = first_just_rated(&fixture);
+        let [first, second] = ["b.jpg", "d.jpg"].map(|name| window.cell(name).rect().center());
+        click_at(&mut window, first, Modifiers::NONE);
+        click_at(&mut window, second, modifiers);
+        assert_eq!(window.selected(), expected);
+        window.harness.run_steps(8);
+        assert_eq!(window.selected(), expected);
+        assert_eq!(window.shown(), ["b", "c", "d", "e"]);
+    }
+}
+
+#[test]
+fn auto_advance_by_click_does_not_move_the_next_photo_away() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.app().filter.rating = RatingFilter::Unrated;
+    window.app().settings.auto_advance = true;
+    window.cell("a.jpg").hover();
+    window.harness.run();
+    let star = window.harness.get_by_label("4 stars (4)").rect().center();
+    let other = window.cell("d.jpg").rect().center();
+    click_at(&mut window, star, Modifiers::NONE);
+    assert_eq!(window.selected(), ["b"]);
+    click_at(&mut window, other, Modifiers::NONE);
+    assert_eq!(window.selected(), ["d"]);
+    assert_eq!(window.rating("a"), STARS(4));
+}
+
+/// Unrated photos with auto-advance and `a` focused. Then the library learns
+/// something that the grid does not show yet.
+fn before_the_grid_knows(
+    fixture: &Fixture,
+    change: impl FnOnce(),
+    is_known: impl Fn(&[Photo]) -> bool,
+) -> Window {
+    let mut window = fixture.loaded_window(5);
+    window.app().filter.rating = RatingFilter::Unrated;
+    window.app().settings.auto_advance = true;
+    window.press(Key::ArrowRight);
+    change();
+    let library = &mut window.app().library;
+    let start = Instant::now();
+    while !is_known(library.photos()) {
+        assert!(start.elapsed() < LIMIT);
+        library.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(window.app().selection.visible().len(), 5);
+    window
+}
+
+#[test]
+fn auto_advance_moves_on_if_the_next_photo_has_just_been_rated_elsewhere() {
+    let fixture = five();
+    let rate_b = || {
+        fixture.write("b.xmp", sidecar("xmp:Rating=\"2\""));
+    };
+    let is_known = |photos: &[Photo]| photos[1].xmp.rating == STARS(2);
+    let mut window = before_the_grid_knows(&fixture, rate_b, is_known);
+    window.app().run(Command::Rate(4));
+    assert_eq!(window.selected(), ["b"], "the one that was next on screen");
+    window.app().run(Command::Rate(1));
+    assert_eq!(window.rating("a"), STARS(4));
+    assert_eq!(window.rating("b"), STARS(1));
+}
+
+#[test]
+fn auto_advance_skips_a_photo_that_has_just_been_deleted() {
+    let fixture = five();
+    let delete_b = || fs::remove_file(fixture.path("b.jpg")).unwrap();
+    let mut window = before_the_grid_knows(&fixture, delete_b, |photos| photos.len() == 4);
+    window.app().run(Command::Rate(4));
+    assert_eq!(window.selected(), ["c"]);
+    window.app().run(Command::Rate(1));
+    assert_eq!(window.rating("a"), STARS(4));
+    assert_eq!(window.rating("c"), STARS(1));
 }
