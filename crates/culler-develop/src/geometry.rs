@@ -1,0 +1,531 @@
+use culler_image::PixelBuf;
+use culler_xmp::Crop;
+use fast_image_resize::images::{Image, ImageRef};
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use rayon::prelude::*;
+
+/// How a stored image is framed. The crop applies first, then the orientation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Geometry {
+    /// EXIF orientation. Values outside 1 to 8 mean upright.
+    pub orientation: u8,
+    pub crop: Option<Crop>,
+}
+
+/// The part of the source to show, in source pixels: a rectangle that starts
+/// at `left`, `top` and is turned clockwise around that corner.
+struct Frame {
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+    sin: f64,
+    cos: f64,
+}
+
+impl Frame {
+    fn new((width, height): (u32, u32), crop: Option<&Crop>) -> Frame {
+        let (w, h) = (f64::from(width), f64::from(height));
+        crop.and_then(|c| Frame::cropped(w, h, c)).unwrap_or(Frame {
+            left: 0.0,
+            top: 0.0,
+            width: w,
+            height: h,
+            sin: 0.0,
+            cos: 1.0,
+        })
+    }
+
+    /// `None` if the crop has no area.
+    fn cropped(w: f64, h: f64, crop: &Crop) -> Option<Frame> {
+        let edge = |fraction: f32, size: f64| f64::from(fraction).clamp(0.0, 1.0) * size;
+        let (left, right) = (edge(crop.left, w), edge(crop.right, w));
+        let (top, bottom) = (edge(crop.top, h), edge(crop.bottom, h));
+        let (sin, cos) = f64::from(crop.angle).to_radians().sin_cos();
+        // The two stored corners are opposite corners of the turned rectangle.
+        let (dx, dy) = (right - left, bottom - top);
+        let frame = Frame {
+            left,
+            top,
+            width: dx * cos + dy * sin,
+            height: dy * cos - dx * sin,
+            sin,
+            cos,
+        };
+        // Not a `<=` test, so that NaN is refused too.
+        let has_area = dx > 0.0 && dy > 0.0 && frame.width > 0.0 && frame.height > 0.0;
+        has_area.then_some(frame)
+    }
+
+    fn is_turned(&self) -> bool {
+        self.sin != 0.0
+    }
+
+    /// The size in pixels, reduced to fit `max_edge`.
+    fn size(&self, max_edge: Option<u32>) -> (u32, u32) {
+        let long = self.width.max(self.height);
+        let scale = max_edge.map_or(1.0, |max| (f64::from(max) / long).min(1.0));
+        let pixels = |length: f64| ((length * scale).round() as u32).max(1);
+        (pixels(self.width), pixels(self.height))
+    }
+}
+
+fn swaps_axes(orientation: u8) -> bool {
+    (5..=8).contains(&orientation)
+}
+
+/// The size of a `src` sized image once cropped and turned upright.
+pub fn output_size(src: (u32, u32), g: &Geometry) -> (u32, u32) {
+    if src.0 == 0 || src.1 == 0 {
+        return (0, 0);
+    }
+    let (width, height) = Frame::new(src, g.crop.as_ref()).size(None);
+    if swaps_axes(g.orientation) {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
+/// Crops and turns an image. `max_edge` limits the longer side of the result,
+/// which is never enlarged.
+pub fn apply_geometry(src: &PixelBuf, g: &Geometry, max_edge: Option<u32>) -> PixelBuf {
+    if src.width == 0 || src.height == 0 {
+        return PixelBuf::default();
+    }
+    let frame = Frame::new((src.width, src.height), g.crop.as_ref());
+    let size = frame.size(max_edge);
+    let cropped = if frame.is_turned() {
+        turned_crop(src, &frame, size)
+    } else {
+        straight_crop(src, &frame, size)
+    };
+    orient(cropped, g.orientation)
+}
+
+fn straight_crop(src: &PixelBuf, frame: &Frame, (width, height): (u32, u32)) -> PixelBuf {
+    if (f64::from(width), f64::from(height)) != (frame.width.round(), frame.height.round()) {
+        let area = (frame.left, frame.top, frame.width, frame.height);
+        return resize(src, area, (width, height));
+    }
+    if (width, height) == (src.width, src.height) {
+        return src.clone();
+    }
+    // Same scale: copy whole pixels, which keeps them exact.
+    let left = (frame.left.round() as u32).min(src.width - width) as usize;
+    let top = (frame.top.round() as u32).min(src.height - height) as usize;
+    let rgb = src
+        .rgb
+        .chunks_exact(src.width as usize * 3)
+        .skip(top)
+        .take(height as usize)
+        .flat_map(|row| &row[left * 3..(left + width as usize) * 3])
+        .copied()
+        .collect();
+    PixelBuf { width, height, rgb }
+}
+
+fn turned_crop(src: &PixelBuf, frame: &Frame, (width, height): (u32, u32)) -> PixelBuf {
+    // Source pixels per output pixel.
+    let (step_x, step_y) = (
+        frame.width / f64::from(width),
+        frame.height / f64::from(height),
+    );
+    let shrink = step_x.min(step_y).max(1.0);
+
+    // Shrink the area around the crop first, with proper averaging, so that
+    // turning it is a plain interpolation.
+    let (across_x, across_y) = (frame.width * frame.cos, frame.width * frame.sin);
+    let (down_x, down_y) = (-frame.height * frame.sin, frame.height * frame.cos);
+    let margin = 3.0 * shrink;
+    let span = |start: f64, a: f64, b: f64, limit: u32| {
+        let low = start + a.min(0.0) + b.min(0.0) - margin;
+        let high = start + a.max(0.0) + b.max(0.0) + margin;
+        let limit = f64::from(limit);
+        // The crop starts inside the image, so at least one pixel remains.
+        (low.floor().max(0.0), high.ceil().min(limit))
+    };
+    let (x0, x1) = span(frame.left, across_x, down_x, src.width);
+    let (y0, y1) = span(frame.top, across_y, down_y, src.height);
+    let shrunk;
+    let (area, x0, y0, scale_x, scale_y) = if shrink > 1.0 {
+        let pixels = |length: f64| ((length / shrink).round() as u32).max(1);
+        let size = (pixels(x1 - x0), pixels(y1 - y0));
+        shrunk = resize(src, (x0, y0, x1 - x0, y1 - y0), size);
+        let scale_x = f64::from(size.0) / (x1 - x0);
+        let scale_y = f64::from(size.1) / (y1 - y0);
+        (&shrunk, x0, y0, scale_x, scale_y)
+    } else {
+        (src, 0.0, 0.0, 1.0, 1.0)
+    };
+
+    let mut rgb = vec![0; width as usize * height as usize * 3];
+    rgb.par_chunks_exact_mut(width as usize * 3)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let v = (y as f64 + 0.5) * step_y;
+            for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let u = (x as f64 + 0.5) * step_x;
+                let sx = frame.left + u * frame.cos - v * frame.sin;
+                let sy = frame.top + u * frame.sin + v * frame.cos;
+                let (sx, sy) = ((sx - x0) * scale_x - 0.5, (sy - y0) * scale_y - 0.5);
+                *pixel = interpolate(area, sx, sy);
+            }
+        });
+    PixelBuf { width, height, rgb }
+}
+
+/// The color at a position between pixel centres. Beyond the edge, the edge
+/// pixels continue.
+fn interpolate(src: &PixelBuf, x: f64, y: f64) -> [u8; 3] {
+    let (column, row) = (x.floor(), y.floor());
+    let weights_x = catmull_rom((x - column) as f32);
+    let weights_y = catmull_rom((y - row) as f32);
+    let clamp = |i: i64, size: u32| i.clamp(0, i64::from(size) - 1) as usize;
+    let columns = [-1, 0, 1, 2].map(|i| clamp(column as i64 + i, src.width) * 3);
+    let mut sum = [0.0; 3];
+    for (i, weight_y) in (-1..).zip(weights_y) {
+        let start = clamp(row as i64 + i, src.height) * src.width as usize * 3;
+        for (column, weight_x) in columns.iter().zip(weights_x) {
+            let pixel = &src.rgb[start + column..start + column + 3];
+            for (sum, &value) in sum.iter_mut().zip(pixel) {
+                *sum += f32::from(value) * weight_x * weight_y;
+            }
+        }
+    }
+    sum.map(|v| v.round() as u8)
+}
+
+/// Weights of the four samples around a position `t` past the second one.
+fn catmull_rom(t: f32) -> [f32; 4] {
+    let (t2, t3) = (t * t, t * t * t);
+    [
+        (-t3 + 2.0 * t2 - t) / 2.0,
+        (3.0 * t3 - 5.0 * t2 + 2.0) / 2.0,
+        (-3.0 * t3 + 4.0 * t2 + t) / 2.0,
+        (t3 - t2) / 2.0,
+    ]
+}
+
+/// Scales the `left, top, width, height` area of an image to `size`.
+fn resize(src: &PixelBuf, area: (f64, f64, f64, f64), (width, height): (u32, u32)) -> PixelBuf {
+    let view = ImageRef::new(src.width, src.height, &src.rgb, PixelType::U8x3)
+        .expect("a PixelBuf holds width x height pixels");
+    let mut out = Image::new(width, height, PixelType::U8x3);
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom))
+        .crop(area.0, area.1, area.2, area.3);
+    Resizer::new()
+        .resize(&view, &mut out, &options)
+        .expect("the area lies inside the image");
+    PixelBuf {
+        width,
+        height,
+        rgb: out.into_vec(),
+    }
+}
+
+/// Turns or mirrors stored pixels as the EXIF orientation asks.
+fn orient(src: PixelBuf, orientation: u8) -> PixelBuf {
+    if !(2..=8).contains(&orientation) {
+        return src;
+    }
+    let (w, h) = (src.width as usize, src.height as usize);
+    let (width, height) = if swaps_axes(orientation) {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    let pixels = src.rgb.as_chunks::<3>().0;
+    let mut rgb = vec![0; src.rgb.len()];
+    rgb.par_chunks_exact_mut(width * 3)
+        .enumerate()
+        .for_each(|(y, row)| {
+            for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let (sx, sy) = match orientation {
+                    2 => (w - 1 - x, y),
+                    3 => (w - 1 - x, h - 1 - y),
+                    4 => (x, h - 1 - y),
+                    5 => (y, x),
+                    6 => (y, h - 1 - x),
+                    7 => (w - 1 - y, h - 1 - x),
+                    _ => (w - 1 - y, x),
+                };
+                *pixel = pixels[sy * w + sx];
+            }
+        });
+    PixelBuf {
+        width: width as u32,
+        height: height as u32,
+        rgb,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain(orientation: u8) -> Geometry {
+        Geometry {
+            orientation,
+            crop: None,
+        }
+    }
+
+    fn crop(left: f32, top: f32, right: f32, bottom: f32, angle: f32) -> Geometry {
+        Geometry {
+            orientation: 1,
+            crop: Some(Crop {
+                left,
+                top,
+                right,
+                bottom,
+                angle,
+            }),
+        }
+    }
+
+    /// An image whose pixels are given by a function of the pixel position.
+    fn image(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 3]) -> PixelBuf {
+        let rgb = (0..height)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .flat_map(|(x, y)| pixel(x, y))
+            .collect();
+        PixelBuf { width, height, rgb }
+    }
+
+    fn at(image: &PixelBuf, x: u32, y: u32) -> [u8; 3] {
+        let i = (y * image.width + x) as usize * 3;
+        image.rgb[i..i + 3].try_into().unwrap()
+    }
+
+    fn reds(image: &PixelBuf) -> Vec<u8> {
+        image.rgb.chunks(3).map(|p| p[0]).collect()
+    }
+
+    /// The crop of a rectangle turned by `angle` around `centre`, from the
+    /// definition: its first and third corners, as fractions of the image.
+    fn crop_of(src: (u32, u32), centre: (f64, f64), size: (f64, f64), angle: f64) -> Geometry {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let (hw, hh) = (size.0 / 2.0, size.1 / 2.0);
+        let (dx, dy) = (hw * cos - hh * sin, hw * sin + hh * cos);
+        let (w, h) = (f64::from(src.0), f64::from(src.1));
+        crop(
+            ((centre.0 - dx) / w) as f32,
+            ((centre.1 - dy) / h) as f32,
+            ((centre.0 + dx) / w) as f32,
+            ((centre.1 + dy) / h) as f32,
+            angle as f32,
+        )
+    }
+
+    #[test]
+    fn all_orientations() {
+        // 1 2
+        // 3 4
+        // 5 6
+        let src = image(2, 3, |x, y| [(y * 2 + x + 1) as u8; 3]);
+        let expected: [(u8, u32, u32, [u8; 6]); 8] = [
+            (1, 2, 3, [1, 2, 3, 4, 5, 6]),
+            (2, 2, 3, [2, 1, 4, 3, 6, 5]),
+            (3, 2, 3, [6, 5, 4, 3, 2, 1]),
+            (4, 2, 3, [5, 6, 3, 4, 1, 2]),
+            (5, 3, 2, [1, 3, 5, 2, 4, 6]),
+            (6, 3, 2, [5, 3, 1, 6, 4, 2]),
+            (7, 3, 2, [6, 4, 2, 5, 3, 1]),
+            (8, 3, 2, [2, 4, 6, 1, 3, 5]),
+        ];
+        for (orientation, width, height, pixels) in expected {
+            let g = plain(orientation);
+            let out = apply_geometry(&src, &g, None);
+            assert_eq!((out.width, out.height), (width, height), "{orientation}");
+            assert_eq!(reds(&out), pixels, "{orientation}");
+            assert_eq!(output_size((2, 3), &g), (width, height), "{orientation}");
+        }
+    }
+
+    #[test]
+    fn unknown_orientation_is_upright() {
+        let src = image(2, 3, |x, y| [(y * 2 + x) as u8; 3]);
+        for orientation in [0, 9] {
+            assert_eq!(apply_geometry(&src, &plain(orientation), None), src);
+        }
+    }
+
+    #[test]
+    fn crop_is_taken_before_orientation() {
+        let src = image(4, 2, |x, y| [(y * 4 + x) as u8; 3]);
+        // The left half, turned a quarter turn counterclockwise.
+        let g = Geometry {
+            orientation: 8,
+            ..crop(0.0, 0.0, 0.5, 1.0, 0.0)
+        };
+        let out = apply_geometry(&src, &g, None);
+        assert_eq!((out.width, out.height), (2, 2));
+        assert_eq!(reds(&out), [1, 5, 0, 4]);
+
+        let g = Geometry {
+            orientation: 8,
+            ..crop(0.0, 0.0, 1.0, 0.5, 0.0)
+        };
+        assert_eq!(output_size((400, 200), &g), (100, 400));
+    }
+
+    #[test]
+    fn angled_crop_keeps_its_ratio() {
+        for angle in [3.32, -3.85] {
+            let g = crop_of((6000, 4000), (3000.0, 1900.0), (4000.0, 2500.0), angle);
+            let (w, h) = output_size((6000, 4000), &g);
+            let ratio = f64::from(w) / f64::from(h);
+            assert!((ratio - 1.6).abs() < 0.003, "{angle}: {w}x{h}");
+        }
+    }
+
+    /// Draws a rectangle turned by the angle, each quarter in its own color,
+    /// and expects the crop to return exactly that rectangle, upright.
+    #[test]
+    fn angled_crop_returns_the_rectangle_upright() {
+        const QUARTERS: [[u8; 3]; 4] =
+            [[220, 30, 30], [30, 220, 30], [30, 30, 220], [220, 220, 30]];
+        let (centre, size) = ((290.0, 210.0), (320.0, 200.0));
+        for angle in [3.32_f64, -3.85, 20.0] {
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let src = image(600, 400, |x, y| {
+                let (dx, dy) = (f64::from(x) + 0.5 - centre.0, f64::from(y) + 0.5 - centre.1);
+                let (u, v) = (dx * cos + dy * sin, -dx * sin + dy * cos);
+                if u.abs() > size.0 / 2.0 || v.abs() > size.1 / 2.0 {
+                    return [128; 3];
+                }
+                QUARTERS[usize::from(u > 0.0) + 2 * usize::from(v > 0.0)]
+            });
+            let g = crop_of((600, 400), centre, size, angle);
+            for max_edge in [None, Some(160)] {
+                let out = apply_geometry(&src, &g, max_edge);
+                let scale = if max_edge.is_some() { 2 } else { 1 };
+                assert_eq!((out.width, out.height), (320 / scale, 200 / scale));
+                for y in 0..out.height {
+                    for x in 0..out.width {
+                        let (cx, cy) = (out.width / 2, out.height / 2);
+                        // Blending is expected within 3 pixels of an edge.
+                        let near =
+                            |v: u32, mid: u32| v < 3 || v + 3 >= mid * 2 || v.abs_diff(mid) < 3;
+                        if near(x, cx) || near(y, cy) {
+                            continue;
+                        }
+                        let want = QUARTERS[usize::from(x > cx) + 2 * usize::from(y > cy)];
+                        let got = at(&out, x, y);
+                        assert!(
+                            got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3),
+                            "{angle} {max_edge:?} at {x},{y}: {got:?}, not {want:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn angled_crop_samples_positions_precisely() {
+        // Brightness is the x position, so an offset or scale error shows up
+        // directly in the levels.
+        let src = image(250, 200, |x, _| [x as u8; 3]);
+        let angle = 5.0_f64;
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let g = crop_of((250, 200), (125.0, 100.0), (160.0, 100.0), angle);
+        for (max_edge, step) in [(None, 1.0), (Some(80), 2.0)] {
+            let out = apply_geometry(&src, &g, max_edge);
+            for (x, y) in [(10, 10), (60, 15), (15, 40), (40, 25)] {
+                let u = (f64::from(x) + 0.5) * step - 80.0;
+                let v = (f64::from(y) + 0.5) * step - 50.0;
+                let want = 125.0 + u * cos - v * sin - 0.5;
+                let got = f64::from(at(&out, x, y)[0]);
+                assert!((got - want).abs() <= 1.0, "{x},{y}: {got}, not {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn crop_outside_the_image_is_clamped() {
+        let src = image(10, 8, |x, y| [(y * 10 + x) as u8; 3]);
+        let out = apply_geometry(&src, &crop(-0.01, -0.02, 1.01, 1.0001, 0.0), None);
+        assert_eq!(out, src);
+        // An angled one has nothing to show beyond the edge, but must not fail.
+        let g = crop(-0.01, -0.02, 1.01, 1.02, 4.0);
+        let out = apply_geometry(&src, &g, None);
+        assert_eq!((out.width, out.height), output_size((10, 8), &g));
+    }
+
+    #[test]
+    fn unusable_crop_is_ignored() {
+        let src = image(10, 8, |x, y| [(y * 10 + x) as u8; 3]);
+        for g in [
+            crop(0.5, 0.2, 0.5, 0.8, 0.0),
+            crop(0.2, 0.5, 0.8, 0.5, 0.0),
+            crop(0.8, 0.2, 0.2, 0.8, 0.0),
+            crop(1.2, 0.0, 1.5, 1.0, 0.0),
+            crop(0.1, 0.1, 0.9, 0.9, 90.0),
+            crop(f32::NAN, 0.1, 0.9, 0.9, 0.0),
+        ] {
+            assert_eq!(output_size((10, 8), &g), (10, 8), "{g:?}");
+            assert_eq!(apply_geometry(&src, &g, None), src, "{g:?}");
+        }
+    }
+
+    #[test]
+    fn crop_applies_equally_to_a_small_preview() {
+        let pattern = |width, height| {
+            image(width, height, |x, y| {
+                [(x * 240 / width) as u8, (y * 240 / height) as u8, 90]
+            })
+        };
+        for angle in [0.0, -1.41] {
+            let g = crop(0.2, 0.1, 0.9, 0.8, angle);
+            let from_large = apply_geometry(&pattern(1800, 1200), &g, Some(200));
+            let from_small = apply_geometry(&pattern(600, 400), &g, Some(200));
+            assert_eq!(from_large.width, from_small.width);
+            assert_eq!(from_large.height, from_small.height);
+            let worst = from_large
+                .rgb
+                .iter()
+                .zip(&from_small.rgb)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max();
+            assert!(worst <= Some(3), "{angle}: {worst:?}");
+        }
+    }
+
+    #[test]
+    fn max_edge_shrinks_but_never_enlarges() {
+        let src = image(300, 200, |x, y| [x as u8, y as u8, 0]);
+        for g in [plain(1), plain(6)] {
+            let out = apply_geometry(&src, &g, Some(150));
+            assert_eq!(out.width.max(out.height), 150);
+            assert_eq!(out.width.min(out.height), 100);
+            let full = apply_geometry(&src, &g, None);
+            assert_eq!(apply_geometry(&src, &g, Some(300)), full);
+            assert_eq!(apply_geometry(&src, &g, Some(4000)), full);
+        }
+        let angled = crop(0.1, 0.1, 0.9, 0.9, 2.0);
+        assert_eq!(
+            apply_geometry(&src, &angled, Some(4000)),
+            apply_geometry(&src, &angled, None)
+        );
+        // The crop is what must fit, not the image around it.
+        let half = crop(0.0, 0.0, 0.5, 0.5, 0.0);
+        assert_eq!(apply_geometry(&src, &half, Some(150)).width, 150);
+        // Even an extreme shape keeps at least one pixel.
+        let line = image(300, 1, |x, _| [x as u8; 3]);
+        let out = apply_geometry(&line, &plain(1), Some(10));
+        assert_eq!((out.width, out.height), (10, 1));
+    }
+
+    #[test]
+    fn empty_image_stays_empty() {
+        let out = apply_geometry(
+            &PixelBuf::default(),
+            &crop(0.1, 0.1, 0.9, 0.9, 2.0),
+            Some(9),
+        );
+        assert_eq!(out, PixelBuf::default());
+    }
+}

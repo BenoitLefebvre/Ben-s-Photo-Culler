@@ -1,3 +1,15 @@
 //! Turning edit settings into pixels.
+//!
+//! Pixels in and out are 8-bit Display P3 with the sRGB transfer curve. Call
+//! [`apply_geometry`] first, then [`develop_preview`], so that fewer pixels
+//! are developed.
 
 #![forbid(unsafe_code)]
+
+mod cpu;
+mod geometry;
+mod params;
+
+pub use cpu::develop_preview;
+pub use geometry::{Geometry, apply_geometry, output_size};
+pub use params::{Badge, Hsl, Parametric, Params, badge, not_shown};
