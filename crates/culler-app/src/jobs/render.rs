@@ -9,7 +9,7 @@ use culler_develop::{Geometry, WhitePoint, apply_geometry, develop_preview, outp
 use culler_image::{Decoded, DecoderPool, ImageError, Metadata, PixelBuf, Want};
 use culler_xmp::XmpData;
 
-use super::{Finished, Job, Look, Outbox, Problem, Queue, Recipe, Size, Source, Task};
+use super::{Finished, Job, Look, Outbox, Place, Problem, Queue, Recipe, Size, Source, Task};
 use crate::cache::{self, Cache};
 
 /// What the workers share.
@@ -22,7 +22,7 @@ pub(crate) struct Tools {
 
 /// Does jobs until the queue is closed.
 pub(crate) fn work(tools: &Tools) {
-    while let Some(job) = tools.queue.next() {
+    while let Some((job, place)) = tools.queue.next() {
         let finished = match job.task {
             Task::Metadata => Finished::Metadata {
                 result: guarded(|| tools.metadata(&job.source)),
@@ -30,7 +30,11 @@ pub(crate) fn work(tools: &Tools) {
             },
             Task::Image(size, look) => {
                 let mut decoded = false;
-                let image = guarded(|| tools.image(&job, size, look, &mut decoded));
+                let image = guarded(|| tools.image(&job, size, look, place, &mut decoded));
+                let Some(image) = image.transpose() else {
+                    tools.queue.put_back(job);
+                    continue;
+                };
                 let is_wanted = tools.queue.is_wanted(&job);
                 Finished::Image {
                     result: image.map(|image| is_wanted.then(|| Arc::new(image))),
@@ -39,6 +43,7 @@ pub(crate) fn work(tools: &Tools) {
                 }
             }
         };
+        tools.queue.done(place);
         tools.outbox.send(finished);
     }
 }
@@ -61,20 +66,24 @@ impl Tools {
         Ok((Arc::new(metadata), embedded))
     }
 
+    /// `None` if this takes more memory than its `place` allows.
     fn image(
         &self,
         job: &Job,
         size: Size,
         look: Look,
+        place: Place,
         used_decoder: &mut bool,
-    ) -> Result<PixelBuf, Problem> {
+    ) -> Result<Option<PixelBuf>, Problem> {
         let source = &job.source;
         let key = (size != Size::Full).then(|| cache::key(source, &job.recipe, size, look));
         if let Some(image) = key.and_then(|key| self.cache.load(&key)) {
-            return Ok(image);
+            return Ok(Some(image));
         }
-        let decoded = self.decode(job, size);
-        let decoded = decoded.map_err(|error| problem(source, &error))?;
+        let decoded = self.decode(job, size, place);
+        let Some(decoded) = decoded.map_err(|error| problem(source, &error))? else {
+            return Ok(None);
+        };
         *used_decoder = true;
         let mut image = apply_geometry(
             &decoded.pixels,
@@ -94,28 +103,32 @@ impl Tools {
             // Without a place to store it, it is only decoded more often.
             let _ = self.cache.store(&key, &image);
         }
-        Ok(image)
+        Ok(Some(image))
     }
 
     /// Decodes the photo large enough for an image of this `size`.
-    fn decode(&self, job: &Job, size: Size) -> Result<Decoded, ImageError> {
+    fn decode(&self, job: &Job, size: Size, place: Place) -> Result<Option<Decoded>, ImageError> {
         let path = &job.source.path;
+        let decode = |want| match place {
+            Place::Ahead => self.decoder.modest_image(path, want),
+            Place::Now | Place::LargeAhead => self.decoder.image(path, want).map(Some),
+        };
         let Some(edge) = size.max_edge() else {
-            return self.decoder.image(path, Want::Full);
+            return decode(Want::Full);
         };
         // The angle of a crop makes its size depend on the shape of the photo,
         // which is guessed if it is not known yet.
         let dimensions = job.dimensions.unwrap_or((3, 2));
         let asked = source_edge(dimensions, &job.recipe, edge);
-        let decoded = self
-            .decoder
-            .image(path, Want::Preview { min_edge: asked })?;
+        let Some(decoded) = decode(Want::Preview { min_edge: asked })? else {
+            return Ok(None);
+        };
         let needed = source_edge(decoded.full_size, &job.recipe, edge);
         let has = decoded.pixels.width.max(decoded.pixels.height);
         if has < needed && asked < needed {
-            return self.decoder.image(path, Want::Preview { min_edge: needed });
+            return decode(Want::Preview { min_edge: needed });
         }
-        Ok(decoded)
+        Ok(Some(decoded))
     }
 }
 
@@ -159,6 +172,7 @@ fn problem(source: &Source, error: &ImageError) -> Problem {
     match error {
         ImageError::Decoder(_) => Problem::Decoder(error.to_string()),
         _ if !source.root.is_dir() => Problem::Away,
+        ImageError::Crashed(_) | ImageError::Io(_) => Problem::Passing(error.to_string()),
         _ => Problem::Photo(error.to_string()),
     }
 }

@@ -21,11 +21,12 @@ pub(super) struct State {
     pub is_answered: bool,
     /// Of the current or, until it is read again, the previous file.
     pub metadata: Option<Arc<Metadata>>,
-    embedded: Option<XmpData>,
     /// Whether the metadata of the current file has been read, or why not.
     pub read: Option<Result<(), Problem>>,
     /// Images of the current revision that could not be made.
     pub failed: HashMap<(Size, Look), Problem>,
+    /// What was tried again after a passing problem with the current file.
+    retried: HashSet<Task>,
     /// The thumbnail is in the disk cache, or cannot be made.
     pub is_filled: bool,
     /// Some image of the current file could be made.
@@ -51,12 +52,21 @@ impl State {
         }
     }
 
-    /// Forgets failures that were not the photo's fault.
-    fn retry(&mut self) {
-        let is_own = |problem: &Problem| matches!(problem, Problem::Photo(_));
-        self.read.take_if(|r| r.as_ref().is_err_and(|p| !is_own(p)));
-        if self.failed.values().any(|problem| !is_own(problem)) {
-            self.failed.retain(|_, problem| is_own(problem));
+    /// Forgets failures that were not the photo's fault. With `passing`, also
+    /// those that may have been, but only once for each task.
+    fn retry(&mut self, passing: bool) {
+        let retried = &mut self.retried;
+        let mut is_final = |task, problem: &Problem| match problem {
+            Problem::Photo(_) => true,
+            Problem::Passing(_) => !passing || !retried.insert(task),
+            Problem::Decoder(_) | Problem::Away => false,
+        };
+        self.read
+            .take_if(|r| r.as_ref().is_err_and(|p| !is_final(Task::Metadata, p)));
+        let count = self.failed.len();
+        self.failed
+            .retain(|&(size, look), problem| is_final(Task::Image(size, look), problem));
+        if self.failed.len() < count {
             self.is_filled = false;
         }
     }
@@ -67,7 +77,7 @@ impl Library {
     /// given up.
     pub(super) fn apply_last(&mut self, finished: Finished) -> bool {
         let before = self.errors.len();
-        if matches!(finished, Finished::Sidecar(_) | Finished::RetrySidecar(_)) {
+        if matches!(finished, Finished::Sidecar(_) | Finished::RetrySidecar(..)) {
             self.apply(finished);
         }
         self.errors.len() == before
@@ -95,20 +105,25 @@ impl Library {
                 self.ratings.handle(event);
                 self.apply_sidecar_news()
             }
-            Finished::RetrySidecar(primary) => {
-                self.ratings.retry(&primary);
+            Finished::RetrySidecar(primary, number) => {
+                self.ratings.retry(&primary, number);
                 false
             }
         }
     }
 
-    fn apply_sidecar_news(&mut self) -> bool {
+    pub(super) fn apply_sidecar_news(&mut self) -> bool {
         let news = self.ratings.take_news();
         let has_changed = !news.changed.is_empty() || !news.errors.is_empty();
         self.errors.extend(news.errors);
         for primary in news.refused {
             if let Some(&id) = self.ids.get(&primary) {
                 self.undo.forget(id);
+            }
+        }
+        for (primary, values) in news.learned {
+            if let Some(&id) = self.ids.get(&primary) {
+                self.undo.learn(id, values.rating, values.label.as_ref());
             }
         }
         for primary in news.changed {
@@ -130,27 +145,39 @@ impl Library {
         let Some(state) = current.filter(|state| state.file_revision == job.revision) else {
             return false;
         };
+        let photo = &mut self.photos[self.index[&job.photo]];
+        match &result {
+            Ok((_, embedded)) => self.ratings.set_embedded(&photo.primary, embedded.clone()),
+            Err(Problem::Photo(_) | Problem::Passing(_)) => {
+                self.ratings.set_embedded(&photo.primary, None);
+            }
+            Err(Problem::Decoder(_) | Problem::Away) => {
+                self.ratings.embedded_is_final(&photo.primary);
+            }
+        }
         match result {
             // The folder watch has not noticed yet, or the folder is back. It
             // does not count, so it is asked for again.
-            Err(Problem::Away) if self.folder_fault.is_none() => return false,
-            Ok((metadata, embedded)) => {
-                self.photos[self.index[&job.photo]].captured = metadata.captured;
+            Err(Problem::Away) if self.folder_fault.is_none() => {
+                self.apply_sidecar_news();
+                return false;
+            }
+            Ok((metadata, _)) => {
+                photo.captured = metadata.captured;
                 state.metadata = Some(metadata);
-                state.embedded = embedded;
                 state.read = Some(Ok(()));
                 self.decoder_works();
             }
             Err(problem) => {
                 if let Problem::Decoder(reason) = &problem {
                     self.decoder_fault = Some(reason.clone());
-                } else if matches!(problem, Problem::Photo(_)) {
+                } else if problem != Problem::Away {
                     state.metadata = None;
-                    state.embedded = None;
                 }
                 state.read = Some(Err(problem));
             }
         }
+        self.apply_sidecar_news();
         self.refresh(job.photo);
         self.fill(job.photo);
         true
@@ -191,7 +218,9 @@ impl Library {
             Err(problem) => {
                 match &problem {
                     // A photo with a thumbnail can be shown after all.
-                    Problem::Photo(reason) if !state.is_shown && size != Size::Full => {
+                    Problem::Photo(reason) | Problem::Passing(reason)
+                        if !state.is_shown && size != Size::Full =>
+                    {
                         photo.problem = Some(reason.clone());
                     }
                     Problem::Decoder(reason) => self.decoder_fault = Some(reason.clone()),
@@ -205,16 +234,20 @@ impl Library {
 
     fn decoder_works(&mut self) {
         if self.decoder_fault.take().is_some() {
-            self.retry_failed();
+            self.retry_failed(false);
         }
     }
 
-    /// Tries again what failed for a reason that was not the photo's.
-    pub(super) fn retry_failed(&mut self) {
+    /// Tries again what failed for a reason that was not the photo's. See
+    /// `State::retry` about `passing`.
+    pub(super) fn retry_failed(&mut self, passing: bool) {
         let ids: Vec<_> = self.photos.iter().map(|photo| photo.id).collect();
-        for id in ids {
+        for (index, id) in ids.into_iter().enumerate() {
             if let Some(state) = self.states.get_mut(&id) {
-                state.retry();
+                state.retry(passing);
+                if state.read.is_none() {
+                    self.ratings.await_embedded(&self.photos[index].primary);
+                }
             }
             self.fill(id);
         }
@@ -251,15 +284,16 @@ impl Library {
                 recipe: Arc::default(),
                 is_answered: false,
                 metadata: None,
-                embedded: None,
                 read: None,
                 failed: HashMap::new(),
+                retried: HashSet::new(),
                 is_filled: false,
                 is_shown: false,
                 scan_warning: photo.sidecar_problem.take(),
             };
             self.states.insert(photo.id, state);
             self.ratings.list(photo.id, &photo);
+            self.ratings.await_embedded(&photo.primary);
             refreshed.push(photo.id);
             self.photos.push(photo);
         }
@@ -277,12 +311,14 @@ impl Library {
         for primary in &changes.touched {
             self.ratings.reload(primary);
         }
+        self.apply_sidecar_news();
         for id in refreshed {
             self.refresh(id);
             self.fill(id);
         }
         if changes.returned {
-            self.retry_failed();
+            self.ratings.reload_failed();
+            self.retry_failed(false);
         }
     }
 
@@ -305,6 +341,8 @@ impl Library {
             state.file_revision = revision;
             state.image_revision = revision;
             state.read = None;
+            self.ratings.await_embedded(&photo.primary);
+            state.retried.clear();
             state.failed.clear();
             state.is_filled = false;
             state.is_shown = false;
@@ -335,7 +373,7 @@ impl Library {
         let Some(track) = self.ratings.get(&photo.primary) else {
             return;
         };
-        photo.xmp = merge(Some(track.shown.clone()), state.embedded.clone());
+        photo.xmp = merge(Some(track.shown.clone()), track.embedded.clone());
         photo.sidecar.exists = track.exists;
         photo.sidecar.path.clone_from(&track.path);
         state.is_answered = track.is_answered;

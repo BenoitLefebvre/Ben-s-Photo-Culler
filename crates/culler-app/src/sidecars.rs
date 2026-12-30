@@ -58,6 +58,10 @@ const LIMITS: Limits = Limits {
 /// - `Loaded`: the data is confirmed. Unless outdated, show it.
 /// - `Saved`: nothing to change on screen. Keep the message of an earlier
 ///   failure visible until the user has read it.
+/// - `Foreign`: nothing was written, because the sidecar belongs to another
+///   photo by now. Every change to this path not reported yet is still to be
+///   saved, to another sidecar. Do this even if outdated: the result of the
+///   newer changes then concerns a path no longer in use.
 /// - `Failed`: show the message even if outdated, since it is not repeated.
 ///   If there is `on_disk`, it is confirmed. Unless outdated, show the
 ///   confirmed values.
@@ -75,6 +79,9 @@ const LIMITS: Limits = Limits {
 ///   share one result.
 /// - A success is `Loaded` with the new content, which includes changes by
 ///   other apps, directly followed by `Saved`.
+/// - Before anything is replaced, the owner is checked on the very content that
+///   is replaced. If it is another photo, the result is one `Foreign`, unless a
+///   newer change to the path is waiting: then both are tried together.
 /// - A failure is one `Failed`. If the file cannot be read any more but was
 ///   read or saved since the last result, a `Loaded` with that content, and
 ///   the same number, comes directly before it.
@@ -99,6 +106,12 @@ pub enum SidecarEvent {
         id: PhotoId,
         change: u64,
     },
+    /// The sidecar belongs to another photo, so the changes are not in it.
+    Foreign {
+        path: PathBuf,
+        id: PhotoId,
+        change: u64,
+    },
     /// The sidecar could not be read, or a change is not in the file.
     Failed {
         path: PathBuf,
@@ -110,6 +123,27 @@ pub enum SidecarEvent {
         /// cannot be read.
         on_disk: Option<XmpData>,
     },
+}
+
+/// The photo that a sidecar is to be saved for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owner {
+    /// Of the photo's main file. A new sidecar is marked with it.
+    pub extension: String,
+    /// The extensions of all its files. A sidecar that names any other one is
+    /// left alone. Empty if the name of the sidecar says whose it is, so that
+    /// the content does not matter.
+    pub accepted: Vec<String>,
+}
+
+impl Owner {
+    /// Whether a sidecar with this content belongs to the photo.
+    pub fn owns(&self, data: &XmpData) -> bool {
+        let named = data.sidecar_for_extension.as_deref().unwrap_or_default();
+        named.is_empty()
+            || self.accepted.is_empty()
+            || self.accepted.iter().any(|e| e.eq_ignore_ascii_case(named))
+    }
 }
 
 /// Reads and writes sidecars on two threads of its own, one for each, so that
@@ -169,13 +203,12 @@ impl SidecarStore {
         self.shared.changed.notify_all();
     }
 
-    /// Saves `change` to the sidecar at `path`, which must be the photo's own,
-    /// and returns the number of the change. A new sidecar is marked as
-    /// belonging to a file with this `extension`.
+    /// Saves `change` to the sidecar at `path`, if it belongs to `owner`, and
+    /// returns the number of the change.
     ///
     /// An empty change is ignored: nothing is written, no event is sent, and
     /// the number is that of the newest earlier change to the path, or 0.
-    pub fn save(&self, id: PhotoId, path: PathBuf, extension: String, change: Change) -> u64 {
+    pub fn save(&self, id: PhotoId, path: PathBuf, owner: Owner, change: Change) -> u64 {
         let mut state = self.shared.lock();
         if change == Change::default() {
             return state.newest_change(&path);
@@ -188,7 +221,7 @@ impl SidecarStore {
         if let Some(waiting) = state.saves.get_mut(&path) {
             waiting.id = id;
             waiting.number = number;
-            waiting.extension = extension;
+            waiting.owner = owner;
             waiting.change = merged(&waiting.change, &change);
         } else {
             state.queue.push_back(path.clone());
@@ -197,7 +230,7 @@ impl SidecarStore {
                 Save {
                     id,
                     number,
-                    extension,
+                    owner,
                     change,
                     failed: None,
                     unreported: None,
@@ -207,6 +240,12 @@ impl SidecarStore {
         drop(state);
         self.shared.changed.notify_all();
         number
+    }
+
+    /// Makes dropping the store not wait for the saves that are left, for when
+    /// that was done already.
+    pub fn stop_waiting(&mut self) {
+        self.limits.drop_total = Duration::ZERO;
     }
 
     /// Waits until every save has succeeded or failed and its events are
@@ -294,6 +333,13 @@ impl State {
         self.settled.get(path).copied().unwrap_or(0)
     }
 
+    /// Queues the loads that waited for a save of `path`.
+    fn resume_loads(&mut self, path: &Path) {
+        let held = self.held_loads.extract_if(.., |(_, held)| held == path);
+        let held: Vec<_> = held.collect();
+        self.loads.extend(held);
+    }
+
     fn newest_change(&self, path: &Path) -> u64 {
         self.unsettled_change(path)
             .unwrap_or_else(|| self.settled_change(path))
@@ -311,7 +357,7 @@ struct Save {
     id: PhotoId,
     /// The number of the newest of them.
     number: u64,
-    extension: String,
+    owner: Owner,
     change: Change,
     failed: Option<Failed>,
     /// The content of the file after the previous save, not yet reported.
@@ -359,7 +405,12 @@ impl Shared {
 
             let hook = |step| (self.hook)(step, &path);
             let result =
-                guarded(|| disk::save(&path, &save.extension, &save.change, self.empty_age, &hook));
+                guarded(|| disk::save(&path, &save.owner, &save.change, self.empty_age, &hook));
+            if matches!(result, Err(Problem::Foreign)) {
+                state = self.lock();
+                self.leave_alone(&mut state, path, save);
+                continue;
+            }
             let (on_disk, failed) = match result {
                 Ok(data) => {
                     let failed = save.failed.and_then(|f| f.without(&save.change));
@@ -394,12 +445,30 @@ impl Shared {
                     save.unreported,
                     failed,
                 );
-                let held = state.held_loads.extract_if(.., |(_, held)| *held == path);
-                let held: Vec<_> = held.collect();
-                state.loads.extend(held);
+                state.resume_loads(&path);
             }
             self.changed.notify_all();
         }
+    }
+
+    /// Ends a save that found another photo's sidecar.
+    fn leave_alone(&self, state: &mut State, path: PathBuf, save: Save) {
+        state.writing = None;
+        state.finished += 1;
+        if let Some(newer) = state.saves.get_mut(&path) {
+            newer.change = merged(&save.change, &newer.change);
+            newer.failed = save.failed;
+            newer.unreported = save.unreported;
+        } else {
+            state.settled.insert(path.clone(), save.number);
+            self.send(SidecarEvent::Foreign {
+                path: path.clone(),
+                id: save.id,
+                change: save.number,
+            });
+            state.resume_loads(&path);
+        }
+        self.changed.notify_all();
     }
 
     /// Sends the result of all changes to `path` up to number `change`.
@@ -538,6 +607,18 @@ mod tests {
     };
     const ID: PhotoId = PhotoId(1);
 
+    fn owner() -> Owner {
+        Owner {
+            extension: "CR3".into(),
+            accepted: vec!["CR3".into(), "jpg".into()],
+        }
+    }
+
+    /// A sidecar of one star that belongs to a file with this extension.
+    fn owned_by(extension: &str) -> Vec<u8> {
+        culler_xmp::apply(None, &rate(1), "2026", extension).unwrap()
+    }
+
     fn rate(stars: u8) -> Change {
         Change {
             rating: Some(Rating::Stars(stars)),
@@ -591,7 +672,7 @@ mod tests {
         }
 
         fn save(&self, change: Change) -> u64 {
-            self.store.save(ID, self.path(), "CR3".into(), change)
+            self.store.save(ID, self.path(), owner(), change)
         }
 
         fn await_step(&self) {
@@ -852,7 +933,7 @@ mod tests {
         let p = Paused::at_commit(&folder);
         let other = |change| {
             let path = p.folder.join("B.xmp");
-            p.store.save(PhotoId(2), path, "CR3".into(), change)
+            p.store.save(PhotoId(2), path, owner(), change)
         };
         assert_eq!(p.save(Change::default()), 0);
         assert_eq!(p.save(rate(3)), 1);
@@ -879,7 +960,7 @@ mod tests {
         });
         let folder = tempfile::tempdir().unwrap();
         let save = |stars| {
-            store.save(ID, folder.path().join("A.xmp"), "CR3".into(), rate(stars));
+            store.save(ID, folder.path().join("A.xmp"), owner(), rate(stars));
             assert!(store.flush(LIMIT));
         };
         save(3);
@@ -905,7 +986,7 @@ mod tests {
         fs::write(&path, "").unwrap();
         store.load(ID, path.clone());
         let loading = events.recv_timeout(LIMIT).unwrap();
-        store.save(ID, path.clone(), "CR3".into(), rate(3));
+        store.save(ID, path.clone(), owner(), rate(3));
         let saving = events.recv_timeout(LIMIT).unwrap();
         let reason = "the file was just emptied, and another app may be saving it.";
         for (event, start) in [
@@ -922,5 +1003,105 @@ mod tests {
             assert_eq!(on_disk, None);
         }
         assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_sidecar_of_another_photo_is_left_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let p = Paused::new(&folder, Step::BeforeApply, PATIENT);
+        fs::write(p.path(), owned_by("CR3")).unwrap();
+        p.store.load(ID, p.path());
+        p.loaded(ID, 0);
+        // It changes hands after the save has begun, so that is tried again.
+        let foreign = owned_by("PSD");
+        p.save(rate(3));
+        p.await_step();
+        fs::write(p.path(), &foreign).unwrap();
+        p.go_on();
+        p.await_step();
+        p.go_on();
+        let (path, id) = (p.path(), ID);
+        let expected = SidecarEvent::Foreign {
+            path,
+            id,
+            change: 1,
+        };
+        assert_eq!(p.next(), expected);
+        assert!(p.store.flush(LIMIT));
+        assert!(p.events.is_empty());
+        assert_eq!(fs::read(p.path()).unwrap(), foreign);
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn several_changes_to_a_foreign_sidecar_have_one_result() {
+        let folder = tempfile::tempdir().unwrap();
+        let p = Paused::new(&folder, Step::BeforeApply, PATIENT);
+        let foreign = owned_by("PSD");
+        fs::write(p.path(), &foreign).unwrap();
+        p.save(rate(3));
+        p.await_step();
+        p.save(set_label(Label::Red));
+        p.save(rate(4));
+        // A load waits for all of them.
+        p.store.load(PhotoId(2), p.path());
+        p.go_on();
+        p.await_step();
+        assert!(p.events.is_empty());
+        assert!(!p.store.flush(Duration::ZERO));
+        p.go_on();
+        let event = p.next();
+        assert!(matches!(event, SidecarEvent::Foreign { change: 3, .. }));
+        assert_eq!(p.loaded(PhotoId(2), 3).rating, Some(Rating::Stars(1)));
+        assert!(p.store.flush(LIMIT));
+        assert_eq!(fs::read(p.path()).unwrap(), foreign);
+    }
+
+    #[test]
+    fn a_change_refused_as_foreign_is_saved_with_the_next_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let p = Paused::new(&folder, Step::BeforeApply, PATIENT);
+        fs::write(p.path(), owned_by("PSD")).unwrap();
+        p.save(rate(3));
+        p.await_step();
+        p.save(set_label(Label::Red));
+        p.go_on();
+        p.await_step();
+        // It is the photo's own again.
+        fs::write(p.path(), owned_by("JPG")).unwrap();
+        p.go_on();
+        p.await_step();
+        p.go_on();
+        let data = p.saved(2);
+        let expected = (Some(Rating::Stars(3)), Some(Label::Red));
+        assert_eq!((data.rating, data.label), expected);
+    }
+
+    #[test]
+    fn the_name_of_a_sidecar_can_decide_alone() {
+        let named = owned_by("PSD");
+        let data = culler_xmp::parse(&named).unwrap();
+        assert!(!owner().owns(&data));
+        let any = Owner {
+            accepted: Vec::new(),
+            ..owner()
+        };
+        assert!(any.owns(&data));
+        assert!(owner().owns(&XmpData::default()));
+    }
+
+    #[test]
+    fn a_store_told_so_is_dropped_at_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut p = Paused::at_commit(&folder);
+        p.save(rate(3));
+        p.await_step();
+        p.store.stop_waiting();
+        let start = Instant::now();
+        drop(p.store);
+        assert!(start.elapsed() < LIMIT);
+        p.resume.send(()).unwrap();
+        let mut events = p.events.iter();
+        assert!(events.any(|e| matches!(e, SidecarEvent::Saved { .. })));
     }
 }

@@ -4,38 +4,46 @@
 //! folder. A photo whose change is not settled yet stays in here when another
 //! folder is opened, so that the change is not lost.
 //!
-//! A change is handed to the store only once the sidecar has been loaded and
-//! turned out to be the photo's own. Until then it is `pending` here.
+//! A change is `held` here until the photo's own value of what it changes is
+//! known. For that, the sidecar must have been loaded and be the photo's own,
+//! and if the sidecar does not say, the metadata of the photo must have been
+//! read. Until then the change can be taken back without a trace. Only then is
+//! it `sent` to the store. While the app ends, and for photos no longer listed,
+//! nothing can be taken back, so the metadata does not matter.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
-use culler_core::{Photo, PhotoId, file_name_key};
+use culler_core::{Photo, PhotoId};
 use culler_xmp::{Change, XmpData};
 
+use super::track::{Load, Retry, Track, Values, add};
 use crate::sidecars::{SidecarEvent, SidecarStore};
 
 /// How many loads the store has at a time. Few enough that a photo the user is
 /// waiting for soon has its turn, enough to keep the store busy between polls.
 const LOADS: usize = 128;
 
+/// A photo whose sidecar should be tried again, the number of this retry, and
+/// the time from which to wait.
+pub(super) type DueRetry = (PathBuf, u64, Instant);
+
 pub(super) struct Ratings {
     store: SidecarStore,
     by_photo: HashMap<PathBuf, Track>,
     /// The photo each sidecar in use belongs to.
     by_sidecar: HashMap<PathBuf, PathBuf>,
-    /// For each sidecar saved to, the newest change that is saved or failed.
+    /// For each sidecar saved to, the newest change that has a result.
     settled: HashMap<PathBuf, u64>,
     /// Photos whose sidecar is to be loaded, next first. One that is not
     /// `Queued` was loaded sooner.
     to_load: VecDeque<PathBuf>,
     /// Loads that the store has not answered.
     loading: usize,
-    /// Gets each photo whose sidecar should be tried again a while after the
-    /// time given.
-    retries: Sender<(PathBuf, Instant)>,
+    retries: Sender<DueRetry>,
+    last_retry: u64,
     /// The app is about to end, so failed loads are tried again at once.
     is_closing: bool,
     news: News,
@@ -48,90 +56,14 @@ pub(super) struct News {
     pub changed: Vec<PathBuf>,
     /// Photos whose last change was given up.
     pub refused: Vec<PathBuf>,
+    /// What undo has to go back to, for photos changed before it was known.
+    pub learned: Vec<(PathBuf, Values)>,
     /// Sentences for the user.
     pub errors: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Load {
-    Queued,
-    Asked,
-    Loaded,
-    Failed,
-}
-
-/// After a failed load.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Retry {
-    Unused,
-    Scheduled,
-    Used,
-}
-
-/// One photo and its sidecar.
-pub(super) struct Track {
-    id: PhotoId,
-    /// False once the photo is gone from the open folder.
-    is_listed: bool,
-    /// Of the primary file.
-    extension: String,
-    /// Of all its files.
-    extensions: Vec<String>,
-    /// The sidecar according to the folder scan.
-    scanned: PathBuf,
-    /// The sidecar in use, which is another one if `scanned` turned out to
-    /// belong to another file.
-    pub path: PathBuf,
-    /// Whether there is a file at `path`, as far as known.
-    pub exists: bool,
-    load: Load,
-    retry: Retry,
-    /// Moved to the front of the loads.
-    is_urgent: bool,
-    /// The sidecar has been loaded, or could not be. Before that, nothing is
-    /// known about how the photo looks.
-    pub is_answered: bool,
-    /// What the sidecar holds, as far as the store has reported.
-    confirmed: Option<XmpData>,
-    /// What is on screen: `confirmed` with `pending`.
-    pub shown: XmpData,
-    /// Changes that are neither saved nor given up.
-    pending: Change,
-    /// The number of the last change handed to the store.
-    newest: u64,
-    /// To be loaded again once nothing is pending.
-    is_stale: bool,
-    /// Why the sidecar could not be read or saved.
-    pub problem: Option<String>,
-}
-
-impl Track {
-    fn is_pending(&self) -> bool {
-        self.pending != Change::default()
-    }
-
-    /// Whether the content of the sidecar is about this photo. A sidecar with
-    /// the full name of the photo always is.
-    fn owns(&self, primary: &Path, data: &XmpData) -> bool {
-        let stem = |path: &Path| file_name_key(Path::new(path.file_stem().unwrap_or_default()));
-        let is_shared = stem(&self.path) == stem(primary);
-        let owner = data.sidecar_for_extension.as_deref().unwrap_or_default();
-        !is_shared
-            || owner.is_empty()
-            || self
-                .extensions
-                .iter()
-                .any(|extension| extension.eq_ignore_ascii_case(owner))
-    }
-
-    fn give_up(&mut self) {
-        self.pending = Change::default();
-        self.shown = self.confirmed.clone().unwrap_or_default();
-    }
-}
-
 impl Ratings {
-    pub fn new(store: SidecarStore, retries: Sender<(PathBuf, Instant)>) -> Self {
+    pub fn new(store: SidecarStore, retries: Sender<DueRetry>) -> Self {
         Self {
             store,
             by_photo: HashMap::new(),
@@ -140,6 +72,7 @@ impl Ratings {
             to_load: VecDeque::new(),
             loading: 0,
             retries,
+            last_retry: 0,
             is_closing: false,
             news: News::default(),
         }
@@ -166,35 +99,19 @@ impl Ratings {
         if let Some(track) = self.by_photo.get_mut(primary) {
             track.id = id;
             track.is_listed = true;
-            track.extensions = extensions;
             if track.path == scanned {
                 track.exists = photo.sidecar.exists;
             }
-            if track.scanned != scanned {
+            // Either can decide whose sidecar it is. Changes move along.
+            if track.scanned != scanned || track.extensions != extensions {
                 track.scanned = scanned;
+                track.extensions = extensions;
+                track.hold_all();
                 self.reload(primary);
             }
             return;
         }
-        let track = Track {
-            id,
-            is_listed: true,
-            extension: extension(primary),
-            extensions,
-            scanned: scanned.clone(),
-            path: PathBuf::new(),
-            exists: false,
-            load: Load::Queued,
-            retry: Retry::Unused,
-            is_urgent: false,
-            is_answered: false,
-            confirmed: None,
-            shown: XmpData::default(),
-            pending: Change::default(),
-            newest: 0,
-            is_stale: false,
-            problem: None,
-        };
+        let track = Track::new(id, extension(primary), extensions, scanned.clone());
         self.by_photo.insert(primary.clone(), track);
         self.use_sidecar(primary, scanned);
         if let Some(track) = self.by_photo.get_mut(primary) {
@@ -207,6 +124,7 @@ impl Ratings {
     pub fn unlist(&mut self, primary: &Path) {
         if let Some(track) = self.by_photo.get_mut(primary) {
             track.is_listed = false;
+            self.send(primary);
             self.tidy(primary);
         }
     }
@@ -218,28 +136,56 @@ impl Ratings {
         }
     }
 
+    /// Sets the XMP found in the photo itself, if any.
+    pub fn set_embedded(&mut self, primary: &Path, embedded: Option<XmpData>) {
+        if let Some(track) = self.by_photo.get_mut(primary) {
+            track.embedded = embedded;
+            self.embedded_is_final(primary);
+        }
+    }
+
+    /// The photo cannot be read now, so changes should not wait for that.
+    pub fn embedded_is_final(&mut self, primary: &Path) {
+        if let Some(track) = self.by_photo.get_mut(primary) {
+            track.is_read = true;
+            self.send(primary);
+        }
+    }
+
+    /// The photo is about to be read, for the first time or again.
+    pub fn await_embedded(&mut self, primary: &Path) {
+        if let Some(track) = self.by_photo.get_mut(primary) {
+            track.is_read = false;
+        }
+    }
+
     /// Reads the sidecar again, starting from the one the scan found.
     pub fn reload(&mut self, primary: &Path) {
-        let Some(track) = self.by_photo.get_mut(primary) else {
-            return;
-        };
-        track.is_stale = true;
-        if track.is_pending() && track.load == Load::Failed {
-            self.load_again(primary);
-        } else {
+        if let Some(track) = self.by_photo.get_mut(primary) {
+            track.is_stale = true;
             self.tidy(primary);
         }
     }
 
-    /// Does what had to wait until no change was pending.
+    /// Reads those sidecars again that could not be read or saved.
+    pub fn reload_failed(&mut self) {
+        let failed = self.by_photo.iter().filter(|(_, t)| t.problem.is_some());
+        let failed: Vec<_> = failed.map(|(primary, _)| primary.clone()).collect();
+        for primary in failed {
+            self.reload(&primary);
+        }
+    }
+
+    /// Does what had to wait until the store had settled every change.
     fn tidy(&mut self, primary: &Path) {
         let Some(track) = self.by_photo.get_mut(primary) else {
             return;
         };
-        if track.is_pending() {
+        if track.is_sent() {
             return;
         }
-        if !track.is_listed {
+        let is_held = track.is_held();
+        if !track.is_listed && !is_held {
             let path = track.path.clone();
             self.by_photo.remove(primary);
             if self.by_sidecar.get(&path).is_some_and(|p| p == primary) {
@@ -248,15 +194,21 @@ impl Ratings {
         } else if std::mem::take(&mut track.is_stale) {
             track.load = Load::Queued;
             track.retry = Retry::Unused;
+            track.is_urgent = false;
             let scanned = track.scanned.clone();
             if track.path != scanned {
                 self.use_sidecar(primary, scanned);
             }
-            self.to_load.push_back(primary.to_owned());
+            if is_held {
+                self.hurry(primary);
+            } else {
+                self.to_load.push_back(primary.to_owned());
+            }
         }
     }
 
-    /// Makes `path` the sidecar of a photo. Its content is then unknown.
+    /// Makes `path` the sidecar of a photo. Its content is then unknown, and
+    /// changes not yet saved go there.
     fn use_sidecar(&mut self, primary: &Path, path: PathBuf) {
         let Some(track) = self.by_photo.get_mut(primary) else {
             return;
@@ -267,7 +219,7 @@ impl Ratings {
         track.is_urgent = false;
         track.exists = false;
         track.confirmed = None;
-        track.newest = 0;
+        track.hold_all();
         if self.by_sidecar.get(&old).is_some_and(|p| p == primary) {
             self.by_sidecar.remove(&old);
         }
@@ -278,7 +230,6 @@ impl Ratings {
     }
 
     /// Switches a photo to `NAME.EXT.xmp`, because `NAME.xmp` is another's.
-    /// Changes not yet saved go there.
     fn use_own_sidecar(&mut self, primary: &Path) {
         let named = |end: &str| {
             let mut name = primary.as_os_str().to_owned();
@@ -328,25 +279,69 @@ impl Ratings {
         let Some(track) = self.by_photo.get_mut(primary) else {
             return;
         };
-        apply(&mut track.shown, change);
-        if change.rating.is_some() {
-            track.pending.rating = change.rating;
+        let before = track.current();
+        track.is_unsure |= (change.rating.is_some() && before.rating.is_none())
+            || (change.label.is_some() && before.label.is_none());
+        add(&mut track.held, change);
+        track.update_shown();
+        if track.load == Load::Loaded {
+            self.send(primary);
+            return;
         }
-        if change.label.is_some() {
-            track.pending.label.clone_from(&change.label);
+        // This change is given up only after a retry of its own.
+        track.retry = Retry::Unused;
+        if track.load == Load::Failed {
+            self.load_again(primary);
+        } else {
+            self.hurry(primary);
         }
-        match track.load {
-            Load::Loaded => {
-                let (path, extension) = (track.path.clone(), track.extension.clone());
-                track.newest = self.store.save(track.id, path, extension, change.clone());
-            }
-            Load::Failed => {
-                if track.retry == Retry::Used {
-                    track.retry = Retry::Unused;
-                }
-                self.load_again(primary);
-            }
-            Load::Queued | Load::Asked => self.hurry(primary),
+    }
+
+    /// Takes back changes that are still held.
+    pub fn cancel(&mut self, primary: &Path, rating: bool, label: bool) {
+        let Some(track) = self.by_photo.get_mut(primary) else {
+            return;
+        };
+        if rating {
+            track.held.rating = None;
+        }
+        if label {
+            track.held.label = None;
+        }
+        track.update_shown();
+        self.tidy(primary);
+    }
+
+    /// Hands the held changes to the store, if it is known what they replace.
+    fn send(&mut self, primary: &Path) {
+        let Some(track) = self.by_photo.get_mut(primary) else {
+            return;
+        };
+        if track.load != Load::Loaded {
+            return;
+        }
+        let on_disk = track.on_disk();
+        if track.is_unsure {
+            track.is_unsure = on_disk.rating.is_none() || on_disk.label.is_none();
+            let learned = (primary.to_owned(), on_disk.clone());
+            self.news.learned.push(learned);
+        }
+        // What was no change after all is not saved.
+        if track.sent.rating.is_none() && track.held.rating == on_disk.rating {
+            track.held.rating = None;
+        }
+        if track.sent.label.is_none() && track.held.label == on_disk.label {
+            track.held.label = None;
+        }
+        track.update_shown();
+        let is_known = (track.held.rating.is_none() || on_disk.rating.is_some())
+            && (track.held.label.is_none() || on_disk.label.is_some());
+        let can_be_undone = track.is_listed && !self.is_closing;
+        if track.is_held() && (is_known || !can_be_undone) {
+            let change = std::mem::take(&mut track.held);
+            add(&mut track.sent, &change);
+            let owner = track.owner(primary);
+            track.newest = self.store.save(track.id, track.path.clone(), owner, change);
         }
     }
 
@@ -358,9 +353,9 @@ impl Ratings {
     }
 
     /// The time of a retry has come.
-    pub fn retry(&mut self, primary: &Path) {
+    pub fn retry(&mut self, primary: &Path, number: u64) {
         if let Some(track) = self.by_photo.get_mut(primary)
-            && track.retry == Retry::Scheduled
+            && track.retry == Retry::Scheduled(number)
         {
             track.retry = Retry::Used;
             if track.load == Load::Failed {
@@ -372,10 +367,11 @@ impl Ratings {
     pub fn handle(&mut self, event: SidecarEvent) {
         let (SidecarEvent::Loaded { path, change, .. }
         | SidecarEvent::Saved { path, change, .. }
+        | SidecarEvent::Foreign { path, change, .. }
         | SidecarEvent::Failed { path, change, .. }) = &event;
         let (path, change) = (path.clone(), *change);
         // The answer to a load has the number of a change reported before. The
-        // `Loaded` of a save does not settle it yet: `Saved` or `Failed` follows.
+        // `Loaded` of a save does not settle it yet: another event follows.
         let is_answer = change <= self.settled.get(&path).copied().unwrap_or(0);
         if is_answer {
             self.loading = self.loading.saturating_sub(1);
@@ -385,66 +381,64 @@ impl Ratings {
         let primary = self.by_sidecar.get(&path).cloned();
         let track = primary.as_ref().and_then(|p| self.by_photo.get_mut(p));
         let (Some(primary), Some(track)) = (primary, track) else {
-            if let SidecarEvent::Failed { message, .. } = event
-                && !is_answer
-            {
-                self.news.errors.push(message);
-            }
             return;
         };
         self.news.changed.push(primary.clone());
-        let is_outdated = change < track.newest;
+        let owner = track.owner(&primary);
+        // A higher number is that of a change that was taken back since, to be
+        // sent again.
+        let is_newest = change == track.newest;
+        let is_moot = change > track.newest;
         match event {
             SidecarEvent::Loaded { data, .. } => {
-                if !track.owns(&primary, &data) {
+                if !owner.owns(&data) {
                     self.use_own_sidecar(&primary);
                     return;
                 }
                 track.is_answered = true;
                 track.problem = None;
                 track.exists |= data != XmpData::default();
-                track.confirmed = Some(data.clone());
+                track.confirmed = Some(data);
+                track.update_shown();
                 if is_answer && matches!(track.load, Load::Asked | Load::Failed) {
                     track.load = Load::Loaded;
                     track.retry = Retry::Unused;
-                    track.shown = data;
-                    if track.is_pending() {
-                        apply(&mut track.shown, &track.pending);
-                        let (path, extension) = (path, track.extension.clone());
-                        let pending = track.pending.clone();
-                        track.newest = self.store.save(track.id, path, extension, pending);
-                    }
-                } else if !is_outdated && !(is_answer && track.is_pending()) {
-                    track.shown = data;
+                    self.send(&primary);
                 }
             }
             SidecarEvent::Saved { .. } => {
                 track.exists = true;
-                if !is_outdated {
-                    track.pending = Change::default();
+                if is_newest {
+                    track.sent = Change::default();
+                    track.update_shown();
                 }
+            }
+            SidecarEvent::Foreign { .. } => {
+                if !is_moot {
+                    self.use_own_sidecar(&primary);
+                }
+                return;
             }
             SidecarEvent::Failed {
                 message, on_disk, ..
             } if !is_answer => {
-                self.news.errors.push(message.clone());
-                track.problem = Some(message);
+                if !is_moot {
+                    self.news.errors.push(message.clone());
+                    track.problem = Some(message);
+                }
+                if is_newest {
+                    track.sent = Change::default();
+                    self.news.refused.push(primary.clone());
+                }
                 if let Some(data) = on_disk {
-                    if !track.owns(&primary, &data) {
+                    if !owner.owns(&data) {
                         // The change failed, so only newer ones move along.
-                        if !is_outdated {
-                            track.give_up();
-                            self.news.refused.push(primary.clone());
-                        }
                         self.use_own_sidecar(&primary);
                         return;
                     }
                     track.confirmed = Some(data);
                 }
-                if !is_outdated {
-                    track.give_up();
-                    self.news.refused.push(primary.clone());
-                }
+                track.update_shown();
             }
             SidecarEvent::Failed { message, .. } => {
                 track.is_answered = true;
@@ -453,23 +447,26 @@ impl Ratings {
                 }
                 track.problem = Some(message.clone());
                 match track.retry {
-                    Retry::Unused | Retry::Scheduled if self.is_closing => {
+                    Retry::Unused | Retry::Scheduled(_) if self.is_closing => {
                         track.retry = Retry::Used;
-                        if track.is_pending() {
+                        if track.is_held() {
                             self.load_again(&primary);
                         }
                     }
                     Retry::Unused => {
-                        track.retry = Retry::Scheduled;
-                        let _ = self.retries.send((primary.clone(), Instant::now()));
+                        self.last_retry += 1;
+                        track.retry = Retry::Scheduled(self.last_retry);
+                        let due = (primary.clone(), self.last_retry, Instant::now());
+                        let _ = self.retries.send(due);
                     }
-                    Retry::Used if track.is_pending() => {
-                        track.give_up();
+                    Retry::Used if track.is_held() => {
+                        track.held = Change::default();
+                        track.update_shown();
                         self.news.refused.push(primary.clone());
                         let error = format!("The change was not saved. {message}");
                         self.news.errors.push(error);
                     }
-                    Retry::Scheduled | Retry::Used => {}
+                    Retry::Scheduled(_) | Retry::Used => {}
                 }
             }
         }
@@ -481,179 +478,24 @@ impl Ratings {
         self.by_photo.values().filter(|t| t.is_pending()).count()
     }
 
-    /// Makes the last attempts now, for changes that wait for a retry.
+    /// Makes the last attempts now, for changes that wait for something.
     pub fn close(&mut self) {
         self.is_closing = true;
-        let waiting = self.by_photo.iter().filter(|(_, t)| t.is_pending());
+        let waiting = self.by_photo.iter().filter(|(_, t)| t.is_held());
         let waiting: Vec<_> = waiting.map(|(primary, _)| primary.clone()).collect();
         for primary in waiting {
+            self.send(&primary);
             self.hurry(&primary);
-            self.retry(&primary);
+            if let Some(Retry::Scheduled(number)) = self.get(&primary).map(|t| t.retry) {
+                self.retry(&primary, number);
+            }
         }
     }
 
-    pub fn store(&self) -> &SidecarStore {
-        &self.store
-    }
-}
-
-fn apply(data: &mut XmpData, change: &Change) {
-    if let Some(rating) = change.rating {
-        data.rating = Some(rating);
-    }
-    if let Some(label) = &change.label {
-        data.label.clone_from(label);
-        data.label_cleared = label.is_none();
+    pub fn store(&mut self) -> &mut SidecarStore {
+        &mut self.store
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-    use std::time::Duration;
-
-    use crossbeam_channel::{Receiver, unbounded};
-    use culler_core::scan;
-    use culler_xmp::Rating;
-    use tempfile::TempDir;
-
-    use super::*;
-
-    const LIMIT: Duration = Duration::from_secs(60);
-
-    struct Fixture {
-        folder: TempDir,
-        ratings: Ratings,
-        events: Receiver<SidecarEvent>,
-        photos: Vec<PathBuf>,
-        _retries: Receiver<(PathBuf, Instant)>,
-    }
-
-    fn listed(count: usize) -> Fixture {
-        let folder = tempfile::tempdir().unwrap();
-        for n in 0..count {
-            fs::write(folder.path().join(format!("{n:03}.jpg")), "").unwrap();
-        }
-        let (sender, events) = unbounded();
-        let (retries, _retries) = unbounded();
-        let mut ratings = Ratings::new(SidecarStore::new(sender), retries);
-        let photos = scan(folder.path(), false).unwrap();
-        for photo in &photos {
-            ratings.list(photo.id, photo);
-        }
-        Fixture {
-            folder,
-            ratings,
-            events,
-            photos: photos.into_iter().map(|photo| photo.primary).collect(),
-            _retries,
-        }
-    }
-
-    impl Fixture {
-        fn next(&self) -> SidecarEvent {
-            self.events.recv_timeout(LIMIT).expect("no event")
-        }
-
-        fn rate(&mut self, stars: u8) {
-            let change = Change {
-                rating: Some(Rating::Stars(stars)),
-                label: None,
-            };
-            self.ratings.change(&self.photos[0], &change);
-        }
-
-        fn shown(&self) -> Option<Rating> {
-            self.ratings.get(&self.photos[0]).unwrap().shown.rating
-        }
-    }
-
-    #[test]
-    fn an_outdated_result_is_what_a_failure_goes_back_to() {
-        let mut fixture = listed(1);
-        fixture.ratings.load_more();
-        let loaded = fixture.next();
-        fixture.ratings.handle(loaded);
-        fixture.rate(3);
-        let first = [fixture.next(), fixture.next()];
-        let mode = fs::Permissions::from_mode(0o555);
-        fs::set_permissions(fixture.folder.path(), mode).unwrap();
-        fixture.rate(5);
-        let failed = fixture.next();
-        let mode = fs::Permissions::from_mode(0o755);
-        fs::set_permissions(fixture.folder.path(), mode).unwrap();
-        for event in first {
-            fixture.ratings.handle(event);
-            assert_eq!(fixture.shown(), Some(Rating::Stars(5)));
-        }
-        assert_eq!(fixture.ratings.pending(), 1);
-        fixture.ratings.handle(failed);
-        assert_eq!(fixture.shown(), Some(Rating::Stars(3)));
-        assert_eq!(fixture.ratings.pending(), 0);
-        let news = fixture.ratings.take_news();
-        assert_eq!(news.errors.len(), 1);
-        assert_eq!(news.refused, fixture.photos);
-    }
-
-    #[test]
-    fn an_outdated_failure_still_shows_its_message() {
-        let mut fixture = listed(1);
-        fixture.ratings.load_more();
-        let loaded = fixture.next();
-        fixture.ratings.handle(loaded);
-        fixture.rate(3);
-        fixture.rate(4);
-        let path = fixture
-            .ratings
-            .get(&fixture.photos[0])
-            .unwrap()
-            .path
-            .clone();
-        fixture.ratings.handle(SidecarEvent::Failed {
-            path,
-            id: PhotoId(0),
-            change: 1,
-            message: "Why.".into(),
-            on_disk: None,
-        });
-        assert_eq!(fixture.shown(), Some(Rating::Stars(4)));
-        let news = fixture.ratings.take_news();
-        assert_eq!(news.errors, ["Why."]);
-        assert!(news.refused.is_empty());
-    }
-
-    #[test]
-    fn nothing_is_saved_before_the_sidecar_is_loaded() {
-        let mut fixture = listed(1);
-        fixture.rate(3);
-        assert_eq!(fixture.shown(), Some(Rating::Stars(3)));
-        assert!(fixture.ratings.store().flush(Duration::ZERO), "a save");
-        fixture.ratings.load_more();
-        let loaded = fixture.next();
-        assert!(matches!(loaded, SidecarEvent::Loaded { change: 0, .. }));
-        fixture.ratings.handle(loaded);
-        for _ in 0..2 {
-            let event = fixture.next();
-            fixture.ratings.handle(event);
-        }
-        assert_eq!(fixture.ratings.pending(), 0);
-        assert!(fixture.photos[0].with_extension("xmp").exists());
-    }
-
-    #[test]
-    fn an_urgent_photo_does_not_wait_for_the_whole_folder() {
-        let mut fixture = listed(LOADS * 2);
-        let last = fixture.photos.last().unwrap().clone();
-        fixture.ratings.load_more();
-        fixture.ratings.hurry(&last);
-        let mut answered = 0;
-        while !fixture.ratings.get(&last).unwrap().is_answered {
-            let event = fixture.next();
-            fixture.ratings.handle(event);
-            fixture.ratings.load_more();
-            answered += 1;
-        }
-        assert_eq!(answered, LOADS + 1);
-    }
-}
+mod tests;

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, unbounded};
-use culler_app::sidecars::{SidecarEvent, SidecarStore};
+use culler_app::sidecars::{Owner, SidecarEvent, SidecarStore};
 use culler_core::PhotoId;
 use culler_xmp::{Change, Label, Rating, XmpData, parse};
 use tempfile::TempDir;
@@ -65,8 +65,11 @@ impl Fixture {
     }
 
     fn save(&self, path: &Path, change: Change) -> u64 {
-        self.store
-            .save(ID, path.to_owned(), "cr3".to_owned(), change)
+        let owner = Owner {
+            extension: "cr3".to_owned(),
+            accepted: vec!["cr3".to_owned()],
+        };
+        self.store.save(ID, path.to_owned(), owner, change)
     }
 
     fn next(&self) -> SidecarEvent {

@@ -4,18 +4,26 @@ use culler_xmp::{Label, Rating};
 
 use crate::PhotoId;
 
-/// The part of a photo's metadata that the app changes.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Marks {
-    pub rating: Rating,
-    pub label: Option<Label>,
+/// One property of a photo that an edit changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step<T> {
+    /// `None` while the photo's own value is not known yet.
+    pub before: Option<T>,
+    pub after: T,
+}
+
+/// What an edit did to one photo. A property it did not touch is `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub photo: PhotoId,
+    pub rating: Option<Step<Rating>>,
+    pub label: Option<Step<Option<Label>>>,
 }
 
 /// One change made by the user, to one photo or many.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Edit {
-    /// Each photo with its marks before and after.
-    pub items: Vec<(PhotoId, Marks, Marks)>,
+    pub items: Vec<Item>,
 }
 
 /// The edits that can be undone and redone. It holds [`PhotoId`]s, so it lasts
@@ -37,27 +45,54 @@ impl UndoStack {
         self.undone.clear();
     }
 
-    /// The edit to revert: give each photo its first marks.
+    /// The edit to revert: give each property its value from before.
     pub fn undo(&mut self) -> Option<Edit> {
         let edit = self.done.pop()?;
         self.undone.push(edit.clone());
         Some(edit)
     }
 
-    /// The edit to apply again: give each photo its second marks.
+    /// The edit to apply again: give each property its value from after.
     pub fn redo(&mut self) -> Option<Edit> {
         let edit = self.undone.pop()?;
         self.done.push(edit.clone());
         Some(edit)
     }
 
+    /// Fills in what a photo's own rating or label is, wherever an edit changed
+    /// it without knowing. An edit that turns out to have changed nothing is
+    /// dropped.
+    pub fn learn(&mut self, photo: PhotoId, rating: Option<Rating>, label: Option<&Option<Label>>) {
+        self.change_items(|item| {
+            if item.photo == photo {
+                fill(&mut item.rating, rating.as_ref());
+                fill(&mut item.label, label);
+            }
+            item.rating.is_some() || item.label.is_some()
+        });
+    }
+
     /// Removes a photo from every edit, because its last change was not saved.
     pub fn forget(&mut self, photo: PhotoId) {
+        self.change_items(|item| item.photo != photo);
+    }
+
+    /// Changes each item, or removes it if `keep` says no.
+    fn change_items(&mut self, mut keep: impl FnMut(&mut Item) -> bool) {
         for edits in [&mut self.done, &mut self.undone] {
-            for edit in &mut *edits {
-                edit.items.retain(|(id, ..)| *id != photo);
-            }
-            edits.retain(|edit| !edit.items.is_empty());
+            edits.retain_mut(|edit| {
+                edit.items.retain_mut(&mut keep);
+                !edit.items.is_empty()
+            });
+        }
+    }
+}
+
+fn fill<T: Clone + PartialEq>(step: &mut Option<Step<T>>, own: Option<&T>) {
+    if let Some(unknown) = step.as_mut().filter(|step| step.before.is_none()) {
+        unknown.before = own.cloned();
+        if own == Some(&unknown.after) {
+            *step = None;
         }
     }
 }
@@ -66,16 +101,21 @@ impl UndoStack {
 mod tests {
     use super::*;
 
-    fn edit(photos: &[u32], stars: u8) -> Edit {
-        let marks = |stars| Marks {
-            rating: Rating::Stars(stars),
+    fn item(photo: u32, before: Option<u8>, after: u8) -> Item {
+        Item {
+            photo: PhotoId(photo),
+            rating: Some(Step {
+                before: before.map(Rating::Stars),
+                after: Rating::Stars(after),
+            }),
             label: None,
-        };
+        }
+    }
+
+    fn edit(photos: &[u32], stars: u8) -> Edit {
+        let items = photos.iter().map(|&photo| item(photo, Some(0), stars));
         Edit {
-            items: photos
-                .iter()
-                .map(|&id| (PhotoId(id), marks(0), marks(stars)))
-                .collect(),
+            items: items.collect(),
         }
     }
 
@@ -136,5 +176,58 @@ mod tests {
         assert_eq!(stack.undo(), Some(edit(&[2], 3)));
         assert_eq!(stack.undo(), Some(edit(&[2], 1)));
         assert_eq!(stack.undo(), None);
+    }
+
+    #[test]
+    fn a_rating_learned_later_is_filled_in_on_both_sides() {
+        let mut stack = UndoStack::default();
+        stack.push(Edit {
+            items: vec![item(1, None, 5), item(2, None, 5)],
+        });
+        stack.push(Edit {
+            items: vec![item(1, Some(5), 4)],
+        });
+        stack.learn(PhotoId(1), None, Some(&None));
+        stack.undo();
+        stack.undo();
+        stack.learn(PhotoId(1), Some(Rating::Stars(3)), None);
+        let expected = vec![item(1, Some(3), 5), item(2, None, 5)];
+        assert_eq!(stack.redo().unwrap().items, expected);
+        stack.learn(PhotoId(2), Some(Rating::Stars(2)), None);
+        assert_eq!(stack.redo().unwrap().items, [item(1, Some(5), 4)]);
+        stack.undo();
+        let expected = [item(1, Some(3), 5), item(2, Some(2), 5)];
+        assert_eq!(stack.undo().unwrap().items, expected);
+    }
+
+    #[test]
+    fn a_change_to_the_value_it_had_is_dropped_once_that_is_known() {
+        let mut stack = UndoStack::default();
+        let label = |before| Step {
+            before,
+            after: Some(Label::Red),
+        };
+        let both = Item {
+            label: Some(label(None)),
+            ..item(1, None, 3)
+        };
+        stack.push(edit(&[2], 1));
+        stack.push(Edit {
+            items: vec![both.clone()],
+        });
+        stack.push(Edit {
+            items: vec![item(1, Some(3), 4)],
+        });
+        stack.learn(PhotoId(1), Some(Rating::Stars(3)), None);
+        stack.undo();
+        let left = Item {
+            rating: None,
+            ..both
+        };
+        assert_eq!(stack.undo().unwrap().items, [left]);
+        stack.learn(PhotoId(1), None, Some(&Some(Label::Red)));
+        assert_eq!(stack.redo().unwrap().items, [item(1, Some(3), 4)]);
+        assert_eq!(stack.undo().unwrap().items, [item(1, Some(3), 4)]);
+        assert_eq!(stack.undo(), Some(edit(&[2], 1)));
     }
 }

@@ -45,8 +45,10 @@
 //! others wait for the metadata too, unless the sidecar has edits.
 
 mod apply;
+mod marks;
 mod memory;
 mod ratings;
+mod track;
 
 use std::collections::HashMap;
 use std::num::NonZero;
@@ -56,9 +58,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, unbounded};
-use culler_core::{Edit, Marks, Photo, PhotoId, UndoStack};
+use culler_core::{Photo, PhotoId, UndoStack};
 use culler_image::{DecoderPool, Metadata, PixelBuf};
-use culler_xmp::{Change, Rating, XmpData};
 
 use crate::cache::Cache;
 use crate::jobs::{Finished, Outbox, Problem, Queue, Task, Tools, work};
@@ -67,7 +68,7 @@ use crate::sidecars::SidecarStore;
 use crate::watch::Watch;
 use apply::State;
 use memory::Memory;
-use ratings::Ratings;
+use ratings::{DueRetry, Ratings};
 
 /// The most that one `poll` applies, by number and by time.
 const POLL_COUNT: usize = 500;
@@ -154,7 +155,7 @@ impl Library {
         let outbox = Arc::new(Outbox::new(sender, wake));
         let workers = cfg.workers.max(1);
         let tools = Arc::new(Tools {
-            queue: Queue::default(),
+            queue: Queue::new(workers),
             decoder: DecoderPool::new(cfg.decoder, workers),
             cache: Cache::new(cfg.cache_folder, cfg.cache_limit),
             outbox: Arc::clone(&outbox),
@@ -172,12 +173,12 @@ impl Library {
                 to.send(Finished::Sidecar(event));
             }
         });
-        let (retries, due) = unbounded::<(PathBuf, Instant)>();
+        let (retries, due) = unbounded::<DueRetry>();
         thread::spawn(move || {
             // All wait equally long, so they are due in the order they come.
-            for (path, time) in due {
+            for (path, number, time) in due {
                 thread::sleep(cfg.sidecar_retry.saturating_sub(time.elapsed()));
-                outbox.send(Finished::RetrySidecar(path));
+                outbox.send(Finished::RetrySidecar(path, number));
             }
         });
 
@@ -217,6 +218,7 @@ impl Library {
         self.ids.clear();
         self.memory.retain(|_| false);
         self.undo = UndoStack::default();
+        self.ratings.take_news();
         self.focused = None;
         self.visible.clear();
         self.near.clear();
@@ -284,7 +286,9 @@ impl Library {
             image = earlier.filter(|(_, revision)| *revision != state.image_revision);
         }
         let missing = match state.failed.get(&(size, look)) {
-            Some(Problem::Photo(reason)) => return ImageState::Failed(reason.clone()),
+            Some(Problem::Photo(reason) | Problem::Passing(reason)) => {
+                return ImageState::Failed(reason.clone());
+            }
             Some(Problem::Away) => {
                 let fault = self.folder_fault.clone();
                 ImageState::Failed(fault.unwrap_or_else(|| "the folder is not available".into()))
@@ -333,58 +337,6 @@ impl Library {
         self.ratings.load_more();
     }
 
-    /// Rates or labels photos. This shows at once and is saved in the
-    /// background.
-    pub fn mark(&mut self, ids: &[PhotoId], change: Change) {
-        let mut edit = Edit::default();
-        for &id in ids {
-            let Some(&index) = self.index.get(&id) else {
-                continue;
-            };
-            let before = marks(&self.photos[index].xmp);
-            let after = Marks {
-                rating: change.rating.unwrap_or(before.rating),
-                label: change.label.clone().unwrap_or_else(|| before.label.clone()),
-            };
-            if let Some(change) = difference(&before, &after) {
-                self.write(id, index, &change);
-                edit.items.push((id, before, after));
-            }
-        }
-        self.undo.push(edit);
-        self.ratings.load_more();
-    }
-
-    /// Takes back the last `mark`, on every photo it changed.
-    pub fn undo(&mut self) {
-        if let Some(edit) = self.undo.undo() {
-            for (id, before, after) in edit.items {
-                self.change_back(id, &after, &before);
-            }
-        }
-    }
-
-    pub fn redo(&mut self) {
-        if let Some(edit) = self.undo.redo() {
-            for (id, before, after) in edit.items {
-                self.change_back(id, &before, &after);
-            }
-        }
-    }
-
-    fn change_back(&mut self, id: PhotoId, from: &Marks, to: &Marks) {
-        if let Some(&index) = self.index.get(&id)
-            && let Some(change) = difference(from, to)
-        {
-            self.write(id, index, &change);
-        }
-    }
-
-    fn write(&mut self, id: PhotoId, index: usize, change: &Change) {
-        self.ratings.change(&self.photos[index].primary, change);
-        self.refresh(id);
-    }
-
     /// Ratings and labels that could not be saved, oldest first. They stay
     /// until `dismiss_errors`.
     pub fn errors(&self) -> &[String] {
@@ -414,21 +366,47 @@ impl Library {
 
     /// To be called when the window comes to the front. Looks for changes that
     /// the system did not report, as on network drives, and tries again what
-    /// failed for lack of a working decoder.
+    /// failed: sidecars, all photos if the decoder did not work, and once each
+    /// photo that it crashed on or took too long for.
     pub fn refocused(&mut self) {
         if let Some(watch) = &self.watch {
             watch.rescan();
         }
-        self.retry_failed();
+        self.ratings.reload_failed();
+        self.ratings.load_more();
+        self.retry_failed(true);
+    }
+
+    /// On how many photos the last changes are not on disk yet, including those
+    /// that wait for the sidecar or the metadata to be read.
+    pub fn pending_saves(&self) -> usize {
+        self.ratings.pending()
+    }
+
+    /// Deletes the images stored on disk, in the background. Those in memory
+    /// stay, so nothing changes on screen, and others are stored again when
+    /// they are next needed.
+    pub fn clear_cache(&mut self) {
+        let tools = Arc::clone(&self.tools);
+        thread::spawn(move || tools.cache.clear());
     }
 
     /// Ends the work and waits until the changes are saved, for 5 to 60
     /// seconds, depending on how many there are. Returns whether all of them
     /// were. If not, `errors` says why, unless the time ran out.
     ///
-    /// If the time ran out, dropping the library afterwards waits once more, as
-    /// described at [`SidecarStore`].
+    /// This is final: no more images are made, and the library is only good for
+    /// `errors` and being dropped. It blocks, so the window should first go on
+    /// polling until `pending_saves` is 0, or ask the user whether to give up,
+    /// and call this last. Dropping the library afterwards does not wait again;
+    /// what is not saved by then is saved only if the app lives long enough.
     pub fn shutdown(&mut self) -> bool {
+        let all_saved = self.save_all();
+        self.ratings.store().stop_waiting();
+        all_saved
+    }
+
+    fn save_all(&mut self) -> bool {
         self.is_closed = true;
         self.watch = None;
         self.tools.queue.close();
@@ -465,22 +443,6 @@ impl Drop for Library {
     }
 }
 
-fn marks(xmp: &XmpData) -> Marks {
-    Marks {
-        rating: xmp.rating.unwrap_or(Rating::Stars(0)),
-        label: xmp.label.clone(),
-    }
-}
-
-/// The change that leads `from` one `to` the other, if they differ.
-fn difference(from: &Marks, to: &Marks) -> Option<Change> {
-    let change = Change {
-        rating: (from.rating != to.rating).then_some(to.rating),
-        label: (from.label != to.label).then(|| to.label.clone()),
-    };
-    (change != Change::default()).then_some(change)
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -497,7 +459,7 @@ mod tests {
         let config = LibraryConfig::new("/does/not/exist".into(), "/does/not/exist".into());
         let mut library = Library::new(config, Arc::new(wake));
         for _ in 0..POLL_COUNT * 2 {
-            let nothing = Finished::RetrySidecar(PathBuf::new());
+            let nothing = Finished::RetrySidecar(PathBuf::new(), 0);
             library.tools.outbox.send(nothing);
         }
         assert_eq!(wakes.load(Ordering::SeqCst), 1);

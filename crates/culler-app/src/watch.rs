@@ -58,6 +58,7 @@ impl Watch {
     fn with_events(folder: PathBuf, recursive: bool, events: bool, report: Report) -> Self {
         let (messages, received) = unbounded();
         let mut watcher = FolderWatcher {
+            real_folder: folder.clone(),
             folder,
             recursive,
             events: events.then(|| messages.clone()),
@@ -73,7 +74,7 @@ impl Watch {
             loop {
                 let wait = watcher.news.wait().unwrap_or(CHECK);
                 match received.recv_timeout(wait) {
-                    Ok(Message::Event(event)) => watcher.news.add(event),
+                    Ok(Message::Event(event)) => watcher.news.add(event, &watcher.real_folder),
                     Ok(Message::Rescan) => {
                         watcher.news.anything = true;
                         watcher.scan();
@@ -116,14 +117,19 @@ struct News {
 }
 
 impl News {
-    fn add(&mut self, event: notify::Result<Event>) {
+    /// `folder` is the watched one, in the form in which events name it.
+    fn add(&mut self, event: notify::Result<Event>, folder: &Path) {
         match event {
             Ok(event) if event.need_rescan() => self.anything = true,
             Ok(event) => {
                 if matches!(event.kind, EventKind::Access(_)) {
                     return;
                 }
-                let mut paths = event.paths.iter().filter(|p| !is_hidden(p)).peekable();
+                let mut paths = event
+                    .paths
+                    .iter()
+                    .filter(|p| !is_hidden(p, folder))
+                    .peekable();
                 if paths.peek().is_none() {
                     return;
                 }
@@ -166,14 +172,20 @@ impl News {
     }
 }
 
-/// Names beginning with a dot, which include the app's temporary files.
-fn is_hidden(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+/// Whether a name below `folder` begins with a dot, as do those of the app's
+/// temporary files.
+fn is_hidden(path: &Path, folder: &Path) -> bool {
+    let is_hidden = |name: &OsStr| name.as_encoded_bytes().starts_with(b".");
+    match path.strip_prefix(folder) {
+        Ok(below) => below.iter().any(is_hidden),
+        Err(_) => path.file_name().is_some_and(is_hidden),
+    }
 }
 
 struct FolderWatcher {
     folder: PathBuf,
+    /// The same without links, as the system names it in events.
+    real_folder: PathBuf,
     recursive: bool,
     /// Where events go, unless they are turned off.
     events: Option<Sender<Message>>,
@@ -192,15 +204,13 @@ struct FolderWatcher {
 impl FolderWatcher {
     fn scan(&mut self) {
         // Before the scan, so that nothing is missed in between.
-        if self.watcher.is_none() {
-            self.watcher = self.watch();
+        self.watch_if_needed();
+        let mut listed = self.list();
+        // The folder may have come back just after that.
+        if self.watcher.is_none() && listed.is_ok() && self.watch_if_needed() {
+            listed = self.list();
         }
         let news = std::mem::take(&mut self.news);
-        // A drive can go in the middle of a scan, which then finds less.
-        let listed = scan(&self.folder, self.recursive).and_then(|photos| {
-            std::fs::read_dir(&self.folder)?;
-            Ok(photos)
-        });
         match listed {
             Ok(photos) => {
                 let changes = self.compare(photos, news);
@@ -219,6 +229,23 @@ impl FolderWatcher {
                 }
             }
         }
+    }
+
+    fn list(&self) -> std::io::Result<Vec<Photo>> {
+        let photos = scan(&self.folder, self.recursive)?;
+        // A drive can go in the middle of a scan, which then finds less.
+        std::fs::read_dir(&self.folder)?;
+        Ok(photos)
+    }
+
+    /// Whether the folder is being watched now.
+    fn watch_if_needed(&mut self) -> bool {
+        if self.watcher.is_none() {
+            self.watcher = self.watch();
+            let real = self.folder.canonicalize();
+            self.real_folder = real.unwrap_or_else(|_| self.folder.clone());
+        }
+        self.watcher.is_some()
     }
 
     fn watch(&self) -> Option<RecommendedWatcher> {
@@ -386,13 +413,19 @@ mod tests {
         let changed = |path: &str| {
             let mut news = News::default();
             let kind = EventKind::Modify(notify::event::ModifyKind::Any);
-            news.add(Ok(Event::new(kind).add_path(path.into())));
+            news.add(
+                Ok(Event::new(kind).add_path(path.into())),
+                Path::new("/p/.x/shoot"),
+            );
             news.wait().is_some()
         };
-        assert!(!changed("/p/.a.xmp.x1Y2z3.culler-tmp"));
-        assert!(!changed("/p/._a.CR3"));
-        assert!(changed("/p/a.xmp"));
-        assert!(changed("/p/a.CR3"));
+        assert!(!changed("/p/.x/shoot/.a.xmp.x1Y2z3.culler-tmp"));
+        assert!(!changed("/p/.x/shoot/._a.CR3"));
+        assert!(!changed("/p/.x/shoot/.hidden/a.CR3"));
+        assert!(!changed("/p/.x/shoot/day/.hidden/deep/a.xmp"));
+        assert!(changed("/p/.x/shoot/a.xmp"));
+        assert!(changed("/p/.x/shoot/day/a.CR3"));
+        assert!(changed("/elsewhere/.x/a.CR3"));
     }
 
     #[test]

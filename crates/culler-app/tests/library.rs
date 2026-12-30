@@ -44,8 +44,12 @@ fn opening_another_folder_drops_the_first() {
     );
     let new = app.loaded(1);
     assert!(!old.contains(&new[0]), "ids start anew");
+    // With the first folder's rating still in the history, redo would find it.
+    app.library.mark(&new, rate(4));
     app.library.undo();
-    assert_eq!(app.rating(new[0]), None);
+    app.library.undo();
+    app.library.redo();
+    assert_eq!(app.rating(new[0]), Some(Rating::Stars(4)));
     // Nothing is lost by leaving.
     app.until_on_disk(&first.path("a.xmp"), 3);
     app.until_on_disk(&first.path("b.xmp"), 3);
@@ -423,7 +427,157 @@ fn a_folder_that_is_missing_at_first_is_found_later() {
     assert_eq!(app.library.fault(), None);
 }
 
+#[test]
+fn a_warning_about_the_missing_folder_goes_when_it_returns() {
+    // Neither photo has a sidecar, so no change of one is noticed.
+    let fixture = Fixture::with(&["a.png", "b.png"]);
+    let folder = fixture.folder.path();
+    let elsewhere = folder.with_extension("unplugged");
+    let mut app = fixture.open_with(LibraryConfig {
+        sidecar_retry: Duration::from_secs(3600),
+        ..fixture.config()
+    });
+    let ids = app.loaded(2);
+    fs::rename(folder, &elsewhere).unwrap();
+    app.library.mark(&ids[..1], rate(5));
+    app.until("the warning", |library| {
+        library.photos()[0].sidecar_problem.clone()
+    });
+    app.until("the fault", |library| library.fault().map(str::to_owned));
+    fs::rename(&elsewhere, folder).unwrap();
+    app.until("the warning to go", |library| {
+        library.photos()[0].sidecar_problem.is_none().then_some(())
+    });
+    app.library.mark(&ids[..1], rate(4));
+    app.until_on_disk(&fixture.path("a.xmp"), 4);
+}
+
+#[test]
+fn sidecars_that_could_not_be_read_are_read_again_on_focus() {
+    let fixture = Fixture::with(&["a.png"]);
+    let sidecar_a = fixture.write("a.xmp", sidecar(r#"xmp:Rating="2""#));
+    let permissions = |mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(&sidecar_a, mode).unwrap();
+    };
+    permissions(0o000);
+    let mut app = fixture.open_with(LibraryConfig {
+        sidecar_retry: Duration::from_secs(3600),
+        ..fixture.config()
+    });
+    let id = app.loaded(1)[0];
+    assert!(app.photo(id).sidecar_problem.is_some());
+    permissions(0o644);
+    app.library.refocused();
+    app.until_rating(id, Some(2));
+    assert_eq!(app.photo(id).sidecar_problem, None);
+}
+
+#[test]
+fn a_warning_about_a_sidecar_that_never_existed_goes_on_focus() {
+    let fixture = Fixture::with(&["a.png"]);
+    let mut app = fixture.open();
+    let id = app.loaded(1)[0];
+    let permissions = |mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(fixture.folder.path(), mode).unwrap();
+    };
+    permissions(0o555);
+    app.library.mark(&[id], rate(5));
+    app.until("the warning", |library| {
+        library.photos()[0].sidecar_problem.clone()
+    });
+    permissions(0o755);
+    app.library.refocused();
+    app.until("the warning to go", |library| {
+        library.photos()[0].sidecar_problem.is_none().then_some(())
+    });
+}
+
 // The decoder
+
+#[test]
+fn a_photo_on_which_the_decoder_fails_is_tried_once_more() {
+    let fixture = Fixture::with(&["a.png"]);
+    // Dies whenever this file exists, after showing that it works.
+    let gate = tempfile::tempdir().unwrap();
+    let (broken, tries) = (gate.path().join("broken"), gate.path().join("tries"));
+    fs::write(&broken, "").unwrap();
+    let decoder = gate.path().join("decoder");
+    let script = format!(
+        "#!/bin/sh\nif [ -e '{0}' ]; then echo >> '{1}'; head -c 18 | '{DECODER}'; head -c 1 > /dev/null; exit 1; fi\nexec '{DECODER}'\n",
+        broken.display(),
+        tries.display()
+    );
+    fs::write(&decoder, script).unwrap();
+    fs::set_permissions(&decoder, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut app = fixture.open_with(LibraryConfig {
+        decoder,
+        workers: 1,
+        ..fixture.config()
+    });
+    let id = app.loaded(1)[0];
+    assert!(app.photo(id).problem.is_some());
+    assert_eq!(app.library.fault(), None);
+    let count = || fs::read(&tries).unwrap().len();
+    let before = count();
+    app.library.refocused();
+    assert_eq!(app.library.progress(), (0, 1));
+    app.loaded(1);
+    let after = count();
+    assert!(after > before);
+    app.library.refocused();
+    assert_eq!(app.library.progress(), (1, 1), "only once");
+    assert_eq!(count(), after);
+
+    // Another file, so another try.
+    fs::remove_file(&broken).unwrap();
+    fixture.photo("b.png", BLUE);
+    fs::rename(fixture.path("b.png"), fixture.path("a.png")).unwrap();
+    app.until("the other photo", |library| {
+        library.photos()[0].problem.is_none().then_some(())
+    });
+    assert!(!is_red(&app.grid(id)));
+}
+
+#[test]
+fn photos_that_take_much_memory_are_all_loaded() {
+    let fixture = Fixture::new();
+    let small = jpeg(&RgbImage::from_pixel(60, 40, Rgb(RED)), None);
+    for name in ["a.jpg", "b.jpg", "c.jpg"] {
+        let path = fixture.write(name, &small);
+        // The length of the file counts. This takes no space on disk.
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_len(310_000_000).unwrap();
+    }
+    fixture.photo("d.png", BLUE);
+    let mut app = fixture.open();
+    let ids = app.loaded(4);
+    assert_eq!(fixture.cached().len(), 4);
+    assert!(is_red(&app.image(ids[2], Size::Large, Look::Edited)));
+}
+
+// The cache
+
+#[test]
+fn the_cache_can_be_cleared_while_photos_are_shown() {
+    let fixture = Fixture::with(&["a.png", "b.png"]);
+    let mut app = fixture.open();
+    let ids = app.loaded(2);
+    let shown = app.grid(ids[0]);
+    let other = fixture.cache.path().join("images/notes.txt");
+    fs::write(&other, "").unwrap();
+    assert_eq!(fixture.cached().len(), 3);
+    app.library.clear_cache();
+    app.until("an empty cache", |_| {
+        (fixture.cached() == [other.clone()]).then_some(())
+    });
+    let state = app.library.image(ids[0], Size::Grid, Look::Edited);
+    assert_eq!(state, ImageState::Ready(shown));
+    // Others are made and stored again.
+    app.grid(ids[1]);
+    assert_eq!(fixture.cached().len(), 2);
+}
 
 #[test]
 fn a_decoder_that_does_not_start_is_one_fault_of_the_app() {

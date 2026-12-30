@@ -15,6 +15,8 @@ use chrono::{Local, SecondsFormat};
 use culler_xmp::{Change, XmpData, XmpError, apply, parse};
 use tempfile::{NamedTempFile, TempPath};
 
+use super::Owner;
+
 /// How often to start again when another app keeps changing the file.
 const ATTEMPTS: u32 = 5;
 /// The first pause between attempts. Later ones are longer. All together must
@@ -52,6 +54,8 @@ pub(super) enum Problem {
     Busy,
     /// The file has no content, but had some a moment ago or is about to.
     Emptied,
+    /// The file belongs to another photo.
+    Foreign,
     /// Something was not found, although the folder is there.
     TemporaryGone,
     /// A panic: a mistake in this app.
@@ -84,6 +88,7 @@ impl Problem {
             Self::NotAFile => "it is not a regular file",
             Self::Busy => "another app keeps changing the file",
             Self::Emptied => "the file was just emptied, and another app may be saving it",
+            Self::Foreign => "it belongs to another photo",
             Self::TemporaryGone => "another app removed the temporary file needed for it",
             Self::Internal => "this app made an internal error",
             Self::Io(error) => match error.kind() {
@@ -143,25 +148,24 @@ fn read_version(path: &Path) -> Result<Version, Problem> {
 /// On an error the sidecar is as it was. For `empty_age`, see `read`.
 pub(super) fn save(
     path: &Path,
-    extension: &str,
+    owner: &Owner,
     change: &Change,
     empty_age: Duration,
     hook: &dyn Fn(Step),
 ) -> Result<XmpData, Problem> {
-    let data =
-        try_save(path, extension, change, empty_age, hook).map_err(|problem| match problem {
-            Problem::Io(error) if error.kind() == ErrorKind::NotFound && folder(path).is_dir() => {
-                Problem::TemporaryGone
-            }
-            other => other,
-        })?;
+    let data = try_save(path, owner, change, empty_age, hook).map_err(|problem| match problem {
+        Problem::Io(error) if error.kind() == ErrorKind::NotFound && folder(path).is_dir() => {
+            Problem::TemporaryGone
+        }
+        other => other,
+    })?;
     remove_leftovers(path);
     Ok(data)
 }
 
 fn try_save(
     path: &Path,
-    extension: &str,
+    owner: &Owner,
     change: &Change,
     empty_age: Duration,
     hook: &dyn Fn(Step),
@@ -182,7 +186,10 @@ fn try_save(
         };
         problem = Problem::Busy;
         let now = Local::now().to_rfc3339_opts(SecondsFormat::Secs, false);
-        let new = match apply(bytes, change, &now, &extension.to_uppercase()) {
+        // The owner is checked on the bytes that are replaced, and no others.
+        let new = check_owner(bytes, owner)
+            .and_then(|()| Ok(apply(bytes, change, &now, &owner.extension.to_uppercase())?));
+        let new = match new {
             Ok(new) => new,
             // Another app may have been halfway through writing it.
             Err(_)
@@ -191,7 +198,7 @@ fn try_save(
             {
                 continue;
             }
-            Err(error) => return Err(error.into()),
+            Err(problem) => return Err(problem),
         };
         let data = parse(&new)?;
         let temporary = write_temporary(path, &new, existing.as_ref())?;
@@ -208,6 +215,13 @@ fn try_save(
         }
     }
     Err(problem)
+}
+
+fn check_owner(bytes: Option<&[u8]>, owner: &Owner) -> Result<(), Problem> {
+    match bytes {
+        Some(bytes) if !owner.owns(&parse(bytes)?) => Err(Problem::Foreign),
+        _ => Ok(()),
+    }
 }
 
 /// What tells one state of a file from another without reading it.
@@ -447,6 +461,13 @@ mod tests {
     /// Longer than any test takes, so that a file just written is recent.
     const AGE: Duration = Duration::from_secs(60 * 60);
 
+    fn owner() -> Owner {
+        Owner {
+            extension: "CR3".into(),
+            accepted: Vec::new(),
+        }
+    }
+
     fn sidecar(folder: &Path) -> PathBuf {
         folder.join("A.xmp")
     }
@@ -469,7 +490,7 @@ mod tests {
     fn save_five(path: &Path, step: Step, act: impl Fn()) -> (Result<XmpData, Problem>, u32) {
         let acted = Cell::new(false);
         let commits = Cell::new(0);
-        let result = save(path, "CR3", &FIVE, AGE, &|at| {
+        let result = save(path, &owner(), &FIVE, AGE, &|at| {
             if at == Step::BeforeCommit {
                 commits.set(commits.get() + 1);
             }
@@ -614,7 +635,7 @@ mod tests {
         fs::write(&path, labelled("before")).unwrap();
         let writer = RefCell::new(None);
         let reads = Cell::new(0);
-        let data = save(&path, "CR3", &FIVE, AGE, &|step| match step {
+        let data = save(&path, &owner(), &FIVE, AGE, &|step| match step {
             Step::BeforeCommit if reads.get() == 1 => {
                 *writer.borrow_mut() = Some(File::create(&path).unwrap());
             }
@@ -704,7 +725,7 @@ mod tests {
         let path = sidecar(folder.path());
         let calls = Cell::new(0);
         let last = || labelled(&"x".repeat(calls.get() as usize));
-        let result = save(&path, "CR3", &FIVE, AGE, &|step| {
+        let result = save(&path, &owner(), &FIVE, AGE, &|step| {
             if step == Step::BeforeCommit {
                 calls.set(calls.get() + 1);
                 fs::write(&path, last()).unwrap();

@@ -210,6 +210,15 @@ impl Cache {
         }
     }
 
+    /// Removes every image. What cannot be removed is left.
+    pub fn clear(&self) {
+        for entry in self.entries().unwrap_or_default() {
+            let _ = fs::remove_file(entry.path);
+        }
+        // Look again before storing the next one.
+        *self.usage.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     /// The files this cache made. Others in the folder are left alone.
     fn entries(&self) -> io::Result<Vec<Entry>> {
         let mut entries = Vec::new();
