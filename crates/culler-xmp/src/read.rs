@@ -263,7 +263,7 @@ fn read_crop(fields: &BTreeMap<String, String>) -> Option<Crop> {
 }
 
 /// The text of a UTF-8 packet, without its byte order mark.
-fn decode(bytes: &[u8]) -> Result<&str, XmpError> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<&str, XmpError> {
     // UTF-16 ASCII without a byte order mark is valid UTF-8, so look for the
     // zero byte of its first character.
     if bytes.iter().take(2).any(|&b| b == 0) {
@@ -273,7 +273,7 @@ fn decode(bytes: &[u8]) -> Result<&str, XmpError> {
     Ok(text.strip_prefix('\u{feff}').unwrap_or(text))
 }
 
-fn malformed(detail: impl ToString) -> XmpError {
+pub(crate) fn malformed(detail: impl ToString) -> XmpError {
     XmpError::Malformed(detail.to_string())
 }
 

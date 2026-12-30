@@ -4,11 +4,13 @@
 
 mod ns;
 mod read;
+mod write;
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 pub use read::{merge, parse};
+pub use write::{Change, apply};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Rating {
