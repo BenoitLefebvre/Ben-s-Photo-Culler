@@ -35,4 +35,6 @@ pub struct Photo {
     pub captured: Option<i64>,
     /// Why the file cannot be shown.
     pub problem: Option<String>,
+    /// A warning about the sidecar of a photo that may display normally.
+    pub sidecar_problem: Option<String>,
 }

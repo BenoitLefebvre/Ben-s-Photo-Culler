@@ -125,6 +125,7 @@ fn photo_carries_the_primary_files_details() {
             xmp: Default::default(),
             captured: None,
             problem: None,
+            sidecar_problem: None,
         }]
     );
 }
@@ -302,7 +303,8 @@ fn assert_shared_sidecar_refused(dir: &Path) {
         ]
     );
     for photo in photos {
-        let problem = photo.problem.unwrap();
+        assert_eq!(photo.problem, None);
+        let problem = photo.sidecar_problem.unwrap();
         assert!(
             problem.contains("shared sidecar could not be read"),
             "{problem}"

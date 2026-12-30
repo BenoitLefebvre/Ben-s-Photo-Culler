@@ -186,20 +186,35 @@ fn arrange(
         let (shared, owner) = if names.contains(&stem) {
             (None, None)
         } else {
-            match shared_sidecar(&group, candidates(&stem), &read) {
+            // Every member's long sidecar, if it exists.
+            let long: Vec<PathBuf> = group
+                .iter()
+                .flat_map(|p| candidates(&file_name_key(&p.primary)))
+                .cloned()
+                .collect();
+            match shared_sidecar(&group, candidates(&stem), &long, &read) {
                 Ok(found) => found,
                 Err(reason) => {
                     for photo in &mut group {
-                        photo.problem.get_or_insert_with(|| {
-                            format!("the shared sidecar could not be read: {reason}")
-                        });
+                        photo.sidecar_problem =
+                            Some(format!("the shared sidecar could not be read: {reason}"));
                     }
                     (None, None)
                 }
             }
         };
+        // A sidecar named exactly after one of the group is for that one alone.
+        let own_names: Vec<PathBuf> = group.iter().map(|p| appended(&p.primary, ".xmp")).collect();
         for (index, photo) in group.iter_mut().enumerate() {
-            let mut siblings = candidates(&file_name_key(&photo.primary)).to_vec();
+            let own = &own_names[index];
+            let mut siblings: Vec<PathBuf> = candidates(&file_name_key(&photo.primary))
+                .iter()
+                .filter(|s| {
+                    s.file_name() == own.file_name()
+                        || own_names.iter().all(|o| o.file_name() != s.file_name())
+                })
+                .cloned()
+                .collect();
             siblings.extend(shared.clone());
             // No extension is empty, so this keeps all but the owner off NAME.xmp.
             photo.sidecar = resolve_sidecar(&photo.primary, &siblings, |_| {
@@ -207,14 +222,15 @@ fn arrange(
             });
         }
 
-        // The owner claims first, then those whose sidecar is named exactly.
+        // Files found by their exact name are claimed first, then the owner's.
         let mut order: Vec<usize> = (0..group.len()).collect();
         order.sort_by_cached_key(|&i| {
-            let primary = &group[i].primary;
-            let name = group[i].sidecar.path.file_name();
-            let exact = name == appended(primary, ".xmp").file_name()
-                || name == primary.with_extension("xmp").file_name();
-            (owner != Some(i), !exact)
+            let photo = &group[i];
+            let name = photo.sidecar.path.file_name();
+            let exact = photo.sidecar.exists
+                && (name == own_names[i].file_name()
+                    || name == photo.primary.with_extension("xmp").file_name());
+            (!exact, owner != Some(i))
         });
         for i in order {
             let photo = &mut group[i];
@@ -235,10 +251,10 @@ fn arrange(
                 exists: existing.is_some(),
                 path: existing.cloned().unwrap_or(path),
             };
-            photo.problem.get_or_insert_with(|| {
+            photo.sidecar_problem = Some(
                 "another file differing only in letter case or accents has its sidecar name"
-                    .to_owned()
-            });
+                    .to_owned(),
+            );
         }
         photos.append(&mut group);
     }
@@ -264,6 +280,7 @@ fn unpaired(path: PathBuf, kind: FileKind, metadata: io::Result<fs::Metadata>) -
         xmp: XmpData::default(),
         captured: None,
         problem,
+        sidecar_problem: None,
     }
 }
 
@@ -288,6 +305,7 @@ fn pair(group: Vec<Photo>) -> Vec<Photo> {
 fn shared_sidecar(
     group: &[Photo],
     candidates: &[PathBuf],
+    long_sidecars: &[PathBuf],
     read: impl Fn(&Path) -> io::Result<Vec<u8>>,
 ) -> Result<(Option<PathBuf>, Option<usize>), String> {
     let raw = group.iter().position(|p| p.kind == FileKind::Raw);
@@ -319,12 +337,20 @@ fn shared_sidecar(
             .any(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case(named))),
         None => raw.is_none() || photo.kind == FileKind::Raw,
     };
-    // Of several, the one whose name matches the sidecar's exactly.
+    // Of several, the one whose name matches the sidecar's exactly, and then one
+    // that has no sidecar of its own.
     let owner = (0..group.len())
         .filter(|&i| eligible(&group[i]))
         .min_by_key(|&i| {
-            let own = group[i].primary.with_extension("xmp");
-            shared.is_some_and(|s| s.file_name() != own.file_name())
+            let primary = &group[i].primary;
+            let own = primary.with_extension("xmp");
+            let long = appended(primary, ".xmp");
+            (
+                shared.is_some_and(|s| s.file_name() != own.file_name()),
+                long_sidecars
+                    .iter()
+                    .any(|s| s.file_name() == long.file_name()),
+            )
         });
     Ok((shared.cloned(), owner))
 }
@@ -347,7 +373,13 @@ mod tests {
         let name = |p: &Path| p.strip_prefix("/p").unwrap().display().to_string();
         photos
             .iter()
-            .map(|p| (name(&p.primary), name(&p.sidecar.path), p.problem.is_some()))
+            .map(|p| {
+                (
+                    name(&p.primary),
+                    name(&p.sidecar.path),
+                    p.sidecar_problem.is_some(),
+                )
+            })
             .collect()
     }
 
@@ -390,6 +422,68 @@ mod tests {
             ),
             expected(&[("A.jpg", "A.xmp", false), ("a.jpg", "a.jpg.xmp", false)])
         );
+    }
+
+    #[test]
+    fn a_long_sidecar_named_exactly_is_left_to_its_file() {
+        assert_eq!(
+            arranged(&["A.jpg", "a.jpg"], &["a.jpg.xmp"], UNCLAIMED),
+            expected(&[("A.jpg", "A.xmp", false), ("a.jpg", "a.jpg.xmp", false)])
+        );
+        assert_eq!(
+            arranged(&["A.jpg", "a.jpg"], &["A.jpg.xmp"], UNCLAIMED),
+            expected(&[("A.jpg", "A.jpg.xmp", false), ("a.jpg", "a.xmp", false)])
+        );
+    }
+
+    /// The sidecar path of each file once the sidecars in `written` exist, each
+    /// naming the extension it maps to.
+    fn paths(files: &[&str], written: &BTreeMap<PathBuf, String>) -> Vec<PathBuf> {
+        let files = files.iter().map(|name| {
+            let path = Path::new("/p").join(name);
+            let kind = kind_of(&path).unwrap();
+            unpaired(path, kind, Err(io::ErrorKind::Other.into()))
+        });
+        let sidecars = written.keys().cloned().collect();
+        let mut photos = arrange(files.collect(), sidecars, |path| {
+            Ok(format!(
+                "<x:xmpmeta xmlns:x='adobe:ns:meta/'><r:RDF \
+                 xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><r:Description \
+                 xmlns:p='http://ns.adobe.com/photoshop/1.0/' \
+                 p:SidecarForExtension='{}'/></r:RDF></x:xmpmeta>",
+                written[path]
+            )
+            .into_bytes())
+        });
+        photos.sort_by(|a, b| a.primary.cmp(&b.primary));
+        photos.into_iter().map(|p| p.sidecar.path).collect()
+    }
+
+    #[test]
+    fn rating_any_photo_moves_no_sidecar() {
+        let groups: [&[&str]; 6] = [
+            &["A.jpg", "a.jpg"],
+            &["A.jpg", "a.JPG", "a.jpg"],
+            &["A.JPG", "A.jpg", "a.JPG", "a.jpg"],
+            &["A.CR3", "a.cr3"],
+            &["A.jpg", "a.psd"],
+            &["A.jpg", "A.psd"],
+        ];
+        for files in groups {
+            let before = paths(files, &BTreeMap::new());
+            let extension = |i: usize| files[i].rsplit('.').next().unwrap().to_owned();
+            // Each photo rated first, then all the others in turn, both ways.
+            for first in 0..files.len() {
+                for step in [1, files.len() - 1] {
+                    let mut written = BTreeMap::new();
+                    for turn in 0..files.len() {
+                        let i = (first + turn * step) % files.len();
+                        written.insert(before[i].clone(), extension(i));
+                        assert_eq!(paths(files, &written), before, "{files:?} {written:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
