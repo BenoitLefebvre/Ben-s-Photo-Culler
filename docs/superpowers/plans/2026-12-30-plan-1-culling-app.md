@@ -201,7 +201,7 @@ pub struct SidecarStore; impl SidecarStore {
 ```
 
 - [ ] **Step 1:** Write failing tests: a save creates the file; a save after an external edit keeps the external edit; 50 rapid saves on one photo end with the last value and one valid file; two quick changes, one of rating and one of label, both land; a malformed sidecar is left byte-identical and reports `Failed`; a read-only folder reports `Failed` with the on-disk value and leaves no temporary file; a folder removed mid-save reports `Failed` and does not recreate it; permissions of an existing sidecar are kept.
-- [ ] **Step 2:** Implement: one writer thread, pending changes merged per path, a temporary file named `.NAME.xmp.culler-tmp` in the same folder, `sync_all`, then rename. Tests pass. Commit.
+- [ ] **Step 2:** Implement: one writer thread, pending changes merged per path, a temporary file with a unique name per attempt, `.NAME.xmp.<random>.culler-tmp`, in the same folder, `sync_all`, then rename. Tests pass. Commit.
 
 ### Task 9: Cache, scheduler and folder watching
 
