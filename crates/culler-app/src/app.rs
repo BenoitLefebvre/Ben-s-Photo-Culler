@@ -48,16 +48,19 @@ pub struct Config {
 impl Config {
     /// Reads files, so it has to be called before the window opens.
     ///
-    /// `CULLER_CONFIG_DIR` and `CULLER_CACHE_DIR` replace the usual folders.
+    /// `CULLER_CONFIG_DIR` replaces the usual folder.
     pub fn from_environment() -> Self {
         let usual = platform::folders();
-        let folder = |variable: &str, usual: Option<&PathBuf>| {
-            let chosen = std::env::var_os(variable).filter(|value| !value.is_empty());
-            let usual = || usual.map_or_else(std::env::temp_dir, PathBuf::clone);
-            chosen.map_or_else(|| usual().join("BenPhotoCuller"), PathBuf::from)
-        };
-        let config_folder = folder("CULLER_CONFIG_DIR", usual.as_ref().map(|all| &all.config));
-        let cache_folder = folder("CULLER_CACHE_DIR", usual.as_ref().map(|all| &all.cache));
+        let chosen = std::env::var_os("CULLER_CONFIG_DIR").filter(|value| !value.is_empty());
+        let config_folder = chosen.map_or_else(
+            || {
+                let usual = usual.as_ref().map(|all| all.config.clone());
+                usual
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("BenPhotoCuller")
+            },
+            PathBuf::from,
+        );
 
         let app = std::env::current_exe().unwrap_or_default();
         let decoder = app.with_file_name(DECODER);
@@ -72,7 +75,7 @@ impl Config {
         Self {
             unsaved: Unsaved::open(config_folder.join("unsaved.txt")),
             problem: missing_decoder(&decoder),
-            library: LibraryConfig::new(decoder, cache_folder.join("images")),
+            library: LibraryConfig::new(decoder),
             settings,
             settings_file,
             places,

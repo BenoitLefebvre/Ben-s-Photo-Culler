@@ -8,8 +8,6 @@ pub struct Folders {
     pub pictures: PathBuf,
     /// For the settings of all apps.
     pub config: PathBuf,
-    /// For what all apps can make again.
-    pub cache: PathBuf,
 }
 
 #[cfg(target_os = "macos")]
@@ -34,7 +32,6 @@ mod other {
         Some(Folders {
             pictures: home.join("Pictures"),
             config: home.join(".config"),
-            cache: home.join(".cache"),
             home,
         })
     }

@@ -133,7 +133,7 @@ fn the_note_names_every_photo_and_what_it_lost() {
     window.harness.step();
     window.app().on_exit();
     fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
-    let note = fs::read_to_string(fixture.cache.path().join("unsaved.txt")).unwrap();
+    let note = fs::read_to_string(fixture.config.path().join("unsaved.txt")).unwrap();
     let lines: Vec<_> = note.lines().collect();
     assert_eq!(lines.len(), 2, "{note}");
     let begins = [("a.jpg", "3 stars"), ("b.jpg", "4 stars, label Red")];

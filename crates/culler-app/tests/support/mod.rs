@@ -27,14 +27,14 @@ pub const CROP: &str = r#"crs:HasCrop="True" crs:CropLeft="0" crs:CropTop="0" cr
 /// A folder of photos and what outlives the app.
 pub struct Fixture {
     pub folder: TempDir,
-    pub cache: TempDir,
+    pub config: TempDir,
 }
 
 impl Fixture {
     pub fn new() -> Self {
         Self {
             folder: tempfile::tempdir().unwrap(),
-            cache: tempfile::tempdir().unwrap(),
+            config: tempfile::tempdir().unwrap(),
         }
     }
 
@@ -69,7 +69,7 @@ impl Fixture {
         LibraryConfig {
             workers: 2,
             sidecar_retry: Duration::from_millis(200),
-            ..LibraryConfig::new(DECODER.into(), self.cache.path().join("images"))
+            ..LibraryConfig::new(DECODER.into())
         }
     }
 
@@ -81,15 +81,6 @@ impl Fixture {
         let mut app = App::new(config);
         app.library.open(self.folder.path().to_owned(), false);
         app
-    }
-
-    pub fn cached(&self) -> Vec<PathBuf> {
-        let images = fs::read_dir(self.cache.path().join("images"));
-        let mut images: Vec<_> = images
-            .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
-            .unwrap_or_default();
-        images.sort();
-        images
     }
 }
 
@@ -117,6 +108,37 @@ impl Gate {
 
     pub fn open(&self) {
         fs::write(self.folder.path().join("open"), "").unwrap();
+    }
+}
+
+/// A decoder that writes down what it is asked.
+pub struct Recorder {
+    folder: TempDir,
+}
+
+impl Recorder {
+    pub fn new() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let script = format!(
+            "#!/bin/sh\ntee -a '{}' | '{DECODER}'\n",
+            folder.path().join("requests").display()
+        );
+        let path = folder.path().join("decoder");
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        Self { folder }
+    }
+
+    pub fn decoder(&self) -> PathBuf {
+        self.folder.path().join("decoder")
+    }
+
+    /// How often it was asked about files whose path contains `name`: for the
+    /// metadata or an image.
+    pub fn requests(&self, name: &str) -> usize {
+        let all = fs::read(self.folder.path().join("requests")).unwrap();
+        let name = name.as_bytes();
+        all.windows(name.len()).filter(|part| *part == name).count()
     }
 }
 

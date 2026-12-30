@@ -6,10 +6,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use culler_develop::{Geometry, WhitePoint, apply_geometry, develop_preview, output_size};
-use culler_image::{Decoded, DecoderPool, ImageError, Metadata, PixelBuf, Want};
+use culler_image::{Decoded, DecoderPool, ImageError, Metadata, Want};
 use culler_xmp::XmpData;
 
-use super::{Finished, Job, Look, Outbox, Place, Problem, Queue, Recipe, Size, Source, Task};
+use super::{Finished, Job, Look, Made, Outbox, Place, Problem, Queue, Recipe, Size, Source, Task};
 use crate::cache::{self, Cache};
 
 /// What the workers share.
@@ -30,14 +30,17 @@ pub(crate) fn work(tools: &Tools) {
             },
             Task::Image(size, look) => {
                 let mut decoded = false;
-                let image = guarded(|| tools.image(&job, size, look, place, &mut decoded));
+                let image = guarded(|| tools.make(&job, size, look, place, &mut decoded));
                 let Some(image) = image.transpose() else {
                     tools.queue.put_back(job);
                     continue;
                 };
                 let is_wanted = tools.queue.is_wanted(&job);
                 Finished::Image {
-                    result: image.map(|image| is_wanted.then(|| Arc::new(image))),
+                    result: image.map(|made| match made {
+                        Made::Pixels(_) if !is_wanted => Made::Unseen,
+                        made => made,
+                    }),
                     job,
                     decoded,
                 }
@@ -67,18 +70,28 @@ impl Tools {
     }
 
     /// `None` if this takes more memory than its `place` allows.
-    fn image(
+    fn make(
         &self,
         job: &Job,
         size: Size,
         look: Look,
         place: Place,
         used_decoder: &mut bool,
-    ) -> Result<Option<PixelBuf>, Problem> {
+    ) -> Result<Option<Made>, Problem> {
         let source = &job.source;
         let key = (size != Size::Full).then(|| cache::key(source, &job.recipe, size, look));
-        if let Some(image) = key.and_then(|key| self.cache.load(&key)) {
-            return Ok(Some(image));
+        if let Some(key) = &key {
+            // Somebody who starts to wait after this asks again.
+            if !self.queue.is_waited_for(job) {
+                if self.cache.touch(key) {
+                    return Ok(Some(Made::Unseen));
+                }
+                if self.cache.is_full(&source.root) {
+                    return Ok(Some(Made::Skipped));
+                }
+            } else if let Some(image) = self.cache.load(key) {
+                return Ok(Some(Made::Pixels(Arc::new(image))));
+            }
         }
         let decoded = self.decode(job, size, place);
         let Some(decoded) = decoded.map_err(|error| problem(source, &error))? else {
@@ -100,10 +113,10 @@ impl Tools {
         if let Some(key) = key
             && is_current(source)
         {
-            // Without a place to store it, it is only decoded more often.
-            let _ = self.cache.store(&key, &image);
+            let is_wanted = self.queue.is_waited_for(job);
+            self.cache.store(key, &image, source, is_wanted);
         }
-        Ok(Some(image))
+        Ok(Some(Made::Pixels(Arc::new(image))))
     }
 
     /// Decodes the photo large enough for an image of this `size`.
@@ -179,6 +192,7 @@ fn problem(source: &Source, error: &ImageError) -> Problem {
 
 #[cfg(test)]
 mod tests {
+    use culler_image::PixelBuf;
     use culler_xmp::{Crop, Develop};
 
     use super::*;

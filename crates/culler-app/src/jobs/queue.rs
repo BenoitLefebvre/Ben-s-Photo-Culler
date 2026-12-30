@@ -244,6 +244,12 @@ impl Queue {
         }
     }
 
+    /// Whether somebody waits for the result of a job that is being done.
+    pub fn is_waited_for(&self, job: &Job) -> bool {
+        let key = ((job.photo, job.task), job.revision);
+        self.lock().started.get(&key).copied().unwrap_or(false)
+    }
+
     /// Whether somebody waits for the result of a job just done. If so, the
     /// library must call `received` once it has it.
     pub fn is_wanted(&self, job: &Job) -> bool {

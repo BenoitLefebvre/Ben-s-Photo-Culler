@@ -28,7 +28,7 @@ pub enum Size {
     Grid,
     /// 2560 pixels.
     Large,
-    /// Every pixel of the photo. Never stored on disk.
+    /// Every pixel of the photo. Never kept compressed.
     Full,
 }
 
@@ -138,6 +138,17 @@ pub(crate) enum Problem {
     Away,
 }
 
+/// What an image job came to. There are only pixels if somebody was waiting for
+/// them.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Made {
+    Pixels(Arc<PixelBuf>),
+    /// The image can be made, and was.
+    Unseen,
+    /// There was no room to keep it, so it was not made.
+    Skipped,
+}
+
 /// What other threads tell the library.
 pub(crate) enum Finished {
     Metadata {
@@ -147,8 +158,7 @@ pub(crate) enum Finished {
     },
     Image {
         job: Job,
-        /// Without pixels if nobody was waiting for them.
-        result: Result<Option<Arc<PixelBuf>>, Problem>,
+        result: Result<Made, Problem>,
         /// The decoder was used, so it works.
         decoded: bool,
     },

@@ -43,7 +43,7 @@ pub struct Window {
 
 impl Fixture {
     pub fn settings_file(&self) -> PathBuf {
-        self.cache.path().join("config/settings.json")
+        self.config.path().join("config/settings.json")
     }
 
     pub fn window_config(&self) -> Config {
@@ -58,7 +58,7 @@ impl Fixture {
             }],
             volumes: Arc::new(Vec::new),
             problem: None,
-            unsaved: Unsaved::open(self.cache.path().join("unsaved.txt")),
+            unsaved: Unsaved::open(self.config.path().join("unsaved.txt")),
         }
     }
 

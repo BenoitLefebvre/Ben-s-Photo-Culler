@@ -27,7 +27,6 @@ pub fn folders() -> Option<Folders> {
     Some(Folders {
         pictures: home.join("Pictures"),
         config: home.join("Library/Application Support"),
-        cache: home.join("Library/Caches"),
         home,
     })
 }

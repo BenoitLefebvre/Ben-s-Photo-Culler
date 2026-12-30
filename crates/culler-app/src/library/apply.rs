@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use culler_core::{FileKind, Photo, PhotoId};
-use culler_image::{Metadata, PixelBuf};
+use culler_image::Metadata;
 use culler_xmp::{XmpData, merge};
 
 use super::Library;
-use crate::jobs::{Finished, Job, Look, Problem, Recipe, Size, Source, Task};
+use crate::jobs::{Finished, Job, Look, Made, Problem, Recipe, Size, Source, Task};
 use crate::watch::Changes;
 
 /// What `Library` knows about a photo besides [`Photo`].
@@ -28,7 +28,7 @@ pub(super) struct State {
     pub failed: HashMap<(Size, Look), Problem>,
     /// What was tried again after a passing problem with the current file.
     retried: HashSet<Task>,
-    /// The thumbnail is in the disk cache, or cannot be made.
+    /// The thumbnail has been made, or cannot be, or there was no room for it.
     pub is_filled: bool,
     /// Some image of the current file could be made.
     is_shown: bool,
@@ -198,12 +198,7 @@ impl Library {
         true
     }
 
-    fn apply_image(
-        &mut self,
-        job: &Job,
-        result: Result<Option<Arc<PixelBuf>>, Problem>,
-        decoded: bool,
-    ) -> bool {
+    fn apply_image(&mut self, job: &Job, result: Result<Made, Problem>, decoded: bool) -> bool {
         self.tools.queue.received(job);
         let Task::Image(size, look) = job.task else {
             return false;
@@ -219,10 +214,11 @@ impl Library {
         let photo = &mut self.photos[self.index[&job.photo]];
         state.is_filled |= job.fill;
         match result {
-            Ok(image) => {
+            Ok(Made::Skipped) => {}
+            Ok(made) => {
                 state.is_shown = true;
                 photo.problem = None;
-                if let Some(image) = image {
+                if let Made::Pixels(image) = made {
                     self.memory
                         .insert((job.photo, size, look), image, job.revision);
                 }
@@ -405,7 +401,7 @@ impl Library {
     }
 
     /// Queues what every photo needs, whether it is on screen or not: the
-    /// metadata, and the thumbnail in the disk cache.
+    /// metadata, and the thumbnail.
     fn fill(&mut self, id: PhotoId) {
         let (Some(&index), Some(state)) = (self.index.get(&id), self.states.get(&id)) else {
             return;

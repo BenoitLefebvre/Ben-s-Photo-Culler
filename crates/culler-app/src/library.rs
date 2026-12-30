@@ -15,8 +15,8 @@
 //!
 //! - The window's thread owns all state in here: the photos, the images in
 //!   memory, undo, and which sidecar belongs to whom.
-//! - Workers take jobs from the queue. They read metadata, look into the disk
-//!   cache, decode and develop.
+//! - Workers take jobs from the queue. They read metadata, decode and develop,
+//!   and keep the images compressed in memory, where they look first.
 //! - One thread per open folder scans and watches it. It keeps the last listing
 //!   and reports differences.
 //! - The sidecar store has two threads. Another passes its events on, and one
@@ -83,10 +83,8 @@ const SHUTDOWN_TIME: (Duration, Duration) = (Duration::from_secs(5), Duration::f
 pub struct LibraryConfig {
     /// The `culler-decoder` program.
     pub decoder: PathBuf,
-    /// Where rendered images are stored. Nothing else should be in it.
-    pub cache_folder: PathBuf,
-    /// The most bytes to store there. 10 GB by default.
-    pub cache_limit: u64,
+    /// The most bytes of compressed images to hold in memory. 1 GB by default.
+    pub compressed_limit: usize,
     /// The most bytes of pixels to hold in memory. 1.5 GB by default.
     pub memory_limit: usize,
     /// How many photos to work on at once. By default, two less than there are
@@ -98,12 +96,11 @@ pub struct LibraryConfig {
 }
 
 impl LibraryConfig {
-    pub fn new(decoder: PathBuf, cache_folder: PathBuf) -> Self {
+    pub fn new(decoder: PathBuf) -> Self {
         let processors = thread::available_parallelism().map_or(1, NonZero::get);
         Self {
             decoder,
-            cache_folder,
-            cache_limit: 10_000_000_000,
+            compressed_limit: 1_000_000_000,
             memory_limit: 1_500_000_000,
             workers: processors.saturating_sub(2).max(2),
             sidecar_retry: Duration::from_secs(10),
@@ -164,7 +161,7 @@ impl Library {
         let tools = Arc::new(Tools {
             queue: Queue::new(workers),
             decoder: DecoderPool::new(cfg.decoder, workers),
-            cache: Cache::new(cfg.cache_folder, cfg.cache_limit),
+            cache: Cache::new(cfg.compressed_limit),
             outbox: Arc::clone(&outbox),
         });
         for _ in 0..workers {
@@ -390,7 +387,8 @@ impl Library {
     }
 
     /// How many photos are completely loaded, of how many. That is, the sidecar
-    /// and the metadata have been read, and the thumbnail is in the disk cache.
+    /// and the metadata have been read, and the thumbnail has been made, unless
+    /// there was no room to keep it.
     pub fn progress(&self) -> (usize, usize) {
         let is_done = |s: &&State| s.is_answered && s.read.is_some() && s.is_filled;
         let done = self.states.values().filter(is_done).count();
@@ -416,12 +414,11 @@ impl Library {
         self.ratings.pending()
     }
 
-    /// Deletes the images stored on disk, in the background. Those in memory
-    /// stay, so nothing changes on screen, and others are stored again when
-    /// they are next needed.
-    pub fn clear_cache(&mut self) {
-        let tools = Arc::clone(&self.tools);
-        thread::spawn(move || tools.cache.clear());
+    /// How many images are kept compressed, and their bytes. For tests and
+    /// measurements.
+    #[doc(hidden)]
+    pub fn compressed(&self) -> (usize, usize) {
+        self.tools.cache.usage()
     }
 
     /// Ends the work and waits until the changes are saved, for 5 to 60

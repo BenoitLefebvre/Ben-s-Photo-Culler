@@ -34,7 +34,7 @@ impl ByHand {
         for n in 0..count {
             fs::write(folder.path().join(format!("{n:04}.jpg")), "").unwrap();
         }
-        let config = LibraryConfig::new("/does/not/exist".into(), "/does/not/exist".into());
+        let config = LibraryConfig::new("/does/not/exist".into());
         let mut library = Library::new(config, Arc::new(|| {}));
         library.open(folder.path().to_owned(), false);
         let kept = Vec::new();
@@ -105,7 +105,7 @@ fn one_poll_applies_only_so_much_and_asks_for_another() {
     let wake = move || {
         counter.fetch_add(1, Ordering::SeqCst);
     };
-    let config = LibraryConfig::new("/does/not/exist".into(), "/does/not/exist".into());
+    let config = LibraryConfig::new("/does/not/exist".into());
     let mut library = Library::new(config, Arc::new(wake));
     for _ in 0..POLL_COUNT * 2 {
         let nothing = Finished::RetrySidecar(PathBuf::new(), 0);
@@ -127,7 +127,7 @@ fn one_poll_applies_only_so_much_and_asks_for_another() {
 #[test]
 fn a_folder_is_listed_once_its_own_photos_are_known() {
     let folder = tempfile::tempdir().unwrap();
-    let config = LibraryConfig::new("/does/not/exist".into(), "/does/not/exist".into());
+    let config = LibraryConfig::new("/does/not/exist".into());
     let mut library = Library::new(config, Arc::new(|| {}));
     assert!(!library.is_listed(), "no folder is open");
     for _ in 0..2 {

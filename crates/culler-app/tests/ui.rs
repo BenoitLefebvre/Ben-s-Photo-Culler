@@ -663,7 +663,7 @@ fn a_broken_decoder_and_a_missing_folder_are_both_mentioned() {
 fn settings_that_cannot_be_saved_are_mentioned() {
     let fixture = five();
     let mut window = fixture.loaded_window(5);
-    let folder = fixture.cache.path().join("config");
+    let folder = fixture.config.path().join("config");
     fs::create_dir_all(&folder).unwrap();
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
     window.app().settings.thumbnail_size = 222.0;

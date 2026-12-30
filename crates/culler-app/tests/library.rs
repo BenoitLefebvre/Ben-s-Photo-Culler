@@ -21,11 +21,11 @@ fn photos_are_listed_before_any_is_decoded() {
         ImageState::Loading
     );
     assert_eq!(app.library.progress(), (0, 200));
-    assert!(fixture.cached().is_empty());
+    assert_eq!(app.library.compressed(), (0, 0));
     gate.open();
     app.loaded(200);
     assert!(ids.iter().all(|&id| app.library.metadata(id).is_some()));
-    assert_eq!(fixture.cached().len(), 200);
+    assert_eq!(app.library.compressed().0, 200);
 }
 
 #[test]
@@ -123,7 +123,7 @@ fn edits_on_disk_change_the_image_and_ratings_do_not() {
     fs::write(&sidecar_a, sidecar(r#"xmp:Rating="3" xmp:Label="Red""#)).unwrap();
     app.until_rating(id, Some(3));
     assert!(Arc::ptr_eq(&app.grid(id), &first));
-    assert_eq!(fixture.cached().len(), 1);
+    assert_eq!(app.library.compressed().0, 1);
 
     let edited = r#"xmp:Rating="3" crs:ProcessVersion="15.4" crs:Exposure2012="-3.00""#;
     fs::write(&sidecar_a, sidecar(edited)).unwrap();
@@ -168,8 +168,8 @@ fn crop_and_orientation_apply_to_every_look_and_size() {
             assert_eq!(shape(&app.image(ids[1], size, look)), (150, 200));
         }
     }
-    // Full images are not stored.
-    assert_eq!(fixture.cached().len(), 8);
+    // Full images are not among them.
+    assert_eq!(app.library.compressed().0, 8);
 }
 
 #[test]
@@ -205,7 +205,7 @@ fn embedded_xmp_counts_where_the_sidecar_says_nothing() {
         assert_eq!(shape(&app.grid(id)), (30, 40));
     }
     // Its crop was known in time, so the photo was never made without it.
-    assert_eq!(fixture.cached().len(), 2);
+    assert_eq!(app.library.compressed().0, 2);
 }
 
 #[test]
@@ -224,66 +224,79 @@ fn full_images_are_kept_only_near_the_focus() {
     assert_eq!(Arc::strong_count(&full), 1, "only the test still has it");
 }
 
-// The disk cache
+// Images kept compressed
 
 #[test]
-fn a_second_start_needs_no_decoder() {
-    let fixture = Fixture::new();
-    fixture.photo("a.png", RED);
-    fixture.photo("b.png", BLUE);
-    fixture.write("b.xmp", sidecar(CROP));
-    let mut app = fixture.open();
-    app.loaded(2);
-    drop(app);
-    let mut app = fixture.open_with(LibraryConfig {
-        decoder: "/does/not/exist".into(),
-        ..fixture.config()
+fn returning_to_a_folder_decodes_nothing_again() {
+    let first = Fixture::with(&["a.png", "b.png", "c.png"]);
+    let second = Fixture::with(&["other.png"]);
+    let recorder = Recorder::new();
+    let mut app = first.open_with(LibraryConfig {
+        decoder: recorder.decoder(),
+        ..first.config()
     });
-    let ids = app.listed(2);
-    assert!(is_red(&app.grid(ids[0])));
-    let second = app.grid(ids[1]);
-    assert!(!is_red(&second));
-    assert_eq!(shape(&second), (30, 40));
+    let ids = app.loaded(3);
+    app.image(ids[1], Size::Large, Look::Edited);
+    // A rating changes no image, but a crop does.
+    app.library.mark(&ids[..1], rate(4));
+    app.until_on_disk(&first.path("a.xmp"), 4);
+    let before = ["a.png", "b.png", "c.png"].map(|name| recorder.requests(name));
+    assert_eq!(before, [2, 3, 2], "the metadata and each image");
+    app.library.open(second.folder.path().to_owned(), false);
+    app.loaded(1);
+    fs::write(first.path("c.xmp"), sidecar(CROP)).unwrap();
+
+    app.library.open(first.folder.path().to_owned(), false);
+    let ids = app.loaded(3);
+    for &id in &ids {
+        assert!(is_red(&app.grid(id)));
+    }
+    assert_eq!(shape(&app.grid(ids[2])), (30, 40));
+    app.image(ids[1], Size::Large, Look::Edited);
+    app.until_rating(ids[0], Some(4));
+    let after = ["a.png", "b.png", "c.png"].map(|name| recorder.requests(name));
+    // Only metadata, and the photo with its new crop.
+    assert_eq!(after, [3, 4, 4]);
 }
 
 #[test]
-fn damaged_and_swapped_cache_files_are_made_again() {
-    let fixture = Fixture::new();
-    fixture.photo("a.png", RED);
-    fixture.photo("b.png", BLUE);
-    fixture.open().loaded(2);
-    let files = fixture.cached();
-    let good: Vec<_> = files.iter().map(|file| fs::read(file).unwrap()).collect();
-    let bad: [[&[u8]; 2]; 3] = [
-        [&good[1], &good[0]],
-        [&good[0][..good[0].len() / 2], b""],
-        [&[7; 4000], b"\xFF\xD8\xFF\xE0 almost a JPEG"],
-    ];
-    for contents in bad {
-        for (file, content) in files.iter().zip(contents) {
-            fs::write(file, content).unwrap();
-        }
-        let mut app = fixture.open();
-        let ids = app.loaded(2);
-        assert!(is_red(&app.grid(ids[0])));
-        assert!(!is_red(&app.grid(ids[1])));
-        for (file, good) in files.iter().zip(&good) {
-            assert_eq!(&fs::read(file).unwrap(), good);
+fn filling_stops_at_the_limit_and_removed_images_come_back() {
+    const COUNT: usize = 24;
+    let names: Vec<_> = (0..COUNT).map(|n| format!("{n:02}.png")).collect();
+    let fixture = Fixture::with(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut app = fixture.open();
+    app.loaded(COUNT);
+    let (count, bytes) = app.library.compressed();
+    assert_eq!(count, COUNT);
+    drop(app);
+
+    let limit = bytes / 4;
+    let recorder = Recorder::new();
+    let mut app = fixture.open_with(LibraryConfig {
+        decoder: recorder.decoder(),
+        compressed_limit: limit,
+        // For the image on screen alone.
+        memory_limit: 1,
+        ..fixture.config()
+    });
+    let ids = app.loaded(COUNT);
+    assert_eq!(app.library.compressed().0, COUNT / 4);
+    // The metadata of all, what fits, and one for each worker that finds out
+    // that there is no more room.
+    let filled = recorder.requests(".png");
+    assert!(filled <= COUNT + COUNT / 4 + 2, "{filled}");
+    for _ in 0..2 {
+        for &id in &ids {
+            assert!(is_red(&app.grid(id)));
+            assert!(app.library.compressed().1 <= limit);
         }
     }
-}
-
-#[test]
-fn without_a_cache_folder_images_still_show() {
-    let fixture = Fixture::with(&["a.png"]);
-    let blocked = fixture.cache.path().join("file");
-    fs::write(&blocked, "").unwrap();
-    let mut app = fixture.open_with(LibraryConfig {
-        cache_folder: blocked,
-        ..fixture.config()
-    });
-    let id = app.loaded(1)[0];
-    assert!(is_red(&app.grid(id)));
+    // Once nobody asks, nothing goes on.
+    let asked = recorder.requests(".png");
+    std::thread::sleep(Duration::from_millis(300));
+    app.library.poll();
+    assert_eq!(recorder.requests(".png"), asked);
+    assert_eq!(app.library.progress(), (COUNT, COUNT));
 }
 
 // Changes in the folder
@@ -394,7 +407,7 @@ fn a_folder_that_disappears_keeps_its_photos_and_recovers() {
     });
     assert_eq!(app.listed(2), ids);
     app.grid(ids[0]);
-    // Not in memory or on disk, so it cannot be made now.
+    // Not in memory, so it cannot be made now.
     app.until("the failure", |library| {
         let image = library.image(ids[1], Size::Large, Look::Edited);
         matches!(image, ImageState::Failed(_)).then_some(())
@@ -559,30 +572,8 @@ fn photos_that_take_much_memory_are_all_loaded() {
     fixture.photo("d.png", BLUE);
     let mut app = fixture.open();
     let ids = app.loaded(4);
-    assert_eq!(fixture.cached().len(), 4);
+    assert_eq!(app.library.compressed().0, 4);
     assert!(is_red(&app.image(ids[2], Size::Large, Look::Edited)));
-}
-
-// The cache
-
-#[test]
-fn the_cache_can_be_cleared_while_photos_are_shown() {
-    let fixture = Fixture::with(&["a.png", "b.png"]);
-    let mut app = fixture.open();
-    let ids = app.loaded(2);
-    let shown = app.grid(ids[0]);
-    let other = fixture.cache.path().join("images/notes.txt");
-    fs::write(&other, "").unwrap();
-    assert_eq!(fixture.cached().len(), 3);
-    app.library.clear_cache();
-    app.until("an empty cache", |_| {
-        (fixture.cached() == [other.clone()]).then_some(())
-    });
-    let state = app.library.image(ids[0], Size::Grid, Look::Edited);
-    assert_eq!(state, ImageState::Ready(shown));
-    // Others are made and stored again.
-    app.grid(ids[1]);
-    assert_eq!(fixture.cached().len(), 2);
 }
 
 #[test]
