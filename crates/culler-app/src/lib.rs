@@ -1,7 +1,18 @@
 //! The culling application, as a library so that its parts can be tested.
 
+#![deny(unsafe_code)]
+
+pub mod app;
 mod cache;
+pub mod command;
 mod jobs;
 pub mod library;
+mod platform;
+pub mod quit;
+pub mod settings;
 pub mod sidecars;
+mod textures;
+mod theme;
+pub mod tree;
+mod ui;
 mod watch;
