@@ -64,9 +64,9 @@ impl Fixture {
         path
     }
 
-    fn save(&self, path: &Path, change: Change) {
+    fn save(&self, path: &Path, change: Change) -> u64 {
         self.store
-            .save(ID, path.to_owned(), "cr3".to_owned(), change);
+            .save(ID, path.to_owned(), "cr3".to_owned(), change)
     }
 
     fn next(&self) -> SidecarEvent {
@@ -76,11 +76,18 @@ impl Fixture {
     /// Waits for a save that succeeds, and returns what it reports.
     #[track_caller]
     fn saved(&self) -> XmpData {
-        let SidecarEvent::Loaded(ID, data) = self.next() else {
-            panic!("expected the new values")
-        };
-        assert_eq!(self.next(), SidecarEvent::Saved(ID));
+        let data = self.loaded();
+        let event = self.next();
+        assert!(matches!(event, SidecarEvent::Saved { id: ID, .. }));
         data
+    }
+
+    #[track_caller]
+    fn loaded(&self) -> XmpData {
+        match self.next() {
+            SidecarEvent::Loaded { id: ID, data, .. } => data,
+            other => panic!("expected values, got {other:?}"),
+        }
     }
 
     #[track_caller]
@@ -90,6 +97,7 @@ impl Fixture {
                 id: ID,
                 message,
                 on_disk,
+                ..
             } => {
                 let folder = self.folder.path().file_name().unwrap().to_str().unwrap();
                 assert!(!message.contains(folder), "names the folder: {message}");
@@ -168,17 +176,27 @@ fn the_last_of_many_rapid_saves_wins() {
     for press in 0..50 {
         f.save(&path, rate(press % 5));
     }
-    f.save(&path, rate(5));
+    let change = f.save(&path, rate(5));
+    assert_eq!(change, 51);
     assert!(f.store.flush(LIMIT));
     assert_eq!(on_disk(&path).rating, Some(Rating::Stars(5)));
     assert_eq!(f.names(), ["A.xmp"]);
     // Whatever was merged, the last two events tell the final state.
     let events: Vec<_> = f.events.try_iter().collect();
-    let [.., loaded, saved] = &events[..] else {
-        panic!("{events:?}")
-    };
-    assert_eq!(*loaded, SidecarEvent::Loaded(ID, on_disk(&path)));
-    assert_eq!(*saved, SidecarEvent::Saved(ID));
+    let expected = [
+        SidecarEvent::Loaded {
+            path: path.clone(),
+            id: ID,
+            change,
+            data: on_disk(&path),
+        },
+        SidecarEvent::Saved {
+            path,
+            id: ID,
+            change,
+        },
+    ];
+    assert!(events.ends_with(&expected), "{events:?}");
 }
 
 #[test]
@@ -242,25 +260,12 @@ fn reports_a_missing_folder_without_creating_it() {
 }
 
 #[test]
-fn replaces_a_temporary_file_left_by_a_crash() {
-    let f = Fixture::new();
-    let path = f.existing(EXISTING);
-    fs::write(f.path(".A.xmp.culler-tmp"), "left over").unwrap();
-    f.save(&path, rate(5));
-    assert_eq!(f.saved().rating, Some(Rating::Stars(5)));
-    assert_eq!(f.names(), ["A.xmp"]);
-}
-
-#[test]
 fn loads_a_sidecar() {
     let f = Fixture::new();
     f.store.load(ID, f.existing(EXISTING));
-    assert_eq!(
-        f.next(),
-        SidecarEvent::Loaded(ID, parse(EXISTING.as_bytes()).unwrap())
-    );
+    assert_eq!(f.loaded(), parse(EXISTING.as_bytes()).unwrap());
     f.store.load(ID, f.path("missing.xmp"));
-    assert_eq!(f.next(), SidecarEvent::Loaded(ID, XmpData::default()));
+    assert_eq!(f.loaded(), XmpData::default());
 }
 
 #[test]

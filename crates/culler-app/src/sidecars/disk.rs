@@ -4,6 +4,7 @@
 //! every save starts from the bytes on disk, prepares the new file beside the
 //! old one, and starts again if the old one changed meanwhile.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
@@ -12,12 +13,32 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{Local, SecondsFormat};
 use culler_xmp::{Change, XmpData, XmpError, apply, parse};
-use tempfile::TempPath;
+use tempfile::{NamedTempFile, TempPath};
 
 /// How often to start again when another app keeps changing the file.
 const ATTEMPTS: u32 = 5;
 /// The first pause between attempts. Later ones are longer.
 const PAUSE: Duration = Duration::from_millis(20);
+
+/// Temporary files are named `.NAME.xmp.RANDOM.culler-tmp`, so that two
+/// writers never touch each other's.
+const SUFFIX: &str = ".culler-tmp";
+const RANDOM: usize = 6;
+/// The longest file name that every usual drive accepts, in bytes.
+const LONGEST_NAME: usize = 255;
+/// The age at which a temporary file must come from a crash.
+const LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Moments at which the tests step in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Step {
+    /// A save has read the file but not used it.
+    BeforeApply,
+    /// A save has everything ready but the replacement of the file.
+    BeforeCommit,
+    /// A load has read the file but not reported it.
+    AfterLoad,
+}
 
 /// Why a sidecar could not be read or saved.
 #[derive(Debug)]
@@ -28,6 +49,8 @@ pub(super) enum Problem {
     NotAFile,
     /// The file changed during every attempt.
     Busy,
+    /// Something was not found, although the folder is there.
+    TemporaryGone,
     /// A panic: a mistake in this app.
     Internal,
 }
@@ -57,6 +80,7 @@ impl Problem {
             Self::Link => "it is a link to another file",
             Self::NotAFile => "it is not a regular file",
             Self::Busy => "another app keeps changing the file",
+            Self::TemporaryGone => "another app removed the temporary file needed for it",
             Self::Internal => "this app made an internal error",
             Self::Io(error) => match error.kind() {
                 ErrorKind::NotFound => "its folder is missing, or the drive was disconnected",
@@ -70,44 +94,80 @@ impl Problem {
 }
 
 /// Reads a sidecar. A missing one is empty, unless its folder is missing too:
-/// then nothing is known about it.
+/// then nothing is known about it. One without a single byte is empty as well.
 pub(super) fn read(path: &Path) -> Result<XmpData, Problem> {
-    match fs::metadata(path) {
-        Ok(metadata) if !metadata.is_file() => Err(Problem::NotAFile),
-        Ok(_) => Ok(parse(&fs::read(path)?)?),
-        Err(error) if error.kind() == ErrorKind::NotFound => {
+    let bytes = match read_bytes(path) {
+        Err(Problem::Io(error)) if error.kind() == ErrorKind::NotFound => {
             fs::metadata(folder(path))?;
-            Ok(XmpData::default())
+            return Ok(XmpData::default());
         }
-        Err(error) => Err(error.into()),
+        result => result?,
+    };
+    if bytes.is_empty() {
+        return Ok(XmpData::default());
     }
+    Ok(parse(&bytes)?)
+}
+
+fn read_bytes(path: &Path) -> Result<Vec<u8>, Problem> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(Problem::NotAFile);
+    }
+    Ok(fs::read(path)?)
 }
 
 /// Applies `change` to the sidecar at `path`, and returns its new content.
-/// On an error the sidecar is as it was. `before_commit` is called when only
-/// the replacement remains to be done.
+/// On an error the sidecar is as it was.
 pub(super) fn save(
     path: &Path,
     extension: &str,
     change: &Change,
-    before_commit: &dyn Fn(),
+    hook: &dyn Fn(Step),
+) -> Result<XmpData, Problem> {
+    let data = try_save(path, extension, change, hook).map_err(|problem| match problem {
+        Problem::Io(error) if error.kind() == ErrorKind::NotFound && folder(path).is_dir() => {
+            Problem::TemporaryGone
+        }
+        other => other,
+    })?;
+    remove_leftovers(path);
+    Ok(data)
+}
+
+fn try_save(
+    path: &Path,
+    extension: &str,
+    change: &Change,
+    hook: &dyn Fn(Step),
 ) -> Result<XmpData, Problem> {
     for attempt in 0..ATTEMPTS {
         thread::sleep(PAUSE * attempt);
         let existing = Existing::open(path)?;
+        hook(Step::BeforeApply);
+        // An empty file holds nothing to keep. A power cut can leave one, but
+        // so does an app that is about to write, so look at it twice.
+        let bytes = existing.as_ref().map(|e| e.version.bytes.as_slice());
+        if attempt == 0 && bytes.is_some_and(<[u8]>::is_empty) {
+            continue;
+        }
+        let bytes = bytes.filter(|bytes| !bytes.is_empty());
         let now = Local::now().to_rfc3339_opts(SecondsFormat::Secs, false);
-        let bytes = existing.as_ref().map(|e| e.bytes.as_slice());
         let new = match apply(bytes, change, &now, &extension.to_uppercase()) {
             Ok(new) => new,
             // Another app may have been halfway through writing it.
-            Err(_) if !is_unchanged(path, existing.as_ref())? => continue,
+            Err(_)
+                if let Some(existing) = &existing
+                    && !existing.version.is_current(path)? =>
+            {
+                continue;
+            }
             Err(error) => return Err(error.into()),
         };
         let data = parse(&new)?;
         let temporary = write_temporary(path, &new, existing.as_ref())?;
-        before_commit();
+        hook(Step::BeforeCommit);
         let committed = match &existing {
-            Some(existing) => replace(temporary, path, &existing.stamp)?,
+            Some(existing) => replace(temporary, path, &existing.version)?,
             None => create(temporary, path)?,
         };
         if committed {
@@ -151,10 +211,31 @@ impl Stamp {
     }
 }
 
-struct Existing {
-    file: File,
+/// A state of the sidecar that a save is based on.
+struct Version {
     stamp: Stamp,
     bytes: Vec<u8>,
+}
+
+impl Version {
+    /// Whether the file at `path` is still in this state. Some drives store
+    /// times too coarsely to show a quick change, so this compares the
+    /// content too.
+    fn is_current(&self, path: &Path) -> io::Result<bool> {
+        if Stamp::of(path)?.as_ref() != Some(&self.stamp) {
+            return Ok(false);
+        }
+        match fs::read(path) {
+            Ok(bytes) => Ok(bytes == self.bytes),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+struct Existing {
+    file: File,
+    version: Version,
 }
 
 impl Existing {
@@ -173,12 +254,44 @@ impl Existing {
         let stamp = Stamp::new(&file.metadata()?);
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        Ok(Some(Self { file, stamp, bytes }))
+        let version = Version { stamp, bytes };
+        Ok(Some(Self { file, version }))
     }
 }
 
-fn is_unchanged(path: &Path, existing: Option<&Existing>) -> io::Result<bool> {
-    Ok(Stamp::of(path)?.as_ref() == existing.map(|e| &e.stamp))
+/// What the names of a sidecar's temporary files begin with.
+fn temporary_prefix(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let room = LONGEST_NAME - "..".len() - RANDOM - SUFFIX.len();
+    if name.len() <= room {
+        return format!(".{name}.");
+    }
+    let end = path.extension().unwrap_or_default().to_string_lossy();
+    let start = name.floor_char_boundary(room.saturating_sub(".".len() + end.len()));
+    format!(".{}.{end}.", &name[..start])
+}
+
+/// Deletes temporary files of this sidecar that an earlier crash left. Not
+/// being able to is harmless.
+fn remove_leftovers(path: &Path) {
+    let prefix = temporary_prefix(path);
+    let is_ours = |name: &OsStr| {
+        name.to_string_lossy()
+            .strip_prefix(prefix.as_str())
+            .and_then(|rest| rest.strip_suffix(SUFFIX))
+            .is_some_and(|random| {
+                random.len() == RANDOM && random.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+    };
+    let is_old = |entry: &fs::DirEntry| {
+        let modified = entry.metadata().and_then(|m| m.modified());
+        modified.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > LEFTOVER_AGE))
+    };
+    for entry in fs::read_dir(folder(path)).into_iter().flatten().flatten() {
+        if is_ours(&entry.file_name()) && is_old(&entry) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Writes the new content beside the sidecar. The file is deleted when the
@@ -188,18 +301,12 @@ fn write_temporary(
     content: &[u8],
     existing: Option<&Existing>,
 ) -> Result<TempPath, Problem> {
-    let mut name = std::ffi::OsString::from(".");
-    name.push(path.file_name().ok_or(Problem::NotAFile)?);
-    name.push(".culler-tmp");
-    let temporary = folder(path).join(name);
-
-    // A crash can leave one behind.
-    match fs::remove_file(&temporary) {
-        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
-        _ => {}
-    }
-    let mut file = File::create_new(&temporary)?;
-    let temporary = TempPath::try_from_path(temporary)?;
+    let (mut file, temporary) = tempfile::Builder::new()
+        .prefix(&temporary_prefix(path))
+        .suffix(SUFFIX)
+        .rand_bytes(RANDOM)
+        .make_in(folder(path), |name| File::create_new(name))
+        .map(NamedTempFile::into_parts)?;
     if let Some(existing) = existing {
         let permissions = existing.file.metadata()?.permissions();
         // Some drives have no permissions to set; there they are equal.
@@ -228,10 +335,10 @@ fn copy_attributes(from: &File, to: &File) {
 #[cfg(not(unix))]
 fn copy_attributes(_from: &File, _to: &File) {}
 
-/// Renames `temporary` to `path`, unless the file there is no longer the one
-/// that `stamp` describes. Returns whether it did.
-fn replace(temporary: TempPath, path: &Path, stamp: &Stamp) -> io::Result<bool> {
-    if Stamp::of(path)?.as_ref() != Some(stamp) {
+/// Renames `temporary` to `path`, unless the file there is no longer in the
+/// state `expected`. Returns whether it did.
+fn replace(temporary: TempPath, path: &Path, expected: &Version) -> io::Result<bool> {
+    if !expected.is_current(path)? {
         return Ok(false);
     }
     temporary.persist(path).map_err(|e| e.error)?;
@@ -253,13 +360,15 @@ fn create(temporary: TempPath, path: &Path) -> io::Result<bool> {
 /// then replaces that.
 fn create_in_two_steps(temporary: TempPath, path: &Path) -> io::Result<bool> {
     let claim = match File::create_new(path) {
-        Ok(file) => Stamp::new(&file.metadata()?),
+        Ok(file) => Version {
+            stamp: Stamp::new(&file.metadata()?),
+            bytes: Vec::new(),
+        },
         Err(error) if error.kind() == ErrorKind::AlreadyExists => return Ok(false),
         Err(error) => return Err(error),
     };
     let result = replace(temporary, path, &claim);
-    // An empty sidecar would count as damaged from now on.
-    if result.is_err() && Stamp::of(path).is_ok_and(|now| now == Some(claim)) {
+    if result.is_err() && claim.is_current(path).unwrap_or(false) {
         let _ = fs::remove_file(path);
     }
     result
@@ -302,6 +411,27 @@ mod tests {
         fs::read_dir(folder).unwrap().count()
     }
 
+    /// Saves five stars, running `act` when `step` is first reached. Returns
+    /// the result and how often `Step::BeforeCommit` was reached.
+    fn save_five(path: &Path, step: Step, act: impl Fn()) -> (Result<XmpData, Problem>, u32) {
+        let acted = Cell::new(false);
+        let commits = Cell::new(0);
+        let result = save(path, "CR3", &FIVE, &|at| {
+            if at == Step::BeforeCommit {
+                commits.set(commits.get() + 1);
+            }
+            if at == step && !acted.replace(true) {
+                act();
+            }
+        });
+        (result, commits.get())
+    }
+
+    fn set_modified(path: &Path, time: SystemTime) {
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
     #[test]
     fn starts_again_when_the_file_changes_before_the_rename() {
         for existed in [true, false] {
@@ -310,15 +440,11 @@ mod tests {
             if existed {
                 fs::write(&path, labelled("before")).unwrap();
             }
-            let calls = Cell::new(0);
-            let data = save(&path, "CR3", &FIVE, &|| {
-                calls.set(calls.get() + 1);
-                if calls.get() == 1 {
-                    fs::write(&path, labelled("by another app")).unwrap();
-                }
-            })
-            .unwrap();
-            assert_eq!(calls.get(), 2);
+            let (result, commits) = save_five(&path, Step::BeforeCommit, || {
+                fs::write(&path, labelled("by another app")).unwrap();
+            });
+            let data = result.unwrap();
+            assert_eq!(commits, 2);
             assert_eq!(data.rating, Some(Rating::Stars(5)));
             assert_eq!(data.label, Some(Label::Other("by another app".to_owned())));
             assert_eq!(read(&path).unwrap(), data);
@@ -326,27 +452,146 @@ mod tests {
         }
     }
 
-    /// Same size and time, as after a rename by an app that keeps dates.
-    #[cfg(unix)]
+    /// On a drive with coarse times, only the content tells.
     #[test]
-    fn notices_another_file_of_the_same_size_and_time() {
+    fn notices_a_change_that_keeps_size_and_time() {
         let folder = tempfile::tempdir().unwrap();
         let path = sidecar(folder.path());
         fs::write(&path, labelled("one")).unwrap();
         let time = fs::metadata(&path).unwrap().modified().unwrap();
-        let calls = Cell::new(0);
-        let data = save(&path, "CR3", &FIVE, &|| {
-            calls.set(calls.get() + 1);
-            if calls.get() == 1 {
-                let other = folder.path().join("other");
-                fs::write(&other, labelled("two")).unwrap();
-                let file = File::options().write(true).open(&other).unwrap();
-                file.set_modified(time).unwrap();
-                fs::rename(other, &path).unwrap();
-            }
+        let (result, commits) = save_five(&path, Step::BeforeCommit, || {
+            fs::write(&path, labelled("two")).unwrap();
+            set_modified(&path, time);
+        });
+        assert_eq!(result.unwrap().label, Some(Label::Other("two".to_owned())));
+        assert_eq!(commits, 2);
+    }
+
+    #[test]
+    fn a_stamp_shows_a_change_that_keeps_the_size() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = sidecar(folder.path());
+        fs::write(&path, "one").unwrap();
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        set_modified(&path, time);
+        let before = Stamp::of(&path).unwrap();
+        assert_eq!(Stamp::of(&path).unwrap(), before);
+
+        fs::write(&path, "two").unwrap();
+        assert_ne!(Stamp::of(&path).unwrap(), before);
+
+        // Another file with the same size and time.
+        #[cfg(unix)]
+        {
+            let other = folder.path().join("other");
+            fs::write(&other, "two").unwrap();
+            set_modified(&other, time);
+            set_modified(&path, time);
+            assert_eq!(Stamp::of(&path).unwrap(), before);
+            fs::rename(other, &path).unwrap();
+            assert_ne!(Stamp::of(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn reads_again_when_a_damaged_file_has_been_completed() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = sidecar(folder.path());
+        let whole = labelled("complete");
+        fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        let (result, _) = save_five(&path, Step::BeforeApply, || {
+            fs::write(&path, &whole).unwrap();
+        });
+        let data = result.unwrap();
+        assert_eq!(data.rating, Some(Rating::Stars(5)));
+        assert_eq!(data.label, Some(Label::Other("complete".to_owned())));
+    }
+
+    #[test]
+    fn a_file_without_a_byte_counts_as_missing() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = sidecar(folder.path());
+        fs::write(&path, "").unwrap();
+        assert_eq!(read(&path).unwrap(), XmpData::default());
+        let (result, _) = save_five(&path, Step::BeforeApply, || {});
+        let data = result.unwrap();
+        assert_eq!(data.rating, Some(Rating::Stars(5)));
+        assert_eq!(data.sidecar_for_extension.as_deref(), Some("CR3"));
+        assert_eq!(read(&path).unwrap(), data);
+
+        fs::write(&path, " \n").unwrap();
+        assert!(matches!(
+            read(&path),
+            Err(Problem::Xmp(XmpError::Malformed(_)))
+        ));
+        assert!(save_five(&path, Step::BeforeApply, || {}).0.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b" \n");
+    }
+
+    #[test]
+    fn waits_for_an_app_that_has_just_emptied_the_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = sidecar(folder.path());
+        fs::write(&path, "").unwrap();
+        let (result, commits) = save_five(&path, Step::BeforeApply, || {
+            fs::write(&path, labelled("complete")).unwrap();
+        });
+        assert_eq!(
+            result.unwrap().label,
+            Some(Label::Other("complete".to_owned()))
+        );
+        // No replacement was even prepared for the empty state.
+        assert_eq!(commits, 1);
+    }
+
+    #[test]
+    fn removes_only_its_own_old_leftovers() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = sidecar(folder.path());
+        let old = SystemTime::now() - 2 * LEFTOVER_AGE;
+        for (name, time) in [
+            (".A.xmp.abc123.culler-tmp", old),
+            (".A.xmp.abc124.culler-tmp", SystemTime::now()),
+            (".A.xmp.xmp.abc123.culler-tmp", old),
+            (".B.xmp.abc123.culler-tmp", old),
+            (".A.xmp.notes.culler-tmp", old),
+            ("A.CR3", old),
+        ] {
+            let file = folder.path().join(name);
+            fs::write(&file, "x").unwrap();
+            set_modified(&file, time);
+        }
+        save_five(&path, Step::BeforeApply, || {}).0.unwrap();
+        assert!(!folder.path().join(".A.xmp.abc123.culler-tmp").exists());
+        assert_eq!(count(folder.path()), 6);
+    }
+
+    #[test]
+    fn shortens_the_temporary_name_of_a_long_sidecar() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("é".repeat(125) + "a.xmp");
+        save_five(&path, Step::BeforeCommit, || {
+            assert_eq!(count(folder.path()), 1);
         })
+        .0
         .unwrap();
-        assert_eq!(data.label, Some(Label::Other("two".to_owned())));
+        assert_eq!(read(&path).unwrap().rating, Some(Rating::Stars(5)));
+        let prefix = temporary_prefix(&path);
+        assert!(prefix.ends_with("é.xmp."), "{prefix}");
+        assert!(prefix.len() + RANDOM + SUFFIX.len() <= LONGEST_NAME);
+    }
+
+    #[test]
+    fn a_missing_temporary_file_is_not_a_missing_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = sidecar(folder.path());
+        let (result, _) = save_five(&path, Step::BeforeCommit, || {
+            for entry in fs::read_dir(folder.path()).unwrap() {
+                fs::remove_file(entry.unwrap().path()).unwrap();
+            }
+        });
+        assert!(matches!(result, Err(Problem::TemporaryGone)), "{result:?}");
+        assert_eq!(count(folder.path()), 0);
     }
 
     #[test]
@@ -355,9 +600,11 @@ mod tests {
         let path = sidecar(folder.path());
         let calls = Cell::new(0);
         let last = || labelled(&"x".repeat(calls.get() as usize));
-        let result = save(&path, "CR3", &FIVE, &|| {
-            calls.set(calls.get() + 1);
-            fs::write(&path, last()).unwrap();
+        let result = save(&path, "CR3", &FIVE, &|step| {
+            if step == Step::BeforeCommit {
+                calls.set(calls.get() + 1);
+                fs::write(&path, last()).unwrap();
+            }
         });
         assert!(matches!(result, Err(Problem::Busy)), "{result:?}");
         assert_eq!(calls.get(), ATTEMPTS);
@@ -375,7 +622,7 @@ mod tests {
             if existed {
                 fs::write(&path, labelled("before")).unwrap();
             }
-            let result = save(&path, "CR3", &FIVE, &|| {
+            let (result, _) = save_five(&path, Step::BeforeCommit, || {
                 fs::remove_dir_all(&folder).unwrap();
             });
             let Err(problem) = result else {
