@@ -64,7 +64,10 @@ fn a_failed_save_restores_the_rating_and_says_so() {
     });
     permissions(0o755);
     assert_eq!(app.rating(ids[0]), Some(Rating::Stars(3)));
-    assert!(app.library.errors()[0].contains("a.xmp"));
+    let error = &app.library.errors()[0];
+    let photo = fixture.path("a.png").display().to_string();
+    assert!(error.starts_with(&photo), "{error}");
+    assert!(error.contains("a.xmp"));
     assert!(app.photo(ids[0]).sidecar_problem.is_some());
     assert!(app.photo(ids[0]).problem.is_none());
 

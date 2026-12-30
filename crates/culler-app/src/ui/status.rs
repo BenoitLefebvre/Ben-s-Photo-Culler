@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use culler_core::Filter;
 use eframe::egui::{
-    self, Align, Frame, Id, Label, Layout, Modal, Panel, RichText, ScrollArea, Slider, TextStyle,
-    Ui, vec2,
+    self, Align, Frame, Id, Label, Layout, Modal, Panel, RichText, ScrollArea, Slider, Stroke,
+    TextStyle, Ui, vec2,
 };
 
 use super::marks;
@@ -100,110 +100,132 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
         lines.extend(app.library.decoder_fault().map(str::to_owned));
     }
     let notice = app.library.notice();
-    lines.extend(notice.map(str::to_owned));
-    let lost = Lost::new(app);
-    let has_lost = lost.count() > 0;
-    if lines.is_empty() && !has_lost {
+    let errors = app.library.errors();
+    let note = app.unsaved.lines();
+    if lines.is_empty() && notice.is_none() && errors.is_empty() && note.is_none() {
         return;
     }
-    let can_dismiss = has_lost || notice.is_some();
-    let mut is_dismissed = false;
+    let rows = match (errors, note) {
+        ([_, ..], Some(_)) => 3,
+        _ => 5,
+    };
+    // Each goes away on its own: they have nothing to do with each other.
+    let mut closes_notice = false;
+    let mut closes_errors = false;
+    let mut closes_note = false;
     Panel::bottom("problems").frame(frame).show(ui, |ui| {
         ui.horizontal_top(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(16.0, 18.0), egui::Sense::hover());
             marks::warning(ui.painter(), rect.center(), 6.5, theme::TEXT);
-            let buttons = if can_dismiss { 88.0 } else { 0.0 };
             ui.vertical(|ui| {
-                ui.set_width(ui.available_width() - buttons);
                 for line in lines {
                     ui.add(Label::new(line).wrap());
                 }
-                lost.show(ui);
-            });
-            ui.vertical(|ui| {
-                if can_dismiss {
-                    let button = ui.button("Dismiss");
-                    is_dismissed = button.clicked();
-                    if has_lost {
-                        button.on_hover_text("These ratings and labels were not saved");
-                    }
+                if let Some(notice) = notice {
+                    let text = |ui: &mut Ui| {
+                        ui.add(Label::new(notice).wrap());
+                    };
+                    beside(ui, text, |ui| closes_notice = close_button(ui).clicked());
                 }
-                if has_lost
-                    && ui
-                        .button("Copy list")
-                        .on_hover_text("Copy all lines about ratings that were not saved")
-                        .clicked()
-                {
-                    ui.copy_text(lost.text());
+                if !errors.is_empty() {
+                    let text = |ui: &mut Ui| list(ui, "errors", errors, rows);
+                    beside(ui, text, |ui| {
+                        closes_errors = ui
+                            .button("Dismiss")
+                            .on_hover_text("Clear these messages. The ratings stay unsaved.")
+                            .clicked();
+                        copy_button(ui, errors);
+                    });
+                }
+                if let Some(note) = note {
+                    let text = |ui: &mut Ui| {
+                        let end = if note.is_empty() { "." } else { ":" };
+                        let heading =
+                            "Some ratings were not saved when the app was closed last time";
+                        ui.add(Label::new(format!("{heading}{end}")).wrap());
+                        list(ui, "note", note, rows);
+                    };
+                    beside(ui, text, |ui| {
+                        if note.is_empty() {
+                            closes_note = ui.button("Dismiss").clicked();
+                        } else {
+                            closes_note = ui
+                                .button("Delete this list")
+                                .on_hover_text("There is no other record of these ratings")
+                                .clicked();
+                            copy_button(ui, note);
+                        }
+                    });
                 }
             });
         });
     });
-    if is_dismissed {
+    if closes_notice {
+        app.library.dismiss_notice();
+    }
+    if closes_errors {
         app.library.dismiss_errors();
+    }
+    if closes_note {
         app.unsaved.dismiss();
     }
 }
 
-/// The lines about ratings and labels that were not saved, now or at the end of
-/// the last run. There can be thousands.
-struct Lost<'a> {
-    errors: &'a [String],
-    heading: Option<&'static str>,
-    note: &'a [String],
+/// Shows `text`, with its `buttons` in a column on the right.
+fn beside(ui: &mut Ui, text: impl FnOnce(&mut Ui), buttons: impl FnOnce(&mut Ui)) {
+    const BUTTONS: f32 = 116.0;
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width() - BUTTONS);
+            text(ui);
+        });
+        ui.vertical(buttons);
+    });
 }
 
-impl<'a> Lost<'a> {
-    /// More lines than this scroll, and do not wrap.
-    const SHOWN: usize = 5;
+fn close_button(ui: &mut Ui) -> egui::Response {
+    let size = vec2(18.0, 18.0);
+    marks::button(
+        ui,
+        size,
+        "Close this message",
+        false,
+        |painter, center, color| {
+            marks::cross(painter, center, 6.0, Stroke::new(1.5, color));
+        },
+    )
+}
 
-    fn new(app: &'a CullerApp) -> Self {
-        let note = app.unsaved.lines();
-        Self {
-            errors: app.library.errors(),
-            heading: note.map(|lines| match lines {
-                [] => "Some ratings were not saved when the app was closed last time.",
-                _ => "Some ratings were not saved when the app was closed last time:",
-            }),
-            note: note.unwrap_or_default(),
+fn copy_button(ui: &mut Ui, lines: &[String]) {
+    let button = ui.button("Copy list");
+    if button
+        .on_hover_text("Copy all lines of this list")
+        .clicked()
+    {
+        ui.copy_text(lines.join("\n"));
+    }
+}
+
+/// There can be thousands of lines. More than `rows` scroll, and do not wrap.
+fn list(ui: &mut Ui, name: &str, lines: &[String], rows: usize) {
+    if lines.len() <= rows {
+        for line in lines {
+            ui.add(Label::new(line).wrap());
         }
+        return;
     }
-
-    fn count(&self) -> usize {
-        self.errors.len() + usize::from(self.heading.is_some()) + self.note.len()
-    }
-
-    fn lines(&self) -> impl Iterator<Item = &str> {
-        let errors = self.errors.iter().map(String::as_str);
-        let note = self.note.iter().map(String::as_str);
-        errors.chain(self.heading).chain(note)
-    }
-
-    fn text(&self) -> String {
-        self.lines().collect::<Vec<_>>().join("\n")
-    }
-
-    fn show(&self, ui: &mut Ui) {
-        let count = self.count();
-        if count <= Self::SHOWN {
-            for line in self.lines() {
-                ui.add(Label::new(line).wrap());
+    let row = ui.text_style_height(&TextStyle::Body);
+    let height = (row + ui.spacing().item_spacing.y) * rows as f32;
+    ScrollArea::both()
+        .id_salt(name)
+        .min_scrolled_height(height)
+        .max_height(height)
+        .auto_shrink([false, true])
+        .show_rows(ui, row, lines.len(), |ui, rows| {
+            for line in &lines[rows] {
+                ui.add(Label::new(line).extend());
             }
-            return;
-        }
-        let row = ui.text_style_height(&TextStyle::Body);
-        let height = (row + ui.spacing().item_spacing.y) * Self::SHOWN as f32;
-        ScrollArea::both()
-            .id_salt("lost")
-            .min_scrolled_height(height)
-            .max_height(height)
-            .auto_shrink([false, true])
-            .show_rows(ui, row, count, |ui, rows| {
-                for line in self.lines().skip(rows.start).take(rows.len()) {
-                    ui.add(Label::new(line).extend());
-                }
-            });
-    }
+        });
 }
 
 pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {

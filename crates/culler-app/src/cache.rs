@@ -126,8 +126,8 @@ impl State {
     }
 
     /// Removes the least recently used images until there are `room` bytes for
-    /// the others, but none of a photo in the folder open for `kept`. If that is not enough, it
-    /// removes nothing and returns false.
+    /// the others, but none of a photo in the folder open for `kept`. If that is
+    /// not enough, it removes nothing and returns false.
     fn shrink(&mut self, room: usize, kept: Option<&Source>) -> bool {
         let mut left = self.used;
         let mut removed = Vec::new();

@@ -465,7 +465,7 @@ impl Ratings {
                 message, on_disk, ..
             } if !is_answer => {
                 if !is_moot {
-                    self.news.errors.push(message.clone());
+                    self.news.errors.push(error_line(&primary, &message));
                     let mut change = track.sent.clone();
                     if let Some(on_disk) = &on_disk {
                         remove_settled(&mut change, on_disk);
@@ -512,7 +512,7 @@ impl Ratings {
                         self.news.refused.push(primary.clone());
                         let error = format!("The change was not saved. {message}");
                         lose(&mut self.lost, &primary, &change, &error);
-                        self.news.errors.push(error);
+                        self.news.errors.push(error_line(&primary, &error));
                     }
                     Retry::Scheduled(_) | Retry::Used => {}
                 }
@@ -570,6 +570,12 @@ impl Ratings {
     pub fn store(&mut self) -> &mut SidecarStore {
         &mut self.store
     }
+}
+
+/// `message` names only the sidecar, which may be in any folder, also one that
+/// is no longer open.
+fn error_line(primary: &Path, message: &str) -> String {
+    format!("{}: {message}", primary.display())
 }
 
 fn lose(

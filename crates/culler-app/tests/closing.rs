@@ -107,7 +107,7 @@ fn ratings_lost_on_the_way_out_are_reported_at_the_next_start() {
     let mut window = fixture.window();
     window.until_text("Some ratings were not saved");
     window.harness.get_by_label_contains("a.xmp");
-    window.harness.get_by_label("Dismiss").click();
+    window.harness.get_by_label("Delete this list").click();
     window.harness.run();
     let note = "Some ratings were not saved";
     assert!(window.harness.query_by_label_contains(note).is_none());

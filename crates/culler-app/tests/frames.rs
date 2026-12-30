@@ -12,7 +12,7 @@ use culler_app::quit::Quit;
 use culler_core::{RejectFilter, SortKey};
 use eframe::egui::{Key, Modifiers, vec2};
 use support::*;
-use window::Window;
+use window::{CMD, Window};
 
 fn folder_from(variable: &str) -> PathBuf {
     let folder = std::env::var_os(variable);
@@ -178,6 +178,36 @@ fn made_up_photos() {
         window.press(Key::ArrowRight);
         save(&mut window, name);
     }
+    all_problems(&lost);
+}
+
+/// Lost ratings of this run and the last one, and a message about undo.
+fn all_problems(lost: &[String]) {
+    let fixture = Fixture::new();
+    for n in 0..12 {
+        fixture.photo(&format!("20260102_{n:06}.jpg"), [40, 90, 160]);
+    }
+    fs::write(fixture.config.path().join("unsaved.txt"), lost.join("\n")).unwrap();
+    let mut config = fixture.window_config();
+    config.library.decoder = "/does/not/exist".into();
+    let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| app.library.progress() == (12, 12));
+    let folder = fixture.folder.path();
+    let permissions = |mode| {
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    permissions(0o500);
+    window.press(Key::ArrowRight);
+    for _ in 1..12 {
+        window.press_with(Modifiers::SHIFT, Key::ArrowRight);
+    }
+    window.press(Key::Num3);
+    window.until("the errors", |app| app.library.errors().len() == 12);
+    permissions(0o700);
+    window.press(Key::Num4);
+    window.press_with(CMD, Key::Z);
+    save(&mut window, "15-all-problems");
 }
 
 #[test]

@@ -113,7 +113,8 @@ fn an_outdated_failure_still_shows_its_message() {
     });
     assert_eq!(fixture.shown(), Some(Rating::Stars(4)));
     let news = fixture.ratings.take_news();
-    assert_eq!(news.errors, ["Why."]);
+    let expected = format!("{}: Why.", fixture.photos[0].display());
+    assert_eq!(news.errors, [expected]);
     assert!(news.refused.is_empty());
 }
 

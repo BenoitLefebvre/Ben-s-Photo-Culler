@@ -11,6 +11,7 @@ use culler_app::app::{Mode, missing_decoder};
 use culler_app::library::Look;
 use culler_app::quit::Quit;
 use culler_core::{RatingFilter, SortKey};
+use eframe::App as _;
 use eframe::egui::accesskit::Role;
 use eframe::egui::{
     Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand, TextureId, TouchPhase,
@@ -748,7 +749,7 @@ fn every_lost_rating_can_be_read_in_a_small_window() {
     window.harness.get_by_label("Copy list").click();
     window.harness.step();
     let text = copied(&window).expect("nothing was copied");
-    assert!(text.ends_with(&lines.join("\n")));
+    assert_eq!(text, lines.join("\n"));
 }
 
 #[test]
@@ -763,7 +764,57 @@ fn undo_that_keeps_a_rating_says_so() {
     let notice = "The earlier rating of “a.jpg” is not known";
     window.harness.get_by_label_contains(notice);
     assert_eq!(window.rating("a"), STARS(3));
-    window.harness.get_by_label("Dismiss").click();
+    window.harness.get_by_label("Close this message").click();
     window.harness.run();
     assert!(window.harness.query_by_label_contains(notice).is_none());
+}
+
+#[test]
+fn each_problem_is_dismissed_on_its_own() {
+    const NOTICE: &str = "The earlier rating of “b.jpg” is not known";
+    const ERROR: &str = "The change to “a.xmp” was not saved";
+    const NOTE: &str = "/shoot/z.cr3: 4 stars. The drive is full.";
+    for (button, gone) in [
+        ("Close this message", NOTICE),
+        ("Dismiss", ERROR),
+        ("Delete this list", NOTE),
+    ] {
+        let fixture = five();
+        let file = fixture.config.path().join("unsaved.txt");
+        fs::write(&file, NOTE).unwrap();
+        let mut window = fixture.window_with(listed_only(&fixture));
+        window.until("the photos", |app| app.library.progress() == (5, 5));
+        let folder = fixture.folder.path();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+        window.press(Key::ArrowRight);
+        window.press(Key::Num3);
+        window.until("the error", |app| !app.library.errors().is_empty());
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        window.press(Key::ArrowRight);
+        window.press(Key::Num3);
+        window.press_with(CMD, Key::Z);
+        let is_shown = |window: &Window, text| {
+            let mut found = window.harness.query_all_by_label_contains(text);
+            found.next().is_some()
+        };
+        for text in [NOTICE, ERROR, NOTE] {
+            assert!(is_shown(&window, text), "{text}");
+        }
+
+        window.harness.get_by_label(button).click();
+        window.harness.run();
+        for text in [NOTICE, ERROR, NOTE] {
+            assert_eq!(is_shown(&window, text), text != gone, "{button}: {text}");
+        }
+        if gone == NOTE {
+            window.until("the removal", |_| !file.exists());
+        } else {
+            assert_eq!(fs::read_to_string(&file).unwrap(), NOTE);
+        }
+        window.app().on_exit();
+        // An error not dismissed is added to the note.
+        let left = fs::read_to_string(&file).unwrap_or_default();
+        assert_eq!(left.contains(NOTE), gone != NOTE, "{button}");
+        assert_eq!(left.contains(ERROR), gone != ERROR, "{button}");
+    }
 }

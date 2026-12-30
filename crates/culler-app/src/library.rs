@@ -367,11 +367,10 @@ impl Library {
         &self.errors
     }
 
-    /// To be called when the user has read the errors and the notice.
+    /// To be called when the user has read the errors.
     pub fn dismiss_errors(&mut self) {
         self.errors.clear();
         self.ratings.forget_lost();
-        self.notice = None;
     }
 
     /// Every photo with a rating or label that is not on disk: those of `errors`,
@@ -382,9 +381,13 @@ impl Library {
     }
 
     /// What the user should know about the last `mark`, `undo` or `redo`, until
-    /// the next one or `dismiss_errors`.
+    /// the next one or `dismiss_notice`.
     pub fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
+    }
+
+    pub fn dismiss_notice(&mut self) {
+        self.notice = None;
     }
 
     /// Whether the photos of the folder opened last are known, even if there are
