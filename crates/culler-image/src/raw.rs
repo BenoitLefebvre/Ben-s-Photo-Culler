@@ -1,6 +1,6 @@
 //! RAW files, read through LibRaw.
 
-use crate::{ImageError, LinearBuf, RawInfo, ThumbInfo};
+use crate::{Frame, ImageError, LinearBuf, RawInfo, ThumbInfo, color};
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -16,8 +16,11 @@ mod ffi {
     pub const FILE_UNSUPPORTED: c_int = -2;
     pub const NO_THUMBNAIL: c_int = -5;
     pub const UNSUPPORTED_THUMBNAIL: c_int = -6;
+    pub const NOT_IMPLEMENTED: c_int = -8;
     pub const NONEXISTENT_THUMBNAIL: c_int = -9;
+    pub const OUT_OF_MEMORY: c_int = -100007;
     pub const IO_ERROR: c_int = -100009;
+    pub const TOO_BIG: c_int = -100012;
 
     #[repr(C)]
     pub struct Raw {
@@ -48,11 +51,18 @@ mod ffi {
         pub focal: f32,
         pub captured_unix: i64,
         pub as_shot_mul: [f32; 4],
+        pub cam_xyz: [[f32; 3]; 3],
+        pub adobe_rgb: i32,
+        pub frame_left: u32,
+        pub frame_top: u32,
+        pub frame_width: u32,
+        pub frame_height: u32,
     }
 
     unsafe extern "C" {
         pub fn shim_open(path: *const c_char, out: *mut *mut Raw, info: *mut Info) -> c_int;
         pub fn shim_close(raw: *mut Raw);
+        pub fn shim_xmp(raw: *mut Raw, data: *mut *const u8, len: *mut usize) -> c_int;
         pub fn shim_thumb_jpeg(
             raw: *mut Raw,
             index: c_int,
@@ -67,34 +77,59 @@ mod ffi {
             channels: *mut u32,
         ) -> c_int;
         pub fn shim_decode_copy(raw: *mut Raw, dst: *mut u16, row_bytes: usize) -> c_int;
+        #[cfg(test)]
+        pub fn shim_layout(out: *mut usize) -> usize;
         pub fn shim_error_text(code: c_int) -> *const c_char;
     }
 }
 
 /// An open RAW file.
 pub struct RawFile {
+    path: CString,
     handle: NonNull<ffi::Raw>,
     info: RawInfo,
+    /// LibRaw closes the file when it fails on part of it, although other
+    /// parts may be fine. It is then opened again for the next call.
+    has_failed: bool,
 }
 
 impl RawFile {
     pub fn open(path: &Path) -> Result<RawFile, ImageError> {
         // LibRaw does not say why a file cannot be opened; the system does.
         std::fs::File::open(path)?;
-        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::from)?;
+        let path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::from)?;
 
-        let mut handle = std::ptr::null_mut();
-        let mut info = std::mem::MaybeUninit::<ffi::Info>::uninit();
-        // SAFETY: the path is NUL-terminated and both outputs are writable.
-        check(unsafe { ffi::shim_open(c_path.as_ptr(), &mut handle, info.as_mut_ptr()) })?;
-        let handle = NonNull::new(handle).expect("shim_open succeeded without a handle");
-        // SAFETY: shim_open fills the whole struct when it succeeds.
-        let info = convert_info(unsafe { info.assume_init_ref() });
-        Ok(RawFile { handle, info })
+        let (handle, info) = open_handle(&path)?;
+        Ok(RawFile {
+            path,
+            handle,
+            info,
+            has_failed: false,
+        })
     }
 
     pub fn info(&self) -> &RawInfo {
         &self.info
+    }
+
+    /// The XMP packet that the camera put in the file.
+    pub fn xmp(&mut self) -> Result<Option<Vec<u8>>, ImageError> {
+        self.attempt(|raw| raw.read_xmp())
+    }
+
+    fn read_xmp(&mut self) -> Result<Option<Vec<u8>>, ImageError> {
+        let mut data = std::ptr::null();
+        let mut len = 0;
+        // SAFETY: the handle is open and both outputs are writable.
+        check(unsafe { ffi::shim_xmp(self.handle.as_ptr(), &mut data, &mut len) })?;
+        if len == 0 {
+            return Ok(None);
+        }
+        // SAFETY: LibRaw owns `len` bytes at `data` until the next call on
+        // this handle.
+        Ok(Some(
+            unsafe { std::slice::from_raw_parts(data, len) }.to_vec(),
+        ))
     }
 
     /// The JPEG bytes of the preview with this [`ThumbInfo::index`]. Gives
@@ -103,6 +138,31 @@ impl RawFile {
         if !self.info.thumbs.iter().any(|t| t.index == index) {
             return Err(ImageError::NoPreview);
         }
+        self.attempt(|raw| raw.read_thumb(index))
+    }
+
+    /// Develops the image, unrotated, with the camera's white balance.
+    /// `half` halves both dimensions and is much faster.
+    pub fn decode(&mut self, half: bool) -> Result<LinearBuf, ImageError> {
+        self.attempt(|raw| raw.develop(half))
+    }
+
+    fn attempt<T>(
+        &mut self,
+        call: impl FnOnce(&mut Self) -> Result<T, ImageError>,
+    ) -> Result<T, ImageError> {
+        if self.has_failed {
+            let (handle, _) = open_handle(&self.path)?;
+            // SAFETY: the old handle is replaced, so it is closed only once.
+            unsafe { ffi::shim_close(self.handle.as_ptr()) }
+            self.handle = handle;
+        }
+        let result = call(self);
+        self.has_failed = result.is_err();
+        result
+    }
+
+    fn read_thumb(&mut self, index: i32) -> Result<Vec<u8>, ImageError> {
         let mut data = std::ptr::null();
         let mut len = 0;
         // SAFETY: the handle is open and both outputs are writable.
@@ -112,9 +172,7 @@ impl RawFile {
         Ok(unsafe { std::slice::from_raw_parts(data, len) }.to_vec())
     }
 
-    /// Develops the image, unrotated, with the camera's white balance.
-    /// `half` halves both dimensions and is much faster.
-    pub fn decode(&mut self, half: bool) -> Result<LinearBuf, ImageError> {
+    fn develop(&mut self, half: bool) -> Result<LinearBuf, ImageError> {
         let (mut width, mut height, mut channels) = (0, 0, 0);
         // SAFETY: the handle is open and all outputs are writable.
         check(unsafe {
@@ -150,20 +208,38 @@ impl Drop for RawFile {
     }
 }
 
+fn open_handle(path: &CStr) -> Result<(NonNull<ffi::Raw>, RawInfo), ImageError> {
+    let mut handle = std::ptr::null_mut();
+    let mut info = std::mem::MaybeUninit::<ffi::Info>::uninit();
+    // SAFETY: the path is NUL-terminated and both outputs are writable.
+    check(unsafe { ffi::shim_open(path.as_ptr(), &mut handle, info.as_mut_ptr()) })?;
+    let handle = NonNull::new(handle).expect("shim_open succeeded without a handle");
+    // SAFETY: shim_open fills the whole struct when it succeeds.
+    let info = convert_info(unsafe { info.assume_init_ref() });
+    Ok((handle, info))
+}
+
 fn check(code: c_int) -> Result<(), ImageError> {
     if code == 0 {
         return Ok(());
     }
-    // SAFETY: LibRaw returns a static string for every code.
+    // LibRaw passes on system error numbers as they are; its own are negative.
+    if code > 0 {
+        return Err(std::io::Error::from_raw_os_error(code).into());
+    }
+    // SAFETY: the shim returns a static string for every code.
     let text = unsafe { CStr::from_ptr(ffi::shim_error_text(code)) }
         .to_string_lossy()
         .into_owned();
     Err(match code {
-        ffi::FILE_UNSUPPORTED => ImageError::Unsupported(text),
+        ffi::FILE_UNSUPPORTED | ffi::NOT_IMPLEMENTED | ffi::TOO_BIG => {
+            ImageError::Unsupported(text)
+        }
         ffi::NO_THUMBNAIL | ffi::UNSUPPORTED_THUMBNAIL | ffi::NONEXISTENT_THUMBNAIL => {
             ImageError::NoPreview
         }
         ffi::IO_ERROR => ImageError::Io(std::io::Error::other(text)),
+        ffi::OUT_OF_MEMORY => ImageError::Io(std::io::ErrorKind::OutOfMemory.into()),
         _ => ImageError::Corrupt(text),
     })
 }
@@ -179,6 +255,7 @@ fn convert_info(info: &ffi::Info) -> RawInfo {
             is_jpeg: t.is_jpeg != 0,
         })
         .collect();
+    let white_balance = color::white_balance(info.as_shot_mul, info.cam_xyz);
     RawInfo {
         width: info.width,
         height: info.height,
@@ -193,6 +270,15 @@ fn convert_info(info: &ffi::Info) -> RawInfo {
         focal: info.focal,
         captured_unix: info.captured_unix,
         as_shot_mul: info.as_shot_mul,
+        as_shot_kelvin: white_balance.map(|(kelvin, _)| kelvin),
+        as_shot_tint: white_balance.map(|(_, tint)| tint),
+        adobe_rgb: info.adobe_rgb != 0,
+        frame: Frame {
+            left: info.frame_left,
+            top: info.frame_top,
+            width: info.frame_width,
+            height: info.frame_height,
+        },
     }
 }
 
@@ -222,12 +308,68 @@ fn exif_orientation(flip: i32) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::exif_orientation;
+    use super::{check, exif_orientation, ffi};
+    use crate::ImageError;
+    use std::mem::{offset_of, size_of};
 
     #[test]
     fn flip_codes_become_exif_orientations() {
         let converted: Vec<u8> = (0..8).map(exif_orientation).collect();
         assert_eq!(converted, [1, 2, 4, 3, 5, 8, 6, 7]);
         assert_eq!([90, 180, 270].map(exif_orientation), [6, 3, 8]);
+    }
+
+    #[test]
+    fn error_codes_become_the_right_kind() {
+        assert!(check(0).is_ok());
+        for code in [-2, -8, -100012] {
+            let err = check(code).unwrap_err();
+            assert!(matches!(err, ImageError::Unsupported(_)), "{code}: {err:?}");
+        }
+        for code in [-100007, -100009, 5] {
+            let err = check(code).unwrap_err();
+            assert!(matches!(err, ImageError::Io(_)), "{code}: {err:?}");
+        }
+        for code in [-1, -100008, -424242] {
+            let err = check(code).unwrap_err();
+            assert!(matches!(err, ImageError::Corrupt(_)), "{code}: {err:?}");
+        }
+        for code in [-5, -6, -9] {
+            let err = check(code).unwrap_err();
+            assert!(matches!(err, ImageError::NoPreview), "{code}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn shim_structs_have_the_same_layout_on_both_sides() {
+        let rust = [
+            size_of::<ffi::Thumb>(),
+            offset_of!(ffi::Thumb, height),
+            offset_of!(ffi::Thumb, is_jpeg),
+            size_of::<ffi::Info>(),
+            offset_of!(ffi::Info, height),
+            offset_of!(ffi::Info, flip),
+            offset_of!(ffi::Info, thumb_count),
+            offset_of!(ffi::Info, thumbs),
+            offset_of!(ffi::Info, make),
+            offset_of!(ffi::Info, model),
+            offset_of!(ffi::Info, lens),
+            offset_of!(ffi::Info, iso),
+            offset_of!(ffi::Info, shutter),
+            offset_of!(ffi::Info, aperture),
+            offset_of!(ffi::Info, focal),
+            offset_of!(ffi::Info, captured_unix),
+            offset_of!(ffi::Info, as_shot_mul),
+            offset_of!(ffi::Info, cam_xyz),
+            offset_of!(ffi::Info, adobe_rgb),
+            offset_of!(ffi::Info, frame_left),
+            offset_of!(ffi::Info, frame_top),
+            offset_of!(ffi::Info, frame_width),
+            offset_of!(ffi::Info, frame_height),
+        ];
+        let mut cpp = [0; 23];
+        // SAFETY: the shim writes as many values as it returns, and has 23.
+        assert_eq!(unsafe { ffi::shim_layout(cpp.as_mut_ptr()) }, cpp.len());
+        assert_eq!(rust, cpp);
     }
 }

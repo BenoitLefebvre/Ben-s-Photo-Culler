@@ -201,7 +201,7 @@ pub struct SidecarStore; impl SidecarStore {
 ```
 
 - [ ] **Step 1:** Write failing tests: a save creates the file; a save after an external edit keeps the external edit; 50 rapid saves on one photo end with the last value and one valid file; two quick changes, one of rating and one of label, both land; a malformed sidecar is left byte-identical and reports `Failed`; a read-only folder reports `Failed` with the on-disk value and leaves no temporary file; a folder removed mid-save reports `Failed` and does not recreate it; permissions of an existing sidecar are kept.
-- [ ] **Step 2:** Implement: one writer thread, pending changes merged per path, a temporary file named `.NAME.xmp.culler-tmp` in the same folder, `sync_all`, then rename. Tests pass. Commit.
+- [ ] **Step 2:** Implement: one writer thread, pending changes merged per path, a temporary file with a unique name per attempt, `.NAME.xmp.<random>.culler-tmp`, in the same folder, `sync_all`, then rename. Tests pass. Commit.
 
 ### Task 9: Cache, scheduler and folder watching
 
@@ -224,7 +224,7 @@ pub struct Library; impl Library {
   pub fn errors(&self) -> &[String];  pub fn progress(&self) -> (usize, usize);  pub fn shutdown(&mut self); }
 ```
 
-- [ ] **Step 1:** Write failing tests with generated photos: opening 200 files gives 200 photos before any image is decoded; a rating shows in `photos()` at once and is then on disk; a failed save restores the old rating and adds an error; an edited sidecar changed on disk produces a new image, a rating change does not; the cropped image has the crop's shape for both looks; a second open is served from cache with no decode; focused, then visible, then near photos are decoded first; opening another folder drops old work; a half-copied file fails, then loads once complete; cache size stays within its limit, oldest removed first; a corrupt cache file is re-created.
+- [ ] **Step 1:** Write failing tests with generated photos: opening 200 files gives 200 photos before any image is decoded; a rating shows in `photos()` at once and is then on disk; a failed save restores the old rating and adds an error; an edited sidecar changed on disk produces a new image, a rating change does not; the cropped image has the crop's shape for both looks; a second open is served from cache with no decode; focused, then visible, then near photos are decoded first; opening another folder drops old work; a half-copied file fails, then loads once complete; cache size stays within its limit, oldest removed first; a corrupt cache file is re-created. Sidecar ownership: a lone `A.jpg` beside an `A.xmp` whose `sidecar_for_extension` is `CR3` shows no rating from it, and rating the photo creates `A.jpg.xmp` and leaves `A.xmp` byte-identical; the same for a RAW+JPEG pair beside a sidecar owned by `PSD`. No rating is written before the photo's sidecar has been loaded and its owner checked.
 - [ ] **Step 2:** Implement. The cache key is blake3 of path, size, modified time, look, orientation, crop and develop fields, `RENDERER_VERSION` and size. Images are stored as JPEG quality 92; `Full` is not stored. Memory holds at most 1.5 GB of pixels, least recently used removed first. Watching is debounced by 300 ms, and the app's own temporary files are ignored. Workers: CPU count minus 2, at least 2.
 - [ ] **Step 3:** Tests pass. Commit.
 

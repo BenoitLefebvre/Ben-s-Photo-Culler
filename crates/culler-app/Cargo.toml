@@ -4,11 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+default-run = "culler-app"
 
 [dependencies]
 chrono.workspace = true
 crossbeam-channel.workspace = true
 culler-core = { path = "../culler-core" }
+culler-image.workspace = true
 culler-xmp = { path = "../culler-xmp" }
 tempfile.workspace = true
 xattr.workspace = true

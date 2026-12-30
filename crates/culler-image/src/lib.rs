@@ -1,8 +1,21 @@
-//! Decoding photo files into pixels. All C libraries are confined to this crate.
+//! Decoding photo files into pixels and metadata. All C libraries are confined
+//! to this crate, and [`DecoderPool`] runs them in helper processes.
 
 use std::fmt;
 
+mod client;
+mod color;
+mod decode;
+mod heif;
+mod helper;
+mod meta;
+mod protocol;
+mod psd;
 pub mod raw;
+mod tiff;
+
+pub use client::DecoderPool;
+pub use helper::helper_main;
 
 /// Tightly packed 8-bit RGB pixels.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -50,10 +63,81 @@ pub struct RawInfo {
     pub aperture: f32,
     /// Focal length in millimetres.
     pub focal: f32,
-    /// The camera's clock reading, interpreted in this computer's time zone.
+    /// The camera's clock reading in Unix seconds, as if the clock were in
+    /// UTC. 0 if unknown.
     pub captured_unix: i64,
     /// White balance multipliers chosen by the camera, in the sensor's channel order.
     pub as_shot_mul: [f32; 4],
+    /// Color temperature those multipliers stand for, estimated.
+    pub as_shot_kelvin: Option<f32>,
+    /// The tint, on Adobe's scale.
+    pub as_shot_tint: Option<f32>,
+    /// Previews without a color profile are in Adobe RGB, not sRGB.
+    pub adobe_rgb: bool,
+    /// The part of the image that the camera calls the photo.
+    pub frame: Frame,
+}
+
+/// A rectangle inside a decoded RAW image, in full-resolution pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Frame {
+    pub left: u32,
+    pub top: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// How much of a photo to decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    /// Something quick whose long edge is at least `min_edge` pixels, or the
+    /// largest there is.
+    Preview { min_edge: u32 },
+    /// Every pixel.
+    Full,
+}
+
+/// A decoded photo.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decoded {
+    /// Display P3, as stored in the file: not rotated and not cropped.
+    pub pixels: PixelBuf,
+    /// Size of the full-resolution photo, unrotated. Sidecar crops are
+    /// fractions of this frame.
+    pub full_size: (u32, u32),
+    /// EXIF orientation, 1 to 8, still to be applied to `pixels`.
+    pub orientation: u8,
+    /// Color temperature chosen by the camera, estimated. RAW files only.
+    pub as_shot_kelvin: Option<f32>,
+    /// Tint chosen by the camera on Adobe's scale, estimated. RAW files only.
+    pub as_shot_tint: Option<f32>,
+    /// The pixels are a JPEG that the camera put inside a RAW file.
+    pub from_preview: bool,
+}
+
+/// What a photo says about itself.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Metadata {
+    /// The camera's clock reading in Unix seconds, as if the clock were in UTC.
+    pub captured: Option<i64>,
+    pub camera: String,
+    pub lens: String,
+    pub iso: Option<f32>,
+    /// Exposure time in seconds.
+    pub shutter: Option<f32>,
+    pub aperture: Option<f32>,
+    /// Focal length in millimetres.
+    pub focal: Option<f32>,
+    pub exposure_bias: Option<f32>,
+    pub flash: Option<bool>,
+    pub white_balance: Option<String>,
+    /// Latitude and longitude in degrees, north and east positive.
+    pub gps: Option<(f64, f64)>,
+    /// Same as [`Decoded::full_size`]. (0, 0) if unknown.
+    pub dimensions: (u32, u32),
+    /// Every named EXIF tag with its value as text.
+    pub tags: Vec<(String, String)>,
+    pub embedded_xmp: Option<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -62,6 +146,8 @@ pub enum ImageError {
     Corrupt(String),
     Io(std::io::Error),
     NoPreview,
+    /// The decoder itself does not work. This says nothing about the photo.
+    Decoder(String),
 }
 
 impl fmt::Display for ImageError {
@@ -70,6 +156,7 @@ impl fmt::Display for ImageError {
             Self::Unsupported(why) => write!(f, "unsupported file: {why}"),
             Self::Corrupt(why) => write!(f, "damaged file: {why}"),
             Self::Io(err) => write!(f, "could not read file: {err}"),
+            Self::Decoder(why) => write!(f, "the photo decoder does not work: {why}"),
             Self::NoPreview => write!(f, "no embedded preview"),
         }
     }

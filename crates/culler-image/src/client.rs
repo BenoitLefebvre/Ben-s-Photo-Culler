@@ -1,0 +1,318 @@
+//! The app's side: a pool of helper processes.
+
+use crate::protocol::{Reply, Request, check_request, read_reply, write_request};
+use crate::{Decoded, ImageError, Metadata, Want};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+/// How many large images may be decoded at once. Each can take gigabytes.
+const MAX_LARGE: usize = 2;
+const TIME_LIMIT: Duration = Duration::from_secs(60);
+
+/// Decodes photos in helper processes, which are started when first needed and
+/// replaced when they crash or take too long.
+///
+/// Each helper works on one file at a time and may use every core for it.
+pub struct DecoderPool {
+    program: PathBuf,
+    time_limit: Duration,
+    /// One place for each worker; empty if its helper is not running.
+    idle: Shared<Vec<Option<Helper>>>,
+    /// For full-size images, and for others that take much memory.
+    large_permits: Shared<usize>,
+}
+
+impl DecoderPool {
+    /// `helper` is the `culler-decoder` program.
+    pub fn new(helper: PathBuf, workers: usize) -> Self {
+        Self {
+            program: helper,
+            time_limit: TIME_LIMIT,
+            idle: Shared::new((0..workers.max(1)).map(|_| None).collect()),
+            large_permits: Shared::new(MAX_LARGE),
+        }
+    }
+
+    /// Changes how long one request may take, normally 60 seconds.
+    pub fn with_time_limit(mut self, limit: Duration) -> Self {
+        self.time_limit = limit;
+        self
+    }
+
+    /// Decodes a photo. Blocks, so call it from worker threads.
+    pub fn image(&self, path: &Path, want: Want) -> Result<Decoded, ImageError> {
+        let ask = |allow_large| {
+            self.ask(&Request::Image {
+                path: path.into(),
+                want,
+                allow_large,
+            })
+        };
+        let mut permit = None;
+        let mut reply = Reply::Large;
+        if want != Want::Full {
+            reply = ask(false)?;
+        }
+        if matches!(reply, Reply::Large) {
+            // No worker is held while waiting here, so others can go on.
+            permit = Some(self.large_permit());
+            reply = ask(true)?;
+        }
+        drop(permit);
+        match reply {
+            Reply::Image(image) => Ok(image),
+            Reply::Failed(err) => Err(err),
+            _ => Err(wrong_reply()),
+        }
+    }
+
+    /// Reads a photo's metadata. Blocks, so call it from worker threads.
+    pub fn metadata(&self, path: &Path) -> Result<Metadata, ImageError> {
+        match self.ask(&Request::Metadata(path.into()))? {
+            Reply::Metadata(metadata) => Ok(*metadata),
+            Reply::Failed(err) => Err(err),
+            _ => Err(wrong_reply()),
+        }
+    }
+
+    fn large_permit(&self) -> impl Drop {
+        let mut permits = self.large_permits.wait_until(|permits| *permits > 0);
+        *permits -= 1;
+        OnDrop(|| self.large_permits.change(|permits| *permits += 1))
+    }
+
+    fn ask(&self, request: &Request) -> Result<Reply, ImageError> {
+        check_request(request)?;
+        let mut worker = Worker {
+            helper: self
+                .idle
+                .wait_until(|idle| !idle.is_empty())
+                .pop()
+                .flatten(),
+            pool: self,
+        };
+        // Starts over once if the helper was gone before it got the request,
+        // for example because memory ran out while it was idle.
+        let first = self.ask_worker(&mut worker, request)?;
+        let reply = match first {
+            Some(reply) => Some(reply),
+            None => self.ask_worker(&mut worker, request)?,
+        };
+        reply.ok_or_else(|| ImageError::Decoder("it stops before it gets a request".into()))
+    }
+
+    /// `None` if the request did not reach the helper.
+    fn ask_worker(
+        &self,
+        worker: &mut Worker,
+        request: &Request,
+    ) -> Result<Option<Reply>, ImageError> {
+        let mut helper = match worker.helper.take() {
+            Some(helper) => helper,
+            None => self.start()?,
+        };
+        let failure = match helper.ask(request, self.time_limit) {
+            Ok(reply) => {
+                worker.helper = Some(helper);
+                return Ok(Some(reply));
+            }
+            Err(failure) => failure,
+        };
+        let has_answered = helper.last_answered > 0;
+        let why = helper.describe(&failure);
+        drop(helper);
+        if matches!(failure, Failure::TooLong) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, why).into());
+        }
+        if !has_answered {
+            // Is it this file, or does the helper never work?
+            let mut fresh = self.start()?;
+            match fresh.ask(&Request::Ping, self.time_limit) {
+                Ok(Reply::Pong) => worker.helper = Some(fresh),
+                Ok(_) => return Err(ImageError::Decoder("it does not answer properly".into())),
+                Err(failure) => return Err(ImageError::Decoder(fresh.describe(&failure))),
+            }
+        }
+        match failure {
+            Failure::NotSent(_) => Ok(None),
+            _ => Err(ImageError::Corrupt(format!(
+                "the decoder failed on this file: {why}"
+            ))),
+        }
+    }
+
+    fn start(&self) -> Result<Helper, ImageError> {
+        Helper::start(&self.program).map_err(|err| {
+            let program = self.program.display();
+            ImageError::Decoder(format!("cannot start {program}: {err}"))
+        })
+    }
+}
+
+fn wrong_reply() -> ImageError {
+    ImageError::Decoder("it answered a different question".into())
+}
+
+/// One of the pool's places, given back when dropped.
+struct Worker<'a> {
+    /// Empty if no helper is running in this place.
+    helper: Option<Helper>,
+    pool: &'a DecoderPool,
+}
+
+impl Drop for Worker<'_> {
+    fn drop(&mut self) {
+        let helper = self.helper.take();
+        self.pool.idle.change(|idle| idle.push(helper));
+    }
+}
+
+enum Failure {
+    NotSent(io::Error),
+    /// The helper crashed or sent nonsense.
+    NoReply(io::Error),
+    TooLong,
+}
+
+/// A process that is killed when dropped.
+struct Process {
+    /// Present until dropped.
+    child: Option<Child>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let _ = child.kill();
+        // A process stuck on a dead drive takes a while to go, even when
+        // killed. Do not make the caller wait for it.
+        let _ = std::thread::Builder::new()
+            .name("decoder end".into())
+            .spawn(move || child.wait());
+    }
+}
+
+struct Helper {
+    process: Process,
+    requests: ChildStdin,
+    replies: Receiver<io::Result<(u64, Reply)>>,
+    last_id: u64,
+    /// 0 until the first answer.
+    last_answered: u64,
+}
+
+impl Helper {
+    fn start(program: &Path) -> io::Result<Self> {
+        // A program started while another's pipes are being set up could
+        // inherit them, and would then hide the end of that stream.
+        static STARTING: Mutex<()> = Mutex::new(());
+        let starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut child = Command::new(program)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        drop(starting);
+        let requests = child.stdin.take().expect("stdin is piped");
+        let mut output = child.stdout.take().expect("stdout is piped");
+        let process = Process { child: Some(child) };
+        // A thread reads the replies, because reading a pipe has no time
+        // limit. It holds one reply at most, and ends with the helper.
+        let (sender, replies) = sync_channel(0);
+        std::thread::Builder::new()
+            .name("decoder replies".into())
+            .spawn(move || {
+                loop {
+                    let reply = read_reply(&mut output);
+                    let is_last = reply.is_err();
+                    if sender.send(reply).is_err() || is_last {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            process,
+            requests,
+            replies,
+            last_id: 0,
+            last_answered: 0,
+        })
+    }
+
+    fn ask(&mut self, request: &Request, time_limit: Duration) -> Result<Reply, Failure> {
+        self.last_id += 1;
+        write_request(&mut self.requests, self.last_id, request).map_err(Failure::NotSent)?;
+        match self.replies.recv_timeout(time_limit) {
+            Ok(Ok((id, reply))) if id == self.last_id => {
+                self.last_answered = id;
+                Ok(reply)
+            }
+            Ok(Ok(_)) => Err(Failure::NoReply(io::ErrorKind::InvalidData.into())),
+            Ok(Err(err)) => Err(Failure::NoReply(err)),
+            Err(RecvTimeoutError::Timeout) => Err(Failure::TooLong),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(Failure::NoReply(io::ErrorKind::UnexpectedEof.into()))
+            }
+        }
+    }
+
+    /// What went wrong, with how the process ended if it did.
+    fn describe(&mut self, failure: &Failure) -> String {
+        let err = match failure {
+            Failure::TooLong => return "decoding took too long".into(),
+            Failure::NotSent(err) | Failure::NoReply(err) => err,
+        };
+        if err.kind() == io::ErrorKind::InvalidData {
+            return "it sent an answer that makes no sense".into();
+        }
+        // The stream ends a moment before the process does.
+        for _ in 0..50 {
+            let child = self.process.child.as_mut();
+            if let Some(Ok(Some(status))) = child.map(Child::try_wait) {
+                return format!("it stopped with {status}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        format!("it stopped answering ({err})")
+    }
+}
+
+/// A value that threads can wait on.
+struct Shared<T> {
+    value: Mutex<T>,
+    changed: Condvar,
+}
+
+impl<T> Shared<T> {
+    fn new(value: T) -> Self {
+        Self {
+            value: Mutex::new(value),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn wait_until(&self, is_ready: impl Fn(&T) -> bool) -> MutexGuard<'_, T> {
+        let value = self.value.lock().unwrap_or_else(PoisonError::into_inner);
+        self.changed
+            .wait_while(value, |value| !is_ready(value))
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn change(&self, change: impl FnOnce(&mut T)) {
+        change(&mut self.value.lock().unwrap_or_else(PoisonError::into_inner));
+        self.changed.notify_one();
+    }
+}
+
+struct OnDrop<F: Fn()>(F);
+
+impl<F: Fn()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}

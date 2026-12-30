@@ -100,6 +100,21 @@ fn unlisted_thumb_is_no_preview() {
     assert!(matches!(raw.thumb(999), Err(ImageError::NoPreview)));
 }
 
+#[test]
+#[ignore = "needs CULLER_SAMPLES"]
+fn thumbs_can_be_read_after_decoding() {
+    let _turn = take_turn();
+    for extension in ["cr3", "raf"] {
+        let mut raw = RawFile::open(&samples(extension)[0]).unwrap();
+        let indexes: Vec<i32> = raw.info().thumbs.iter().map(|t| t.index).collect();
+        let before: Vec<_> = indexes.iter().map(|&i| raw.thumb(i).unwrap()).collect();
+        let decoded = raw.decode(true).unwrap();
+        let after: Vec<_> = indexes.iter().map(|&i| raw.thumb(i).unwrap()).collect();
+        assert!(before == after, "{extension}");
+        assert!(raw.decode(true).unwrap() == decoded, "{extension}");
+    }
+}
+
 /// As when a photo is still being copied into the folder.
 #[test]
 #[ignore = "needs CULLER_SAMPLES"]
@@ -112,7 +127,147 @@ fn cut_short_files_are_errors_not_garbage() {
         let path = dir.path().join("cut").with_extension(extension);
         std::fs::write(&path, bytes).unwrap();
         let mut raw = RawFile::open(&path).unwrap();
+        for attempt in 0..2 {
+            let result = raw.decode(true);
+            assert!(result.is_err(), "{extension}, attempt {attempt}");
+        }
+        // The previews come before the sensor data and are intact.
+        let first = raw.info().thumbs[1].index;
+        assert!(raw.thumb(first).is_ok(), "{extension}");
         assert!(raw.decode(true).is_err(), "{extension}");
+        assert!(raw.xmp().unwrap().is_some(), "{extension}");
+    }
+}
+
+/// Brightness, averaged over squares of a size that need not be whole.
+struct Gray {
+    width: usize,
+    height: usize,
+    values: Vec<f64>,
+}
+
+impl Gray {
+    fn new(width: usize, height: usize, value: impl Fn(usize, usize) -> f64) -> Self {
+        let at = |i| value(i % width, i / width);
+        let values = (0..width * height).map(at).collect();
+        Self {
+            width,
+            height,
+            values,
+        }
+    }
+
+    /// Part of the image at reduced size, one output pixel for each `by`
+    /// input pixels, starting at (`left`, `top`).
+    fn sample(&self, left: f64, top: f64, by: f64, width: usize, height: usize) -> Gray {
+        let steps = by.ceil() as usize;
+        let point = |x: f64, y: f64| {
+            let (x, y) = (x.max(0.0), y.max(0.0));
+            let (x0, y0) = (x as usize, y as usize);
+            let (fx, fy) = (x.fract(), y.fract());
+            let get = |x: usize, y: usize| {
+                self.values[y.min(self.height - 1) * self.width + x.min(self.width - 1)]
+            };
+            (get(x0, y0) * (1.0 - fx) + get(x0 + 1, y0) * fx) * (1.0 - fy)
+                + (get(x0, y0 + 1) * (1.0 - fx) + get(x0 + 1, y0 + 1) * fx) * fy
+        };
+        Gray::new(width, height, |x, y| {
+            let mut sum = 0.0;
+            for i in 0..steps {
+                for j in 0..steps {
+                    let offset = |n: usize, k: usize| {
+                        (n as f64 + (k as f64 + 0.5) / steps as f64) * by - 0.5
+                    };
+                    sum += point(left + offset(x, i), top + offset(y, j));
+                }
+            }
+            sum / (steps * steps) as f64
+        })
+    }
+
+    /// How alike two images are, from -1 to 1. Changes between neighbors are
+    /// compared, so that brightness and contrast hardly matter.
+    fn likeness(&self, other: &Gray) -> f64 {
+        let changes = |g: &Gray| -> Vec<f64> {
+            let mut out = Vec::new();
+            for y in 1..g.height {
+                for x in 1..g.width {
+                    let at = y * g.width + x;
+                    out.push(g.values[at] - g.values[at - 1]);
+                    out.push(g.values[at] - g.values[at - g.width]);
+                }
+            }
+            out
+        };
+        let (a, b) = (changes(self), changes(other));
+        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+        dot(&a, &b) / (dot(&a, &a) * dot(&b, &b)).sqrt()
+    }
+}
+
+/// How far the camera's JPEG is from the frame in the decoded image, in pixels
+/// of the full-size image, measured at the center of the photo.
+fn frame_offset(path: &std::path::Path) -> (f64, f64, f64) {
+    let mut raw = RawFile::open(path).unwrap();
+    let frame = raw.info().frame;
+    let largest = raw.info().thumbs.last().unwrap().index;
+    let jpeg = image::load_from_memory(&raw.thumb(largest).unwrap())
+        .unwrap()
+        .into_luma8();
+    let full = raw.decode(false).unwrap();
+    // A square root stands in for the display curve.
+    let full = Gray::new(full.width as usize, full.height as usize, |x, y| {
+        let at = (y * full.width as usize + x) * 3;
+        f64::from(full.rgb[at + 1]).sqrt()
+    });
+    let jpeg = Gray::new(jpeg.width() as usize, jpeg.height() as usize, |x, y| {
+        f64::from(jpeg.get_pixel(x as u32, y as u32).0[0])
+    });
+    let ratio = f64::from(frame.width) / jpeg.width as f64;
+
+    const SIZE: usize = 400;
+    let by = 4.0_f64.max(ratio);
+    let place = |full: u32| (f64::from(full) - SIZE as f64 * by) / 2.0;
+    let (left, top) = (place(frame.width), place(frame.height));
+    let wanted = jpeg.sample(left / ratio, top / ratio, by / ratio, SIZE, SIZE);
+    let score = |dx: f64, dy: f64| {
+        let left = f64::from(frame.left) + left + dx;
+        let top = f64::from(frame.top) + top + dy;
+        full.sample(left, top, by, SIZE, SIZE).likeness(&wanted)
+    };
+    let mut best = (0.0, 0.0, score(0.0, 0.0));
+    for step in [8.0, 4.0, 2.0, 1.0, 0.5, 0.25] {
+        loop {
+            let (x, y, _) = best;
+            let next = [(step, 0.0), (-step, 0.0), (0.0, step), (0.0, -step)]
+                .map(|(dx, dy)| (x + dx, y + dy, score(x + dx, y + dy)))
+                .into_iter()
+                .max_by(|a, b| a.2.total_cmp(&b.2))
+                .unwrap();
+            if next.2 <= best.2 {
+                break;
+            }
+            best = next;
+        }
+    }
+    best
+}
+
+#[test]
+#[ignore = "needs CULLER_SAMPLES"]
+fn the_frame_lines_up_with_the_camera_jpeg() {
+    let _turn = take_turn();
+    for (extension, size) in [("cr3", (8192, 5464)), ("raf", (11648, 8736))] {
+        let path = &samples(extension)[0];
+        let frame = RawFile::open(path).unwrap().info().frame;
+        assert_eq!((frame.width, frame.height), size, "{extension}");
+        let (dx, dy, likeness) = frame_offset(path);
+        println!("{extension}: {frame:?} is off by {dx}, {dy}; likeness {likeness:.3}");
+        assert!(likeness > 0.5, "{extension}: {likeness}");
+        assert!(
+            dx.abs() <= 2.0 && dy.abs() <= 2.0,
+            "{extension}: {dx}, {dy}"
+        );
     }
 }
 
