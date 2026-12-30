@@ -1,0 +1,669 @@
+//! The window as a whole, with folders of made-up photos.
+
+mod support;
+#[path = "support/window.rs"]
+mod window;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+use culler_app::app::{Mode, missing_decoder};
+use culler_app::library::Look;
+use culler_app::quit::Quit;
+use culler_core::{RatingFilter, SortKey};
+use eframe::egui::accesskit::Role;
+use eframe::egui::{Key, Modifiers, TextureId, pos2, vec2};
+use egui_kittest::kittest::{NodeT, Queryable};
+use support::*;
+use window::{CMD, Window};
+
+const STARS: fn(u8) -> Option<Rating> = |stars| Some(Rating::Stars(stars));
+
+fn five() -> Fixture {
+    Fixture::with(&["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"])
+}
+
+/// Does nothing but list the photos: there is no decoder.
+fn listed_only(fixture: &Fixture) -> culler_app::app::Config {
+    let mut config = fixture.window_config();
+    config.library.decoder = "/does/not/exist".into();
+    config
+}
+
+#[test]
+fn a_digit_rates_the_whole_selection() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.press(Key::ArrowRight);
+    window.press_with(Modifiers::SHIFT, Key::ArrowRight);
+    assert_eq!(window.selected(), ["a", "b"]);
+    window.press(Key::Num3);
+    assert_eq!(window.rating("a"), STARS(3));
+    assert_eq!(window.rating("b"), STARS(3));
+    assert_eq!(window.rating("c"), None);
+    let sidecar = fixture.path("b.xmp");
+    window.until("the rating on disk", |_| rating_in(&sidecar) == STARS(3));
+
+    window.press_with(CMD, Key::Z);
+    assert_eq!(window.rating("a"), STARS(0));
+    assert_eq!(window.rating("b"), STARS(0));
+    window.press_with(CMD | Modifiers::SHIFT, Key::Z);
+    assert_eq!(window.rating("b"), STARS(3));
+    window.press(Key::Num0);
+    assert_eq!(window.rating("b"), STARS(0));
+}
+
+#[test]
+fn digits_work_on_a_french_keyboard() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.press(Key::ArrowRight);
+    window.press_physical(Key::Quote, Key::Num4);
+    assert_eq!(window.rating("a"), STARS(4));
+}
+
+#[test]
+fn a_label_or_rejection_is_taken_back_by_the_same_key() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    let label = |window: &mut Window, name| {
+        let id = window.id(name);
+        window.app().photo(id).unwrap().xmp.label.clone()
+    };
+    window.press(Key::ArrowRight);
+    window.press(Key::Num6);
+    assert_eq!(label(&mut window, "a"), Some(Label::Red));
+    // With only some of them red, all become red first.
+    window.press_with(Modifiers::SHIFT, Key::ArrowRight);
+    window.press(Key::Num6);
+    assert_eq!(label(&mut window, "b"), Some(Label::Red));
+    window.press(Key::Num6);
+    assert_eq!(label(&mut window, "a"), None);
+    assert_eq!(label(&mut window, "b"), None);
+
+    window.press(Key::X);
+    assert_eq!(window.rating("a"), Some(Rating::Rejected));
+    assert_eq!(window.rating("b"), Some(Rating::Rejected));
+    window.press(Key::X);
+    assert_eq!(window.rating("a"), STARS(0));
+    window.press(Key::X);
+    window.press(Key::Num0);
+    assert_eq!(window.rating("a"), STARS(0));
+}
+
+#[test]
+fn typing_in_a_text_field_changes_no_photo() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.press(Key::ArrowRight);
+    window.harness.state_mut().text = Some(String::new());
+    window.harness.run();
+    for key in [Key::Num3, Key::X, Key::ArrowRight, Key::Space] {
+        window.press(key);
+    }
+    assert_eq!(window.selected(), ["a"]);
+    assert_eq!(window.rating("a"), None);
+    assert_eq!(window.app().mode, Mode::Grid);
+    window.harness.state_mut().text = None;
+    window.harness.run();
+    window.press(Key::Num3);
+    assert_eq!(window.rating("a"), STARS(3));
+}
+
+#[test]
+fn a_large_folder_lays_out_only_what_is_on_screen() {
+    let fixture = Fixture::new();
+    for number in 0..6000 {
+        fixture.write(&format!("IMG_{number:04}.jpg"), "");
+    }
+    let mut window = fixture.window_with(listed_only(&fixture));
+    window.until("the photos", |app| app.selection.visible().len() == 6000);
+    window.harness.run();
+    let numbers = |window: &Window| -> Vec<usize> {
+        let cells = window.harness.get_all_by_role(Role::ListBoxOption);
+        let labels = cells.filter_map(|cell| cell.accesskit_node().label());
+        let number = |label: String| label.strip_prefix("IMG_")?.get(..4)?.parse().ok();
+        labels.filter_map(number).collect()
+    };
+    // Three columns, and between three and four rows on screen.
+    let columns = 3;
+    let first = numbers(&window);
+    assert_eq!(first, Vec::from_iter(0..5 * columns));
+
+    // In the middle, a fifth row can be partly visible, and there is one more
+    // before them.
+    window.press(Key::ArrowRight);
+    for _ in 0..30 {
+        window.press(Key::ArrowDown);
+    }
+    let later = numbers(&window);
+    assert!(
+        (6 * columns..=7 * columns).contains(&later.len()),
+        "{later:?}"
+    );
+    assert!(later.contains(&(30 * columns)));
+}
+
+#[test]
+fn a_rated_photo_stays_until_the_focus_moves() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.app().filter.rating = RatingFilter::Unrated;
+    window.press(Key::ArrowRight);
+    window.press(Key::ArrowRight);
+    window.press(Key::Num5);
+    assert_eq!(window.shown(), ["a", "b", "c", "d", "e"]);
+    assert_eq!(window.selected(), ["b"]);
+    // A second thought still reaches it.
+    window.press(Key::Num4);
+    assert_eq!(window.rating("b"), STARS(4));
+    window.press(Key::ArrowRight);
+    assert_eq!(window.shown(), ["a", "c", "d", "e"]);
+    assert_eq!(window.selected(), ["c"]);
+}
+
+#[test]
+fn auto_advance_goes_on_after_a_single_photo_only() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.press(Key::ArrowRight);
+    window.press(Key::Num1);
+    assert_eq!(window.selected(), ["a"], "it is off by default");
+    window.app().settings.auto_advance = true;
+    window.press(Key::Num2);
+    assert_eq!(window.selected(), ["b"]);
+    window.press(Key::Num6);
+    assert_eq!(window.selected(), ["b"], "a label is no rating");
+    window.press_with(Modifiers::SHIFT, Key::ArrowRight);
+    window.press(Key::Num2);
+    assert_eq!(window.selected(), ["b", "c"]);
+}
+
+#[test]
+fn nothing_happens_in_an_empty_folder() {
+    let fixture = Fixture::new();
+    let mut window = fixture.window();
+    window.until("the folder", |app| app.is_listed());
+    for key in [
+        Key::ArrowRight,
+        Key::ArrowDown,
+        Key::Num5,
+        Key::Num6,
+        Key::X,
+        Key::Space,
+        Key::Z,
+        Key::Escape,
+    ] {
+        window.press(key);
+    }
+    window.press_with(CMD, Key::Z);
+    window.press_with(CMD | Modifiers::SHIFT, Key::Z);
+    assert_eq!(window.app().selection.focused(), None);
+    assert_eq!(window.app().mode, Mode::Grid);
+    assert!(window.app().library.errors().is_empty());
+    assert_eq!(fs::read_dir(fixture.folder.path()).unwrap().count(), 0);
+    window.harness.get_by_label("No photos here");
+}
+
+#[test]
+fn every_state_without_photos_has_its_message() {
+    let fixture = five();
+    let config = fixture.window_config();
+    let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+    window.harness.run();
+    window.harness.get_by_label("No folder is open");
+
+    window.app().open("/Volumes/not connected/shoot".into());
+    window.until("the fault", |app| app.library.fault().is_some());
+    window.harness.run();
+    window.harness.get_by_label("This folder cannot be shown");
+    window
+        .harness
+        .get_by_label_contains("Its drive may be disconnected");
+
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| app.selection.visible().len() == 5);
+    window.harness.run();
+    window.harness.get_by_label("Show 5 stars").click();
+    window.harness.run();
+    window.harness.get_by_label("No photos match the filter");
+    window.harness.get_by_label("Clear filter").click();
+    window.harness.run();
+    assert_eq!(window.shown().len(), 5);
+}
+
+#[test]
+fn an_unreadable_folder_mentions_the_privacy_settings() {
+    let fixture = five();
+    let folder = fixture.folder.path();
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+    let mut window = fixture.window();
+    window.until("the fault", |app| app.library.fault().is_some());
+    window.harness.run();
+    window.harness.get_by_label_contains("Privacy & Security");
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn a_missing_decoder_is_named() {
+    let fixture = five();
+    assert_eq!(missing_decoder(Path::new(DECODER)), None);
+    let mut config = listed_only(&fixture);
+    config.problem = missing_decoder(&config.library.decoder);
+    let mut window = fixture.window_with(config);
+    window.until("the photos", |app| app.selection.visible().len() == 5);
+    window.harness.run();
+    window
+        .harness
+        .get_by_label_contains("“culler-decoder” is missing");
+}
+
+#[test]
+fn a_photo_that_cannot_be_shown_says_why() {
+    let fixture = five();
+    fixture.write("broken.jpg", "this is no photo");
+    let mut window = fixture.loaded_window(6);
+    let cell = "broken.jpg, cannot be shown";
+    window.cell(cell).hover();
+    let id = window.id("broken");
+    let problem = window.app().photo(id).unwrap().problem.clone().unwrap();
+    // The tooltip appears after a moment.
+    window.harness.run_steps(60);
+    window.harness.get_by_label(&problem);
+}
+
+#[test]
+fn clicks_select_and_stars_rate() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.cell("b.jpg").click();
+    window.harness.run();
+    assert_eq!(window.selected(), ["b"]);
+    window.cell("d.jpg").click_modifiers(CMD);
+    window.harness.run();
+    assert_eq!(window.selected(), ["b", "d"]);
+    window
+        .harness
+        .get_by_label("e.jpg")
+        .click_modifiers(Modifiers::SHIFT);
+    window.harness.run();
+    assert_eq!(window.selected(), ["d", "e"]);
+
+    // On one of the selected photos, a star counts for all of them.
+    window.cell("e.jpg").hover();
+    window.harness.run();
+    window
+        .harness
+        .get_by_label("4 stars for 2 photos (4)")
+        .click();
+    window.harness.run();
+    assert_eq!(window.rating("d"), STARS(4));
+    assert_eq!(window.rating("e"), STARS(4));
+    // On another photo, for that one.
+    window.cell("a.jpg").hover();
+    window.harness.run();
+    window.harness.get_by_label("Reject (X)").click();
+    window.harness.run();
+    assert_eq!(window.selected(), ["a"]);
+    assert_eq!(window.rating("a"), Some(Rating::Rejected));
+    assert_eq!(window.rating("e"), STARS(4));
+}
+
+#[test]
+fn space_opens_the_focused_photo_and_escape_returns() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.press(Key::Space);
+    assert_eq!(window.app().mode, Mode::Grid, "nothing is focused");
+    window.press(Key::ArrowRight);
+    window.press_with(Modifiers::SHIFT, Key::ArrowRight);
+    window.press(Key::Space);
+    assert_eq!(window.app().mode, Mode::Loupe);
+    // Here a key counts for the photo that is shown.
+    window.press(Key::Num2);
+    assert_eq!(window.rating("a"), None);
+    assert_eq!(window.rating("b"), STARS(2));
+    window.press(Key::ArrowDown);
+    assert_eq!(window.selected(), ["c"]);
+    window.press(Key::Escape);
+    assert_eq!(window.app().mode, Mode::Grid);
+    window.press(Key::O);
+    assert_eq!(window.app().look, Look::Original);
+}
+
+#[test]
+fn changes_in_the_folder_leave_the_selection_alone() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.press(Key::ArrowRight);
+    window.press(Key::ArrowRight);
+    window.press_with(Modifiers::SHIFT, Key::ArrowRight);
+    fixture.photo("a2.jpg", BLUE);
+    fs::remove_file(fixture.path("a.jpg")).unwrap();
+    window.until("the new list", |app| app.selection.visible().len() == 5);
+    window.until("the new photo", |app| {
+        let photos = app.library.photos();
+        photos.iter().any(|photo| photo.primary.ends_with("a2.jpg")) && photos.len() == 5
+    });
+    assert_eq!(window.shown(), ["a2", "b", "c", "d", "e"]);
+    assert_eq!(window.selected(), ["b", "c"]);
+    let focus = window.id("c");
+    assert_eq!(window.app().selection.focused(), Some(focus));
+}
+
+#[test]
+fn the_filter_bar_and_the_order_change_the_grid() {
+    let fixture = five();
+    for (name, stars) in [("b", 5), ("c", 3), ("d", -1)] {
+        let rating = format!("xmp:Rating=\"{stars}\"");
+        fixture.write(&format!("{name}.xmp"), sidecar(&rating));
+    }
+    let mut window = fixture.loaded_window(5);
+    let click = |window: &mut Window, label: &str| {
+        window.harness.get_by_label(label).click();
+        window.harness.run();
+    };
+    // Counted again a moment after the last sidecar.
+    window.until_text("5 photos  ·  2 rated");
+    click(&mut window, "Show 3 stars or more");
+    assert_eq!(window.shown(), ["b", "c"]);
+    window.harness.get_by_label_contains("2 of 5 photos");
+    click(&mut window, "≥");
+    assert_eq!(window.shown(), ["c"]);
+    click(&mut window, "Show exactly 3 stars");
+    assert_eq!(window.shown().len(), 5);
+    click(&mut window, "Unrated");
+    assert_eq!(window.shown(), ["a", "e"]);
+    click(&mut window, "Clear");
+    window.app().sort.key = SortKey::Name;
+    click(&mut window, "Ascending order. Click for descending.");
+    assert_eq!(window.shown(), ["e", "d", "c", "b", "a"]);
+    assert_eq!(window.app().settings.sort.key, SortKey::Name);
+}
+
+#[test]
+fn settings_and_the_last_folder_come_back() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.harness.get_by_label("Hide the details").click();
+    window.harness.run();
+    window.app().settings.thumbnail_size = 300.0;
+    window.app().settings.favorites = vec![fixture.path("favorite")];
+    window.harness.run();
+    drop(window);
+
+    let config = fixture.window_config();
+    let mut window = Window::new(config, vec2(1200.0, 800.0), 1.0);
+    window.until("the photos", |app| app.selection.visible().len() == 5);
+    let settings = &window.app().settings;
+    assert_eq!(settings.last_folder.as_deref(), Some(fixture.folder.path()));
+    assert!(!settings.shows_details && settings.shows_folders);
+    assert_eq!(settings.thumbnail_size, 300.0);
+    window.harness.get_by_label("favorite");
+}
+
+#[test]
+fn folders_open_and_can_be_pinned() {
+    let fixture = five();
+    fs::create_dir(fixture.path("inside")).unwrap();
+    fixture.photo("inside/f.jpg", BLUE);
+    let mut window = fixture.loaded_window(5);
+    window
+        .harness
+        .get_by_label("Open the folder Photos")
+        .click();
+    window.until_text("Open the folder inside");
+    window.harness.get_by_label("inside").hover();
+    window.harness.run();
+    window.harness.get_by_label("Add to favorites").click();
+    window.harness.run();
+    assert_eq!(window.app().settings.favorites, [fixture.path("inside")]);
+    window.harness.get_by_label("Include subfolders").click();
+    window.until("all photos", |app| app.selection.visible().len() == 6);
+}
+
+#[test]
+fn an_idle_window_asks_for_no_frames() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    // The last sorting may still be due.
+    let start = Instant::now();
+    loop {
+        window.harness.run();
+        let output = window.harness.output();
+        let delay = output
+            .viewport_output
+            .values()
+            .map(|v| v.repaint_delay)
+            .min();
+        if delay > Some(Duration::from_secs(3600)) {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{delay:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_failed_save_is_shown_until_dismissed() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    let folder = fixture.folder.path();
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+    window.press(Key::ArrowRight);
+    window.press(Key::Num3);
+    window.until("the error", |app| !app.library.errors().is_empty());
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    window.harness.run();
+    assert_ne!(window.rating("a"), STARS(3));
+    window.harness.get_by_label("Dismiss").click();
+    window.harness.run();
+    assert!(window.app().library.errors().is_empty());
+}
+
+#[test]
+fn the_question_on_quitting_holds_the_keys() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.press(Key::ArrowRight);
+    window.app().quit = Quit::AskFailed;
+    window.harness.run();
+    window.press(Key::Num3);
+    assert_eq!(window.rating("a"), None);
+    window.harness.get_by_label("Do not quit").click();
+    window.harness.run();
+    assert_eq!(window.app().quit, Quit::No);
+    window.press(Key::Num3);
+    assert_eq!(window.rating("a"), STARS(3));
+}
+
+#[test]
+fn the_arrow_keys_work_after_a_control_was_clicked() {
+    let fixture = Fixture::new();
+    for name in ["a.jpg", "b.jpg", "c.jpg", "d.jpg"] {
+        fixture.photo(name, RED);
+    }
+    let mut window = fixture.loaded_window(4);
+    window.press(Key::ArrowRight);
+    let slider = "Size of the thumbnails";
+    for (control, expected) in [("Auto-advance", "b"), (slider, "c")] {
+        let at = window.harness.get_by_label(control).rect().center();
+        window.harness.hover_at(at);
+        window.harness.drag_at(at);
+        window.harness.step();
+        window.harness.drop_at(at);
+        window.harness.run_ok();
+        window.press(Key::ArrowRight);
+        assert_eq!(window.selected(), [expected], "after {control}");
+    }
+    assert!(window.app().settings.auto_advance);
+}
+
+#[test]
+fn nothing_is_drawn_while_nothing_happens() {
+    let fixture = Fixture::new();
+    for name in ["a.jpg", "b.jpg", "c.jpg"] {
+        fixture.photo(name, RED);
+    }
+    let mut window = fixture.loaded_window(3);
+    window.press(Key::ArrowRight);
+    // Until the last delayed frames are drawn.
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(50));
+        window.harness.step();
+    }
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    let count = move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    };
+    window.harness.ctx.set_request_repaint_callback(count);
+    // Longer than it takes to look for volumes and at the folder again.
+    thread::sleep(Duration::from_secs(5));
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+    // It is not that requests are no longer counted.
+    fixture.photo("d.jpg", BLUE);
+    window.until("the new photo", |_| requests.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn the_original_look_is_announced() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    let note = "Original look, without edits";
+    window.press(Key::ArrowRight);
+    assert!(window.harness.query_by_label(note).is_none());
+    window.press(Key::O);
+    window.harness.get_by_label(note);
+    window.press(Key::Space);
+    window.harness.get_by_label(note);
+    window.click("Show edits");
+    assert_eq!(window.app().look, Look::Edited);
+    assert!(window.harness.query_by_label(note).is_none());
+}
+
+#[test]
+fn two_columns_remain_in_a_small_window() {
+    let fixture = five();
+    let mut config = fixture.window_config();
+    config.settings.folders_width = 420.0;
+    config.settings.details_width = 520.0;
+    config.settings.thumbnail_size = 130.0;
+    let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| app.selection.visible().len() == 5);
+    window.harness.run();
+    let top = |window: &Window, name| window.cell(name).rect().top();
+    assert_eq!(top(&window, "a.jpg"), top(&window, "b.jpg"));
+
+    // Both come back when there is room again.
+    window.harness.set_size(vec2(1500.0, 600.0));
+    window.harness.run();
+    window.harness.run();
+    let settings = &window.app().settings;
+    assert_eq!(settings.folders_width, 420.0);
+    assert_eq!(settings.details_width, 520.0);
+    let first = window.cell("a.jpg").rect();
+    assert!((first.left() - 426.0).abs() < 3.0, "{first:?}");
+    let last = window.cell("c.jpg").rect();
+    assert!(last.right() < 1500.0 - 520.0, "{last:?}");
+}
+
+#[test]
+fn a_panel_can_be_dragged_and_hidden_and_keeps_its_width() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    let edge = pos2(window.app().settings.folders_width - 1.0, 400.0);
+    window.harness.hover_at(edge);
+    window.harness.run();
+    window.harness.drag_at(edge);
+    window.harness.run();
+    window.harness.hover_at(edge + vec2(60.0, 0.0));
+    window.harness.run();
+    window.harness.drop_at(edge + vec2(60.0, 0.0));
+    window.harness.run();
+    let width = window.app().settings.folders_width;
+    assert!((width - 280.0).abs() < 4.0, "{width}");
+    window.click("Hide the folders");
+    window.click("Show the folders");
+    window.harness.run_steps(30);
+    assert_eq!(window.app().settings.folders_width, width);
+    let left = window.cell("a.jpg").rect().left();
+    assert!((left - width - 6.0).abs() < 3.0, "{left}");
+}
+
+#[test]
+fn few_images_are_sent_to_the_graphics_chip_in_one_frame() {
+    let fixture = Fixture::new();
+    for number in 10..34 {
+        let path = fixture.path(&format!("{number}.jpg"));
+        RgbImage::from_pixel(900, 600, Rgb(RED)).save(path).unwrap();
+    }
+    let mut window = fixture.loaded_window(24);
+    window.harness.set_size(vec2(2000.0, 1200.0));
+    window.app().settings.thumbnail_size = 130.0;
+    window.harness.run();
+    // At this size, all images on screen are sent again, in full.
+    window.app().settings.thumbnail_size = 290.0;
+    let textures = window.harness.ctx.tex_manager();
+    let mut known: HashMap<TextureId, usize> = HashMap::new();
+    let mut sent = Vec::new();
+    for _ in 0..30 {
+        let textures = textures.read();
+        let all = textures.allocated();
+        let now: HashMap<_, _> = all.map(|(id, meta)| (*id, meta.bytes_used())).collect();
+        drop(textures);
+        let new = now.iter().filter(|(id, _)| !known.contains_key(*id));
+        sent.push(new.map(|(_, bytes)| bytes).sum::<usize>());
+        known = now;
+        window.harness.step();
+    }
+    // What was there before.
+    sent.remove(0);
+    // One more may be begun below the limit.
+    let most = *sent.iter().max().unwrap();
+    assert!(most <= 6_000_000 + 512 * 342 * 4, "{sent:?}");
+    assert!(sent.iter().sum::<usize>() > 7_000_000, "{sent:?}");
+}
+
+#[test]
+fn a_missing_decoder_does_not_hide_that_the_folder_is_gone() {
+    let fixture = five();
+    let mut config = listed_only(&fixture);
+    config.problem = missing_decoder(&config.library.decoder);
+    let folder = fixture.path("shoot");
+    fs::create_dir(&folder).unwrap();
+    fixture.photo("shoot/a.jpg", RED);
+    let mut window = fixture.window_with(config);
+    window.app().open(folder.clone());
+    window.until("the photo", |app| app.selection.visible().len() == 1);
+    fs::rename(&folder, fixture.path("elsewhere")).unwrap();
+    window.until_text("Its drive may be disconnected");
+    window
+        .harness
+        .get_by_label_contains("“culler-decoder” is missing");
+}
+
+#[test]
+fn settings_that_cannot_be_saved_are_mentioned() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    let folder = fixture.cache.path().join("config");
+    fs::create_dir_all(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    window.app().settings.thumbnail_size = 222.0;
+    window.until_text("The settings could not be saved");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    window.app().settings.thumbnail_size = 223.0;
+    let start = Instant::now();
+    while window
+        .harness
+        .query_by_label_contains("The settings could not be saved")
+        .is_some()
+    {
+        assert!(start.elapsed() < LIMIT);
+        window.harness.step();
+        thread::sleep(Duration::from_millis(5));
+    }
+}

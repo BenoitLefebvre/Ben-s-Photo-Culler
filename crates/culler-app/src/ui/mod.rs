@@ -1,0 +1,199 @@
+//! What the window shows. Each part draws from [`CullerApp`] and changes it.
+
+pub mod details;
+mod folders;
+pub mod grid;
+mod loupe;
+mod marks;
+mod status;
+mod toolbar;
+
+use std::ops::RangeInclusive;
+
+use eframe::egui::panel::PanelState;
+use eframe::egui::{self, CentralPanel, Frame, IdSalt, Margin, Panel, RichText, Ui, vec2};
+
+use crate::app::{CullerApp, Mode};
+use crate::command::Command;
+use crate::library::Look;
+use crate::settings::{DETAILS_WIDTHS, FOLDERS_WIDTHS};
+use crate::theme;
+
+pub fn show(ui: &mut Ui, app: &mut CullerApp) {
+    let bar = Frame::new()
+        .fill(theme::PANEL)
+        .inner_margin(Margin::symmetric(8, 5));
+    Panel::top("toolbar")
+        .frame(bar)
+        .show(ui, |ui| toolbar::show(ui, app));
+    Panel::bottom("status")
+        .frame(bar)
+        .show(ui, |ui| status::show(ui, app));
+    status::problems(ui, app, bar);
+
+    side_panels(ui, app);
+
+    let photos = Frame::new().fill(theme::GRID);
+    CentralPanel::default()
+        .frame(photos)
+        .show(ui, |ui| photos_or_message(ui, app));
+    status::quit_dialog(ui, app);
+}
+
+/// The folders and the details, no wider than leaves room for the photos. If
+/// both are too wide, the details give way first. What the user has chosen is
+/// remembered all the same, for when there is room again.
+fn side_panels(ui: &mut Ui, app: &mut CullerApp) {
+    let room = ui.available_width() - grid::least_width(ui);
+    let details_least = match app.settings.shows_details {
+        true => *DETAILS_WIDTHS.start(),
+        false => 0.0,
+    };
+    let mut is_shown = app.settings.shows_folders;
+    let mut width = app.settings.folders_width;
+    let limits = limit(FOLDERS_WIDTHS, room - details_least);
+    let panel = Panel::left("folders");
+    side_panel(
+        ui,
+        panel,
+        "folders",
+        limits,
+        &mut width,
+        &mut is_shown,
+        |ui| {
+            folders::show(ui, app);
+        },
+    );
+    app.settings.folders_width = width;
+    app.settings.shows_folders = is_shown;
+
+    let room = ui.available_width() - grid::least_width(ui);
+    let mut is_shown = app.settings.shows_details;
+    let mut width = app.settings.details_width;
+    let limits = limit(DETAILS_WIDTHS, room);
+    let panel = Panel::right("details");
+    side_panel(
+        ui,
+        panel,
+        "details",
+        limits,
+        &mut width,
+        &mut is_shown,
+        |ui| {
+            details::show(ui, app);
+        },
+    );
+    app.settings.details_width = width;
+    app.settings.shows_details = is_shown;
+}
+
+fn limit(range: RangeInclusive<f32>, room: f32) -> RangeInclusive<f32> {
+    *range.start()..=room.floor().clamp(*range.start(), *range.end())
+}
+
+/// Shows a panel as wide as `wanted`, within `limits`. Only dragging its edge
+/// changes `wanted`.
+fn side_panel(
+    ui: &mut Ui,
+    panel: Panel,
+    name: &str,
+    limits: RangeInclusive<f32>,
+    wanted: &mut f32,
+    is_shown: &mut bool,
+    contents: impl FnOnce(&mut Ui),
+) {
+    // The panel remembers its width too. That has to be the one it should have
+    // now, not the one that the last window size allowed.
+    let id = ui.scope_id().with_salt(IdSalt::new(name));
+    let width = wanted.clamp(*limits.start(), *limits.end());
+    if let Some(mut state) = PanelState::load(ui.ctx(), id) {
+        state.outer_rect.max.x = state.outer_rect.min.x + width;
+        ui.data_mut(|data| data.insert_persisted(id, state));
+    }
+    let was_shown = *is_shown;
+    let shown = panel
+        .frame(Frame::new().fill(theme::PANEL))
+        .default_size(width)
+        .size_range(limits.clone())
+        .show_collapsible(ui, is_shown, contents);
+    if let Some(shown) = shown.filter(|_| was_shown && *is_shown) {
+        let now = shown.response.rect.width().round();
+        if (now - width).abs() > 1.5 {
+            *wanted = now.clamp(*limits.start(), *limits.end());
+        }
+    }
+}
+
+fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
+    let Some(folder) = &app.settings.last_folder else {
+        let text = "Choose one on the left. Its photos appear here.";
+        return message(ui, "No folder is open", text);
+    };
+    let folder = crate::tree::name(folder);
+    if app.library.photos().is_empty() {
+        if let Some(fault) = app.library.fault() {
+            let text = status::with_hint(fault);
+            return message(ui, "This folder cannot be shown", &text);
+        }
+        if !app.is_listed() {
+            return message(
+                ui,
+                "Loading…",
+                &format!("Looking for photos in “{folder}”."),
+            );
+        }
+        let text = if app.settings.include_subfolders {
+            format!("There are no photos in “{folder}” or its subfolders.")
+        } else {
+            format!("There are no photos in “{folder}” itself. Subfolders are not included.")
+        };
+        return message(ui, "No photos here", &text);
+    }
+    if app.selection.visible().is_empty() {
+        let count = status::count(app.library.photos().len());
+        let text = format!("The folder “{folder}” has {count} photos.");
+        message(ui, "No photos match the filter", &text);
+        ui.vertical_centered(|ui| {
+            ui.add_space(8.0);
+            if ui.button("Clear filter").clicked() {
+                app.filter = Default::default();
+                app.view_changed();
+            }
+        });
+        return;
+    }
+    if app.look == Look::Original {
+        original_note(ui, app);
+    }
+    match app.mode {
+        Mode::Grid => grid::show(ui, app),
+        Mode::Loupe => loupe::show(ui, app),
+    }
+}
+
+/// Says that the photos are not shown as edited.
+fn original_note(ui: &mut Ui, app: &mut CullerApp) {
+    let bar = Frame::new()
+        .fill(theme::SELECTED)
+        .inner_margin(Margin::symmetric(12, 4));
+    Panel::top("original").frame(bar).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Original look, without edits");
+            let button = ui.button("Show edits");
+            if button.on_hover_text("Show the edited look (O)").clicked() {
+                app.run(Command::ToggleLook);
+            }
+        });
+    });
+}
+
+/// A heading and a sentence where the photos would be.
+fn message(ui: &mut Ui, title: &str, text: &str) {
+    ui.add_space((ui.available_height() * 0.38).max(20.0));
+    ui.vertical_centered(|ui| {
+        ui.set_max_width(ui.available_width().min(440.0));
+        ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
+        ui.label(RichText::new(title).heading().color(theme::TEXT));
+        ui.add(egui::Label::new(RichText::new(text).color(theme::WEAK_TEXT)).wrap());
+    });
+}

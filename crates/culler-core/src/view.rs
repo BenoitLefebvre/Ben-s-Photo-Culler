@@ -1,10 +1,11 @@
 //! Which photos the grid shows, and in what order.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use culler_xmp::{Label, Rating};
 use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 use crate::{FileKind, Photo, PhotoId};
 
@@ -56,20 +57,25 @@ pub struct Filter {
     pub edited: Option<bool>,
 }
 
-/// The photos that pass `filter`, and those in `keep` whether they do or not,
-/// in `sort` order.
+/// The photos that pass `filter`, and those in `held` whether they do or not,
+/// in `sort` order. A held photo sorts as the earlier version of it given
+/// there, so that a new rating does not move it.
 ///
-/// Names compare naturally, ignoring case, and break ties in ascending order.
+/// Names compare naturally, ignoring case and, unless nothing else differs,
+/// accents. They break ties in ascending order.
 /// Unknown capture times come last in either direction.
 pub fn visible(
     photos: &[Photo],
     filter: &Filter,
     sort: Sort,
-    keep: &HashSet<PhotoId>,
+    held: &HashMap<PhotoId, Photo>,
 ) -> Vec<PhotoId> {
-    let mut shown: Vec<(Vec<u8>, &Photo)> = photos
+    let mut shown: Vec<(NameKey, &Photo)> = photos
         .iter()
-        .filter(|photo| keep.contains(&photo.id) || filter.matches(photo))
+        .filter_map(|photo| {
+            let held = held.get(&photo.id);
+            held.or_else(|| filter.matches(photo).then_some(photo))
+        })
         .map(|photo| (name_key(photo), photo))
         .collect();
     shown.sort_unstable_by(|(a_name, a), (b_name, b)| {
@@ -147,18 +153,26 @@ fn label_name(label: &Label) -> &str {
     }
 }
 
-/// The file name as bytes that compare naturally: without regard to case or
-/// accent form, and with each run of digits ordered by its value.
-fn name_key(photo: &Photo) -> Vec<u8> {
+/// Compares names without accents first. Those that differ only in an accent
+/// follow one another, the plain one first.
+type NameKey = (Vec<u8>, String);
+
+fn name_key(photo: &Photo) -> NameKey {
     let name = photo.primary.file_name().unwrap_or_default();
-    // Decomposed, so that an accented letter sorts beside the plain one.
+    // Decomposed, so that the accents are characters of their own.
     let folded = name
         .to_string_lossy()
         .nfd()
         .collect::<String>()
         .to_lowercase();
-    let mut key = Vec::with_capacity(folded.len() + 8);
-    let mut rest = folded.as_bytes();
+    let plain: String = folded.chars().filter(|c| !is_combining_mark(*c)).collect();
+    (natural_key(&plain), folded)
+}
+
+/// `name` as bytes that compare with each run of digits ordered by its value.
+fn natural_key(name: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(name.len() + 8);
+    let mut rest = name.as_bytes();
     while let Some(&first) = rest.first() {
         if !first.is_ascii_digit() {
             key.push(first);
@@ -229,7 +243,7 @@ pub(crate) mod tests {
 
     fn sorted(photos: &[Photo], key: SortKey, descending: bool) -> Vec<PhotoId> {
         let sort = Sort { key, descending };
-        visible(photos, &Filter::default(), sort, &HashSet::new())
+        visible(photos, &Filter::default(), sort, &HashMap::new())
     }
 
     fn filtered(photos: &[Photo], filter: Filter) -> Vec<PhotoId> {
@@ -237,7 +251,7 @@ pub(crate) mod tests {
             key: SortKey::Name,
             descending: false,
         };
-        visible(photos, &filter, sort, &HashSet::new())
+        visible(photos, &filter, sort, &HashMap::new())
     }
 
     fn by_rating(rating: RatingFilter) -> Filter {
@@ -259,6 +273,30 @@ pub(crate) mod tests {
         // Composed, then decomposed.
         let photos = named(&["f.jpg", "\u{e9}2.jpg", "E\u{301}1.jpg", "d.jpg"]);
         assert_eq!(sorted(&photos, SortKey::Name, false), ids(&[3, 2, 1, 0]));
+    }
+
+    #[test]
+    fn accents_count_only_between_names_that_are_otherwise_equal() {
+        let photos = named(&["e2.jpg", "\u{e9}1.jpg", "\u{e9}2.jpg", "e10.jpg", "E1.jpg"]);
+        assert_eq!(sorted(&photos, SortKey::Name, false), ids(&[4, 1, 0, 2, 3]));
+        assert_eq!(sorted(&photos, SortKey::Name, true), ids(&[3, 2, 0, 1, 4]));
+    }
+
+    #[test]
+    fn long_digit_runs_and_leading_zeros_compare_by_value() {
+        // The last two are too long for any integer type.
+        let photos = named(&[
+            "20261125185318050000000000000000000000000000002.jpg",
+            "20261125185318050000000000000000000000000000001.jpg",
+            "010.jpg",
+            "9.jpg",
+            "0009.jpg",
+            "000.jpg",
+            "0.jpg",
+        ]);
+        // Equal values are told apart by the text.
+        let order = ids(&[6, 5, 4, 3, 2, 1, 0]);
+        assert_eq!(sorted(&photos, SortKey::Name, false), order);
     }
 
     #[test]
@@ -369,19 +407,43 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn keep_retains_photos_that_no_longer_match_in_their_sorted_place() {
+    fn held_photos_stay_in_their_place_whatever_their_rating_is_now() {
         let photos = rated(&[
             Some(Rating::Stars(5)),
             Some(Rating::Rejected),
             Some(Rating::Stars(5)),
             None,
         ]);
-        let keep = HashSet::from([PhotoId(1)]);
+        let before = Photo {
+            xmp: XmpData::default(),
+            ..photos[1].clone()
+        };
+        let held = HashMap::from([(PhotoId(1), before)]);
         let filter = by_rating(RatingFilter::AtLeast(5));
         let sort = Sort {
             key: SortKey::Name,
             descending: false,
         };
-        assert_eq!(visible(&photos, &filter, sort, &keep), ids(&[0, 1, 2]));
+        assert_eq!(visible(&photos, &filter, sort, &held), ids(&[0, 1, 2]));
+
+        // Rejected sorts before unrated, but this one was unrated before.
+        let sort = Sort {
+            key: SortKey::Rating,
+            descending: false,
+        };
+        let all = Filter::default();
+        assert_eq!(visible(&photos, &all, sort, &held), ids(&[1, 3, 0, 2]));
+        let descending = Sort {
+            descending: true,
+            ..sort
+        };
+        assert_eq!(
+            visible(&photos, &all, descending, &HashMap::new()),
+            ids(&[0, 2, 3, 1])
+        );
+        assert_eq!(
+            visible(&photos, &all, descending, &held),
+            ids(&[0, 2, 1, 3])
+        );
     }
 }

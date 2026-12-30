@@ -1,0 +1,720 @@
+//! The window: its state, and what each command does to it.
+//!
+//! In every frame, `logic` takes in what other threads have done, and `ui`
+//! draws. Nothing here reads a file or waits. A new frame is asked for by
+//! `Library` and `Tree` when they have news, and by egui for input.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use culler_core::{FileKind, Filter, Photo, PhotoId, Selection, Sort, visible};
+use culler_xmp::{Change, Label, Rating};
+use eframe::egui::{self, ViewportCommand};
+
+use crate::command::{self, Command};
+use crate::library::{Library, LibraryConfig, Look};
+use crate::platform;
+use crate::quit::Quit;
+use crate::settings::{Settings, SettingsFile};
+use crate::textures::Textures;
+use crate::theme;
+use crate::tree::{ListVolumes, Root, Tree};
+use crate::ui;
+use crate::ui::grid::GridState;
+use crate::unsaved::Unsaved;
+
+/// How often the grid is sorted again while metadata arrives.
+const SORT_INTERVAL: Duration = Duration::from_millis(300);
+/// News from other threads within this time share a frame.
+const WAKE_DELAY: Duration = Duration::from_millis(20);
+const DECODER: &str = "culler-decoder";
+
+/// Where things are. Tests give temporary folders.
+pub struct Config {
+    pub library: LibraryConfig,
+    pub settings: Settings,
+    pub settings_file: SettingsFile,
+    /// Folders that are always in the tree.
+    pub places: Vec<Root>,
+    pub volumes: ListVolumes,
+    /// What is wrong with the app as installed.
+    pub problem: Option<String>,
+    /// How many ratings and labels are not on disk yet.
+    pub pending_saves: PendingSaves,
+    pub unsaved: Unsaved,
+}
+
+pub type PendingSaves = Arc<dyn Fn(&Library) -> usize>;
+
+impl Config {
+    /// Reads files, so it has to be called before the window opens.
+    ///
+    /// `CULLER_CONFIG_DIR` and `CULLER_CACHE_DIR` replace the usual folders.
+    pub fn from_environment() -> Self {
+        let usual = platform::folders();
+        let folder = |variable: &str, usual: Option<&PathBuf>| {
+            let chosen = std::env::var_os(variable).filter(|value| !value.is_empty());
+            let usual = || usual.map_or_else(std::env::temp_dir, PathBuf::clone);
+            chosen.map_or_else(|| usual().join("BenPhotoCuller"), PathBuf::from)
+        };
+        let config_folder = folder("CULLER_CONFIG_DIR", usual.as_ref().map(|all| &all.config));
+        let cache_folder = folder("CULLER_CACHE_DIR", usual.as_ref().map(|all| &all.cache));
+
+        let app = std::env::current_exe().unwrap_or_default();
+        let decoder = app.with_file_name(DECODER);
+        let (settings, settings_file) = SettingsFile::open(config_folder.join("settings.json"));
+        let mut places = Vec::new();
+        if let Some(usual) = usual {
+            for (name, path) in [("Home", usual.home), ("Pictures", usual.pictures)] {
+                let name = name.to_owned();
+                places.push(Root { path, name });
+            }
+        }
+        Self {
+            // TODO: `Library::pending_saves`, once it is there. Until then the
+            // window closes at once, and `on_exit` waits for the saves.
+            pending_saves: Arc::new(|_| 0),
+            unsaved: Unsaved::open(config_folder.join("unsaved.txt")),
+            problem: missing_decoder(&decoder),
+            library: LibraryConfig::new(decoder, cache_folder.join("images")),
+            settings,
+            settings_file,
+            places,
+            volumes: Arc::new(platform::volumes),
+        }
+    }
+}
+
+/// Says so if the program that decodes photos is not there.
+pub fn missing_decoder(decoder: &Path) -> Option<String> {
+    (!decoder.is_file()).then(|| {
+        format!(
+            "Photos cannot be shown: the program “{DECODER}” is missing. It belongs in {}. \
+             Install the app again.",
+            decoder.parent().unwrap_or(decoder).display()
+        )
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Grid,
+    /// The focused photo fills the space of the grid.
+    Loupe,
+}
+
+/// What the toolbar and the status bar say about the folder.
+#[derive(Default)]
+pub(crate) struct Summary {
+    pub rated: usize,
+    /// Labels in use that the app has no color for.
+    pub other_labels: BTreeSet<String>,
+    pub kinds: BTreeSet<FileKind>,
+}
+
+pub struct CullerApp {
+    pub library: Library,
+    pub selection: Selection,
+    pub filter: Filter,
+    pub sort: Sort,
+    pub settings: Settings,
+    pub mode: Mode,
+    /// Which look the photos are shown in.
+    pub look: Look,
+    pub quit: Quit,
+    pub(crate) grid: GridState,
+    pub(crate) textures: Textures,
+    pub(crate) tree: Tree,
+    pub(crate) summary: Summary,
+    pub(crate) problem: Option<String>,
+    pub(crate) pending_saves: PendingSaves,
+    /// Whether the stars of the filter mean exactly that many.
+    pub(crate) is_exact: bool,
+    settings_file: SettingsFile,
+    pub(crate) unsaved: Unsaved,
+    /// Something is not saved yet, for those who may end the app.
+    pub(crate) is_unsaved: Arc<AtomicBool>,
+    /// Photos that keep their place in the grid whatever changes about them, as
+    /// they were when they got it: the focused and the selected ones, and until
+    /// the focus moves, those that were before. So what was just rated stays
+    /// where it is, and nothing takes the place of a photo that a key is meant
+    /// for.
+    held: HashMap<PhotoId, Photo>,
+    /// The photo that was clicked last, even if that took it out of the
+    /// selection. It is held until the focus moves.
+    clicked: Option<PhotoId>,
+    /// The photo that the very last click was on, if it was on one.
+    last_click: Option<PhotoId>,
+    /// The same for the click before the one in this frame: the first half, if
+    /// this is a double click.
+    first_click: Option<PhotoId>,
+    /// The pointer was used, and another click may follow. Until then nothing
+    /// that a click causes may move the cells: see `settle`.
+    is_settling: bool,
+    /// The focus has moved, so that photos are held that need not be.
+    is_release_due: bool,
+    /// The focus has moved by a click, and may be out of view.
+    is_reveal_due: bool,
+    /// The focus that was highlighted when the last frame was done.
+    seen_focus: Option<PhotoId>,
+    /// Where each photo was in the library when last looked up.
+    index: HashMap<PhotoId, usize>,
+    is_listed: bool,
+    /// The photos have changed since the grid was last sorted.
+    is_stale: bool,
+    sorted_at: Instant,
+    was_focused: bool,
+}
+
+impl CullerApp {
+    pub fn new(ctx: &egui::Context, config: Config) -> Self {
+        theme::apply(ctx);
+        let waker = ctx.clone();
+        let wake = Arc::new(move || waker.request_repaint_after(WAKE_DELAY));
+        let library = Library::new(config.library, wake.clone());
+        let tree = Tree::new(config.places, config.volumes, wake.clone());
+        config.settings_file.when_it_fails(wake);
+        let mut app = Self {
+            library,
+            selection: Selection::default(),
+            filter: Filter::default(),
+            sort: config.settings.sort,
+            settings: config.settings,
+            mode: Mode::Grid,
+            look: Look::Edited,
+            quit: Quit::No,
+            grid: GridState::default(),
+            textures: Textures::default(),
+            tree,
+            summary: Summary::default(),
+            problem: config.problem,
+            pending_saves: config.pending_saves,
+            is_exact: false,
+            settings_file: config.settings_file,
+            unsaved: config.unsaved,
+            is_unsaved: Arc::default(),
+            held: HashMap::new(),
+            clicked: None,
+            last_click: None,
+            first_click: None,
+            is_settling: false,
+            is_release_due: false,
+            is_reveal_due: false,
+            seen_focus: None,
+            index: HashMap::new(),
+            is_listed: false,
+            is_stale: false,
+            sorted_at: Instant::now(),
+            was_focused: true,
+        };
+        if let Some(folder) = app.settings.last_folder.clone() {
+            app.tree.reveal(&folder);
+            app.open(folder);
+        }
+        app
+    }
+
+    /// Shows the photos of another folder, or of the same one from the start.
+    pub fn open(&mut self, folder: PathBuf) {
+        self.library
+            .open(folder.clone(), self.settings.include_subfolders);
+        self.settings.last_folder = Some(folder);
+        self.selection = Selection::default();
+        self.mode = Mode::Grid;
+        self.grid = GridState::default();
+        self.textures.clear();
+        self.is_listed = false;
+        self.held.clear();
+        self.clicked = None;
+        self.last_click = None;
+        self.first_click = None;
+        self.is_settling = false;
+        self.is_release_due = false;
+        self.is_reveal_due = false;
+        self.seen_focus = None;
+        self.refresh();
+    }
+
+    pub fn run(&mut self, command: Command) {
+        match command {
+            Command::Move { dx, dy, extend } => self.move_focus(dx, dy, extend),
+            Command::Rate(stars) => self.rate_by_key(Rating::Stars(stars)),
+            Command::ToggleReject => {
+                let rating = self.or_clear(&self.targets(), Rating::Rejected);
+                self.rate_by_key(rating);
+            }
+            Command::ToggleLabel(label) => {
+                let targets = self.targets();
+                let has_label = |photo: &Photo| photo.xmp.label.as_ref() == Some(&label);
+                let label = (!self.all(&targets, has_label)).then_some(label.clone());
+                let change = Change {
+                    rating: None,
+                    label: Some(label),
+                };
+                self.library.mark(&targets, change);
+                self.refresh();
+                self.grid.reveal_focus();
+            }
+            Command::ToggleLoupe if self.mode == Mode::Grid => {
+                if self.selection.focused().is_some() {
+                    self.mode = Mode::Loupe;
+                }
+            }
+            Command::ToggleLoupe | Command::Back => {
+                self.mode = Mode::Grid;
+                self.grid.reveal_focus();
+            }
+            // Zooming comes with the complete loupe.
+            Command::ToggleZoom => {}
+            Command::ToggleLook => {
+                self.look = match self.look {
+                    Look::Edited => Look::Original,
+                    Look::Original => Look::Edited,
+                };
+            }
+            Command::Undo => {
+                self.library.undo();
+                self.refresh();
+            }
+            Command::Redo => {
+                self.library.redo();
+                self.refresh();
+            }
+        }
+    }
+
+    fn move_focus(&mut self, dx: isize, dy: isize, extend: bool) {
+        // In the loupe, up and down are the previous and next photo too.
+        let columns = (self.mode == Mode::Grid).then(|| self.grid.columns());
+        self.change_selection(|selection| match columns {
+            Some(columns) => selection.move_by(dx, dy, columns, extend),
+            None => selection.move_by(dx + dy, 0, 1, false),
+        });
+        self.release();
+        self.grid.reveal_focus();
+    }
+
+    pub(crate) fn click(&mut self, id: PhotoId, modifiers: egui::Modifiers) {
+        // Also one that is taken out of the selection: the user points at it.
+        self.hold(&[id]);
+        self.change_selection(|selection| {
+            if modifiers.command {
+                selection.toggle(id);
+            } else if modifiers.shift {
+                selection.extend_to(id);
+            } else {
+                selection.click(id);
+            }
+        });
+        self.clicked = Some(id);
+        self.last_click = Some(id);
+        self.is_settling = true;
+    }
+
+    /// Keeps track of what is clicked. To be called in each frame, before
+    /// anything reacts to a click: one on a button or in a menu counts too, so
+    /// that it is not taken for one on the photo clicked before.
+    fn notice_click(&mut self, ctx: &egui::Context) {
+        let (is_click, count) = ctx.input(|input| {
+            let is_release = |event: &&egui::Event| {
+                matches!(event, egui::Event::PointerButton { pressed: false, .. })
+            };
+            let count = input.events.iter().filter(is_release).count();
+            (input.pointer.any_click(), count)
+        });
+        if is_click {
+            let last = self.last_click.take();
+            // With both halves in one frame, nothing moved in between.
+            self.first_click = last.filter(|_| count == 1);
+        }
+    }
+
+    /// Opens the photo that the first of the two clicks was on. `seen` is the
+    /// one that is there now, for when the first was not on a photo.
+    pub(crate) fn double_click(&mut self, seen: PhotoId) {
+        let id = self.first_click.unwrap_or(seen);
+        self.click(id, egui::Modifiers::NONE);
+        // Else it has been deleted since.
+        if self.selection.focused() == Some(id) {
+            self.run(Command::ToggleLoupe);
+        }
+    }
+
+    /// Changes the selection. If that moves the focus, the photos that were held
+    /// before are to be released: at once after a key, later after a click.
+    fn change_selection(&mut self, change: impl FnOnce(&mut Selection)) {
+        let before = self.selection.focused();
+        change(&mut self.selection);
+        self.hold(&self.selection.ids());
+        if self.selection.focused() != before {
+            self.clicked = None;
+            self.is_release_due = true;
+        }
+    }
+
+    /// If the focus has moved, only what is selected or was clicked last is
+    /// still held in place.
+    fn release(&mut self) {
+        if !std::mem::take(&mut self.is_release_due) {
+            return;
+        }
+        let count = self.held.len();
+        let (selection, clicked) = (&self.selection, self.clicked);
+        self.held
+            .retain(|&id, _| selection.contains(id) || clicked == Some(id));
+        if self.held.len() != count {
+            self.refresh();
+        }
+    }
+
+    /// Does what was put off after a click, once the cells need no longer stay
+    /// where they are for the pointer.
+    ///
+    /// Releasing photos closes the gaps they leave, and scrolling moves all
+    /// cells. If that happened right after a click, the second half of a double
+    /// click, or a quick click on another photo, would reach a cell that slid
+    /// under the pointer. So it waits until no button is down, a next click would
+    /// not make a double click, and the pointer has come to rest: while it
+    /// moves, the user is aiming at a cell. A key needs no such wait, because it
+    /// acts on the selection, wherever that is.
+    ///
+    /// Only for frames that are drawn: while the window is hidden, the clock of
+    /// egui stands still, and there is nothing to click.
+    fn settle(&mut self, ctx: &egui::Context) {
+        if !self.is_settling {
+            return;
+        }
+        let delay = ctx.options(|options| options.input_options.max_double_click_delay) as f32;
+        let (is_down, since) = ctx.input(|input| {
+            let pointer = &input.pointer;
+            let since = pointer.time_since_last_click();
+            let since = since.min(pointer.time_since_last_movement());
+            (pointer.any_down(), since)
+        });
+        if is_down {
+            // Letting go draws a frame.
+            return;
+        }
+        if since <= delay {
+            let rest = Duration::from_secs_f32(delay - since) + Duration::from_millis(1);
+            ctx.request_repaint_after(rest);
+            return;
+        }
+        self.is_settling = false;
+        self.release();
+        if std::mem::take(&mut self.is_reveal_due) {
+            self.grid.reveal_focus();
+        }
+        if self.is_stale {
+            // For `poll`, which has waited too.
+            ctx.request_repaint();
+        }
+    }
+
+    /// From now on, `ids` keep their place.
+    fn hold(&mut self, ids: &[PhotoId]) {
+        for &id in ids {
+            if !self.held.contains_key(&id)
+                && let Some(photo) = self.photo(id)
+            {
+                let photo = photo.clone();
+                self.held.insert(id, photo);
+            }
+        }
+    }
+
+    /// The photos that a key changes: the selected ones, or the one in the loupe.
+    fn targets(&self) -> Vec<PhotoId> {
+        match self.mode {
+            Mode::Grid => self.selection.ids(),
+            Mode::Loupe => self.selection.focused().into_iter().collect(),
+        }
+    }
+
+    /// The photos that a click on a mark of `id` changes.
+    pub(crate) fn targets_of_click(&self, id: PhotoId) -> Vec<PhotoId> {
+        if self.selection.contains(id) {
+            self.targets()
+        } else {
+            vec![id]
+        }
+    }
+
+    fn all(&self, targets: &[PhotoId], is_so: impl Fn(&Photo) -> bool) -> bool {
+        targets.iter().all(|&id| self.photo(id).is_none_or(&is_so))
+    }
+
+    /// `rating`, or no stars if all of `targets` have that rating already.
+    pub(crate) fn or_clear(&self, targets: &[PhotoId], rating: Rating) -> Rating {
+        if self.all(targets, |photo| photo.xmp.rating == Some(rating)) {
+            Rating::Stars(0)
+        } else {
+            rating
+        }
+    }
+
+    fn rate_by_key(&mut self, rating: Rating) {
+        // The photo may have been scrolled away.
+        self.grid.reveal_focus();
+        if self.rate(&self.targets(), rating) {
+            self.release();
+        }
+    }
+
+    /// Rates the photo whose mark was clicked, or the selection it is part of.
+    pub(crate) fn rate_by_click(&mut self, id: PhotoId, rating: Rating) {
+        let targets = self.targets_of_click(id);
+        self.is_settling = true;
+        self.clicked = None;
+        if !self.selection.contains(id) {
+            self.click(id, egui::Modifiers::NONE);
+        }
+        self.is_reveal_due |= self.rate(&targets, rating);
+    }
+
+    /// Returns whether that moved the focus to the next photo.
+    fn rate(&mut self, targets: &[PhotoId], rating: Rating) -> bool {
+        // Before anything can move, and held so that it is still there after.
+        let next = match targets {
+            [single] if self.settings.auto_advance => self.after(*single),
+            _ => None,
+        };
+        self.hold(next.as_slice());
+        let change = Change {
+            rating: Some(rating),
+            label: None,
+        };
+        self.library.mark(targets, change);
+        self.refresh();
+        if let Some(next) = next {
+            self.change_selection(|selection| selection.click(next));
+        }
+        next.is_some()
+    }
+
+    /// The next photo on screen that has not been deleted meanwhile.
+    fn after(&self, id: PhotoId) -> Option<PhotoId> {
+        let shown = self.selection.visible();
+        let at = shown.iter().position(|&other| other == id)?;
+        let mut others = shown[at + 1..].iter().copied();
+        others.find(|&id| self.photo(id).is_some())
+    }
+
+    pub fn photo(&self, id: PhotoId) -> Option<&Photo> {
+        let photos = self.library.photos();
+        let expected = self.index.get(&id).and_then(|&index| photos.get(index));
+        // The library may have changed since.
+        expected
+            .filter(|photo| photo.id == id)
+            .or_else(|| photos.iter().find(|photo| photo.id == id))
+    }
+
+    pub(crate) fn settings_problem(&mut self) -> Option<&str> {
+        self.settings_file.problem()
+    }
+
+    /// Whether the photos of the folder are known, even if there are none.
+    pub fn is_listed(&self) -> bool {
+        self.is_listed
+    }
+
+    /// Shows the photos that pass the filter now, in the order of now.
+    fn refresh(&mut self) {
+        let photos = self.library.photos();
+        self.index = photos.iter().map(|photo| photo.id).zip(0..).collect();
+        self.summary = Summary::default();
+        for photo in photos {
+            self.summary.kinds.insert(photo.kind);
+            self.summary.rated += usize::from(matches!(photo.xmp.rating, Some(Rating::Stars(1..))));
+            if let Some(Label::Other(name)) = &photo.xmp.label {
+                self.summary.other_labels.insert(name.clone());
+            }
+        }
+        self.held.retain(|id, held| {
+            let photo = self.index.get(id).map(|&index| &photos[index]);
+            // One that was not known yet is no place to keep.
+            held.captured = held.captured.or(photo.and_then(|photo| photo.captured));
+            photo.is_some()
+        });
+        let shown = visible(photos, &self.filter, self.sort, &self.held);
+        if shown != self.selection.visible() {
+            self.selection.set_visible(shown);
+            self.grid.list_changed();
+        }
+        self.hold(&self.selection.ids());
+        if self.selection.focused().is_none() {
+            self.mode = Mode::Grid;
+        }
+        self.is_stale = false;
+        self.sorted_at = Instant::now();
+    }
+
+    /// To be called when the user has changed the filter or the order.
+    pub(crate) fn view_changed(&mut self) {
+        self.held.clear();
+        self.settings.sort = self.sort;
+        self.refresh();
+        self.grid.start_over(self.selection.focused());
+    }
+
+    /// Takes in what other threads have done.
+    fn poll(&mut self, ctx: &egui::Context) {
+        self.tree.poll();
+        let errors = self.library.errors().len();
+        if self.library.poll() {
+            // Errors can still come from the previous folder.
+            self.is_listed |= self.library.errors().len() == errors;
+            self.is_stale = true;
+        }
+        if !self.is_stale {
+            return;
+        }
+        let photos = self.library.photos();
+        let is_other_list = photos.len() != self.index.len()
+            || !photos
+                .iter()
+                .all(|photo| self.index.contains_key(&photo.id));
+        if self.is_settling && !is_other_list {
+            return;
+        }
+        match SORT_INTERVAL.checked_sub(self.sorted_at.elapsed()) {
+            Some(wait) if !is_other_list => ctx.request_repaint_after(wait),
+            _ => self.refresh(),
+        }
+    }
+
+    fn update_quit(&mut self, ctx: &egui::Context) {
+        let pending = (self.pending_saves)(&self.library);
+        let errors = self.library.errors().len();
+        let now = Instant::now();
+        if ctx.input(|input| input.viewport().close_requested()) && self.quit != Quit::Now {
+            self.quit.request(pending, errors, now);
+            if self.quit != Quit::Now {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                // The message has to be seen.
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
+        } else if self.quit.is_open() {
+            self.quit.update(pending, errors, now);
+            if self.quit == Quit::Now {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+        if self.quit.is_open() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+
+    fn note_unsaved(&self) {
+        let is_unsaved = (self.pending_saves)(&self.library) > 0;
+        self.is_unsaved.store(is_unsaved, Ordering::SeqCst);
+    }
+
+    fn notice_focus(&mut self, ctx: &egui::Context) {
+        let is_focused = ctx.input(|input| input.viewport().focused.unwrap_or(true));
+        if is_focused && !self.was_focused {
+            self.library.refocused();
+            self.tree.refresh();
+        }
+        self.was_focused = is_focused;
+    }
+}
+
+/// Deletes the images stored on disk.
+///
+/// TODO: `library.clear_cache()`, once `Library` has it, and a button that calls
+/// this. There is no button before that, because it would do nothing.
+#[expect(dead_code, reason = "waits for `Library::clear_cache`")]
+pub(crate) fn clear_cache(_library: &mut Library) {}
+
+impl eframe::App for CullerApp {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.notice_focus(ctx);
+        self.poll(ctx);
+        self.update_quit(ctx);
+        self.note_unsaved();
+        self.settings_file.save(&self.settings);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        platform::tag_display_p3(frame);
+        self.notice_click(ui.ctx());
+        self.settle(ui.ctx());
+        // A photo that has just taken the place of a deleted one was not
+        // highlighted yet when the key was pressed.
+        let is_replaced = self.selection.focused() != self.seen_focus;
+        if !self.quit.is_open() && !is_replaced {
+            for command in command::pressed(ui.ctx()) {
+                self.run(command);
+            }
+        }
+        self.textures.begin_frame(self.grid.image_pixels());
+        ui::show(ui, self);
+        self.textures.end_frame();
+        self.seen_focus = self.selection.focused();
+        self.note_unsaved();
+    }
+
+    /// Usually everything is saved by now. If not, this waits for it, and the
+    /// next start tells what was lost.
+    fn on_exit(&mut self) {
+        self.settings_file.save(&self.settings);
+        self.settings_file.close();
+        let is_saved = self.library.shutdown();
+        // Also what failed before, unless dismissed: it may have been on screen
+        // for no more than a moment.
+        let errors = self.library.errors();
+        self.unsaved
+            .close((!is_saved || !errors.is_empty()).then_some(errors));
+    }
+
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        theme::GRID.to_normalized_gamma_f32()
+    }
+}
+
+/// What the user knows the app as.
+pub const TITLE: &str = "Ben's Photo Culler";
+
+fn window_options() -> eframe::NativeOptions {
+    let icon = include_bytes!("../assets/icon.png");
+    let icon = eframe::icon_data::from_png_bytes(icon).expect("the icon is a PNG");
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(TITLE)
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([900.0, 600.0])
+            .with_icon(icon),
+        ..Default::default()
+    }
+}
+
+/// Opens the window and returns when it is closed.
+pub fn run(config: Config) -> eframe::Result {
+    platform::name_app(TITLE);
+    eframe::run_native(
+        TITLE,
+        window_options(),
+        Box::new(|cc| {
+            let app = CullerApp::new(&cc.egui_ctx, config);
+            platform::prepare_window(cc, Arc::clone(&app.is_unsaved));
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_has_the_name_of_the_app() {
+        let title = window_options().viewport.title;
+        assert_eq!(title.as_deref(), Some("Ben's Photo Culler"));
+    }
+}
