@@ -1,0 +1,280 @@
+//! Folders of made-up photos, and a stand-in for the window.
+#![allow(dead_code, unused_imports)]
+
+pub use std::collections::HashMap;
+pub use std::fs;
+pub use std::os::unix::fs::PermissionsExt;
+pub use std::path::{Path, PathBuf};
+pub use std::sync::Arc;
+pub use std::time::{Duration, Instant};
+
+pub use crossbeam_channel::{Receiver, unbounded};
+pub use culler_app::library::{ImageState, Library, LibraryConfig, Look, Size};
+pub use culler_core::{Photo, PhotoId};
+pub use culler_image::PixelBuf;
+pub use culler_xmp::{Change, Label, Rating, parse};
+pub use image::codecs::jpeg::JpegEncoder;
+pub use image::{ExtendedColorType, ImageEncoder, Rgb, RgbImage};
+pub use tempfile::TempDir;
+
+/// Far longer than anything here takes, so that a busy machine is no failure.
+pub const LIMIT: Duration = Duration::from_secs(60);
+pub const DECODER: &str = env!("CARGO_BIN_EXE_culler-decoder");
+pub const RED: [u8; 3] = [200, 40, 40];
+pub const BLUE: [u8; 3] = [40, 40, 200];
+pub const CROP: &str = r#"crs:HasCrop="True" crs:CropLeft="0" crs:CropTop="0" crs:CropRight="0.5" crs:CropBottom="1" crs:CropAngle="0""#;
+
+/// A folder of photos and what outlives the app.
+pub struct Fixture {
+    pub folder: TempDir,
+    pub cache: TempDir,
+}
+
+impl Fixture {
+    pub fn new() -> Self {
+        Self {
+            folder: tempfile::tempdir().unwrap(),
+            cache: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    pub fn with(names: &[&str]) -> Self {
+        let fixture = Self::new();
+        for name in names {
+            fixture.photo(name, RED);
+        }
+        fixture
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.folder.path().join(name)
+    }
+
+    pub fn write(&self, name: &str, bytes: impl AsRef<[u8]>) -> PathBuf {
+        let path = self.path(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// A photo of 60 x 40 pixels in one color.
+    pub fn photo(&self, name: &str, color: [u8; 3]) -> PathBuf {
+        let path = self.path(name);
+        RgbImage::from_pixel(60, 40, Rgb(color))
+            .save(&path)
+            .unwrap();
+        path
+    }
+
+    pub fn config(&self) -> LibraryConfig {
+        LibraryConfig {
+            workers: 2,
+            sidecar_retry: Duration::from_millis(200),
+            ..LibraryConfig::new(DECODER.into(), self.cache.path().join("images"))
+        }
+    }
+
+    pub fn open(&self) -> App {
+        self.open_with(self.config())
+    }
+
+    pub fn open_with(&self, config: LibraryConfig) -> App {
+        let mut app = App::new(config);
+        app.library.open(self.folder.path().to_owned(), false);
+        app
+    }
+
+    pub fn cached(&self) -> Vec<PathBuf> {
+        let images = fs::read_dir(self.cache.path().join("images"));
+        let mut images: Vec<_> = images
+            .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
+            .unwrap_or_default();
+        images.sort();
+        images
+    }
+}
+
+/// A decoder that does nothing until its gate is opened.
+pub struct Gate {
+    pub folder: TempDir,
+}
+
+impl Gate {
+    pub fn new() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let script = format!(
+            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.02; done\nexec '{DECODER}'\n",
+            folder.path().join("open").display()
+        );
+        let path = folder.path().join("decoder");
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        Self { folder }
+    }
+
+    pub fn decoder(&self) -> PathBuf {
+        self.folder.path().join("decoder")
+    }
+
+    pub fn open(&self) {
+        fs::write(self.folder.path().join("open"), "").unwrap();
+    }
+}
+
+/// Stands in for the window.
+pub struct App {
+    pub library: Library,
+    pub wakes: Receiver<()>,
+}
+
+impl App {
+    pub fn new(config: LibraryConfig) -> Self {
+        let (sender, wakes) = unbounded();
+        let wake = move || {
+            let _ = sender.send(());
+        };
+        Self {
+            library: Library::new(config, Arc::new(wake)),
+            wakes,
+        }
+    }
+
+    /// Polls until `find` gives something.
+    #[track_caller]
+    pub fn until<T>(&mut self, what: &str, mut find: impl FnMut(&mut Library) -> Option<T>) -> T {
+        let start = Instant::now();
+        loop {
+            self.library.poll();
+            if let Some(found) = find(&mut self.library) {
+                return found;
+            }
+            assert!(start.elapsed() < LIMIT, "waited too long for {what}");
+            // The time limit only matters for conditions outside the library.
+            let _ = self.wakes.recv_timeout(Duration::from_millis(100));
+        }
+    }
+
+    #[track_caller]
+    pub fn listed(&mut self, count: usize) -> Vec<PhotoId> {
+        self.until("the photos", |library| {
+            let photos = library.photos();
+            (photos.len() == count).then(|| photos.iter().map(|photo| photo.id).collect())
+        })
+    }
+
+    /// Waits until everything about every photo is loaded.
+    #[track_caller]
+    pub fn loaded(&mut self, count: usize) -> Vec<PhotoId> {
+        let ids = self.listed(count);
+        self.until("everything", |library| {
+            (library.progress() == (count, count)).then_some(())
+        });
+        ids
+    }
+
+    #[track_caller]
+    pub fn image(&mut self, id: PhotoId, size: Size, look: Look) -> Arc<PixelBuf> {
+        self.until("an image", |library| match library.image(id, size, look) {
+            ImageState::Ready(image) => Some(image),
+            ImageState::Failed(why) => panic!("no image: {why}"),
+            _ => None,
+        })
+    }
+
+    #[track_caller]
+    pub fn grid(&mut self, id: PhotoId) -> Arc<PixelBuf> {
+        self.image(id, Size::Grid, Look::Edited)
+    }
+
+    pub fn photo(&self, id: PhotoId) -> &Photo {
+        let mut photos = self.library.photos().iter();
+        photos.find(|photo| photo.id == id).expect("no such photo")
+    }
+
+    pub fn rating(&self, id: PhotoId) -> Option<Rating> {
+        self.photo(id).xmp.rating
+    }
+
+    #[track_caller]
+    pub fn until_rating(&mut self, id: PhotoId, stars: Option<u8>) {
+        let stars = stars.map(Rating::Stars);
+        self.until("the rating on screen", |library| {
+            let photo = library.photos().iter().find(|photo| photo.id == id)?;
+            (photo.xmp.rating == stars).then_some(())
+        });
+    }
+
+    #[track_caller]
+    pub fn until_on_disk(&mut self, sidecar: &Path, stars: u8) {
+        self.until("the rating on disk", |_| {
+            (rating_in(sidecar) == Some(Rating::Stars(stars))).then_some(())
+        });
+    }
+}
+
+pub fn rating_in(sidecar: &Path) -> Option<Rating> {
+    parse(&fs::read(sidecar).ok()?).ok()?.rating
+}
+
+pub fn rate(stars: u8) -> Change {
+    Change {
+        rating: Some(Rating::Stars(stars)),
+        label: None,
+    }
+}
+
+pub fn sidecar(attributes: &str) -> String {
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+   xmlns:tiff="http://ns.adobe.com/tiff/1.0/"
+   xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"
+   xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {attributes}/>
+ </rdf:RDF>
+</x:xmpmeta>"#
+    )
+}
+
+/// EXIF with an orientation and nothing else.
+pub fn exif(orientation: u8) -> Vec<u8> {
+    let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+    exif.extend([orientation, 0, 0, 0, 0, 0, 0, 0]);
+    exif
+}
+
+pub fn jpeg(image: &RgbImage, exif: Option<Vec<u8>>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = JpegEncoder::new_with_quality(&mut bytes, 95);
+    if let Some(exif) = exif {
+        encoder.set_exif_metadata(exif).unwrap();
+    }
+    encoder
+        .write_image(
+            image,
+            image.width(),
+            image.height(),
+            ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+    bytes
+}
+
+pub fn with_xmp(jpeg: &[u8], xmp: &str) -> Vec<u8> {
+    let name = b"http://ns.adobe.com/xap/1.0/\0";
+    let length = (2 + name.len() + xmp.len()) as u16;
+    let mut bytes = jpeg[..2].to_vec();
+    bytes.extend([0xFF, 0xE1]);
+    bytes.extend(length.to_be_bytes());
+    bytes.extend(name);
+    bytes.extend(xmp.as_bytes());
+    bytes.extend(&jpeg[2..]);
+    bytes
+}
+
+pub fn shape(image: &PixelBuf) -> (u32, u32) {
+    (image.width, image.height)
+}
+
+pub fn is_red(image: &PixelBuf) -> bool {
+    image.rgb[0] > 150 && image.rgb[2] < 100
+}

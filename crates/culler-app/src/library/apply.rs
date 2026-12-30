@@ -1,0 +1,411 @@
+//! How the library takes in finished work, and what it asks for next.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use culler_core::{FileKind, Photo, PhotoId};
+use culler_image::{Metadata, PixelBuf};
+use culler_xmp::{XmpData, merge};
+
+use super::Library;
+use crate::jobs::{Finished, Job, Look, Problem, Recipe, Size, Source, Task};
+use crate::watch::Changes;
+
+/// What `Library` knows about a photo besides [`Photo`].
+pub(super) struct State {
+    source: Arc<Source>,
+    file_revision: u64,
+    pub image_revision: u64,
+    recipe: Arc<Recipe>,
+    /// The sidecar has been loaded, or could not be.
+    pub is_answered: bool,
+    /// Of the current or, until it is read again, the previous file.
+    pub metadata: Option<Arc<Metadata>>,
+    embedded: Option<XmpData>,
+    /// Whether the metadata of the current file has been read, or why not.
+    pub read: Option<Result<(), Problem>>,
+    /// Images of the current revision that could not be made.
+    pub failed: HashMap<(Size, Look), Problem>,
+    /// The thumbnail is in the disk cache, or cannot be made.
+    pub is_filled: bool,
+    /// Some image of the current file could be made.
+    is_shown: bool,
+    /// The warning of the folder scan.
+    scan_warning: Option<String>,
+}
+
+impl State {
+    /// Whether it is known how the image has to look.
+    fn is_ready(&self, kind: FileKind, has_edits: bool) -> bool {
+        let extension = self.source.path.extension();
+        let is_dng = extension.is_some_and(|e| e.eq_ignore_ascii_case("dng"));
+        let can_embed_edits = kind != FileKind::Raw || is_dng;
+        self.is_answered && (has_edits || !can_embed_edits || self.read.is_some())
+    }
+
+    /// The same image serves both looks if there is nothing to develop.
+    pub(super) fn look(&self, look: Look) -> Look {
+        match self.recipe.params {
+            Some(_) => look,
+            None => Look::Original,
+        }
+    }
+
+    /// Forgets failures that were not the photo's fault.
+    fn retry(&mut self) {
+        let is_own = |problem: &Problem| matches!(problem, Problem::Photo(_));
+        self.read.take_if(|r| r.as_ref().is_err_and(|p| !is_own(p)));
+        if self.failed.values().any(|problem| !is_own(problem)) {
+            self.failed.retain(|_, problem| is_own(problem));
+            self.is_filled = false;
+        }
+    }
+}
+
+impl Library {
+    /// Applies what still matters while shutting down. False if a change was
+    /// given up.
+    pub(super) fn apply_last(&mut self, finished: Finished) -> bool {
+        let before = self.errors.len();
+        if matches!(finished, Finished::Sidecar(_) | Finished::RetrySidecar(_)) {
+            self.apply(finished);
+        }
+        self.errors.len() == before
+    }
+
+    pub(super) fn apply(&mut self, finished: Finished) -> bool {
+        match finished {
+            Finished::Metadata { job, result } => self.apply_metadata(&job, result),
+            Finished::Image {
+                job,
+                result,
+                decoded,
+            } => self.apply_image(&job, result, decoded),
+            Finished::Folder { opened, found } => {
+                if opened != self.opened {
+                    return false;
+                }
+                match found {
+                    Ok(changes) => self.apply_changes(changes),
+                    Err(problem) => self.folder_fault = Some(problem),
+                }
+                true
+            }
+            Finished::Sidecar(event) => {
+                self.ratings.handle(event);
+                self.apply_sidecar_news()
+            }
+            Finished::RetrySidecar(primary) => {
+                self.ratings.retry(&primary);
+                false
+            }
+        }
+    }
+
+    fn apply_sidecar_news(&mut self) -> bool {
+        let news = self.ratings.take_news();
+        let has_changed = !news.changed.is_empty() || !news.errors.is_empty();
+        self.errors.extend(news.errors);
+        for primary in news.refused {
+            if let Some(&id) = self.ids.get(&primary) {
+                self.undo.forget(id);
+            }
+        }
+        for primary in news.changed {
+            if let Some(&id) = self.ids.get(&primary) {
+                self.refresh(id);
+                self.fill(id);
+            }
+        }
+        has_changed
+    }
+
+    fn apply_metadata(
+        &mut self,
+        job: &Job,
+        result: Result<(Arc<Metadata>, Option<XmpData>), Problem>,
+    ) -> bool {
+        self.tools.queue.received(job);
+        let current = self.states.get_mut(&job.photo);
+        let Some(state) = current.filter(|state| state.file_revision == job.revision) else {
+            return false;
+        };
+        match result {
+            // The folder watch has not noticed yet, or the folder is back. It
+            // does not count, so it is asked for again.
+            Err(Problem::Away) if self.folder_fault.is_none() => return false,
+            Ok((metadata, embedded)) => {
+                self.photos[self.index[&job.photo]].captured = metadata.captured;
+                state.metadata = Some(metadata);
+                state.embedded = embedded;
+                state.read = Some(Ok(()));
+                self.decoder_works();
+            }
+            Err(problem) => {
+                if let Problem::Decoder(reason) = &problem {
+                    self.decoder_fault = Some(reason.clone());
+                } else if matches!(problem, Problem::Photo(_)) {
+                    state.metadata = None;
+                    state.embedded = None;
+                }
+                state.read = Some(Err(problem));
+            }
+        }
+        self.refresh(job.photo);
+        self.fill(job.photo);
+        true
+    }
+
+    fn apply_image(
+        &mut self,
+        job: &Job,
+        result: Result<Option<Arc<PixelBuf>>, Problem>,
+        decoded: bool,
+    ) -> bool {
+        self.tools.queue.received(job);
+        let Task::Image(size, look) = job.task else {
+            return false;
+        };
+        let current = self.states.get_mut(&job.photo);
+        let Some(state) = current.filter(|state| state.image_revision == job.revision) else {
+            return false;
+        };
+        if result == Err(Problem::Away) && self.folder_fault.is_none() {
+            // As for metadata.
+            return false;
+        }
+        let photo = &mut self.photos[self.index[&job.photo]];
+        state.is_filled |= job.fill;
+        match result {
+            Ok(image) => {
+                state.is_shown = true;
+                photo.problem = None;
+                if let Some(image) = image {
+                    self.memory
+                        .insert((job.photo, size, look), image, job.revision);
+                }
+                if decoded {
+                    self.decoder_works();
+                }
+            }
+            Err(problem) => {
+                match &problem {
+                    // A photo with a thumbnail can be shown after all.
+                    Problem::Photo(reason) if !state.is_shown && size != Size::Full => {
+                        photo.problem = Some(reason.clone());
+                    }
+                    Problem::Decoder(reason) => self.decoder_fault = Some(reason.clone()),
+                    _ => {}
+                }
+                state.failed.insert((size, look), problem);
+            }
+        }
+        true
+    }
+
+    fn decoder_works(&mut self) {
+        if self.decoder_fault.take().is_some() {
+            self.retry_failed();
+        }
+    }
+
+    /// Tries again what failed for a reason that was not the photo's.
+    pub(super) fn retry_failed(&mut self) {
+        let ids: Vec<_> = self.photos.iter().map(|photo| photo.id).collect();
+        for id in ids {
+            if let Some(state) = self.states.get_mut(&id) {
+                state.retry();
+            }
+            self.fill(id);
+        }
+    }
+
+    fn apply_changes(&mut self, changes: Changes) {
+        self.folder_fault = None;
+        if !changes.removed.is_empty() {
+            let removed: HashSet<_> = changes.removed.iter().collect();
+            self.photos.retain(|p| !removed.contains(&p.primary));
+            let ids: HashSet<_> = removed.iter().filter_map(|p| self.ids.get(*p)).collect();
+            for id in &ids {
+                self.states.remove(id);
+                self.tools.queue.forget(**id);
+            }
+            self.memory.retain(|(id, ..)| !ids.contains(&id));
+            for primary in &changes.removed {
+                self.ratings.unlist(primary);
+            }
+        }
+        let mut refreshed: Vec<PhotoId> = Vec::new();
+        let is_reordered = !changes.added.is_empty() || !changes.removed.is_empty();
+        for mut photo in changes.added {
+            let next_id = &mut self.next_id;
+            photo.id = *self.ids.entry(photo.primary.clone()).or_insert_with(|| {
+                *next_id += 1;
+                PhotoId(*next_id - 1)
+            });
+            let revision = self.new_revision();
+            let state = State {
+                source: self.source(&photo),
+                file_revision: revision,
+                image_revision: revision,
+                recipe: Arc::default(),
+                is_answered: false,
+                metadata: None,
+                embedded: None,
+                read: None,
+                failed: HashMap::new(),
+                is_filled: false,
+                is_shown: false,
+                scan_warning: photo.sidecar_problem.take(),
+            };
+            self.states.insert(photo.id, state);
+            self.ratings.list(photo.id, &photo);
+            refreshed.push(photo.id);
+            self.photos.push(photo);
+        }
+        if is_reordered {
+            self.photos.sort_by(|a, b| a.primary.cmp(&b.primary));
+            let ids = self.photos.iter().map(|photo| photo.id);
+            self.index = ids.zip(0..).collect();
+        }
+        for photo in changes.changed {
+            if let Some(&id) = self.ids.get(&photo.primary) {
+                self.update(id, photo);
+                refreshed.push(id);
+            }
+        }
+        for primary in &changes.touched {
+            self.ratings.reload(primary);
+        }
+        for id in refreshed {
+            self.refresh(id);
+            self.fill(id);
+        }
+        if changes.returned {
+            self.retry_failed();
+        }
+    }
+
+    /// Applies what a scan found about a photo that is already listed.
+    fn update(&mut self, id: PhotoId, found: Photo) {
+        let source = self.source(&found);
+        let revision = self.new_revision();
+        let (Some(&index), Some(state)) = (self.index.get(&id), self.states.get_mut(&id)) else {
+            return;
+        };
+        self.ratings.list(id, &found);
+        state.scan_warning = found.sidecar_problem;
+        let photo = &mut self.photos[index];
+        photo.paired = found.paired;
+        if source != state.source || found.problem.is_some() {
+            photo.size = found.size;
+            photo.modified = found.modified;
+            photo.problem = found.problem;
+            state.source = source;
+            state.file_revision = revision;
+            state.image_revision = revision;
+            state.read = None;
+            state.failed.clear();
+            state.is_filled = false;
+            state.is_shown = false;
+        }
+    }
+
+    fn source(&self, photo: &Photo) -> Arc<Source> {
+        Arc::new(Source {
+            path: photo.primary.clone(),
+            root: Arc::clone(&self.root),
+            size: photo.size,
+            modified: photo.modified,
+        })
+    }
+
+    fn new_revision(&mut self) -> u64 {
+        self.last_revision += 1;
+        self.last_revision
+    }
+
+    /// Updates what follows from the sidecar and the embedded XMP.
+    pub(super) fn refresh(&mut self, id: PhotoId) {
+        let revision = self.new_revision();
+        let (Some(&index), Some(state)) = (self.index.get(&id), self.states.get_mut(&id)) else {
+            return;
+        };
+        let photo = &mut self.photos[index];
+        let Some(track) = self.ratings.get(&photo.primary) else {
+            return;
+        };
+        photo.xmp = merge(Some(track.shown.clone()), state.embedded.clone());
+        photo.sidecar.exists = track.exists;
+        photo.sidecar.path.clone_from(&track.path);
+        state.is_answered = track.is_answered;
+        let warning = track.problem.as_ref().or(state.scan_warning.as_ref());
+        photo.sidecar_problem = warning.cloned();
+
+        let orientation = track.shown.orientation;
+        if orientation != state.recipe.orientation || photo.xmp.develop != state.recipe.develop {
+            state.recipe = Arc::new(Recipe::new(orientation, photo.xmp.develop.clone()));
+            state.image_revision = revision;
+            state.failed.clear();
+            state.is_filled = false;
+        }
+    }
+
+    /// Queues what every photo needs, whether it is on screen or not: the
+    /// metadata, and the thumbnail in the disk cache.
+    fn fill(&mut self, id: PhotoId) {
+        let (Some(&index), Some(state)) = (self.index.get(&id), self.states.get(&id)) else {
+            return;
+        };
+        let look = state.look(Look::Edited);
+        let is_filled = state.is_filled;
+        if state.read.is_none() {
+            self.request(id, index, Task::Metadata, false);
+        }
+        if !is_filled {
+            self.request(id, index, Task::Image(Size::Grid, look), false);
+        }
+    }
+
+    /// Queues a job. An image that is not ready to be made gets its sidecar or
+    /// metadata sooner instead, if somebody waits for it.
+    pub(super) fn request(&mut self, id: PhotoId, index: usize, task: Task, is_wanted: bool) {
+        let (photo, state) = (&self.photos[index], &self.states[&id]);
+        let mut task = task;
+        if let Task::Image(..) = task {
+            let track = self.ratings.get(&photo.primary);
+            let has_edits = track.is_some_and(|track| track.shown.develop.is_some());
+            if !state.is_ready(photo.kind, has_edits) {
+                if !is_wanted {
+                    return;
+                }
+                self.ratings.hurry(&photo.primary);
+                if state.read.is_some() {
+                    return;
+                }
+                task = Task::Metadata;
+            }
+        }
+        let job = Job {
+            photo: id,
+            task,
+            revision: match task {
+                Task::Metadata => state.file_revision,
+                Task::Image(..) => state.image_revision,
+            },
+            fill: match task {
+                Task::Metadata => true,
+                Task::Image(size, look) => size == Size::Grid && look == state.look(Look::Edited),
+            },
+            source: Arc::clone(&state.source),
+            recipe: Arc::clone(&state.recipe),
+            dimensions: state
+                .metadata
+                .as_ref()
+                .filter(|_| state.read == Some(Ok(())))
+                .map(|metadata| metadata.dimensions)
+                .filter(|&(width, height)| width > 0 && height > 0),
+        };
+        self.tools.queue.put(job, is_wanted);
+    }
+}

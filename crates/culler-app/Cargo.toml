@@ -7,10 +7,14 @@ publish.workspace = true
 default-run = "culler-app"
 
 [dependencies]
+blake3.workspace = true
 chrono.workspace = true
 crossbeam-channel.workspace = true
 culler-core = { path = "../culler-core" }
+culler-develop = { path = "../culler-develop" }
 culler-image.workspace = true
 culler-xmp = { path = "../culler-xmp" }
+image = { workspace = true, features = ["jpeg"] }
+notify.workspace = true
 tempfile.workspace = true
 xattr.workspace = true

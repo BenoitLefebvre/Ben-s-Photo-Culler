@@ -1,0 +1,226 @@
+//! The work itself: reading metadata and turning photos into images. Runs on
+//! the worker threads.
+
+use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+
+use culler_develop::{Geometry, WhitePoint, apply_geometry, develop_preview, output_size};
+use culler_image::{Decoded, DecoderPool, ImageError, Metadata, PixelBuf, Want};
+use culler_xmp::XmpData;
+
+use super::{Finished, Job, Look, Outbox, Problem, Queue, Recipe, Size, Source, Task};
+use crate::cache::{self, Cache};
+
+/// What the workers share.
+pub(crate) struct Tools {
+    pub queue: Queue,
+    pub decoder: DecoderPool,
+    pub cache: Cache,
+    pub outbox: Arc<Outbox>,
+}
+
+/// Does jobs until the queue is closed.
+pub(crate) fn work(tools: &Tools) {
+    while let Some(job) = tools.queue.next() {
+        let finished = match job.task {
+            Task::Metadata => Finished::Metadata {
+                result: guarded(|| tools.metadata(&job.source)),
+                job,
+            },
+            Task::Image(size, look) => {
+                let mut decoded = false;
+                let image = guarded(|| tools.image(&job, size, look, &mut decoded));
+                let is_wanted = tools.queue.is_wanted(&job);
+                Finished::Image {
+                    result: image.map(|image| is_wanted.then(|| Arc::new(image))),
+                    job,
+                    decoded,
+                }
+            }
+        };
+        tools.outbox.send(finished);
+    }
+}
+
+/// Turns a panic into a problem of this one photo. Without this, a mistake in
+/// this app would cost it a worker.
+fn guarded<T>(work: impl FnOnce() -> Result<T, Problem>) -> Result<T, Problem> {
+    catch_unwind(AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(Problem::Photo("this app made an internal error".into())))
+}
+
+impl Tools {
+    fn metadata(&self, source: &Source) -> Result<(Arc<Metadata>, Option<XmpData>), Problem> {
+        let metadata = self.decoder.metadata(&source.path);
+        let metadata = metadata.map_err(|error| problem(source, &error))?;
+        // Damaged XMP inside a photo is like none: there is nothing to save to
+        // it, so nothing to warn about.
+        let embedded = metadata.embedded_xmp.as_deref();
+        let embedded = embedded.and_then(|xmp| culler_xmp::parse(xmp).ok());
+        Ok((Arc::new(metadata), embedded))
+    }
+
+    fn image(
+        &self,
+        job: &Job,
+        size: Size,
+        look: Look,
+        used_decoder: &mut bool,
+    ) -> Result<PixelBuf, Problem> {
+        let source = &job.source;
+        let key = (size != Size::Full).then(|| cache::key(source, &job.recipe, size, look));
+        if let Some(image) = key.and_then(|key| self.cache.load(&key)) {
+            return Ok(image);
+        }
+        let decoded = self.decode(job, size);
+        let decoded = decoded.map_err(|error| problem(source, &error))?;
+        *used_decoder = true;
+        let mut image = apply_geometry(
+            &decoded.pixels,
+            &geometry(&job.recipe, decoded.orientation),
+            size.max_edge(),
+        );
+        if look == Look::Edited
+            && let Some(params) = &job.recipe.params
+        {
+            image = develop_preview(&image, params, as_shot(&decoded));
+        }
+        // A file that changed meanwhile is not the one the key names. The
+        // folder watch reports it, and then it is decoded again.
+        if let Some(key) = key
+            && is_current(source)
+        {
+            // Without a place to store it, it is only decoded more often.
+            let _ = self.cache.store(&key, &image);
+        }
+        Ok(image)
+    }
+
+    /// Decodes the photo large enough for an image of this `size`.
+    fn decode(&self, job: &Job, size: Size) -> Result<Decoded, ImageError> {
+        let path = &job.source.path;
+        let Some(edge) = size.max_edge() else {
+            return self.decoder.image(path, Want::Full);
+        };
+        // The angle of a crop makes its size depend on the shape of the photo,
+        // which is guessed if it is not known yet.
+        let dimensions = job.dimensions.unwrap_or((3, 2));
+        let asked = source_edge(dimensions, &job.recipe, edge);
+        let decoded = self
+            .decoder
+            .image(path, Want::Preview { min_edge: asked })?;
+        let needed = source_edge(decoded.full_size, &job.recipe, edge);
+        let has = decoded.pixels.width.max(decoded.pixels.height);
+        if has < needed && asked < needed {
+            return self.decoder.image(path, Want::Preview { min_edge: needed });
+        }
+        Ok(decoded)
+    }
+}
+
+fn geometry(recipe: &Recipe, orientation: u8) -> Geometry {
+    Geometry {
+        orientation: recipe.orientation.unwrap_or(orientation),
+        crop: recipe.develop.as_ref().and_then(|develop| develop.crop),
+    }
+}
+
+/// How long the longer side of a photo of these proportions must be so that
+/// its crop has a side of `edge`.
+fn source_edge((width, height): (u32, u32), recipe: &Recipe, edge: u32) -> u32 {
+    /// Large, so that rounding to pixels does not matter.
+    const LONG: u64 = 900_000;
+    let long = u64::from(width.max(height)).max(1);
+    let scaled = |length: u32| (u64::from(length) * LONG / long) as u32;
+    let cropped = output_size((scaled(width), scaled(height)), &geometry(recipe, 1));
+    let cropped = u64::from(cropped.0.max(cropped.1));
+    if cropped == 0 {
+        return edge;
+    }
+    let needed = (u64::from(edge) * LONG).div_ceil(cropped);
+    u32::try_from(needed).unwrap_or(u32::MAX).max(edge)
+}
+
+fn as_shot(decoded: &Decoded) -> Option<WhitePoint> {
+    decoded.as_shot_kelvin.map(|kelvin| WhitePoint {
+        kelvin,
+        tint: decoded.as_shot_tint,
+    })
+}
+
+fn is_current(source: &Source) -> bool {
+    fs::metadata(&source.path).is_ok_and(|now| {
+        now.len() == source.size && now.modified().is_ok_and(|time| time == source.modified)
+    })
+}
+
+fn problem(source: &Source, error: &ImageError) -> Problem {
+    match error {
+        ImageError::Decoder(_) => Problem::Decoder(error.to_string()),
+        _ if !source.root.is_dir() => Problem::Away,
+        _ => Problem::Photo(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use culler_xmp::{Crop, Develop};
+
+    use super::*;
+
+    fn cropped(left: f32, top: f32, right: f32, bottom: f32, angle: f32) -> Recipe {
+        let crop = Crop {
+            left,
+            top,
+            right,
+            bottom,
+            angle,
+        };
+        let develop = Develop {
+            crop: Some(crop),
+            ..Develop::default()
+        };
+        Recipe::new(None, Some(develop))
+    }
+
+    #[test]
+    fn a_smaller_crop_needs_a_larger_photo() {
+        let photo = (6000, 4000);
+        assert_eq!(source_edge(photo, &Recipe::default(), 512), 512);
+        let half = cropped(0.25, 0.25, 0.75, 0.75, 0.0);
+        assert_eq!(source_edge(photo, &half, 512), 1024);
+        // Here the height, which is two thirds of the width, counts.
+        let tall = cropped(0.0, 0.0, 0.1, 1.0, 0.0);
+        assert_eq!(source_edge(photo, &tall, 512), 768);
+        assert_eq!(source_edge((4000, 6000), &tall, 512), 512);
+        // Turned crops, against the size that they really get.
+        let turned = cropped(0.3, 0.2, 0.6, 0.5, 12.0);
+        let needed = source_edge(photo, &turned, 512);
+        let edge = |long: u32| {
+            let size = output_size((long, long * 2 / 3), &geometry(&turned, 1));
+            size.0.max(size.1)
+        };
+        assert!((511..=513).contains(&edge(needed)), "{}", edge(needed));
+        assert_eq!(source_edge((0, 0), &half, 512), 512);
+    }
+
+    #[test]
+    fn the_white_point_is_the_cameras() {
+        let mut decoded = Decoded {
+            pixels: PixelBuf::default(),
+            full_size: (0, 0),
+            orientation: 1,
+            as_shot_kelvin: Some(5200.0),
+            as_shot_tint: Some(7.0),
+            from_preview: true,
+        };
+        let expected = WhitePoint {
+            kelvin: 5200.0,
+            tint: Some(7.0),
+        };
+        assert_eq!(as_shot(&decoded), Some(expected));
+        decoded.as_shot_kelvin = None;
+        assert_eq!(as_shot(&decoded), None);
+    }
+}
