@@ -2,15 +2,34 @@
 
 #include <libraw.h>
 
+#include <algorithm>
 #include <cstring>
+#include <ctime>
 #include <memory>
 #include <new>
 
 static_assert(SHIM_MAX_THUMBS == LIBRAW_THUMBNAIL_MAXCOUNT, "thumbnail list size changed");
 
-struct shim_raw {
+namespace {
+
+struct Reader : LibRaw {
+  // The photo's frame as the file gives it. LibRaw later moves an edge that
+  // does not fall on a whole color pattern, making the frame smaller.
+  libraw_raw_inset_crop_t stored_frame{};
+
   // Without the flag, LibRaw prints the path of every damaged file.
-  LibRaw lib{LIBRAW_OPTIONS_NO_DATAERR_CALLBACK};
+  Reader() : LibRaw(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK) {
+    callbacks.post_identify_cb = [](void *self) {
+      auto *reader = static_cast<Reader *>(static_cast<LibRaw *>(self));
+      reader->stored_frame = reader->imgdata.sizes.raw_inset_crops[0];
+    };
+  }
+};
+
+} // namespace
+
+struct shim_raw {
+  Reader lib;
   bool unpacked = false;
 };
 
@@ -31,7 +50,41 @@ template <size_t N> void copy_text(char (&dst)[N], const char *src) {
   dst[N - 1] = '\0';
 }
 
-void fill_info(const libraw_data_t &data, shim_info &info) {
+// LibRaw read the camera's clock in this computer's time zone; undo that.
+int64_t camera_clock(time_t timestamp) {
+  tm local;
+  if (timestamp <= 0 || !localtime_r(&timestamp, &local))
+    return 0;
+  return timegm(&local);
+}
+
+void fill_frame(const Reader &lib, shim_info &info) {
+  const auto &sizes = lib.imgdata.sizes;
+  auto frame = sizes.raw_inset_crops[0];
+  const auto &stored = lib.stored_frame;
+  if (stored.cwidth && stored.cheight && stored.cleft <= frame.cleft &&
+      stored.ctop <= frame.ctop &&
+      stored.cleft + stored.cwidth == frame.cleft + frame.cwidth &&
+      stored.ctop + stored.cheight == frame.ctop + frame.cheight)
+    frame = stored; // only rounded, see Reader
+
+  info.frame_width = info.width;
+  info.frame_height = info.height;
+  // The frame is measured on the whole sensor, the image starts at the margins.
+  const int left = std::max(frame.cleft - sizes.left_margin, 0);
+  const int top = std::max(frame.ctop - sizes.top_margin, 0);
+  const int right = std::min<int>(frame.cleft + frame.cwidth - sizes.left_margin, info.width);
+  const int bottom = std::min<int>(frame.ctop + frame.cheight - sizes.top_margin, info.height);
+  if (!frame.cwidth || !frame.cheight || right <= left || bottom <= top)
+    return;
+  info.frame_left = left;
+  info.frame_top = top;
+  info.frame_width = right - left;
+  info.frame_height = bottom - top;
+}
+
+void fill_info(const Reader &lib, shim_info &info) {
+  const libraw_data_t &data = lib.imgdata;
   info = {};
   info.width = data.sizes.width;
   info.height = data.sizes.height;
@@ -52,9 +105,15 @@ void fill_info(const libraw_data_t &data, shim_info &info) {
   info.shutter = data.other.shutter;
   info.aperture = data.other.aperture;
   info.focal = data.other.focal_len;
-  info.captured_unix = data.other.timestamp;
+  info.captured_unix = camera_clock(data.other.timestamp);
   for (int i = 0; i < 4; i++)
     info.as_shot_mul[i] = data.color.cam_mul[i];
+  if (data.idata.colors == 3)
+    for (int i = 0; i < 3; i++)
+      for (int j = 0; j < 3; j++)
+        info.cam_xyz[i][j] = data.color.cam_xyz[i][j];
+  info.adobe_rgb = data.makernotes.common.ColorSpace == LIBRAW_COLORSPACE_AdobeRGB;
+  fill_frame(lib, info);
 }
 
 } // namespace
@@ -64,7 +123,7 @@ int shim_open(const char *path, shim_raw **out, shim_info *info) {
     auto raw = std::make_unique<shim_raw>();
     if (int err = raw->lib.open_file(path))
       return err;
-    fill_info(raw->lib.imgdata, *info);
+    fill_info(raw->lib, *info);
     *out = raw.release();
     return 0;
   });
@@ -73,6 +132,15 @@ int shim_open(const char *path, shim_raw **out, shim_info *info) {
 void shim_close(shim_raw *raw) {
   guarded([&] {
     delete raw;
+    return 0;
+  });
+}
+
+int shim_xmp(shim_raw *raw, const uint8_t **data, size_t *len) {
+  return guarded([&] {
+    const auto &idata = raw->lib.imgdata.idata;
+    *data = reinterpret_cast<const uint8_t *>(idata.xmpdata);
+    *len = idata.xmpdata ? idata.xmplen : 0;
     return 0;
   });
 }
@@ -159,6 +227,12 @@ size_t shim_layout(size_t *out) {
       offsetof(shim_info, focal),
       offsetof(shim_info, captured_unix),
       offsetof(shim_info, as_shot_mul),
+      offsetof(shim_info, cam_xyz),
+      offsetof(shim_info, adobe_rgb),
+      offsetof(shim_info, frame_left),
+      offsetof(shim_info, frame_top),
+      offsetof(shim_info, frame_width),
+      offsetof(shim_info, frame_height),
   };
   memcpy(out, values, sizeof(values));
   return sizeof(values) / sizeof(values[0]);

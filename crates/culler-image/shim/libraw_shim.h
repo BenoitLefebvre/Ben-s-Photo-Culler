@@ -35,13 +35,24 @@ typedef struct {
   float shutter;
   float aperture;
   float focal;
-  int64_t captured_unix;
+  int64_t captured_unix; // the camera's clock reading, as if it were UTC
   float as_shot_mul[4];
+  float cam_xyz[3][3]; // XYZ to the sensor's colors; zeros if unknown
+  int32_t adobe_rgb;   // previews are in Adobe RGB
+  // The part of the image that the camera calls the photo, within `width` and
+  // `height`. The whole image if the file does not say.
+  uint32_t frame_left;
+  uint32_t frame_top;
+  uint32_t frame_width;
+  uint32_t frame_height;
 } shim_info;
 
 // On success *out owns the open file and must be given to shim_close.
 int shim_open(const char *path, shim_raw **out, shim_info *info);
 void shim_close(shim_raw *raw);
+
+// The XMP packet stored in the file, owned by `raw`. *len is 0 if there is none.
+int shim_xmp(shim_raw *raw, const uint8_t **data, size_t *len);
 
 // On success *data points to JPEG bytes owned by `raw`, valid until its next call.
 int shim_thumb_jpeg(shim_raw *raw, int index, const uint8_t **data, size_t *len);

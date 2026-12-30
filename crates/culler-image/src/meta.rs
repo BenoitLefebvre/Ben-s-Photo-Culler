@@ -1,0 +1,256 @@
+//! What a photo says about itself: EXIF, camera details and embedded XMP.
+//! Runs in the helper process.
+
+use crate::decode::{self, Kind, jpeg_header, raster_decoder};
+use crate::psd::Psd;
+use crate::{ImageError, Metadata, RawInfo, heif};
+use image::ImageDecoder;
+use nom_exif::{EntryValue, Exif, ExifTag, IfdIndex, IfdKind, MediaParser, MediaSource};
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+
+/// Longer values are data for programs, not text for people.
+const MAX_TAG_LEN: usize = 300;
+/// Far more than any real packet.
+const MAX_XMP_LEN: usize = 16 << 20;
+
+pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
+    let kind = decode::identify(path)?;
+    let exif = read_exif(path, &kind);
+    let mut metadata = exif.as_ref().map(from_exif).unwrap_or_default();
+    let xmp;
+    (metadata.dimensions, xmp) = match kind {
+        Kind::Jpeg => {
+            let (decoder, size) = jpeg_header(BufReader::new(File::open(path)?))?;
+            (size, decoder.xmp().cloned())
+        }
+        Kind::Heif => {
+            let found = heif::describe(&std::fs::read(path)?)?;
+            let (width, height) = found.size;
+            // The size is that of the upright image.
+            let is_turned = exif.as_ref().is_some_and(|e| orientation(e) >= 5);
+            let size = if is_turned {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            (size, found.xmp)
+        }
+        Kind::Psd => {
+            let bytes = std::fs::read(path)?;
+            let psd = Psd::parse(&bytes)?;
+            ((psd.width, psd.height), psd.xmp.map(<[u8]>::to_vec))
+        }
+        Kind::Raster(format) => {
+            let mut decoder = raster_decoder(path, format)?;
+            (decoder.dimensions(), decoder.xmp_metadata().ok().flatten())
+        }
+        Kind::Raw(mut raw) => {
+            add_raw_info(&mut metadata, raw.info());
+            (
+                (raw.info().frame.width, raw.info().frame.height),
+                raw.xmp()?,
+            )
+        }
+    };
+    metadata.embedded_xmp = xmp
+        .map(trim_xmp)
+        .filter(|x| !x.is_empty() && x.len() <= MAX_XMP_LEN);
+    Ok(metadata)
+}
+
+/// Cameras pad the packet with zeros.
+fn trim_xmp(mut xmp: Vec<u8>) -> Vec<u8> {
+    let end = xmp.iter().rposition(|&b| b != 0).map_or(0, |at| at + 1);
+    xmp.truncate(end);
+    xmp
+}
+
+/// The EXIF in a file, if it has any that can be read.
+pub(crate) fn read_exif(path: &Path, kind: &Kind) -> Option<Exif> {
+    /// The parser wants more bytes at once than the smallest files have,
+    /// unless it gets the whole file.
+    const SMALL_FILE: u64 = 1 << 20;
+
+    let mut parser = MediaParser::new();
+    let read = || std::fs::read(path).ok();
+    let bytes = match kind {
+        Kind::Psd => Some(Psd::parse(&read()?).ok()?.exif?.to_vec()),
+        Kind::Heif => Some(heif::describe(&read()?).ok()?.exif?),
+        _ if std::fs::metadata(path).ok()?.len() < SMALL_FILE => Some(read()?),
+        _ => None,
+    };
+    let iter = match bytes {
+        Some(bytes) => parser.parse_exif(MediaSource::from_memory(bytes).ok()?),
+        None => parser.parse_exif(MediaSource::open(path).ok()?),
+    };
+    Some(iter.ok()?.into())
+}
+
+/// EXIF orientation, 1 to 8. 1 if missing or nonsense.
+pub(crate) fn orientation(exif: &Exif) -> u8 {
+    exif.get(ExifTag::Orientation)
+        .and_then(|v| v.try_as_integer())
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|v| (1..=8).contains(v))
+        .unwrap_or(1)
+}
+
+/// How cameras mark Adobe RGB files, which often have no color profile.
+pub(crate) fn is_adobe_rgb(exif: &Exif) -> bool {
+    exif.get_by_code_in(IfdIndex::MAIN, IfdKind::Interop, 1)
+        .and_then(|v| v.as_str())
+        .is_some_and(|v| v.starts_with("R03"))
+}
+
+fn from_exif(exif: &Exif) -> Metadata {
+    let number = |tag| exif.get(tag).and_then(|v| v.try_as_float());
+    let float = |tag| number(tag).map(|v| v as f32);
+    let positive = |tag| float(tag).filter(|&v| v > 0.0);
+    let text = |tag| {
+        exif.get(tag)
+            .and_then(|v| v.as_str())
+            .map(clean)
+            .unwrap_or_default()
+    };
+    // The time zone is left out on purpose, see `Metadata::captured`.
+    let captured = [ExifTag::DateTimeOriginal, ExifTag::CreateDate]
+        .into_iter()
+        .find_map(|tag| exif.get(tag)?.as_datetime())
+        .map(|time| time.into_naive().and_utc().timestamp());
+    let gps = exif
+        .gps_info()
+        .and_then(|gps| Some((gps.latitude_decimal()?, gps.longitude_decimal()?)));
+    let white_balance = match number(ExifTag::WhiteBalanceMode) {
+        Some(0.0) => Some("Auto".to_owned()),
+        Some(1.0) => Some("Manual".to_owned()),
+        _ => None,
+    };
+    let mut tags: Vec<_> = exif
+        .entries()
+        .filter(|entry| entry.ifd() == IfdIndex::MAIN)
+        .filter_map(|entry| {
+            let name = entry.tag().tag()?.to_string();
+            let value = clean(&value_text(entry.value()));
+            (!value.is_empty() && value.len() <= MAX_TAG_LEN).then_some((name, value))
+        })
+        .collect();
+    tags.sort();
+    Metadata {
+        captured,
+        camera: camera_name(&text(ExifTag::Make), &text(ExifTag::Model)),
+        lens: text(ExifTag::LensModel),
+        iso: positive(ExifTag::ISOSpeedRatings),
+        shutter: positive(ExifTag::ExposureTime),
+        aperture: positive(ExifTag::FNumber),
+        focal: positive(ExifTag::FocalLength),
+        exposure_bias: float(ExifTag::ExposureBiasValue),
+        // The lowest bit says whether it fired.
+        flash: number(ExifTag::Flash).map(|v| v as u32 & 1 == 1),
+        white_balance,
+        gps,
+        dimensions: (0, 0),
+        tags,
+        embedded_xmp: None,
+    }
+}
+
+/// A tag's value for people to read.
+fn value_text(value: &EntryValue) -> String {
+    fn join<T>(values: &[T], text: impl Fn(&T) -> String) -> String {
+        values.iter().map(text).collect::<Vec<_>>().join(", ")
+    }
+    fn fraction(top: f64, bottom: f64) -> String {
+        if bottom == 0.0 {
+            "unknown".to_owned()
+        } else if top == 1.0 && bottom > 1.0 {
+            format!("1/{bottom}") // exposure times
+        } else {
+            let rounded = (top / bottom * 10_000.0).round() / 10_000.0;
+            rounded.to_string()
+        }
+    }
+    let unsigned = |v: &nom_exif::URational| fraction(v.numerator().into(), v.denominator().into());
+    let signed = |v: &nom_exif::IRational| fraction(v.numerator().into(), v.denominator().into());
+    match value {
+        EntryValue::URational(v) => unsigned(v),
+        EntryValue::IRational(v) => signed(v),
+        EntryValue::URationalArray(v) => join(v, unsigned),
+        EntryValue::IRationalArray(v) => join(v, signed),
+        EntryValue::U8Array(v) => join(v, u8::to_string),
+        EntryValue::U16Array(v) => join(v, u16::to_string),
+        EntryValue::U32Array(v) => join(v, u32::to_string),
+        EntryValue::Undefined(_) => value.to_string().trim_matches('"').to_owned(),
+        _ => value.to_string(),
+    }
+}
+
+/// Fills gaps with what LibRaw found, which covers formats whose EXIF could
+/// not be read.
+fn add_raw_info(metadata: &mut Metadata, info: &RawInfo) {
+    let positive = |v: f32| (v > 0.0).then_some(v);
+    metadata.captured = metadata
+        .captured
+        .or((info.captured_unix != 0).then_some(info.captured_unix));
+    // LibRaw spells makers the usual way: Fujifilm, not FUJIFILM.
+    metadata.camera = camera_name(&info.make, &info.model);
+    if metadata.lens.is_empty() {
+        metadata.lens.clone_from(&info.lens);
+    }
+    metadata.iso = metadata.iso.or(positive(info.iso));
+    metadata.shutter = metadata.shutter.or(positive(info.shutter));
+    metadata.aperture = metadata.aperture.or(positive(info.aperture));
+    metadata.focal = metadata.focal.or(positive(info.focal));
+}
+
+fn clean(text: &str) -> String {
+    text.trim_matches(|c: char| c == '\0' || c.is_whitespace())
+        .to_owned()
+}
+
+/// Maker and model, without repeating a maker that the model starts with.
+fn camera_name(make: &str, model: &str) -> String {
+    let maker = make.split_whitespace().next().unwrap_or_default();
+    let is_repeated = model
+        .get(..maker.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(maker));
+    if is_repeated {
+        model.to_owned()
+    } else {
+        clean(&format!("{make} {model}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{camera_name, value_text};
+    use nom_exif::{EntryValue, IRational, URational};
+
+    #[test]
+    fn tag_values_are_readable() {
+        let text = |v| value_text(&v);
+        assert_eq!(
+            text(EntryValue::URational(URational::new(1, 1000))),
+            "1/1000"
+        );
+        assert_eq!(text(EntryValue::URational(URational::new(28, 10))), "2.8");
+        assert_eq!(
+            text(EntryValue::IRational(IRational::new(-1, 3))),
+            "-0.3333"
+        );
+        assert_eq!(text(EntryValue::URational(URational::new(0, 0))), "unknown");
+        assert_eq!(text(EntryValue::U16Array(vec![8, 8, 8])), "8, 8, 8");
+        assert_eq!(text(EntryValue::Undefined(b"0231".to_vec())), "0231");
+    }
+
+    #[test]
+    fn camera_names_do_not_repeat_the_maker() {
+        assert_eq!(camera_name("Canon", "Canon EOS R5"), "Canon EOS R5");
+        assert_eq!(camera_name("NIKON CORPORATION", "NIKON Z 9"), "NIKON Z 9");
+        assert_eq!(camera_name("Fujifilm", "GFX100S II"), "Fujifilm GFX100S II");
+        assert_eq!(camera_name("", "X"), "X");
+        assert_eq!(camera_name("Leica", ""), "Leica");
+        assert_eq!(camera_name("", ""), "");
+    }
+}
