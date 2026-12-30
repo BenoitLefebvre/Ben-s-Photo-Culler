@@ -251,12 +251,12 @@ Requirements: the spec's "Subfolders in the grid", except dropping photos on a t
 
 ### Task 11: Details and loupe
 
-**Files:** `crates/culler-app/src/ui/{details,loupe}.rs`; extend `tests/ui.rs`.
+**Files:** `crates/culler-app/src/ui/{details,loupe}.rs`, `src/{app,command,settings}.rs`, a zoom module without egui drawing in it; extend `tests/ui.rs`.
 
 **Interfaces — Consumes:** Task 10; `badge`, `not_shown`.
 
-- [ ] **Step 1:** Write failing tests: details for a photo with no EXIF shows file facts and no empty rows; shutter `0.004` prints `1/250 s` and `2.0` prints `2 s`; a multi-selection shows its count and total size; Space enters the loupe and Esc returns to the same photo; next stops at the last photo; `Z` toggles fit and 100 percent; `O` switches look and shows which one is active; zoom resets on photo change.
-- [ ] **Step 2:** Implement. Details follows the spec's Details section, with clickable stars and labels and selectable text. The loupe shows the best image already available, then `Large`, then `Full` at 100 percent with a loading mark; it prefetches one photo each way. 100 percent means one image pixel per physical screen pixel, centered on the pointer, with drag to pan.
+- [ ] **Step 1:** Write failing tests: details for a photo with no EXIF shows file facts and no empty rows; shutter `0.004` prints `1/250 s` and `2.0` prints `2 s`; a multi-selection shows its count and total size; Space enters the loupe and Esc returns to the same photo; next stops at the last photo; `Z` toggles fit and the default zoom; a click zooms with the clicked point staying under the pointer, and a second click returns to fit; a drag pans and does not toggle; scrolling zooms around the pointer between fit and 800 percent; each default zoom choice works and is remembered; `F` enters full screen, hides panels and bars, and rating keys still work there; Esc returns to where full screen was opened from; with "Open in full screen" on, Space goes there directly; `O` switches look and shows which one is active; zoom resets on photo change, and with "Keep zoom" on, zoom and relative position stay, also between portrait and landscape photos.
+- [ ] **Step 2:** Implement. Details follows the spec's Details section, with clickable stars and labels and selectable text. The loupe shows the best image already available, then `Large`, then `Full` when the zoom needs more pixels than `Large` has, with a loading mark and without a jump when it arrives; it prefetches one photo each way. Zoom, full screen and their options follow the spec's "Full-screen and compare". `Full` images wider than the GPU texture limit are drawn in tiles.
 - [ ] **Step 3:** Tests pass. Commit.
 
 ### Task 12: Real-shoot check

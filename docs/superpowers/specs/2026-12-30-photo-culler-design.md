@@ -79,7 +79,18 @@ A virtualized grid with adjustable size. Each cell shows the image, name, stars,
 Preview; file name, folder, size, dimensions, file dates; camera, lens, focal length, aperture, shutter, ISO, exposure compensation, flash, white balance, capture time, GPS as text; rating and label controls; a summary of develop edits, including those not shown. A collapsed section lists all remaining EXIF tags. Selected text can be copied.
 
 ### Full-screen and compare
-Space opens a loupe with next/previous. `Z` toggles fit and 100%. Compare shows 2 to 4 selected photos with synchronized zoom and pan; rating applies to the focused one.
+Space opens a loupe with next/previous; Space or Esc closes it.
+
+Requested by the user: a full-screen option, click to zoom, zoom with the mouse scroll, and a default zoom chosen at the top. The details are the builder's calls:
+
+- **Full screen:** a button in the loupe's bar, and `F`, show the photo alone on the whole screen, without panels or bars, on neutral dark gray. The bar and the photo's name, rating and label appear when the pointer moves to the top edge. All rating keys work and briefly show the new rating. An option, "Open in full screen", makes Space go there directly. Esc returns to where full screen was opened from.
+- **Click to zoom:** a click zooms to the default zoom, keeping the clicked point under the pointer. Another click returns to fit. Dragging while zoomed pans and never counts as a click. `Z` does the same, around the pointer, or the center if the pointer is outside the photo.
+- **Scroll to zoom:** scrolling, or pinching on a trackpad, zooms smoothly around the pointer, from fit to 800%. Fit is the smallest size.
+- **Default zoom:** a menu at the top of the loupe: 50%, 100% (initial), 200%, 300%, 400% or Fill. The bar also shows the current zoom.
+- **Keep zoom:** an option, off at first, keeps the zoom and position when moving to the next photo, to compare sharpness in a series. When it is off, each photo opens at fit.
+- 100% means one image pixel per physical screen pixel. These options are remembered between runs.
+
+Compare shows 2 to 4 selected photos with synchronized zoom and pan; rating applies to the focused one.
 
 ### Keys
 
@@ -89,7 +100,7 @@ Space opens a loupe with next/previous. `Z` toggles fit and 100%. Compare shows 
 | `1`-`5`, `0` | rate, clear rating or rejection |
 | `X` | toggle reject |
 | `6`-`9` | red, yellow, green, blue label; pressing again clears it |
-| Space, `Z`, `C`, Esc | loupe, 100% zoom, compare, back |
+| Space, `F`, `Z`, `C`, Esc | loupe, full screen, default zoom, compare, back |
 | `O` | switch between camera original and edited look |
 | Cmd+Z, Shift+Cmd+Z | undo and redo rating, label and reject changes |
 
