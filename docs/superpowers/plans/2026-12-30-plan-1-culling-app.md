@@ -239,6 +239,16 @@ pub struct Library; impl Library {
 - [ ] **Step 3:** Tag the window's Metal layer as Display P3 in `platform/macos.rs`. Use the user's `icon.svg` (repo root) as the window and Dock icon: commit a 512-pixel PNG rendered from it at `crates/culler-app/assets/icon.png` and embed that; do not alter the SVG. Free textures that scroll far out of view. Repaint only when `poll` or input requires it.
 - [ ] **Step 4:** Tests pass. Commit.
 
+### Task 9b: Keep the image cache in memory
+
+**Files:** `crates/culler-app/src/{cache,library,app}.rs`, `src/jobs*`; tests in `cache.rs` and `crates/culler-app/tests/library.rs`.
+
+Requirements: the spec's "Cache". This replaces the disk cache of Task 9 and wins over its text.
+
+- [ ] **Step 1:** Write failing tests: after opening a folder, viewing photos large and shutting down, no file exists that was not there before, except sidecars that were rated; returning to a folder in the same run decodes nothing again; a changed crop makes a new image and a rating does not; the compressed limit holds with 6,500 thumbnails and removes the least recently used first; a removed thumbnail comes back when scrolled to; background filling stops at the limit instead of replacing its own images in a loop.
+- [ ] **Step 2:** Implement. The store keeps JPEG quality 92 by the same key, shared between workers. Remove the disk code, the cache folder, `CULLER_CACHE_DIR`, `cache_limit` as a disk size, and `clear_cache`. Decompression happens on workers, never on the window's thread.
+- [ ] **Step 3:** Measure memory for 6,500 thumbnails. Tests pass. Commit.
+
 ### Task 10b: Subfolders in the grid and folder icons
 
 **Files:** `crates/culler-core/src/kind.rs`, `crates/culler-app/src/{app,command,tree}.rs`, `src/ui/{folders,grid,marks,toolbar}.rs`, `src/platform/{mod,macos}.rs`; test `crates/culler-app/tests/ui.rs`.
@@ -273,7 +283,7 @@ Requirements: the spec's "Filter menu".
 
 **Files:** `crates/culler-app/src/bin/culler-bench.rs`, `README.md`.
 
-- [ ] **Step 1:** `culler-bench <folder>` measures time to photo list, time to first 50 grid images, images per second and peak memory, using a temporary cache. It never writes to the folder. It stops after 60 seconds.
+- [ ] **Step 1:** `culler-bench <folder>` measures time to photo list, time to first 50 grid images, images per second and peak memory. It never writes to the folder. It stops after 60 seconds.
 - [ ] **Step 2:** Run it on the reference shoot. Compare with the spec: list within 1 second, memory under 4 GB. Report the numbers as measured, including misses.
 - [ ] **Step 3:** Launch the app on a copied sample folder and take a screenshot. Check visually: cropped photos are cropped, portrait photos are upright, edits are visible, ratings match the sidecars.
 - [ ] **Step 4:** README: how to build and run, keys, what the edited badge means, and that ratings on standalone JPEG, DNG, TIFF and PSD files may not reach Adobe apps. Commit.

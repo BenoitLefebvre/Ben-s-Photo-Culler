@@ -170,7 +170,11 @@ Any photo shown with develop edits has an "Edited (approx.)" badge. If masks, he
 Images are color managed: embedded profiles (sRGB, Adobe RGB, Display P3 and others) are honored, the working output and cache are Display P3, and the window is tagged so macOS converts to the actual display. Images without a profile are treated as sRGB.
 
 ### Cache
-In the user's cache folder, never beside the photos. The key covers file path, size, modification time, the develop fields of the sidecar, renderer version and output size. A rating change must not invalidate an image. Default limit 10 GB, least recently used removed first, with a clear button.
+**Nothing is cached on disk** (decided by the user). Rendered images live in memory only and are gone when the app exits, even after a crash.
+
+Thumbnails and larger previews are kept compressed in memory, beside the smaller set of decoded images on screen. Limits: 1 GB compressed and 1.5 GB decoded, least recently used removed first; a removed image is made again when needed. The key covers file path, size, modification time, the develop fields of the sidecar, renderer version and output size. A rating change must not invalidate an image. Returning to a folder within one run is fast; after a restart, its thumbnails are made again, visible ones first.
+
+The only files the app writes are sidecars, its settings, and a short note if ratings could not be saved at exit.
 
 ## Structure
 
@@ -212,4 +216,4 @@ Targets on this Mac with the reference shoot (calls, to be measured, not yet dem
 
 ## Left to the builder
 
-Crate versions, how LibRaw and libheif (both LGPL) are bound and bundled, exact develop math, cache storage format, thread counts, icon and spacing details.
+Crate versions, how LibRaw and libheif (both LGPL) are bound and bundled, exact develop math, thread counts, icon and spacing details.
