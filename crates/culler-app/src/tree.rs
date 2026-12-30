@@ -29,7 +29,7 @@ const STARTUP_DISK: &str = "/";
 const VOLUMES: &str = "/Volumes";
 
 /// Which folders are at the top of the tree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum Tab {
     Favorites,
     #[default]
@@ -319,6 +319,11 @@ impl Tree {
             let _ = sender.send(News::Folder(path, request, listing));
             wake();
         });
+    }
+
+    /// False only for a moment after the start.
+    pub fn knows_volumes(&self) -> bool {
+        self.volumes.is_some()
     }
 
     /// The volume that `path` is on. If it is not connected, that is the one it

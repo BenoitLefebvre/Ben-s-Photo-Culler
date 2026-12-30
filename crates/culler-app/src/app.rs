@@ -299,7 +299,10 @@ impl CullerApp {
                 }
             }
             Command::OpenParent => {
-                if let Some(parent) = self.parent() {
+                // In the loupe, up is the previous photo.
+                if self.mode == Mode::Grid
+                    && let Some(parent) = self.parent()
+                {
                     self.go_to(parent);
                 }
             }

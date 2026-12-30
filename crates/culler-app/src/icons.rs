@@ -13,7 +13,7 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 
 use crate::platform;
-use crate::tree::{Wake, drive_of};
+use crate::tree::Wake;
 
 /// Beyond this, only the icons on screen are kept.
 const MEMORY_LIMIT: usize = 64_000_000;
@@ -143,8 +143,14 @@ impl Icons {
     }
 
     /// The icon of `folder`, or `None` if there is none yet. It is asked for if
-    /// need be. Until it is there in this size, it is one of another size.
-    pub fn get(&mut self, folder: &Path, size: IconSize) -> Option<Arc<TextureHandle>> {
+    /// need be, on the thread of its `drive`. Until it is there in this size, it
+    /// is one of another size.
+    pub fn get(
+        &mut self,
+        folder: &Path,
+        size: IconSize,
+        drive: impl FnOnce() -> PathBuf,
+    ) -> Option<Arc<TextureHandle>> {
         if !self.entries.contains_key(folder) {
             let entry = Entry {
                 round: self.round,
@@ -164,26 +170,27 @@ impl Icons {
         });
         let texture = texture.cloned();
         if is_new {
-            self.ask(folder, size, round);
+            let folder = folder.to_owned();
+            let request = Request {
+                folder,
+                size,
+                round,
+            };
+            self.ask(drive(), request);
         }
         texture
     }
 
-    fn ask(&mut self, folder: &Path, size: IconSize, round: u64) {
-        let drive = drive_of(folder).to_owned();
+    fn ask(&mut self, drive: PathBuf, request: Request) {
         let requests = self.drives.entry(drive).or_insert_with(|| {
-            let (sender, requests) = unbounded();
-            let (source, news) = (Arc::clone(&self.source), self.sender.clone());
-            let wake = Arc::clone(&self.wake);
-            thread::spawn(move || work(&requests, &source, &news, &wake));
-            sender
+            let worker = Worker {
+                source: Arc::clone(&self.source),
+                news: self.sender.clone(),
+                wake: Arc::clone(&self.wake),
+            };
+            worker.start(false)
         });
-        let folder = folder.to_owned();
-        let _ = requests.send(Request {
-            folder,
-            size,
-            round,
-        });
+        let _ = requests.send(request);
     }
 
     /// Asks again for the icons of `volume` and all in it, when it has returned.
@@ -191,47 +198,73 @@ impl Icons {
     pub fn refresh(&mut self, volume: &Path) {
         self.round += 1;
         // The thread may still wait for the drive as it was.
-        let drive = drive_of(volume);
-        self.drives.remove(drive);
+        self.drives.remove(volume);
         for (folder, entry) in &mut self.entries {
             if folder.starts_with(volume) {
                 entry.asked.clear();
                 entry.round = self.round;
-            } else if drive_of(folder) == drive {
-                // What that thread has not answered yet is lost.
-                let textures = &entry.textures;
-                entry.asked.retain(|size| textures.contains_key(size));
             }
         }
     }
 }
 
-fn work(requests: &Receiver<Request>, source: &IconSource, news: &Sender<News>, wake: &Wake) {
-    let mut waiting = Vec::new();
-    loop {
-        if waiting.is_empty() {
-            let Ok(request) = requests.recv() else {
-                return;
-            };
-            waiting.push(request);
-        }
+/// What a thread needs to answer requests.
+#[derive(Clone)]
+struct Worker {
+    source: IconSource,
+    news: Sender<News>,
+    wake: Wake,
+}
+
+impl Worker {
+    /// Starts a thread, which ends when the sender is dropped.
+    fn start(self, is_for_link: bool) -> Sender<Request> {
+        let (sender, requests) = unbounded();
+        thread::spawn(move || self.work(&requests, is_for_link));
+        sender
+    }
+
+    fn work(&self, requests: &Receiver<Request>, is_for_link: bool) {
+        // A link can lead to another drive, so each has a thread too.
+        let mut links = HashMap::new();
+        let mut waiting = Vec::new();
         loop {
-            match requests.try_recv() {
-                Ok(request) => waiting.push(request),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+            if waiting.is_empty() {
+                let Ok(request) = requests.recv() else {
+                    return;
+                };
+                waiting.push(request);
+            }
+            loop {
+                match requests.try_recv() {
+                    Ok(request) => waiting.push(request),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
+            // The last one first: what was asked for before may be scrolled away.
+            let Some(request) = waiting.pop() else {
+                continue;
+            };
+            if !is_for_link && let Some(link) = first_link(&request.folder) {
+                let to_link = links
+                    .entry(link)
+                    .or_insert_with(|| self.clone().start(true));
+                let _ = to_link.send(request);
+            } else if !self.answer(request) {
+                return;
             }
         }
-        // The last one first: what was asked for before may be scrolled away.
-        let Some(Request {
+    }
+
+    /// False if nobody waits for answers any more.
+    fn answer(&self, request: Request) -> bool {
+        let Request {
             folder,
             size,
             round,
-        }) = waiting.pop()
-        else {
-            continue;
-        };
-        let icon = source(&folder, size).map(|icon| {
+        } = request;
+        let icon = (self.source)(&folder, size).map(|icon| {
             let hash = blake3::hash(icon.as_raw());
             (*hash.as_bytes(), icon)
         });
@@ -241,11 +274,20 @@ fn work(requests: &Receiver<Request>, source: &IconSource, news: &Sender<News>, 
             round,
             icon,
         };
-        if news.send(answer).is_err() {
-            return;
+        let is_sent = self.news.send(answer).is_ok();
+        if is_sent {
+            (self.wake)();
         }
-        wake();
+        is_sent
     }
+}
+
+/// The topmost part of `folder` that is a link, found without following it.
+fn first_link(folder: &Path) -> Option<PathBuf> {
+    let mut parts: Vec<_> = folder.ancestors().collect();
+    parts.reverse();
+    let link = parts.into_iter().find(|part| part.is_symlink())?;
+    Some(link.to_owned())
 }
 
 #[cfg(test)]
@@ -256,6 +298,7 @@ mod tests {
     use eframe::egui::Color32;
 
     use super::*;
+    use crate::tree::drive_of;
 
     const SMALL: IconSize = IconSize {
         pixels: 16,
@@ -291,7 +334,12 @@ mod tests {
     }
 
     fn side(icons: &mut Icons, folder: &str, size: IconSize) -> Option<usize> {
-        let texture = icons.get(Path::new(folder), size)?;
+        let folder = Path::new(folder);
+        let drive = || match folder.starts_with("/net/share") {
+            true => "/net/share".into(),
+            false => drive_of(folder).to_owned(),
+        };
+        let texture = icons.get(folder, size, drive)?;
         Some(texture.resolution()[0])
     }
 
@@ -318,6 +366,59 @@ mod tests {
         drop(gate);
         until(&mut icons, &ctx, |icons| {
             side(icons, "/Volumes/asleep/a", SMALL).is_some()
+        });
+    }
+
+    #[test]
+    fn a_drive_can_be_anywhere() {
+        let ctx = egui::Context::default();
+        let (gate, closed) = unbounded::<()>();
+        let mut icons = icons(move |folder, size| {
+            if folder.starts_with("/net/share") {
+                let _ = closed.recv();
+            }
+            gray(size, 1)
+        });
+        assert_eq!(side(&mut icons, "/net/share/a", SMALL), None);
+        until(&mut icons, &ctx, |icons| {
+            side(icons, "/net", SMALL).is_some()
+        });
+        icons.refresh(Path::new("/net/share"));
+        assert_eq!(icons.drives.len(), 1);
+        drop(gate);
+        until(&mut icons, &ctx, |icons| {
+            side(icons, "/net/share/a", SMALL).is_some()
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leads_nowhere_holds_up_no_other_folder() {
+        let ctx = egui::Context::default();
+        let temporary = tempfile::tempdir().unwrap();
+        let folder = temporary.path().canonicalize().unwrap();
+        let link = folder.join("link");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        let (gate, closed) = unbounded::<()>();
+        let (asked, was_asked) = unbounded();
+        let slow = link.clone();
+        let mut icons = icons(move |folder, size| {
+            if folder.starts_with(&slow) {
+                let _ = asked.send(());
+                let _ = closed.recv();
+            }
+            gray(size, 1)
+        });
+        let inside = link.join("a").to_string_lossy().into_owned();
+        let beside = folder.to_string_lossy().into_owned();
+        assert_eq!(side(&mut icons, &inside, SMALL), None);
+        was_asked.recv().unwrap();
+        until(&mut icons, &ctx, |icons| {
+            side(icons, &beside, SMALL).is_some()
+        });
+        drop(gate);
+        until(&mut icons, &ctx, |icons| {
+            side(icons, &inside, SMALL).is_some()
         });
     }
 

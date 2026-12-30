@@ -27,9 +27,13 @@ pub fn show(ui: &Ui, app: &mut CullerApp, folder: &Path, center: Pos2, side: f32
         pixels: pixels as u32,
         scale: if scale > 1.25 { 2 } else { 1 },
     };
-    let texture = match is_gone {
+    // Without the volumes, it is not clear which thread is to ask.
+    let texture = match is_gone || !app.tree.knows_volumes() {
         true => None,
-        false => app.icons.get(folder, size),
+        false => {
+            let drive = || app.tree.volume_of(folder).path;
+            app.icons.get(folder, size, drive)
+        }
     };
     match texture {
         Some(texture) => {
