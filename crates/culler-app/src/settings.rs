@@ -11,6 +11,8 @@ use culler_core::{Sort, SortKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::tree::Tab;
+
 pub const THUMBNAIL_SIZES: std::ops::RangeInclusive<f32> = 130.0..=420.0;
 pub const FOLDERS_WIDTHS: std::ops::RangeInclusive<f32> = 160.0..=420.0;
 pub const DETAILS_WIDTHS: std::ops::RangeInclusive<f32> = 200.0..=520.0;
@@ -24,6 +26,8 @@ pub struct Settings {
     pub last_folder: Option<PathBuf>,
     pub include_subfolders: bool,
     pub favorites: Vec<PathBuf>,
+    /// The tab of the left panel.
+    pub tab: Tab,
     pub shows_folders: bool,
     pub shows_details: bool,
     pub folders_width: f32,
@@ -42,6 +46,7 @@ impl Default for Settings {
             last_folder: None,
             include_subfolders: false,
             favorites: Vec::new(),
+            tab: Tab::default(),
             shows_folders: true,
             shows_details: true,
             folders_width: 220.0,
@@ -226,7 +231,8 @@ mod tests {
         let changed = Settings {
             last_folder: Some("/photos/Été d'or".into()),
             include_subfolders: true,
-            favorites: vec!["/a".into(), "/b".into()],
+            favorites: vec!["/b".into(), "/a".into()],
+            tab: Tab::Favorites,
             shows_folders: false,
             shows_details: false,
             folders_width: 200.0,
@@ -281,6 +287,31 @@ mod tests {
         assert_eq!(SettingsFile::open(path.clone()).0, expected);
         let files = std::fs::read_dir(folder.path()).unwrap();
         assert_eq!(files.count(), 1, "the file is not set aside for that");
+    }
+
+    #[test]
+    fn settings_from_before_the_tabs_load_unchanged() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        let text = r#"{
+            "last_folder": "/p/2026", "include_subfolders": false,
+            "favorites": ["/p/b", "/p/Été d'or", "/Volumes/gone/a"],
+            "shows_folders": true, "shows_details": false,
+            "folders_width": 240.0, "details_width": 260.0, "thumbnail_size": 180.0,
+            "sort": {"key": "Name", "descending": true}, "auto_advance": true
+        }"#;
+        std::fs::write(&path, text).unwrap();
+        let settings = Settings::read(&path);
+        let favorites = ["/p/b", "/p/Été d'or", "/Volumes/gone/a"].map(PathBuf::from);
+        assert_eq!(settings.favorites, favorites);
+        assert_eq!(settings.tab, Tab::Places);
+        assert_eq!(settings.last_folder, Some("/p/2026".into()));
+        assert_eq!(settings.thumbnail_size, 180.0);
+        assert!(settings.auto_advance && settings.sort.descending);
+        // A tab of a later version loses only itself.
+        std::fs::write(&path, r#"{"tab": "Recent", "favorites": ["/a"]}"#).unwrap();
+        let settings = Settings::read(&path);
+        assert_eq!((settings.tab, settings.favorites.len()), (Tab::Places, 1));
     }
 
     #[test]

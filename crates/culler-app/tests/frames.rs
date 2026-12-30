@@ -8,9 +8,12 @@ mod support;
 mod window;
 
 use culler_app::app::CullerApp;
+use culler_app::icons;
 use culler_app::quit::Quit;
+use culler_app::tree::{Root, Tab};
 use culler_core::{RejectFilter, SortKey};
-use eframe::egui::{Key, Modifiers, vec2};
+use eframe::egui::{HoveredFile, Key, Modifiers, pos2, vec2};
+use egui_kittest::kittest::Queryable;
 use support::*;
 use window::Window;
 
@@ -126,10 +129,7 @@ fn made_up_photos() {
     grid.press_with(Modifiers::SHIFT, Key::ArrowRight);
     save(&mut grid, "05-multi-selection-2x");
     let name = grid.shown()[1].clone();
-    let cell = |window: &Window, name: &str| {
-        use egui_kittest::kittest::Queryable;
-        window.harness.get_by_label_contains(name).rect()
-    };
+    let cell = |window: &Window, name: &str| window.harness.get_by_label_contains(name).rect();
     let rect = cell(&grid, &name);
     grid.harness
         .hover_at(rect.left_bottom() + vec2(60.0, -14.0));
@@ -163,6 +163,142 @@ fn made_up_photos() {
     large.until("everything", all_loaded);
     large.press(Key::ArrowRight);
     save(&mut large, "10-large-1x");
+}
+
+/// A drive with folders of all kinds, one of which has the mixed photos too.
+fn drive() -> Fixture {
+    let fixture = mixed(14);
+    for name in [
+        "2025/Selects",
+        "2026/Selects",
+        "Archive",
+        "Un très long nom de dossier pour une séance de l'été au bord de la mer",
+    ] {
+        fs::create_dir_all(fixture.path(name)).unwrap();
+    }
+    fixture
+}
+
+/// The window with the folder of `fixture` as a volume and real icons.
+fn on_drive(fixture: &Fixture, size: (f32, f32), scale: f32) -> Window {
+    let mut config = fixture.window_config();
+    config.library.workers = 6;
+    config.icons = icons::system();
+    let volumes = [
+        (Path::new("/"), "Macintosh HD"),
+        (fixture.folder.path(), "Photo Drive"),
+    ];
+    let volumes = volumes.map(|(path, name)| Root {
+        path: path.to_owned(),
+        name: name.into(),
+    });
+    config.volumes = Arc::new(move || volumes.to_vec());
+    let home = std::env::home_dir().unwrap();
+    let pictures = home.join("Pictures");
+    config.places = [(home, "Home"), (pictures, "Pictures")]
+        .map(|(path, name)| Root {
+            path,
+            name: name.into(),
+        })
+        .to_vec();
+    let mut window = Window::new(config, vec2(size.0, size.1), scale);
+    window.app().settings.tab = Tab::Volumes;
+    window.harness.run_ok();
+    std::thread::sleep(Duration::from_millis(100));
+    window.harness.run_ok();
+    window.app().go_to(fixture.folder.path().to_owned());
+    window.until("everything", all_loaded);
+    window
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn folders_and_paths() {
+    let fixture = drive();
+    let path = |name: &str| fixture.path(name);
+    let long = "Un très long nom de dossier pour une séance de l'été au bord de la mer";
+    let deep = "2026/Projets personnels/Bord de mer/Première journée/Matin avant le lever du soleil/\
+                Boîtier A/Deuxième série/Sélection à revoir/Finale";
+    fs::create_dir_all(path(deep)).unwrap();
+    fs::copy(
+        path("20260102_120001-0000_IMG_1001.jpg"),
+        path(deep).join("a.jpg"),
+    )
+    .unwrap();
+
+    let mut window = on_drive(&fixture, (1440.0, 900.0), 2.0);
+    window.click("Open the folder Photo Drive");
+    window.press(Key::ArrowRight);
+    save(&mut window, "30-volumes-tiles-2x");
+    window.right_click("2026, folder");
+    save(&mut window, "31-tile-menu-2x");
+    window.press(Key::Escape);
+    window.app().settings.tab = Tab::Places;
+    save(&mut window, "32-places-2x");
+    window.app().settings.tab = Tab::Favorites;
+    save(&mut window, "33-no-favorites-2x");
+    window.app().settings.favorites = vec![
+        path("2025/Selects"),
+        path("2026/Selects"),
+        path(long),
+        "/Volumes/Old Drive/Shoots".into(),
+        path("Été d'or"),
+        fixture.folder.path().to_owned(),
+    ];
+    window.harness.run_ok();
+    window.harness.hover_at(pos2(120.0, 178.0));
+    save(&mut window, "34-favorites-2x");
+    window.harness.drag_at(pos2(120.0, 178.0));
+    window.harness.step();
+    window.harness.hover_at(pos2(120.0, 215.0));
+    window.harness.step();
+    window.harness.hover_at(pos2(120.0, 243.0));
+    save(&mut window, "35-moving-a-favorite-2x");
+    window.harness.drop_at(pos2(900.0, 400.0));
+    window.harness.input_mut().hovered_files = vec![HoveredFile::default()];
+    window.harness.hover_at(pos2(120.0, 500.0));
+    save(&mut window, "36-dragging-in-2x");
+    window.harness.input_mut().hovered_files.clear();
+    window.click("Show 5 stars");
+    window.app().settings.thumbnail_size = 420.0;
+    save(&mut window, "37-large-tiles-2x");
+    window.app().go_to(path(deep));
+    window.until("the photo", all_loaded);
+    save(&mut window, "38-long-path-2x");
+    drop(window);
+
+    let mut small = on_drive(&fixture, (900.0, 600.0), 1.0);
+    small.app().settings.thumbnail_size = 130.0;
+    save(&mut small, "40-small-tiles-1x");
+    small.app().go_to(path(deep));
+    small.until("the photo", all_loaded);
+    save(&mut small, "41-long-path-1x");
+    small.click("Show the hidden folders");
+    save(&mut small, "42-hidden-folders-1x");
+    small.press(Key::Escape);
+    small.app().go_to(path(long));
+    small.until("the folder", |app| app.library.is_listed());
+    small.app().settings.folders_width = 160.0;
+    small.app().settings.tab = Tab::Favorites;
+    small.app().settings.favorites = vec![path("2025/Selects"), path("2026/Selects"), path(long)];
+    save(&mut small, "43-narrow-favorites-1x");
+    small.app().go_to(fixture.folder.path().to_owned());
+    small.until("everything", all_loaded);
+    small.app().settings.shows_details = false;
+    small.app().settings.thumbnail_size = 280.0;
+    save(&mut small, "44-large-tiles-1x");
+    drop(small);
+
+    // Fewer folders, so that photos of both shapes are beside them.
+    let few = mixed(14);
+    let mut small = on_drive(&few, (900.0, 600.0), 1.0);
+    small.app().settings.thumbnail_size = 130.0;
+    small.app().settings.shows_details = false;
+    save(&mut small, "45-small-tiles-and-photos-1x");
+    drop(small);
+    let mut large = on_drive(&few, (1920.0, 1200.0), 2.0);
+    large.app().settings.thumbnail_size = 400.0;
+    save(&mut large, "46-large-tiles-and-photos-2x");
 }
 
 #[test]

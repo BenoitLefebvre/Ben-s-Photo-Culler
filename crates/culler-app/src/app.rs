@@ -4,6 +4,8 @@
 //! draws. Nothing here reads a file or waits. A new frame is asked for by
 //! `Library` and `Tree` when they have news, and by egui for input.
 
+mod folders;
+
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,6 +17,7 @@ use culler_xmp::{Change, Label, Rating};
 use eframe::egui::{self, ViewportCommand};
 
 use crate::command::{self, Command};
+use crate::icons::{IconSource, Icons, system};
 use crate::library::{Library, LibraryConfig, Look};
 use crate::platform;
 use crate::quit::Quit;
@@ -23,6 +26,7 @@ use crate::textures::Textures;
 use crate::theme;
 use crate::tree::{ListVolumes, Root, Tree};
 use crate::ui;
+use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
 
@@ -40,6 +44,7 @@ pub struct Config {
     /// Folders that are always in the tree.
     pub places: Vec<Root>,
     pub volumes: ListVolumes,
+    pub icons: IconSource,
     /// What is wrong with the app as installed.
     pub problem: Option<String>,
     pub unsaved: Unsaved,
@@ -80,6 +85,7 @@ impl Config {
             settings_file,
             places,
             volumes: Arc::new(platform::volumes),
+            icons: system(),
         }
     }
 }
@@ -103,6 +109,13 @@ pub enum Mode {
     Loupe,
 }
 
+/// What the grid shows in one place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Cell {
+    Folder(PathBuf),
+    Photo(PhotoId),
+}
+
 /// What the toolbar and the status bar say about the folder.
 #[derive(Default)]
 pub(crate) struct Summary {
@@ -123,6 +136,15 @@ pub struct CullerApp {
     pub look: Look,
     pub quit: Quit,
     pub(crate) grid: GridState,
+    pub(crate) panel: PanelState,
+    pub(crate) icons: Icons,
+    /// The folders in the open one that the grid shows, before the photos.
+    pub(crate) tiles: Arc<[PathBuf]>,
+    /// The focused one of them. A folder is never selected: while one has the
+    /// focus, no photo is.
+    tile: Option<PathBuf>,
+    /// The folder to focus once those in the open one are known.
+    arriving: Option<PathBuf>,
     pub(crate) textures: Textures,
     pub(crate) tree: Tree,
     pub(crate) summary: Summary,
@@ -142,11 +164,11 @@ pub struct CullerApp {
     /// The photo that was clicked last, even if that took it out of the
     /// selection. It is held until the focus moves.
     clicked: Option<PhotoId>,
-    /// The photo that the very last click was on, if it was on one.
-    last_click: Option<PhotoId>,
+    /// The cell that the very last click was on, if it was on one.
+    last_click: Option<Cell>,
     /// The same for the click before the one in this frame: the first half, if
     /// this is a double click.
-    first_click: Option<PhotoId>,
+    first_click: Option<Cell>,
     /// The pointer was used, and another click may follow. Until then nothing
     /// that a click causes may move the cells: see `settle`.
     is_settling: bool,
@@ -155,11 +177,13 @@ pub struct CullerApp {
     /// The focus has moved by a click, and may be out of view.
     is_reveal_due: bool,
     /// The focus that was highlighted when the last frame was done.
-    seen_focus: Option<PhotoId>,
+    seen_focus: Option<Cell>,
     /// Where each photo was in the library when last looked up.
     index: HashMap<PhotoId, usize>,
     /// The photos have changed since the grid was last sorted.
     is_stale: bool,
+    /// The open folder could not be read when last looked.
+    had_fault: bool,
     sorted_at: Instant,
     was_focused: bool,
 }
@@ -171,6 +195,7 @@ impl CullerApp {
         let wake = Arc::new(move || waker.request_repaint_after(WAKE_DELAY));
         let library = Library::new(config.library, wake.clone());
         let tree = Tree::new(config.places, config.volumes, wake.clone());
+        let icons = Icons::new(config.icons, wake.clone());
         config.settings_file.when_it_fails(wake);
         let mut app = Self {
             library,
@@ -182,6 +207,11 @@ impl CullerApp {
             look: Look::Edited,
             quit: Quit::No,
             grid: GridState::default(),
+            panel: PanelState::default(),
+            icons,
+            tiles: Arc::default(),
+            tile: None,
+            arriving: None,
             textures: Textures::default(),
             tree,
             summary: Summary::default(),
@@ -200,11 +230,12 @@ impl CullerApp {
             seen_focus: None,
             index: HashMap::new(),
             is_stale: false,
+            had_fault: false,
             sorted_at: Instant::now(),
             was_focused: true,
         };
         if let Some(folder) = app.settings.last_folder.clone() {
-            app.tree.reveal(&folder);
+            app.show_in_tab(&folder);
             app.open(folder);
         }
         app
@@ -212,12 +243,15 @@ impl CullerApp {
 
     /// Shows the photos of another folder, or of the same one from the start.
     pub fn open(&mut self, folder: PathBuf) {
+        self.leave(&folder);
         self.library
             .open(folder.clone(), self.settings.include_subfolders);
+        self.tiles = Arc::clone(self.library.folders());
         self.settings.last_folder = Some(folder);
         self.selection = Selection::default();
         self.mode = Mode::Grid;
         self.grid = GridState::default();
+        self.grid.start_over(false);
         self.textures.clear();
         self.held.clear();
         self.clicked = None;
@@ -259,6 +293,21 @@ impl CullerApp {
                 self.mode = Mode::Grid;
                 self.grid.reveal_focus();
             }
+            Command::OpenFolder => {
+                if let Some(folder) = self.tile.clone() {
+                    self.go_to(folder);
+                }
+            }
+            Command::OpenParent => {
+                if let Some(parent) = self.parent() {
+                    self.go_to(parent);
+                }
+            }
+            Command::SelectAll => {
+                if self.mode == Mode::Grid {
+                    self.change_selection(Selection::select_all);
+                }
+            }
             // Zooming comes with the complete loupe.
             Command::ToggleZoom => {}
             Command::ToggleLook => {
@@ -279,12 +328,13 @@ impl CullerApp {
     }
 
     fn move_focus(&mut self, dx: isize, dy: isize, extend: bool) {
-        // In the loupe, up and down are the previous and next photo too.
-        let columns = (self.mode == Mode::Grid).then(|| self.grid.columns());
-        self.change_selection(|selection| match columns {
-            Some(columns) => selection.move_by(dx, dy, columns, extend),
-            None => selection.move_by(dx + dy, 0, 1, false),
-        });
+        match self.mode {
+            Mode::Grid => self.move_in_grid(dx, dy, extend),
+            // Here up and down are the previous and next photo too.
+            Mode::Loupe => {
+                self.change_selection(|selection| selection.move_by(dx + dy, 0, 1, false));
+            }
+        }
         self.release();
         self.grid.reveal_focus();
     }
@@ -302,7 +352,7 @@ impl CullerApp {
             }
         });
         self.clicked = Some(id);
-        self.last_click = Some(id);
+        self.last_click = Some(Cell::Photo(id));
         self.is_settling = true;
     }
 
@@ -324,10 +374,19 @@ impl CullerApp {
         }
     }
 
-    /// Opens the photo that the first of the two clicks was on. `seen` is the
-    /// one that is there now, for when the first was not on a photo.
-    pub(crate) fn double_click(&mut self, seen: PhotoId) {
-        let id = self.first_click.unwrap_or(seen);
+    /// Opens what the first of the two clicks was on. `seen` is what is there
+    /// now, for when the first was not on a cell.
+    pub(crate) fn double_click(&mut self, seen: Cell) {
+        let id = match self.first_click.take().unwrap_or(seen) {
+            Cell::Photo(id) => id,
+            Cell::Folder(folder) => {
+                // Else it has been deleted since.
+                if self.tiles.contains(&folder) {
+                    self.go_to(folder);
+                }
+                return;
+            }
+        };
         self.click(id, egui::Modifiers::NONE);
         // Else it has been deleted since.
         if self.selection.focused() == Some(id) {
@@ -340,6 +399,9 @@ impl CullerApp {
     fn change_selection(&mut self, change: impl FnOnce(&mut Selection)) {
         let before = self.selection.focused();
         change(&mut self.selection);
+        if self.selection.focused().is_some() {
+            self.tile = None;
+        }
         self.hold(&self.selection.ids());
         if self.selection.focused() != before {
             self.clicked = None;
@@ -400,7 +462,7 @@ impl CullerApp {
         if std::mem::take(&mut self.is_reveal_due) {
             self.grid.reveal_focus();
         }
-        if self.is_stale {
+        if self.is_stale || self.has_other_tiles() {
             // For `poll`, which has waited too.
             ctx.request_repaint();
         }
@@ -544,13 +606,22 @@ impl CullerApp {
         self.held.clear();
         self.settings.sort = self.sort;
         self.refresh();
-        self.grid.start_over(self.selection.focused());
+        self.grid.start_over(self.focused_cell().is_some());
     }
 
     /// Takes in what other threads have done.
     fn poll(&mut self, ctx: &egui::Context) {
         self.tree.poll();
+        self.take_tree_news();
         self.is_stale |= self.library.poll();
+        // Its drive may have been away for so short a time that nobody noticed.
+        let has_fault = self.library.folder_fault().is_some();
+        if std::mem::replace(&mut self.had_fault, has_fault) && !has_fault {
+            self.tree.refresh();
+        }
+        if self.has_other_tiles() && !self.is_settling {
+            self.update_tiles();
+        }
         if !self.is_stale {
             return;
         }
@@ -621,16 +692,18 @@ impl eframe::App for CullerApp {
         self.settle(ui.ctx());
         // A photo that has just taken the place of a deleted one was not
         // highlighted yet when the key was pressed.
-        let is_replaced = self.selection.focused() != self.seen_focus;
+        let is_replaced = self.focused_cell() != self.seen_focus;
         if !self.quit.is_open() && !is_replaced {
             for command in command::pressed(ui.ctx()) {
                 self.run(command);
             }
         }
+        self.note_drag(ui.ctx(), frame);
+        self.icons.begin_frame(ui.ctx());
         self.textures.begin_frame(self.grid.image_pixels());
         ui::show(ui, self);
         self.textures.end_frame();
-        self.seen_focus = self.selection.focused();
+        self.seen_focus = self.focused_cell();
         self.note_unsaved();
     }
 

@@ -3,7 +3,7 @@
 //! Every folder is listed on a thread of its own, because an external drive
 //! that is asleep takes seconds to answer, and must not hold up the others.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,17 +11,33 @@ use std::thread;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
-use culler_core::subfolders;
+use culler_core::{file_name_key, subfolders};
+use serde::{Deserialize, Serialize};
+
+use crate::platform;
 
 /// How often to look for volumes that came or went.
 const VOLUMES_INTERVAL: Duration = Duration::from_secs(2);
 
-const GONE: &str = "This folder is not available.";
+pub const GONE: &str = "This folder is not available.";
 
 pub const PRIVACY_HINT: &str = "macOS may be blocking access. You can allow it in \
     System Settings > Privacy & Security > Files and Folders.";
 
-/// A folder at the top of the tree.
+const STARTUP_DISK: &str = "/";
+/// Where macOS puts all other volumes.
+const VOLUMES: &str = "/Volumes";
+
+/// Which folders are at the top of the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Tab {
+    Favorites,
+    #[default]
+    Places,
+    Volumes,
+}
+
+/// A folder at the top of the tree, or a part of a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Root {
     pub path: PathBuf,
@@ -31,19 +47,35 @@ pub struct Root {
 impl Root {
     fn holds(&self, path: &Path) -> bool {
         // Other volumes are inside a folder of the startup disk, but not on it.
-        let is_other_volume = self.path == Path::new("/") && path.starts_with("/Volumes");
+        let is_other_volume = self.path == Path::new(STARTUP_DISK) && path.starts_with(VOLUMES);
         path.starts_with(&self.path) && !is_other_volume
     }
 }
 
+/// The volume that `path` is on, judged by the path alone.
+pub fn drive_of(path: &Path) -> &Path {
+    let is_drive = |folder: &&Path| folder.parent() == Some(Path::new(VOLUMES));
+    let drive = path.ancestors().find(is_drive);
+    drive.unwrap_or(Path::new(STARTUP_DISK))
+}
+
+/// The folders in `folder` that the Finder shows as folders. Reads the disk.
+pub(crate) fn folders_in(folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut found = subfolders(folder)?;
+    found.retain(|path| !platform::is_left_out(path));
+    Ok(found)
+}
+
 /// Gives the mounted volumes. It may take long.
 pub type ListVolumes = Arc<dyn Fn() -> Vec<Root> + Send + Sync>;
-type Wake = Arc<dyn Fn() + Send + Sync>;
+pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;
 
 enum News {
     /// The number is that of the request.
     Folder(PathBuf, u64, Result<Vec<PathBuf>, String>),
     Volumes(Vec<Root>),
+    /// Those that are folders of what was dropped on the window.
+    Dropped(Vec<PathBuf>),
 }
 
 #[derive(Default)]
@@ -57,7 +89,13 @@ struct Node {
 
 pub struct Tree {
     places: Vec<Root>,
-    volumes: Vec<Root>,
+    /// Empty until they are known.
+    volumes: Option<Vec<Root>>,
+    /// Volumes that were there earlier.
+    gone: Vec<Root>,
+    /// Volumes that have just been connected.
+    returned: Vec<PathBuf>,
+    dropped: Vec<PathBuf>,
     nodes: HashMap<PathBuf, Node>,
     /// How many requests to list a folder were made.
     requests: u64,
@@ -73,20 +111,20 @@ pub struct Tree {
 /// One line of the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
-    Section(&'static str),
     Folder {
         path: PathBuf,
         name: String,
+        /// The folder it is in, if the name alone is not clear.
+        parent: Option<String>,
         depth: usize,
         is_open: bool,
         /// False once it is known to have no subfolders.
         can_open: bool,
+        /// Its drive is not connected, or it is not there any more.
+        is_gone: bool,
     },
     /// Why a folder cannot be listed, or that it is still being listed.
-    Note {
-        text: String,
-        depth: usize,
-    },
+    Note { text: String, depth: usize },
 }
 
 impl Tree {
@@ -97,11 +135,11 @@ impl Tree {
         let (stop, stopped) = unbounded::<()>();
         let (to, wake_window) = (sender.clone(), Arc::clone(&wake));
         thread::spawn(move || {
-            let mut known = Vec::new();
+            let mut known = None;
             loop {
                 let now = volumes();
-                if now != known {
-                    known.clone_from(&now);
+                if known.as_ref() != Some(&now) {
+                    known = Some(now.clone());
                     let _ = to.send(News::Volumes(now));
                     wake_window();
                 }
@@ -112,7 +150,10 @@ impl Tree {
         });
         Self {
             places,
-            volumes: Vec::new(),
+            volumes: None,
+            gone: Vec::new(),
+            returned: Vec::new(),
+            dropped: Vec::new(),
             nodes: HashMap::new(),
             requests: 0,
             revealing: None,
@@ -135,47 +176,109 @@ impl Tree {
                         node.listing = Some(listing);
                     }
                 }
-                News::Volumes(volumes) => {
-                    // Which folders are open is remembered, for when it returns.
-                    let mut returned = Vec::new();
-                    for (path, node) in &mut self.nodes {
-                        let is_on = |volumes: &[Root]| volumes.iter().any(|root| root.holds(path));
-                        match (is_on(&self.volumes), is_on(&volumes)) {
-                            (true, false) => {
-                                node.awaited = None;
-                                node.listing = Some(Err(GONE.into()));
-                            }
-                            (false, true) if node.is_open => returned.push(path.clone()),
-                            _ => {}
-                        }
-                    }
-                    self.volumes = volumes;
-                    for path in returned {
-                        self.list(&path);
-                    }
-                    if let Some(path) = self.revealing.take() {
-                        self.reveal(&path);
-                    }
-                }
+                News::Volumes(volumes) => self.change_volumes(volumes),
+                News::Dropped(folders) => self.dropped.extend(folders),
             }
         }
     }
 
-    /// Opens the folders above `path`, so that it can be seen.
-    pub fn reveal(&mut self, path: &Path) {
-        let roots = self.places.iter().chain(&self.volumes);
+    fn change_volumes(&mut self, volumes: Vec<Root>) {
+        let is_first = self.volumes.is_none();
+        let before = self.volumes.take().unwrap_or_default();
+        // Which folders are open is remembered, for when it returns.
+        let mut to_list = Vec::new();
+        for (path, node) in &mut self.nodes {
+            let is_on = |volumes: &[Root]| volumes.iter().any(|root| root.holds(path));
+            match (is_on(&before), is_on(&volumes)) {
+                (true, false) => {
+                    node.awaited = None;
+                    node.listing = Some(Err(GONE.into()));
+                }
+                (false, true) if node.is_open => to_list.push(path.clone()),
+                // What is in it may be known only from before.
+                (false, true) => node.listing = None,
+                _ => {}
+            }
+        }
+        let is_in = |all: &[Root], root: &Root| all.iter().any(|other| other.path == root.path);
+        let new = volumes.iter().filter(|root| !is_in(&before, root));
+        // The first time, none of them has been away.
+        let new = new.filter(|_| !is_first);
+        self.returned.extend(new.map(|root| root.path.clone()));
+        self.gone.extend(before);
+        self.gone.retain(|root| !is_in(&volumes, root));
+        self.volumes = Some(volumes);
+        for path in to_list {
+            self.list(&path);
+        }
+        if let Some(path) = self.revealing.take() {
+            self.reveal(Tab::Volumes, &[], &path);
+        }
+    }
+
+    /// The volumes that were connected since the last call.
+    pub fn take_returned(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.returned)
+    }
+
+    /// Finds out which of `paths` are folders, for `take_dropped`.
+    pub fn check_dropped(&self, paths: Vec<PathBuf>) {
+        let (sender, wake) = (self.sender.clone(), Arc::clone(&self.wake));
+        thread::spawn(move || {
+            let folders = paths.into_iter().filter(|path| path.is_dir());
+            let folders = folders.filter(|path| !platform::is_package(path));
+            let _ = sender.send(News::Dropped(folders.map(as_on_disk).collect()));
+            wake();
+        });
+    }
+
+    /// The folders dropped on the window since the last call.
+    pub fn take_dropped(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.dropped)
+    }
+
+    /// The folders at the top of `tab`.
+    fn roots(&self, tab: Tab, favorites: &[PathBuf]) -> Vec<Root> {
+        match tab {
+            Tab::Favorites => favorites.iter().map(|path| self.favorite(path)).collect(),
+            Tab::Places => self.places.clone(),
+            Tab::Volumes => self.volumes.clone().unwrap_or_default(),
+        }
+    }
+
+    /// A favorite has the name it has in the other tabs.
+    fn favorite(&self, path: &Path) -> Root {
+        let known = self.places.iter().chain(self.volumes.iter().flatten());
+        let known = known.chain(&self.gone).find(|root| root.path == path);
+        known.cloned().unwrap_or_else(|| Root {
+            path: path.to_owned(),
+            name: name(path),
+        })
+    }
+
+    /// The folder at the top of `tab` that has `path` in it, the closest one.
+    pub fn root_of(&self, tab: Tab, favorites: &[PathBuf], path: &Path) -> Option<PathBuf> {
+        let roots = self.roots(tab, favorites).into_iter();
         let above = roots.filter(|root| root.holds(path));
-        let Some(root) = above.max_by_key(|root| root.path.as_os_str().len()) else {
+        let closest = above.max_by_key(|root| root.path.as_os_str().len());
+        closest.map(|root| root.path)
+    }
+
+    /// Opens the folders above `path` in `tab`, so that it can be seen. Returns
+    /// the one at the top. If there is none, that may be because the volumes are
+    /// not known yet: it is opened in their tab when its volume comes.
+    pub fn reveal(&mut self, tab: Tab, favorites: &[PathBuf], path: &Path) -> Option<PathBuf> {
+        let Some(root) = self.root_of(tab, favorites, path) else {
             self.revealing = Some(path.to_owned());
-            return;
+            return None;
         };
-        let root = root.path.clone();
         for folder in path.ancestors().skip(1) {
             if !folder.starts_with(&root) {
                 break;
             }
             self.set_open(folder, true);
         }
+        Some(root)
     }
 
     pub fn set_open(&mut self, path: &Path, is_open: bool) {
@@ -194,6 +297,13 @@ impl Tree {
         }
     }
 
+    /// Takes over what was found in `path` elsewhere.
+    pub fn set_listing(&mut self, path: &Path, folders: &[PathBuf]) {
+        let node = self.nodes.entry(path.to_owned()).or_default();
+        node.awaited = None;
+        node.listing = Some(Ok(folders.to_vec()));
+    }
+
     fn list(&mut self, path: &Path) {
         let node = self.nodes.entry(path.to_owned()).or_default();
         if node.awaited.is_some() {
@@ -205,47 +315,103 @@ impl Tree {
         let (path, sender) = (path.to_owned(), self.sender.clone());
         let wake = Arc::clone(&self.wake);
         thread::spawn(move || {
-            let listing = subfolders(&path).map_err(|error| explain(&error));
+            let listing = folders_in(&path).map_err(|error| explain(&error));
             let _ = sender.send(News::Folder(path, request, listing));
             wake();
         });
     }
 
-    /// The lines to show, with `favorites` first.
-    pub fn rows(&self, favorites: &[PathBuf]) -> Vec<Row> {
-        let mut rows = Vec::new();
-        let pinned: Vec<_> = favorites
-            .iter()
-            .map(|path| Root {
-                path: path.clone(),
-                name: name(path),
+    /// The volume that `path` is on. If it is not connected, that is the one it
+    /// was on, or would be.
+    pub fn volume_of(&self, path: &Path) -> Root {
+        let known = self.volumes.iter().flatten().chain(&self.gone);
+        let known = known.filter(|root| root.holds(path));
+        let closest = known.max_by_key(|root| root.path.as_os_str().len());
+        closest.cloned().unwrap_or_else(|| {
+            let drive = drive_of(path);
+            Root {
+                path: drive.to_owned(),
+                name: name(drive),
+            }
+        })
+    }
+
+    /// `path` from its volume on, with one entry for each folder.
+    pub fn parts(&self, path: &Path) -> Vec<Root> {
+        let volume = self.volume_of(path);
+        let below = path.ancestors();
+        let below = below.take_while(|folder| *folder != volume.path);
+        let below = below.filter(|folder| folder.file_name().is_some());
+        let mut parts: Vec<_> = below
+            .map(|folder| Root {
+                path: folder.to_owned(),
+                name: name(folder),
             })
             .collect();
-        for (title, roots) in [
-            ("Favorites", &pinned),
-            ("Places", &self.places),
-            ("Volumes", &self.volumes),
-        ] {
-            if !roots.is_empty() {
-                rows.push(Row::Section(title));
+        parts.push(volume);
+        parts.reverse();
+        parts
+    }
+
+    /// Whether it is known that `path` cannot be reached.
+    pub fn is_gone(&self, path: &Path) -> bool {
+        let is_on = |all: &[Root]| all.iter().any(|root| root.holds(path));
+        let is_missing = self.volumes.as_ref().is_some_and(|volumes| {
+            let is_external = drive_of(path) != Path::new(STARTUP_DISK);
+            !is_on(volumes) && (is_external || is_on(&self.gone))
+        });
+        let listing = self.nodes.get(path).and_then(|node| node.listing.as_ref());
+        is_missing || matches!(listing, Some(Err(problem)) if problem == GONE)
+    }
+
+    /// The lines to show in `tab`.
+    pub fn rows(&self, tab: Tab, favorites: &[PathBuf]) -> Vec<Row> {
+        let mut rows = Vec::new();
+        let roots = self.roots(tab, favorites);
+        let mut seen = HashSet::new();
+        let mut twice = HashSet::new();
+        for root in &roots {
+            let key = file_name_key(Path::new(&root.name));
+            if !seen.insert(key.clone()) {
+                twice.insert(key);
             }
-            for root in roots {
-                self.add_rows(&mut rows, &root.path, root.name.clone(), 0);
-            }
+        }
+        for root in roots {
+            let is_unclear = twice.contains(&file_name_key(Path::new(&root.name)));
+            let parent = root.path.parent().filter(|_| is_unclear);
+            let (is_gone, parent) = (self.is_gone(&root.path), parent.map(name));
+            self.add_rows(&mut rows, &root.path, (root.name, parent), 0, is_gone);
+        }
+        if tab == Tab::Volumes && rows.is_empty() {
+            let text = match self.volumes {
+                None => "Loading…",
+                Some(_) => "No volumes were found.",
+            };
+            let text = text.to_owned();
+            rows.push(Row::Note { text, depth: 0 });
         }
         rows
     }
 
-    fn add_rows(&self, rows: &mut Vec<Row>, path: &Path, name_shown: String, depth: usize) {
+    fn add_rows(
+        &self,
+        rows: &mut Vec<Row>,
+        path: &Path,
+        (name_shown, parent): (String, Option<String>),
+        depth: usize,
+        is_gone: bool,
+    ) {
         let node = self.nodes.get(path);
         let listing = node.and_then(|node| node.listing.as_ref());
         let is_open = node.is_some_and(|node| node.is_open);
         rows.push(Row::Folder {
             path: path.to_owned(),
             name: name_shown,
+            parent,
             depth,
             is_open,
             can_open: !matches!(listing, Some(Ok(folders)) if folders.is_empty()),
+            is_gone,
         });
         if !is_open {
             return;
@@ -254,7 +420,7 @@ impl Tree {
         match listing {
             Some(Ok(folders)) => {
                 for folder in folders {
-                    self.add_rows(rows, folder, name(folder), depth);
+                    self.add_rows(rows, folder, (name(folder), None), depth, is_gone);
                 }
             }
             Some(Err(problem)) => rows.push(Row::Note {
@@ -272,6 +438,21 @@ impl Tree {
 pub fn name(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     name.to_string_lossy().into_owned()
+}
+
+/// `path` with its names written as on disk. Other apps may give accents in
+/// another form, or other letter case, and it would not be known as the same
+/// folder.
+fn as_on_disk(path: PathBuf) -> PathBuf {
+    let keys = |path: &Path| -> Vec<_> {
+        let names = path.components();
+        names.map(|name| file_name_key(Path::new(&name))).collect()
+    };
+    // A path through a link stays as it is.
+    match path.canonicalize() {
+        Ok(real) if keys(&real) == keys(&path) => real,
+        _ => path,
+    }
 }
 
 fn explain(error: &io::Error) -> String {
@@ -305,11 +486,16 @@ mod tests {
     }
 
     #[track_caller]
-    fn until(tree: &mut Tree, favorites: &[PathBuf], is_done: impl Fn(&[Row]) -> bool) -> Vec<Row> {
+    fn until(
+        tree: &mut Tree,
+        tab: Tab,
+        favorites: &[PathBuf],
+        is_done: impl Fn(&[Row]) -> bool,
+    ) -> Vec<Row> {
         let start = Instant::now();
         loop {
             tree.poll();
-            let rows = tree.rows(favorites);
+            let rows = tree.rows(tab, favorites);
             if is_done(&rows) {
                 return rows;
             }
@@ -321,7 +507,6 @@ mod tests {
     fn names(rows: &[Row]) -> Vec<(usize, &str)> {
         fn line(row: &Row) -> (usize, &str) {
             match row {
-                Row::Section(title) => (0, title),
                 Row::Folder { name, depth, .. } => (*depth, name),
                 Row::Note { text, depth } => (*depth, text),
             }
@@ -329,62 +514,93 @@ mod tests {
         rows.iter().map(line).collect()
     }
 
-    #[test]
-    fn folders_are_listed_when_opened() {
-        let home = tempfile::tempdir().unwrap();
-        fs::create_dir_all(home.path().join("B/inside")).unwrap();
-        fs::create_dir_all(home.path().join("a")).unwrap();
-        fs::create_dir_all(home.path().join(".hidden")).unwrap();
-        let mut tree = Tree::new(vec![root(home.path())], no_volumes(), Arc::new(|| {}));
-        assert_eq!(tree.rows(&[]).len(), 2);
-        assert!(tree.nodes.is_empty(), "nothing is read before it is needed");
-
-        tree.set_open(home.path(), true);
-        let rows = tree.rows(&[]);
-        assert_eq!(names(&rows)[2], (1, "Loading…"));
-        let rows = until(&mut tree, &[], |rows| rows.len() == 4);
-        assert_eq!(names(&rows)[2..], [(1, "a"), (1, "B")]);
-
-        // A folder without subfolders loses its arrow once that is known.
-        tree.set_open(&home.path().join("a"), true);
-        until(&mut tree, &[], |rows| {
-            matches!(
-                &rows[2],
-                Row::Folder {
-                    can_open: false,
-                    ..
-                }
-            )
-        });
-        // What was created since is found by a refresh.
-        fs::create_dir(home.path().join("c")).unwrap();
-        tree.refresh();
-        until(&mut tree, &[], |rows| rows.len() == 5);
-        tree.set_open(home.path(), false);
-        assert_eq!(tree.rows(&[]).len(), 2);
+    fn names_of(tree: &Tree, tab: Tab, favorites: &[PathBuf]) -> Vec<(usize, String)> {
+        let rows = tree.rows(tab, favorites);
+        let names = names(&rows).into_iter();
+        names
+            .map(|(depth, name)| (depth, name.to_owned()))
+            .collect()
     }
 
     #[test]
-    fn the_last_folder_and_favorites_can_be_seen() {
+    fn folders_are_listed_when_opened() {
+        let home = tempfile::tempdir().unwrap();
+        for name in ["B/inside", "a", ".hidden"] {
+            fs::create_dir_all(home.path().join(name)).unwrap();
+        }
+        let mut tree = Tree::new(vec![root(home.path())], no_volumes(), Arc::new(|| {}));
+        assert_eq!(tree.rows(Tab::Places, &[]).len(), 1);
+        assert!(tree.nodes.is_empty(), "nothing is read before it is needed");
+
+        tree.set_open(home.path(), true);
+        let rows = tree.rows(Tab::Places, &[]);
+        assert_eq!(names(&rows)[1], (1, "Loading…"));
+        let rows = until(&mut tree, Tab::Places, &[], |rows| rows.len() == 3);
+        assert_eq!(names(&rows)[1..], [(1, "a"), (1, "B")]);
+
+        // A folder without subfolders loses its arrow once that is known.
+        tree.set_open(&home.path().join("a"), true);
+        let has_no_arrow = |row: &Row| matches!(row, Row::Folder { can_open, .. } if !can_open);
+        until(&mut tree, Tab::Places, &[], |rows| has_no_arrow(&rows[1]));
+        // What was created since is found by a refresh.
+        fs::create_dir(home.path().join("c")).unwrap();
+        tree.refresh();
+        until(&mut tree, Tab::Places, &[], |rows| rows.len() == 4);
+        tree.set_open(home.path(), false);
+        assert_eq!(tree.rows(Tab::Places, &[]).len(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn packages_are_left_out() {
+        let home = tempfile::tempdir().unwrap();
+        for name in ["a", "Editor.app"] {
+            fs::create_dir(home.path().join(name)).unwrap();
+        }
+        assert_eq!(folders_in(home.path()).unwrap(), [home.path().join("a")]);
+    }
+
+    #[test]
+    fn each_tab_shows_its_folders_and_what_is_revealed_in_it() {
         let home = tempfile::tempdir().unwrap();
         let shoot = home.path().join("2026/Été d'or");
-        fs::create_dir_all(&shoot).unwrap();
-        let mut tree = Tree::new(vec![root(home.path())], no_volumes(), Arc::new(|| {}));
-        tree.reveal(&shoot);
-        let favorites = [shoot];
-        let rows = until(&mut tree, &favorites, |rows| rows.len() == 6);
-        let title = name(home.path());
+        fs::create_dir_all(shoot.join("Selects")).unwrap();
+        let drive = root(Path::new("/drive"));
+        let volumes: ListVolumes = Arc::new(move || vec![drive.clone()]);
+        let mut tree = Tree::new(vec![root(home.path())], volumes, Arc::new(|| {}));
+        until(&mut tree, Tab::Volumes, &[], |rows| {
+            names(rows) == [(0, "drive")]
+        });
+        let favorites = [shoot.clone()];
+        assert_eq!(tree.rows(Tab::Favorites, &[]), []);
+        let top = tree.reveal(Tab::Places, &favorites, &shoot);
+        assert_eq!(top.as_deref(), Some(home.path()));
+        until(&mut tree, Tab::Places, &favorites, |rows| {
+            let title = name(home.path());
+            names(rows) == [(0, title.as_str()), (1, "2026"), (2, "Été d'or")]
+        });
         assert_eq!(
-            names(&rows),
-            [
-                (0, "Favorites"),
-                (0, "Été d'or"),
-                (0, "Places"),
-                (0, title.as_str()),
-                (1, "2026"),
-                (2, "Été d'or"),
-            ]
+            names_of(&tree, Tab::Favorites, &favorites),
+            [(0, "Été d'or".into())]
         );
+        tree.reveal(Tab::Favorites, &favorites, &shoot.join("Selects"));
+        until(&mut tree, Tab::Favorites, &favorites, |rows| {
+            names(rows) == [(0, "Été d'or"), (1, "Selects")]
+        });
+        assert_eq!(tree.reveal(Tab::Volumes, &favorites, &shoot), None);
+        assert_eq!(names_of(&tree, Tab::Volumes, &favorites).len(), 1);
+    }
+
+    #[test]
+    fn favorites_with_the_same_name_show_their_parent() {
+        let tree = Tree::new(Vec::new(), no_volumes(), Arc::new(|| {}));
+        let favorites = ["/a/Été", "/b/é", "/c/e\u{301}te\u{301}"].map(PathBuf::from);
+        let parents = tree.rows(Tab::Favorites, &favorites);
+        let parents = parents.iter().map(|row| match row {
+            Row::Folder { parent, .. } => parent.as_deref(),
+            Row::Note { .. } => panic!(),
+        });
+        assert_eq!(Vec::from_iter(parents), [Some("a"), None, Some("c")]);
     }
 
     #[test]
@@ -397,11 +613,13 @@ mod tests {
         tree.set_open(&secret, true);
         let rows = until(
             &mut tree,
+            Tab::Places,
             &[],
-            |rows| matches!(&rows[2], Row::Note { text, .. } if text != "Loading…"),
+            |rows| matches!(&rows[1], Row::Note { text, .. } if text != "Loading…"),
         );
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(names(&rows)[2].1.contains("Privacy & Security"));
+        assert!(names(&rows)[1].1.contains("Privacy & Security"));
+        assert!(matches!(&rows[0], Row::Folder { is_gone: false, .. }));
     }
 
     #[test]
@@ -413,23 +631,104 @@ mod tests {
         let list = Arc::clone(&mounted);
         let volumes = Arc::new(move || list.lock().unwrap().clone());
         let mut tree = Tree::new(Vec::new(), volumes, Arc::new(|| {}));
+        assert_eq!(names_of(&tree, Tab::Volumes, &[]), [(0, "Loading…".into())]);
+        until(&mut tree, Tab::Volumes, &[], |rows| {
+            names(rows) == [(0, "No volumes were found.")]
+        });
         // The last folder is on a drive that is connected later.
-        tree.reveal(&shoot);
-        assert_eq!(tree.rows(&[]), []);
-        *mounted.lock().unwrap() = vec![root(drive.path())];
-        until(&mut tree, &[], |rows| names(rows).contains(&(1, "shoot")));
-        // A favorite on it says that it is gone.
-        let favorites = [drive.path().to_owned()];
+        tree.reveal(Tab::Volumes, &[], &shoot);
+        let shown = Root {
+            path: drive.path().to_owned(),
+            name: "My drive".into(),
+        };
+        *mounted.lock().unwrap() = vec![shown.clone()];
+        until(&mut tree, Tab::Volumes, &[], |rows| {
+            names(rows) == [(0, "My drive"), (1, "shoot")]
+        });
+        assert_eq!(tree.take_returned(), [drive.path()]);
+        // A favorite on it says that it is gone, whether it is open or not.
+        let favorites = [drive.path().to_owned(), shoot.clone()];
+        let gone = |rows: &[Row]| -> Vec<bool> {
+            let folders = rows.iter().filter_map(|row| match row {
+                Row::Folder { is_gone, .. } => Some(*is_gone),
+                Row::Note { .. } => None,
+            });
+            folders.collect()
+        };
+        assert_eq!(gone(&tree.rows(Tab::Favorites, &favorites)), [false; 3]);
         mounted.lock().unwrap().clear();
-        until(&mut tree, &[], <[Row]>::is_empty);
-        let rows = tree.rows(&favorites);
-        assert_eq!(names(&rows)[2], (1, "This folder is not available."));
+        until(&mut tree, Tab::Volumes, &[], |rows| {
+            names(rows) == [(0, "No volumes were found.")]
+        });
+        let rows = tree.rows(Tab::Favorites, &favorites);
+        assert_eq!(names(&rows)[..2], [(0, "My drive"), (1, GONE)]);
+        assert_eq!(gone(&rows), [true; 2]);
+        // The path to it is the same as before.
+        let parts = tree.parts(&shoot);
+        assert_eq!(parts[0], shown);
+        assert_eq!((parts.len(), &parts[1].path), (2, &shoot));
         // When it returns, the same folders are open, with what is in them now.
         fs::create_dir(drive.path().join("another")).unwrap();
-        *mounted.lock().unwrap() = vec![root(drive.path())];
-        until(&mut tree, &[], |rows| {
+        *mounted.lock().unwrap() = vec![shown];
+        until(&mut tree, Tab::Favorites, &favorites, |rows| {
             let names = names(rows);
-            names.contains(&(1, "shoot")) && names.contains(&(1, "another"))
+            names.contains(&(1, "shoot"))
+                && names.contains(&(1, "another"))
+                && !gone(rows).contains(&true)
         });
+        assert_eq!(tree.take_returned(), [drive.path()]);
+    }
+
+    #[test]
+    fn a_path_starts_at_its_volume() {
+        let list = [("/", "Startup"), ("/Volumes/Drive", "Drive")].map(|(path, name)| Root {
+            path: path.into(),
+            name: name.into(),
+        });
+        let volumes: ListVolumes = Arc::new(move || list.to_vec());
+        let mut tree = Tree::new(Vec::new(), volumes, Arc::new(|| {}));
+        let parts = |tree: &Tree, path: &str| -> Vec<String> {
+            let parts = tree.parts(Path::new(path));
+            let last = &parts.last().unwrap().path;
+            assert_eq!(last, Path::new(path));
+            parts.into_iter().map(|part| part.name).collect()
+        };
+        // Also before the volumes are known.
+        assert_eq!(parts(&tree, "/Volumes/Drive/a"), ["Drive", "a"]);
+        until(&mut tree, Tab::Volumes, &[], |rows| rows.len() == 2);
+        assert_eq!(parts(&tree, "/Volumes/Drive/a/Été"), ["Drive", "a", "Été"]);
+        assert_eq!(parts(&tree, "/Volumes/Drive"), ["Drive"]);
+        assert_eq!(parts(&tree, "/Users/me"), ["Startup", "Users", "me"]);
+        assert_eq!(parts(&tree, "/"), ["Startup"]);
+        // One that was never connected since the start.
+        assert_eq!(parts(&tree, "/Volumes/Other/a"), ["Other", "a"]);
+        let favorites = ["/Volumes/Other/a", "/Volumes/Drive/a"].map(PathBuf::from);
+        let rows = tree.rows(Tab::Favorites, &favorites);
+        assert!(matches!(&rows[0], Row::Folder { is_gone: true, .. }));
+        assert!(matches!(&rows[1], Row::Folder { is_gone: false, .. }));
+    }
+
+    #[test]
+    fn dropped_folders_are_told_from_files_and_named_as_on_disk() {
+        let home = tempfile::tempdir().unwrap();
+        // Without links in the path.
+        let home = home.path().canonicalize().unwrap();
+        let folder = home.join("\u{c9}t\u{e9}");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(home.join("a.jpg"), "").unwrap();
+        let mut tree = Tree::new(Vec::new(), no_volumes(), Arc::new(|| {}));
+        let given = home.join("E\u{301}te\u{301}");
+        tree.check_dropped(vec![home.join("a.jpg"), given, home.join("gone")]);
+        let start = Instant::now();
+        let dropped = loop {
+            tree.poll();
+            let dropped = tree.take_dropped();
+            if !dropped.is_empty() {
+                break dropped;
+            }
+            assert!(start.elapsed() < LIMIT);
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(dropped, [folder]);
     }
 }

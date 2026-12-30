@@ -1,4 +1,4 @@
-//! Lists the photos of the open folder and reports changes to it.
+//! Lists the photos and folders in the open folder and reports changes to it.
 //!
 //! One thread for each open folder does all of this, so that a drive that no
 //! longer answers holds up nothing but itself. It keeps the last listing and
@@ -14,6 +14,8 @@ use crossbeam_channel::{RecvTimeoutError, Sender, unbounded};
 use culler_core::{Photo, PhotoId, file_name_key, scan};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
+use crate::tree::folders_in;
+
 /// How long a folder must be quiet before it is scanned again.
 const QUIET: Duration = Duration::from_millis(300);
 /// The longest a change waits, as while many files are being copied.
@@ -27,6 +29,8 @@ pub(crate) struct Changes {
     pub added: Vec<Photo>,
     pub changed: Vec<Photo>,
     pub removed: Vec<PathBuf>,
+    /// The folders in it, the first time and whenever they have changed.
+    pub folders: Option<Vec<PathBuf>>,
     /// Photos whose sidecar may have other content now.
     pub touched: Vec<PathBuf>,
     /// The folder was gone in between.
@@ -66,6 +70,7 @@ impl Watch {
             report,
             is_listed: false,
             known: HashMap::new(),
+            folders: Vec::new(),
             problem: None,
             news: News::default(),
         };
@@ -196,6 +201,7 @@ struct FolderWatcher {
     is_listed: bool,
     /// The last listing, by path.
     known: HashMap<PathBuf, Photo>,
+    folders: Vec<PathBuf>,
     /// Why the folder cannot be read, as last reported.
     problem: Option<String>,
     news: News,
@@ -212,8 +218,12 @@ impl FolderWatcher {
         }
         let news = std::mem::take(&mut self.news);
         match listed {
-            Ok(photos) => {
-                let changes = self.compare(photos, news);
+            Ok((photos, folders)) => {
+                let mut changes = self.compare(photos, news);
+                if folders != self.folders || !self.is_listed {
+                    self.folders.clone_from(&folders);
+                    changes.folders = Some(folders);
+                }
                 if changes != Changes::default() || !self.is_listed {
                     self.is_listed = true;
                     (self.report)(Ok(changes));
@@ -231,11 +241,16 @@ impl FolderWatcher {
         }
     }
 
-    fn list(&self) -> std::io::Result<Vec<Photo>> {
+    /// The photos, and unless those in subfolders are among them, the folders.
+    fn list(&self) -> std::io::Result<(Vec<Photo>, Vec<PathBuf>)> {
         let photos = scan(&self.folder, self.recursive)?;
+        let folders = match self.recursive {
+            true => Vec::new(),
+            false => folders_in(&self.folder)?,
+        };
         // A drive can go in the middle of a scan, which then finds less.
         std::fs::read_dir(&self.folder)?;
-        Ok(photos)
+        Ok((photos, folders))
     }
 
     /// Whether the folder is being watched now.
@@ -379,8 +394,47 @@ mod tests {
     }
 
     #[test]
+    fn folders_that_come_and_go_are_reported() {
+        let fixture = watched(&["a.jpg"], true);
+        assert_eq!(fixture.changes().folders, Some(Vec::new()));
+        let path = |name: &str| fixture.folder.path().join(name);
+        for name in ["b", "a", ".hidden"] {
+            fs::create_dir(path(name)).unwrap();
+        }
+        let next = || {
+            loop {
+                if let Some(folders) = fixture.changes().folders {
+                    return folders;
+                }
+            }
+        };
+        let mut folders = next();
+        while folders.len() < 2 {
+            folders = next();
+        }
+        assert_eq!(folders, [path("a"), path("b")]);
+        fs::remove_dir(path("a")).unwrap();
+        assert_eq!(next(), [path("b")]);
+        // With their photos in the list, they are not needed.
+        let (sender, reports) = unbounded();
+        let report = Box::new(move |found| {
+            let _ = sender.send(found);
+        });
+        let _watch = Watch::with_events(fixture.folder.path().to_owned(), true, false, report);
+        let changes: Changes = reports.recv_timeout(LIMIT).unwrap().unwrap();
+        assert_eq!(
+            (changes.added.len(), changes.folders),
+            (1, Some(Vec::new()))
+        );
+    }
+
+    #[test]
     fn an_empty_folder_is_reported_too() {
-        assert_eq!(watched(&[], false).changes(), Changes::default());
+        let nothing = Changes {
+            folders: Some(Vec::new()),
+            ..Changes::default()
+        };
+        assert_eq!(watched(&[], false).changes(), nothing);
     }
 
     #[test]

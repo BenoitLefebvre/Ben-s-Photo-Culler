@@ -1,24 +1,29 @@
 //! The parts that only macOS has.
 #![allow(unsafe_code)]
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::CreationContext;
-use eframe::egui::{self, ViewportCommand, ViewportId};
+use eframe::egui::{self, ColorImage, Pos2, ViewportCommand, ViewportId, pos2};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSMenu, NSView};
-use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3};
+use objc2_app_kit::{NSApplication, NSGraphicsContext, NSMenu, NSView, NSWorkspace};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, kCGColorSpaceDisplayP3,
+};
 use objc2_foundation::{
-    NSAppleEventDescriptor, NSAppleEventManager, NSFileManager, NSProcessInfo, NSString,
-    NSVolumeEnumerationOptions,
+    NSAppleEventDescriptor, NSAppleEventManager, NSArray, NSFileManager, NSNumber, NSPoint,
+    NSProcessInfo, NSRect, NSSize, NSString, NSURL, NSURLIsHiddenKey, NSURLIsPackageKey,
+    NSURLResourceKey, NSVolumeEnumerationOptions,
 };
 use objc2_quartz_core::{CALayer, CAMetalLayer};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::Folders;
+use crate::icons::IconSize;
 use crate::tree::Root;
 
 /// `None` if the home folder is not known.
@@ -198,9 +203,160 @@ pub fn volumes() -> Vec<Root> {
     })
 }
 
+/// Whether `folder` is one that the Finder does not show as a folder: it is
+/// hidden, or a package such as an app or a photo library. Not for the window's
+/// thread, as this reads the disk.
+pub fn is_left_out(folder: &Path) -> bool {
+    // SAFETY: constants of the system, valid as long as the app runs.
+    let keys = unsafe { [NSURLIsHiddenKey, NSURLIsPackageKey] };
+    is_any(folder, &keys)
+}
+
+/// Whether the Finder shows `folder` as a single file. Not for the window's
+/// thread.
+pub fn is_package(folder: &Path) -> bool {
+    // SAFETY: as above.
+    let keys = unsafe { [NSURLIsPackageKey] };
+    is_any(folder, &keys)
+}
+
+fn is_any(folder: &Path, keys: &[&NSURLResourceKey]) -> bool {
+    autoreleasepool(|_| {
+        let path = NSString::from_str(&folder.to_string_lossy());
+        let url = NSURL::fileURLWithPath_isDirectory(&path, true);
+        // Without an answer, it is better to show it.
+        let Ok(values) = url.resourceValuesForKeys_error(&NSArray::from_slice(keys)) else {
+            return false;
+        };
+        let values = values.allValues();
+        let mut values = values.iter();
+        values.any(|value| {
+            let number = value.downcast_ref::<NSNumber>();
+            number.is_some_and(NSNumber::boolValue)
+        })
+    })
+}
+
+/// The icon that the Finder shows for `folder`, in Display P3. Not for the
+/// window's thread: the drive may have to answer first.
+///
+/// Apple's documentation allows `iconForFile:` on any thread, and to draw an
+/// image on another thread than the main one, in a context of its own.
+pub fn icon(folder: &Path, size: IconSize) -> Option<ColorImage> {
+    // For a folder that is gone, there would be the icon of a document.
+    if !folder.is_dir() {
+        return None;
+    }
+    autoreleasepool(|_| {
+        let path = NSString::from_str(&folder.to_string_lossy());
+        let icon = NSWorkspace::sharedWorkspace().iconForFile(&path);
+        let side = size.pixels as usize;
+        let mut pixels = vec![0u8; side * side * 4];
+        // SAFETY: a constant of the system, valid as long as the app runs.
+        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceDisplayP3 }))?;
+        // SAFETY: `pixels` has room for `side` rows of 4 bytes per pixel, and is
+        // neither moved nor read before the context is gone.
+        let context = unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                side,
+                side,
+                8,
+                side * 4,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0,
+            )
+        }?;
+        // In points, so that the drawing made for this scale is chosen.
+        let scale = f64::from(size.scale);
+        CGContext::scale_ctm(Some(&context), scale, scale);
+        let points = f64::from(size.pixels) / scale;
+        let area = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(points, points));
+        let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(&context, false);
+        NSGraphicsContext::saveGraphicsState_class();
+        NSGraphicsContext::setCurrentContext(Some(&graphics));
+        icon.drawInRect(area);
+        graphics.flushGraphics();
+        NSGraphicsContext::restoreGraphicsState_class();
+        drop((graphics, context));
+        Some(ColorImage::from_rgba_premultiplied([side, side], &pixels))
+    })
+}
+
+/// Where the pointer is in the window, in points of the system. While something
+/// is dragged in from another app, the window is not told.
+pub fn pointer(frame: &eframe::Frame) -> Option<Pos2> {
+    let view = view(frame)?;
+    let at = view.window()?.mouseLocationOutsideOfEventStream();
+    let at = view.convertPoint_fromView(at, None);
+    let y = if view.isFlipped() {
+        at.y
+    } else {
+        view.bounds().size.height - at.y
+    };
+    Some(pos2(at.x as f32, y as f32))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::Path;
+
+    use crate::icons::IconSize;
+
+    #[test]
+    fn hidden_folders_and_packages_are_left_out() {
+        let folder = tempfile::tempdir().unwrap();
+        let make = |name: &str| {
+            let path = folder.path().join(name);
+            fs::create_dir(&path).unwrap();
+            path
+        };
+        assert!(!super::is_left_out(&make("Été d'or")));
+        assert!(!super::is_left_out(&make("2026.01.02")));
+        for name in ["Editor.app", "Mine.photoslibrary"] {
+            let package = make(name);
+            assert!(super::is_left_out(&package), "{name}");
+            assert!(super::is_package(&package), "{name}");
+        }
+        let hidden = make("hidden");
+        let mut chflags = std::process::Command::new("/usr/bin/chflags");
+        assert!(
+            chflags
+                .arg("hidden")
+                .arg(&hidden)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(super::is_left_out(&hidden));
+        assert!(!super::is_package(&hidden));
+        assert!(!super::is_left_out(&folder.path().join("gone")));
+    }
+
+    #[test]
+    fn folders_have_an_icon_in_every_size() {
+        let folder = tempfile::tempdir().unwrap();
+        for (pixels, scale) in [(16, 1), (32, 2), (32, 1), (192, 2), (512, 2)] {
+            let size = IconSize { pixels, scale };
+            // As the app does it, on another thread.
+            let path = folder.path().to_owned();
+            let icon = std::thread::spawn(move || super::icon(&path, size));
+            let icon = icon.join().unwrap().unwrap();
+            let side = pixels as usize;
+            assert_eq!(icon.resolution(), [side; 2]);
+            let at = |x: usize, y: usize| icon.pixels()[y * side + x];
+            assert_eq!(at(0, 0).a(), 0, "around it, nothing is drawn");
+            let middle = at(side / 2, side / 2);
+            assert_eq!(middle.a(), 255);
+            assert!(middle.b() > middle.r(), "folders are blue: {middle:?}");
+        }
+        let size = IconSize {
+            pixels: 16,
+            scale: 1,
+        };
+        assert!(super::icon(&folder.path().join("gone"), size).is_none());
+    }
 
     #[test]
     fn the_app_can_be_named() {

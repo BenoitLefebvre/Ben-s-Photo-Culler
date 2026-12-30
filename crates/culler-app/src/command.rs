@@ -17,6 +17,11 @@ pub enum Command {
     ToggleLabel(Label),
     /// Opens the focused photo, or returns to the grid.
     ToggleLoupe,
+    /// Opens the focused folder.
+    OpenFolder,
+    /// Opens the folder that the open one is in.
+    OpenParent,
+    SelectAll,
     /// Switches between fit and 100%.
     ToggleZoom,
     /// Returns from the loupe to the grid.
@@ -37,6 +42,8 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
         return match key {
             Key::Z if mods.shift => Some(Command::Redo),
             Key::Z => Some(Command::Undo),
+            Key::ArrowUp if !mods.shift => Some(Command::OpenParent),
+            Key::A if !mods.shift => Some(Command::SelectAll),
             _ => None,
         };
     }
@@ -67,6 +74,7 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
         _ if mods.shift => return None,
         Key::X => Command::ToggleReject,
         Key::Space => Command::ToggleLoupe,
+        Key::Enter => Command::OpenFolder,
         Key::Z => Command::ToggleZoom,
         Key::O => Command::ToggleLook,
         Key::Escape => Command::Back,
@@ -89,7 +97,10 @@ pub fn pressed(ctx: &egui::Context) -> Vec<Command> {
             .filter(|command| {
                 let is_for_control = matches!(
                     command,
-                    Command::Move { .. } | Command::ToggleLoupe | Command::Back
+                    Command::Move { .. }
+                        | Command::ToggleLoupe
+                        | Command::OpenFolder
+                        | Command::Back
                 );
                 !(has_control && is_for_control)
             })
@@ -161,6 +172,9 @@ mod tests {
             (Key::Z, none, Command::ToggleZoom),
             (Key::Escape, none, Command::Back),
             (Key::O, none, Command::ToggleLook),
+            (Key::Enter, none, Command::OpenFolder),
+            (Key::ArrowUp, CMD, Command::OpenParent),
+            (Key::A, CMD, Command::SelectAll),
             (Key::Z, CMD, Command::Undo),
             (Key::Z, CMD | shift, Command::Redo),
         ] {
@@ -178,6 +192,9 @@ mod tests {
             (Key::Num3, Modifiers::ALT),
             (Key::Z, Modifiers::CTRL),
             (Key::X, Modifiers::SHIFT),
+            (Key::Enter, Modifiers::SHIFT),
+            (Key::ArrowUp, CMD | Modifiers::SHIFT),
+            (Key::A, CMD | Modifiers::SHIFT),
         ] {
             assert_eq!(command_for(key, mods), None, "{key:?} {mods:?}");
         }
@@ -205,5 +222,8 @@ mod tests {
         assert_eq!(command_of(&held), None);
         let held = press(Key::ArrowRight, Some(Key::ArrowRight), none, true);
         assert_eq!(command_of(&held), go(1, 0, false));
+        for (key, modifiers) in [(Key::Enter, none), (Key::ArrowUp, CMD)] {
+            assert_eq!(command_of(&press(key, None, modifiers, true)), None);
+        }
     }
 }

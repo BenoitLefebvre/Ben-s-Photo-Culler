@@ -1,11 +1,14 @@
 //! What the window shows. Each part draws from [`CullerApp`] and changes it.
 
 pub mod details;
-mod folders;
+pub mod folders;
 pub mod grid;
+mod icon;
 mod loupe;
 mod marks;
+mod path_bar;
 mod status;
+mod tile;
 mod toolbar;
 
 use std::ops::RangeInclusive;
@@ -26,6 +29,9 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     Panel::top("toolbar")
         .frame(bar)
         .show(ui, |ui| toolbar::show(ui, app));
+    Panel::top("path")
+        .frame(bar.inner_margin(Margin::symmetric(8, 3)))
+        .show(ui, |ui| path_bar::show(ui, app));
     Panel::bottom("status")
         .frame(bar)
         .show(ui, |ui| status::show(ui, app));
@@ -130,7 +136,7 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
         return message(ui, "No folder is open", text);
     };
     let folder = crate::tree::name(folder);
-    if app.library.photos().is_empty() {
+    if app.library.photos().is_empty() && app.tiles.is_empty() {
         if let Some(fault) = app.library.folder_fault() {
             let text = status::with_hint(fault);
             return message(ui, "This folder cannot be shown", &text);
@@ -145,13 +151,14 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
         let text = if app.settings.include_subfolders {
             format!("There are no photos in “{folder}” or its subfolders.")
         } else {
-            format!("There are no photos in “{folder}” itself. Subfolders are not included.")
+            format!("There are no photos and no folders in “{folder}”.")
         };
         return message(ui, "No photos here", &text);
     }
-    if app.selection.visible().is_empty() {
-        let count = status::count(app.library.photos().len());
-        let text = format!("The folder “{folder}” has {count} photos.");
+    let has_match = app.library.photos().is_empty() || !app.selection.visible().is_empty();
+    if !has_match && app.tiles.is_empty() {
+        let count = status::plural(app.library.photos().len(), "photo");
+        let text = format!("The folder “{folder}” has {count}.");
         message(ui, "No photos match the filter", &text);
         ui.vertical_centered(|ui| {
             ui.add_space(8.0);
@@ -162,8 +169,29 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
         });
         return;
     }
-    if app.look == Look::Original {
-        original_note(ui, app);
+    if !has_match
+        && note(
+            ui,
+            "filtered",
+            "No photos match the filter",
+            "Clear filter",
+            "Show all photos again",
+        )
+    {
+        app.filter = Default::default();
+        app.view_changed();
+    }
+    let has_note = app.look == Look::Original;
+    if has_note
+        && note(
+            ui,
+            "original",
+            "Original look, without edits",
+            "Show edits",
+            "Show the edited look (O)",
+        )
+    {
+        app.run(Command::ToggleLook);
     }
     match app.mode {
         Mode::Grid => grid::show(ui, app),
@@ -171,20 +199,20 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
     }
 }
 
-/// Says that the photos are not shown as edited.
-fn original_note(ui: &mut Ui, app: &mut CullerApp) {
+/// A line above the photos, with a button. True if that was clicked.
+fn note(ui: &mut Ui, id: &str, text: &str, button: &str, tip: &str) -> bool {
     let bar = Frame::new()
         .fill(theme::SELECTED)
         .inner_margin(Margin::symmetric(12, 4));
-    Panel::top("original").frame(bar).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label("Original look, without edits");
-            let button = ui.button("Show edits");
-            if button.on_hover_text("Show the edited look (O)").clicked() {
-                app.run(Command::ToggleLook);
-            }
+    let panel = Panel::top(IdSalt::new(id)).frame(bar);
+    let shown = panel.show(ui, |ui| {
+        let line = ui.horizontal(|ui| {
+            ui.label(text);
+            ui.button(button).on_hover_text(tip).clicked()
         });
+        line.inner
     });
+    shown.inner
 }
 
 /// A heading and a sentence where the photos would be.

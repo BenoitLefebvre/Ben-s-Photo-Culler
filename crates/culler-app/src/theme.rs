@@ -23,6 +23,8 @@ pub const HOVERED: Color32 = Color32::from_gray(0x33);
 pub const TEXT: Color32 = Color32::from_gray(0xdc);
 /// Less important text. At least 4.5 to 1 on every gray above.
 pub const WEAK_TEXT: Color32 = Color32::from_gray(0xb4);
+/// What cannot be used now, such as a folder on a drive that is not connected.
+pub const DIMMED: Color32 = Color32::from_gray(0x94);
 /// Marks that show what could be there, such as empty stars.
 pub const FAINT: Color32 = Color32::from_gray(0x84);
 /// Selection and focus. Far from all five label colors.

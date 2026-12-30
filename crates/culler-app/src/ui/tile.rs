@@ -1,0 +1,83 @@
+//! A folder in the grid.
+
+use std::path::Path;
+
+use eframe::egui::{Align2, Id, Rect, Role, Sense, Ui, WidgetInfo};
+
+use super::grid::{self, Action};
+use super::{folders, icon, marks};
+use crate::app::CullerApp;
+use crate::theme;
+
+/// The sides that an icon can have, in physical pixels. Between them, an icon
+/// keeps its size, so that a new one is not needed for every step of the slider.
+const SIDES: [f32; 12] = [
+    48.0, 64.0, 80.0, 96.0, 128.0, 160.0, 192.0, 256.0, 320.0, 384.0, 448.0, 512.0,
+];
+
+/// The largest side that fits in `room`.
+fn side(room: f32) -> f32 {
+    let fitting = SIDES.into_iter().rev().find(|side| *side <= room);
+    fitting.unwrap_or(SIDES[0])
+}
+
+pub fn show(
+    ui: &mut Ui,
+    app: &mut CullerApp,
+    folder: &Path,
+    rect: Rect,
+    action: &mut Option<Action>,
+) {
+    let name = crate::tree::name(folder);
+    let is_focused = app.focused_folder() == Some(folder);
+    let is_hovered = ui.rect_contains_pointer(rect);
+    // Not reached with Tab, like the photos.
+    let response = ui.interact(rect, Id::unique(("folder", folder)), Sense::CLICK);
+    response.widget_info(|| {
+        let text = format!("{name}, folder");
+        WidgetInfo::selected(Role::ListBoxOption, true, is_focused, text)
+    });
+    if ui.is_rect_visible(rect) {
+        grid::paint_plate(ui.painter(), rect, is_focused, is_focused, is_hovered);
+        let (image, name_row) = grid::image_and_name(rect);
+        let scale = ui.pixels_per_point();
+        let side = side(image.width().min(image.height()) * scale) / scale;
+        icon::show(ui, app, folder, image.center(), side, false);
+        let font = theme::small();
+        let shown = marks::shorten(ui, &name, &font, name_row.width());
+        if is_hovered && shown != name {
+            grid::tip(ui, name_row, Id::unique(("folder name", folder)), &name);
+        }
+        let at = name_row.left_center();
+        ui.painter()
+            .text(at, Align2::LEFT_CENTER, shown, font, theme::TEXT);
+    }
+
+    if folders::menu(&response, folder, app.is_favorite(folder)) {
+        app.toggle_favorite(folder);
+    }
+    if response.double_clicked() {
+        *action = Some(Action::OpenFolder(folder.to_owned()));
+    } else if response.clicked() {
+        let modifiers = ui.input(|input| input.modifiers);
+        *action = Some(Action::Focus(folder.to_owned(), modifiers));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_icon_is_never_larger_than_its_room() {
+        for (room, expected) in [
+            (93.0, 80.0),
+            (96.0, 96.0),
+            (400.0, 384.0),
+            (900.0, 512.0),
+            (10.0, 48.0),
+        ] {
+            assert_eq!(side(room), expected);
+        }
+    }
+}

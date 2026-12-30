@@ -1,0 +1,1030 @@
+//! Folders in the grid, the tabs of the left panel and the path bar.
+
+mod support;
+#[path = "support/window.rs"]
+mod window;
+
+use std::sync::Mutex;
+
+use culler_app::app::{Config, Mode};
+use culler_app::icons::IconSize;
+use culler_app::tree::{Root, Tab};
+use culler_core::SortKey;
+use eframe::egui::accesskit::{Role, Toggled};
+use eframe::egui::{
+    self, Color32, ColorImage, DroppedFile, Event, HoveredFile, Key, Modifiers, PointerButton,
+    Pos2, vec2,
+};
+use egui_kittest::kittest::{NodeT, Queryable};
+use support::*;
+use window::{CMD, Window};
+
+const SHIFT: Modifiers = Modifiers::SHIFT;
+const STARS: fn(u8) -> Option<Rating> = |stars| Some(Rating::Stars(stars));
+
+/// Three folders and three photos.
+fn both() -> Fixture {
+    let fixture = Fixture::with(&["a.jpg", "b.jpg", "c.jpg"]);
+    for name in ["Shoot 10", "Shoot 2/Selects", "Été d'or"] {
+        fs::create_dir_all(fixture.path(name)).unwrap();
+    }
+    fixture.photo("Shoot 2/x.jpg", BLUE);
+    fixture
+}
+
+const TILES: [&str; 3] = ["Été d'or", "Shoot 2", "Shoot 10"];
+
+fn both_loaded(fixture: &Fixture) -> Window {
+    let window = fixture.loaded_window(3);
+    assert_eq!(window.tiles(), TILES);
+    window
+}
+
+fn opened(window: &mut Window) -> PathBuf {
+    window.app().settings.last_folder.clone().unwrap()
+}
+
+/// Waits until the open folder has been listed.
+#[track_caller]
+fn listed(window: &mut Window) {
+    window.until("the folder", |app| app.library.is_listed());
+    window.harness.run_ok();
+}
+
+/// The rows of the panel, from top to bottom.
+fn rows(window: &Window) -> Vec<String> {
+    let width = 220.0;
+    let cells = window.harness.get_all_by_role(Role::ListBoxOption);
+    let rows = cells.filter(|cell| cell.rect().right() <= width + 1.0);
+    let mut rows: Vec<_> = rows
+        .map(|row| {
+            (
+                row.rect().top() as i32,
+                row.accesskit_node().label().unwrap(),
+            )
+        })
+        .collect();
+    rows.sort();
+    rows.into_iter().map(|(_, name)| name).collect()
+}
+
+#[track_caller]
+fn until_rows(window: &mut Window, expected: &[&str]) {
+    let start = Instant::now();
+    while rows(window) != expected {
+        assert!(start.elapsed() < LIMIT, "{:?}", rows(window));
+        window.harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Clicks an entry of the open menu.
+#[track_caller]
+fn choose(window: &mut Window, text: &str) {
+    window.harness.run_steps(30);
+    let all = window.harness.get_all_by_label(text);
+    // The star of a row can have the same name, and the button above them.
+    let wide = all.filter(|node| node.rect().width() > 50.0);
+    let entry = wide.max_by_key(|node| node.rect().left() as i32);
+    entry.unwrap().click();
+    window.harness.run();
+}
+
+/// Clicks twice, with a frame in between.
+fn double_click_at(window: &mut Window, pos: Pos2) {
+    window.harness.run_steps(30);
+    window.harness.event(Event::PointerMoved(pos));
+    window.harness.step();
+    for _ in 0..2 {
+        click_at(window, pos);
+    }
+}
+
+fn click_at(window: &mut Window, pos: Pos2) {
+    let click = [true, false].map(|pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    });
+    window.harness.input_mut().events.extend(click);
+    window.harness.step();
+}
+
+fn is_row_selected(window: &Window, name: &str) -> bool {
+    let rows = window
+        .harness
+        .get_all_by_role_and_label(Role::ListBoxOption, name);
+    let mut rows = rows.map(|row| row.accesskit_node().toggled());
+    rows.any(|is| is == Some(Toggled::True))
+}
+
+/// The parts of the path that are shown, from left to right.
+fn path(window: &Window) -> Vec<String> {
+    let bar = window
+        .harness
+        .get_by_label("Go to the parent folder (Cmd+Up)");
+    let bar = bar.rect();
+    let buttons = window.harness.get_all_by_role(Role::Button);
+    let parts = buttons.filter(|button| {
+        let rect = button.rect();
+        rect.left() >= bar.right() && (rect.center().y - bar.center().y).abs() < 2.0
+    });
+    let mut parts: Vec<_> = parts
+        .map(|part| {
+            (
+                part.rect().left() as i32,
+                part.accesskit_node().label().unwrap(),
+            )
+        })
+        .collect();
+    parts.sort();
+    parts.into_iter().map(|(_, name)| name).collect()
+}
+
+fn click_part(window: &mut Window, name: &str) {
+    window.harness.run_steps(30);
+    let part = window.harness.get_by_role_and_label(Role::Button, name);
+    part.click();
+    window.harness.run_ok();
+}
+
+/// Volumes that a test can connect and disconnect.
+fn volumes(config: &mut Config, all: &[(&Path, &str)]) -> Arc<Mutex<Vec<Root>>> {
+    let all = all.iter().map(|(path, name)| Root {
+        path: path.to_path_buf(),
+        name: (*name).to_owned(),
+    });
+    let mounted = Arc::new(Mutex::new(Vec::from_iter(all)));
+    let list = Arc::clone(&mounted);
+    config.volumes = Arc::new(move || list.lock().unwrap().clone());
+    mounted
+}
+
+#[derive(Debug)]
+struct Dropped(PathBuf);
+
+impl DroppedFile for Dropped {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        panic!("it is not to be read")
+    }
+}
+
+fn drop_at(window: &mut Window, at: Pos2, paths: &[PathBuf]) {
+    window.harness.hover_at(at);
+    let input = window.harness.input_mut();
+    let hovered = paths.iter().map(|path| HoveredFile {
+        path: Some(path.clone()),
+        ..Default::default()
+    });
+    input.hovered_files = hovered.collect();
+    window.harness.run_steps(3);
+    let input = window.harness.input_mut();
+    input.hovered_files.clear();
+    for path in paths {
+        input.dropped_files.push(Arc::new(Dropped(path.clone())));
+    }
+    window.harness.step();
+}
+
+fn center(window: &Window, text: &str) -> Pos2 {
+    window.harness.get_by_label(text).rect().center()
+}
+
+#[test]
+fn folders_come_first_in_name_order_whatever_the_photos_do() {
+    let fixture = both();
+    fixture.write("a.xmp", sidecar(r#"xmp:Rating="5""#));
+    let mut window = both_loaded(&fixture);
+    for key in [
+        SortKey::Captured,
+        SortKey::Name,
+        SortKey::Rating,
+        SortKey::Size,
+        SortKey::Modified,
+    ] {
+        window.app().sort.key = key;
+        for order in [
+            "Ascending order. Click for descending.",
+            "Descending order. Click for ascending.",
+        ] {
+            window.click(order);
+            assert_eq!(window.tiles(), TILES, "{key:?}");
+            let last = window.cell("Shoot 10, folder").rect();
+            let photos = ["a.jpg, 5 stars", "b.jpg", "c.jpg"];
+            for photo in photos.map(|name| window.cell(name).rect()) {
+                let is_after = photo.top() > last.top() || photo.left() > last.right();
+                assert!(is_after, "{key:?}");
+                assert!((photo.size() - last.size()).length() < 0.01);
+            }
+        }
+    }
+    window.click("Show 5 stars");
+    assert_eq!(
+        (window.shown(), window.tiles()),
+        (vec!["a".into()], TILES.map(String::from).to_vec())
+    );
+    window.harness.get_by_label_contains("1 of 3 photos");
+    // With no photo left, the folders are still there.
+    window.click("≥");
+    window.click("Show exactly 4 stars");
+    assert!(window.shown().is_empty());
+    assert_eq!(window.tiles(), TILES);
+    window.harness.get_by_label("No photos match the filter");
+    window.click("Clear filter");
+    assert_eq!(window.shown().len(), 3);
+}
+
+#[test]
+fn a_folder_opens_with_a_double_click_or_enter() {
+    let fixture = both();
+    let mut window = both_loaded(&fixture);
+    window.click_cell("Shoot 2, folder", Modifiers::NONE);
+    assert_eq!(window.focused_tile().as_deref(), Some("Shoot 2"));
+    assert_eq!(opened(&mut window), fixture.folder.path());
+    let pos = window.cell("Shoot 2, folder").rect().center();
+    double_click_at(&mut window, pos);
+    assert_eq!(opened(&mut window), fixture.path("Shoot 2"));
+    listed(&mut window);
+    assert_eq!(
+        (window.shown(), window.tiles()),
+        (vec!["x".into()], vec!["Selects".into()])
+    );
+    assert_eq!(window.focused_tile(), None);
+
+    window.press(Key::Enter);
+    assert_eq!(
+        opened(&mut window),
+        fixture.path("Shoot 2"),
+        "nothing has the focus"
+    );
+    window.press(Key::ArrowRight);
+    window.press(Key::Enter);
+    assert_eq!(opened(&mut window), fixture.path("Shoot 2/Selects"));
+    listed(&mut window);
+    window.harness.get_by_label("No photos here");
+}
+
+#[test]
+fn enter_and_space_do_nothing_new_on_a_photo() {
+    let fixture = both();
+    let mut window = both_loaded(&fixture);
+    window.click_cell("a.jpg", Modifiers::NONE);
+    window.press(Key::Enter);
+    assert_eq!(opened(&mut window), fixture.folder.path());
+    assert_eq!(window.app().mode, Mode::Grid);
+    window.click_cell("Shoot 2, folder", Modifiers::NONE);
+    window.press(Key::Space);
+    assert_eq!(window.app().mode, Mode::Grid, "a folder is no photo");
+}
+
+#[test]
+fn the_way_up_leads_to_the_folder_just_left() {
+    let fixture = both();
+    for by_key in [true, false] {
+        let mut window = both_loaded(&fixture);
+        window.app().go_to(fixture.path("Shoot 2/Selects"));
+        listed(&mut window);
+        for left in ["Selects", "Shoot 2"] {
+            match by_key {
+                true => window.press_with(CMD, Key::ArrowUp),
+                false => window.click("Go to the parent folder (Cmd+Up)"),
+            }
+            window.until("the folder", |app| app.focused_folder().is_some());
+            assert_eq!(window.focused_tile().as_deref(), Some(left));
+        }
+        assert_eq!(opened(&mut window), fixture.folder.path());
+        window.press(Key::ArrowRight);
+        assert_eq!(window.focused_tile().as_deref(), Some("Shoot 10"));
+    }
+}
+
+#[test]
+fn nothing_is_above_a_volume() {
+    let fixture = both();
+    let mut config = fixture.window_config();
+    volumes(&mut config, &[(fixture.folder.path(), "Drive")]);
+    let mut window = fixture.window_with(config);
+    window.until("the folders", |app| app.library.is_listed());
+    window.click("Volumes");
+    until_rows(&mut window, &["Drive"]);
+    window.press_with(CMD, Key::ArrowUp);
+    window.click("Go to the parent folder (Cmd+Up)");
+    assert_eq!(opened(&mut window), fixture.folder.path());
+}
+
+#[test]
+fn the_focus_far_down_is_brought_into_view_on_the_way_up() {
+    let fixture = Fixture::new();
+    for number in 0..200 {
+        fs::create_dir(fixture.path(&format!("Shoot {number}"))).unwrap();
+    }
+    let mut window = fixture.window();
+    listed(&mut window);
+    assert!(
+        window.tiles().len() < 30,
+        "only those on screen are laid out"
+    );
+    window.app().go_to(fixture.path("Shoot 150"));
+    listed(&mut window);
+    window.press_with(CMD, Key::ArrowUp);
+    window.until("the folder", |app| app.focused_folder().is_some());
+    window.harness.run();
+    let cell = window.cell("Shoot 150, folder").rect();
+    assert!(cell.top() > 60.0 && cell.bottom() < 780.0, "{cell:?}");
+    // Another folder begins at its top, not where this one was.
+    for number in 0..200 {
+        fs::create_dir(fixture.path(&format!("Shoot 7/{number}"))).unwrap();
+    }
+    window.app().go_to(fixture.path("Shoot 7"));
+    listed(&mut window);
+    assert_eq!(window.tiles()[0], "0");
+    assert!(window.cell("0, folder").rect().top() < 120.0);
+}
+
+#[test]
+fn marks_do_nothing_while_a_folder_has_the_focus() {
+    let fixture = both();
+    for by_click in [true, false] {
+        let mut window = both_loaded(&fixture);
+        window.click_cell("a.jpg", Modifiers::NONE);
+        window.click_cell("b.jpg", SHIFT);
+        assert_eq!(window.selected(), ["a", "b"]);
+        match by_click {
+            true => window.click_cell("Shoot 10, folder", Modifiers::NONE),
+            false => {
+                window.click_cell("a.jpg", Modifiers::NONE);
+                window.press(Key::ArrowLeft);
+            }
+        }
+        assert_eq!(window.focused_tile().as_deref(), Some("Shoot 10"));
+        assert!(window.selected().is_empty());
+        for key in [Key::Num3, Key::Num6, Key::X, Key::Num0] {
+            window.press(key);
+        }
+        for name in ["a", "b", "c"] {
+            let id = window.id(name);
+            let photo = window.app().photo(id).unwrap();
+            assert_eq!((photo.xmp.rating, &photo.xmp.label), (None, &None));
+        }
+        assert_eq!(window.app().library.pending_saves(), 0);
+    }
+    let files = fs::read_dir(fixture.folder.path()).unwrap();
+    assert_eq!(files.count(), 6, "nothing was written");
+}
+
+#[test]
+fn a_folder_is_never_selected() {
+    let fixture = both();
+    let mut window = both_loaded(&fixture);
+    window.press(Key::ArrowRight);
+    assert_eq!(window.focused_tile().as_deref(), Some(TILES[0]));
+    window.press_with(CMD, Key::A);
+    assert_eq!(window.selected(), ["a", "b", "c"]);
+    assert_eq!(window.focused_tile(), None);
+    window.press(Key::Num2);
+    assert_eq!(window.rating("c"), STARS(2));
+
+    // A range ends at the first photo.
+    window.click_cell("b.jpg, 2 stars", Modifiers::NONE);
+    for key in [Key::ArrowLeft, Key::ArrowLeft, Key::ArrowUp] {
+        window.press_with(SHIFT, key);
+        assert_eq!(window.selected(), ["a", "b"]);
+        assert_eq!(window.focused_tile(), None);
+    }
+    // These clicks add to a selection, and a folder cannot be added.
+    for modifiers in [CMD, SHIFT] {
+        window.click_cell("Shoot 2, folder", modifiers);
+        assert_eq!(window.selected(), ["a", "b"]);
+        assert_eq!(window.focused_tile(), None);
+    }
+    // From a folder, Shift adds nothing either.
+    window.click_cell("Shoot 2, folder", Modifiers::NONE);
+    window.press_with(SHIFT, Key::ArrowRight);
+    assert_eq!(window.focused_tile().as_deref(), Some("Shoot 10"));
+    window.press_with(SHIFT, Key::ArrowRight);
+    assert_eq!(
+        (window.selected(), window.focused_tile()),
+        (vec!["a".into()], None)
+    );
+}
+
+#[test]
+fn the_arrow_keys_keep_their_column_from_folders_to_photos() {
+    let fixture = both();
+    let mut window = both_loaded(&fixture);
+    let left = |window: &Window, text| window.cell(text).rect().left();
+    // Three columns: the photos are exactly below the folders.
+    assert_eq!(left(&window, "Shoot 2, folder"), left(&window, "b.jpg"));
+    window.click_cell("Shoot 2, folder", Modifiers::NONE);
+    window.press(Key::ArrowDown);
+    assert_eq!(window.selected(), ["b"]);
+    window.press(Key::ArrowUp);
+    assert_eq!(window.focused_tile().as_deref(), Some("Shoot 2"));
+    fs::create_dir(fixture.path("z")).unwrap();
+    window.until_text("z, folder");
+    window.click_cell("Shoot 2, folder", Modifiers::NONE);
+    window.press(Key::ArrowDown);
+    assert_eq!(window.selected(), ["a"]);
+}
+
+#[test]
+fn with_subfolders_included_there_are_no_tiles() {
+    let fixture = both();
+    let mut window = both_loaded(&fixture);
+    window.click("Include subfolders");
+    window.until("all photos", |app| app.selection.visible().len() == 4);
+    window.harness.run_ok();
+    assert!(window.tiles().is_empty());
+    window.press(Key::ArrowRight);
+    assert_eq!(window.focused_tile(), None);
+    // The way up still works.
+    window.app().go_to(fixture.path("Shoot 2"));
+    listed(&mut window);
+    window.press_with(CMD, Key::ArrowUp);
+    assert_eq!(opened(&mut window), fixture.folder.path());
+    window.click("Include subfolders");
+    window.until_text("Shoot 2, folder");
+}
+
+#[test]
+fn only_folders_are_no_empty_folder() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.path("2026")).unwrap();
+    let mut window = fixture.window();
+    window.until_text("2026, folder");
+    assert!(window.harness.query_by_label("No photos here").is_none());
+    fs::remove_dir(fixture.path("2026")).unwrap();
+    window.until_text("No photos here");
+}
+
+#[test]
+fn folders_on_disk_and_tiles_agree() {
+    let fixture = both();
+    let mut window = both_loaded(&fixture);
+    window.click_cell("Shoot 2, folder", Modifiers::NONE);
+    fs::create_dir(fixture.path("A new one")).unwrap();
+    window.until_text("A new one, folder");
+    assert_eq!(
+        window.focused_tile().as_deref(),
+        Some("Shoot 2"),
+        "it keeps the focus"
+    );
+    // The next one gets the focus of one that is gone.
+    fs::remove_dir_all(fixture.path("Shoot 2")).unwrap();
+    window.until("the change", |app| {
+        app.focused_folder()
+            .is_some_and(|folder| folder.ends_with("Shoot 10"))
+    });
+    assert_eq!(window.tiles(), ["A new one", "Été d'or", "Shoot 10"]);
+    // And the panel shows the same.
+    window.click("Open the folder Photos");
+    assert_eq!(
+        rows(&window),
+        ["Photos", "A new one", "Été d'or", "Shoot 10"]
+    );
+    fs::create_dir(fixture.path("Another")).unwrap();
+    window.until_text("Another, folder");
+    assert_eq!(rows(&window).len(), 5);
+}
+
+#[test]
+fn the_panel_learns_that_the_last_folder_is_gone() {
+    let fixture = both();
+    let mut window = both_loaded(&fixture);
+    window.click("Open the folder Photos");
+    window.click("Open the folder Shoot 2");
+    until_rows(
+        &mut window,
+        &["Photos", "Été d'or", "Shoot 2", "Selects", "Shoot 10"],
+    );
+    // Not seen, as only the open folder is watched.
+    fs::remove_dir(fixture.path("Shoot 2/Selects")).unwrap();
+    window.app().go_to(fixture.path("Shoot 2"));
+    until_rows(&mut window, &["Photos", "Été d'or", "Shoot 2", "Shoot 10"]);
+}
+
+#[test]
+fn a_folder_that_may_not_be_read_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = both();
+    let mut window = both_loaded(&fixture);
+    let locked = fixture.path("Shoot 10");
+    let allow = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o000);
+    window.click_cell("Shoot 10, folder", Modifiers::NONE);
+    window.press(Key::Enter);
+    window.until("the problem", |app| app.library.folder_fault().is_some());
+    window.harness.run_ok();
+    assert!(window.tiles().is_empty());
+    assert_eq!(path(&window).last().unwrap(), "Shoot 10");
+    window.press_with(CMD, Key::ArrowUp);
+    window.until("the folder", |app| app.focused_folder().is_some());
+    assert_eq!(window.focused_tile().as_deref(), Some("Shoot 10"));
+    allow(0o755);
+}
+
+#[test]
+fn a_double_click_does_not_open_the_folder_that_took_the_place() {
+    let fixture = both();
+    let mut window = both_loaded(&fixture);
+    let pos = window.cell("Shoot 2, folder").rect().center();
+    window.harness.run_steps(30);
+    window.harness.event(Event::PointerMoved(pos));
+    window.harness.step();
+    click_at(&mut window, pos);
+    fs::remove_dir_all(fixture.path("Shoot 2")).unwrap();
+    // The clock of the window stands while this waits.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    click_at(&mut window, pos);
+    assert_ne!(opened(&mut window), fixture.path("Shoot 10"));
+}
+
+#[test]
+fn a_large_photoshop_file_is_listed() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    fixture.write("wide.psb", "");
+    let mut window = fixture.window();
+    window.until("both", |app| app.selection.visible().len() == 2);
+    assert_eq!(window.shown(), ["a", "wide"]);
+}
+
+#[test]
+fn favorites_are_added_from_everywhere_but_never_twice() {
+    let fixture = both();
+    let mut window = both_loaded(&fixture);
+    let favorites = |window: &mut Window| window.app().settings.favorites.clone();
+    // From a row, with its star and its menu.
+    window.click("Open the folder Photos");
+    window.harness.get_by_label("Été d'or").hover();
+    window.harness.run();
+    window.click("Add to favorites");
+    window.right_click("Shoot 2");
+    choose(&mut window, "Add to favorites");
+    // From a tile.
+    window.right_click("Shoot 10, folder");
+    choose(&mut window, "Add to favorites");
+    let all = TILES.map(|name| fixture.path(name));
+    assert_eq!(favorites(&mut window), all);
+    assert_eq!(
+        opened(&mut window),
+        fixture.folder.path(),
+        "that opened nothing"
+    );
+    // The open folder.
+    window.click("Favorites");
+    window.click("Add current folder");
+    assert_eq!(
+        favorites(&mut window).last().unwrap(),
+        fixture.folder.path()
+    );
+    assert_eq!(
+        rows(&window)[..4],
+        ["Été d'or", "Shoot 2", "Shoot 10", "Photos"]
+    );
+
+    // Where a folder is one already, it can only be removed.
+    window.right_click("Shoot 2, folder");
+    assert!(window.harness.query_by_label("Add to favorites").is_none());
+    choose(&mut window, "Remove from favorites");
+    choose(&mut window, "Remove from favorites");
+    assert_eq!(favorites(&mut window), [all[0].clone(), all[2].clone()]);
+    window.right_click("Shoot 10");
+    choose(&mut window, "Remove from favorites");
+    window.harness.get_by_label("Été d'or").hover();
+    window.harness.run();
+    window.click("Remove from favorites");
+    assert!(favorites(&mut window).is_empty());
+    window.harness.get_by_label_contains("No favorites yet");
+    // The folders are all still there.
+    assert!(all.iter().all(|folder| folder.is_dir()));
+}
+
+#[test]
+fn a_double_click_on_a_star_changes_one_favorite() {
+    let fixture = both();
+    let mut window = both_loaded(&fixture);
+    let all = TILES.map(|name| fixture.path(name)).to_vec();
+    window.app().settings.favorites = all.clone();
+    window.click("Favorites");
+    window.harness.get_by_label("Été d'or").hover();
+    window.harness.run_steps(30);
+    let pos = center(&window, "Remove from favorites");
+    double_click_at(&mut window, pos);
+    assert_eq!(window.app().settings.favorites, all[1..]);
+}
+
+#[test]
+fn dropped_folders_become_favorites_and_files_do_not() {
+    let fixture = both();
+    let mut window = both_loaded(&fixture);
+    let favorites = |window: &mut Window| window.app().settings.favorites.clone();
+    let paths = [
+        fixture.path("a.jpg"),
+        fixture.path("Shoot 2"),
+        fixture.path("Shoot 10"),
+    ];
+    let settle = |window: &mut Window| {
+        std::thread::sleep(Duration::from_millis(200));
+        window.harness.run_ok();
+    };
+    // Not on the photos or on another tab.
+    for at in [
+        egui::pos2(600.0, 500.0),
+        egui::pos2(100.0, 500.0),
+        center(&window, "Volumes"),
+    ] {
+        drop_at(&mut window, at, &paths);
+        settle(&mut window);
+        assert!(favorites(&mut window).is_empty(), "{at:?}");
+    }
+    let at = center(&window, "Favorites");
+    drop_at(&mut window, at, &paths);
+    window.until("the favorites", |app| app.settings.favorites.len() == 2);
+    assert_eq!(favorites(&mut window), paths[1..]);
+    assert_eq!(window.app().settings.tab, Tab::Favorites);
+    // In the list, and one of them again.
+    let more = [fixture.path("Shoot 2"), fixture.path("Été d'or")];
+    drop_at(&mut window, egui::pos2(100.0, 500.0), &more);
+    window.until("the favorite", |app| app.settings.favorites.len() == 3);
+    drop_at(
+        &mut window,
+        egui::pos2(100.0, 500.0),
+        &[fixture.path("a.jpg")],
+    );
+    settle(&mut window);
+    assert_eq!(favorites(&mut window).len(), 3);
+    assert_eq!(opened(&mut window), fixture.folder.path());
+    drop_at(
+        &mut window,
+        egui::pos2(600.0, 500.0),
+        &[fixture.folder.path().to_owned()],
+    );
+    settle(&mut window);
+    assert_eq!(favorites(&mut window).len(), 3);
+}
+
+#[test]
+fn favorites_can_be_dragged_into_another_order() {
+    let fixture = both();
+    let mut window = both_loaded(&fixture);
+    window.app().settings.favorites = TILES.map(|name| fixture.path(name)).to_vec();
+    window.click("Favorites");
+    // With one open, its folders are part of it.
+    window.click("Open the folder Shoot 2");
+    until_rows(&mut window, &["Été d'or", "Shoot 2", "Selects", "Shoot 10"]);
+    let order = ["Été d'or", "Shoot 2", "Selects", "Shoot 10"];
+    assert_eq!(rows(&window), order);
+    let drag = |window: &mut Window, from: &str, to: Pos2, cancel: bool| {
+        window.harness.run_steps(30);
+        let from = center(window, from);
+        window.harness.hover_at(from);
+        window.harness.step();
+        window.harness.drag_at(from);
+        window.harness.step();
+        for step in 1..=4 {
+            window
+                .harness
+                .hover_at(from + (to - from) * (step as f32 / 4.0));
+            window.harness.step();
+        }
+        if cancel {
+            window.harness.key_press(Key::Escape);
+            window.harness.step();
+        }
+        window.harness.drop_at(to);
+        window.harness.run();
+    };
+    let below = |window: &Window, name| center(window, name) + vec2(0.0, 8.0);
+    let to = below(&window, "Shoot 10");
+    drag(&mut window, "Été d'or", to, true);
+    assert_eq!(rows(&window), order, "Esc calls it off");
+    drag(&mut window, "Été d'or", egui::pos2(700.0, to.y), false);
+    assert_eq!(rows(&window), order, "so does letting go elsewhere");
+    drag(&mut window, "Été d'or", to, false);
+    assert_eq!(
+        rows(&window),
+        ["Shoot 2", "Selects", "Shoot 10", "Été d'or"]
+    );
+    let to = center(&window, "Shoot 2") - vec2(0.0, 8.0);
+    drag(&mut window, "Shoot 10", to, false);
+    let order = ["Shoot 10", "Shoot 2", "Été d'or"].map(|name| fixture.path(name));
+    assert_eq!(window.app().settings.favorites, order);
+    // Only favorites themselves can be moved.
+    drag(&mut window, "Selects", to, false);
+    assert_eq!(window.app().settings.favorites, order);
+    assert_eq!(
+        opened(&mut window),
+        fixture.folder.path(),
+        "that opened nothing"
+    );
+}
+
+#[test]
+fn the_tab_and_the_order_of_the_favorites_come_back() {
+    let fixture = both();
+    let order = ["Shoot 2", "Été d'or", "Shoot 10"].map(|name| fixture.path(name));
+    let mut window = both_loaded(&fixture);
+    window.app().settings.favorites = order.to_vec();
+    window.click("Favorites");
+    drop(window);
+    let mut window = Window::new(fixture.window_config(), vec2(1200.0, 800.0), 1.0);
+    listed(&mut window);
+    assert_eq!(window.app().settings.tab, Tab::Favorites);
+    assert_eq!(rows(&window), ["Shoot 2", "Été d'or", "Shoot 10"]);
+    window.click("Volumes");
+    drop(window);
+    let mut window = Window::new(fixture.window_config(), vec2(1200.0, 800.0), 1.0);
+    window.harness.run_ok();
+    assert_eq!(window.app().settings.tab, Tab::Volumes);
+}
+
+#[test]
+fn a_favorite_on_a_missing_drive_stays_and_recovers() {
+    let fixture = both();
+    let drive = tempfile::tempdir().unwrap();
+    let shoot = drive.path().join("Été/Shoot");
+    fs::create_dir_all(shoot.join("Selects")).unwrap();
+    let mut config = fixture.window_config();
+    config.settings.favorites = vec![shoot.clone()];
+    config.settings.tab = Tab::Favorites;
+    let mounted = volumes(&mut config, &[(drive.path(), "Drive")]);
+    let mut window = fixture.window_with(config);
+    window.app().go_to(shoot.clone());
+    listed(&mut window);
+    assert_eq!(path(&window), ["Drive", "Été", "Shoot"]);
+    let away = drive.path().with_extension("away");
+    fs::rename(drive.path(), &away).unwrap();
+    let before = std::mem::take(&mut *mounted.lock().unwrap());
+    window.click("Open the folder Shoot");
+    window.until_text("This folder is not available.");
+    assert_eq!(rows(&window), ["Shoot"]);
+    window.until_text("Its drive may be disconnected");
+    assert_eq!(path(&window), ["Drive", "Été", "Shoot"], "the path stays");
+    fs::rename(&away, drive.path()).unwrap();
+    *mounted.lock().unwrap() = before;
+    window.until_text("Selects, folder");
+    until_rows(&mut window, &["Shoot", "Selects"]);
+    assert_eq!(window.app().settings.favorites, [shoot]);
+}
+
+#[test]
+fn other_tabs_leave_the_folder_and_the_selection_alone() {
+    let fixture = both();
+    let mut window = both_loaded(&fixture);
+    window.click_cell("a.jpg", Modifiers::NONE);
+    window.click_cell("b.jpg", SHIFT);
+    for tab in ["Favorites", "Volumes", "Places"] {
+        window.click(tab);
+        assert_eq!(window.selected(), ["a", "b"]);
+        assert_eq!(opened(&mut window), fixture.folder.path());
+        assert_eq!(window.shown().len(), 3);
+    }
+    window.press(Key::Num4);
+    assert_eq!(window.rating("b"), STARS(4));
+    assert_eq!(window.rating("c"), None);
+}
+
+#[test]
+fn each_part_of_the_path_opens_its_folder() {
+    let fixture = both();
+    let mut config = fixture.window_config();
+    // The place is a folder on the volume.
+    config.places[0].path = fixture.path("Shoot 2");
+    volumes(&mut config, &[(fixture.folder.path(), "Drive")]);
+    let mut window = Window::new(config, vec2(1200.0, 800.0), 1.0);
+    let deep = fixture.path("Shoot 2/Selects");
+    window.app().go_to(deep.clone());
+    window.click("Volumes");
+    until_rows(&mut window, &["Drive"]);
+    window.click("Places");
+    window.app().go_to(deep);
+    listed(&mut window);
+    assert_eq!(path(&window), ["Drive", "Shoot 2", "Selects"]);
+    assert_eq!(rows(&window), ["Photos", "Selects"]);
+    assert!(is_row_selected(&window, "Selects"));
+
+    // In the same tab as long as it has the folder.
+    click_part(&mut window, "Shoot 2");
+    listed(&mut window);
+    assert_eq!(opened(&mut window), fixture.path("Shoot 2"));
+    assert_eq!(window.app().settings.tab, Tab::Places);
+    assert!(is_row_selected(&window, "Photos"));
+    window.until("the folder", |app| app.focused_folder().is_some());
+    assert_eq!(window.focused_tile().as_deref(), Some("Selects"));
+    click_part(&mut window, "Drive");
+    listed(&mut window);
+    assert_eq!(opened(&mut window), fixture.folder.path());
+    assert_eq!(window.app().settings.tab, Tab::Volumes);
+    assert!(is_row_selected(&window, "Drive"));
+
+    // A click on the open folder changes nothing.
+    window.press(Key::ArrowRight);
+    let focused = window.focused_tile();
+    click_part(&mut window, "Drive");
+    assert_eq!(window.focused_tile(), focused);
+
+    // Favorites are left if they do not have the folder, and only then.
+    window.app().settings.favorites = vec![fixture.path("Shoot 2")];
+    window.click("Favorites");
+    let pos = window.cell("Shoot 2, folder").rect().center();
+    double_click_at(&mut window, pos);
+    listed(&mut window);
+    assert_eq!(window.app().settings.tab, Tab::Favorites);
+    // It has the name that it has among the places.
+    assert!(is_row_selected(&window, "Photos"));
+    window.press(Key::ArrowRight);
+    window.press(Key::Enter);
+    listed(&mut window);
+    assert_eq!(rows(&window), ["Photos", "Selects"]);
+    window.app().go_to(fixture.path("Shoot 10"));
+    listed(&mut window);
+    assert_eq!(window.app().settings.tab, Tab::Volumes);
+    assert!(is_row_selected(&window, "Shoot 10"));
+}
+
+#[test]
+fn the_path_can_be_copied() {
+    let fixture = both();
+    let mut window = both_loaded(&fixture);
+    let name = "Été d'or";
+    window.app().go_to(fixture.path(name));
+    listed(&mut window);
+    let copied = |window: &mut Window| {
+        window.harness.run_steps(30);
+        window.harness.get_by_label("Copy path").click();
+        let mut found = None;
+        for _ in 0..4 {
+            window.harness.step();
+            for command in &window.harness.output().platform_output.commands {
+                if let egui::OutputCommand::CopyText(text) = command {
+                    found = Some(text.clone());
+                }
+            }
+        }
+        found.map(PathBuf::from)
+    };
+    let part = window.harness.get_by_role_and_label(Role::Button, name);
+    part.click_secondary();
+    window.harness.run();
+    assert_eq!(copied(&mut window), Some(fixture.path(name)));
+    window.app().go_to(fixture.folder.path().to_owned());
+    listed(&mut window);
+    window.right_click("Shoot 2, folder");
+    assert_eq!(copied(&mut window), Some(fixture.path("Shoot 2")));
+}
+
+#[test]
+fn a_long_path_hides_its_middle_in_a_menu() {
+    let fixture = both();
+    let mut config = fixture.window_config();
+    volumes(&mut config, &[(fixture.folder.path(), "Drive")]);
+    let names: Vec<_> = (1..=12)
+        .map(|i| format!("Dossier d'été numéro {i}"))
+        .collect();
+    let deep: PathBuf = names.iter().collect();
+    let deep = fixture.folder.path().join(deep);
+    fs::create_dir_all(&deep).unwrap();
+    let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+    window.click("Volumes");
+    until_rows(&mut window, &["Drive"]);
+    window.app().go_to(deep);
+    listed(&mut window);
+    let shown = path(&window);
+    let more = "Show the hidden folders";
+    assert_eq!(shown[..2], ["Drive", more]);
+    let kept = shown.len() - 2;
+    assert!(kept >= 3, "{shown:?}");
+    assert_eq!(shown[2..], names[12 - kept..]);
+    let last = window
+        .harness
+        .get_by_role_and_label(Role::Button, &names[11]);
+    assert!(last.rect().right() < 900.0);
+    let second = window
+        .harness
+        .query_by_role_and_label(Role::Button, &names[1]);
+    assert!(second.is_none());
+    // The menu has all the others.
+    window.click(more);
+    for name in &names[..12 - kept] {
+        assert!(
+            window
+                .harness
+                .query_by_role_and_label(Role::Button, name)
+                .is_some()
+        );
+    }
+    click_part(&mut window, &names[1]);
+    assert!(opened(&mut window).ends_with(&names[1]));
+}
+
+#[test]
+fn very_long_and_accented_names_stay_in_their_place() {
+    let fixture = both();
+    let long = format!("Été à la mer {}", "très ".repeat(40))
+        .trim_end()
+        .to_owned();
+    fs::create_dir_all(fixture.path(&long).join("in")).unwrap();
+    let mut config = fixture.window_config();
+    volumes(&mut config, &[(fixture.folder.path(), "Drive")]);
+    let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+    window.click("Volumes");
+    until_rows(&mut window, &["Drive"]);
+    window.app().go_to(fixture.path(&long).join("in"));
+    listed(&mut window);
+    let bar = |window: &Window, name: &str| {
+        let part = window.harness.get_by_role_and_label(Role::Button, name);
+        part.rect()
+    };
+    assert_eq!(path(&window), ["Drive", &long, "in"]);
+    assert!(bar(&window, "in").right() < 900.0);
+    window.press_with(CMD, Key::ArrowUp);
+    listed(&mut window);
+    assert!(bar(&window, &long).right() < 900.0);
+    window.press_with(CMD, Key::ArrowUp);
+    window.until("the folder", |app| app.focused_folder().is_some());
+    assert_eq!(window.focused_tile(), Some(long));
+}
+
+#[test]
+fn names_stay_aligned_while_icons_load() {
+    let fixture = both();
+    let mut config = fixture.window_config();
+    let gate = Arc::new(Mutex::new(false));
+    let is_open = Arc::clone(&gate);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let list = Arc::clone(&asked);
+    config.icons = Arc::new(move |folder: &Path, size: IconSize| {
+        while !*is_open.lock().unwrap() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        list.lock().unwrap().push((folder.to_owned(), size.pixels));
+        let side = size.pixels as usize;
+        // One has no icon.
+        let color = Color32::from_rgb(255, 0, 255);
+        (!folder.ends_with("Shoot 2")).then(|| ColorImage::filled([side, side], color))
+    });
+    let mut window = fixture.window_with(config);
+    window.until("the photos", |app| app.library.progress() == (3, 3));
+    window.click("Open the folder Photos");
+    // The pointer is drawn too.
+    window.harness.hover_at(egui::pos2(100.0, 600.0));
+    window.harness.run_steps(3);
+    let before = names_at(&mut window);
+    assert_eq!(magenta(&mut window), (0, 0), "nothing waits for the icons");
+    *gate.lock().unwrap() = true;
+    let start = Instant::now();
+    while asked.lock().unwrap().len() < 7 {
+        assert!(start.elapsed() < LIMIT);
+        window.harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    window.harness.run_ok();
+    let (in_panel, elsewhere) = magenta(&mut window);
+    assert_eq!(in_panel, 3 * 16 * 16, "three icons of one pixel per point");
+    assert!(elsewhere > 2 * 100 * 100, "{elsewhere}");
+    assert_eq!(names_at(&mut window), before);
+}
+
+/// Where the light pixels of each row of the panel begin after the icon.
+fn names_at(window: &mut Window) -> Vec<Option<u32>> {
+    let rows: Vec<_> = {
+        let cells = window.harness.get_all_by_role(Role::ListBoxOption);
+        let rows = cells.filter(|cell| cell.rect().right() <= 221.0);
+        rows.map(|row| row.rect()).collect()
+    };
+    let image = window.harness.render().unwrap();
+    let first_light = |row: egui::Rect| {
+        let depth = if row == rows[0] { 0 } else { 14 };
+        let from = 22 + depth + 17;
+        (from..200).find(|&x| {
+            let mut ys = row.top() as u32 + 4..row.bottom() as u32 - 4;
+            ys.any(|y| image.get_pixel(x, y)[1] > 0x80)
+        })
+    };
+    rows.iter().map(|row| first_light(*row)).collect()
+}
+
+/// How many pixels have the color of the icons, in the panel and right of it.
+fn magenta(window: &mut Window) -> (usize, usize) {
+    let image = window.harness.render().unwrap();
+    let below_bars = image.enumerate_pixels().filter(|(_, y, _)| *y > 64);
+    let mut counts = (0, 0);
+    for (x, _, pixel) in below_bars {
+        if pixel[0] > 200 && pixel[1] < 60 && pixel[2] > 200 {
+            match x < 220 {
+                true => counts.0 += 1,
+                false => counts.1 += 1,
+            }
+        }
+    }
+    counts
+}

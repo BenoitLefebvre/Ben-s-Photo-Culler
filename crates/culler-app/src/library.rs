@@ -145,6 +145,8 @@ pub struct Library {
     visible: Vec<PhotoId>,
     near: Vec<PhotoId>,
     errors: Vec<String>,
+    /// The folders in the open one.
+    folders: Arc<[PathBuf]>,
     is_listed: bool,
     folder_fault: Option<String>,
     decoder_fault: Option<String>,
@@ -207,6 +209,7 @@ impl Library {
             visible: Vec::new(),
             near: Vec::new(),
             errors: Vec::new(),
+            folders: Arc::default(),
             is_listed: false,
             folder_fault: None,
             decoder_fault: None,
@@ -230,6 +233,7 @@ impl Library {
         self.ratings.take_news();
         self.learned.clear();
         self.refused.clear();
+        self.folders = Arc::default();
         self.is_listed = false;
         self.focused = None;
         self.visible.clear();
@@ -269,6 +273,12 @@ impl Library {
     /// The photos of the folder, sorted by path.
     pub fn photos(&self) -> &[Photo] {
         &self.photos
+    }
+
+    /// The folders directly in the open one, in name order. None if the photos in
+    /// them are among `photos`. It is the same `Arc` until they change.
+    pub fn folders(&self) -> &Arc<[PathBuf]> {
+        &self.folders
     }
 
     /// Empty until read, and for photos that have none.

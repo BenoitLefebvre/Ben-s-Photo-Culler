@@ -5,6 +5,7 @@
 pub mod app;
 mod cache;
 pub mod command;
+pub mod icons;
 mod jobs;
 pub mod library;
 mod platform;

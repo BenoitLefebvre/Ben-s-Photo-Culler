@@ -1,6 +1,7 @@
 //! The thumbnails. Only the rows on screen are laid out, and one on each side.
 
 use std::ops::Range;
+use std::path::PathBuf;
 
 use culler_core::{Photo, PhotoId};
 use culler_develop::{Badge, badge};
@@ -11,8 +12,8 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
-use super::marks;
-use crate::app::CullerApp;
+use super::{marks, tile};
+use crate::app::{Cell, CullerApp};
 use crate::library::Size;
 use crate::settings::THUMBNAIL_SIZES;
 use crate::theme;
@@ -73,9 +74,9 @@ impl Layout {
         GAP + count.div_ceil(self.columns) as f32 * self.row_height()
     }
 
-    /// The photos in the rows that touch the part from `top` to `bottom`, and
+    /// The cells in the rows that touch the part from `top` to `bottom`, and
     /// in `more` rows before and after.
-    fn photos(&self, top: f32, bottom: f32, more: usize, count: usize) -> Range<usize> {
+    fn cells(&self, top: f32, bottom: f32, more: usize, count: usize) -> Range<usize> {
         let row = |y: f32| ((y - GAP) / self.row_height()).max(0.0) as usize;
         let first = row(top).saturating_sub(more);
         let end = row(bottom) + 1 + more;
@@ -84,14 +85,49 @@ impl Layout {
     }
 }
 
+/// Everything in the grid, in order.
+#[derive(Clone, Copy)]
+struct Cells<'a> {
+    folders: &'a [PathBuf],
+    photos: &'a [PhotoId],
+}
+
+impl Cells<'_> {
+    fn len(&self) -> usize {
+        self.folders.len() + self.photos.len()
+    }
+
+    fn get(&self, index: usize) -> Cell {
+        match self.folders.get(index) {
+            Some(folder) => Cell::Folder(folder.clone()),
+            None => Cell::Photo(self.photos[index - self.folders.len()]),
+        }
+    }
+
+    fn position(&self, cell: &Cell) -> Option<usize> {
+        match cell {
+            Cell::Folder(folder) => self.folders.iter().position(|other| other == folder),
+            Cell::Photo(id) => {
+                let at = self.photos.iter().position(|other| other == id)?;
+                Some(self.folders.len() + at)
+            }
+        }
+    }
+
+    fn photos_in(&self, range: impl Iterator<Item = usize>) -> Vec<PhotoId> {
+        let photos = range.filter_map(|index| index.checked_sub(self.folders.len()));
+        photos.map(|at| self.photos[at]).collect()
+    }
+}
+
 #[derive(Default)]
 pub struct GridState {
     layout: Option<Layout>,
     offset: f32,
     image_pixels: f32,
-    /// The photos on screen, and how far from the top each is.
-    on_screen: Vec<(PhotoId, f32)>,
-    hovered: Option<PhotoId>,
+    /// The cells on screen, and how far from the top each is.
+    on_screen: Vec<(Cell, f32)>,
+    hovered: Option<Cell>,
     is_other_list: bool,
     wants_top: bool,
     wants_focus: bool,
@@ -112,16 +148,16 @@ impl GridState {
         self.is_other_list = true;
     }
 
-    /// Scrolls no further than needed to show the focused photo.
+    /// Scrolls no further than needed to show the focused cell.
     pub fn reveal_focus(&mut self) {
         self.wants_focus = true;
     }
 
-    /// After a new filter or order: shows the focused photo, or the first ones.
-    pub fn start_over(&mut self, focused: Option<PhotoId>) {
-        match focused {
-            Some(_) => self.wants_focus = true,
-            None => self.wants_top = true,
+    /// After a new filter or order: shows the focused cell, or the first ones.
+    pub fn start_over(&mut self, has_focus: bool) {
+        match has_focus {
+            true => self.wants_focus = true,
+            false => self.wants_top = true,
         }
     }
 
@@ -132,29 +168,28 @@ impl GridState {
     fn target(
         &mut self,
         layout: Layout,
-        shown: &[PhotoId],
-        focused: Option<PhotoId>,
+        shown: Cells<'_>,
+        focused: Option<&Cell>,
         height: f32,
     ) -> Option<f32> {
-        let row_top = |id: PhotoId| {
-            let index = shown.iter().position(|&other| other == id)?;
-            Some(layout.row_top(index))
-        };
+        let row_top = |cell: &Cell| Some(layout.row_top(shown.position(cell)?));
         let mut offset = self.offset;
         if self.is_other_list || self.layout.is_some_and(|before| before != layout) {
-            let seen = |id: PhotoId| self.on_screen.iter().find(|(other, _)| *other == id);
-            let looked_at = self.hovered.and_then(seen).or(focused.and_then(seen));
+            let seen = |cell: &Cell| self.on_screen.iter().find(|(other, _)| other == cell);
+            let hovered = self.hovered.as_ref().and_then(seen);
+            let looked_at = hovered.or(focused.and_then(seen));
             // At the very top, new photos may push the first ones away.
-            let is_whole = |(_, y): &&(PhotoId, f32)| *y >= 0.0;
+            let is_whole = |(_, y): &&(Cell, f32)| *y >= 0.0;
             let whole = self.on_screen.iter().filter(is_whole);
             let others = whole.chain(&self.on_screen).filter(|_| offset > 0.0);
             let anchor = looked_at
                 .into_iter()
                 .chain(others)
-                .find_map(|&(id, y)| Some(row_top(id)? - y));
+                .find_map(|(cell, y)| Some(row_top(cell)? - y));
             offset = anchor.unwrap_or(offset);
         }
-        if std::mem::take(&mut self.wants_top) {
+        let wants_top = std::mem::take(&mut self.wants_top);
+        if wants_top {
             offset = 0.0;
         }
         if std::mem::take(&mut self.wants_focus)
@@ -167,13 +202,16 @@ impl GridState {
         self.layout = Some(layout);
         let greatest = (layout.height(shown.len()) - height).max(0.0);
         let offset = offset.clamp(0.0, greatest);
-        (offset != self.offset).then_some(offset)
+        // At the start, egui may remember an offset from the last folder.
+        (offset != self.offset || wants_top).then_some(offset)
     }
 }
 
-enum Action {
+pub enum Action {
     Select(PhotoId, egui::Modifiers),
     Open(PhotoId),
+    Focus(PathBuf, egui::Modifiers),
+    OpenFolder(PathBuf),
     /// A click on a star or on the cross of a photo, which says to rate so.
     Rate(PhotoId, Rating),
 }
@@ -184,11 +222,15 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     let height = ui.available_height();
     let image = layout.cell.x - 2.0 * PADDING;
     app.grid.image_pixels = image * ui.pixels_per_point();
-    let shown = app.selection.visible().to_vec();
-    let focused = app.selection.focused();
+    let (folders, photos) = (app.tiles.clone(), app.selection.visible().to_vec());
+    let shown = Cells {
+        folders: &folders,
+        photos: &photos,
+    };
+    let focused = app.focused_cell();
 
     let mut area = ScrollArea::vertical().auto_shrink(false);
-    if let Some(offset) = app.grid.target(layout, &shown, focused, height) {
+    if let Some(offset) = app.grid.target(layout, shown, focused.as_ref(), height) {
         area = area.vertical_scroll_offset(offset);
     }
     let mut action = None;
@@ -197,37 +239,52 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         let size = vec2(ui.available_width(), layout.height(shown.len()));
         let (all, _) = ui.allocate_exact_size(size, Sense::hover());
 
-        let on_screen = layout.photos(top, bottom, 0, shown.len());
+        let on_screen = layout.cells(top, bottom, 0, shown.len());
         let screen = (height / layout.row_height()).ceil() as usize;
-        let around = layout.photos(top, bottom, screen, shown.len());
+        let around = layout.cells(top, bottom, screen, shown.len());
         // First what comes next when scrolling down.
         let near = (on_screen.end..around.end).chain(around.start..on_screen.start);
-        let near: Vec<_> = near.map(|index| shown[index]).collect();
-        let visible = &shown[on_screen.clone()];
-        app.library.set_priority(focused, visible, &near);
+        let near = shown.photos_in(near);
+        let visible = shown.photos_in(on_screen.clone());
+        let focused = app.selection.focused();
+        app.library.set_priority(focused, &visible, &near);
 
         app.grid.on_screen.clear();
         app.grid.hovered = None;
-        for index in layout.photos(top, bottom, 1, shown.len()) {
-            let id = shown[index];
+        for index in layout.cells(top, bottom, 1, shown.len()) {
+            let cell = shown.get(index);
             let rect = layout.rect(index).translate(all.min.to_vec2());
             if on_screen.contains(&index) {
-                app.grid.on_screen.push((id, layout.row_top(index) - top));
                 if ui.rect_contains_pointer(rect) {
-                    app.grid.hovered = Some(id);
+                    app.grid.hovered = Some(cell.clone());
                 }
+                let from_top = layout.row_top(index) - top;
+                app.grid.on_screen.push((cell.clone(), from_top));
             }
-            show_cell(ui, app, id, rect, &mut action);
+            match cell {
+                Cell::Folder(folder) => tile::show(ui, app, &folder, rect, &mut action),
+                Cell::Photo(id) => show_cell(ui, app, id, rect, &mut action),
+            }
         }
     });
     app.grid.offset = output.state.clamped_offset().y;
 
     match action {
         Some(Action::Select(id, modifiers)) => app.click(id, modifiers),
-        Some(Action::Open(id)) => app.double_click(id),
+        Some(Action::Open(id)) => app.double_click(Cell::Photo(id)),
+        Some(Action::Focus(folder, modifiers)) => app.click_folder(folder, modifiers),
+        Some(Action::OpenFolder(folder)) => app.double_click(Cell::Folder(folder)),
         Some(Action::Rate(id, rating)) => app.rate_by_click(id, rating),
         None => {}
     }
+}
+
+/// Where in the cell `rect` the image and the name go.
+pub fn image_and_name(rect: Rect) -> (Rect, Rect) {
+    let inside = rect.shrink(PADDING);
+    let (image, below) = inside.split_top_bottom_at_y(inside.bottom() - NAME_ROW - MARK_ROW);
+    let (name, _) = below.split_top_bottom_at_y(below.top() + NAME_ROW);
+    (image, name)
 }
 
 /// What a cell says, for assistive technology.
@@ -281,10 +338,7 @@ fn show_cell(
 
     let painter = ui.painter();
     paint_plate(painter, rect, is_selected, is_focused, is_hovered);
-    let inside = rect.shrink(PADDING);
-    let below = NAME_ROW + MARK_ROW;
-    let mut image_area = inside;
-    image_area.max.y -= below;
+    let (image_area, name_row) = image_and_name(rect);
     if let Some(texture) = &texture {
         let image = fit(texture.resolution_vec2(), image_area);
         let light = if is_rejected { 80 } else { 255 };
@@ -306,8 +360,7 @@ fn show_cell(
         response = response.on_hover_text(problem);
     }
 
-    let row = Rect::from_min_max(pos2(inside.left(), image_area.bottom()), inside.max);
-    let (name_row, mark_row) = row.split_top_bottom_at_y(row.top() + NAME_ROW);
+    let mark_row = Rect::from_min_size(name_row.left_bottom(), vec2(name_row.width(), MARK_ROW));
     show_name(ui, photo, &name, name_row, id, is_hovered);
     let clicked = show_marks(ui, app, photo, mark_row, is_hovered);
 
@@ -322,7 +375,7 @@ fn show_cell(
 
 /// A selected cell is lighter and has a thin line around it. The focused one
 /// has a thick line.
-fn paint_plate(
+pub fn paint_plate(
     painter: &Painter,
     rect: Rect,
     is_selected: bool,
@@ -397,7 +450,7 @@ fn show_name(ui: &Ui, photo: &Photo, name: &str, row: Rect, id: PhotoId, is_hove
     );
 }
 
-fn tip(ui: &Ui, area: Rect, id: Id, text: &str) {
+pub fn tip(ui: &Ui, area: Rect, id: Id, text: &str) {
     ui.interact(area, id, Sense::hover()).on_hover_text(text);
 }
 
@@ -550,23 +603,34 @@ mod tests {
     #[test]
     fn only_rows_that_touch_the_screen_are_found() {
         // Rows start at 6, 106, 206 and so on.
-        assert_eq!(LAYOUT.photos(0.0, 250.0, 0, 6000), 0..12);
-        assert_eq!(LAYOUT.photos(0.0, 250.0, 1, 6000), 0..16);
-        assert_eq!(LAYOUT.photos(1010.0, 1250.0, 0, 6000), 40..52);
-        assert_eq!(LAYOUT.photos(1010.0, 1250.0, 1, 6000), 36..56);
-        assert_eq!(LAYOUT.photos(0.0, 250.0, 1, 5), 0..5);
-        assert_eq!(LAYOUT.photos(900.0, 950.0, 1, 5), 5..5);
+        assert_eq!(LAYOUT.cells(0.0, 250.0, 0, 6000), 0..12);
+        assert_eq!(LAYOUT.cells(0.0, 250.0, 1, 6000), 0..16);
+        assert_eq!(LAYOUT.cells(1010.0, 1250.0, 0, 6000), 40..52);
+        assert_eq!(LAYOUT.cells(1010.0, 1250.0, 1, 6000), 36..56);
+        assert_eq!(LAYOUT.cells(0.0, 250.0, 1, 5), 0..5);
+        assert_eq!(LAYOUT.cells(900.0, 950.0, 1, 5), 5..5);
         assert_eq!(LAYOUT.height(6), 206.0);
+    }
+
+    fn target(
+        grid: &mut GridState,
+        layout: Layout,
+        photos: &[PhotoId],
+        focused: Option<PhotoId>,
+    ) -> Option<f32> {
+        let folders = &[];
+        let focused = focused.map(Cell::Photo);
+        grid.target(layout, Cells { folders, photos }, focused.as_ref(), 300.0)
     }
 
     /// A grid of 40 photos, scrolled to `offset`, 300 points high.
     fn scrolled(offset: f32) -> GridState {
-        let screen = LAYOUT.photos(offset, offset + 300.0, 0, 40);
+        let screen = LAYOUT.cells(offset, offset + 300.0, 0, 40);
         GridState {
             layout: Some(LAYOUT),
             offset,
             on_screen: screen
-                .map(|i| (PhotoId(i as u32), LAYOUT.row_top(i) - offset))
+                .map(|i| (Cell::Photo(PhotoId(i as u32)), LAYOUT.row_top(i) - offset))
                 .collect(),
             is_other_list: true,
             ..GridState::default()
@@ -577,14 +641,14 @@ mod tests {
     fn what_the_user_looks_at_stays_in_place_when_photos_are_added() {
         // Two more rows before all others.
         let shown = ids((100..108).chain(0..40));
-        let target = |grid: &mut GridState, focused| grid.target(LAYOUT, &shown, focused, 300.0);
+        let target = |grid: &mut GridState, focused| target(grid, LAYOUT, &shown, focused);
         assert_eq!(target(&mut scrolled(250.0), None), Some(450.0));
         assert_eq!(target(&mut scrolled(250.0), Some(PhotoId(13))), Some(450.0));
         // At the top, the new ones are shown, unless there is something to keep.
         assert_eq!(target(&mut scrolled(0.0), None), None);
         assert_eq!(target(&mut scrolled(0.0), Some(PhotoId(2))), Some(200.0));
         let mut grid = scrolled(0.0);
-        grid.hovered = Some(PhotoId(1));
+        grid.hovered = Some(Cell::Photo(PhotoId(1)));
         assert_eq!(target(&mut grid, None), Some(200.0));
         // Once is enough.
         grid.offset = 200.0;
@@ -598,20 +662,20 @@ mod tests {
         shown.swap(9, 14);
         let mut grid = scrolled(200.0);
         assert_eq!(
-            grid.target(LAYOUT, &shown, Some(PhotoId(9)), 300.0),
+            target(&mut grid, LAYOUT, &shown, Some(PhotoId(9))),
             Some(300.0)
         );
         grid = scrolled(200.0);
-        grid.hovered = Some(PhotoId(14));
+        grid.hovered = Some(Cell::Photo(PhotoId(14)));
         assert_eq!(
-            grid.target(LAYOUT, &shown, Some(PhotoId(9)), 300.0),
+            target(&mut grid, LAYOUT, &shown, Some(PhotoId(9))),
             Some(100.0)
         );
         // One that is gone cannot stay: the next one does.
         grid = scrolled(200.0);
         let shown = ids((0..8).chain(12..40));
         assert_eq!(
-            grid.target(LAYOUT, &shown, Some(PhotoId(9)), 300.0),
+            target(&mut grid, LAYOUT, &shown, Some(PhotoId(9))),
             Some(100.0)
         );
     }
@@ -623,7 +687,7 @@ mod tests {
             let mut grid = scrolled(offset);
             grid.is_other_list = false;
             grid.reveal_focus();
-            grid.target(LAYOUT, &shown, Some(PhotoId(focused)), 300.0)
+            target(&mut grid, LAYOUT, &shown, Some(PhotoId(focused)))
         };
         assert_eq!(reveal(200.0, 13), None);
         assert_eq!(reveal(200.0, 20), Some(306.0));
@@ -641,7 +705,35 @@ mod tests {
             cell: vec2(200.0, 194.0),
         };
         // Photo 20 was first, 6 below the top. It is in row 10 now.
-        let target = grid.target(wider, &ids(0..40), None, 300.0);
+        let target = target(&mut grid, wider, &ids(0..40), None);
         assert_eq!(target, Some(2000.0));
+    }
+
+    #[test]
+    fn folders_come_before_the_photos_and_count_as_cells() {
+        let folders = ["/p/a", "/p/b", "/p/c", "/p/d", "/p/e"].map(PathBuf::from);
+        let photos = ids(0..40);
+        let shown = Cells {
+            folders: &folders,
+            photos: &photos,
+        };
+        assert_eq!(shown.len(), 45);
+        assert_eq!(shown.get(4), Cell::Folder("/p/e".into()));
+        assert_eq!(shown.get(5), Cell::Photo(PhotoId(0)));
+        for index in [0, 4, 5, 44] {
+            assert_eq!(shown.position(&shown.get(index)), Some(index));
+        }
+        assert_eq!(shown.photos_in(3..7), ids(0..2));
+        // Five new folders move the photos by more than a row: 8 was in row 2
+        // and is in row 3 now.
+        let mut grid = scrolled(200.0);
+        let focused = Cell::Photo(PhotoId(8));
+        let target = grid.target(LAYOUT, shown, Some(&focused), 300.0);
+        assert_eq!(target, Some(300.0));
+        grid.offset = 300.0;
+        grid.reveal_focus();
+        let focused = Cell::Folder("/p/e".into());
+        let target = grid.target(LAYOUT, shown, Some(&focused), 300.0);
+        assert_eq!(target, Some(100.0));
     }
 }

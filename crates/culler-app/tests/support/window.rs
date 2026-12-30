@@ -7,7 +7,7 @@ use culler_app::tree::Root;
 use culler_app::unsaved::Unsaved;
 use eframe::egui::accesskit::Role;
 use eframe::egui::{self, Event, Key, Modifiers, Vec2, vec2};
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, Node};
 
 use crate::support::*;
@@ -57,6 +57,7 @@ impl Fixture {
                 name: "Photos".into(),
             }],
             volumes: Arc::new(Vec::new),
+            icons: Arc::new(|_, _| None),
             problem: None,
             unsaved: Unsaved::open(self.config.path().join("unsaved.txt")),
         }
@@ -155,6 +156,35 @@ impl Window {
         self.cell(cell).hover();
         self.harness.run();
         self.click(mark);
+    }
+
+    /// Opens the menu of what `text` describes.
+    #[track_caller]
+    pub fn right_click(&mut self, text: &str) {
+        self.harness.run_steps(30);
+        self.harness.get_by_label(text).click_secondary();
+        self.harness.run();
+    }
+
+    /// The names of the folders in the grid that are on screen.
+    pub fn tiles(&self) -> Vec<String> {
+        let cells = self.harness.get_all_by_role(Role::ListBoxOption);
+        let mut tiles: Vec<_> = cells
+            .filter_map(|cell| {
+                let label = cell.accesskit_node().label()?;
+                let name = label.strip_suffix(", folder")?.to_owned();
+                let at = cell.rect().min;
+                Some(((at.y.round() as i32, at.x.round() as i32), name))
+            })
+            .collect();
+        tiles.sort();
+        tiles.into_iter().map(|(_, name)| name).collect()
+    }
+
+    /// The name of the folder in the grid that has the focus.
+    pub fn focused_tile(&mut self) -> Option<String> {
+        let folder = self.app().focused_folder()?;
+        Some(folder.file_name()?.to_string_lossy().into_owned())
     }
 
     pub fn press(&mut self, key: Key) {

@@ -14,17 +14,27 @@ pub struct Folders {
 mod macos;
 
 #[cfg(target_os = "macos")]
-pub use macos::{folders, name_app, prepare_window, tag_display_p3, volumes};
+pub use macos::{
+    folders, icon, is_left_out, is_package, name_app, pointer, prepare_window, tag_display_p3,
+    volumes,
+};
 
 #[cfg(not(target_os = "macos"))]
-pub use other::{folders, name_app, prepare_window, tag_display_p3, volumes};
+pub use other::{
+    folders, icon, is_left_out, is_package, name_app, pointer, prepare_window, tag_display_p3,
+    volumes,
+};
 
 #[cfg(not(target_os = "macos"))]
 mod other {
+    use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
+    use eframe::egui::{ColorImage, Pos2};
+
     use super::Folders;
+    use crate::icons::IconSize;
     use crate::tree::Root;
 
     pub fn folders() -> Option<Folders> {
@@ -44,5 +54,21 @@ mod other {
 
     pub fn volumes() -> Vec<Root> {
         Vec::new()
+    }
+
+    pub fn is_left_out(_: &Path) -> bool {
+        false
+    }
+
+    pub fn is_package(_: &Path) -> bool {
+        false
+    }
+
+    pub fn icon(_: &Path, _: IconSize) -> Option<ColorImage> {
+        None
+    }
+
+    pub fn pointer(_: &eframe::Frame) -> Option<Pos2> {
+        None
     }
 }

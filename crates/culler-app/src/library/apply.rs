@@ -97,7 +97,10 @@ impl Library {
                     return false;
                 }
                 match found {
-                    Ok(changes) => {
+                    Ok(mut changes) => {
+                        if let Some(folders) = changes.folders.take() {
+                            self.folders = folders.into();
+                        }
                         self.apply_changes(changes);
                         self.is_listed = true;
                     }

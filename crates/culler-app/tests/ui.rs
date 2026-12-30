@@ -125,12 +125,12 @@ fn a_large_folder_lays_out_only_what_is_on_screen() {
         let number = |label: String| label.strip_prefix("IMG_")?.get(..4)?.parse().ok();
         labels.filter_map(number).collect()
     };
-    // Three columns, and between three and four rows on screen.
+    // Three columns, and nearly three rows on screen.
     let columns = 3;
     let first = numbers(&window);
-    assert_eq!(first, Vec::from_iter(0..5 * columns));
+    assert_eq!(first, Vec::from_iter(0..4 * columns));
 
-    // In the middle, a fifth row can be partly visible, and there is one more
+    // In the middle, a fourth row can be partly visible, and there is one more
     // before them.
     window.press(Key::ArrowRight);
     for _ in 0..30 {
@@ -138,7 +138,7 @@ fn a_large_folder_lays_out_only_what_is_on_screen() {
     }
     let later = numbers(&window);
     assert!(
-        (6 * columns..=7 * columns).contains(&later.len()),
+        (5 * columns..=6 * columns).contains(&later.len()),
         "{later:?}"
     );
     assert!(later.contains(&(30 * columns)));
@@ -389,6 +389,7 @@ fn settings_and_the_last_folder_come_back() {
     window.harness.run();
     window.app().settings.thumbnail_size = 300.0;
     window.app().settings.favorites = vec![fixture.path("favorite")];
+    window.click("Favorites");
     window.harness.run();
     drop(window);
 

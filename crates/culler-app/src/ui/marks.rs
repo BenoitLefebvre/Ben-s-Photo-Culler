@@ -143,6 +143,33 @@ pub fn arrow(painter: &Painter, center: Pos2, is_down: bool, color: Color32) {
     painter.add(Shape::line(head.into(), stroke));
 }
 
+/// A folder, as wide as `area`.
+pub fn folder(painter: &Painter, area: Rect, color: Color32) {
+    let at = |x: f32, y: f32| area.min + vec2(x, y) * area.size();
+    let radius = CornerRadius::same((area.width() * 0.06).round().max(1.0) as u8);
+    let back = Rect::from_min_max(at(0.06, 0.17), at(0.46, 0.4));
+    let front = Rect::from_min_max(at(0.06, 0.27), at(0.94, 0.83));
+    painter.rect_filled(back, radius, color);
+    painter.rect_filled(front, radius, color);
+}
+
+/// An arrow that turns up, for the button to the parent folder.
+pub fn up(painter: &Painter, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.4, color);
+    let at = |x: f32, y: f32| center + vec2(x, y);
+    let line = vec![at(5.0, 4.5), at(-2.0, 4.5), at(-2.0, -4.5)];
+    painter.add(Shape::line(line, stroke));
+    let head = vec![at(-5.2, -1.3), at(-2.0, -4.5), at(1.2, -1.3)];
+    painter.add(Shape::line(head, stroke));
+}
+
+/// Three dots, for what is not shown.
+pub fn dots(painter: &Painter, center: Pos2, color: Color32) {
+    for x in [-5.0, 0.0, 5.0] {
+        painter.circle_filled(center + vec2(x, 0.0), 1.4, color);
+    }
+}
+
 /// A window with one side filled, for the buttons that hide a panel.
 pub fn side_panel(painter: &Painter, center: Pos2, is_left: bool, is_shown: bool, color: Color32) {
     let window = Rect::from_center_size(center, vec2(15.0, 11.0));
@@ -187,7 +214,7 @@ pub fn button(
     response.on_hover_text(name)
 }
 
-fn finish_button(
+pub fn finish_button(
     ui: &Ui,
     rect: Rect,
     response: &Response,
