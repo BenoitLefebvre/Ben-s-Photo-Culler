@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use culler_xmp::{Label, Rating};
 use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 use crate::{FileKind, Photo, PhotoId};
 
@@ -59,7 +60,8 @@ pub struct Filter {
 /// The photos that pass `filter`, and those in `keep` whether they do or not,
 /// in `sort` order.
 ///
-/// Names compare naturally, ignoring case, and break ties in ascending order.
+/// Names compare naturally, ignoring case and, unless nothing else differs,
+/// accents. They break ties in ascending order.
 /// Unknown capture times come last in either direction.
 pub fn visible(
     photos: &[Photo],
@@ -67,7 +69,7 @@ pub fn visible(
     sort: Sort,
     keep: &HashSet<PhotoId>,
 ) -> Vec<PhotoId> {
-    let mut shown: Vec<(Vec<u8>, &Photo)> = photos
+    let mut shown: Vec<(NameKey, &Photo)> = photos
         .iter()
         .filter(|photo| keep.contains(&photo.id) || filter.matches(photo))
         .map(|photo| (name_key(photo), photo))
@@ -147,18 +149,26 @@ fn label_name(label: &Label) -> &str {
     }
 }
 
-/// The file name as bytes that compare naturally: without regard to case or
-/// accent form, and with each run of digits ordered by its value.
-fn name_key(photo: &Photo) -> Vec<u8> {
+/// Compares names without accents first. Those that differ only in an accent
+/// follow one another, the plain one first.
+type NameKey = (Vec<u8>, String);
+
+fn name_key(photo: &Photo) -> NameKey {
     let name = photo.primary.file_name().unwrap_or_default();
-    // Decomposed, so that an accented letter sorts beside the plain one.
+    // Decomposed, so that the accents are characters of their own.
     let folded = name
         .to_string_lossy()
         .nfd()
         .collect::<String>()
         .to_lowercase();
-    let mut key = Vec::with_capacity(folded.len() + 8);
-    let mut rest = folded.as_bytes();
+    let plain: String = folded.chars().filter(|c| !is_combining_mark(*c)).collect();
+    (natural_key(&plain), folded)
+}
+
+/// `name` as bytes that compare with each run of digits ordered by its value.
+fn natural_key(name: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(name.len() + 8);
+    let mut rest = name.as_bytes();
     while let Some(&first) = rest.first() {
         if !first.is_ascii_digit() {
             key.push(first);
@@ -259,6 +269,30 @@ pub(crate) mod tests {
         // Composed, then decomposed.
         let photos = named(&["f.jpg", "\u{e9}2.jpg", "E\u{301}1.jpg", "d.jpg"]);
         assert_eq!(sorted(&photos, SortKey::Name, false), ids(&[3, 2, 1, 0]));
+    }
+
+    #[test]
+    fn accents_count_only_between_names_that_are_otherwise_equal() {
+        let photos = named(&["e2.jpg", "\u{e9}1.jpg", "\u{e9}2.jpg", "e10.jpg", "E1.jpg"]);
+        assert_eq!(sorted(&photos, SortKey::Name, false), ids(&[4, 1, 0, 2, 3]));
+        assert_eq!(sorted(&photos, SortKey::Name, true), ids(&[3, 2, 0, 1, 4]));
+    }
+
+    #[test]
+    fn long_digit_runs_and_leading_zeros_compare_by_value() {
+        // The last two are too long for any integer type.
+        let photos = named(&[
+            "20261125185318050000000000000000000000000000002.jpg",
+            "20261125185318050000000000000000000000000000001.jpg",
+            "010.jpg",
+            "9.jpg",
+            "0009.jpg",
+            "000.jpg",
+            "0.jpg",
+        ]);
+        // Equal values are told apart by the text.
+        let order = ids(&[6, 5, 4, 3, 2, 1, 0]);
+        assert_eq!(sorted(&photos, SortKey::Name, false), order);
     }
 
     #[test]

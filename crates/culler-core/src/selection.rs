@@ -15,26 +15,37 @@ pub struct Selection {
     /// Where a range extension starts.
     anchor: Option<PhotoId>,
     focus: Option<PhotoId>,
+    /// Where the arrow keys go on from while nothing is focused.
+    last_focus: Option<PhotoId>,
 }
 
 impl Selection {
     /// Takes the new visible list. Hidden photos are deselected. A hidden
     /// focus moves to the nearest selected photo that remains, or if there is
-    /// none, to the nearest photo that remains, which becomes selected.
+    /// none, to the nearest photo that remains, which becomes selected. A hidden
+    /// start of a range moves in the same way.
     pub fn set_visible(&mut self, visible: Vec<PhotoId>) {
         let shown: HashSet<PhotoId> = visible.iter().copied().collect();
         self.selected.retain(|id| shown.contains(id));
-        if let Some(focus) = self.focus.filter(|id| !shown.contains(id)) {
-            // A focus outside the selection would be rated by no key press.
-            let selected = &self.selected;
-            let kept = self.nearest(focus, |id| selected.contains(&id));
-            self.focus = kept.or_else(|| self.nearest(focus, |id| shown.contains(&id)));
-            self.selected.extend(self.focus);
-        }
-        if self.anchor.is_none_or(|id| !shown.contains(&id)) {
-            self.anchor = self.focus;
-        }
+        let still_selected = |id: PhotoId| match shown.contains(&id) {
+            true => Some(id),
+            false => self.nearest(id, |id| self.selected.contains(&id)),
+        };
+        let nearest =
+            |id: PhotoId| still_selected(id).or_else(|| self.nearest(id, |id| shown.contains(&id)));
+        let focus = self.focus.and_then(nearest);
+        let anchor = self.anchor.and_then(still_selected).or(focus);
+        self.last_focus = self.last_focus.and_then(nearest);
+        self.focus = focus;
+        self.anchor = anchor;
+        // A focus outside the selection would be rated by no key press.
+        self.selected.extend(focus);
         self.visible = visible;
+    }
+
+    /// The list the grid shows.
+    pub fn visible(&self) -> &[PhotoId] {
+        &self.visible
     }
 
     /// Selects `id` alone.
@@ -57,6 +68,7 @@ impl Selection {
             self.focus = Some(id);
         } else if self.focus == Some(id) {
             self.focus = self.nearest(id, |other| self.selected.contains(&other));
+            self.last_focus = Some(id);
         }
         self.anchor = self.focus;
     }
@@ -77,12 +89,17 @@ impl Selection {
 
     /// Moves the focus `dx` photos along the list and `dy` rows of a grid
     /// `columns` wide, stopping at the ends, and selects it alone or with
-    /// `extend` the range to it. With nothing focused, focuses the first photo.
+    /// `extend` the range to it. With nothing focused, it goes on from the last
+    /// focused photo, or if there was none, focuses the first one.
     pub fn move_by(&mut self, dx: isize, dy: isize, columns: usize, extend: bool) {
         let Some(last) = self.visible.len().checked_sub(1) else {
             return;
         };
-        let Some(from) = self.focus.and_then(|focus| self.position(focus)) else {
+        let Some(from) = self
+            .focus
+            .or(self.last_focus)
+            .and_then(|focus| self.position(focus))
+        else {
             return self.click(self.visible[0]);
         };
         let columns = columns.max(1);
@@ -172,10 +189,11 @@ mod tests {
         s.toggle(PhotoId(7));
         assert_eq!(s.focused(), None);
         assert_eq!(s.ids(), list(&[]));
+        let before = s.clone();
         s.click(PhotoId(99));
         s.toggle(PhotoId(99));
         s.extend_to(PhotoId(99));
-        assert_eq!(s, ten());
+        assert_eq!(s, before);
     }
 
     #[test]
@@ -282,14 +300,76 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_anchor_moves_to_the_focus() {
+    fn a_hidden_anchor_moves_to_the_nearest_selected_photo() {
         let mut s = ten();
         s.click(PhotoId(2));
         s.extend_to(PhotoId(6));
-        s.set_visible(list(&[3, 4, 5, 6, 7]));
+        s.set_visible(list(&[0, 1, 3, 4, 5, 6, 7]));
         assert_is(&s, 6, &[3, 4, 5, 6]);
-        s.extend_to(PhotoId(7));
-        assert_is(&s, 7, &[6, 7]);
+        s.move_by(1, 0, 4, true);
+        assert_is(&s, 7, &[3, 4, 5, 6, 7]);
+        // The same from the other end.
+        s = ten();
+        s.click(PhotoId(6));
+        s.extend_to(PhotoId(2));
+        s.set_visible(list(&[1, 2, 3, 4, 7]));
+        s.move_by(-1, 0, 4, true);
+        assert_is(&s, 1, &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn arrows_continue_from_where_the_last_selected_photo_was() {
+        let deselected = || {
+            let mut s = ten();
+            s.click(PhotoId(5));
+            s.toggle(PhotoId(5));
+            assert_eq!(s.focused(), None);
+            s
+        };
+        let mut s = deselected();
+        s.move_by(1, 0, 4, false);
+        assert_is(&s, 6, &[6]);
+        s = deselected();
+        s.move_by(0, -1, 4, false);
+        assert_is(&s, 1, &[1]);
+        s = deselected();
+        s.move_by(1, 0, 4, true);
+        assert_is(&s, 6, &[6]);
+        // Also when that photo is hidden in the meantime.
+        s = deselected();
+        s.set_visible(list(&[0, 1, 2, 3, 4, 7, 8]));
+        assert_eq!(s.focused(), None);
+        s.move_by(1, 0, 4, false);
+        assert_is(&s, 7, &[7]);
+        s = deselected();
+        s.set_visible(list(&[20, 21, 22]));
+        s.move_by(1, 0, 4, false);
+        assert_is(&s, 20, &[20]);
+    }
+
+    #[test]
+    fn up_and_down_work_with_one_or_no_columns() {
+        for columns in [0, 1] {
+            let mut s = ten();
+            s.click(PhotoId(4));
+            s.move_by(0, 1, columns, false);
+            assert_is(&s, 5, &[5]);
+            s.move_by(0, -2, columns, true);
+            assert_is(&s, 3, &[3, 4, 5]);
+            s.move_by(0, 100, columns, false);
+            assert_is(&s, 9, &[9]);
+        }
+    }
+
+    #[test]
+    fn a_range_after_reordering_follows_the_new_order() {
+        let mut s = ten();
+        s.click(PhotoId(2));
+        s.set_visible(list(&[5, 2, 9, 0, 7]));
+        s.extend_to(PhotoId(0));
+        assert_is(&s, 0, &[2, 9, 0]);
+        s.extend_to(PhotoId(5));
+        assert_is(&s, 5, &[5, 2]);
     }
 
     #[test]
