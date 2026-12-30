@@ -255,6 +255,7 @@ fn convert_info(info: &ffi::Info) -> RawInfo {
             is_jpeg: t.is_jpeg != 0,
         })
         .collect();
+    let white_balance = color::white_balance(info.as_shot_mul, info.cam_xyz);
     RawInfo {
         width: info.width,
         height: info.height,
@@ -269,7 +270,8 @@ fn convert_info(info: &ffi::Info) -> RawInfo {
         focal: info.focal,
         captured_unix: info.captured_unix,
         as_shot_mul: info.as_shot_mul,
-        as_shot_kelvin: color::kelvin(info.as_shot_mul, info.cam_xyz),
+        as_shot_kelvin: white_balance.map(|(kelvin, _)| kelvin),
+        as_shot_tint: white_balance.map(|(_, tint)| tint),
         adobe_rgb: info.adobe_rgb != 0,
         frame: Frame {
             left: info.frame_left,

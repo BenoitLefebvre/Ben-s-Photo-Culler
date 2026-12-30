@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
-const HELPER: &str = env!("CARGO_BIN_EXE_culler-decoder");
+const HELPER: &str = env!("CARGO_BIN_EXE_culler-decoder-test");
 const FULL: Want = Want::Full;
 
 fn pool() -> DecoderPool {
@@ -108,6 +108,161 @@ fn exif(orientation: u16) -> Vec<u8> {
     out
 }
 
+enum Value<'a> {
+    Bytes(&'a [u8]),
+    Text(&'a str),
+    Shorts(&'a [u16]),
+    Longs(&'a [u32]),
+    Ratios(&'a [(u32, u32)]),
+}
+
+/// Writes TIFF files of any content, back to front.
+struct TiffWriter(Vec<u8>);
+
+impl TiffWriter {
+    fn new() -> Self {
+        Self(b"II*\0\0\0\0\0".to_vec())
+    }
+
+    /// Adds data and gives its place.
+    fn data(&mut self, bytes: &[u8]) -> u32 {
+        let at = self.0.len() as u32;
+        self.0.extend(bytes);
+        self.0.resize(self.0.len().next_multiple_of(2), 0);
+        at
+    }
+
+    /// Adds a directory and gives its place. Tags must be in order.
+    fn directory(&mut self, entries: &[(u16, Value)]) -> u32 {
+        let mut directory = (entries.len() as u16).to_le_bytes().to_vec();
+        for (tag, value) in entries {
+            let (kind, size, mut bytes): (u16, usize, Vec<u8>) = match value {
+                Value::Bytes(v) => (1, 1, v.to_vec()),
+                Value::Text(v) => (2, 1, format!("{v}\0").into_bytes()),
+                Value::Shorts(v) => (3, 2, v.iter().flat_map(|v| v.to_le_bytes()).collect()),
+                Value::Longs(v) => (4, 4, v.iter().flat_map(|v| v.to_le_bytes()).collect()),
+                Value::Ratios(v) => {
+                    let numbers = v.iter().flat_map(|&(a, b)| [a, b]);
+                    (5, 8, numbers.flat_map(u32::to_le_bytes).collect())
+                }
+            };
+            let count = (bytes.len() / size) as u32;
+            if bytes.len() > 4 {
+                bytes = self.data(&bytes).to_le_bytes().to_vec();
+            }
+            bytes.resize(4, 0);
+            directory.extend(tag.to_le_bytes());
+            directory.extend(kind.to_le_bytes());
+            directory.extend(count.to_le_bytes());
+            directory.extend(bytes);
+        }
+        directory.extend([0; 4]);
+        self.data(&directory)
+    }
+
+    fn finish(mut self, first_directory: u32) -> Vec<u8> {
+        self.0[4..8].copy_from_slice(&first_directory.to_le_bytes());
+        self.0
+    }
+}
+
+/// A camera's file built like TIFF: a tiny plain image first, then sensor data
+/// packed in a way that nothing can read, and perhaps a JPEG.
+fn unreadable_raw(preview: Option<&RgbImage>) -> Vec<u8> {
+    let mut tiff = TiffWriter::new();
+    let sensor = tiff.data(&[0x55; 4000]);
+    let mut inside = vec![tiff.directory(&[
+        (256, Value::Longs(&[3000])),
+        (257, Value::Longs(&[2000])),
+        (258, Value::Shorts(&[14])),
+        (259, Value::Shorts(&[61234])),
+        (262, Value::Shorts(&[32803])),
+        (273, Value::Longs(&[sensor])),
+        (277, Value::Shorts(&[1])),
+        (278, Value::Longs(&[2000])),
+        (279, Value::Longs(&[4000])),
+    ])];
+    if let Some(preview) = preview {
+        let jpeg = encoded(preview, ImageFormat::Jpeg);
+        let at = tiff.data(&jpeg);
+        inside.push(tiff.directory(&[
+            (513, Value::Longs(&[at])),
+            (514, Value::Longs(&[jpeg.len() as u32])),
+        ]));
+    }
+    let tiny = tiff.data(&red_blue(16, 12));
+    let first = tiff.directory(&[
+        (256, Value::Longs(&[16])),
+        (257, Value::Longs(&[12])),
+        (258, Value::Shorts(&[8, 8, 8])),
+        (259, Value::Shorts(&[1])),
+        (262, Value::Shorts(&[2])),
+        (271, Value::Text("Foo Cameras")),
+        (272, Value::Text("X-1")),
+        (273, Value::Longs(&[tiny])),
+        (274, Value::Shorts(&[6])),
+        (277, Value::Shorts(&[3])),
+        (278, Value::Longs(&[12])),
+        (279, Value::Longs(&[16 * 12 * 3])),
+        (330, Value::Longs(&inside)),
+    ]);
+    tiff.finish(first)
+}
+
+/// A DNG file of even gray without a preview. `scale` is how much wider and
+/// taller than stored its pixels are.
+fn gray_dng(width: u32, height: u32, scale: [(u32, u32); 2]) -> Vec<u8> {
+    let mut tiff = TiffWriter::new();
+    let gray = 8000u16.to_le_bytes();
+    let sensor = gray.repeat((width * height) as usize);
+    let at = tiff.data(&sensor);
+    let first = tiff.directory(&[
+        (254, Value::Longs(&[0])),
+        (256, Value::Longs(&[width])),
+        (257, Value::Longs(&[height])),
+        (258, Value::Shorts(&[16])),
+        (259, Value::Shorts(&[1])),
+        (262, Value::Shorts(&[32803])),
+        (271, Value::Text("Foo Cameras")),
+        (272, Value::Text("X-1")),
+        (273, Value::Longs(&[at])),
+        (274, Value::Shorts(&[1])),
+        (277, Value::Shorts(&[1])),
+        (278, Value::Longs(&[height])),
+        (279, Value::Longs(&[sensor.len() as u32])),
+        (33421, Value::Shorts(&[2, 2])),
+        (33422, Value::Bytes(&[0, 1, 1, 2])),
+        (50706, Value::Bytes(&[1, 4, 0, 0])),
+        (50708, Value::Text("Foo X-1")),
+        (50717, Value::Longs(&[65535])),
+        (50718, Value::Ratios(&scale)),
+    ]);
+    tiff.finish(first)
+}
+
+/// The start of a PNG with 16-bit RGB or RGBA pixels, which are missing.
+fn png_header(width: u32, height: u32, has_alpha: bool) -> Vec<u8> {
+    let image = if has_alpha {
+        image::DynamicImage::new_rgba16(1, 1)
+    } else {
+        image::DynamicImage::new_rgb16(1, 1)
+    };
+    let mut out = Cursor::new(Vec::new());
+    image.write_to(&mut out, ImageFormat::Png).unwrap();
+    let mut bytes = out.into_inner();
+    bytes[16..20].copy_from_slice(&width.to_be_bytes());
+    bytes[20..24].copy_from_slice(&height.to_be_bytes());
+    let mut crc = u32::MAX;
+    for &byte in &bytes[12..29] {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = crc >> 1 ^ if crc & 1 == 1 { 0xEDB8_8320 } else { 0 };
+        }
+    }
+    bytes[29..33].copy_from_slice(&(!crc).to_be_bytes());
+    bytes
+}
+
 /// 2024-02-03 04:05:06, as if it were UTC.
 const CAPTURED: i64 = 1_706_933_106;
 
@@ -151,6 +306,7 @@ fn common_formats_decode() {
         assert_eq!(decoded.full_size, (64, 40), "{name}");
         assert_eq!(decoded.orientation, 1, "{name}");
         assert_eq!(decoded.as_shot_kelvin, None, "{name}");
+        assert_eq!(decoded.as_shot_tint, None, "{name}");
         assert!(!decoded.from_preview, "{name}");
 
         let metadata = f.pool.metadata(&f.dir.path().join(name)).unwrap();
@@ -401,7 +557,8 @@ fn embedded_xmp_is_extracted() {
 
 #[test]
 fn damaged_and_foreign_files_never_stop_the_service() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
+    f.pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
     let jpeg = encoded(&red_blue(400, 300), ImageFormat::Jpeg);
     let png = encoded(&red_blue(400, 300), ImageFormat::Png);
     for cut in [2, 20, 300, jpeg.len() / 2, jpeg.len() - 10] {
@@ -426,6 +583,7 @@ fn damaged_and_foreign_files_never_stop_the_service() {
     };
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     f.decode("good.jpg", &jpeg, FULL);
+    assert_eq!(pids(f.dir.path()).len(), 1, "the helper was restarted");
 }
 
 /// A stand-in for the helper: a shell script.
@@ -465,13 +623,77 @@ fn a_crash_costs_one_file_only() {
     let good = f.write("a.png", encoded(&red_blue(16, 16), ImageFormat::Png));
     pool.image(&good, FULL).unwrap();
     let crash = f.write("abort.test-command", "");
-    assert!(matches!(
-        pool.image(&crash, FULL),
-        Err(ImageError::Corrupt(_))
-    ));
+    assert_crash(pool.image(&crash, FULL));
     pool.image(&good, FULL).unwrap();
     pool.metadata(&good).unwrap();
     assert_eq!(pids(f.dir.path()).len(), 2);
+}
+
+#[track_caller]
+fn assert_crash(result: Result<Decoded, ImageError>) {
+    let Err(ImageError::Corrupt(why)) = result else {
+        panic!("expected the file to be blamed, got {result:?}");
+    };
+    assert!(why.contains("signal: 6"), "{why}");
+}
+
+/// A helper that has not answered yet may be broken, so another is tried.
+#[test]
+fn a_crash_on_the_first_file_is_still_blamed_on_the_file() {
+    let f = Fixture::new();
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    let crash = f.write("abort.test-command", "");
+    assert_crash(pool.image(&crash, FULL));
+    // The one that was tried goes on to work.
+    let good = f.write("a.png", encoded(&red_blue(16, 16), ImageFormat::Png));
+    pool.image(&good, FULL).unwrap();
+    assert_eq!(pids(f.dir.path()).len(), 2);
+}
+
+#[test]
+fn what_libraries_print_does_not_disturb_the_replies() {
+    let f = Fixture::new();
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    let png = encoded(&red_blue(16, 16), ImageFormat::Png);
+    let photo = f.write("print.test-command", png);
+    for _ in 0..2 {
+        pool.image(&photo, FULL).unwrap();
+    }
+    assert_eq!(pids(f.dir.path()).len(), 1);
+}
+
+/// The app can be gone without closing the helper's input: here the input is a
+/// file, and a shell stands in for the app.
+#[test]
+fn a_stuck_helper_ends_with_its_parent() {
+    let f = Fixture::new();
+    let path = f.write("hang.test-command", "");
+    let path = path.to_str().unwrap();
+    let mut request = (path.len() as u32 + 14).to_le_bytes().to_vec();
+    request.extend(1u64.to_le_bytes());
+    request.extend([1, 0, 0, 0, 0, 1]);
+    request.extend(path.as_bytes());
+    let request = f.write("request", request);
+    let body = format!(
+        "'{}' < '{}' > /dev/null &\nread -r _",
+        helper_with_test_commands(f.dir.path()).display(),
+        request.display()
+    );
+    let mut parent = Command::new("sh")
+        .args(["-c", &body])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let pid = pids(f.dir.path()).remove(0);
+    assert!(is_running(&pid), "the helper did not hang");
+    drop(parent.stdin.take());
+    parent.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while is_running(&pid) {
+        assert!(Instant::now() < deadline, "the helper is still running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -531,6 +753,7 @@ fn at_most_two_full_images_decode_at_once() {
         .with_time_limit(Duration::from_secs(2));
     let hang = f.write("hang.test-command", "");
     let good = f.write("a.png", encoded(&red_blue(16, 16), ImageFormat::Png));
+    let large = f.write("large.png", png_header(10_000, 10_000, false));
     std::thread::scope(|scope| {
         for _ in 0..3 {
             scope.spawn(|| pool.image(&hang, FULL));
@@ -540,12 +763,115 @@ fn at_most_two_full_images_decode_at_once() {
         // Previews do not wait for them.
         let started = Instant::now();
         pool.image(&good, Want::Preview { min_edge: 8 }).unwrap();
-        assert!(started.elapsed() < Duration::from_millis(800));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        // Those of large images do, but without keeping a helper busy.
+        pool.image(&large, Want::Preview { min_edge: 8 })
+            .unwrap_err();
+        assert!(started.elapsed() > Duration::from_millis(500));
     });
 }
 
 #[test]
-fn malformed_and_oversized_replies_are_errors() {
+fn images_that_need_too_much_memory_are_refused() {
+    let f = Fixture::new();
+    let path = f.write("huge.png", png_header(20_000, 20_000, true));
+    for want in [FULL, Want::Preview { min_edge: 512 }] {
+        let result = f.pool.image(&path, want);
+        let Err(ImageError::Unsupported(why)) = result else {
+            panic!("expected it to be refused, got {result:?}");
+        };
+        assert!(why.contains("GB of memory"), "{why}");
+    }
+    assert_eq!(f.pool.metadata(&path).unwrap().dimensions, (20_000, 20_000));
+}
+
+#[test]
+fn metadata_survives_an_unreadable_image() {
+    let f = Fixture::new();
+    // Over the limit for pixels, but the header is fine.
+    let path = f.write("huge.png", png_header(30_000, 30_000, false));
+    assert!(matches!(
+        f.pool.image(&path, FULL),
+        Err(ImageError::Unsupported(_))
+    ));
+    assert_eq!(f.pool.metadata(&path).unwrap().dimensions, (30_000, 30_000));
+
+    // EXIF and then nothing.
+    let whole = jpeg_with(&red_blue(64, 40), None, Some(exif(6)));
+    let after_exif = whole.windows(2).position(|w| w == [0xFF, 0xDB]).unwrap();
+    let path = f.write("cut.jpg", &whole[..after_exif]);
+    assert!(f.pool.image(&path, FULL).is_err());
+    let metadata = f.pool.metadata(&path).unwrap();
+    assert_eq!(metadata.camera, "Foo X-1");
+    assert_eq!(metadata.captured, Some(CAPTURED));
+    assert_eq!(metadata.dimensions, (0, 0));
+
+    // Nothing at all.
+    let path = f.write("none.jpg", [0xFF, 0xD8, 0xFF, 0xE0]);
+    assert!(f.pool.metadata(&path).is_err());
+}
+
+#[test]
+fn a_raw_file_that_cannot_be_read_does_not_pass_for_a_tiny_photo() {
+    let f = Fixture::new();
+    let without = unreadable_raw(None);
+    let small = unreadable_raw(Some(&red_blue(160, 106)));
+    let large = unreadable_raw(Some(&red_blue(900, 600)));
+    // The same goes for one with an unhelpful name, by what is inside.
+    for name in ["a.nef", "a.tif", "a"] {
+        for bytes in [&without, &small] {
+            let path = f.write(name, bytes);
+            for want in [FULL, Want::Preview { min_edge: 8 }] {
+                let result = f.pool.image(&path, want);
+                assert!(result.is_err(), "{name}: {result:?}");
+            }
+            let metadata = f.pool.metadata(&path).unwrap();
+            assert_eq!(metadata.camera, "Foo Cameras X-1", "{name}");
+        }
+        let path = f.write(name, &large);
+        for want in [FULL, Want::Preview { min_edge: 512 }] {
+            let decoded = f.pool.image(&path, want).unwrap();
+            assert!(decoded.from_preview, "{name}");
+            assert_red_blue(name, &decoded, (900, 600));
+            assert_eq!(decoded.full_size, (3000, 2000), "{name}");
+            assert_eq!(decoded.orientation, 6, "{name}");
+        }
+        let metadata = f.pool.metadata(&path).unwrap();
+        assert_eq!(metadata.dimensions, (3000, 2000), "{name}");
+    }
+    // A plain TIFF with a RAW name cannot be told from a damaged RAW.
+    let tiff = encoded(&red_blue(64, 40), ImageFormat::Tiff);
+    assert!(f.pool.image(&f.write("b.nef", tiff), FULL).is_err());
+}
+
+/// Some sensors have pixels that are not square. The size is that of the image
+/// as it comes out.
+#[test]
+fn sizes_agree_for_stretched_raw_images() {
+    let f = Fixture::new();
+    for (scale, size) in [
+        ([(1, 1), (1, 1)], (200, 120)),
+        ([(2, 1), (1, 1)], (400, 120)),
+        ([(1, 1), (3, 2)], (200, 180)),
+        // LibRaw lets a difference this small pass.
+        ([(1003, 1000), (1, 1)], (200, 120)),
+    ] {
+        let path = f.write("a.dng", gray_dng(200, 120, scale));
+        let decoded = f.pool.image(&path, FULL).unwrap();
+        assert_eq!(decoded.full_size, size);
+        assert_eq!((decoded.pixels.width, decoded.pixels.height), size);
+        assert!(!decoded.from_preview);
+        assert_eq!(f.pool.metadata(&path).unwrap().dimensions, size);
+        // Without a preview in the file, one is made at half size.
+        let half = f.pool.image(&path, Want::Preview { min_edge: 64 }).unwrap();
+        assert_eq!(half.full_size, size);
+        assert_eq!(half.pixels.width, size.0.div_ceil(2));
+        assert!(!half.from_preview);
+    }
+}
+
+#[test]
+fn a_decoder_that_never_works_is_not_blamed_on_the_photo() {
     let f = Fixture::new();
     let photo = f.write("a.png", encoded(&red_blue(16, 16), ImageFormat::Png));
     for body in [
@@ -558,17 +884,25 @@ fn malformed_and_oversized_replies_are_errors() {
         let pool =
             DecoderPool::new(script(f.dir.path(), body), 1).with_time_limit(Duration::from_secs(5));
         let started = Instant::now();
-        assert!(
-            matches!(pool.image(&photo, FULL), Err(ImageError::Corrupt(_))),
-            "{body}"
-        );
+        assert_decoder_blamed(body, pool.image(&photo, FULL));
         assert!(started.elapsed() < Duration::from_secs(4), "{body}");
     }
     let missing = DecoderPool::new(f.dir.path().join("none"), 1);
-    assert!(matches!(
-        missing.image(&photo, FULL),
-        Err(ImageError::Io(_))
-    ));
+    // Twice, since the first failure must give the worker back.
+    for _ in 0..2 {
+        assert_decoder_blamed("none", missing.image(&photo, FULL));
+        assert_decoder_blamed("none", missing.metadata(&photo));
+    }
+}
+
+#[track_caller]
+fn assert_decoder_blamed<T: std::fmt::Debug>(name: &str, result: Result<T, ImageError>) {
+    let Err(err @ ImageError::Decoder(_)) = result else {
+        panic!("{name}: expected the decoder to be blamed, got {result:?}");
+    };
+    let text = err.to_string();
+    assert!(text.contains("decoder"), "{text}");
+    assert!(!text.contains("a.png"), "{text}");
 }
 
 #[test]
@@ -651,10 +985,11 @@ fn every_sample_gives_a_preview_and_metadata() {
         let started = Instant::now();
         let metadata = pool.metadata(&path).unwrap();
         println!(
-            "{} {width}x{height}: preview {image_time:.1?}, metadata {:.1?}, {:?} K",
+            "{} {width}x{height}: preview {image_time:.1?}, metadata {:.1?}, {:?} K, tint {:?}",
             metadata.camera,
             started.elapsed(),
-            decoded.as_shot_kelvin
+            decoded.as_shot_kelvin,
+            decoded.as_shot_tint
         );
         assert!(metadata.captured.is_some(), "{name}");
         // LibRaw's clock is the stand-in for formats without readable EXIF.
@@ -687,6 +1022,11 @@ fn every_sample_gives_a_preview_and_metadata() {
             .unwrap();
         let ours = decoded.as_shot_kelvin.unwrap();
         assert!((ours / kelvin - 1.0).abs() < 0.1, "{name}: {ours} K");
+        let tint = sidecar_value(&path, "crs:Tint").unwrap();
+        let tint: f32 = tint.parse().unwrap();
+        let ours = decoded.as_shot_tint.unwrap();
+        println!("  sidecar {kelvin} K, tint {tint}");
+        assert!((ours - tint).abs() < 5.0, "{name}: tint {ours}");
     }
     assert!(sidecars > 0, "no sample has a sidecar");
 }

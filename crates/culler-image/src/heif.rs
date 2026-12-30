@@ -1,12 +1,21 @@
 //! HEIC and AVIF files, read through libheif.
 
-use crate::color::{self, Source};
-use crate::decode::{blend_over_gray, check_size};
+use crate::color::{self, Rows, Source};
+use crate::decode::{Budget, Stop, check_size, reduction};
 use crate::{ImageError, PixelBuf};
 use libheif_rs::{
     ColorSpace, DecodingOptions, HeifContext, HeifError, HeifErrorCode, ImageHandle, LibHeif,
-    RgbChroma,
+    RgbChroma, StreamReader,
 };
+use std::fs::File;
+use std::io::BufReader;
+
+/// An open file. Its pixels are read only when decoded.
+pub(crate) struct HeifFile {
+    handle: ImageHandle,
+    /// The handle reads through this, so it comes second and is dropped last.
+    _context: HeifContext<'static>,
+}
 
 fn heif_error(err: HeifError) -> ImageError {
     match err.code {
@@ -17,92 +26,91 @@ fn heif_error(err: HeifError) -> ImageError {
     }
 }
 
-fn source(handle: &ImageHandle) -> Source {
-    if let Some(icc) = handle.color_profile_raw() {
-        return Source::Icc(icc.data);
+impl HeifFile {
+    pub(crate) fn open(file: File) -> Result<Self, ImageError> {
+        let len = file.metadata()?.len();
+        let reader = StreamReader::new(BufReader::new(file), len);
+        let context = HeifContext::read_from_reader(Box::new(reader)).map_err(heif_error)?;
+        let handle = context.primary_image_handle().map_err(heif_error)?;
+        Ok(Self {
+            handle,
+            _context: context,
+        })
     }
-    // The transfer curve is taken as sRGB even if the file says otherwise:
-    // HDR curves would come out nearly black.
-    handle.color_profile_nclx().map_or(Source::Srgb, |nclx| {
-        Source::Primaries(nclx.color_primaries() as u8)
-    })
-}
 
-/// The image as it is meant to be seen: libheif applies the rotation, mirroring
-/// and crop that these formats have of their own.
-pub(crate) fn decode(bytes: &[u8]) -> Result<PixelBuf, ImageError> {
-    let context = HeifContext::read_from_bytes(bytes).map_err(heif_error)?;
-    let handle = context.primary_image_handle().map_err(heif_error)?;
-    check_size(handle.width(), handle.height())?;
-    let has_alpha = handle.has_alpha_channel();
-    let (chroma, channels) = if has_alpha {
-        (RgbChroma::Rgba, 4)
-    } else {
-        (RgbChroma::Rgb, 3)
-    };
-    let mut options = DecodingOptions::new()
-        .ok_or_else(|| ImageError::Io(std::io::ErrorKind::OutOfMemory.into()))?;
-    options.set_convert_hdr_to_8bit(true);
-    let image = LibHeif::new()
-        .decode(&handle, ColorSpace::Rgb(chroma), Some(options))
-        .map_err(heif_error)?;
-    let plane = image
-        .planes()
-        .interleaved
-        .ok_or_else(|| ImageError::Corrupt("the image has no pixels".into()))?;
-    let (width, height) = (plane.width, plane.height);
-    check_size(width, height)?;
-
-    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
-    let mut alpha = Vec::new();
-    for row in plane.data.chunks(plane.stride).take(height as usize) {
-        let row = &row[..width as usize * channels];
-        if has_alpha {
-            for pixel in row.as_chunks::<4>().0.iter() {
-                rgb.extend_from_slice(&pixel[..3]);
-                alpha.push(pixel[3]);
-            }
-        } else {
-            rgb.extend_from_slice(row);
-        }
-    }
-    let rgb = color::to_p3(&rgb, &source(&handle));
-    let mut pixels = PixelBuf { width, height, rgb };
-    if has_alpha {
-        blend_over_gray(&mut pixels, &alpha);
-    }
-    Ok(pixels)
-}
-
-/// What a file holds besides pixels.
-pub(crate) struct Description {
     /// Size of the image as it is meant to be seen.
-    pub size: (u32, u32),
-    /// A TIFF structure, as in other EXIF blocks.
-    pub exif: Option<Vec<u8>>,
-    pub xmp: Option<Vec<u8>>,
-}
-
-pub(crate) fn describe(bytes: &[u8]) -> Result<Description, ImageError> {
-    let context = HeifContext::read_from_bytes(bytes).map_err(heif_error)?;
-    let handle = context.primary_image_handle().map_err(heif_error)?;
-    let mut found = Description {
-        size: (handle.width(), handle.height()),
-        exif: None,
-        xmp: None,
-    };
-    for item in handle.all_metadata() {
-        if item.item_type.0 == *b"Exif" {
-            found.exif = tiff_part(&item.raw_data).map(<[u8]>::to_vec);
-        } else if item.content_type == "application/rdf+xml" {
-            found.xmp = Some(item.raw_data);
-        }
+    pub(crate) fn size(&self) -> (u32, u32) {
+        (self.handle.width(), self.handle.height())
     }
-    Ok(found)
-}
 
-/// Skips to the TIFF structure, whose distance the first four bytes give.
-fn tiff_part(exif: &[u8]) -> Option<&[u8]> {
-    let (distance, rest) = exif.split_first_chunk()?;
-    rest.get(usize::try_from(u32::from_be_bytes(*distance)).ok()?..)
+    /// The EXIF block, as a TIFF structure.
+    pub(crate) fn exif(&self) -> Option<Vec<u8>> {
+        let items = self.handle.all_metadata();
+        let exif = items.into_iter().find(|m| m.item_type.0 == *b"Exif")?;
+        // The first four bytes say how far away it starts.
+        let (distance, rest) = exif.raw_data.split_first_chunk()?;
+        let start = usize::try_from(u32::from_be_bytes(*distance)).ok()?;
+        rest.get(start..).map(<[u8]>::to_vec)
+    }
+
+    pub(crate) fn xmp(&self) -> Option<Vec<u8>> {
+        let items = self.handle.all_metadata();
+        items
+            .into_iter()
+            .find(|m| m.content_type == "application/rdf+xml")
+            .map(|m| m.raw_data)
+    }
+
+    fn source(&self) -> Source {
+        if let Some(icc) = self.handle.color_profile_raw() {
+            return Source::Icc(icc.data);
+        }
+        // The transfer curve is taken as sRGB even if the file says otherwise:
+        // HDR curves would come out nearly black.
+        self.handle
+            .color_profile_nclx()
+            .map_or(Source::Srgb, |nclx| {
+                Source::Primaries(nclx.color_primaries() as u8)
+            })
+    }
+
+    /// The image as it is meant to be seen: libheif applies the rotation,
+    /// mirroring and crop that these formats have of their own.
+    pub(crate) fn decode(&self, min_edge: Option<u32>, budget: &Budget) -> Result<PixelBuf, Stop> {
+        let (width, height) = self.size();
+        check_size(width, height)?;
+        let has_alpha = self.handle.has_alpha_channel();
+        let (chroma, channels) = if has_alpha {
+            (RgbChroma::Rgba, 4)
+        } else {
+            (RgbChroma::Rgb, 3)
+        };
+        let by = reduction((width, height), min_edge);
+        let area = u64::from(width) * u64::from(height);
+        // Three planes, their conversion to RGB, and the result, which may be
+        // rotated into another copy.
+        let plane_bytes = u64::from(self.handle.luma_bits_per_pixel().div_ceil(8));
+        let reduced = area / u64::from(by).pow(2);
+        budget.check(area * (3 * plane_bytes + channels as u64) + reduced * 6)?;
+
+        let mut options = DecodingOptions::new()
+            .ok_or_else(|| ImageError::Io(std::io::ErrorKind::OutOfMemory.into()))?;
+        options.set_convert_hdr_to_8bit(true);
+        let image = LibHeif::new()
+            .decode(&self.handle, ColorSpace::Rgb(chroma), Some(options))
+            .map_err(heif_error)?;
+        let plane = image
+            .planes()
+            .interleaved
+            .ok_or_else(|| ImageError::Corrupt("the image has no pixels".into()))?;
+        check_size(plane.width, plane.height)?;
+        let rows = Rows {
+            data: plane.data,
+            stride: plane.stride,
+            channels,
+            width: plane.width,
+            height: plane.height,
+        };
+        Ok(color::finish(&rows, &self.source(), by))
+    }
 }

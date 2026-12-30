@@ -3,6 +3,7 @@
 #include <libraw.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <ctime>
 #include <memory>
@@ -23,6 +24,26 @@ struct Reader : LibRaw {
       auto *reader = static_cast<Reader *>(static_cast<LibRaw *>(self));
       reader->stored_frame = reader->imgdata.sizes.raw_inset_crops[0];
     };
+  }
+
+  int diagonal_width() const { return libraw_internal_data.internal_output_params.fuji_width; }
+  bool reshapes() const { return diagonal_width() || imgdata.sizes.pixel_aspect != 1; }
+
+  // The size of the developed image. Sensors with diagonal rows are turned
+  // upright and pixels that are not square are made so, with the same
+  // rounding as LibRaw's fuji_rotate() and stretch().
+  void developed_size(uint32_t &width, uint32_t &height) const {
+    const auto &sizes = imgdata.sizes;
+    width = sizes.width;
+    height = sizes.height;
+    if (const int diagonal = diagonal_width()) {
+      width = static_cast<uint32_t>(diagonal / sqrt(0.5));
+      height = static_cast<uint32_t>((sizes.height - diagonal) / sqrt(0.5));
+    } else if (sizes.pixel_aspect < 1) {
+      height = static_cast<uint32_t>(sizes.height / sizes.pixel_aspect + 0.5);
+    } else if (sizes.pixel_aspect > 1) {
+      width = static_cast<uint32_t>(sizes.width * sizes.pixel_aspect + 0.5);
+    }
   }
 };
 
@@ -70,6 +91,8 @@ void fill_frame(const Reader &lib, shim_info &info) {
 
   info.frame_width = info.width;
   info.frame_height = info.height;
+  if (lib.reshapes())
+    return; // the frame is measured before that
   // The frame is measured on the whole sensor, the image starts at the margins.
   const int left = std::max(frame.cleft - sizes.left_margin, 0);
   const int top = std::max(frame.ctop - sizes.top_margin, 0);
@@ -86,8 +109,7 @@ void fill_frame(const Reader &lib, shim_info &info) {
 void fill_info(const Reader &lib, shim_info &info) {
   const libraw_data_t &data = lib.imgdata;
   info = {};
-  info.width = data.sizes.width;
-  info.height = data.sizes.height;
+  lib.developed_size(info.width, info.height);
   info.flip = data.sizes.flip;
 
   const auto &list = data.thumbs_list;

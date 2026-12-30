@@ -1,7 +1,7 @@
 //! The messages between the app and its helper process.
 //!
-//! A request is its length (u32), its number (u64), what is wanted (u8 and
-//! u32) and the path. A reply is its length (u32), the number of the request
+//! A request is its length (u32), its number (u64), what is wanted (u8), the
+//! smallest long edge (u32), whether the image may be large (u8) and the path. A reply is its length (u32), the number of the request
 //! it answers (u64) and its content; the pixels of an image come after that,
 //! uncounted, because their number follows from the size of the image. All
 //! numbers are little-endian.
@@ -22,8 +22,15 @@ const MAX_PIXEL_BYTES: u64 = 1_200_000_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Request {
-    Image(PathBuf, Want),
+    Image {
+        path: PathBuf,
+        want: Want,
+        /// Decode it even if that takes a lot of memory.
+        allow_large: bool,
+    },
     Metadata(PathBuf),
+    /// Only to see whether the helper works.
+    Ping,
 }
 
 #[derive(Debug)]
@@ -31,21 +38,38 @@ pub(crate) enum Reply {
     Image(Decoded),
     Metadata(Box<Metadata>),
     Failed(ImageError),
+    Pong,
+    /// The image is large, and the request did not allow that.
+    Large,
 }
 
 fn malformed(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("malformed {what}"))
 }
 
+/// Fails if the request is too long to send.
+pub(crate) fn check_request(request: &Request) -> io::Result<()> {
+    write_request(&mut io::sink(), 0, request)
+}
+
 pub(crate) fn write_request(to: &mut impl Write, id: u64, request: &Request) -> io::Result<()> {
-    let (code, min_edge, path) = match request {
-        Request::Image(path, Want::Preview { min_edge }) => (0, *min_edge, path),
-        Request::Image(path, Want::Full) => (1, 0, path),
-        Request::Metadata(path) => (2, 0, path),
+    let nowhere = Path::new("");
+    let (code, min_edge, allow_large, path) = match request {
+        Request::Image {
+            path,
+            want,
+            allow_large,
+        } => match want {
+            Want::Preview { min_edge } => (0, *min_edge, *allow_large, path.as_path()),
+            Want::Full => (1, 0, *allow_large, path.as_path()),
+        },
+        Request::Metadata(path) => (2, 0, false, path.as_path()),
+        Request::Ping => (3, 0, false, nowhere),
     };
     let mut body = id.to_le_bytes().to_vec();
     body.push(code);
     body.extend(min_edge.to_le_bytes());
+    body.push(allow_large.into());
     body.extend(path_bytes(path));
     if body.len() > MAX_REQUEST {
         return Err(io::ErrorKind::InvalidFilename.into());
@@ -63,11 +87,18 @@ pub(crate) fn read_request(from: &mut impl Read) -> io::Result<Option<(u64, Requ
     let id = f.u64()?;
     let code = f.u8()?;
     let min_edge = f.u32()?;
+    let allow_large = f.u8()? == 1;
     let path = path_from_bytes(f.0);
+    let image = |want| Request::Image {
+        path: path.clone(),
+        want,
+        allow_large,
+    };
     let request = match code {
-        0 => Request::Image(path, Want::Preview { min_edge }),
-        1 => Request::Image(path, Want::Full),
+        0 => image(Want::Preview { min_edge }),
+        1 => image(Want::Full),
         2 => Request::Metadata(path),
+        3 => Request::Ping,
         _ => return Err(malformed("request")),
     };
     Ok(Some((id, request)))
@@ -89,9 +120,9 @@ pub(crate) fn write_reply(to: &mut impl Write, id: u64, reply: &Reply) -> io::Re
             }
             body.push(image.orientation);
             body.push(image.from_preview.into());
-            put_option(&mut body, image.as_shot_kelvin, |out, v| {
-                out.extend(v.to_le_bytes());
-            });
+            for number in [image.as_shot_kelvin, image.as_shot_tint] {
+                put_option(&mut body, number, |out, v| out.extend(v.to_le_bytes()));
+            }
             pixels = &image.pixels.rgb;
         }
         Reply::Metadata(metadata) => {
@@ -102,6 +133,8 @@ pub(crate) fn write_reply(to: &mut impl Write, id: u64, reply: &Reply) -> io::Re
             body.push(2);
             put_error(&mut body, err);
         }
+        Reply::Pong => body.push(3),
+        Reply::Large => body.push(4),
     }
     write_block(to, &body)?;
     to.write_all(pixels)?;
@@ -119,6 +152,7 @@ pub(crate) fn read_reply(from: &mut impl Read) -> io::Result<(u64, Reply)> {
             let orientation = f.u8()?;
             let from_preview = f.u8()? == 1;
             let as_shot_kelvin = f.option(Fields::f32)?;
+            let as_shot_tint = f.option(Fields::f32)?;
             f.end()?;
             if !(1..=8).contains(&orientation) {
                 return Err(malformed("reply"));
@@ -133,6 +167,7 @@ pub(crate) fn read_reply(from: &mut impl Read) -> io::Result<(u64, Reply)> {
                 full_size,
                 orientation,
                 as_shot_kelvin,
+                as_shot_tint,
                 from_preview,
             })
         }
@@ -145,6 +180,14 @@ pub(crate) fn read_reply(from: &mut impl Read) -> io::Result<(u64, Reply)> {
             let err = f.error()?;
             f.end()?;
             Reply::Failed(err)
+        }
+        3 | 4 => {
+            f.end()?;
+            if body[8] == 3 {
+                Reply::Pong
+            } else {
+                Reply::Large
+            }
         }
         _ => return Err(malformed("reply")),
     };
@@ -230,13 +273,38 @@ fn put_metadata(out: &mut Vec<u8>, m: &Metadata) {
     put_option(out, m.embedded_xmp.as_deref(), put_bytes);
 }
 
+/// Kinds of I/O errors that can arise without the system giving a number. A
+/// kind's place in this list stands for it in messages.
+const IO_KINDS: [io::ErrorKind; 14] = [
+    io::ErrorKind::Other,
+    io::ErrorKind::NotFound,
+    io::ErrorKind::PermissionDenied,
+    io::ErrorKind::ConnectionReset,
+    io::ErrorKind::ConnectionAborted,
+    io::ErrorKind::NotConnected,
+    io::ErrorKind::BrokenPipe,
+    io::ErrorKind::WouldBlock,
+    io::ErrorKind::InvalidInput,
+    io::ErrorKind::InvalidData,
+    io::ErrorKind::TimedOut,
+    io::ErrorKind::Interrupted,
+    io::ErrorKind::UnexpectedEof,
+    io::ErrorKind::OutOfMemory,
+];
+
 fn put_error(out: &mut Vec<u8>, err: &ImageError) {
     let (code, number, text) = match err {
         ImageError::Unsupported(why) => (0, 0, why.clone()),
         ImageError::Corrupt(why) => (1, 0, why.clone()),
-        // The system's error number keeps the kind of error intact.
-        ImageError::Io(err) => (2, err.raw_os_error().unwrap_or(0), err.to_string()),
-        ImageError::NoPreview => (3, 0, String::new()),
+        ImageError::Io(err) => match err.raw_os_error() {
+            Some(number) => (2, number, String::new()),
+            None => {
+                let place = IO_KINDS.iter().position(|&kind| kind == err.kind());
+                (3, place.unwrap_or(0) as i32, err.to_string())
+            }
+        },
+        ImageError::NoPreview => (4, 0, String::new()),
+        ImageError::Decoder(why) => (5, 0, why.clone()),
     };
     out.push(code);
     out.extend(number.to_le_bytes());
@@ -342,9 +410,14 @@ impl<'a> Fields<'a> {
         Ok(match code {
             0 => ImageError::Unsupported(text),
             1 => ImageError::Corrupt(text),
-            2 if number != 0 => ImageError::Io(io::Error::from_raw_os_error(number)),
-            2 => ImageError::Io(io::Error::other(text)),
-            3 => ImageError::NoPreview,
+            2 => ImageError::Io(io::Error::from_raw_os_error(number)),
+            3 => {
+                let kind = usize::try_from(number).ok().and_then(|n| IO_KINDS.get(n));
+                let kind = *kind.ok_or_else(|| malformed("message"))?;
+                ImageError::Io(io::Error::new(kind, text))
+            }
+            4 => ImageError::NoPreview,
+            5 => ImageError::Decoder(text),
             _ => return Err(malformed("message")),
         })
     }
@@ -370,6 +443,7 @@ mod tests {
             full_size: (200, 100),
             orientation: 6,
             as_shot_kelvin: Some(5200.0),
+            as_shot_tint: Some(-3.5),
             from_preview: true,
         }
     }
@@ -396,9 +470,18 @@ mod tests {
     #[test]
     fn requests_arrive_as_sent() {
         let requests = [
-            Request::Image("/a/Été d'or.cr3".into(), Want::Preview { min_edge: 512 }),
-            Request::Image("b".into(), Want::Full),
+            Request::Image {
+                path: "/a/Été d'or.cr3".into(),
+                want: Want::Preview { min_edge: 512 },
+                allow_large: false,
+            },
+            Request::Image {
+                path: "b".into(),
+                want: Want::Full,
+                allow_large: true,
+            },
             Request::Metadata("c".into()),
+            Request::Ping,
         ];
         let mut bytes = Vec::new();
         for (id, request) in (1..).zip(&requests) {
@@ -411,7 +494,7 @@ mod tests {
         assert_eq!(read_request(&mut from).unwrap(), None);
 
         let long = Request::Metadata("x".repeat(MAX_REQUEST).into());
-        assert!(write_request(&mut Vec::new(), 1, &long).is_err());
+        assert!(check_request(&long).is_err());
     }
 
     #[test]
@@ -425,19 +508,41 @@ mod tests {
             panic!("expected metadata");
         };
         assert_eq!(*got, metadata());
-        for err in [
+        assert!(matches!(
+            read_reply(&mut &sent(&Reply::Pong)[..]),
+            Ok((7, Reply::Pong))
+        ));
+        assert!(matches!(
+            read_reply(&mut &sent(&Reply::Large)[..]),
+            Ok((7, Reply::Large))
+        ));
+    }
+
+    #[test]
+    fn errors_arrive_as_sent() {
+        let mut errors = vec![
             ImageError::Unsupported("u".into()),
             ImageError::Corrupt("c".into()),
-            ImageError::Io(io::Error::other("o")),
+            ImageError::Io(io::Error::from_raw_os_error(2)),
             ImageError::NoPreview,
-        ] {
+            ImageError::Decoder("d".into()),
+        ];
+        errors.extend(IO_KINDS.map(|kind| ImageError::Io(io::Error::new(kind, "text"))));
+        for err in errors {
             let text = format!("{err:?}");
-            let Ok((7, Reply::Failed(got))) = read_reply(&mut &sent(&Reply::Failed(err))[..])
-            else {
-                panic!("expected an error");
+            let got = read_reply(&mut &sent(&Reply::Failed(err))[..]);
+            let Ok((7, Reply::Failed(got))) = got else {
+                panic!("expected an error, got {got:?}");
             };
             assert_eq!(format!("{got:?}"), text);
         }
+        // Without text of its own, a kind keeps at least itself.
+        let err = ImageError::Io(io::ErrorKind::OutOfMemory.into());
+        let got = read_reply(&mut &sent(&Reply::Failed(err))[..]);
+        let Ok((7, Reply::Failed(ImageError::Io(got)))) = got else {
+            panic!("expected an I/O error, got {got:?}");
+        };
+        assert_eq!(got.kind(), io::ErrorKind::OutOfMemory);
     }
 
     #[test]

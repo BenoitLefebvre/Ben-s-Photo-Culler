@@ -12,6 +12,7 @@ mod meta;
 mod protocol;
 mod psd;
 pub mod raw;
+mod tiff;
 
 pub use client::DecoderPool;
 pub use helper::helper_main;
@@ -69,6 +70,8 @@ pub struct RawInfo {
     pub as_shot_mul: [f32; 4],
     /// Color temperature those multipliers stand for, estimated.
     pub as_shot_kelvin: Option<f32>,
+    /// The tint, on Adobe's scale.
+    pub as_shot_tint: Option<f32>,
     /// Previews without a color profile are in Adobe RGB, not sRGB.
     pub adobe_rgb: bool,
     /// The part of the image that the camera calls the photo.
@@ -106,6 +109,8 @@ pub struct Decoded {
     pub orientation: u8,
     /// Color temperature chosen by the camera, estimated. RAW files only.
     pub as_shot_kelvin: Option<f32>,
+    /// Tint chosen by the camera on Adobe's scale, estimated. RAW files only.
+    pub as_shot_tint: Option<f32>,
     /// The pixels are a JPEG that the camera put inside a RAW file.
     pub from_preview: bool,
 }
@@ -128,7 +133,7 @@ pub struct Metadata {
     pub white_balance: Option<String>,
     /// Latitude and longitude in degrees, north and east positive.
     pub gps: Option<(f64, f64)>,
-    /// Same as [`Decoded::full_size`].
+    /// Same as [`Decoded::full_size`]. (0, 0) if unknown.
     pub dimensions: (u32, u32),
     /// Every named EXIF tag with its value as text.
     pub tags: Vec<(String, String)>,
@@ -141,6 +146,8 @@ pub enum ImageError {
     Corrupt(String),
     Io(std::io::Error),
     NoPreview,
+    /// The decoder itself does not work. This says nothing about the photo.
+    Decoder(String),
 }
 
 impl fmt::Display for ImageError {
@@ -149,6 +156,7 @@ impl fmt::Display for ImageError {
             Self::Unsupported(why) => write!(f, "unsupported file: {why}"),
             Self::Corrupt(why) => write!(f, "damaged file: {why}"),
             Self::Io(err) => write!(f, "could not read file: {err}"),
+            Self::Decoder(why) => write!(f, "the photo decoder does not work: {why}"),
             Self::NoPreview => write!(f, "no embedded preview"),
         }
     }

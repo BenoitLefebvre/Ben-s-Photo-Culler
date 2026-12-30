@@ -1,9 +1,8 @@
 //! What a photo says about itself: EXIF, camera details and embedded XMP.
 //! Runs in the helper process.
 
-use crate::decode::{self, Kind, jpeg_header, raster_decoder};
-use crate::psd::Psd;
-use crate::{ImageError, Metadata, RawInfo, heif};
+use crate::decode::{self, Kind, raster_decoder};
+use crate::{ImageError, Metadata, RawInfo};
 use image::ImageDecoder;
 use nom_exif::{EntryValue, Exif, ExifTag, IfdIndex, IfdKind, MediaParser, MediaSource};
 use std::fs::File;
@@ -15,19 +14,27 @@ const MAX_TAG_LEN: usize = 300;
 /// Far more than any real packet.
 const MAX_XMP_LEN: usize = 16 << 20;
 
+/// Gives whatever can be read, which for damaged photos may be only a part.
+/// Fails if that is nothing at all.
 pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
-    let kind = decode::identify(path)?;
-    let exif = read_exif(path, &kind);
+    let (mut kind, mut problem) = match decode::identify(path) {
+        Ok(kind) => (Some(kind), None),
+        // Files that cannot be opened. The others may still have EXIF.
+        Err(ImageError::Io(err)) if err.raw_os_error().is_some() => return Err(err.into()),
+        Err(err) => (None, Some(err)),
+    };
+    let exif = read_exif(path, kind.as_ref());
     let mut metadata = exif.as_ref().map(from_exif).unwrap_or_default();
-    let xmp;
-    (metadata.dimensions, xmp) = match kind {
-        Kind::Jpeg => {
-            let (decoder, size) = jpeg_header(BufReader::new(File::open(path)?))?;
-            (size, decoder.xmp().cloned())
+    let (size, xmp) = match &mut kind {
+        None => (None, None),
+        Some(Kind::Jpeg) => {
+            let reader = BufReader::new(File::open(path)?);
+            let header = decode::describe_jpeg(reader);
+            let size = header.size.map_err(|err| problem = Some(err)).ok();
+            (size, header.xmp)
         }
-        Kind::Heif => {
-            let found = heif::describe(&std::fs::read(path)?)?;
-            let (width, height) = found.size;
+        Some(Kind::Heif(file)) => {
+            let (width, height) = file.size();
             // The size is that of the upright image.
             let is_turned = exif.as_ref().is_some_and(|e| orientation(e) >= 5);
             let size = if is_turned {
@@ -35,29 +42,53 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
             } else {
                 (width, height)
             };
-            (size, found.xmp)
+            (Some(size), file.xmp())
         }
-        Kind::Psd => {
-            let bytes = std::fs::read(path)?;
-            let psd = Psd::parse(&bytes)?;
-            ((psd.width, psd.height), psd.xmp.map(<[u8]>::to_vec))
-        }
-        Kind::Raster(format) => {
-            let mut decoder = raster_decoder(path, format)?;
-            (decoder.dimensions(), decoder.xmp_metadata().ok().flatten())
-        }
-        Kind::Raw(mut raw) => {
+        Some(Kind::Psd(psd)) => (Some((psd.width, psd.height)), psd.xmp.take()),
+        Some(Kind::Raster(format)) => match raster_decoder(path, *format) {
+            Ok(mut decoder) => {
+                let xmp = decoder.xmp_metadata().ok().flatten();
+                (Some(decoder.dimensions()), xmp)
+            }
+            Err(err) => {
+                problem = Some(err);
+                (None, None)
+            }
+        },
+        Some(Kind::Raw(raw)) => {
             add_raw_info(&mut metadata, raw.info());
-            (
-                (raw.info().frame.width, raw.info().frame.height),
-                raw.xmp()?,
-            )
+            let frame = raw.info().frame;
+            (Some((frame.width, frame.height)), raw.xmp().ok().flatten())
+        }
+        Some(Kind::RejectedRaw(err, contents)) => {
+            let err = std::mem::replace(err, ImageError::NoPreview);
+            problem = Some(err);
+            (decode::rejected_raw_size(path, contents), None)
         }
     };
+    metadata.dimensions = size
+        .or_else(|| exif.as_ref().and_then(exif_size))
+        .unwrap_or_default();
     metadata.embedded_xmp = xmp
         .map(trim_xmp)
         .filter(|x| !x.is_empty() && x.len() <= MAX_XMP_LEN);
-    Ok(metadata)
+    match problem {
+        Some(err) if exif.is_none() && size.is_none() && metadata.embedded_xmp.is_none() => {
+            Err(err)
+        }
+        _ => Ok(metadata),
+    }
+}
+
+/// The size of the photo according to its EXIF.
+fn exif_size(exif: &Exif) -> Option<(u32, u32)> {
+    let get = |tag| {
+        let value = exif.get(tag)?.try_as_integer()?;
+        u32::try_from(value).ok().filter(|&v| v > 0)
+    };
+    let pair = |width, height| Some((get(width)?, get(height)?));
+    pair(ExifTag::ExifImageWidth, ExifTag::ExifImageHeight)
+        .or_else(|| pair(ExifTag::ImageWidth, ExifTag::ImageHeight))
 }
 
 /// Cameras pad the packet with zeros.
@@ -67,8 +98,9 @@ fn trim_xmp(mut xmp: Vec<u8>) -> Vec<u8> {
     xmp
 }
 
-/// The EXIF in a file, if it has any that can be read.
-pub(crate) fn read_exif(path: &Path, kind: &Kind) -> Option<Exif> {
+/// The EXIF in a file, if it has any that can be read. `kind` is what the file
+/// is, if known.
+pub(crate) fn read_exif(path: &Path, kind: Option<&Kind>) -> Option<Exif> {
     /// The parser wants more bytes at once than the smallest files have,
     /// unless it gets the whole file.
     const SMALL_FILE: u64 = 1 << 20;
@@ -76,8 +108,8 @@ pub(crate) fn read_exif(path: &Path, kind: &Kind) -> Option<Exif> {
     let mut parser = MediaParser::new();
     let read = || std::fs::read(path).ok();
     let bytes = match kind {
-        Kind::Psd => Some(Psd::parse(&read()?).ok()?.exif?.to_vec()),
-        Kind::Heif => Some(heif::describe(&read()?).ok()?.exif?),
+        Some(Kind::Psd(psd)) => Some(psd.exif.clone()?),
+        Some(Kind::Heif(file)) => Some(file.exif()?),
         _ if std::fs::metadata(path).ok()?.len() < SMALL_FILE => Some(read()?),
         _ => None,
     };
@@ -85,7 +117,9 @@ pub(crate) fn read_exif(path: &Path, kind: &Kind) -> Option<Exif> {
         Some(bytes) => parser.parse_exif(MediaSource::from_memory(bytes).ok()?),
         None => parser.parse_exif(MediaSource::open(path).ok()?),
     };
-    Some(iter.ok()?.into())
+    let exif: Exif = iter.ok()?.into();
+    let has_entries = exif.entries().next().is_some();
+    has_entries.then_some(exif)
 }
 
 /// EXIF orientation, 1 to 8. 1 if missing or nonsense.
