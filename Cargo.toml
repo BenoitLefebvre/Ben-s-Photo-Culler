@@ -10,7 +10,10 @@ publish = false
 
 [workspace.dependencies]
 cc = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+crossbeam-channel = "0.5"
 pkg-config = "0.3"
 quick-xml = "0.43"
 tempfile = "3"
 unicode-normalization = "0.1"
+xattr = "1"
