@@ -1075,15 +1075,14 @@ fn push_rows_down(window: &mut Window, fixture: &Fixture) {
     }
 }
 
-/// Presses the main button at `at`, in the frame in which the rows below the
-/// first one move down. Waiting with the button down would make it a long press.
+/// Presses the main button at `at`, and holds it until the rows below the first
+/// one have moved down. The clock stands still, or it would be a long press.
 #[track_caller]
 fn press_as_rows_move(window: &mut Window, fixture: &Fixture, at: Pos2) {
-    let count = rows(window).len();
-    fs::create_dir(fixture.path("A")).unwrap();
-    std::thread::sleep(Duration::from_millis(1500));
+    let now = window.harness.ctx.input(|input| input.time);
+    window.harness.input_mut().time = Some(now);
     pointer_button(window, at, PointerButton::Primary, true);
-    assert_eq!(rows(window).len(), count + 1);
+    push_rows_down(window, fixture);
 }
 
 /// The open folder is in the panel with those in it.
@@ -1287,4 +1286,25 @@ fn the_button_for_favorites_fits_in_the_narrowest_panel() {
     window.click("Add current folder");
     let button = window.harness.get_by_label_contains("Remove");
     assert!(button.rect().right() <= 152.0, "{:?}", button.rect());
+}
+
+#[test]
+fn icons_come_even_if_the_volumes_are_never_listed() {
+    let fixture = both();
+    let mut config = fixture.window_config();
+    let (gate, closed) = std::sync::mpsc::channel::<()>();
+    let closed = Mutex::new(closed);
+    config.volumes = Arc::new(move || {
+        let _ = closed.lock().unwrap().recv();
+        Vec::new()
+    });
+    let asked = Arc::new(Mutex::new(false));
+    let was_asked = Arc::clone(&asked);
+    config.icons = Arc::new(move |_, _| {
+        *was_asked.lock().unwrap() = true;
+        None
+    });
+    let mut window = fixture.window_with(config);
+    window.until("an icon", |_| *asked.lock().unwrap());
+    drop(gate);
 }

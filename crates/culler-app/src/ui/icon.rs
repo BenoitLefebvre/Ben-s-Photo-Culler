@@ -27,8 +27,12 @@ pub fn show(ui: &Ui, app: &mut CullerApp, folder: &Path, center: Pos2, side: f32
         pixels: pixels as u32,
         scale: if scale > 1.25 { 2 } else { 1 },
     };
-    // Without the volumes, it is not clear which thread is to ask.
-    let texture = match is_gone || !app.tree.knows_volumes() {
+    // Without the volumes, it may not be clear which thread is to ask.
+    let wait = app.tree.wait_for_volumes(folder);
+    if let Some(wait) = wait {
+        ui.ctx().request_repaint_after(wait);
+    }
+    let texture = match is_gone || wait.is_some() {
         true => None,
         false => {
             let drive = || app.tree.volume_of(folder).path;

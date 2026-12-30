@@ -8,7 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use culler_core::{file_name_key, subfolders};
@@ -18,6 +18,8 @@ use crate::platform;
 
 /// How often to look for volumes that came or went.
 const VOLUMES_INTERVAL: Duration = Duration::from_secs(2);
+/// How long the first list of them may take before others stop waiting for it.
+const VOLUMES_WAIT: Duration = Duration::from_secs(2);
 
 pub const GONE: &str = "This folder is not available.";
 
@@ -101,6 +103,7 @@ pub struct Tree {
     requests: u64,
     /// The folder that is to become visible, until its volume is there.
     revealing: Option<PathBuf>,
+    started: Instant,
     news: Receiver<News>,
     sender: Sender<News>,
     wake: Wake,
@@ -157,6 +160,7 @@ impl Tree {
             nodes: HashMap::new(),
             requests: 0,
             revealing: None,
+            started: Instant::now(),
             news,
             sender,
             wake,
@@ -321,9 +325,15 @@ impl Tree {
         });
     }
 
-    /// False only for a moment after the start.
-    pub fn knows_volumes(&self) -> bool {
-        self.volumes.is_some()
+    /// How long to wait for the volumes before `volume_of` is asked about `path`.
+    /// `None` if it is clear, or if they have taken too long: one drive that does
+    /// not answer can hold up the list.
+    pub fn wait_for_volumes(&self, path: &Path) -> Option<Duration> {
+        if self.volumes.is_some() || drive_of(path) != Path::new(STARTUP_DISK) {
+            return None;
+        }
+        let rest = VOLUMES_WAIT.checked_sub(self.started.elapsed());
+        rest.filter(|rest| !rest.is_zero())
     }
 
     /// The volume that `path` is on. If it is not connected, that is the one it
@@ -473,7 +483,6 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
-    use std::time::Instant;
 
     use super::*;
 
@@ -525,6 +534,29 @@ mod tests {
         names
             .map(|(depth, name)| (depth, name.to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn only_folders_on_an_unknown_drive_wait_for_the_volumes() {
+        let (gate, closed) = unbounded::<()>();
+        let list = Arc::new(move || {
+            let _ = closed.recv();
+            Vec::new()
+        });
+        let mut tree = Tree::new(Vec::new(), list, Arc::new(|| {}));
+        assert_eq!(tree.wait_for_volumes(Path::new("/Volumes/Drive/a")), None);
+        let wait = tree.wait_for_volumes(Path::new("/p")).unwrap();
+        assert!(wait <= VOLUMES_WAIT);
+        thread::sleep(wait);
+        assert_eq!(tree.wait_for_volumes(Path::new("/p")), None);
+        drop(gate);
+        tree.started = Instant::now();
+        while tree.volumes.is_none() {
+            assert!(tree.started.elapsed() < Duration::from_secs(60));
+            tree.poll();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(tree.wait_for_volumes(Path::new("/p")), None);
     }
 
     #[test]
