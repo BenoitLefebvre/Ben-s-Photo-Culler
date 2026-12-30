@@ -251,10 +251,10 @@ fn arrange(
                 exists: existing.is_some(),
                 path: existing.cloned().unwrap_or(path),
             };
-            photo.sidecar_problem = Some(
+            photo.sidecar_problem.get_or_insert_with(|| {
                 "another file differing only in letter case or accents has its sidecar name"
-                    .to_owned(),
-            );
+                    .to_owned()
+            });
         }
         photos.append(&mut group);
     }
@@ -337,19 +337,29 @@ fn shared_sidecar(
             .any(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case(named))),
         None => raw.is_none() || photo.kind == FileKind::Raw,
     };
-    // Of several, the one whose name matches the sidecar's exactly, and then one
-    // that has no sidecar of its own.
+    // Of several, the one whose name matches the sidecar's exactly. Names that
+    // differ only in case or accents would fold to one long sidecar, so of
+    // those, one that already has its own leaves the shared one to another.
+    let settled = |i: usize| {
+        let primary = &group[i].primary;
+        let long = appended(primary, ".xmp");
+        let has_variant = (0..group.len()).any(|j| {
+            j != i
+                && eligible(&group[j])
+                && file_name_key(&group[j].primary) == file_name_key(primary)
+        });
+        has_variant
+            && long_sidecars
+                .iter()
+                .any(|s| s.file_name() == long.file_name())
+    };
     let owner = (0..group.len())
         .filter(|&i| eligible(&group[i]))
         .min_by_key(|&i| {
-            let primary = &group[i].primary;
-            let own = primary.with_extension("xmp");
-            let long = appended(primary, ".xmp");
+            let own = group[i].primary.with_extension("xmp");
             (
                 shared.is_some_and(|s| s.file_name() != own.file_name()),
-                long_sidecars
-                    .iter()
-                    .any(|s| s.file_name() == long.file_name()),
+                settled(i),
             )
         });
     Ok((shared.cloned(), owner))
@@ -436,50 +446,112 @@ mod tests {
         );
     }
 
-    /// The sidecar path of each file once the sidecars in `written` exist, each
-    /// naming the extension it maps to.
-    fn paths(files: &[&str], written: &BTreeMap<PathBuf, String>) -> Vec<PathBuf> {
+    #[test]
+    fn a_long_sidecar_does_not_cost_a_file_the_shared_one_across_extensions() {
+        assert_eq!(
+            arranged(&["A.CR3", "A.dng"], &["A.xmp", "A.CR3.xmp"], UNCLAIMED),
+            expected(&[("A.CR3", "A.xmp", false), ("A.dng", "A.dng.xmp", false)])
+        );
+        assert_eq!(
+            arranged(&["A.jpg", "A.psd"], &["A.xmp", "A.jpg.xmp"], UNCLAIMED),
+            expected(&[("A.jpg", "A.xmp", false), ("A.psd", "A.psd.xmp", false)])
+        );
+    }
+
+    /// Arranges `files` beside the sidecars in `present`, each claimed by the
+    /// extension it maps to, if any.
+    fn resolved(files: &[&str], present: &BTreeMap<PathBuf, Option<String>>) -> Vec<Photo> {
         let files = files.iter().map(|name| {
             let path = Path::new("/p").join(name);
             let kind = kind_of(&path).unwrap();
             unpaired(path, kind, Err(io::ErrorKind::Other.into()))
         });
-        let sidecars = written.keys().cloned().collect();
+        let sidecars = present.keys().cloned().collect();
         let mut photos = arrange(files.collect(), sidecars, |path| {
-            Ok(format!(
-                "<x:xmpmeta xmlns:x='adobe:ns:meta/'><r:RDF \
-                 xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><r:Description \
-                 xmlns:p='http://ns.adobe.com/photoshop/1.0/' \
-                 p:SidecarForExtension='{}'/></r:RDF></x:xmpmeta>",
-                written[path]
-            )
-            .into_bytes())
+            let claim = present[path].as_ref().map_or(String::new(), |extension| {
+                format!(
+                    "<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\
+                     <r:Description xmlns:p='http://ns.adobe.com/photoshop/1.0/' \
+                     p:SidecarForExtension='{extension}'/></r:RDF>"
+                )
+            });
+            Ok(format!("<x:xmpmeta xmlns:x='adobe:ns:meta/'>{claim}</x:xmpmeta>").into_bytes())
         });
         photos.sort_by(|a, b| a.primary.cmp(&b.primary));
-        photos.into_iter().map(|p| p.sidecar.path).collect()
+        photos
+    }
+
+    fn extension(path: &Path) -> String {
+        path.extension().unwrap().to_str().unwrap().to_owned()
     }
 
     #[test]
     fn rating_any_photo_moves_no_sidecar() {
-        let groups: [&[&str]; 6] = [
+        let groups: [&[&str]; 7] = [
             &["A.jpg", "a.jpg"],
             &["A.jpg", "a.JPG", "a.jpg"],
-            &["A.JPG", "A.jpg", "a.JPG", "a.jpg"],
             &["A.CR3", "a.cr3"],
             &["A.jpg", "a.psd"],
+            &["A.CR3", "A.dng"],
             &["A.jpg", "A.psd"],
+            &["A.CR3", "A.jpg", "A.psd"],
         ];
         for files in groups {
-            let before = paths(files, &BTreeMap::new());
-            let extension = |i: usize| files[i].rsplit('.').next().unwrap().to_owned();
-            // Each photo rated first, then all the others in turn, both ways.
-            for first in 0..files.len() {
-                for step in [1, files.len() - 1] {
-                    let mut written = BTreeMap::new();
-                    for turn in 0..files.len() {
-                        let i = (first + turn * step) % files.len();
-                        written.insert(before[i].clone(), extension(i));
-                        assert_eq!(paths(files, &written), before, "{files:?} {written:?}");
+            let paths: Vec<PathBuf> = files.iter().map(|f| Path::new("/p").join(f)).collect();
+            let mut extensions: Vec<String> = paths.iter().map(|p| extension(p)).collect();
+            extensions.sort_by_key(|e| e.to_lowercase());
+            extensions.dedup_by_key(|e| e.to_lowercase());
+            // Every name a sidecar of these files can have, and who may claim it:
+            // nobody, any of them for NAME.xmp, its namesake for NAME.EXT.xmp.
+            let mut possible: BTreeMap<PathBuf, Vec<Option<String>>> = BTreeMap::new();
+            for path in &paths {
+                let any = extensions.iter().cloned().map(Some);
+                let shared = std::iter::once(None).chain(any).collect();
+                possible.insert(path.with_extension("xmp"), shared);
+                possible.insert(appended(path, ".xmp"), vec![None, Some(extension(path))]);
+            }
+            let mut starts = vec![BTreeMap::new()];
+            for (path, claims) in &possible {
+                for start in starts.clone() {
+                    for claim in claims {
+                        let mut with = start.clone();
+                        with.insert(path.clone(), claim.clone());
+                        starts.push(with);
+                    }
+                }
+            }
+            for present in starts {
+                let before = resolved(files, &present);
+                let context = format!("{files:?} {present:?}");
+
+                let unique: HashSet<String> = before
+                    .iter()
+                    .map(|p| file_name_key(&p.sidecar.path))
+                    .collect();
+                assert_eq!(unique.len(), before.len(), "{context}");
+
+                for photo in &before {
+                    let Some(Some(claim)) = present.get(&photo.sidecar.path) else {
+                        continue;
+                    };
+                    let mut own = std::iter::once(&photo.primary).chain(&photo.paired);
+                    assert!(
+                        own.any(|f| extension(f).eq_ignore_ascii_case(claim)),
+                        "{:?} was given another's sidecar: {context}",
+                        photo.primary
+                    );
+                }
+
+                for rated in before.iter().filter(|p| !p.sidecar.exists) {
+                    let mut written = present.clone();
+                    written.insert(rated.sidecar.path.clone(), Some(extension(&rated.primary)));
+                    let after = resolved(files, &written);
+                    for (old, new) in before.iter().zip(&after) {
+                        assert_eq!(
+                            old.sidecar.path, new.sidecar.path,
+                            "{:?} moved after rating {:?}: {context}",
+                            old.primary, rated.primary
+                        );
                     }
                 }
             }
