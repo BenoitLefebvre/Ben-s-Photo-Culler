@@ -1,0 +1,320 @@
+use std::collections::BTreeMap;
+
+use quick_xml::XmlVersion;
+use quick_xml::escape::resolve_predefined_entity;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::name::NamespaceResolver;
+use quick_xml::reader::NsReader;
+
+use crate::{Crop, Develop, Label, Rating, XmpData, XmpError, ns};
+
+/// Real sidecars nest about a dozen elements. The limit keeps a hostile file
+/// from overflowing the stack.
+const MAX_DEPTH: usize = 64;
+
+const MASKS: [&str; 4] = [
+    "MaskGroupBasedCorrections",
+    "GradientBasedCorrections",
+    "CircularGradientBasedCorrections",
+    "PaintBasedCorrections",
+];
+const HEALING: [&str; 2] = ["RetouchAreas", "RetouchInfo"];
+
+struct Name {
+    uri: Option<String>,
+    local: String,
+}
+
+impl Name {
+    fn is(&self, uri: &str, local: &str) -> bool {
+        self.uri.as_deref() == Some(uri) && self.local == local
+    }
+}
+
+struct Element {
+    name: Name,
+    attributes: Vec<(Name, String)>,
+    children: Vec<Element>,
+    text: String,
+}
+
+impl Element {
+    fn child(&self, uri: &str, local: &str) -> Option<&Element> {
+        self.children.iter().find(|c| c.name.is(uri, local))
+    }
+
+    fn find(&self, uri: &str, local: &str) -> Option<&Element> {
+        if self.name.is(uri, local) {
+            return Some(self);
+        }
+        self.children.iter().find_map(|c| c.find(uri, local))
+    }
+
+    /// The value of a property element that holds nothing but text.
+    fn simple_value(&self) -> Option<&str> {
+        (self.children.is_empty() && self.attributes.is_empty()).then(|| self.text.trim())
+    }
+}
+
+/// One property of a top-level `rdf:Description`, in attribute or element form.
+struct Property<'a> {
+    name: &'a Name,
+    value: Option<&'a str>,
+    element: Option<&'a Element>,
+}
+
+pub fn parse(bytes: &[u8]) -> Result<XmpData, XmpError> {
+    let root = tree(decode(bytes)?)?;
+    let mut data = XmpData::default();
+    let mut develop = Develop::default();
+    let mut edited = false;
+
+    let descriptions = root
+        .find(ns::RDF, "RDF")
+        .into_iter()
+        .flat_map(|rdf| &rdf.children)
+        .filter(|c| c.name.is(ns::RDF, "Description"));
+    for property in descriptions.flat_map(properties) {
+        let local = property.name.local.as_str();
+        let value = property.value;
+        match property.name.uri.as_deref() {
+            Some(ns::XMP) if local == "Rating" => data.rating = value.and_then(rating),
+            Some(ns::XMP) if local == "Label" => data.label = value.and_then(label),
+            Some(ns::TIFF) if local == "Orientation" => {
+                data.orientation = value
+                    .and_then(|v| v.parse().ok())
+                    .filter(|o| (1..=8).contains(o));
+            }
+            Some(ns::PHOTOSHOP) if local == "SidecarForExtension" => {
+                data.sidecar_for_extension = value.map(str::to_owned);
+            }
+            // Names the photo; says nothing about how to develop it.
+            Some(ns::CRS) if local == "RawFileName" => {}
+            Some(ns::CRS) => {
+                edited = true;
+                if let Some(value) = value {
+                    develop.fields.insert(local.to_owned(), value.to_owned());
+                } else if let Some(element) = property.element {
+                    structured(&mut develop, local, element);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if edited {
+        develop.crop = read_crop(&develop.fields);
+        data.develop = Some(develop);
+    }
+    Ok(data)
+}
+
+/// Combines a photo's sidecar with the XMP embedded in it. The sidecar wins
+/// field by field; the develop settings count as one field.
+pub fn merge(sidecar: Option<XmpData>, embedded: Option<XmpData>) -> XmpData {
+    let sidecar = sidecar.unwrap_or_default();
+    let embedded = embedded.unwrap_or_default();
+    XmpData {
+        rating: sidecar.rating.or(embedded.rating),
+        label: sidecar.label.or(embedded.label),
+        orientation: sidecar.orientation.or(embedded.orientation),
+        develop: sidecar.develop.or(embedded.develop),
+        sidecar_for_extension: sidecar
+            .sidecar_for_extension
+            .or(embedded.sidecar_for_extension),
+    }
+}
+
+pub(crate) fn number(text: &str) -> Option<f32> {
+    text.trim().parse().ok().filter(|n: &f32| n.is_finite())
+}
+
+fn rating(value: &str) -> Option<Rating> {
+    let stars = number(value)?;
+    Some(if stars < 0.0 {
+        Rating::Rejected
+    } else {
+        Rating::Stars(stars.min(5.0) as u8)
+    })
+}
+
+/// Bridge writes `Select`, `Second` and so on; Lightroom writes colour names.
+fn label(value: &str) -> Option<Label> {
+    Some(match value {
+        "" => return None,
+        "Select" | "Red" => Label::Red,
+        "Second" | "Yellow" => Label::Yellow,
+        "Approved" | "Green" => Label::Green,
+        "Review" | "Blue" => Label::Blue,
+        "To Do" | "Purple" => Label::Purple,
+        other => Label::Other(other.to_owned()),
+    })
+}
+
+fn properties(description: &Element) -> impl Iterator<Item = Property<'_>> {
+    let attributes = description.attributes.iter().map(|(name, value)| Property {
+        name,
+        value: Some(value),
+        element: None,
+    });
+    let elements = description.children.iter().map(|element| Property {
+        name: &element.name,
+        value: element.simple_value(),
+        element: Some(element),
+    });
+    attributes.chain(elements)
+}
+
+/// Records a `crs:` property that is more than a single value.
+fn structured(develop: &mut Develop, local: &str, element: &Element) {
+    let items = || {
+        element
+            .children
+            .iter()
+            .flat_map(|container| &container.children)
+            .filter(|c| c.name.is(ns::RDF, "li"))
+    };
+    if MASKS.contains(&local) {
+        develop.has_masks |= items().next().is_some();
+    } else if HEALING.contains(&local) {
+        develop.has_healing |= items().next().is_some();
+    } else if local == "Look" {
+        develop.look_name = look_name(element);
+    } else if element.child(ns::RDF, "Seq").is_some() {
+        let points: Option<Vec<_>> = items().map(|li| point(&li.text)).collect();
+        if let Some(points) = points.filter(|p| !p.is_empty()) {
+            develop.curves.insert(local.to_owned(), points);
+        }
+    }
+}
+
+fn point(text: &str) -> Option<(f32, f32)> {
+    let (x, y) = text.split_once(',')?;
+    Some((number(x)?, number(y)?))
+}
+
+fn look_name(look: &Element) -> Option<String> {
+    let body = look.child(ns::RDF, "Description").unwrap_or(look);
+    properties(body)
+        .find(|p| p.name.is(ns::CRS, "Name"))
+        .and_then(|p| p.value)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+fn read_crop(fields: &BTreeMap<String, String>) -> Option<Crop> {
+    if !fields.get("HasCrop")?.eq_ignore_ascii_case("true") {
+        return None;
+    }
+    let edge = |name: &str, default| fields.get(name).and_then(|v| number(v)).unwrap_or(default);
+    Some(Crop {
+        left: edge("CropLeft", 0.0),
+        top: edge("CropTop", 0.0),
+        right: edge("CropRight", 1.0),
+        bottom: edge("CropBottom", 1.0),
+        angle: edge("CropAngle", 0.0),
+    })
+}
+
+/// The text of a UTF-8 packet, without its byte order mark.
+fn decode(bytes: &[u8]) -> Result<&str, XmpError> {
+    // UTF-16 ASCII without a byte order mark is valid UTF-8, so look for the
+    // zero byte of its first character.
+    if bytes.iter().take(2).any(|&b| b == 0) {
+        return Err(XmpError::Encoding);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| XmpError::Encoding)?;
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(text))
+}
+
+fn malformed(detail: impl ToString) -> XmpError {
+    XmpError::Malformed(detail.to_string())
+}
+
+/// Reads the whole document, resolving every name to its namespace URI.
+fn tree(text: &str) -> Result<Element, XmpError> {
+    let mut reader = NsReader::from_str(text);
+    let mut open: Vec<Element> = Vec::new();
+    let mut root = None;
+    loop {
+        let closed = match reader.read_event().map_err(malformed)? {
+            Event::Start(start) => {
+                if open.len() == MAX_DEPTH {
+                    return Err(malformed("elements nested too deeply"));
+                }
+                open.push(element(reader.resolver(), &start)?);
+                None
+            }
+            Event::Empty(start) => Some(element(reader.resolver(), &start)?),
+            Event::End(_) => open.pop(),
+            Event::Text(content) => {
+                if let Some(parent) = open.last_mut() {
+                    parent.text.push_str(&content.xml10_content());
+                }
+                None
+            }
+            Event::CData(content) => {
+                if let Some(parent) = open.last_mut() {
+                    parent.text.push_str(&content.xml10_content());
+                }
+                None
+            }
+            Event::GeneralRef(reference) => {
+                if let Some(parent) = open.last_mut() {
+                    match reference.resolve_char_ref().map_err(malformed)? {
+                        Some(character) => parent.text.push(character),
+                        None => parent.text.push_str(
+                            resolve_predefined_entity(&reference)
+                                .ok_or_else(|| malformed("unknown entity"))?,
+                        ),
+                    }
+                }
+                None
+            }
+            Event::Eof => break,
+            _ => None,
+        };
+        if let Some(element) = closed {
+            match open.last_mut() {
+                Some(parent) => parent.children.push(element),
+                None => root = Some(element),
+            }
+        }
+    }
+    if !open.is_empty() {
+        return Err(malformed("unexpected end of file"));
+    }
+    root.ok_or_else(|| malformed("no root element"))
+}
+
+fn element(resolver: &NamespaceResolver, start: &BytesStart<'_>) -> Result<Element, XmpError> {
+    let (namespace, local) = resolver.resolve_element(start.name());
+    let name = Name {
+        uri: ns::uri(&namespace).map(str::to_owned),
+        local: local.as_ref().to_owned(),
+    };
+    let mut attributes = Vec::new();
+    for attribute in start.attributes() {
+        let attribute = attribute.map_err(malformed)?;
+        if attribute.key.as_namespace_binding().is_some() {
+            continue;
+        }
+        let (namespace, local) = resolver.resolve_attribute(attribute.key);
+        let value = attribute
+            .normalized_value(XmlVersion::Implicit1_0)
+            .map_err(malformed)?;
+        attributes.push((
+            Name {
+                uri: ns::uri(&namespace).map(str::to_owned),
+                local: local.as_ref().to_owned(),
+            },
+            value.into_owned(),
+        ));
+    }
+    Ok(Element {
+        name,
+        attributes,
+        children: Vec::new(),
+        text: String::new(),
+    })
+}

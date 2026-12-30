@@ -1,0 +1,47 @@
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+    crs:RawFileName="IMG_0001.CR3"
+    crs:Exposure2012="+0.70"
+    crs:Contrast2012="-12"
+    crs:WhiteBalance="As Shot"
+    crs:HasCrop="True"
+    crs:CropLeft="0.1"
+    crs:CropTop="0.2"
+    crs:CropRight="0.9"
+    crs:CropBottom="0.8"
+    crs:CropAngle="-1.5">
+   <crs:ToneCurvePV2012>
+    <rdf:Seq>
+     <rdf:li>0, 0</rdf:li>
+     <rdf:li>128, 140</rdf:li>
+     <rdf:li>64, 56</rdf:li>
+     <rdf:li>255, 255</rdf:li>
+    </rdf:Seq>
+   </crs:ToneCurvePV2012>
+   <crs:Look>
+    <rdf:Description crs:Name="Invented Look" crs:Amount="1">
+     <crs:Parameters>
+      <rdf:Description crs:Exposure2012="+3.00" crs:Clarity2012="+40">
+       <crs:ToneCurvePV2012Red>
+        <rdf:Seq>
+         <rdf:li>0, 0</rdf:li>
+         <rdf:li>255, 255</rdf:li>
+        </rdf:Seq>
+       </crs:ToneCurvePV2012Red>
+       <crs:RetouchAreas>
+        <rdf:Seq>
+         <rdf:li>nested</rdf:li>
+        </rdf:Seq>
+       </crs:RetouchAreas>
+      </rdf:Description>
+     </crs:Parameters>
+    </rdf:Description>
+   </crs:Look>
+   <crs:MaskGroupBasedCorrections>
+    <rdf:Seq/>
+   </crs:MaskGroupBasedCorrections>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>

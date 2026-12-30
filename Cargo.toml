@@ -11,4 +11,5 @@ publish = false
 [workspace.dependencies]
 cc = "1"
 pkg-config = "0.3"
+quick-xml = "0.43"
 tempfile = "3"
