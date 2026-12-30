@@ -4,6 +4,7 @@
 
 mod kind;
 mod photo;
+mod progress;
 mod scan;
 mod search;
 mod selection;
@@ -12,6 +13,7 @@ mod view;
 
 pub use kind::{FileKind, kind_of};
 pub use photo::{Photo, PhotoId, SidecarPath};
+pub use progress::{NextUnreviewed, Progress, is_reviewed, next_unreviewed, progress};
 pub use scan::{file_name_key, resolve_sidecar, scan, subfolders};
 pub use search::{NameIndex, NameMatches, copied_names};
 pub use selection::{Selection, step};
