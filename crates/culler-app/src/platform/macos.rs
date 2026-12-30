@@ -10,7 +10,19 @@ use objc2_foundation::{NSFileManager, NSVolumeEnumerationOptions};
 use objc2_quartz_core::{CALayer, CAMetalLayer};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use super::Folders;
 use crate::tree::Root;
+
+/// `None` if the home folder is not known.
+pub fn folders() -> Option<Folders> {
+    let home = std::env::home_dir()?;
+    Some(Folders {
+        pictures: home.join("Pictures"),
+        config: home.join("Library/Application Support"),
+        cache: home.join("Library/Caches"),
+        home,
+    })
+}
 
 /// To be called once, when the window has been made.
 ///

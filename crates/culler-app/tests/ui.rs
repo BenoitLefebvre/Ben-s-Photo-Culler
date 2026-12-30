@@ -4,6 +4,9 @@ mod support;
 #[path = "support/window.rs"]
 mod window;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
 use culler_app::app::{Mode, missing_decoder};
 use culler_app::library::Look;
 use culler_app::quit::Quit;
@@ -491,4 +494,32 @@ fn the_arrow_keys_work_after_a_control_was_clicked() {
         assert_eq!(window.selected(), [expected], "after {control}");
     }
     assert!(window.app().settings.auto_advance);
+}
+
+#[test]
+fn nothing_is_drawn_while_nothing_happens() {
+    let fixture = Fixture::new();
+    for name in ["a.jpg", "b.jpg", "c.jpg"] {
+        fixture.photo(name, RED);
+    }
+    let mut window = fixture.loaded_window(3);
+    window.press(Key::ArrowRight);
+    // Until the last delayed frames are drawn.
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(50));
+        window.harness.step();
+    }
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    let count = move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    };
+    window.harness.ctx.set_request_repaint_callback(count);
+    // Longer than it takes to look for volumes and at the folder again.
+    thread::sleep(Duration::from_secs(5));
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+    // It is not that requests are no longer counted.
+    fixture.photo("d.jpg", BLUE);
+    window.until("the new photo", |_| requests.load(Ordering::SeqCst) > 0);
 }

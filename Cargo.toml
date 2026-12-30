@@ -15,7 +15,6 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossbeam-channel = "0.5"
 fast_image_resize = { version = "6", features = ["rayon"] }
 culler-image = { path = "crates/culler-image" }
-directories = "6"
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "system_fonts", "wgpu"] }
 egui_kittest = { version = "0.38", features = ["eframe", "wgpu"] }
 fdeflate = "0.3"

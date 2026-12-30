@@ -14,7 +14,6 @@ culler-core = { path = "../culler-core" }
 culler-develop = { path = "../culler-develop" }
 culler-image.workspace = true
 culler-xmp = { path = "../culler-xmp" }
-directories.workspace = true
 eframe.workspace = true
 image = { workspace = true, features = ["jpeg"] }
 notify.workspace = true

@@ -47,28 +47,24 @@ impl Config {
     ///
     /// `CULLER_CONFIG_DIR` and `CULLER_CACHE_DIR` replace the usual folders.
     pub fn from_environment() -> Self {
-        let usual = directories::ProjectDirs::from("", "", "BenPhotoCuller");
-        let folder = |variable: &str, usual: Option<&Path>| {
+        let usual = platform::folders();
+        let folder = |variable: &str, usual: Option<&PathBuf>| {
             let chosen = std::env::var_os(variable).filter(|value| !value.is_empty());
-            let chosen = chosen.map(PathBuf::from);
-            let fallback = || std::env::temp_dir().join("BenPhotoCuller");
-            chosen.unwrap_or_else(|| usual.map_or_else(fallback, Path::to_owned))
+            let usual = || usual.map_or_else(std::env::temp_dir, PathBuf::clone);
+            chosen.map_or_else(|| usual().join("BenPhotoCuller"), PathBuf::from)
         };
-        let usual = usual.as_ref();
-        let config_folder = folder("CULLER_CONFIG_DIR", usual.map(|dirs| dirs.config_dir()));
-        let cache_folder = folder("CULLER_CACHE_DIR", usual.map(|dirs| dirs.cache_dir()));
+        let config_folder = folder("CULLER_CONFIG_DIR", usual.as_ref().map(|all| &all.config));
+        let cache_folder = folder("CULLER_CACHE_DIR", usual.as_ref().map(|all| &all.cache));
 
         let app = std::env::current_exe().unwrap_or_default();
         let decoder = app.with_file_name(DECODER);
         let (settings, settings_file) = SettingsFile::open(config_folder.join("settings.json"));
         let mut places = Vec::new();
-        if let Some(user) = directories::UserDirs::new() {
-            let root = |name: &str, path: &Path| Root {
-                path: path.to_owned(),
-                name: name.to_owned(),
-            };
-            places.push(root("Home", user.home_dir()));
-            places.extend(user.picture_dir().map(|path| root("Pictures", path)));
+        if let Some(usual) = usual {
+            for (name, path) in [("Home", usual.home), ("Pictures", usual.pictures)] {
+                let name = name.to_owned();
+                places.push(Root { path, name });
+            }
         }
         Self {
             problem: missing_decoder(&decoder),
