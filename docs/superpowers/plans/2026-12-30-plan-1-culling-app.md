@@ -239,15 +239,15 @@ pub struct Library; impl Library {
 - [ ] **Step 3:** Tag the window's Metal layer as Display P3 in `platform/macos.rs`. Use the user's `icon.svg` (repo root) as the window and Dock icon: commit a 512-pixel PNG rendered from it at `crates/culler-app/assets/icon.png` and embed that; do not alter the SVG. Free textures that scroll far out of view. Repaint only when `poll` or input requires it.
 - [ ] **Step 4:** Tests pass. Commit.
 
-### Task 10b: Subfolders in the grid
+### Task 10b: Subfolders in the grid and folder icons
 
-**Files:** `crates/culler-core/src/kind.rs`, `crates/culler-app/src/{app,command,tree}.rs`, `src/ui/{grid,marks,toolbar}.rs`; test `crates/culler-app/tests/ui.rs`.
+**Files:** `crates/culler-core/src/kind.rs`, `crates/culler-app/src/{app,command,tree}.rs`, `src/ui/{folders,grid,marks,toolbar}.rs`, `src/platform/{mod,macos}.rs`; test `crates/culler-app/tests/ui.rs`.
 
-Requirements: the spec's "Subfolders in the grid", except dropping photos on a tile (plan 3). Listing happens off the UI thread. Also add `psb` to the file types, read as PSD.
+Requirements: the spec's "Subfolders in the grid", except dropping photos on a tile (plan 3), and the folder icons described under "Folders". Listing happens off the UI thread. Also add `psb` to the file types, read as PSD.
 
 - [ ] **Step 1:** Write failing tests: tiles come first and in name order under every sort and filter; double-click and Enter open; Cmd+Up returns with the focus on the folder just left; `3`, `6` and `X` with a tile focused change no photo, including the photos selected before; Cmd+A and Shift+arrows never select a tile; no tiles with "Include subfolders" on; a folder with only subfolders shows no "No photos here"; a folder created on disk appears; a `.psb` is listed.
-- [ ] **Step 2:** Implement. The folder icon is a vector shape in neutral gray.
-- [ ] **Step 3:** Render frames with tiles beside landscape and portrait photos at small and large sizes, and look at them. Tests pass. Commit.
+- [ ] **Step 2:** Implement. Icons come from macOS (`NSWorkspace`), are fetched without blocking the window even when a drive is asleep or gone, and are cached by path and refreshed when a volume returns. A neutral vector folder stands in until then and on other systems. Names in the panel stay aligned while icons load; test this with an injected icon source.
+- [ ] **Step 3:** Render frames of the folder panel with home, Pictures, a volume and favorites, and frames with tiles beside landscape and portrait photos at small and large sizes, and look at them. Tests pass. Commit.
 
 ### Task 11: Details and loupe
 
