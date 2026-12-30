@@ -311,6 +311,7 @@ fn put_error(out: &mut Vec<u8>, err: &ImageError) {
         },
         ImageError::NoPreview => (4, 0, String::new()),
         ImageError::Decoder(why) => (5, 0, why.clone()),
+        ImageError::Crashed(why) => (6, 0, why.clone()),
     };
     out.push(code);
     out.extend(number.to_le_bytes());
@@ -424,6 +425,7 @@ impl<'a> Fields<'a> {
             }
             4 => ImageError::NoPreview,
             5 => ImageError::Decoder(text),
+            6 => ImageError::Crashed(text),
             _ => return Err(malformed("message")),
         })
     }
@@ -532,6 +534,7 @@ mod tests {
             ImageError::Io(io::Error::from_raw_os_error(2)),
             ImageError::NoPreview,
             ImageError::Decoder("d".into()),
+            ImageError::Crashed("x".into()),
         ];
         errors.extend(IO_KINDS.map(|kind| ImageError::Io(io::Error::new(kind, "text"))));
         for err in errors {

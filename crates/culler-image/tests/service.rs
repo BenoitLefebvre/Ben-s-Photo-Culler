@@ -1105,7 +1105,7 @@ fn a_crash_costs_one_file_only() {
 
 #[track_caller]
 fn assert_crash(result: Result<Decoded, ImageError>) {
-    let Err(ImageError::Corrupt(why)) = result else {
+    let Err(ImageError::Crashed(why)) = result else {
         panic!("expected the file to be blamed, got {result:?}");
     };
     assert!(why.contains("signal: 6"), "{why}");
@@ -1618,4 +1618,17 @@ fn damaged_raw_falls_back_to_its_largest_preview() {
     assert!(decoded.from_preview);
     assert_eq!(decoded.pixels.width, 4000);
     assert_eq!(decoded.full_size, (11648, 8736));
+}
+
+#[test]
+fn a_modest_request_leaves_large_photos_alone() {
+    let f = Fixture::new();
+    let jpeg = encoded(&red_blue(64, 40), ImageFormat::Jpeg);
+    let want = Want::Preview { min_edge: 32 };
+    let small = f.write("small.jpg", &jpeg);
+    assert!(f.pool.modest_image(&small, want).unwrap().is_some());
+    // The length of the file counts too.
+    let large = sparse(&f, "large.jpg", &jpeg, 310_000_000);
+    assert_eq!(f.pool.modest_image(&large, want).unwrap(), None);
+    assert_eq!(f.pool.image(&large, want).unwrap().full_size, (64, 40));
 }

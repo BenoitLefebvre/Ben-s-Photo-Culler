@@ -147,6 +147,8 @@ pub enum ImageError {
     Corrupt(String),
     Io(std::io::Error),
     NoPreview,
+    /// The decoder failed on this file. Another try may go better.
+    Crashed(String),
     /// The decoder itself does not work. This says nothing about the photo.
     Decoder(String),
 }
@@ -157,6 +159,7 @@ impl fmt::Display for ImageError {
             Self::Unsupported(why) => write!(f, "unsupported file: {why}"),
             Self::Corrupt(why) => write!(f, "damaged file: {why}"),
             Self::Io(err) => write!(f, "could not read file: {err}"),
+            Self::Crashed(why) => write!(f, "the decoder failed on this file: {why}"),
             Self::Decoder(why) => write!(f, "the photo decoder does not work: {why}"),
             Self::NoPreview => write!(f, "no embedded preview"),
         }

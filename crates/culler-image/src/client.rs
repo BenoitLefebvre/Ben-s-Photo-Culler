@@ -58,26 +58,38 @@ impl DecoderPool {
 
     /// Decodes a photo. Blocks, so call it from worker threads.
     pub fn image(&self, path: &Path, want: Want) -> Result<Decoded, ImageError> {
-        let ask = |allow_large| {
-            self.ask(&Request::Image {
-                path: path.into(),
-                want,
-                allow_large,
-            })
+        if want != Want::Full
+            && let Some(image) = self.modest_image(path, want)?
+        {
+            return Ok(image);
+        }
+        // No worker is held while waiting here, so others can go on.
+        let _permit = self.large_permit();
+        let image = self.try_image(path, want, true)?;
+        image.ok_or_else(wrong_reply)
+    }
+
+    /// Like `image`, but gives `None` instead of decoding if that would take
+    /// much memory, and so could have to wait for others.
+    pub fn modest_image(&self, path: &Path, want: Want) -> Result<Option<Decoded>, ImageError> {
+        self.try_image(path, want, false)
+    }
+
+    /// `None` if it needs the permission for large images.
+    fn try_image(
+        &self,
+        path: &Path,
+        want: Want,
+        allow_large: bool,
+    ) -> Result<Option<Decoded>, ImageError> {
+        let request = Request::Image {
+            path: path.into(),
+            want,
+            allow_large,
         };
-        let mut permit = None;
-        let mut reply = Reply::Large;
-        if want != Want::Full {
-            reply = ask(false)?;
-        }
-        if matches!(reply, Reply::Large) {
-            // No worker is held while waiting here, so others can go on.
-            permit = Some(self.large_permit());
-            reply = ask(true)?;
-        }
-        drop(permit);
-        match reply {
-            Reply::Image(image) => Ok(image),
+        match self.ask(&request)? {
+            Reply::Image(image) => Ok(Some(image)),
+            Reply::Large => Ok(None),
             Reply::Failed(err) => Err(err),
             _ => Err(wrong_reply()),
         }
@@ -146,9 +158,7 @@ impl DecoderPool {
             Failure::NoReply(_) if status.and_then(|s| s.code()) == Some(TOO_LARGE_STATUS) => Err(
                 ImageError::Unsupported("the photo is too large to open".into()),
             ),
-            Failure::NoReply(_) => Err(ImageError::Corrupt(format!(
-                "the decoder failed on this file: {why}"
-            ))),
+            Failure::NoReply(_) => Err(ImageError::Crashed(why)),
         }
     }
 
