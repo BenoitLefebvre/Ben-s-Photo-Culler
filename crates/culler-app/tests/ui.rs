@@ -183,7 +183,7 @@ fn auto_advance_goes_on_after_a_single_photo_only() {
 fn nothing_happens_in_an_empty_folder() {
     let fixture = Fixture::new();
     let mut window = fixture.window();
-    window.until("the folder", |app| app.is_listed());
+    window.until("the folder", |app| app.library.is_listed());
     for key in [
         Key::ArrowRight,
         Key::ArrowDown,
@@ -214,7 +214,7 @@ fn every_state_without_photos_has_its_message() {
     window.harness.get_by_label("No folder is open");
 
     window.app().open("/Volumes/not connected/shoot".into());
-    window.until("the fault", |app| app.library.fault().is_some());
+    window.until("the fault", |app| app.library.folder_fault().is_some());
     window.harness.run();
     window.harness.get_by_label("This folder cannot be shown");
     window
@@ -238,7 +238,7 @@ fn an_unreadable_folder_mentions_the_privacy_settings() {
     let folder = fixture.folder.path();
     fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
     let mut window = fixture.window();
-    window.until("the fault", |app| app.library.fault().is_some());
+    window.until("the fault", |app| app.library.folder_fault().is_some());
     window.harness.run();
     window.harness.get_by_label_contains("Privacy & Security");
     fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
@@ -643,6 +643,20 @@ fn a_missing_decoder_does_not_hide_that_the_folder_is_gone() {
     window
         .harness
         .get_by_label_contains("“culler-decoder” is missing");
+}
+
+#[test]
+fn a_broken_decoder_and_a_missing_folder_are_both_mentioned() {
+    let fixture = five();
+    let folder = fixture.path("shoot");
+    fs::create_dir(&folder).unwrap();
+    fixture.photo("shoot/a.jpg", RED);
+    let mut window = fixture.window_with(listed_only(&fixture));
+    window.app().open(folder.clone());
+    window.until_text("/does/not/exist");
+    fs::rename(&folder, fixture.path("elsewhere")).unwrap();
+    window.until_text("Its drive may be disconnected");
+    window.harness.get_by_label_contains("/does/not/exist");
 }
 
 #[test]

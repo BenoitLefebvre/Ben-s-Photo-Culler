@@ -63,7 +63,7 @@ impl Textures {
             // What was drawn before is still right as far as we know.
             ImageState::Loading | ImageState::Missing => None,
             ImageState::Failed(_) => {
-                if library.fault().is_none() {
+                if library.folder_fault().is_none() {
                     self.entries.remove(&key);
                 }
                 None

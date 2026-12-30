@@ -4,6 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 
+use culler_xmp::Rating;
+
+use crate::library::UnsavedChange;
+use crate::theme::label_name;
+
 pub struct Unsaved {
     file: PathBuf,
     /// What could not be saved, one line for each. May be empty if only the
@@ -56,6 +61,28 @@ impl Unsaved {
             }
         }
     }
+}
+
+/// The line of the note about one photo: enough to find it and rate it again.
+pub fn line(lost: &UnsavedChange) -> String {
+    let rating = lost.change.rating.map(|rating| match rating {
+        Rating::Rejected => "rejected".to_owned(),
+        Rating::Stars(0) => "no stars".to_owned(),
+        Rating::Stars(1) => "1 star".to_owned(),
+        Rating::Stars(stars) => format!("{stars} stars"),
+    });
+    let label = lost.change.label.as_ref().map(|label| match label {
+        Some(label) => format!("label {}", label_name(label)),
+        None => "no label".to_owned(),
+    });
+    let change: Vec<_> = rating.into_iter().chain(label).collect();
+    let reason = lost.reason.as_deref();
+    format!(
+        "{}: {}. {}",
+        lost.photo.display(),
+        change.join(", "),
+        reason.unwrap_or("The app closed before this was saved.")
+    )
 }
 
 fn write(file: &Path, lines: &[String]) -> std::io::Result<()> {

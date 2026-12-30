@@ -478,6 +478,57 @@ fn a_rating_does_not_wait_for_a_decoder_that_does_not_work() {
     app.until_on_disk(&fixture.path("a.xmp"), 5);
 }
 
+#[test]
+fn undo_waits_for_a_decoder_to_say_what_was_there() {
+    let photo = jpeg(&RgbImage::from_pixel(60, 40, Rgb(RED)), None);
+    let fixture = Fixture::new();
+    fixture.write("a.jpg", with_xmp(&photo, &sidecar(THREE)));
+    fixture.write("b.jpg", &photo);
+    let sidecars = ["a.xmp", "b.xmp"].map(|name| fixture.path(name));
+    let gate = Gate::new();
+    let decoder = gate.folder.path().join("not yet");
+    let mut app = fixture.open_with(LibraryConfig {
+        decoder: decoder.clone(),
+        ..fixture.config()
+    });
+    let ids = app.listed(2);
+    app.library.mark(&ids, rate(5));
+    app.library.mark(&ids, label(Some(Label::Red)));
+    for path in &sidecars {
+        app.until_on_disk(path, 5);
+    }
+    app.until("the saves", |library| {
+        (library.pending_saves() == 0).then_some(())
+    });
+    let saved = sidecars.each_ref().map(|path| fs::read(path).unwrap());
+    app.library.undo();
+    app.library.undo();
+    assert_eq!(app.library.pending_saves(), 0);
+    assert_eq!(app.rating(ids[0]), Some(Rating::Stars(5)));
+    app.library.redo();
+    app.library.redo();
+
+    std::os::unix::fs::symlink(DECODER, &decoder).unwrap();
+    app.library.refocused();
+    app.loaded(2);
+    app.until("the metadata", |library| {
+        ids.iter()
+            .all(|&id| library.metadata(id).is_some())
+            .then_some(())
+    });
+    assert_eq!(
+        sidecars.each_ref().map(|path| fs::read(path).unwrap()),
+        saved
+    );
+    app.library.undo();
+    app.library.undo();
+    app.until_on_disk(&sidecars[0], 3);
+    app.until_on_disk(&sidecars[1], 0);
+    assert_eq!(app.photo(ids[0]).xmp.label, Some(Label::Blue));
+    assert_eq!(app.photo(ids[1]).xmp.label, None);
+    assert!(app.library.shutdown());
+}
+
 // Whose sidecar it is
 
 /// A sidecar of 5 stars that belongs to a JPEG, and a RAW file beside it.
@@ -670,4 +721,71 @@ fn ratings_that_wait_for_the_decoder_are_saved_when_the_folder_is_left() {
     app.library.mark(&ids, rate(3));
     app.library.open(other.folder.path().to_owned(), false);
     app.until_on_disk(&fixture.path("a.xmp"), 3);
+}
+
+#[test]
+fn every_photo_with_an_unsaved_change_is_named() {
+    let fixture = Fixture::with(&["a.jpg", "b.jpg", "c.jpg"]);
+    let other = Fixture::with(&["d.jpg"]);
+    fixture.write("b.xmp", "<x:xmpmeta");
+    let gate = Gate::new();
+    let mut app = fixture.open_with(LibraryConfig {
+        decoder: gate.decoder(),
+        ..fixture.config()
+    });
+    let ids = app.listed(3);
+    let unsaved = |library: &Library| -> Vec<_> {
+        let all = library.unsaved().into_iter();
+        all.map(|lost| (lost.photo, lost.change, lost.reason.is_some()))
+            .collect()
+    };
+    app.library.mark(&ids[..2], rate(3));
+    app.library.mark(&ids[1..2], label(Some(Label::Red)));
+    let both = Change {
+        label: Some(Some(Label::Red)),
+        ..rate(3)
+    };
+    let waiting = [
+        (fixture.path("a.jpg"), rate(3), false),
+        (fixture.path("b.jpg"), both.clone(), false),
+    ];
+    assert_eq!(unsaved(&app.library), waiting);
+    // The one that failed is still named after leaving, and what is saved not.
+    app.library.open(other.folder.path().to_owned(), false);
+    app.until("the results", |library| {
+        (library.pending_saves() == 0).then_some(())
+    });
+    assert_eq!(rating_in(&fixture.path("a.xmp")), Some(Rating::Stars(3)));
+    let failed = [(fixture.path("b.jpg"), both, true)];
+    assert_eq!(unsaved(&app.library), failed);
+    app.library.dismiss_errors();
+    assert_eq!(unsaved(&app.library), []);
+}
+
+#[test]
+fn a_failed_change_that_is_saved_later_is_not_lost() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let mut app = fixture.open();
+    let ids = app.loaded(1);
+    let permissions = |mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(fixture.folder.path(), mode).unwrap();
+    };
+    permissions(0o555);
+    let both = Change {
+        label: Some(Some(Label::Red)),
+        ..rate(3)
+    };
+    app.library.mark(&ids, both);
+    app.until("the error", |library| {
+        (!library.errors().is_empty()).then_some(())
+    });
+    permissions(0o755);
+    app.library.mark(&ids, rate(4));
+    app.until("the save", |library| {
+        (library.pending_saves() == 0).then_some(())
+    });
+    let lost = app.library.unsaved();
+    assert_eq!(lost.len(), 1);
+    assert_eq!(lost[0].change, label(Some(Label::Red)));
 }

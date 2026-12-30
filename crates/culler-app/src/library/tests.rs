@@ -1,0 +1,231 @@
+use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use culler_xmp::{Change, Rating, XmpData, parse};
+use tempfile::TempDir;
+
+use super::*;
+use crate::sidecars::SidecarEvent;
+use crate::watch::Changes;
+
+const LIMIT: Duration = Duration::from_secs(60);
+
+fn rate(stars: u8) -> Change {
+    Change {
+        rating: Some(Rating::Stars(stars)),
+        label: None,
+    }
+}
+
+type MetadataResult = Result<(Arc<Metadata>, Option<XmpData>), Problem>;
+
+/// A library whose finished work is applied only when the test says so.
+struct ByHand {
+    folder: TempDir,
+    library: Library,
+    /// Metadata that has been read, but not applied.
+    kept: Vec<Finished>,
+}
+
+impl ByHand {
+    /// Lists `count` photos and loads their sidecars. None has one.
+    fn new(count: usize) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        for n in 0..count {
+            fs::write(folder.path().join(format!("{n:04}.jpg")), "").unwrap();
+        }
+        let config = LibraryConfig::new("/does/not/exist".into(), "/does/not/exist".into());
+        let mut library = Library::new(config, Arc::new(|| {}));
+        library.open(folder.path().to_owned(), false);
+        let kept = Vec::new();
+        let mut this = Self {
+            folder,
+            library,
+            kept,
+        };
+        this.until(|library| {
+            let is_loaded = |state: &State| state.is_answered;
+            library.states.len() == count && library.states.values().all(is_loaded)
+        });
+        this.until_kept(count);
+        this
+    }
+
+    /// Applies one message, unless it is about metadata or an image.
+    fn step(&mut self) {
+        match self.library.finished.recv_timeout(LIMIT).expect("no news") {
+            metadata @ Finished::Metadata { .. } => self.kept.push(metadata),
+            Finished::Image { .. } => {}
+            other => {
+                self.library.apply(other);
+            }
+        }
+        self.library.ratings.load_more();
+    }
+
+    fn until(&mut self, is_so: impl Fn(&Library) -> bool) {
+        while !is_so(&self.library) {
+            self.step();
+        }
+    }
+
+    fn until_kept(&mut self, count: usize) {
+        while self.kept.len() < count {
+            self.step();
+        }
+    }
+
+    fn ids(&self) -> Vec<PhotoId> {
+        self.library.photos.iter().map(|photo| photo.id).collect()
+    }
+
+    /// The results of the metadata jobs, but `result` instead of what they are.
+    fn metadata(&mut self, result: &MetadataResult) -> Vec<Finished> {
+        let kept = self.kept.drain(..).filter_map(|kept| match kept {
+            Finished::Metadata { job, .. } => Some(job),
+            _ => None,
+        });
+        let result = |job| Finished::Metadata {
+            job,
+            result: result.clone(),
+        };
+        kept.map(result).collect()
+    }
+
+    fn on_disk(&self, name: &str) -> Option<Rating> {
+        let sidecar = self.folder.path().join(name).with_extension("xmp");
+        parse(&fs::read(sidecar).ok()?).unwrap().rating
+    }
+}
+
+#[test]
+fn one_poll_applies_only_so_much_and_asks_for_another() {
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&wakes);
+    let wake = move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    };
+    let config = LibraryConfig::new("/does/not/exist".into(), "/does/not/exist".into());
+    let mut library = Library::new(config, Arc::new(wake));
+    for _ in 0..POLL_COUNT * 2 {
+        let nothing = Finished::RetrySidecar(PathBuf::new(), 0);
+        library.tools.outbox.send(nothing);
+    }
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    library.poll();
+    assert!(library.finished.len() >= POLL_COUNT);
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+    while !library.finished.is_empty() {
+        library.poll();
+    }
+    library.poll();
+    let count = wakes.load(Ordering::SeqCst);
+    library.poll();
+    assert_eq!(wakes.load(Ordering::SeqCst), count, "nothing is left");
+}
+
+#[test]
+fn a_folder_is_listed_once_its_own_photos_are_known() {
+    let folder = tempfile::tempdir().unwrap();
+    let config = LibraryConfig::new("/does/not/exist".into(), "/does/not/exist".into());
+    let mut library = Library::new(config, Arc::new(|| {}));
+    assert!(!library.is_listed(), "no folder is open");
+    for _ in 0..2 {
+        library.open(folder.path().to_owned(), false);
+        // Late news of the folder before, which count as a change.
+        let late = SidecarEvent::Saved {
+            path: PathBuf::from("/before/a.xmp"),
+            id: PhotoId(0),
+            change: 1,
+        };
+        library.apply(Finished::Sidecar(late));
+        library.apply(Finished::Folder {
+            opened: library.opened - 1,
+            found: Ok(Changes::default()),
+        });
+        library.apply(Finished::Folder {
+            opened: library.opened,
+            found: Err("It is gone.".into()),
+        });
+        assert!(!library.is_listed());
+        library.apply(library.finished.recv_timeout(LIMIT).unwrap());
+        assert!(library.is_listed());
+    }
+}
+
+#[test]
+fn marks_on_a_whole_folder_walk_the_history_once_at_most() {
+    const COUNT: usize = 200;
+    let mut by_hand = ByHand::new(COUNT);
+    let ids = by_hand.ids();
+    let library = &mut by_hand.library;
+    // Nothing becomes known by any of these.
+    library.mark(&ids, rate(3));
+    library.mark(&ids, rate(4));
+    library.undo();
+    library.undo();
+    library.redo();
+    assert_eq!(library.history_updates, 0);
+    let metadata = by_hand.metadata(&Ok((Arc::default(), None)));
+    let library = &mut by_hand.library;
+    for result in metadata {
+        library.tools.outbox.send(result);
+    }
+    let mut polls = 0;
+    while library
+        .photos
+        .iter()
+        .any(|p| library.states[&p.id].read.is_none())
+    {
+        library.poll();
+        polls += 1;
+    }
+    assert!(
+        (1..=polls).contains(&library.history_updates),
+        "{}",
+        library.history_updates
+    );
+    let updates = library.history_updates;
+    library.undo();
+    library.redo();
+    assert_eq!(library.history_updates, updates);
+    library.undo();
+    assert!(
+        library
+            .photos
+            .iter()
+            .all(|p| p.xmp.rating == Some(Rating::Stars(0)))
+    );
+}
+
+#[test]
+fn undo_writes_no_rating_that_nobody_gave() {
+    let reason = || "why".to_owned();
+    let problems = [
+        Problem::Decoder(reason()),
+        Problem::Passing(reason()),
+        Problem::Away,
+    ];
+    for (problem, is_reloading) in problems.iter().flat_map(|p| [(p, false), (p, true)]) {
+        let mut by_hand = ByHand::new(1);
+        let ids = by_hand.ids();
+        by_hand.library.mark(&ids, rate(5));
+        by_hand.library.mark(&ids, rate(4));
+        for result in by_hand.metadata(&Err(problem.clone())) {
+            by_hand.library.apply(result);
+        }
+        by_hand.until(|library| library.pending_saves() == 0);
+        assert_eq!(by_hand.on_disk("0000.jpg"), Some(Rating::Stars(4)));
+        if is_reloading {
+            // Then a change is held although the one before it is saved.
+            let primary = by_hand.library.photos[0].primary.clone();
+            by_hand.library.ratings.reload(&primary);
+        }
+        by_hand.library.undo();
+        by_hand.library.undo();
+        by_hand.until(|library| library.pending_saves() == 0);
+        let five = Some(Rating::Stars(5));
+        assert_eq!(by_hand.on_disk("0000.jpg"), five, "{problem:?}");
+        assert_eq!(by_hand.library.photos[0].xmp.rating, five);
+    }
+}

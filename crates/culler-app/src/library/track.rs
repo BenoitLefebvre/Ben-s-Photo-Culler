@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use culler_core::{PhotoId, file_name_key};
-use culler_xmp::{Change, Label, Rating, XmpData, merge};
+use culler_core::{PhotoId, Values, file_name_key};
+use culler_xmp::{Change, Rating, XmpData, merge};
 
 use crate::sidecars::Owner;
 
@@ -24,11 +24,41 @@ pub(super) enum Retry {
     Used,
 }
 
-/// A photo's rating and label. `None` where that is not known yet.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(super) struct Values {
-    pub rating: Option<Rating>,
-    pub label: Option<Option<Label>>,
+/// Whether the XMP in the photo itself is known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Embedded {
+    Awaited,
+    Read,
+    /// It could not be read now, which says nothing about what is there.
+    Unreadable,
+}
+
+/// Who can still say what a rating or label was before the user changed it, for
+/// the undo steps that do not know.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Source {
+    /// No step has to know.
+    Nobody,
+    /// The sidecar, or if it says nothing, the photo.
+    Sidecar,
+    /// Only the photo. The sidecar said nothing, and holds the user's change by
+    /// now.
+    Photo,
+}
+
+impl Source {
+    /// The value from before, if it is known by now. Then nobody is asked again.
+    fn answer<T>(&mut self, on_disk: Option<T>, in_photo: Option<T>) -> Option<T> {
+        let answer = match self {
+            Self::Nobody => None,
+            Self::Sidecar => on_disk,
+            Self::Photo => in_photo,
+        };
+        if answer.is_some() {
+            *self = Self::Nobody;
+        }
+        answer
+    }
 }
 
 pub(super) struct Track {
@@ -57,8 +87,8 @@ pub(super) struct Track {
     pub confirmed: Option<XmpData>,
     /// The XMP in the photo itself, of the current or the previous file.
     pub embedded: Option<XmpData>,
-    /// Whether `embedded` is that of the current file, or cannot be read.
-    pub is_read: bool,
+    /// Whether `embedded` is that of the current file.
+    pub reading: Embedded,
     /// What the sidecar holds once everything is saved: `confirmed` with `sent`
     /// and `held`.
     pub shown: XmpData,
@@ -69,8 +99,8 @@ pub(super) struct Track {
     pub sent: Change,
     /// The number of the last change handed to the store for `path`.
     pub newest: u64,
-    /// Some undo step does not know what to go back to.
-    pub is_unsure: bool,
+    pub rating_before: Source,
+    pub label_before: Source,
     /// To be loaded again once the store has settled what was sent.
     pub is_stale: bool,
     /// Why the sidecar could not be read or saved.
@@ -93,12 +123,13 @@ impl Track {
             is_answered: false,
             confirmed: None,
             embedded: None,
-            is_read: false,
+            reading: Embedded::Awaited,
             shown: XmpData::default(),
             held: Change::default(),
             sent: Change::default(),
             newest: 0,
-            is_unsure: false,
+            rating_before: Source::Nobody,
+            label_before: Source::Nobody,
             is_stale: false,
             problem: None,
         }
@@ -138,8 +169,9 @@ impl Track {
             return Values::default();
         }
         let sidecar = self.confirmed.clone().unwrap_or_default();
-        let has_rating = self.is_read || sidecar.rating.is_some();
-        let has_label = self.is_read || sidecar.label.is_some() || sidecar.label_cleared;
+        let is_read = self.reading == Embedded::Read;
+        let has_rating = is_read || sidecar.rating.is_some();
+        let has_label = is_read || sidecar.label.is_some() || sidecar.label_cleared;
         let data = merge(Some(sidecar), self.embedded.clone());
         Values {
             rating: has_rating.then(|| data.rating.unwrap_or(Rating::Stars(0))),
@@ -147,9 +179,49 @@ impl Track {
         }
     }
 
+    /// What undo has to go back to, as far as that has become known and was not
+    /// before.
+    pub fn learn(&mut self) -> Values {
+        let on_disk = self.on_disk();
+        let in_photo = (self.reading == Embedded::Read).then(|| {
+            let embedded = self.embedded.as_ref();
+            let rating = embedded.and_then(|data| data.rating);
+            let label = embedded.and_then(|data| data.label.clone());
+            (rating.unwrap_or(Rating::Stars(0)), label)
+        });
+        let (rating, label) = in_photo.unzip();
+        Values {
+            rating: self.rating_before.answer(on_disk.rating, rating),
+            label: self.label_before.answer(on_disk.label, label),
+        }
+    }
+
+    /// To be called when the held changes go into the sidecar.
+    pub fn note_sending(&mut self) {
+        // What it said before would be known by now.
+        if self.held.rating.is_some() && self.rating_before == Source::Sidecar {
+            self.rating_before = Source::Photo;
+        }
+        if self.held.label.is_some() && self.label_before == Source::Sidecar {
+            self.label_before = Source::Photo;
+        }
+    }
+
     /// The rating and label with all changes by the user.
     pub fn current(&self) -> Values {
-        let on_disk = self.on_disk();
+        let mut on_disk = self.on_disk();
+        // While the sidecar is loaded again, it is not known what it says. But
+        // the photo can answer only for the time before the first change, so for
+        // later ones the last known value has to do.
+        if let Some(confirmed) = &self.confirmed {
+            if self.rating_before == Source::Photo {
+                on_disk.rating = on_disk.rating.or(confirmed.rating);
+            }
+            let has_label = confirmed.label.is_some() || confirmed.label_cleared;
+            if self.label_before == Source::Photo && has_label {
+                on_disk.label = on_disk.label.or(Some(confirmed.label.clone()));
+            }
+        }
         let label = self.held.label.as_ref().or(self.sent.label.as_ref());
         Values {
             rating: self.held.rating.or(self.sent.rating).or(on_disk.rating),
@@ -166,6 +238,12 @@ impl Track {
     /// Takes back what the store was given for a sidecar that is no longer the
     /// right one, so that it can be sent again.
     pub fn hold_all(&mut self) {
+        if self.sent.rating.is_some() && self.rating_before == Source::Photo {
+            self.rating_before = Source::Sidecar;
+        }
+        if self.sent.label.is_some() && self.label_before == Source::Photo {
+            self.label_before = Source::Sidecar;
+        }
         let held = std::mem::take(&mut self.held);
         self.held = std::mem::take(&mut self.sent);
         add(&mut self.held, &held);
@@ -178,6 +256,16 @@ pub(super) fn add(earlier: &mut Change, change: &Change) {
     earlier.rating = change.rating.or(earlier.rating);
     if change.label.is_some() {
         earlier.label.clone_from(&change.label);
+    }
+}
+
+/// Removes from `change` what `data` says already.
+pub(super) fn remove_settled(change: &mut Change, data: &XmpData) {
+    if change.rating == data.rating {
+        change.rating = None;
+    }
+    if change.label.as_ref() == Some(&data.label) {
+        change.label = None;
     }
 }
 

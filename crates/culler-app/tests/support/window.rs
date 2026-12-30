@@ -58,7 +58,6 @@ impl Fixture {
             }],
             volumes: Arc::new(Vec::new),
             problem: None,
-            pending_saves: Arc::new(|_| 0),
             unsaved: Unsaved::open(self.cache.path().join("unsaved.txt")),
         }
     }

@@ -1,8 +1,17 @@
 //! Undo and redo of ratings and labels.
 
+use std::collections::{HashMap, HashSet};
+
 use culler_xmp::{Label, Rating};
 
 use crate::PhotoId;
+
+/// A photo's rating and label. `None` where that is not known yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Values {
+    pub rating: Option<Rating>,
+    pub label: Option<Option<Label>>,
+}
 
 /// One property of a photo that an edit changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,22 +68,23 @@ impl UndoStack {
         Some(edit)
     }
 
-    /// Fills in what a photo's own rating or label is, wherever an edit changed
-    /// it without knowing. An edit that turns out to have changed nothing is
-    /// dropped.
-    pub fn learn(&mut self, photo: PhotoId, rating: Option<Rating>, label: Option<&Option<Label>>) {
+    /// Fills in what the photos' own ratings and labels are, wherever an edit
+    /// changed them without knowing. An edit that turns out to have changed
+    /// nothing is dropped. This walks the whole history, so tell it about many
+    /// photos at once.
+    pub fn learn(&mut self, known: &HashMap<PhotoId, Values>) {
         self.change_items(|item| {
-            if item.photo == photo {
-                fill(&mut item.rating, rating.as_ref());
-                fill(&mut item.label, label);
+            if let Some(own) = known.get(&item.photo) {
+                fill(&mut item.rating, own.rating.as_ref());
+                fill(&mut item.label, own.label.as_ref());
             }
             item.rating.is_some() || item.label.is_some()
         });
     }
 
-    /// Removes a photo from every edit, because its last change was not saved.
-    pub fn forget(&mut self, photo: PhotoId) {
-        self.change_items(|item| item.photo != photo);
+    /// Removes photos from every edit, because their last change was not saved.
+    pub fn forget(&mut self, photos: &HashSet<PhotoId>) {
+        self.change_items(|item| !photos.contains(&item.photo));
     }
 
     /// Changes each item, or removes it if `keep` says no.
@@ -117,6 +127,14 @@ mod tests {
         Edit {
             items: items.collect(),
         }
+    }
+
+    fn known(
+        photo: u32,
+        rating: Option<Rating>,
+        label: Option<Option<Label>>,
+    ) -> HashMap<PhotoId, Values> {
+        HashMap::from([(PhotoId(photo), Values { rating, label })])
     }
 
     #[test]
@@ -170,7 +188,7 @@ mod tests {
         stack.push(edit(&[1], 4));
         stack.undo();
         stack.undo();
-        stack.forget(PhotoId(1));
+        stack.forget(&HashSet::from([PhotoId(1)]));
         assert_eq!(stack.redo(), Some(edit(&[2], 3)));
         assert_eq!(stack.redo(), None);
         assert_eq!(stack.undo(), Some(edit(&[2], 3)));
@@ -187,13 +205,13 @@ mod tests {
         stack.push(Edit {
             items: vec![item(1, Some(5), 4)],
         });
-        stack.learn(PhotoId(1), None, Some(&None));
+        stack.learn(&known(1, None, Some(None)));
         stack.undo();
         stack.undo();
-        stack.learn(PhotoId(1), Some(Rating::Stars(3)), None);
+        stack.learn(&known(1, Some(Rating::Stars(3)), None));
         let expected = vec![item(1, Some(3), 5), item(2, None, 5)];
         assert_eq!(stack.redo().unwrap().items, expected);
-        stack.learn(PhotoId(2), Some(Rating::Stars(2)), None);
+        stack.learn(&known(2, Some(Rating::Stars(2)), None));
         assert_eq!(stack.redo().unwrap().items, [item(1, Some(5), 4)]);
         stack.undo();
         let expected = [item(1, Some(3), 5), item(2, Some(2), 5)];
@@ -218,14 +236,14 @@ mod tests {
         stack.push(Edit {
             items: vec![item(1, Some(3), 4)],
         });
-        stack.learn(PhotoId(1), Some(Rating::Stars(3)), None);
+        stack.learn(&known(1, Some(Rating::Stars(3)), None));
         stack.undo();
         let left = Item {
             rating: None,
             ..both
         };
         assert_eq!(stack.undo().unwrap().items, [left]);
-        stack.learn(PhotoId(1), None, Some(&Some(Label::Red)));
+        stack.learn(&known(1, None, Some(Some(Label::Red))));
         assert_eq!(stack.redo().unwrap().items, [item(1, Some(3), 4)]);
         assert_eq!(stack.undo().unwrap().items, [item(1, Some(3), 4)]);
         assert_eq!(stack.undo(), Some(edit(&[2], 1)));

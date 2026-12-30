@@ -104,7 +104,7 @@ fn made_up_photos() {
     let mut first = Window::new(empty.window_config(), vec2(1200.0, 800.0), 1.0);
     save(&mut first, "01-no-folder");
     let mut nothing = window(&empty, (1200.0, 800.0), 1.0);
-    nothing.until("the folder", |app| app.is_listed());
+    nothing.until("the folder", |app| app.library.is_listed());
     save(&mut nothing, "02-empty-folder");
 
     let gate = Gate::new();

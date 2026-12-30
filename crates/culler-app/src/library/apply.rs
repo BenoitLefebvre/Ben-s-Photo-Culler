@@ -1,6 +1,7 @@
 //! How the library takes in finished work, and what it asks for next.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use culler_core::{FileKind, Photo, PhotoId};
@@ -96,7 +97,10 @@ impl Library {
                     return false;
                 }
                 match found {
-                    Ok(changes) => self.apply_changes(changes),
+                    Ok(changes) => {
+                        self.apply_changes(changes);
+                        self.is_listed = true;
+                    }
                     Err(problem) => self.folder_fault = Some(problem),
                 }
                 true
@@ -116,14 +120,13 @@ impl Library {
         let news = self.ratings.take_news();
         let has_changed = !news.changed.is_empty() || !news.errors.is_empty();
         self.errors.extend(news.errors);
-        for primary in news.refused {
-            if let Some(&id) = self.ids.get(&primary) {
-                self.undo.forget(id);
-            }
-        }
+        let id = |primary: &PathBuf| self.ids.get(primary).copied();
+        self.refused.extend(news.refused.iter().filter_map(id));
         for (primary, values) in news.learned {
-            if let Some(&id) = self.ids.get(&primary) {
-                self.undo.learn(id, values.rating, values.label.as_ref());
+            if let Some(id) = id(&primary) {
+                let known = self.learned.entry(id).or_default();
+                known.rating = values.rating.or(known.rating);
+                known.label = values.label.or(known.label.take());
             }
         }
         for primary in news.changed {
@@ -133,6 +136,20 @@ impl Library {
             }
         }
         has_changed
+    }
+
+    /// Tells undo what `apply_sidecar_news` has gathered. That takes a walk
+    /// through the whole history, so it is done once for all of it.
+    pub(super) fn update_history(&mut self) {
+        if self.learned.is_empty() && self.refused.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.history_updates += 1;
+        }
+        self.undo.learn(&std::mem::take(&mut self.learned));
+        self.undo.forget(&std::mem::take(&mut self.refused));
     }
 
     fn apply_metadata(
@@ -148,11 +165,9 @@ impl Library {
         let photo = &mut self.photos[self.index[&job.photo]];
         match &result {
             Ok((_, embedded)) => self.ratings.set_embedded(&photo.primary, embedded.clone()),
-            Err(Problem::Photo(_) | Problem::Passing(_)) => {
-                self.ratings.set_embedded(&photo.primary, None);
-            }
-            Err(Problem::Decoder(_) | Problem::Away) => {
-                self.ratings.embedded_is_final(&photo.primary);
+            Err(Problem::Photo(_)) => self.ratings.set_embedded(&photo.primary, None),
+            Err(Problem::Passing(_) | Problem::Decoder(_) | Problem::Away) => {
+                self.ratings.embedded_is_unreadable(&photo.primary);
             }
         }
         match result {

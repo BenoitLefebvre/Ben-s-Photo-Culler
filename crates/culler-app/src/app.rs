@@ -24,7 +24,7 @@ use crate::theme;
 use crate::tree::{ListVolumes, Root, Tree};
 use crate::ui;
 use crate::ui::grid::GridState;
-use crate::unsaved::Unsaved;
+use crate::unsaved::{self, Unsaved};
 
 /// How often the grid is sorted again while metadata arrives.
 const SORT_INTERVAL: Duration = Duration::from_millis(300);
@@ -42,12 +42,8 @@ pub struct Config {
     pub volumes: ListVolumes,
     /// What is wrong with the app as installed.
     pub problem: Option<String>,
-    /// How many ratings and labels are not on disk yet.
-    pub pending_saves: PendingSaves,
     pub unsaved: Unsaved,
 }
-
-pub type PendingSaves = Arc<dyn Fn(&Library) -> usize>;
 
 impl Config {
     /// Reads files, so it has to be called before the window opens.
@@ -74,9 +70,6 @@ impl Config {
             }
         }
         Self {
-            // TODO: `Library::pending_saves`, once it is there. Until then the
-            // window closes at once, and `on_exit` waits for the saves.
-            pending_saves: Arc::new(|_| 0),
             unsaved: Unsaved::open(config_folder.join("unsaved.txt")),
             problem: missing_decoder(&decoder),
             library: LibraryConfig::new(decoder, cache_folder.join("images")),
@@ -131,7 +124,6 @@ pub struct CullerApp {
     pub(crate) tree: Tree,
     pub(crate) summary: Summary,
     pub(crate) problem: Option<String>,
-    pub(crate) pending_saves: PendingSaves,
     /// Whether the stars of the filter mean exactly that many.
     pub(crate) is_exact: bool,
     settings_file: SettingsFile,
@@ -163,7 +155,6 @@ pub struct CullerApp {
     seen_focus: Option<PhotoId>,
     /// Where each photo was in the library when last looked up.
     index: HashMap<PhotoId, usize>,
-    is_listed: bool,
     /// The photos have changed since the grid was last sorted.
     is_stale: bool,
     sorted_at: Instant,
@@ -192,7 +183,6 @@ impl CullerApp {
             tree,
             summary: Summary::default(),
             problem: config.problem,
-            pending_saves: config.pending_saves,
             is_exact: false,
             settings_file: config.settings_file,
             unsaved: config.unsaved,
@@ -206,7 +196,6 @@ impl CullerApp {
             is_reveal_due: false,
             seen_focus: None,
             index: HashMap::new(),
-            is_listed: false,
             is_stale: false,
             sorted_at: Instant::now(),
             was_focused: true,
@@ -227,7 +216,6 @@ impl CullerApp {
         self.mode = Mode::Grid;
         self.grid = GridState::default();
         self.textures.clear();
-        self.is_listed = false;
         self.held.clear();
         self.clicked = None;
         self.last_click = None;
@@ -517,11 +505,6 @@ impl CullerApp {
         self.settings_file.problem()
     }
 
-    /// Whether the photos of the folder are known, even if there are none.
-    pub fn is_listed(&self) -> bool {
-        self.is_listed
-    }
-
     /// Shows the photos that pass the filter now, in the order of now.
     fn refresh(&mut self) {
         let photos = self.library.photos();
@@ -564,12 +547,7 @@ impl CullerApp {
     /// Takes in what other threads have done.
     fn poll(&mut self, ctx: &egui::Context) {
         self.tree.poll();
-        let errors = self.library.errors().len();
-        if self.library.poll() {
-            // Errors can still come from the previous folder.
-            self.is_listed |= self.library.errors().len() == errors;
-            self.is_stale = true;
-        }
+        self.is_stale |= self.library.poll();
         if !self.is_stale {
             return;
         }
@@ -588,7 +566,7 @@ impl CullerApp {
     }
 
     fn update_quit(&mut self, ctx: &egui::Context) {
-        let pending = (self.pending_saves)(&self.library);
+        let pending = self.library.pending_saves();
         let errors = self.library.errors().len();
         let now = Instant::now();
         if ctx.input(|input| input.viewport().close_requested()) && self.quit != Quit::Now {
@@ -611,7 +589,7 @@ impl CullerApp {
     }
 
     fn note_unsaved(&self) {
-        let is_unsaved = (self.pending_saves)(&self.library) > 0;
+        let is_unsaved = self.library.pending_saves() > 0;
         self.is_unsaved.store(is_unsaved, Ordering::SeqCst);
     }
 
@@ -624,13 +602,6 @@ impl CullerApp {
         self.was_focused = is_focused;
     }
 }
-
-/// Deletes the images stored on disk.
-///
-/// TODO: `library.clear_cache()`, once `Library` has it, and a button that calls
-/// this. There is no button before that, because it would do nothing.
-#[expect(dead_code, reason = "waits for `Library::clear_cache`")]
-pub(crate) fn clear_cache(_library: &mut Library) {}
 
 impl eframe::App for CullerApp {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
@@ -668,9 +639,10 @@ impl eframe::App for CullerApp {
         let is_saved = self.library.shutdown();
         // Also what failed before, unless dismissed: it may have been on screen
         // for no more than a moment.
-        let errors = self.library.errors();
+        let lost = self.library.unsaved();
+        let lines: Vec<_> = lost.iter().map(unsaved::line).collect();
         self.unsaved
-            .close((!is_saved || !errors.is_empty()).then_some(errors));
+            .close((!is_saved || !lines.is_empty()).then_some(&lines));
     }
 
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {

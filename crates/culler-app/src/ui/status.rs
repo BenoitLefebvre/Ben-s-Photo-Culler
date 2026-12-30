@@ -92,8 +92,9 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     lines.extend(app.settings_problem().map(str::to_owned));
     // Without photos, the fault is in the middle of the window.
     if !app.library.photos().is_empty() {
-        lines.extend(app.library.fault().map(with_hint));
+        lines.extend(app.library.folder_fault().map(with_hint));
     }
+    lines.extend(app.library.decoder_fault().map(str::to_owned));
     let errors = app.library.errors();
     let has_errors = !errors.is_empty();
     const SHOWN: usize = 3;
@@ -144,7 +145,7 @@ pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {
     if !app.quit.is_open() {
         return;
     }
-    let pending = (app.pending_saves)(&app.library);
+    let pending = app.library.pending_saves();
     let failed = app.library.errors().len();
     let frame = Frame::popup(ui.style()).inner_margin(18);
     let modal = Modal::new(Id::unique("quit")).frame(frame);

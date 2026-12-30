@@ -131,11 +131,11 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
     };
     let folder = crate::tree::name(folder);
     if app.library.photos().is_empty() {
-        if let Some(fault) = app.library.fault() {
+        if let Some(fault) = app.library.folder_fault() {
             let text = status::with_hint(fault);
             return message(ui, "This folder cannot be shown", &text);
         }
-        if !app.is_listed() {
+        if !app.library.is_listed() {
             return message(
                 ui,
                 "Loading…",

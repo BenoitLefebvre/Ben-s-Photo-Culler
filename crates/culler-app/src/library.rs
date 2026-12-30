@@ -50,7 +50,7 @@ mod memory;
 mod ratings;
 mod track;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -58,7 +58,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, unbounded};
-use culler_core::{Photo, PhotoId, UndoStack};
+use culler_core::{Photo, PhotoId, UndoStack, Values};
 use culler_image::{DecoderPool, Metadata, PixelBuf};
 
 use crate::cache::Cache;
@@ -68,6 +68,7 @@ use crate::sidecars::SidecarStore;
 use crate::watch::Watch;
 use apply::State;
 use memory::Memory;
+pub use ratings::UnsavedChange;
 use ratings::{DueRetry, Ratings};
 
 /// The most that one `poll` applies, by number and by time.
@@ -113,7 +114,7 @@ impl LibraryConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ImageState {
     /// There is none, and none is on its way: the photo is not in the folder,
-    /// or the decoder does not work, as `fault` then says.
+    /// or the decoder does not work, as `decoder_fault` then says.
     Missing,
     Loading,
     Ready(Arc<PixelBuf>),
@@ -139,14 +140,20 @@ pub struct Library {
     memory: Memory,
     ratings: Ratings,
     undo: UndoStack,
+    /// What undo is still to be told, see `update_history`.
+    learned: HashMap<PhotoId, Values>,
+    refused: HashSet<PhotoId>,
     /// The last arguments of `set_priority`.
     focused: Option<PhotoId>,
     visible: Vec<PhotoId>,
     near: Vec<PhotoId>,
     errors: Vec<String>,
+    is_listed: bool,
     folder_fault: Option<String>,
     decoder_fault: Option<String>,
     is_closed: bool,
+    #[cfg(test)]
+    history_updates: usize,
 }
 
 impl Library {
@@ -197,13 +204,18 @@ impl Library {
             memory: Memory::new(cfg.memory_limit),
             ratings: Ratings::new(store, retries),
             undo: UndoStack::default(),
+            learned: HashMap::new(),
+            refused: HashSet::new(),
             focused: None,
             visible: Vec::new(),
             near: Vec::new(),
             errors: Vec::new(),
+            is_listed: false,
             folder_fault: None,
             decoder_fault: None,
             is_closed: false,
+            #[cfg(test)]
+            history_updates: 0,
         }
     }
 
@@ -219,6 +231,9 @@ impl Library {
         self.memory.retain(|_| false);
         self.undo = UndoStack::default();
         self.ratings.take_news();
+        self.learned.clear();
+        self.refused.clear();
+        self.is_listed = false;
         self.focused = None;
         self.visible.clear();
         self.near.clear();
@@ -246,6 +261,7 @@ impl Library {
                 break;
             }
         }
+        self.update_history();
         if !self.finished.is_empty() {
             self.tools.outbox.wake();
         }
@@ -346,14 +362,31 @@ impl Library {
     /// To be called when the user has read the errors.
     pub fn dismiss_errors(&mut self) {
         self.errors.clear();
+        self.ratings.forget_lost();
     }
 
-    /// What is wrong with the folder as a whole, as long as it is: it is gone,
-    /// or the decoder does not work.
-    pub fn fault(&self) -> Option<&str> {
-        self.folder_fault
-            .as_deref()
-            .or(self.decoder_fault.as_deref())
+    /// Every photo with a rating or label that is not on disk: those of `errors`,
+    /// unless saved since, and those still to be saved. Each is in it once, also
+    /// if its folder is no longer open.
+    pub fn unsaved(&self) -> Vec<UnsavedChange> {
+        self.ratings.unsaved()
+    }
+
+    /// Whether the photos of the folder opened last are known, even if there are
+    /// none.
+    pub fn is_listed(&self) -> bool {
+        self.is_listed
+    }
+
+    /// What is wrong with the folder as a whole, as long as it is: it is gone or
+    /// cannot be read.
+    pub fn folder_fault(&self) -> Option<&str> {
+        self.folder_fault.as_deref()
+    }
+
+    /// Why no photo can be decoded, as long as that is so.
+    pub fn decoder_fault(&self) -> Option<&str> {
+        self.decoder_fault.as_deref()
     }
 
     /// How many photos are completely loaded, of how many. That is, the sidecar
@@ -444,34 +477,4 @@ impl Drop for Library {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use super::*;
-
-    #[test]
-    fn one_poll_applies_only_so_much_and_asks_for_another() {
-        let wakes = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&wakes);
-        let wake = move || {
-            counter.fetch_add(1, Ordering::SeqCst);
-        };
-        let config = LibraryConfig::new("/does/not/exist".into(), "/does/not/exist".into());
-        let mut library = Library::new(config, Arc::new(wake));
-        for _ in 0..POLL_COUNT * 2 {
-            let nothing = Finished::RetrySidecar(PathBuf::new(), 0);
-            library.tools.outbox.send(nothing);
-        }
-        assert_eq!(wakes.load(Ordering::SeqCst), 1);
-        library.poll();
-        assert!(library.finished.len() >= POLL_COUNT);
-        assert_eq!(wakes.load(Ordering::SeqCst), 2);
-        while !library.finished.is_empty() {
-            library.poll();
-        }
-        library.poll();
-        let count = wakes.load(Ordering::SeqCst);
-        library.poll();
-        assert_eq!(wakes.load(Ordering::SeqCst), count, "nothing is left");
-    }
-}
+mod tests;

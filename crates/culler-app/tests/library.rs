@@ -389,7 +389,9 @@ fn a_folder_that_disappears_keeps_its_photos_and_recovers() {
     let folder = fixture.folder.path();
     let elsewhere = folder.with_extension("unplugged");
     fs::rename(folder, &elsewhere).unwrap();
-    app.until("the fault", |library| library.fault().map(str::to_owned));
+    app.until("the fault", |library| {
+        library.folder_fault().map(str::to_owned)
+    });
     assert_eq!(app.listed(2), ids);
     app.grid(ids[0]);
     // Not in memory or on disk, so it cannot be made now.
@@ -406,7 +408,7 @@ fn a_folder_that_disappears_keeps_its_photos_and_recovers() {
 
     fs::rename(&elsewhere, folder).unwrap();
     app.until("the folder", |library| {
-        library.fault().is_none().then_some(())
+        library.folder_fault().is_none().then_some(())
     });
     assert_eq!(app.listed(2), ids);
     app.image(ids[1], Size::Large, Look::Edited);
@@ -421,10 +423,12 @@ fn a_folder_that_is_missing_at_first_is_found_later() {
     let elsewhere = folder.with_extension("unplugged");
     fs::rename(folder, &elsewhere).unwrap();
     let mut app = fixture.open();
-    app.until("the fault", |library| library.fault().map(str::to_owned));
+    app.until("the fault", |library| {
+        library.folder_fault().map(str::to_owned)
+    });
     fs::rename(&elsewhere, folder).unwrap();
     app.loaded(1);
-    assert_eq!(app.library.fault(), None);
+    assert_eq!(app.library.folder_fault(), None);
 }
 
 #[test]
@@ -443,7 +447,9 @@ fn a_warning_about_the_missing_folder_goes_when_it_returns() {
     app.until("the warning", |library| {
         library.photos()[0].sidecar_problem.clone()
     });
-    app.until("the fault", |library| library.fault().map(str::to_owned));
+    app.until("the fault", |library| {
+        library.folder_fault().map(str::to_owned)
+    });
     fs::rename(&elsewhere, folder).unwrap();
     app.until("the warning to go", |library| {
         library.photos()[0].sidecar_problem.is_none().then_some(())
@@ -518,7 +524,7 @@ fn a_photo_on_which_the_decoder_fails_is_tried_once_more() {
     });
     let id = app.loaded(1)[0];
     assert!(app.photo(id).problem.is_some());
-    assert_eq!(app.library.fault(), None);
+    assert_eq!(app.library.decoder_fault(), None);
     let count = || fs::read(&tries).unwrap().len();
     let before = count();
     app.library.refocused();
@@ -589,7 +595,9 @@ fn a_decoder_that_does_not_start_is_one_fault_of_the_app() {
         ..fixture.config()
     });
     let ids = app.listed(2);
-    app.until("the fault", |library| library.fault().map(str::to_owned));
+    app.until("the fault", |library| {
+        library.decoder_fault().map(str::to_owned)
+    });
     app.loaded(2);
     for &id in &ids {
         assert_eq!(
@@ -603,7 +611,7 @@ fn a_decoder_that_does_not_start_is_one_fault_of_the_app() {
     app.library.refocused();
     app.grid(ids[0]);
     app.loaded(2);
-    assert_eq!(app.library.fault(), None);
+    assert_eq!(app.library.decoder_fault(), None);
 }
 
 #[test]
@@ -617,7 +625,7 @@ fn a_file_that_is_no_photo_has_a_problem_of_its_own() {
     };
     assert_eq!(app.photo(ids[1]).problem, Some(why));
     assert_eq!(app.photo(ids[0]).problem, None);
-    assert_eq!(app.library.fault(), None);
+    assert_eq!(app.library.decoder_fault(), None);
 }
 
 // Real photos

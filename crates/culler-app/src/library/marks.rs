@@ -35,7 +35,7 @@ impl Library {
             }
         }
         self.undo.push(edit);
-        self.ratings.load_more();
+        self.finish_marks();
     }
 
     /// Takes back the last `mark`, on every photo it changed.
@@ -49,8 +49,8 @@ impl Library {
             let Some(&index) = self.index.get(&photo) else {
                 continue;
             };
-            // Where it is not known what was there before, nothing has been
-            // saved yet either.
+            // Where it is not known what was there before, the change can only
+            // be taken back if it has not been saved yet.
             let unknown_rating = rating.as_ref().is_some_and(|s| s.before.is_none());
             let unknown_label = label.as_ref().is_some_and(|s| s.before.is_none());
             if unknown_rating || unknown_label {
@@ -63,7 +63,7 @@ impl Library {
             };
             self.write(photo, index, &before);
         }
-        self.ratings.load_more();
+        self.finish_marks();
     }
 
     pub fn redo(&mut self) {
@@ -76,7 +76,7 @@ impl Library {
                 self.write(item.photo, index, &after);
             }
         }
-        self.ratings.load_more();
+        self.finish_marks();
     }
 
     fn write(&mut self, id: PhotoId, index: usize, change: &Change) {
@@ -89,8 +89,14 @@ impl Library {
         if is_held && self.states[&id].read.is_none() {
             self.request(id, index, Task::Metadata, true);
         }
-        self.apply_sidecar_news();
         self.refresh(id);
+    }
+
+    /// To be called once after any number of `write`.
+    fn finish_marks(&mut self) {
+        self.apply_sidecar_news();
+        self.update_history();
+        self.ratings.load_more();
     }
 }
 
