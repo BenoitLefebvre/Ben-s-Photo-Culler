@@ -52,6 +52,10 @@ int shim_decode(shim_raw *raw, int half, uint32_t *width, uint32_t *height,
                 uint32_t *channels);
 int shim_decode_copy(shim_raw *raw, uint16_t *dst, size_t row_bytes);
 
+// Writes the sizes and field offsets of the structs above, in the order that the
+// test in src/raw.rs lists them, and returns how many there are.
+size_t shim_layout(size_t *out);
+
 // Static text describing an error code.
 const char *shim_error_text(int code);
 

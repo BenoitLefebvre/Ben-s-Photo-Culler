@@ -2,7 +2,6 @@
 
 #include <libraw.h>
 
-#include <atomic>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -10,17 +9,9 @@
 static_assert(SHIM_MAX_THUMBS == LIBRAW_THUMBNAIL_MAXCOUNT, "thumbnail list size changed");
 
 struct shim_raw {
-  LibRaw lib;
+  // Without the flag, LibRaw prints the path of every damaged file.
+  LibRaw lib{LIBRAW_OPTIONS_NO_DATAERR_CALLBACK};
   bool unpacked = false;
-  // LibRaw carries on past damaged or missing sensor data and reports success;
-  // this callback is the only sign. It may come from several threads at once.
-  std::atomic<bool> damaged{false};
-
-  shim_raw() {
-    lib.set_dataerror_handler(
-        [](void *self, const char *, INT64) { static_cast<shim_raw *>(self)->damaged = true; },
-        this);
-  }
 };
 
 namespace {
@@ -112,9 +103,12 @@ int shim_decode(shim_raw *raw, int half, uint32_t *width, uint32_t *height,
     params.half_size = half;
 
     if (!raw->unpacked) {
+      // LibRaw fills damaged or missing sensor data with garbage and still
+      // reports success; its error count is the only sign.
+      const int errors_before = raw->lib.error_count();
       if (int err = raw->lib.unpack())
         return err;
-      if (raw->damaged)
+      if (raw->lib.error_count() != errors_before)
         return static_cast<int>(LIBRAW_DATA_ERROR);
       raw->unpacked = true;
     }
@@ -137,4 +131,35 @@ int shim_decode_copy(shim_raw *raw, uint16_t *dst, size_t row_bytes) {
   });
 }
 
-const char *shim_error_text(int code) { return LibRaw::strerror(code); }
+const char *shim_error_text(int code) {
+  const char *text = nullptr;
+  guarded([&] {
+    text = LibRaw::strerror(code);
+    return 0;
+  });
+  return text ? text : "unknown LibRaw error";
+}
+
+size_t shim_layout(size_t *out) {
+  const size_t values[] = {
+      sizeof(shim_thumb),
+      offsetof(shim_thumb, height),
+      offsetof(shim_thumb, is_jpeg),
+      sizeof(shim_info),
+      offsetof(shim_info, height),
+      offsetof(shim_info, flip),
+      offsetof(shim_info, thumb_count),
+      offsetof(shim_info, thumbs),
+      offsetof(shim_info, make),
+      offsetof(shim_info, model),
+      offsetof(shim_info, lens),
+      offsetof(shim_info, iso),
+      offsetof(shim_info, shutter),
+      offsetof(shim_info, aperture),
+      offsetof(shim_info, focal),
+      offsetof(shim_info, captured_unix),
+      offsetof(shim_info, as_shot_mul),
+  };
+  memcpy(out, values, sizeof(values));
+  return sizeof(values) / sizeof(values[0]);
+}

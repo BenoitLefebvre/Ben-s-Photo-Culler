@@ -100,6 +100,21 @@ fn unlisted_thumb_is_no_preview() {
     assert!(matches!(raw.thumb(999), Err(ImageError::NoPreview)));
 }
 
+#[test]
+#[ignore = "needs CULLER_SAMPLES"]
+fn thumbs_can_be_read_after_decoding() {
+    let _turn = take_turn();
+    for extension in ["cr3", "raf"] {
+        let mut raw = RawFile::open(&samples(extension)[0]).unwrap();
+        let indexes: Vec<i32> = raw.info().thumbs.iter().map(|t| t.index).collect();
+        let before: Vec<_> = indexes.iter().map(|&i| raw.thumb(i).unwrap()).collect();
+        let decoded = raw.decode(true).unwrap();
+        let after: Vec<_> = indexes.iter().map(|&i| raw.thumb(i).unwrap()).collect();
+        assert!(before == after, "{extension}");
+        assert!(raw.decode(true).unwrap() == decoded, "{extension}");
+    }
+}
+
 /// As when a photo is still being copied into the folder.
 #[test]
 #[ignore = "needs CULLER_SAMPLES"]
@@ -112,7 +127,10 @@ fn cut_short_files_are_errors_not_garbage() {
         let path = dir.path().join("cut").with_extension(extension);
         std::fs::write(&path, bytes).unwrap();
         let mut raw = RawFile::open(&path).unwrap();
-        assert!(raw.decode(true).is_err(), "{extension}");
+        for attempt in 0..2 {
+            let result = raw.decode(true);
+            assert!(result.is_err(), "{extension}, attempt {attempt}");
+        }
     }
 }
 
