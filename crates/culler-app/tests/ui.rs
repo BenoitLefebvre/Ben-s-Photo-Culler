@@ -14,8 +14,8 @@ use culler_core::{RatingFilter, SortKey};
 use eframe::App as _;
 use eframe::egui::accesskit::Role;
 use eframe::egui::{
-    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand, TextureId, TouchPhase,
-    pos2, vec2,
+    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand, PointerButton,
+    TextureId, TouchPhase, Vec2, pos2, vec2,
 };
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
@@ -720,7 +720,7 @@ fn every_lost_rating_can_be_read_in_a_small_window() {
     window.until("the photos", |app| app.selection.visible().len() == 5);
     window.harness.run();
     assert!(
-        (5..30).contains(&lost_lines(&window)),
+        (4..30).contains(&lost_lines(&window)),
         "{}",
         lost_lines(&window)
     );
@@ -817,4 +817,142 @@ fn each_problem_is_dismissed_on_its_own() {
         assert_eq!(left.contains(NOTE), gone != NOTE, "{button}");
         assert_eq!(left.contains(ERROR), gone != ERROR, "{button}");
     }
+}
+
+/// A window with problems, of a size, and what is behind it.
+struct Problems {
+    window: Window,
+    fixture: Fixture,
+    note: String,
+}
+
+impl Problems {
+    /// `errors` lost ratings of this run and `lines` of the last one.
+    fn new(size: Vec2, errors: usize, lines: usize) -> Self {
+        let fixture = five();
+        let note = (0..lines).map(|n| format!("/shoot/{n:04}.cr3: 3 stars. The drive is full."));
+        let note = note.collect::<Vec<_>>().join("\n");
+        fs::write(fixture.config.path().join("unsaved.txt"), &note).unwrap();
+        let mut window = Window::new(listed_only(&fixture), size, 1.0);
+        window.app().open(fixture.folder.path().to_owned());
+        window.until("the photos", |app| app.library.progress() == (5, 5));
+        window.press(Key::ArrowRight);
+        for _ in 1..errors {
+            window.press_with(Modifiers::SHIFT, Key::ArrowRight);
+        }
+        let folder = fixture.folder.path();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+        window.press(Key::Num3);
+        window.until("the errors", |app| app.library.errors().len() == errors);
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        window.harness.run();
+        Self {
+            window,
+            fixture,
+            note,
+        }
+    }
+
+    /// Shows the message about undo as well.
+    fn undo(&mut self) {
+        self.window.press(Key::Num4);
+        self.window.press_with(CMD, Key::Z);
+        self.window.harness.run();
+        assert!(self.window.app().library.notice().is_some());
+    }
+
+    /// Clicks twice at the same place, first on `button`. In between, `frames`
+    /// are drawn after the one with the click.
+    fn click_twice(&mut self, button: &str, frames: usize) {
+        let harness = &mut self.window.harness;
+        let pos = harness.get_by_label(button).rect().center();
+        harness.hover_at(pos);
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                harness.event(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            harness.step();
+            for _ in 0..frames {
+                harness.step();
+            }
+        }
+        harness.run();
+    }
+
+    /// Whether the list of the last run is still in its file at the end.
+    fn has_note(mut self) -> bool {
+        self.window.app().on_exit();
+        let file = self.fixture.config.path().join("unsaved.txt");
+        let text = fs::read_to_string(file).unwrap_or_default();
+        text.starts_with(&self.note)
+    }
+}
+
+const SIZES: [Vec2; 2] = [vec2(900.0, 600.0), vec2(1200.0, 800.0)];
+
+#[test]
+fn a_second_click_does_not_delete_the_list_of_the_last_run() {
+    let mut deleted = Vec::new();
+    for size in SIZES {
+        for (errors, lines) in [(1, 40), (2, 40), (3, 40), (5, 40), (1, 4), (1, 5)] {
+            for button in ["Dismiss", "Close this message"] {
+                for frames in [0, 1, 5] {
+                    let mut problems = Problems::new(size, errors, lines);
+                    if button != "Dismiss" {
+                        problems.undo();
+                    }
+                    problems.click_twice(button, frames);
+                    let library = &problems.window.app().library;
+                    match button {
+                        "Dismiss" => assert!(library.errors().is_empty()),
+                        _ => assert_eq!(library.notice(), None),
+                    }
+                    if !problems.has_note() {
+                        deleted.push((button, size.x, errors, lines, frames));
+                    }
+                }
+            }
+        }
+    }
+    assert!(deleted.is_empty(), "deleted: {deleted:#?}");
+}
+
+#[test]
+fn a_double_click_on_delete_does_not_clear_the_errors() {
+    let mut cleared = Vec::new();
+    for size in SIZES {
+        for lines in [1, 2, 3, 40] {
+            for errors in [1, 2, 3, 5] {
+                let mut problems = Problems::new(size, errors, lines);
+                // Time stands still, so this is a double-click.
+                let harness = &mut problems.window.harness;
+                let now = harness.ctx.input(|input| input.time);
+                harness.input_mut().time = Some(now);
+                problems.click_twice("Delete this list", 5);
+                if problems.window.app().library.errors().is_empty() {
+                    cleared.push((size.x, errors, lines));
+                }
+                assert!(!problems.has_note());
+            }
+        }
+    }
+    assert!(cleared.is_empty(), "cleared: {cleared:?}");
+}
+
+#[test]
+fn a_long_line_is_shown_whole_under_the_pointer() {
+    let mut problems = Problems::new(SIZES[0], 5, 40);
+    let line = problems.window.app().library.errors()[0].clone();
+    let harness = &mut problems.window.harness;
+    let row = harness.get_by_label(&line).rect();
+    harness.hover_at(row.left_center() + vec2(20.0, 0.0));
+    harness.run();
+    std::thread::sleep(Duration::from_millis(10));
+    harness.run();
+    assert_eq!(harness.query_all_by_label(&line).count(), 2);
 }

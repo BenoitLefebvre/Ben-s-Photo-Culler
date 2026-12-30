@@ -105,15 +105,14 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     if lines.is_empty() && notice.is_none() && errors.is_empty() && note.is_none() {
         return;
     }
-    let rows = match (errors, note) {
-        ([_, ..], Some(_)) => 3,
-        _ => 5,
-    };
+    // The note keeps its height, so that it stays in place when the errors go.
+    let error_rows = if note.is_some() { 3 } else { 5 };
+    let note_rows = 3;
     // Each goes away on its own: they have nothing to do with each other.
     let mut closes_notice = false;
     let mut closes_errors = false;
     let mut closes_note = false;
-    Panel::bottom("problems").frame(frame).show(ui, |ui| {
+    let panel = Panel::bottom("problems").frame(frame).show(ui, |ui| {
         ui.horizontal_top(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(16.0, 18.0), egui::Sense::hover());
             marks::warning(ui.painter(), rect.center(), 6.5, theme::TEXT);
@@ -125,15 +124,17 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
                     let text = |ui: &mut Ui| {
                         ui.add(Label::new(notice).wrap());
                     };
-                    beside(ui, text, |ui| closes_notice = close_button(ui).clicked());
+                    beside(ui, "notice", text, |ui| {
+                        closes_notice = is_clicked(&close_button(ui));
+                    });
                 }
                 if !errors.is_empty() {
-                    let text = |ui: &mut Ui| list(ui, "errors", errors, rows);
-                    beside(ui, text, |ui| {
-                        closes_errors = ui
+                    let text = |ui: &mut Ui| list(ui, "errors", errors, error_rows);
+                    beside(ui, "errors", text, |ui| {
+                        let button = ui
                             .button("Dismiss")
-                            .on_hover_text("Clear these messages. The ratings stay unsaved.")
-                            .clicked();
+                            .on_hover_text("Clear these messages. The ratings stay unsaved.");
+                        closes_errors = is_clicked(&button);
                         copy_button(ui, errors);
                     });
                 }
@@ -143,16 +144,16 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
                         let heading =
                             "Some ratings were not saved when the app was closed last time";
                         ui.add(Label::new(format!("{heading}{end}")).wrap());
-                        list(ui, "note", note, rows);
+                        list(ui, "note", note, note_rows);
                     };
-                    beside(ui, text, |ui| {
+                    beside(ui, "note", text, |ui| {
                         if note.is_empty() {
-                            closes_note = ui.button("Dismiss").clicked();
+                            closes_note = is_clicked(&ui.button("Dismiss"));
                         } else {
-                            closes_note = ui
+                            let button = ui
                                 .button("Delete this list")
-                                .on_hover_text("There is no other record of these ratings")
-                                .clicked();
+                                .on_hover_text("There is no other record of these ratings");
+                            closes_note = is_clicked(&button);
                             copy_button(ui, note);
                         }
                     });
@@ -160,6 +161,7 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
             });
         });
     });
+    keep_at_bottom(ui, panel.response.rect.height());
     if closes_notice {
         app.library.dismiss_notice();
     }
@@ -171,16 +173,38 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     }
 }
 
-/// Shows `text`, with its `buttons` in a column on the right.
-fn beside(ui: &mut Ui, text: impl FnOnce(&mut Ui), buttons: impl FnOnce(&mut Ui)) {
+/// The panel is drawn with the height it had before. When that changes, its
+/// content would be out of place for one frame, with another button under the
+/// pointer. So that frame is laid out again.
+fn keep_at_bottom(ui: &Ui, height: f32) {
+    let id = Id::unique("height of the problems");
+    let before: f32 =
+        ui.data_mut(|data| std::mem::replace(data.get_temp_mut_or_default(id), height));
+    if (before - height).abs() > 0.5 {
+        ui.request_discard("the problems have another height");
+    }
+}
+
+/// Shows `text`, with its `buttons` in a column on the right. Without its own
+/// `name`, the next block would get the ids of one that goes away, and with them
+/// a click that has begun there.
+fn beside(ui: &mut Ui, name: &str, text: impl FnOnce(&mut Ui), buttons: impl FnOnce(&mut Ui)) {
     const BUTTONS: f32 = 116.0;
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width(ui.available_width() - BUTTONS);
-            text(ui);
+    ui.push_id(name, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width() - BUTTONS);
+                text(ui);
+            });
+            ui.vertical(buttons);
         });
-        ui.vertical(buttons);
     });
+}
+
+/// Whether `button` was clicked, but not as the second click of a double-click:
+/// the first may have moved it under the pointer.
+fn is_clicked(button: &egui::Response) -> bool {
+    button.clicked() && !button.double_clicked() && !button.triple_clicked()
 }
 
 fn close_button(ui: &mut Ui) -> egui::Response {
@@ -223,7 +247,7 @@ fn list(ui: &mut Ui, name: &str, lines: &[String], rows: usize) {
         .auto_shrink([false, true])
         .show_rows(ui, row, lines.len(), |ui, rows| {
             for line in &lines[rows] {
-                ui.add(Label::new(line).extend());
+                ui.add(Label::new(line).extend()).on_hover_text(line);
             }
         });
 }
