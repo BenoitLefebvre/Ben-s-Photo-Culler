@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-30-photo-culler-design.md`
 
-**The three plans:** (1) this one. (2) Stage 2: full RAW development on the GPU, tuned to Lightroom exports. (3) Compare view, copy/move/Trash, "Open in", dragging photos to other apps and between folders, new folders, `.app` bundle with bundled libraries and an `.icns` made from the user's `icon.svg`. Until plan 2, edited photos show stage 1 only.
+**The three plans:** (1) this one. (2) Stage 2: full RAW development on the GPU, tuned to Lightroom exports. (3) Compare view, copy/move/Trash, "Open in", dragging photos to other apps and between folders, new folders, batch rename, `.app` bundle with bundled libraries and an `.icns` made from the user's `icon.svg`. Until plan 2, edited photos show stage 1 only.
 
 ## Global Constraints
 
@@ -287,6 +287,33 @@ Interfaces: `XmpData` gains `keywords: Vec<String>` (`dc:subject`) and `copyrigh
 - [ ] **Step 1:** Write failing tests: details for a photo with no EXIF shows file facts and no empty rows; shutter `0.004` prints `1/250 s` and `2.0` prints `2 s`; a multi-selection shows its count and total size; Space enters the loupe and Esc returns to the same photo; next stops at the last photo; `Z` toggles fit and the default zoom; a click zooms with the clicked point staying under the pointer, and a second click returns to fit; a drag pans and does not toggle; scrolling zooms around the pointer between fit and 800 percent; each default zoom choice works and is remembered; `F` enters full screen, hides panels and bars, and rating keys still work there; Esc returns to where full screen was opened from; with "Open in full screen" on, Space goes there directly; `O` switches look and shows which one is active; zoom resets on photo change, and with "Keep zoom" on, zoom and relative position stay, also between portrait and landscape photos.
 - [ ] **Step 2:** Implement. Details follows the spec's Details section, with clickable stars and labels and selectable text. The loupe shows the best image already available, then `Large`, then `Full` when the zoom needs more pixels than `Large` has, with a loading mark and without a jump when it arrives; it prefetches one photo each way. Zoom, full screen and their options follow the spec's "Full-screen and compare". `Full` images wider than the GPU texture limit are drawn in tiles.
 - [ ] **Step 3:** Tests pass. Commit.
+
+### Task 11b: Burst stacks
+
+**Files:** `crates/culler-image/src/{lib,meta,protocol}.rs` (capture time gains its fraction of a second), a new `crates/culler-core/src/stack.rs`, `crates/culler-core/src/{photo,selection}.rs`, `crates/culler-app/src/{app,command,settings}.rs`, `src/ui/{grid,toolbar}.rs`; tests beside each.
+
+Requirements: the spec's "Burst stacks".
+
+- [ ] **Step 1:** Write failing tests: gaps of 0.4 s stack and 0.6 s do not; two cameras never share a stack; times without fractions do not stack; a rating key on a closed stack changes only the photo shown; "keep the selected, reject the rest" changes only that stack and is undone in one step; filter first, then stack; a photo that arrives or gets its time later joins without moving the focus to another photo; arrows, Shift+arrows, Cmd+A and auto-advance with closed and open stacks; a stack of 112.
+- [ ] **Step 2:** Implement, linear in the number of photos. **Step 3:** Render frames with closed and open stacks and look at them. Tests pass. Commit.
+
+### Task 11c: Focus point, warnings and histogram
+
+**Files:** `crates/culler-image/src/{lib,meta,protocol}.rs`, a new `focus.rs` there, `crates/culler-develop/src/geometry.rs`, `crates/culler-app/src/ui/{loupe,details,grid}.rs`, `src/{app,command}.rs`; tests beside each.
+
+Requirements: the spec's "Focus point" and "Highlight and shadow warnings". Canon stores areas relative to the image center (`AFInfo`), Fujifilm a pixel (`FocusPixel`); confirm both, with their axes and the image size they refer to, against ExifTool output on the sample files. Other makers show "not recorded" until verified on a real file.
+
+- [ ] **Step 1:** Write failing tests: both formats; a point through rotation and crop; a point outside the crop; damaged maker notes; warnings only for 0 and 255 in all channels; histogram totals.
+- [ ] **Step 2:** Implement; work on pixels happens on workers. **Step 3:** Render frames and compare the point with the sharp area on sample photos. Tests pass. Commit.
+
+### Task 11d: Search, copy names and progress
+
+**Files:** `crates/culler-core/src/view.rs`, `crates/culler-app/src/{app,command}.rs`, `src/ui/{toolbar,status}.rs`; tests beside each.
+
+Requirements: the spec's "Search by name", "Copy names" and "Progress".
+
+- [ ] **Step 1:** Write failing tests: part of a name, a pasted list with numbers not found, accents and case; keys typed in the field rate nothing; search with a filter; reviewed counts follow ratings and undo; `N` skips reviewed photos, respects the filter and says when none is left.
+- [ ] **Step 2:** Implement. Tests pass. Commit.
 
 ### Task 12: Real-shoot check
 
