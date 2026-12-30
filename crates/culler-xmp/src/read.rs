@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use quick_xml::XmlVersion;
 use quick_xml::escape::resolve_predefined_entity;
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesDecl, BytesStart, Event};
 use quick_xml::name::NamespaceResolver;
 use quick_xml::reader::NsReader;
 
@@ -64,9 +64,15 @@ struct Property<'a> {
 }
 
 pub fn parse(bytes: &[u8]) -> Result<XmpData, XmpError> {
+    parse_dated(bytes).map(|(data, _)| data)
+}
+
+/// Like `parse`, together with the `xmp:MetadataDate`.
+pub(crate) fn parse_dated(bytes: &[u8]) -> Result<(XmpData, Option<String>), XmpError> {
     let root = tree(decode(bytes)?)?;
     let mut data = XmpData::default();
     let mut develop = Develop::default();
+    let mut date = None;
 
     let descriptions = root
         .find(ns::RDF, "RDF")
@@ -78,7 +84,12 @@ pub fn parse(bytes: &[u8]) -> Result<XmpData, XmpError> {
         let value = property.value;
         match property.name.uri.as_deref() {
             Some(ns::XMP) if local == "Rating" => data.rating = value.and_then(rating),
+            Some(ns::XMP) if local == "MetadataDate" => {
+                date = value.map(|v| v.trim().to_owned());
+            }
             Some(ns::XMP) if local == "Label" => {
+                // As in element form, outer white space is only layout.
+                let value = value.map(str::trim);
                 data.label = value.and_then(label);
                 data.label_cleared = value == Some("");
             }
@@ -108,7 +119,7 @@ pub fn parse(bytes: &[u8]) -> Result<XmpData, XmpError> {
         .get("AlreadyApplied")
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
     data.develop = Some(develop).filter(|d| !applied && has_edits(d));
-    Ok(data)
+    Ok((data, date))
 }
 
 /// Whether the settings change the picture. A sidecar that only holds
@@ -277,6 +288,27 @@ pub(crate) fn malformed(detail: impl ToString) -> XmpError {
     XmpError::Malformed(detail.to_string())
 }
 
+pub(crate) fn unsupported(detail: impl ToString) -> XmpError {
+    XmpError::Unsupported(detail.to_string())
+}
+
+/// Refuses a document that declares an encoding other than the one `decode`
+/// assumes.
+fn check_encoding(declaration: &BytesDecl<'_>) -> Result<(), XmpError> {
+    let Some(encoding) = declaration.encoding() else {
+        return Ok(());
+    };
+    let encoding = encoding.map_err(malformed)?;
+    if ["UTF-8", "US-ASCII"]
+        .iter()
+        .any(|known| encoding.eq_ignore_ascii_case(known))
+    {
+        Ok(())
+    } else {
+        Err(XmpError::Encoding)
+    }
+}
+
 /// Reads the whole document, resolving every name to its namespace URI.
 fn tree(text: &str) -> Result<Element, XmpError> {
     let mut reader = NsReader::from_str(text);
@@ -288,6 +320,10 @@ fn tree(text: &str) -> Result<Element, XmpError> {
             return Err(malformed("content outside the root element"));
         }
         let closed = match event {
+            Event::Decl(declaration) => {
+                check_encoding(&declaration)?;
+                None
+            }
             Event::Start(start) => {
                 if open.len() == MAX_DEPTH {
                     return Err(malformed("elements nested too deeply"));
@@ -361,6 +397,11 @@ fn element(resolver: &NamespaceResolver, start: &BytesStart<'_>) -> Result<Eleme
     for attribute in start.attributes() {
         let attribute = attribute.map_err(malformed)?;
         if attribute.key.as_namespace_binding().is_some() {
+            // The resolver compares namespaces as they are written, so it
+            // would take this one for another namespace than it is.
+            if attribute.value.contains('&') {
+                return Err(unsupported("a namespace is written with a reference"));
+            }
             continue;
         }
         let (namespace, local) = resolver.resolve_attribute(attribute.key);

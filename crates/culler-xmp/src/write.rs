@@ -8,7 +8,7 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{NamespaceResolver, PrefixDeclaration, ResolveResult};
 use quick_xml::reader::NsReader;
 
-use crate::read::{decode, malformed};
+use crate::read::{decode, malformed, parse_dated, unsupported};
 use crate::{Label, Rating, XmpError, ns, parse};
 
 /// What to change in a sidecar. `None` leaves the property alone.
@@ -30,6 +30,9 @@ pub fn apply(
     now_iso: &str,
     extension: &str,
 ) -> Result<Vec<u8>, XmpError> {
+    if now_iso.is_empty() {
+        return Err(unsupported("the date of the change is empty"));
+    }
     let created;
     let bytes = match existing {
         Some(bytes) => bytes,
@@ -61,8 +64,8 @@ pub fn apply(
     let mut result = mark.to_vec();
     result.extend(splice(text, find_edits(text, targets)?).into_bytes());
 
-    if parse(&result)? != expected {
-        return Err(malformed("the new values do not read back as requested"));
+    if parse_dated(&result)? != (expected, Some(now_iso.to_owned())) {
+        return Err(unsupported("the new values do not read back as requested"));
     }
     Ok(result)
 }
@@ -393,7 +396,7 @@ fn has_attributes(start: &BytesStart<'_>) -> Result<bool, XmpError> {
 }
 
 fn not_simple(target: &Target) -> XmpError {
-    malformed(format!("xmp:{} is not a simple value", target.local))
+    unsupported(format!("xmp:{} is not a simple value", target.local))
 }
 
 fn new_packet(extension: &str) -> Result<String, XmpError> {
@@ -447,7 +450,7 @@ fn escape(value: &str) -> Result<String, XmpError> {
             '\n' => escaped += "&#10;",
             '\r' => escaped += "&#13;",
             '\0'..' ' | '\u{fffe}' | '\u{ffff}' => {
-                return Err(malformed("a new value has a character XML cannot hold"));
+                return Err(unsupported("a new value has a character XML cannot hold"));
             }
             _ => escaped.push(character),
         }

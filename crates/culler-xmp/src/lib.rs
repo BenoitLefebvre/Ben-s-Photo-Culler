@@ -76,8 +76,11 @@ pub struct XmpData {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XmpError {
     Malformed(String),
-    /// Not UTF-8.
+    /// Not UTF-8, or declared to be something else.
     Encoding,
+    /// The file is sound, but it stores something in a way that cannot be
+    /// handled, or a requested value cannot be stored.
+    Unsupported(String),
 }
 
 impl fmt::Display for XmpError {
@@ -85,6 +88,7 @@ impl fmt::Display for XmpError {
         match self {
             Self::Malformed(detail) => write!(f, "malformed XMP: {detail}"),
             Self::Encoding => f.write_str("XMP is not encoded as UTF-8"),
+            Self::Unsupported(detail) => write!(f, "unsupported XMP: {detail}"),
         }
     }
 }

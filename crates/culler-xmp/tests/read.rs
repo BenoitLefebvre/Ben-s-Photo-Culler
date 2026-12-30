@@ -381,3 +381,68 @@ fn decodes_entities_in_attribute_values() {
     let data = read(r#"xmp:Label="Tom &amp; &quot;J&#x41;&#66;&quot;""#, "");
     assert_eq!(data.label, Some(Label::Other("Tom & \"JAB\"".into())));
 }
+
+#[test]
+fn refuses_another_declared_encoding() {
+    let declared = |declaration: &str| {
+        let text = declaration.to_owned() + &sidecar(r#"xmp:Rating="2""#, "");
+        parse(text.as_bytes()).map(|data| data.rating)
+    };
+    for name in ["ISO-8859-1", "windows-1252", "UTF-16", "latin1", ""] {
+        let result = declared(&format!(r#"<?xml version="1.0" encoding="{name}"?>"#));
+        assert_eq!(result, Err(XmpError::Encoding), "{name}");
+    }
+    for declaration in [
+        r#"<?xml version="1.0"?>"#,
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        "<?xml version='1.0' encoding='utf-8' standalone='yes'?>\n",
+        r#"<?xml version="1.0" encoding="us-ascii"?>"#,
+        "\u{feff}<?xml version=\"1.0\" encoding=\"Us-Ascii\"?>",
+    ] {
+        assert_eq!(
+            declared(declaration),
+            Ok(Some(Rating::Stars(2))),
+            "{declaration}"
+        );
+    }
+}
+
+/// The parser compares namespaces unresolved, so it would miss these.
+#[test]
+fn refuses_references_in_namespace_declarations() {
+    for declaration in [
+        r#"xmlns:q="http://ns.adobe.com/xap/1.0&#x2f;""#,
+        r#"xmlns:q="http://example.com/?a&amp;b""#,
+        r#"xmlns="a&amp;b""#,
+    ] {
+        for text in [
+            sidecar(declaration, ""),
+            sidecar("", &format!("<a><b {declaration}/></a>")),
+        ] {
+            let result = parse(text.as_bytes());
+            assert!(
+                matches!(result, Err(XmpError::Unsupported(_))),
+                "{result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ignores_spaces_around_a_label_in_both_forms() {
+    for (text, expected) in [
+        (" Red ", (Some(Label::Red), false)),
+        (
+            "\tMy label\n",
+            (Some(Label::Other("My label".to_owned())), false),
+        ),
+        ("  ", (None, true)),
+    ] {
+        for data in [
+            read(&format!("xmp:Label=\"{text}\""), ""),
+            read("", &format!("<xmp:Label>{text}</xmp:Label>")),
+        ] {
+            assert_eq!((data.label, data.label_cleared), expected);
+        }
+    }
+}

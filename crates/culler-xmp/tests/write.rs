@@ -70,6 +70,15 @@ fn check_refused(existing: &str, change: &Change) {
     assert!(matches!(result, Err(XmpError::Malformed(_))), "{result:?}");
 }
 
+#[track_caller]
+fn check_unsupported(existing: &str, change: &Change) {
+    let result = apply(Some(existing.as_bytes()), change, NOW, "CR3");
+    assert!(
+        matches!(result, Err(XmpError::Unsupported(_))),
+        "{result:?}"
+    );
+}
+
 /// `text` without the allowed properties: attributes go with the white space
 /// before them, elements lose their content. Plain text search, so that it
 /// shares nothing with the code under test.
@@ -501,7 +510,7 @@ fn refuses_a_rating_that_is_not_a_simple_value() {
         "<xmp:Rating>3<rdf:value/></xmp:Rating>",
     ] {
         let body = format!("<rdf:Description>{rating}</rdf:Description>");
-        check_refused(&packet(&body), &five());
+        check_unsupported(&packet(&body), &five());
         // It is no obstacle to a change that does not touch it.
         applied(&packet(&body), &set_label(None));
     }
@@ -513,10 +522,94 @@ fn refuses_values_that_would_not_read_back() {
         rate(Rating::Stars(6)),
         set_label(Some(Label::Other(String::new()))),
         set_label(Some(Label::Other("Red".to_owned()))),
+        set_label(Some(Label::Other(" spaces ".to_owned()))),
         set_label(Some(Label::Other("bell\u{7}".to_owned()))),
     ] {
-        check_refused(ATTRIBUTES, &change);
+        check_unsupported(ATTRIBUTES, &change);
     }
+}
+
+#[test]
+fn refuses_a_label_with_outer_spaces_in_both_forms() {
+    let change = set_label(Some(Label::Other("late ".to_owned())));
+    for body in [
+        r#"<rdf:Description xmp:Label="a"/>"#,
+        "<rdf:Description><xmp:Label>a</xmp:Label></rdf:Description>",
+    ] {
+        check_unsupported(&packet(body), &change);
+    }
+}
+
+/// Resolved, the reference makes `q` a second prefix of the XMP namespace.
+/// Its rating would be missed and a second one added.
+#[test]
+fn refuses_references_in_namespace_declarations() {
+    let body = r#"<rdf:Description xmlns:q="http://ns.adobe.com/xap/1.0&#x2f;" q:Rating="1"/>"#;
+    check_unsupported(&packet(body), &five());
+}
+
+#[test]
+fn refuses_another_declared_encoding() {
+    let text = format!(r#"<?xml version="1.0" encoding="Latin1"?>{}"#, packet(""));
+    assert_eq!(
+        apply(Some(text.as_bytes()), &five(), NOW, "CR3"),
+        Err(XmpError::Encoding)
+    );
+}
+
+#[test]
+fn refuses_a_date_that_would_not_read_back() {
+    for now in ["", " ", " 2027"] {
+        for existing in [None, Some(ATTRIBUTES.as_bytes()), Some(ELEMENTS.as_bytes())] {
+            let result = apply(existing, &five(), now, "CR3");
+            assert!(
+                matches!(result, Err(XmpError::Unsupported(_))),
+                "{result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn follows_a_prefix_rebound_on_the_description() {
+    const OTHER: &str = "http://example.com/other/";
+    // Away from XMP: the rating there is not ours, and `xmp` is taken.
+    let foreign = format!(r#"<rdf:Description xmlns:xmp="{OTHER}" xmp:Rating="1""#);
+    check(
+        &format!("{foreign}/>"),
+        &five(),
+        &format!(
+            r#"{foreign} xmlns:xmp1="http://ns.adobe.com/xap/1.0/" xmp1:Rating="5" xmp1:MetadataDate="{NOW}"/>"#
+        ),
+    );
+    // Back to XMP, from a root that binds it to something else.
+    let body = |rating: &str, date: &str| {
+        packet(&format!(
+            r#"<rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="{rating}"{date}/>"#
+        ))
+        .replacen("http://ns.adobe.com/xap/1.0/", OTHER, 1)
+    };
+    assert_eq!(
+        applied(&body("1", ""), &five()),
+        body("5", &format!(r#" xmp:MetadataDate="{NOW}""#))
+    );
+}
+
+#[test]
+fn follows_a_prefix_rebound_on_a_value_element() {
+    let foreign =
+        r#"><xmp:Rating xmlns:xmp="http://example.com/other/">1</xmp:Rating></rdf:Description>"#;
+    check(
+        &format!("<rdf:Description{foreign}"),
+        &five(),
+        &format!(r#"<rdf:Description xmp:Rating="5" xmp:MetadataDate="{NOW}"{foreign}"#),
+    );
+    let body = |rating: &str, date: &str| {
+        format!(
+            r#"<rdf:Description xmlns:q="http://example.com/other/" q:Rating="2" xmp:MetadataDate="{date}"><q:Rating xmlns:q="http://ns.adobe.com/xap/1.0/">{rating}</q:Rating></rdf:Description>"#
+        )
+    };
+    check(&body("1", "old"), &five(), &body("5", NOW));
 }
 
 #[test]
