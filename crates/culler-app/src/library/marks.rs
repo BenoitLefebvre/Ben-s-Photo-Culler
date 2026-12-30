@@ -1,5 +1,7 @@
 //! Ratings and labels given by the user, and taking them back.
 
+use std::path::Path;
+
 use culler_core::{Edit, Item, PhotoId, Step};
 use culler_xmp::Change;
 
@@ -11,6 +13,7 @@ impl Library {
     /// Rates or labels photos. This shows at once and is saved in the
     /// background.
     pub fn mark(&mut self, ids: &[PhotoId], change: Change) {
+        self.notice = None;
         let mut edit = Edit::default();
         for &id in ids {
             let Some(&index) = self.index.get(&id) else {
@@ -38,8 +41,10 @@ impl Library {
         self.finish_marks();
     }
 
-    /// Takes back the last `mark`, on every photo it changed.
+    /// Takes back the last `mark`, on every photo it changed. If that is not
+    /// possible for some, `notice` says so.
     pub fn undo(&mut self) {
+        let mut kept = Kept::default();
         for Item {
             photo,
             rating,
@@ -55,7 +60,8 @@ impl Library {
             let unknown_label = label.as_ref().is_some_and(|s| s.before.is_none());
             if unknown_rating || unknown_label {
                 let primary = &self.photos[index].primary;
-                self.ratings.cancel(primary, unknown_rating, unknown_label);
+                let keeps = self.ratings.cancel(primary, unknown_rating, unknown_label);
+                kept.add(primary, keeps);
             }
             let before = Change {
                 rating: rating.and_then(|step| step.before),
@@ -63,10 +69,12 @@ impl Library {
             };
             self.write(photo, index, &before);
         }
+        self.notice = kept.notice();
         self.finish_marks();
     }
 
     pub fn redo(&mut self) {
+        self.notice = None;
         for item in self.undo.redo().unwrap_or_default().items {
             if let Some(&index) = self.index.get(&item.photo) {
                 let after = Change {
@@ -97,6 +105,47 @@ impl Library {
         self.apply_sidecar_news();
         self.update_history();
         self.ratings.load_more();
+    }
+}
+
+/// The photos of which undo had to leave the rating or label.
+#[derive(Default)]
+struct Kept {
+    count: usize,
+    /// The name of one of them.
+    name: String,
+    has_rating: bool,
+    has_label: bool,
+}
+
+impl Kept {
+    fn add(&mut self, primary: &Path, (rating, label): (bool, bool)) {
+        if rating || label {
+            self.count += 1;
+            self.has_rating |= rating;
+            self.has_label |= label;
+            let name = primary.file_name().unwrap_or_default();
+            self.name = name.to_string_lossy().into_owned();
+        }
+    }
+
+    fn notice(&self) -> Option<String> {
+        let s = if self.count == 1 { "" } else { "s" };
+        let what = match (self.has_rating, self.has_label) {
+            (true, true) => format!("rating{s} or label{s}"),
+            (_, true) => format!("label{s}"),
+            _ => format!("rating{s}"),
+        };
+        match self.count {
+            0 => None,
+            1 => Some(format!(
+                "The earlier {what} of “{}” is not known, so the new one was kept.",
+                self.name
+            )),
+            count => Some(format!(
+                "The earlier {what} of {count} photos are not known, so the new ones were kept."
+            )),
+        }
     }
 }
 

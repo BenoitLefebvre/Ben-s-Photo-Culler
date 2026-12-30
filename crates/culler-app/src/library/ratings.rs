@@ -318,20 +318,24 @@ impl Ratings {
         }
     }
 
-    /// Takes back changes of which it is not known what was there before. That
-    /// is possible only while they are held.
-    pub fn cancel(&mut self, primary: &Path, rating: bool, label: bool) {
+    /// Takes back changes of the rating, the label or both, of which it is not
+    /// known what was there before. That is possible only while they are held.
+    /// Returns which had to stay.
+    pub fn cancel(&mut self, primary: &Path, rating: bool, label: bool) -> (bool, bool) {
         let Some(track) = self.by_photo.get_mut(primary) else {
-            return;
+            return (false, false);
         };
-        if rating && track.rating_before == Source::Sidecar {
+        let keeps_rating = rating && track.rating_before != Source::Sidecar;
+        let keeps_label = label && track.label_before != Source::Sidecar;
+        if rating && !keeps_rating {
             track.held.rating = None;
         }
-        if label && track.label_before == Source::Sidecar {
+        if label && !keeps_label {
             track.held.label = None;
         }
         track.update_shown();
         self.tidy(primary);
+        (keeps_rating, keeps_label)
     }
 
     /// Hands the held changes to the store, if it is known what they replace.
@@ -461,7 +465,7 @@ impl Ratings {
                 message, on_disk, ..
             } if !is_answer => {
                 if !is_moot {
-                    self.news.errors.push(message.clone());
+                    self.news.errors.push(error_line(&primary, &message));
                     let mut change = track.sent.clone();
                     if let Some(on_disk) = &on_disk {
                         remove_settled(&mut change, on_disk);
@@ -508,7 +512,7 @@ impl Ratings {
                         self.news.refused.push(primary.clone());
                         let error = format!("The change was not saved. {message}");
                         lose(&mut self.lost, &primary, &change, &error);
-                        self.news.errors.push(error);
+                        self.news.errors.push(error_line(&primary, &error));
                     }
                     Retry::Scheduled(_) | Retry::Used => {}
                 }
@@ -566,6 +570,12 @@ impl Ratings {
     pub fn store(&mut self) -> &mut SidecarStore {
         &mut self.store
     }
+}
+
+/// `message` names only the sidecar, which may be in any folder, also one that
+/// is no longer open.
+fn error_line(primary: &Path, message: &str) -> String {
+    format!("{}: {message}", primary.display())
 }
 
 fn lose(

@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use culler_core::Filter;
 use eframe::egui::{
-    self, Align, Frame, Id, Label, Layout, Modal, Panel, RichText, Slider, Ui, vec2,
+    self, Align, Frame, Id, Label, Layout, Modal, Panel, RichText, ScrollArea, Slider, Stroke,
+    TextStyle, Ui, vec2,
 };
 
 use super::marks;
@@ -94,51 +95,161 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     if !(app.library.photos().is_empty() && app.tiles.is_empty()) {
         lines.extend(app.library.folder_fault().map(with_hint));
     }
-    lines.extend(app.library.decoder_fault().map(str::to_owned));
+    // `problem` is about the decoder too, and then the cause of this.
+    if app.problem.is_none() {
+        lines.extend(app.library.decoder_fault().map(str::to_owned));
+    }
+    let notice = app.library.notice();
     let errors = app.library.errors();
-    let has_errors = !errors.is_empty();
-    const SHOWN: usize = 3;
-    lines.extend(errors.iter().take(SHOWN).cloned());
-    if errors.len() > SHOWN {
-        lines.push(format!("And {} more.", count(errors.len() - SHOWN)));
-    }
-    let lost = app.unsaved.lines();
-    if let Some(lost) = lost {
-        let ending = if lost.is_empty() { "." } else { ":" };
-        lines.push(format!(
-            "Some ratings were not saved when the app was closed last time{ending}"
-        ));
-        lines.extend(lost.iter().take(SHOWN).cloned());
-        if lost.len() > SHOWN {
-            lines.push(format!("And {} more.", count(lost.len() - SHOWN)));
-        }
-    }
-    let can_dismiss = has_errors || lost.is_some();
-    if lines.is_empty() {
+    let note = app.unsaved.lines();
+    if lines.is_empty() && notice.is_none() && errors.is_empty() && note.is_none() {
         return;
     }
-    Panel::bottom("problems").frame(frame).show(ui, |ui| {
+    // The note keeps its height, so that it stays in place when the errors go.
+    let error_rows = if note.is_some() { 3 } else { 5 };
+    let note_rows = 3;
+    // Each goes away on its own: they have nothing to do with each other.
+    let mut closes_notice = false;
+    let mut closes_errors = false;
+    let mut closes_note = false;
+    let panel = Panel::bottom("problems").frame(frame).show(ui, |ui| {
         ui.horizontal_top(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(16.0, 18.0), egui::Sense::hover());
             marks::warning(ui.painter(), rect.center(), 6.5, theme::TEXT);
-            let button = if can_dismiss { 80.0 } else { 0.0 };
             ui.vertical(|ui| {
-                ui.set_width(ui.available_width() - button);
                 for line in lines {
                     ui.add(Label::new(line).wrap());
                 }
+                if let Some(notice) = notice {
+                    let text = |ui: &mut Ui| {
+                        ui.add(Label::new(notice).wrap());
+                    };
+                    beside(ui, "notice", text, |ui| {
+                        closes_notice = is_clicked(&close_button(ui));
+                    });
+                }
+                if !errors.is_empty() {
+                    let text = |ui: &mut Ui| list(ui, "errors", errors, error_rows);
+                    beside(ui, "errors", text, |ui| {
+                        let button = ui
+                            .button("Dismiss")
+                            .on_hover_text("Clear these messages. The ratings stay unsaved.");
+                        closes_errors = is_clicked(&button);
+                        copy_button(ui, errors);
+                    });
+                }
+                if let Some(note) = note {
+                    let text = |ui: &mut Ui| {
+                        let end = if note.is_empty() { "." } else { ":" };
+                        let heading =
+                            "Some ratings were not saved when the app was closed last time";
+                        ui.add(Label::new(format!("{heading}{end}")).wrap());
+                        list(ui, "note", note, note_rows);
+                    };
+                    beside(ui, "note", text, |ui| {
+                        if note.is_empty() {
+                            closes_note = is_clicked(&ui.button("Dismiss"));
+                        } else {
+                            let button = ui
+                                .button("Delete this list")
+                                .on_hover_text("There is no other record of these ratings");
+                            closes_note = is_clicked(&button);
+                            copy_button(ui, note);
+                        }
+                    });
+                }
             });
-            if can_dismiss
-                && ui
-                    .button("Dismiss")
-                    .on_hover_text("These ratings and labels were not saved")
-                    .clicked()
-            {
-                app.library.dismiss_errors();
-                app.unsaved.dismiss();
-            }
         });
     });
+    keep_at_bottom(ui, panel.response.rect.height());
+    if closes_notice {
+        app.library.dismiss_notice();
+    }
+    if closes_errors {
+        app.library.dismiss_errors();
+    }
+    if closes_note {
+        app.unsaved.dismiss();
+    }
+}
+
+/// The panel is drawn with the height it had before. When that changes, its
+/// content would be out of place for one frame, with another button under the
+/// pointer. So that frame is laid out again.
+fn keep_at_bottom(ui: &Ui, height: f32) {
+    let id = Id::unique("height of the problems");
+    let before: f32 =
+        ui.data_mut(|data| std::mem::replace(data.get_temp_mut_or_default(id), height));
+    if (before - height).abs() > 0.5 {
+        ui.request_discard("the problems have another height");
+    }
+}
+
+/// Shows `text`, with its `buttons` in a column on the right. Without its own
+/// `name`, the next block would get the ids of one that goes away, and with them
+/// a click that has begun there.
+fn beside(ui: &mut Ui, name: &str, text: impl FnOnce(&mut Ui), buttons: impl FnOnce(&mut Ui)) {
+    const BUTTONS: f32 = 116.0;
+    ui.push_id(name, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width() - BUTTONS);
+                text(ui);
+            });
+            ui.vertical(buttons);
+        });
+    });
+}
+
+/// Whether `button` was clicked, but not as the second click of a double-click:
+/// the first may have moved it under the pointer.
+fn is_clicked(button: &egui::Response) -> bool {
+    button.clicked() && !button.double_clicked() && !button.triple_clicked()
+}
+
+fn close_button(ui: &mut Ui) -> egui::Response {
+    let size = vec2(18.0, 18.0);
+    marks::button(
+        ui,
+        size,
+        "Close this message",
+        false,
+        |painter, center, color| {
+            marks::cross(painter, center, 6.0, Stroke::new(1.5, color));
+        },
+    )
+}
+
+fn copy_button(ui: &mut Ui, lines: &[String]) {
+    let button = ui.button("Copy list");
+    if button
+        .on_hover_text("Copy all lines of this list")
+        .clicked()
+    {
+        ui.copy_text(lines.join("\n"));
+    }
+}
+
+/// There can be thousands of lines. More than `rows` scroll, and do not wrap.
+fn list(ui: &mut Ui, name: &str, lines: &[String], rows: usize) {
+    if lines.len() <= rows {
+        for line in lines {
+            ui.add(Label::new(line).wrap());
+        }
+        return;
+    }
+    let row = ui.text_style_height(&TextStyle::Body);
+    let height = (row + ui.spacing().item_spacing.y) * rows as f32;
+    ScrollArea::both()
+        .id_salt(name)
+        .min_scrolled_height(height)
+        .max_height(height)
+        .auto_shrink([false, true])
+        .show_rows(ui, row, lines.len(), |ui, rows| {
+            for line in &lines[rows] {
+                ui.add(Label::new(line).extend()).on_hover_text(line);
+            }
+        });
 }
 
 pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {

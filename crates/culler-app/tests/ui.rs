@@ -11,8 +11,12 @@ use culler_app::app::{Mode, missing_decoder};
 use culler_app::library::Look;
 use culler_app::quit::Quit;
 use culler_core::{RatingFilter, SortKey};
+use eframe::App as _;
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Key, Modifiers, TextureId, pos2, vec2};
+use eframe::egui::{
+    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand, PointerButton,
+    TextureId, TouchPhase, Vec2, pos2, vec2,
+};
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
 use window::{CMD, Window};
@@ -256,6 +260,11 @@ fn a_missing_decoder_is_named() {
     window
         .harness
         .get_by_label_contains("“culler-decoder” is missing");
+    // The library finds out as well, but that is the same problem.
+    window.until("the fault", |app| app.library.decoder_fault().is_some());
+    window.harness.run();
+    let again = window.harness.query_by_label_contains("cannot start");
+    assert!(again.is_none());
 }
 
 #[test]
@@ -681,4 +690,327 @@ fn settings_that_cannot_be_saved_are_mentioned() {
         window.harness.step();
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// How many lines about lost ratings are laid out.
+fn lost_lines(window: &Window) -> usize {
+    window
+        .harness
+        .query_all_by_label_contains(": 3 stars")
+        .count()
+}
+
+fn copied(window: &Window) -> Option<String> {
+    let commands = &window.harness.output().platform_output.commands;
+    commands.iter().find_map(|command| match command {
+        OutputCommand::CopyText(text) => Some(text.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn every_lost_rating_can_be_read_in_a_small_window() {
+    let fixture = five();
+    let lines: Vec<_> = (0..6500)
+        .map(|n| format!("/shoot/{n:04}.cr3: 3 stars. The drive is full."))
+        .collect();
+    fs::write(fixture.config.path().join("unsaved.txt"), lines.join("\n")).unwrap();
+    let config = fixture.window_config();
+    let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| app.selection.visible().len() == 5);
+    window.harness.run();
+    assert!(
+        (4..30).contains(&lost_lines(&window)),
+        "{}",
+        lost_lines(&window)
+    );
+    let first = window
+        .harness
+        .get_by_label_contains("/shoot/0000.cr3")
+        .rect();
+    assert!(first.max.y < 600.0);
+    window.cell("a.jpg");
+    assert!(first.min.y > 300.0, "the photos keep half of the window");
+
+    window
+        .harness
+        .hover_at(first.left_center() + vec2(20.0, 0.0));
+    window.harness.event(Event::MouseWheel {
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0.0, -1e6),
+        phase: TouchPhase::Move,
+        source: MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    });
+    window.harness.run();
+    window.harness.get_by_label_contains("/shoot/6499.cr3");
+    assert!(lost_lines(&window) < 30);
+
+    window.harness.get_by_label("Copy list").click();
+    window.harness.step();
+    let text = copied(&window).expect("nothing was copied");
+    assert_eq!(text, lines.join("\n"));
+}
+
+#[test]
+fn undo_that_keeps_a_rating_says_so() {
+    let fixture = five();
+    let mut window = fixture.window_with(listed_only(&fixture));
+    window.until("the photos", |app| app.library.progress() == (5, 5));
+    window.harness.run();
+    window.press(Key::ArrowRight);
+    window.press(Key::Num3);
+    window.press_with(CMD, Key::Z);
+    let notice = "The earlier rating of “a.jpg” is not known";
+    window.harness.get_by_label_contains(notice);
+    assert_eq!(window.rating("a"), STARS(3));
+    window.harness.get_by_label("Close this message").click();
+    window.harness.run();
+    assert!(window.harness.query_by_label_contains(notice).is_none());
+}
+
+#[test]
+fn each_problem_is_dismissed_on_its_own() {
+    const NOTICE: &str = "The earlier rating of “b.jpg” is not known";
+    const ERROR: &str = "The change to “a.xmp” was not saved";
+    const NOTE: &str = "/shoot/z.cr3: 4 stars. The drive is full.";
+    for (button, gone) in [
+        ("Close this message", NOTICE),
+        ("Dismiss", ERROR),
+        ("Delete this list", NOTE),
+    ] {
+        let fixture = five();
+        let file = fixture.config.path().join("unsaved.txt");
+        fs::write(&file, NOTE).unwrap();
+        let mut window = fixture.window_with(listed_only(&fixture));
+        window.until("the photos", |app| app.library.progress() == (5, 5));
+        let folder = fixture.folder.path();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+        window.press(Key::ArrowRight);
+        window.press(Key::Num3);
+        window.until("the error", |app| !app.library.errors().is_empty());
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        window.press(Key::ArrowRight);
+        window.press(Key::Num3);
+        window.press_with(CMD, Key::Z);
+        let is_shown = |window: &Window, text| {
+            let mut found = window.harness.query_all_by_label_contains(text);
+            found.next().is_some()
+        };
+        for text in [NOTICE, ERROR, NOTE] {
+            assert!(is_shown(&window, text), "{text}");
+        }
+
+        window.harness.get_by_label(button).click();
+        window.harness.run();
+        for text in [NOTICE, ERROR, NOTE] {
+            assert_eq!(is_shown(&window, text), text != gone, "{button}: {text}");
+        }
+        if gone == NOTE {
+            window.until("the removal", |_| !file.exists());
+        } else {
+            assert_eq!(fs::read_to_string(&file).unwrap(), NOTE);
+        }
+        window.app().on_exit();
+        // An error not dismissed is added to the note.
+        let left = fs::read_to_string(&file).unwrap_or_default();
+        assert_eq!(left.contains(NOTE), gone != NOTE, "{button}");
+        assert_eq!(left.contains(ERROR), gone != ERROR, "{button}");
+    }
+}
+
+/// A window with problems, of a size, and what is behind it.
+struct Problems {
+    window: Window,
+    fixture: Fixture,
+    note: String,
+}
+
+impl Problems {
+    /// `errors` lost ratings of this run and `lines` of the last one.
+    fn new(size: Vec2, errors: usize, lines: usize) -> Self {
+        let fixture = five();
+        let note = (0..lines).map(|n| format!("/shoot/{n:04}.cr3: 3 stars. The drive is full."));
+        let note = note.collect::<Vec<_>>().join("\n");
+        fs::write(fixture.config.path().join("unsaved.txt"), &note).unwrap();
+        let mut window = Window::new(listed_only(&fixture), size, 1.0);
+        window.app().open(fixture.folder.path().to_owned());
+        window.until("the photos", |app| app.library.progress() == (5, 5));
+        window.press(Key::ArrowRight);
+        for _ in 1..errors {
+            window.press_with(Modifiers::SHIFT, Key::ArrowRight);
+        }
+        let folder = fixture.folder.path();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+        window.press(Key::Num3);
+        window.until("the errors", |app| app.library.errors().len() == errors);
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        window.harness.run();
+        Self {
+            window,
+            fixture,
+            note,
+        }
+    }
+
+    /// Shows the message about undo as well.
+    fn undo(&mut self) {
+        self.window.press(Key::Num4);
+        self.window.press_with(CMD, Key::Z);
+        self.window.harness.run();
+        assert!(self.window.app().library.notice().is_some());
+    }
+
+    /// Clicks twice at the same place, first on `button`. In between, `frames`
+    /// are drawn after the one with the click.
+    fn click_twice(&mut self, button: &str, frames: usize) {
+        let harness = &mut self.window.harness;
+        let pos = harness.get_by_label(button).rect().center();
+        harness.hover_at(pos);
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                harness.event(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            harness.step();
+            for _ in 0..frames {
+                harness.step();
+            }
+        }
+        harness.run();
+    }
+
+    /// Whether the list of the last run is still in its file at the end.
+    fn has_note(mut self) -> bool {
+        self.window.app().on_exit();
+        let file = self.fixture.config.path().join("unsaved.txt");
+        let text = fs::read_to_string(file).unwrap_or_default();
+        text.starts_with(&self.note)
+    }
+}
+
+const SIZES: [Vec2; 2] = [vec2(900.0, 600.0), vec2(1200.0, 800.0)];
+
+#[test]
+fn a_second_click_does_not_delete_the_list_of_the_last_run() {
+    let mut deleted = Vec::new();
+    for size in SIZES {
+        for (errors, lines) in [(1, 40), (2, 40), (3, 40), (5, 40), (1, 4), (1, 5)] {
+            for button in ["Dismiss", "Close this message"] {
+                for frames in [0, 1, 5] {
+                    let mut problems = Problems::new(size, errors, lines);
+                    if button != "Dismiss" {
+                        problems.undo();
+                    }
+                    problems.click_twice(button, frames);
+                    let library = &problems.window.app().library;
+                    match button {
+                        "Dismiss" => assert!(library.errors().is_empty()),
+                        _ => assert_eq!(library.notice(), None),
+                    }
+                    if !problems.has_note() {
+                        deleted.push((button, size.x, errors, lines, frames));
+                    }
+                }
+            }
+        }
+    }
+    assert!(deleted.is_empty(), "deleted: {deleted:#?}");
+}
+
+#[test]
+fn a_double_click_on_delete_does_not_clear_the_errors() {
+    let mut cleared = Vec::new();
+    for size in SIZES {
+        for lines in [1, 2, 3, 40] {
+            for errors in [1, 2, 3, 5] {
+                let mut problems = Problems::new(size, errors, lines);
+                // Time stands still, so this is a double-click.
+                let harness = &mut problems.window.harness;
+                let now = harness.ctx.input(|input| input.time);
+                harness.input_mut().time = Some(now);
+                problems.click_twice("Delete this list", 5);
+                if problems.window.app().library.errors().is_empty() {
+                    cleared.push((size.x, errors, lines));
+                }
+                assert!(!problems.has_note());
+            }
+        }
+    }
+    assert!(cleared.is_empty(), "cleared: {cleared:?}");
+}
+
+/// The focused folder is whole between the path bar and the problems.
+#[track_caller]
+fn assert_folder_in_view(window: &mut Window) -> String {
+    window.harness.run();
+    let name = window.focused_tile().expect("no folder has the focus");
+    let folder = window.cell(&format!("{name}, folder")).rect();
+    let up = "Go to the parent folder (Cmd+Up)";
+    let bar = window.harness.get_by_label(up).rect();
+    assert!(folder.top() >= bar.bottom(), "{folder:?} {bar:?}");
+    let harness = &window.harness;
+    let problems = [": 3 stars. The drive", "Dismiss", "Close this message"]
+        .into_iter()
+        .flat_map(|text| harness.query_all_by_label_contains(text))
+        .map(|node| node.rect().top());
+    let top = problems.fold(560.0, f32::min);
+    assert!(folder.bottom() <= top, "{folder:?} {top}");
+    name
+}
+
+#[test]
+fn folders_stay_in_view_and_focused_while_problems_come_and_go() {
+    let mut problems = Problems::new(SIZES[0], 2, 40);
+    // Two columns, so that the cell above both photos is a folder.
+    problems.window.app().settings.thumbnail_size = 130.0;
+    for number in 0..40 {
+        let name = format!("Shoot {number}/In");
+        fs::create_dir_all(problems.fixture.path(&name)).unwrap();
+    }
+    problems.window.until_text("Shoot 0, folder");
+    problems.undo();
+    problems.window.press(Key::ArrowUp);
+    assert_folder_in_view(&mut problems.window);
+    for (button, frames) in [("Close this message", 0), ("Dismiss", 1)] {
+        let before = problems.window.focused_tile();
+        problems.click_twice(button, frames);
+        assert_eq!(problems.window.focused_tile(), before, "{button}");
+        assert_folder_in_view(&mut problems.window);
+        problems.window.press(Key::ArrowUp);
+        assert_folder_in_view(&mut problems.window);
+    }
+
+    // Opening a folder closes the message about undo, which changes the height
+    // in the same frame.
+    problems.window.press_with(CMD, Key::A);
+    problems.undo();
+    problems.window.press(Key::ArrowUp);
+    let name = assert_folder_in_view(&mut problems.window);
+    problems.window.press(Key::Enter);
+    let window = &mut problems.window;
+    window.until_text("In, folder");
+    assert_eq!(window.app().library.notice(), None);
+    window.press_with(CMD, Key::ArrowUp);
+    window.until("the way back", |app| app.focused_folder().is_some());
+    assert_eq!(assert_folder_in_view(window), name);
+    assert!(problems.has_note());
+}
+
+#[test]
+fn a_long_line_is_shown_whole_under_the_pointer() {
+    let mut problems = Problems::new(SIZES[0], 5, 40);
+    let line = problems.window.app().library.errors()[0].clone();
+    let harness = &mut problems.window.harness;
+    let row = harness.get_by_label(&line).rect();
+    harness.hover_at(row.left_center() + vec2(20.0, 0.0));
+    harness.run();
+    std::thread::sleep(Duration::from_millis(10));
+    harness.run();
+    assert_eq!(harness.query_all_by_label(&line).count(), 2);
 }

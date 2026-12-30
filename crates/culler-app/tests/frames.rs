@@ -15,7 +15,7 @@ use culler_core::{RejectFilter, SortKey};
 use eframe::egui::{HoveredFile, Key, Modifiers, pos2, vec2};
 use egui_kittest::kittest::Queryable;
 use support::*;
-use window::Window;
+use window::{CMD, Window};
 
 fn folder_from(variable: &str) -> PathBuf {
     let folder = std::env::var_os(variable);
@@ -163,6 +163,51 @@ fn made_up_photos() {
     large.until("everything", all_loaded);
     large.press(Key::ArrowRight);
     save(&mut large, "10-large-1x");
+
+    let lost: Vec<_> = (0..6500)
+        .map(|n| {
+            let name = format!("/Drive/Shoots/2026/Autumn/20260102_{n:06}.cr3");
+            format!("{name}: 3 stars, label Red. The app closed before this was saved.")
+        })
+        .collect();
+    for (name, count) in [("13-few-lost", 2), ("14-many-lost", 6500)] {
+        let note = fixture.config.path().join("unsaved.txt");
+        fs::write(note, lost[..count].join("\n")).unwrap();
+        let mut window = window(&fixture, (900.0, 600.0), 1.0);
+        window.until("everything", all_loaded);
+        window.press(Key::ArrowRight);
+        save(&mut window, name);
+    }
+    all_problems(&lost);
+}
+
+/// Lost ratings of this run and the last one, and a message about undo.
+fn all_problems(lost: &[String]) {
+    let fixture = Fixture::new();
+    for n in 0..12 {
+        fixture.photo(&format!("20260102_{n:06}.jpg"), [40, 90, 160]);
+    }
+    fs::write(fixture.config.path().join("unsaved.txt"), lost.join("\n")).unwrap();
+    let mut config = fixture.window_config();
+    config.library.decoder = "/does/not/exist".into();
+    let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| app.library.progress() == (12, 12));
+    let folder = fixture.folder.path();
+    let permissions = |mode| {
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    permissions(0o500);
+    window.press(Key::ArrowRight);
+    for _ in 1..12 {
+        window.press_with(Modifiers::SHIFT, Key::ArrowRight);
+    }
+    window.press(Key::Num3);
+    window.until("the errors", |app| app.library.errors().len() == 12);
+    permissions(0o700);
+    window.press(Key::Num4);
+    window.press_with(CMD, Key::Z);
+    save(&mut window, "15-all-problems");
 }
 
 /// A drive with folders of all kinds, one of which has the mixed photos too.
@@ -299,6 +344,38 @@ fn folders_and_paths() {
     let mut large = on_drive(&few, (1920.0, 1200.0), 2.0);
     large.app().settings.thumbnail_size = 400.0;
     save(&mut large, "46-large-tiles-and-photos-2x");
+    drop(large);
+    folders_and_problems();
+}
+
+/// Folders with an error, the list of the last run and a message about undo.
+fn folders_and_problems() {
+    let fixture = mixed(14);
+    let note = "/Shoots/Été/IMG_0001.CR3: 4 stars. The drive is full.";
+    fs::write(fixture.config.path().join("unsaved.txt"), note).unwrap();
+    let mut window = on_drive(&fixture, (900.0, 600.0), 1.0);
+    window.app().settings.thumbnail_size = 130.0;
+    let folder = fixture.folder.path();
+    let permissions = |mode| {
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    permissions(0o500);
+    // Two folders and four photos come before the pair.
+    for _ in 0..7 {
+        window.press(Key::ArrowRight);
+    }
+    window.press(Key::Num3);
+    window.until("the error", |app| !app.library.errors().is_empty());
+    permissions(0o700);
+    // Its rating cannot be read, so undo cannot bring it back.
+    window.press(Key::ArrowLeft);
+    window.press(Key::ArrowLeft);
+    window.press(Key::Num4);
+    window.press_with(CMD, Key::Z);
+    assert!(window.app().library.notice().is_some());
+    window.press(Key::ArrowUp);
+    window.press(Key::ArrowUp);
+    save(&mut window, "47-tiles-and-problems-1x");
 }
 
 #[test]

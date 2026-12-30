@@ -259,12 +259,17 @@ pub(super) fn add(earlier: &mut Change, change: &Change) {
     }
 }
 
-/// Removes from `change` what `data` says already.
+/// Removes from `change` what `data`, the content of a sidecar, says already.
 pub(super) fn remove_settled(change: &mut Change, data: &XmpData) {
     if change.rating == data.rating {
         change.rating = None;
     }
-    if change.label.as_ref() == Some(&data.label) {
+    let is_settled = match &change.label {
+        // A sidecar that just has none leaves the one in the photo.
+        Some(None) => data.label_cleared,
+        label => *label == Some(data.label.clone()),
+    };
+    if is_settled {
         change.label = None;
     }
 }

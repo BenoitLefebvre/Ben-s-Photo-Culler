@@ -64,7 +64,10 @@ fn a_failed_save_restores_the_rating_and_says_so() {
     });
     permissions(0o755);
     assert_eq!(app.rating(ids[0]), Some(Rating::Stars(3)));
-    assert!(app.library.errors()[0].contains("a.xmp"));
+    let error = &app.library.errors()[0];
+    let photo = fixture.path("a.png").display().to_string();
+    assert!(error.starts_with(&photo), "{error}");
+    assert!(error.contains("a.xmp"));
     assert!(app.photo(ids[0]).sidecar_problem.is_some());
     assert!(app.photo(ids[0]).problem.is_none());
 
@@ -788,4 +791,79 @@ fn a_failed_change_that_is_saved_later_is_not_lost() {
     let lost = app.library.unsaved();
     assert_eq!(lost.len(), 1);
     assert_eq!(lost[0].change, label(Some(Label::Red)));
+}
+
+#[test]
+fn a_label_that_could_not_be_removed_is_named() {
+    let photo = jpeg(&RgbImage::from_pixel(60, 40, Rgb(RED)), None);
+    let photo = with_xmp(&photo, &sidecar(THREE));
+    for change in [label(None), rate(0)] {
+        let fixture = Fixture::new();
+        fixture.write("a.jpg", &photo);
+        let mut app = fixture.open();
+        let ids = app.loaded(1);
+        let permissions = |mode| {
+            let mode = fs::Permissions::from_mode(mode);
+            fs::set_permissions(fixture.folder.path(), mode).unwrap();
+        };
+        permissions(0o555);
+        app.library.mark(&ids, change.clone());
+        app.until("the error", |library| {
+            (!library.errors().is_empty()).then_some(())
+        });
+        permissions(0o755);
+        let lost = app.library.unsaved();
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].change, change);
+
+        app.library.mark(&ids, change);
+        app.until("the save", |library| {
+            (library.pending_saves() == 0).then_some(())
+        });
+        assert_eq!(app.library.unsaved(), []);
+    }
+}
+
+#[test]
+fn undo_says_when_it_does_not_know_what_was_there() {
+    let fixture = Fixture::with(&["a.jpg", "b.jpg", "c.jpg"]);
+    let mut app = fixture.open_with(LibraryConfig {
+        decoder: "/does/not/exist".into(),
+        ..fixture.config()
+    });
+    let ids = app.loaded(3);
+    let mut undone = |ids: &[PhotoId], changes: &[Change]| {
+        for change in changes {
+            app.library.mark(ids, change.clone());
+        }
+        assert_eq!(app.library.notice(), None);
+        app.library.undo();
+        app.library.notice().map(str::to_owned)
+    };
+    let red = label(Some(Label::Red));
+    let one = undone(&ids[..1], &[rate(5)]);
+    let expected = "The earlier rating of “a.jpg” is not known, so the new one was kept.";
+    assert_eq!(one.as_deref(), Some(expected));
+    // Here it is known. The message before is gone.
+    assert_eq!(undone(&ids[..1], &[rate(4)]), None);
+    let many = undone(&ids, std::slice::from_ref(&red));
+    let expected = "The earlier labels of 3 photos are not known, so the new ones were kept.";
+    assert_eq!(many.as_deref(), Some(expected));
+    app.library.redo();
+    assert_eq!(app.library.notice(), None);
+}
+
+#[test]
+fn undo_says_nothing_about_a_change_it_took_back() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let gate = Gate::new();
+    let mut app = fixture.open_with(LibraryConfig {
+        decoder: gate.decoder(),
+        ..fixture.config()
+    });
+    let ids = app.listed(1);
+    app.library.mark(&ids, rate(5));
+    app.library.undo();
+    assert_eq!(app.library.pending_saves(), 0);
+    assert_eq!(app.library.notice(), None);
 }

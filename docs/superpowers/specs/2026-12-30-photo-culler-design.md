@@ -147,6 +147,7 @@ Requested by the user from a list of suggestions. The details are the builder's 
 | Key | Action |
 |---|---|
 | Arrows, Shift+arrows, Cmd+click | move, extend and toggle selection |
+| Cmd+A | select all photos, never folders |
 | `1`-`5`, `0` | rate, clear rating or rejection |
 | `X` | toggle reject |
 | `6`-`9` | red, yellow, green, blue label; pressing again clears it |
