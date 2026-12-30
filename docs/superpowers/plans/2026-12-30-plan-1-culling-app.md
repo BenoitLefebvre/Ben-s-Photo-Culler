@@ -249,15 +249,15 @@ Requirements: the spec's "Cache". This replaces the disk cache of Task 9 and win
 - [ ] **Step 2:** Implement. The store keeps JPEG quality 92 by the same key, shared between workers. Remove the disk code, the cache folder, `CULLER_CACHE_DIR`, `cache_limit` as a disk size, and `clear_cache`. Decompression happens on workers, never on the window's thread.
 - [ ] **Step 3:** Measure memory for 6,500 thumbnails. Tests pass. Commit.
 
-### Task 10b: Subfolders in the grid and folder icons
+### Task 10b: Subfolders in the grid, folder icons and the Favorites tab
 
-**Files:** `crates/culler-core/src/kind.rs`, `crates/culler-app/src/{app,command,tree}.rs`, `src/ui/{folders,grid,marks,toolbar}.rs`, `src/platform/{mod,macos}.rs`; test `crates/culler-app/tests/ui.rs`.
+**Files:** `crates/culler-core/src/kind.rs`, `crates/culler-app/src/{app,command,settings,tree}.rs`, `src/ui/{folders,grid,marks,toolbar}.rs`, `src/platform/{mod,macos}.rs`; test `crates/culler-app/tests/ui.rs`.
 
-Requirements: the spec's "Subfolders in the grid", except dropping photos on a tile (plan 3), and the folder icons described under "Folders". Listing happens off the UI thread. Also add `psb` to the file types, read as PSD.
+Requirements: the spec's "Subfolders in the grid", except dropping photos on a tile (plan 3), and the folder icons and the two tabs described under "Folders". The favorites that already exist as a group in the tree move to the new tab; saved favorites are kept. Listing happens off the UI thread. Also add `psb` to the file types, read as PSD.
 
-- [ ] **Step 1:** Write failing tests: tiles come first and in name order under every sort and filter; double-click and Enter open; Cmd+Up returns with the focus on the folder just left; `3`, `6` and `X` with a tile focused change no photo, including the photos selected before; Cmd+A and Shift+arrows never select a tile; no tiles with "Include subfolders" on; a folder with only subfolders shows no "No photos here"; a folder created on disk appears; a `.psb` is listed.
+- [ ] **Step 1:** Write failing tests: tiles come first and in name order under every sort and filter; double-click and Enter open; Cmd+Up returns with the focus on the folder just left; `3`, `6` and `X` with a tile focused change no photo, including the photos selected before; Cmd+A and Shift+arrows never select a tile; no tiles with "Include subfolders" on; a folder with only subfolders shows no "No photos here"; a folder created on disk appears; a `.psb` is listed; favorites can be added from a row, a tile, the open folder and a dropped folder (a dropped file adds nothing), never twice, and are removed and reordered; tabs, favorites and their order survive a restart; an older settings file loads; a favorite on a missing drive stays and recovers; switching tabs leaves the open folder and selection alone.
 - [ ] **Step 2:** Implement. Icons come from macOS (`NSWorkspace`), are fetched without blocking the window even when a drive is asleep or gone, and are cached by path and refreshed when a volume returns. A neutral vector folder stands in until then and on other systems. Names in the panel stay aligned while icons load; test this with an injected icon source.
-- [ ] **Step 3:** Render frames of the folder panel with home, Pictures, a volume and favorites, and frames with tiles beside landscape and portrait photos at small and large sizes, and look at them. Tests pass. Commit.
+- [ ] **Step 3:** Render frames of both tabs, with home, Pictures and a volume, with several favorites and with none, and frames with tiles beside landscape and portrait photos at small and large sizes, and look at them. Tests pass. Commit.
 
 ### Task 10c: Filter menu
 

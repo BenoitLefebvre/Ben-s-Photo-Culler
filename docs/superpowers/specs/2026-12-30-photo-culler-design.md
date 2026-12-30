@@ -59,7 +59,14 @@ Creating or changing develop edits, cloud sync, AI picking, a catalog to import 
 All three panels are resizable, and the side panels can be hidden. Dark neutral theme (call), so the interface does not tint how color is judged.
 
 ### Folders
-Home, Pictures and mounted volumes as roots, with user-pinned favorites. Folders expand lazily. Selecting one shows only its own photos; a toggle includes subfolders. The last folder reopens at launch. A disconnected volume shows a clear message and recovers when it returns.
+The left panel has two tabs at its top (requested by the user, as in Bridge and BridgeCraft): **Folders** and **Favorites**.
+
+- Folders: home, Pictures and mounted volumes as roots.
+- Favorites: the folders the user has added, for quick access. A favorite opens with one click and expands to show its subfolders, like any other folder.
+- A folder is added with the button on its row, by right-clicking it in either tab or on its tile in the grid, with "Add current folder" in the Favorites tab, or by dragging a folder from Finder onto that tab. It is removed the same way. Removing a favorite never touches the folder itself.
+- Builder's calls: favorites keep the order they were added in and can be dragged into another; two with the same name also show their parent folder; a favorite on a disconnected drive stays listed, dimmed, and works again when the drive returns; an empty Favorites tab says how to add one; the tab in use is remembered; switching tabs never changes the open folder.
+
+Folders expand lazily. Selecting one shows only its own photos; a toggle includes subfolders. The last folder reopens at launch. A disconnected volume shows a clear message and recovers when it returns.
 
 Each row shows the icon macOS has for that folder or volume (requested by the user): home, Pictures, external drives, memory cards, and custom icons included. The same icons are used for folder tiles in the grid. They load without blocking the window, with a plain folder shape until then, and are sharp at 1x and 2x.
 
