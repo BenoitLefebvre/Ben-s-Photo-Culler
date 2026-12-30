@@ -90,7 +90,8 @@ fn key(name: &str) -> String {
     name.nfc().collect::<String>().to_lowercase()
 }
 
-fn file_name_key(path: &Path) -> String {
+/// The file name of `path` in the form in which the scan compares names.
+pub fn file_name_key(path: &Path) -> String {
     key(&path.file_name().unwrap_or_default().to_string_lossy())
 }
 
