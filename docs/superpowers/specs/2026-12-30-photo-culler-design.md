@@ -132,6 +132,16 @@ Requested by the user: a full-screen option, click to zoom, zoom with the mouse 
 
 Compare shows 2 to 4 selected photos with synchronized zoom and pan; rating applies to the focused one.
 
+### Faster choosing
+Requested by the user from a list of suggestions. The details are the builder's calls.
+
+- **Burst stacks:** photos taken by the same camera within half a second of the one before form a stack: one cell with the first photo or the highest rated one, and the number of photos. The gap can be set from 0.2 to 2 seconds. `G` or a click on the number opens and closes a stack; a button opens or closes all. "Keep the selected, reject the rest" (`Shift+X`) works inside an open stack and can be undone in one step. A rating, label or reject key on a closed stack changes only the photo it shows, never the hidden ones. Filters apply to photos first; stacks are made of what is left. Stacks are formed when sorted by capture time, and can be turned off. Capture times are read with their fractions of a second; photos without them never stack by the second alone.
+- **Focus point:** `A` marks where the camera focused and, in the loupe, zooms there at the default zoom. It follows rotation and crop. Several points are all marked. A photo that does not record it, or whose point was cropped away, says so.
+- **Highlight and shadow warnings:** `W` marks pure white and pure black areas in two colors. The details panel shows a small histogram. Both describe the image as displayed, so they say so when that is the camera's JPEG and not the RAW data.
+- **Search by name** (Cmd+F): shows photos whose file name contains the text. A pasted list of names or numbers, separated by spaces, commas or lines, shows all of them and names those not found. It combines with the filter.
+- **Copy names** (Shift+Cmd+C): the file names of the selected photos, one per line, with or without extension.
+- **Progress:** the status bar shows how many photos have been reviewed, meaning rated, labeled or rejected, for example "1,240 of 6,246 reviewed". `N` goes to the next photo not yet reviewed.
+
 ### Keys
 
 | Key | Action |
@@ -141,6 +151,9 @@ Compare shows 2 to 4 selected photos with synchronized zoom and pan; rating appl
 | `X` | toggle reject |
 | `6`-`9` | red, yellow, green, blue label; pressing again clears it |
 | Space, `F`, `Z`, `C`, Esc | loupe, full screen, default zoom, compare, back |
+| `G`, `Shift+X` | open or close a stack; keep the selected and reject the rest of it |
+| `A`, `W` | focus point, highlight and shadow warnings |
+| `N`, Cmd+F, Shift+Cmd+C | next photo not reviewed, search by name, copy names |
 | `O` | switch between camera original and edited look |
 | Cmd+Z, Shift+Cmd+Z | undo and redo rating, label and reject changes |
 
@@ -154,6 +167,11 @@ Requested by the user: open photos in other apps, drag them out, create folders,
 
 - **Open in:** a menu, also on right click, lists the apps on the computer that can open the selected photos, the default first, plus "Other..." and recently used apps. It opens the original files, all in one request. A command shows the photos in Finder.
 - **Drag out:** dragging selected photos onto another app or a Finder window hands over the original image files, never a cached preview. Sidecars are not included, since most apps would reject them; an app that reads sidecars finds them beside the original. For a RAW+JPEG pair, the RAW is handed over. The other app can copy the files but not move them.
+- **Batch rename** (requested by the user): renames the selected photos by a pattern with variables, for example `{date}_{time}_{name}` for "20260115_143005_IMG_0001.CR3".
+  - Variables: date and time of capture (with a choice of format), current name, camera's own file name part, camera, lens, ISO, aperture, shutter, focal length, rating, label, folder name, and a counter with a start and a number of digits. Any text can go between them. Patterns can be saved.
+  - A preview lists every old and new name before anything happens. Clashes, missing values and characters that are not allowed are shown there and must be solved first; nothing is ever overwritten. A name that already begins with the same date and time is pointed out.
+  - Sidecars and paired files get the same new name. The extension stays. Cmd+Z undoes the whole batch. Stopping midway leaves every photo together with its sidecar.
+  - The window warns that Lightroom Classic loses track of photos renamed outside it, so this belongs before the import.
 - **New folder:** from the folder panel, inside the chosen folder. Renaming is possible right after creating. An existing or invalid name is explained, never overwritten.
 - **Drag to a folder:** dropping on the folder panel moves photos within a drive and copies them to another drive, as Finder does. Option always copies, and Command always moves. The pointer shows the action and the number of photos. Sidecars and paired files go along. Copies, collisions and moves follow the rules under Finishing.
 - Moves and copies can be undone with Cmd+Z while the files are unchanged. Progress is shown, and stopping midway leaves every photo complete in one place.
