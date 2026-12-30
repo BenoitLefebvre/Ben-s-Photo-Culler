@@ -13,13 +13,20 @@ use rayon::prelude::*;
 /// Luminance of linear Display P3.
 const LUMA: [f32; 3] = [0.22897, 0.69174, 0.07929];
 
-/// Applies the settings to a preview. `as_shot_kelvin` is the camera's color
-/// temperature; without it, white balance changes are left out.
-pub fn develop_preview(src: &PixelBuf, p: &Params, as_shot_kelvin: Option<f32>) -> PixelBuf {
+/// The camera's white balance, in Lightroom's units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WhitePoint {
+    pub kelvin: f32,
+    pub tint: Option<f32>,
+}
+
+/// Applies the settings to a preview. `as_shot` is the camera's white balance;
+/// without it, white balance changes are left out.
+pub fn develop_preview(src: &PixelBuf, p: &Params, as_shot: Option<WhitePoint>) -> PixelBuf {
     if p.is_identity() || src.rgb.is_empty() {
         return src.clone();
     }
-    let develop = Developer::new(p, as_shot_kelvin);
+    let develop = Developer::new(p, as_shot);
     let area = AreaTone::new(src, p, &develop);
     let encode = encode_table();
     let width = src.width as usize;
@@ -69,10 +76,10 @@ struct Developer {
 }
 
 impl Developer {
-    fn new(p: &Params, as_shot_kelvin: Option<f32>) -> Developer {
-        let white = as_shot_kelvin
-            .filter(|k| k.is_finite() && *k > 0.0)
-            .map_or([1.0; 3], |k| white_balance(p, k));
+    fn new(p: &Params, as_shot: Option<WhitePoint>) -> Developer {
+        let white = as_shot
+            .filter(|w| w.kelvin.is_finite() && w.kelvin > 0.0)
+            .map_or([1.0; 3], |w| white_balance(p, w));
         let gain = p.exposure.clamp(-5.0, 5.0).exp2();
         let curve = PointCurve::new(&p.curve);
         let contrast = unit(p.contrast);
@@ -289,17 +296,18 @@ impl PointCurve {
     }
 }
 
-/// Lightroom writes +10 for its daylight presets. The as-shot tint is not
-/// known here, so this stands in for it.
+/// Lightroom writes +10 for its daylight presets. This stands in for an
+/// as-shot tint that is not known.
 const USUAL_TINT: f32 = 10.0;
 
 /// Gains in linear light that move the white balance from as-shot to the
 /// chosen one, keeping the brightness of gray.
-fn white_balance(p: &Params, as_shot_kelvin: f32) -> [f32; 3] {
-    let from = light(as_shot_kelvin, USUAL_TINT);
+fn white_balance(p: &Params, as_shot: WhitePoint) -> [f32; 3] {
+    let as_shot_tint = as_shot.tint.filter(|t| t.is_finite()).unwrap_or(USUAL_TINT);
+    let from = light(as_shot.kelvin, as_shot_tint);
     let to = light(
-        p.temperature.unwrap_or(as_shot_kelvin),
-        p.tint.unwrap_or(USUAL_TINT),
+        p.temperature.unwrap_or(as_shot.kelvin),
+        p.tint.unwrap_or(as_shot_tint),
     );
     let gains = [0, 1, 2].map(|i| from[i] / to[i]);
     let level = luma(gains);
@@ -651,7 +659,11 @@ mod tests {
         develop(&flat(src), p).rgb[..3].try_into().unwrap()
     }
 
-    fn color_at(src: [u8; 3], p: &Params, as_shot: Option<f32>) -> [f32; 3] {
+    fn at_kelvin(kelvin: f32) -> Option<WhitePoint> {
+        Some(WhitePoint { kelvin, tint: None })
+    }
+
+    fn color_at(src: [u8; 3], p: &Params, as_shot: Option<WhitePoint>) -> [f32; 3] {
         let out = develop_preview(&flat(src), p, as_shot);
         [0, 1, 2].map(|i| f32::from(out.rgb[i]))
     }
@@ -941,17 +953,17 @@ mod tests {
             tint: Some(tint),
             ..Params::default()
         };
-        let warm = color_at(gray, &to(7000.0, 10.0), Some(5250.0));
+        let warm = color_at(gray, &to(7000.0, 10.0), at_kelvin(5250.0));
         assert!(warm[0] > 132.0 && warm[2] < 122.0, "{warm:?}");
-        let cool = color_at(gray, &to(4000.0, 10.0), Some(5250.0));
+        let cool = color_at(gray, &to(4000.0, 10.0), at_kelvin(5250.0));
         assert!(cool[0] < 122.0 && cool[2] > 134.0, "{cool:?}");
-        let magenta = color_at(gray, &to(5250.0, 40.0), Some(5250.0));
+        let magenta = color_at(gray, &to(5250.0, 40.0), at_kelvin(5250.0));
         assert!(magenta[1] < magenta[0] - 4.0 && magenta[1] < magenta[2] - 4.0);
         for c in [warm, cool, magenta] {
             let luma = 0.23 * c[0] + 0.69 * c[1] + 0.08 * c[2];
             assert!((luma - 128.0).abs() < 4.0, "{c:?}");
         }
-        for unknown in [None, Some(0.0), Some(f32::NAN)] {
+        for unknown in [None, at_kelvin(0.0), at_kelvin(f32::NAN)] {
             assert_eq!(color_at(gray, &to(7000.0, 10.0), unknown), [128.0; 3]);
         }
         // The ends of the sliders give usable colors.
@@ -961,9 +973,73 @@ mod tests {
             (50000.0, -150.0),
             (50000.0, 150.0),
         ] {
-            let c = color_at(gray, &to(kelvin, tint), Some(5250.0));
+            let c = color_at(gray, &to(kelvin, tint), at_kelvin(5250.0));
             assert!(c.iter().all(|v| *v > 10.0), "{kelvin} {tint}: {c:?}");
         }
+    }
+
+    #[test]
+    fn white_balance_at_as_shot_changes_nothing() {
+        for tint in [10.0, 23.0, 38.0] {
+            let as_shot = Some(WhitePoint {
+                kelvin: 5350.0,
+                tint: Some(tint),
+            });
+            let same = Params {
+                temperature: Some(5350.0),
+                tint: Some(tint),
+                ..Params::default()
+            };
+            for src in [ramp(), flat(SKIN), flat([3, 200, 90])] {
+                let out = develop_preview(&src, &same, as_shot);
+                let close = src
+                    .rgb
+                    .iter()
+                    .zip(&out.rgb)
+                    .all(|(a, b)| a.abs_diff(*b) <= 1);
+                assert!(close, "{tint}");
+            }
+        }
+    }
+
+    #[test]
+    fn tint_is_relative_to_as_shot_tint() {
+        let as_shot = Some(WhitePoint {
+            kelvin: 5350.0,
+            tint: Some(38.0),
+        });
+        let green_excess = |tint| {
+            let p = Params {
+                tint: Some(tint),
+                ..Params::default()
+            };
+            let c = color_at([128; 3], &p, as_shot);
+            c[1] - (c[0] + c[2]) / 2.0
+        };
+        // Above the as-shot tint is magenta, below it green, even where both
+        // are above the usual tint.
+        assert!(green_excess(60.0) < -3.0, "{}", green_excess(60.0));
+        assert!(green_excess(20.0) > 3.0, "{}", green_excess(20.0));
+    }
+
+    #[test]
+    fn an_unknown_as_shot_tint_stands_for_the_usual_one() {
+        let p = Params {
+            temperature: Some(7000.0),
+            tint: Some(25.0),
+            ..Params::default()
+        };
+        let usual = Some(WhitePoint {
+            kelvin: 5250.0,
+            tint: Some(10.0),
+        });
+        let want = color_at(SKIN, &p, usual);
+        assert_eq!(color_at(SKIN, &p, at_kelvin(5250.0)), want);
+        let broken = Some(WhitePoint {
+            kelvin: 5250.0,
+            tint: Some(f32::NAN),
+        });
+        assert_eq!(color_at(SKIN, &p, broken), want);
     }
 
     #[test]

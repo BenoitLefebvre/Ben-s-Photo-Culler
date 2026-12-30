@@ -130,6 +130,8 @@ fn has_edits(develop: &Develop) -> bool {
         || develop.look_name.is_some()
         || develop.has_masks
         || develop.has_healing
+        || develop.has_point_color
+        || develop.has_ai
         || develop
             .fields
             .iter()
@@ -229,6 +231,13 @@ fn structured(develop: &mut Develop, local: &str, element: &Element) {
         develop.has_healing |= items().next().is_some();
     } else if local == "Look" {
         develop.look_name = look_name(element);
+    } else if local == "PointColors" {
+        // Lightroom writes one swatch of -1 when there is no adjustment.
+        develop.has_point_color |=
+            items().any(|li| li.text.split(',').any(|v| number(v) != Some(-1.0)));
+    } else if local == "LensBlur" {
+        let active = struct_field(element, "Active");
+        develop.has_ai |= !active.is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
     } else if element.child(ns::RDF, "Seq").is_some() {
         let points: Option<Vec<_>> = items().map(|li| point(&li.text)).collect();
         if let Some(points) = points.filter(|p| !p.is_empty()) {
@@ -243,12 +252,17 @@ fn point(text: &str) -> Option<(f32, f32)> {
 }
 
 fn look_name(look: &Element) -> Option<String> {
-    let body = look.child(ns::RDF, "Description").unwrap_or(look);
-    properties(body)
-        .find(|p| p.name.is(ns::CRS, "Name"))
-        .and_then(|p| p.value)
+    struct_field(look, "Name")
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
+}
+
+/// A `crs:` field of a structured property, in any of its written forms.
+fn struct_field<'a>(element: &'a Element, name: &str) -> Option<&'a str> {
+    let body = element.child(ns::RDF, "Description").unwrap_or(element);
+    properties(body)
+        .find(|p| p.name.is(ns::CRS, name))
+        .and_then(|p| p.value)
 }
 
 fn read_crop(fields: &BTreeMap<String, String>) -> Option<Crop> {

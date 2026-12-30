@@ -446,3 +446,78 @@ fn ignores_spaces_around_a_label_in_both_forms() {
         }
     }
 }
+
+/// One Point Color swatch as Lightroom writes it, with `first` as its first
+/// value. All -1 is the placeholder it writes when there is none.
+fn swatch(first: &str) -> String {
+    format!("<rdf:li>{first}{}</rdf:li>", ", -1.000000".repeat(18))
+}
+
+fn point_colors(items: &str) -> String {
+    format!("<crs:PointColors><rdf:Seq>{items}</rdf:Seq></crs:PointColors>")
+}
+
+#[test]
+fn detects_point_color_adjustments() {
+    let unused = swatch("-1.000000");
+    for items in [String::new(), unused.clone(), unused.repeat(2)] {
+        let body = point_colors(&items);
+        assert_eq!(read("", &body).develop, None, "{items}");
+        let edited = develop(r#"crs:Exposure2012="0""#, &body);
+        assert!(!edited.has_point_color, "{items}");
+    }
+    // Each flag is enough to make the settings an edit.
+    for items in [swatch("3.141593"), unused + &swatch("0.000000")] {
+        let found = develop("", &point_colors(&items));
+        assert!(found.has_point_color && !found.has_ai, "{items}");
+    }
+}
+
+#[test]
+fn detects_an_active_lens_blur() {
+    let forms = |active: &str| {
+        [
+            format!(r#"<crs:LensBlur crs:Version="1" {active}/>"#),
+            format!(r#"<crs:LensBlur><rdf:Description crs:Version="1" {active}/></crs:LensBlur>"#),
+        ]
+    };
+    for active in [r#"crs:Active="true""#, ""] {
+        for body in forms(active) {
+            let found = develop("", &body);
+            assert!(found.has_ai && !found.has_point_color, "{body}");
+        }
+    }
+    for body in forms(r#"crs:Active="False""#) {
+        assert_eq!(read("", &body).develop, None, "{body}");
+    }
+    let element = r#"<crs:LensBlur rdf:parseType="Resource">
+        <crs:Active>false</crs:Active></crs:LensBlur>"#;
+    assert_eq!(read("", element).develop, None);
+}
+
+#[test]
+fn baked_in_enhancements_are_not_pending_ai_edits() {
+    for name in ["Denoise", "Details", "SuperResolution"] {
+        let attributes = format!(r#"crs:Enhance{name}AlreadyApplied="true""#);
+        let found = read(&attributes, "").develop.unwrap_or_default();
+        assert!(!found.has_ai, "{name}");
+    }
+}
+
+#[test]
+#[ignore = "needs CULLER_SAMPLES"]
+fn sample_sidecars_use_neither_point_color_nor_ai() {
+    let folder = std::env::var("CULLER_SAMPLES").expect("CULLER_SAMPLES must be set");
+    let mut blocks = 0;
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "xmp") {
+            continue;
+        }
+        let data = parse(&std::fs::read(&path).unwrap()).unwrap();
+        let found = data.develop.unwrap();
+        assert!(!found.has_point_color && !found.has_ai);
+        blocks += 1;
+    }
+    assert_eq!(blocks, 11);
+}

@@ -223,8 +223,9 @@ pub enum Badge {
     None,
     /// The edits are shown approximately.
     Approx,
-    /// Whole edits are missing: masks, healing, a creative look, a black and
-    /// white mix, or anything from an older process version.
+    /// Whole edits are missing: masks, healing, point color, lens blur, a
+    /// creative look, a black and white mix, or anything from an older process
+    /// version.
     Partial,
 }
 
@@ -249,13 +250,17 @@ pub fn badge(d: Option<&Develop>) -> Badge {
 const OLDER_PROCESS: &str = "Older process version";
 const MASKS: &str = "Masks";
 const HEALING: &str = "Healing";
+const POINT_COLOR: &str = "Point color";
+const LENS_BLUR: &str = "Lens blur";
 const CREATIVE_LOOK: &str = "Creative look";
 const LENS_CORRECTIONS: &str = "Lens corrections";
 const BLACK_AND_WHITE: &str = "Black and white";
-const PARTIAL: [&str; 5] = [
+const PARTIAL: [&str; 7] = [
     OLDER_PROCESS,
     MASKS,
     HEALING,
+    POINT_COLOR,
+    LENS_BLUR,
     CREATIVE_LOOK,
     BLACK_AND_WHITE,
 ];
@@ -337,6 +342,8 @@ pub fn not_shown(d: &Develop) -> Vec<&'static str> {
     let mut names: Vec<_> = [
         (MASKS, d.has_masks),
         (HEALING, d.has_healing),
+        (POINT_COLOR, d.has_point_color),
+        (LENS_BLUR, d.has_ai),
         (CREATIVE_LOOK, creative_look),
         (BLACK_AND_WHITE, is_grayscale(d)),
         ("Sharpening", is_sharpened(d)),
@@ -654,10 +661,16 @@ mod tests {
         healing.has_healing = true;
         let mut look = defaults();
         look.look_name = Some("Vintage 07".into());
+        let mut point_color = defaults();
+        point_color.has_point_color = true;
+        let mut ai = defaults();
+        ai.has_ai = true;
         for (d, name) in [
             (masks, "Masks"),
             (healing, "Healing"),
             (look, "Creative look"),
+            (point_color, "Point color"),
+            (ai, "Lens blur"),
         ] {
             assert_eq!(badge(Some(&d)), Badge::Partial, "{name}");
             assert!(not_shown(&d).contains(&name), "{name}");

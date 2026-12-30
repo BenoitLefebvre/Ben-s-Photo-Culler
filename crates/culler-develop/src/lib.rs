@@ -10,6 +10,6 @@ mod cpu;
 mod geometry;
 mod params;
 
-pub use cpu::develop_preview;
+pub use cpu::{WhitePoint, develop_preview};
 pub use geometry::{Geometry, apply_geometry, output_size};
 pub use params::{Badge, Hsl, Parametric, Params, badge, not_shown};

@@ -51,6 +51,10 @@ pub struct Develop {
     pub look_name: Option<String>,
     pub has_masks: bool,
     pub has_healing: bool,
+    /// A Point Color adjustment that changes something.
+    pub has_point_color: bool,
+    /// An AI effect that is computed when the photo is rendered: Lens Blur.
+    pub has_ai: bool,
 }
 
 impl Develop {
