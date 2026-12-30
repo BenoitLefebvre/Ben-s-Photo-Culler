@@ -6,6 +6,7 @@ use std::fmt;
 mod client;
 mod color;
 mod decode;
+mod embedded;
 mod heif;
 mod helper;
 mod meta;

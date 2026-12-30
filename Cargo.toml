@@ -15,6 +15,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossbeam-channel = "0.5"
 fast_image_resize = { version = "6", features = ["rayon"] }
 culler-image = { path = "crates/culler-image" }
+fdeflate = "0.3"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "png", "tiff", "webp"] }
 libc = "0.2"
 libheif-rs = "3.1"

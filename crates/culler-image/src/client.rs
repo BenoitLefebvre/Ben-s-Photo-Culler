@@ -1,10 +1,12 @@
 //! The app's side: a pool of helper processes.
 
-use crate::protocol::{Reply, Request, check_request, read_reply, write_request};
+use crate::protocol::{
+    Reply, Request, SPENT, TOO_LARGE_STATUS, check_request, read_reply, write_request,
+};
 use crate::{Decoded, ImageError, Metadata, Want};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -12,6 +14,8 @@ use std::time::Duration;
 /// How many large images may be decoded at once. Each can take gigabytes.
 const MAX_LARGE: usize = 2;
 const TIME_LIMIT: Duration = Duration::from_secs(60);
+/// How long a new helper may take to answer at all.
+const START_LIMIT: Duration = Duration::from_secs(5);
 
 /// Decodes photos in helper processes, which are started when first needed and
 /// replaced when they crash or take too long.
@@ -20,6 +24,7 @@ const TIME_LIMIT: Duration = Duration::from_secs(60);
 pub struct DecoderPool {
     program: PathBuf,
     time_limit: Duration,
+    start_limit: Duration,
     /// One place for each worker; empty if its helper is not running.
     idle: Shared<Vec<Option<Helper>>>,
     /// For full-size images, and for others that take much memory.
@@ -32,6 +37,7 @@ impl DecoderPool {
         Self {
             program: helper,
             time_limit: TIME_LIMIT,
+            start_limit: START_LIMIT,
             idle: Shared::new((0..workers.max(1)).map(|_| None).collect()),
             large_permits: Shared::new(MAX_LARGE),
         }
@@ -40,6 +46,13 @@ impl DecoderPool {
     /// Changes how long one request may take, normally 60 seconds.
     pub fn with_time_limit(mut self, limit: Duration) -> Self {
         self.time_limit = limit;
+        self
+    }
+
+    /// Changes how long a new helper may take to answer, normally 5 seconds.
+    #[doc(hidden)]
+    pub fn with_start_limit(mut self, limit: Duration) -> Self {
+        self.start_limit = limit;
         self
     }
 
@@ -117,39 +130,43 @@ impl DecoderPool {
         };
         let failure = match helper.ask(request, self.time_limit) {
             Ok(reply) => {
-                worker.helper = Some(helper);
+                if !helper.is_spent {
+                    worker.helper = Some(helper);
+                }
                 return Ok(Some(reply));
             }
             Err(failure) => failure,
         };
-        let has_answered = helper.last_answered > 0;
-        let why = helper.describe(&failure);
-        drop(helper);
-        if matches!(failure, Failure::TooLong) {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, why).into());
-        }
-        if !has_answered {
-            // Is it this file, or does the helper never work?
-            let mut fresh = self.start()?;
-            match fresh.ask(&Request::Ping, self.time_limit) {
-                Ok(Reply::Pong) => worker.helper = Some(fresh),
-                Ok(_) => return Err(ImageError::Decoder("it does not answer properly".into())),
-                Err(failure) => return Err(ImageError::Decoder(fresh.describe(&failure))),
-            }
-        }
+        // Every helper has answered before, so this is about the file.
+        let status = helper.end_status(&failure);
+        let why = describe(&failure, status);
         match failure {
             Failure::NotSent(_) => Ok(None),
-            _ => Err(ImageError::Corrupt(format!(
+            Failure::TooLong => Err(io::Error::new(io::ErrorKind::TimedOut, why).into()),
+            Failure::NoReply(_) if status.and_then(|s| s.code()) == Some(TOO_LARGE_STATUS) => Err(
+                ImageError::Unsupported("the photo is too large to open".into()),
+            ),
+            Failure::NoReply(_) => Err(ImageError::Corrupt(format!(
                 "the decoder failed on this file: {why}"
             ))),
         }
     }
 
+    /// Starts a helper and sees whether it works.
     fn start(&self) -> Result<Helper, ImageError> {
-        Helper::start(&self.program).map_err(|err| {
+        let mut helper = Helper::start(&self.program).map_err(|err| {
             let program = self.program.display();
             ImageError::Decoder(format!("cannot start {program}: {err}"))
-        })
+        })?;
+        match helper.ask(&Request::Ping, self.start_limit) {
+            Ok(Reply::Pong) => Ok(helper),
+            Ok(_) => Err(wrong_reply()),
+            Err(Failure::TooLong) => Err(ImageError::Decoder("it does not answer".into())),
+            Err(failure) => {
+                let status = helper.end_status(&failure);
+                Err(ImageError::Decoder(describe(&failure, status)))
+            }
+        }
     }
 }
 
@@ -203,8 +220,8 @@ struct Helper {
     requests: ChildStdin,
     replies: Receiver<io::Result<(u64, Reply)>>,
     last_id: u64,
-    /// 0 until the first answer.
-    last_answered: u64,
+    /// It asked to be replaced.
+    is_spent: bool,
 }
 
 impl Helper {
@@ -240,7 +257,7 @@ impl Helper {
             requests,
             replies,
             last_id: 0,
-            last_answered: 0,
+            is_spent: false,
         })
     }
 
@@ -248,8 +265,8 @@ impl Helper {
         self.last_id += 1;
         write_request(&mut self.requests, self.last_id, request).map_err(Failure::NotSent)?;
         match self.replies.recv_timeout(time_limit) {
-            Ok(Ok((id, reply))) if id == self.last_id => {
-                self.last_answered = id;
+            Ok(Ok((id, reply))) if id & !SPENT == self.last_id => {
+                self.is_spent = id & SPENT != 0;
                 Ok(reply)
             }
             Ok(Ok(_)) => Err(Failure::NoReply(io::ErrorKind::InvalidData.into())),
@@ -261,24 +278,34 @@ impl Helper {
         }
     }
 
-    /// What went wrong, with how the process ended if it did.
-    fn describe(&mut self, failure: &Failure) -> String {
-        let err = match failure {
-            Failure::TooLong => return "decoding took too long".into(),
-            Failure::NotSent(err) | Failure::NoReply(err) => err,
+    /// How the process ended, if it did.
+    fn end_status(&mut self, failure: &Failure) -> Option<ExitStatus> {
+        let (Failure::NotSent(err) | Failure::NoReply(err)) = failure else {
+            return None;
         };
         if err.kind() == io::ErrorKind::InvalidData {
-            return "it sent an answer that makes no sense".into();
+            return None;
         }
         // The stream ends a moment before the process does.
         for _ in 0..50 {
-            let child = self.process.child.as_mut();
-            if let Some(Ok(Some(status))) = child.map(Child::try_wait) {
-                return format!("it stopped with {status}");
+            let child = self.process.child.as_mut()?;
+            if let Ok(Some(status)) = child.try_wait() {
+                return Some(status);
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        format!("it stopped answering ({err})")
+        None
+    }
+}
+
+fn describe(failure: &Failure, status: Option<ExitStatus>) -> String {
+    match (failure, status) {
+        (Failure::TooLong, _) => "decoding took too long".into(),
+        (_, Some(status)) => format!("it stopped with {status}"),
+        (Failure::NotSent(err) | Failure::NoReply(err), None) => match err.kind() {
+            io::ErrorKind::InvalidData => "it sent an answer that makes no sense".into(),
+            _ => format!("it stopped answering ({err})"),
+        },
     }
 }
 

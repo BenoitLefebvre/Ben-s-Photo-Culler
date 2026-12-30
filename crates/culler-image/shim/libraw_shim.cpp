@@ -169,6 +169,10 @@ int shim_xmp(shim_raw *raw, const uint8_t **data, size_t *len) {
 
 int shim_thumb_jpeg(shim_raw *raw, int index, const uint8_t **data, size_t *len) {
   return guarded([&] {
+    // Far more than any camera's preview.
+    const auto &list = raw->lib.imgdata.thumbs_list;
+    if (index >= 0 && index < list.thumbcount && list.thumblist[index].tlength > (100u << 20))
+      return static_cast<int>(LIBRAW_UNSUPPORTED_THUMBNAIL);
     if (int err = raw->lib.unpack_thumb_ex(index))
       return err;
     const auto &thumb = raw->lib.imgdata.thumbnail;

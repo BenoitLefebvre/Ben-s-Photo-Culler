@@ -2,12 +2,15 @@
 //! library, or a file that takes forever, cannot take the app down.
 
 use crate::decode::{Budget, Stop};
-use crate::protocol::{Reply, Request, read_request, write_reply};
+use crate::protocol::{
+    MAX_REPLY, Reply, Request, SPENT, TOO_LARGE_STATUS, read_request, write_reply,
+};
 use crate::{decode, meta};
 use std::fs::File;
 use std::io::{self, BufWriter};
 use std::os::fd::AsFd;
 use std::os::unix::process::parent_id;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Set to let tests make the helper misbehave.
@@ -16,7 +19,7 @@ const TEST_COMMANDS: &str = "CULLER_DECODER_TEST_COMMANDS";
 /// Answers requests from standard input on standard output until the input
 /// closes. This is the whole of the `culler-decoder` program.
 pub fn helper_main() -> ! {
-    leave_with_parent();
+    watch();
     let allow_test_commands = std::env::var_os(TEST_COMMANDS).is_some();
     let mut input = io::stdin().lock();
     let Ok(output) = private_output() else {
@@ -25,32 +28,87 @@ pub fn helper_main() -> ! {
     let mut output = BufWriter::new(output);
     // A broken stream means the app is gone, as does its end.
     while let Ok(Some((id, request))) = read_request(&mut input) {
+        let allow_large = matches!(
+            request,
+            Request::Image {
+                allow_large: true,
+                ..
+            }
+        );
+        ALLOW_LARGE.store(allow_large, Ordering::Relaxed);
         if allow_test_commands {
             run_test_command(&request);
         }
-        if write_reply(&mut output, id, &answer(&request)).is_err() {
+        let reply = answer(&request);
+        let id = if is_spent() { id | SPENT } else { id };
+        if write_reply(&mut output, id, &reply).is_err() {
             break;
         }
     }
     std::process::exit(0)
 }
 
+/// Whether the current request may take a lot of memory.
+static ALLOW_LARGE: AtomicBool = AtomicBool::new(false);
+
 /// Ends this process soon after the app has gone, even in the middle of a file
-/// that never ends.
-fn leave_with_parent() {
+/// that never ends, and before a file that was underestimated takes all memory.
+fn watch() {
+    /// Well above what `Budget` allows, since that goes by estimates.
+    const MAX: u64 = 1_000_000_000;
+    const MAX_LARGE: u64 = 4_500_000_000;
     let parent = parent_id();
     let watch = move || {
-        while parent_id() == parent {
-            std::thread::sleep(Duration::from_millis(500));
-        }
+        let status = loop {
+            if parent_id() != parent {
+                break 0;
+            }
+            let max = if ALLOW_LARGE.load(Ordering::Relaxed) {
+                MAX_LARGE
+            } else {
+                MAX
+            };
+            if footprint().is_some_and(|bytes| bytes > max) {
+                break TOO_LARGE_STATUS;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
         // SAFETY: ends the process at once. A normal exit would clean up C
         // libraries while another thread is still using them.
-        unsafe { libc::_exit(0) }
+        unsafe { libc::_exit(status) }
     };
     // Without it, the end of the input still ends the process in most cases.
     let _ = std::thread::Builder::new()
-        .name("parent watch".into())
+        .name("watch".into())
         .spawn(watch);
+}
+
+/// Whether this process should not take another photo, because of the memory it
+/// has. Freed memory counts, and so does the image about to be sent: the system
+/// does not get either back until the process ends.
+fn is_spent() -> bool {
+    /// No photo starts with more than this.
+    const MAX_AT_START: u64 = 500_000_000;
+    // Writing the reply can take this much more.
+    footprint().is_some_and(|bytes| bytes > MAX_AT_START - MAX_REPLY as u64)
+}
+
+/// The memory that the system charges this process for.
+#[cfg(target_os = "macos")]
+fn footprint() -> Option<u64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v0>::zeroed();
+    // SAFETY: the buffer has the type that goes with the requested version, and
+    // all zeros is a valid value for it.
+    unsafe {
+        let buffer = usage.as_mut_ptr().cast();
+        let result = libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V0, buffer);
+        (result == 0).then(|| usage.assume_init().ri_phys_footprint)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn footprint() -> Option<u64> {
+    None
 }
 
 /// Moves standard output elsewhere, for replies only. What libraries print
@@ -96,6 +154,16 @@ fn run_test_command(request: &Request) {
     }
     if path.ends_with("hang.test-command") {
         std::thread::sleep(Duration::from_secs(3600));
+    }
+    if path.ends_with("fill.test-command") {
+        let memory = vec![1u8; 1_500_000_000];
+        std::thread::sleep(Duration::from_secs(1));
+        drop(std::hint::black_box(memory));
+    }
+    if path.ends_with("slow.test-command") {
+        let memory = vec![1u8; 400_000_000];
+        std::thread::sleep(Duration::from_millis(500));
+        drop(std::hint::black_box(memory));
     }
     if path.ends_with("print.test-command") {
         println!("something that a library might print");

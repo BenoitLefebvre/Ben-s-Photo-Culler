@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-30-photo-culler-design.md`
 
-**The three plans:** (1) this one. (2) Stage 2: full RAW development on the GPU, tuned to Lightroom exports. (3) Compare view, copy/move/Trash, `.app` bundle with bundled libraries. Until plan 2, edited photos show stage 1 only.
+**The three plans:** (1) this one. (2) Stage 2: full RAW development on the GPU, tuned to Lightroom exports. (3) Compare view, copy/move/Trash, `.app` bundle with bundled libraries and an `.icns` made from the user's `icon.svg`. Until plan 2, edited photos show stage 1 only.
 
 ## Global Constraints
 
@@ -236,7 +236,7 @@ pub struct Library; impl Library {
 
 - [ ] **Step 1:** Write failing tests: every key in the spec's table maps to its command, except `C` (plan 3); `3` rates the whole selection; pressing `6` twice clears the label; `X` twice clears the rejection; typing in a text field triggers no command; a 6,000-photo grid lays out only visible rows plus one on each side; a rated photo that leaves the filter stays until the focus moves; no commands fire with an empty folder.
 - [ ] **Step 2:** Implement the three resizable panels, lazy folder tree (home, Pictures, volumes, favorites), include-subfolders toggle, sort and filter bar, thumbnail size slider and status bar. Cells show image, name, stars, label, reject, pair mark and badge. Rejected photos are dimmed. Neutral dark gray theme. Failed photos show their reason on hover. An empty folder, a disconnected volume and "no photos match the filter" each have their own message. Settings persist: last folder, panel widths, thumbnail size, sort, favorites, auto-advance (off).
-- [ ] **Step 3:** Tag the window's Metal layer as Display P3 in `platform/macos.rs`. Free textures that scroll far out of view. Repaint only when `poll` or input requires it.
+- [ ] **Step 3:** Tag the window's Metal layer as Display P3 in `platform/macos.rs`. Use the user's `icon.svg` (repo root) as the window and Dock icon: commit a 512-pixel PNG rendered from it at `crates/culler-app/assets/icon.png` and embed that; do not alter the SVG. Free textures that scroll far out of view. Repaint only when `poll` or input requires it.
 - [ ] **Step 4:** Tests pass. Commit.
 
 ### Task 11: Details and loupe

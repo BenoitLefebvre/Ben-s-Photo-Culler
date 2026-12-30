@@ -1,11 +1,13 @@
 //! Turning a photo file of any kind into pixels. Runs in the helper process.
 
 use crate::color::{self, Rows, Source};
+use crate::embedded::{self, Embedded};
 use crate::heif::HeifFile;
 use crate::psd::PsdFile;
 use crate::raw::RawFile;
 use crate::tiff::{self, Contents};
 use crate::{Decoded, Frame, ImageError, LinearBuf, PixelBuf, RawInfo, Want, meta};
+use image::codecs::png::PngDecoder;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
@@ -32,9 +34,9 @@ pub(crate) fn check_size(width: u32, height: u32) -> Result<(), ImageError> {
 
 /// Above this many bytes, an image counts as large, and only two of those are
 /// decoded at once.
-const LARGE: u64 = 300_000_000;
+pub(crate) const LARGE: u64 = 300_000_000;
 /// Above this many bytes, an image is not decoded at all.
-const TOO_LARGE: u64 = 3_000_000_000;
+pub(crate) const TOO_LARGE: u64 = 3_000_000_000;
 
 /// Why decoding ended without an image.
 #[derive(Debug)]
@@ -62,6 +64,20 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
+    /// The most that decoding may take.
+    fn limit(&self) -> u64 {
+        if self.allow_large { TOO_LARGE } else { LARGE }
+    }
+
+    /// For when a decoder itself finds that it needs more than the limit.
+    pub(crate) fn exceeded(&self) -> Stop {
+        if self.allow_large {
+            ImageError::Unsupported("the image needs too much memory to decode".into()).into()
+        } else {
+            Stop::Large
+        }
+    }
+
     /// `bytes` is an estimate of the most that decoding takes at one time.
     pub(crate) fn check(&self, bytes: u64) -> Result<(), Stop> {
         if bytes > TOO_LARGE {
@@ -162,8 +178,11 @@ pub(crate) fn image(path: &Path, want: Want, budget: &Budget) -> Result<Decoded,
     let is_adobe_rgb = exif.as_ref().is_some_and(meta::is_adobe_rgb);
     let mut from_preview = false;
     let (pixels, full_size) = match kind {
-        Kind::Jpeg => jpeg(&std::fs::read(path)?, min_edge, is_adobe_rgb, budget)?,
-        Kind::Heif(file) => {
+        Kind::Jpeg => {
+            budget.check(std::fs::metadata(path)?.len())?;
+            jpeg(&std::fs::read(path)?, min_edge, is_adobe_rgb, budget)?
+        }
+        Kind::Heif(mut file) => {
             let (width, height) = file.size();
             let upright = file.decode(min_edge, budget)?;
             // The size is that of the upright image.
@@ -177,19 +196,25 @@ pub(crate) fn image(path: &Path, want: Want, budget: &Budget) -> Result<Decoded,
         Kind::Psd(psd) => {
             let full_size = (psd.width, psd.height);
             check_size(psd.width, psd.height)?;
-            let by = reduction(full_size, min_edge);
-            // It is read in strips, so only the result is held.
-            let strips = color::working_bytes(psd.width, psd.height, 2, by);
-            budget.check(area(full_size) * 3 / u64::from(by).pow(2) + strips)?;
-            (psd.decode(by)?, full_size)
+            (
+                psd.decode(reduction(full_size, min_edge), budget)?,
+                full_size,
+            )
         }
         Kind::Raster(format) => raster(path, format, min_edge, budget)?,
         Kind::RejectedRaw(err, contents) => {
             from_preview = true;
-            let previews = usable_previews(&File::open(path)?, &contents);
+            let file = File::open(path)?;
+            let previews = usable_previews(&file, &contents);
             let full_size = rejected_size(&contents, &previews);
             let previews = in_order_of_use(previews, min_edge);
-            match decode_first(previews, None, is_adobe_rgb, min_edge, budget)? {
+            match decode_first(
+                previews,
+                Origin::File(&file),
+                is_adobe_rgb,
+                min_edge,
+                budget,
+            )? {
                 Some(pixels) => (pixels, full_size),
                 None => return Err(err.into()),
             }
@@ -206,6 +231,11 @@ pub(crate) fn image(path: &Path, want: Want, budget: &Budget) -> Result<Decoded,
     })
 }
 
+/// Bytes of the result, `by` times smaller than the image.
+pub(crate) fn result_bytes((width, height): (u32, u32), by: u32) -> u64 {
+    area((width.div_ceil(by), height.div_ceil(by))) * 3
+}
+
 fn area((width, height): (u32, u32)) -> u64 {
     u64::from(width) * u64::from(height)
 }
@@ -220,19 +250,49 @@ pub(crate) fn reduction((width, height): (u32, u32), min_edge: Option<u32>) -> u
     }
 }
 
-/// A decoder for an image that the `image` crate handles.
+/// A decoder for an image that the `image` crate handles, and what else is in
+/// the file. The decoder keeps what it needs for its work below `max_bytes`,
+/// but the image itself is up to the caller.
 pub(crate) fn raster_decoder(
     path: &Path,
     format: ImageFormat,
-) -> Result<impl ImageDecoder, ImageError> {
-    let mut reader = ImageReader::with_format(BufReader::new(File::open(path)?), format);
+    max_bytes: u64,
+) -> Result<(Box<dyn ImageDecoder>, Embedded), image::ImageError> {
+    let file = File::open(path)?;
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(TOO_LARGE);
+    limits.max_alloc = Some(max_bytes);
+    if format == ImageFormat::Png {
+        let (png, embedded) = embedded::png(file)?;
+        return Ok((Box::new(PngDecoder::with_limits(png, limits)?), embedded));
+    }
+    let mut embedded = match format {
+        ImageFormat::WebP => embedded::webp(&file),
+        ImageFormat::Tiff => {
+            let contents = tiff::scan(&file)?;
+            let read = |place: Option<(u64, u64)>| {
+                let (at, len) = place?;
+                embedded::read_block(&file, at, len)
+            };
+            Embedded {
+                icc: read(contents.icc),
+                xmp: read(contents.xmp),
+            }
+        }
+        _ => Embedded::default(),
+    };
+    let mut reader = ImageReader::with_format(BufReader::new(file), format);
     reader.limits(limits);
-    reader.into_decoder().map_err(raster_error)
+    let mut decoder = reader.into_decoder()?;
+    if format == ImageFormat::Gif {
+        // Limited to 50 MB by the decoder.
+        embedded.icc = decoder.icc_profile().ok().flatten();
+        embedded.xmp = decoder.xmp_metadata().ok().flatten();
+        embedded.icc.take_if(|icc| icc.len() > embedded::MAX_BLOCK);
+    }
+    Ok((Box::new(decoder), embedded))
 }
 
-fn raster_error(err: image::ImageError) -> ImageError {
+pub(crate) fn raster_error(err: image::ImageError) -> ImageError {
     match err {
         image::ImageError::IoError(err) if err.kind() != std::io::ErrorKind::UnexpectedEof => {
             ImageError::Io(err)
@@ -250,7 +310,11 @@ fn raster(
     min_edge: Option<u32>,
     budget: &Budget,
 ) -> Result<(PixelBuf, (u32, u32)), Stop> {
-    let mut decoder = raster_decoder(path, format)?;
+    let stop = |err| match err {
+        image::ImageError::Limits(_) => budget.exceeded(),
+        err => raster_error(err).into(),
+    };
+    let (decoder, embedded) = raster_decoder(path, format, budget.limit()).map_err(stop)?;
     let full_size = decoder.dimensions();
     check_size(full_size.0, full_size.1)?;
     let by = reduction(full_size, min_edge);
@@ -260,6 +324,13 @@ fn raster(
     let (passing, lasting) = match format {
         ImageFormat::Png | ImageFormat::Bmp => (0, 0),
         ImageFormat::WebP => (0, decoded / 2),
+        // The frame has its own size. It is read as numbers of colors and, if
+        // it does not fill the screen, turned into a second image.
+        ImageFormat::Gif => {
+            let frame = embedded::gif_frame(File::open(path)?).unwrap_or_default();
+            let copy = if frame == full_size { 0 } else { 4 };
+            (area(frame) * (1 + copy), 0)
+        }
         _ => (decoded, 0),
     };
     // Colors in floating point are turned into 16-bit ones first.
@@ -267,13 +338,13 @@ fn raster(
     let depth = u32::from(color.bytes_per_pixel() / color.channel_count());
     let is_float = depth == 4;
     let converted = if is_float { decoded / 2 } else { 0 };
-    let result = area(full_size) * 3 / u64::from(by).pow(2);
+    let result = result_bytes(full_size, by);
     let strips = color::working_bytes(full_size.0, full_size.1, depth.min(2), by);
     let highest = passing.max(converted + strips + result) + lasting;
     budget.check(decoded.saturating_add(highest))?;
 
-    let source = Source::from_icc(decoder.icc_profile().ok().flatten());
-    let image = DynamicImage::from_decoder(decoder).map_err(raster_error)?;
+    let source = Source::from_icc(embedded.icc);
+    let image = DynamicImage::from_decoder(decoder).map_err(stop)?;
     let pixels = match image {
         DynamicImage::ImageLuma8(i) => finish(&i, full_size, &source, by),
         DynamicImage::ImageLumaA8(i) => finish(&i, full_size, &source, by),
@@ -444,10 +515,16 @@ struct Preview {
 }
 
 enum Jpeg {
-    /// Already read, to find its size.
-    Bytes(Vec<u8>),
+    /// Its start and length in the file.
+    Place(u64, usize),
     /// Its place in LibRaw's list.
     Index(i32),
+}
+
+/// Where to read previews from.
+enum Origin<'a> {
+    File(&'a File),
+    Raw(&'a mut RawFile),
 }
 
 impl Preview {
@@ -455,12 +532,13 @@ impl Preview {
         self.width.max(self.height)
     }
 
-    fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
-        let (width, height) = describe_jpeg(ZCursor::new(&bytes)).size.ok()?;
+    /// `start` is the JPEG, or as much of it as has the size.
+    fn measured(start: &[u8], jpeg: Jpeg) -> Option<Self> {
+        let (width, height) = describe_jpeg(ZCursor::new(start)).size.ok()?;
         Some(Self {
             width,
             height,
-            jpeg: Jpeg::Bytes(bytes),
+            jpeg,
         })
     }
 
@@ -486,8 +564,10 @@ fn previews(raw: &mut RawFile, read_unlisted: bool) -> Vec<Preview> {
                 jpeg: Jpeg::Index(thumb.index),
             });
         } else if read_unlisted {
+            // Read again if used, so that only one is held at a time.
             let bytes = raw.thumb(thumb.index).ok();
-            found.extend(bytes.and_then(Preview::from_bytes));
+            let measure = |bytes: Vec<u8>| Preview::measured(&bytes, Jpeg::Index(thumb.index));
+            found.extend(bytes.and_then(measure));
         }
     }
     // Some small previews have black bars to fill another shape.
@@ -503,15 +583,17 @@ fn previews(raw: &mut RawFile, read_unlisted: bool) -> Vec<Preview> {
 /// ones do not count: they would pass for a complete but tiny photo.
 fn usable_previews(file: &File, contents: &Contents) -> Vec<Preview> {
     const MIN_EDGE: u32 = 500;
-    let read = |&(at, len): &(u64, usize)| {
-        let mut bytes = vec![0; len];
-        file.read_exact_at(&mut bytes, at).ok()?;
-        Preview::from_bytes(bytes)
+    /// Enough for everything before the pixels.
+    const MAX_HEADER: usize = 1 << 20;
+    let measure = |&(at, len): &(u64, usize)| {
+        let mut start = vec![0; len.min(MAX_HEADER)];
+        file.read_exact_at(&mut start, at).ok()?;
+        Preview::measured(&start, Jpeg::Place(at, len))
     };
     let mut found: Vec<_> = contents
         .jpegs
         .iter()
-        .filter_map(read)
+        .filter_map(measure)
         .filter(|p| p.long_edge() >= MIN_EDGE)
         .collect();
     found.sort_by_key(Preview::long_edge);
@@ -550,20 +632,22 @@ fn in_order_of_use(previews: Vec<Preview>, min_edge: Option<u32>) -> Vec<Preview
 /// Decodes the first preview that is not damaged.
 fn decode_first(
     previews: Vec<Preview>,
-    mut raw: Option<&mut RawFile>,
+    mut origin: Origin,
     is_adobe_rgb: bool,
     min_edge: Option<u32>,
     budget: &Budget,
 ) -> Result<Option<PixelBuf>, Stop> {
     for preview in previews {
-        let bytes = match (preview.jpeg, &mut raw) {
-            (Jpeg::Bytes(bytes), _) => bytes,
-            (Jpeg::Index(index), Some(raw)) => match raw.thumb(index) {
-                Ok(bytes) => bytes,
-                Err(_) => continue,
-            },
-            (Jpeg::Index(_), None) => continue,
+        let bytes = match (preview.jpeg, &mut origin) {
+            (Jpeg::Place(at, len), Origin::File(file)) => {
+                budget.check(len as u64)?;
+                let mut bytes = vec![0; len];
+                file.read_exact_at(&mut bytes, at).map(|()| bytes).ok()
+            }
+            (Jpeg::Index(index), Origin::Raw(raw)) => raw.thumb(index).ok(),
+            _ => None,
         };
+        let Some(bytes) = bytes else { continue };
         match jpeg(&bytes, min_edge, is_adobe_rgb, budget) {
             Ok((pixels, _)) => return Ok(Some(pixels)),
             Err(Stop::Large) => return Err(Stop::Large),
@@ -598,7 +682,9 @@ fn raw(mut raw: RawFile, min_edge: Option<u32>, budget: &Budget) -> Result<Decod
         found.retain(|p| (p.width, p.height) == full_size);
     }
     let is_adobe_rgb = info.adobe_rgb;
-    if let Some(pixels) = decode_first(found, Some(&mut raw), is_adobe_rgb, min_edge, budget)? {
+    if let Some(pixels) =
+        decode_first(found, Origin::Raw(&mut raw), is_adobe_rgb, min_edge, budget)?
+    {
         return Ok(decoded(pixels, true));
     }
 
@@ -606,21 +692,23 @@ fn raw(mut raw: RawFile, min_edge: Option<u32>, budget: &Budget) -> Result<Decod
     // LibRaw 0.22 was measured at 6.3 and 19.7. The second is rounded down so
     // that the largest sensors, with 151 megapixels, are not refused.
     let bytes_per_pixel = if is_half { 7 } else { 19 };
-    budget.check(area((info.width, info.height)) * bytes_per_pixel)?;
-    if !budget.allow_large {
+    let developed = match budget.check(area((info.width, info.height)) * bytes_per_pixel) {
         // Half-size decoding is slow and uses every core, whatever its size.
-        return Err(Stop::Large);
-    }
-    match raw.decode(is_half) {
+        Ok(()) if !budget.allow_large => return Err(Stop::Large),
+        Ok(()) => raw.decode(is_half),
+        Err(Stop::Large) => return Err(Stop::Large),
+        Err(Stop::Failed(err)) => Err(err),
+    };
+    match developed {
         Ok(linear) => {
             drop(raw);
             let frame = frame_in(&linear, &info, is_half);
             Ok(decoded(color::linear_to_p3(&linear, frame), false))
         }
-        // Damaged sensor data, or a kind that LibRaw cannot decode.
+        // Damaged sensor data, a kind that LibRaw cannot decode, or too much.
         Err(err) => {
             let found = in_order_of_use(previews(&mut raw, true), min_edge);
-            decode_first(found, Some(&mut raw), is_adobe_rgb, min_edge, budget)?
+            decode_first(found, Origin::Raw(&mut raw), is_adobe_rgb, min_edge, budget)?
                 .map(|pixels| decoded(pixels, true))
                 .ok_or(Stop::Failed(err))
         }
