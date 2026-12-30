@@ -1,5 +1,7 @@
 # BenPhotoCuller: design
 
+The name shown to the user is "Ben's Photo Culler".
+
 Date: 2026-12-30. Status: approved 2026-12-30.
 
 "Decided" marks what the user asked for or chose. "Call" marks the designer's proposal, open to correction.
@@ -57,16 +59,78 @@ Creating or changing develop edits, cloud sync, AI picking, a catalog to import 
 All three panels are resizable, and the side panels can be hidden. Dark neutral theme (call), so the interface does not tint how color is judged.
 
 ### Folders
-Home, Pictures and mounted volumes as roots, with user-pinned favorites. Folders expand lazily. Selecting one shows only its own photos; a toggle includes subfolders. The last folder reopens at launch. A disconnected volume shows a clear message and recovers when it returns.
+**Path bar** (requested by the user): a bar across the window, directly above the panels, shows the full path of the open folder, for example "Drive › Photos › 2026 › Shoot". Each part is a button that opens that folder.
+
+- Builder's calls: the path starts at the volume, with its icon and name. A path too long for the bar shortens in the middle to a "…" button that lists the hidden parts, so the volume and the last folders stay visible. Right-click offers "Copy path". On a disconnected drive the path stays visible. With "Include subfolders" on, it shows the folder that was opened.
+
+The left panel has three tabs at its top (requested by the user, as in Bridge and BridgeCraft): **Favorites**, **Places** and **Volumes**.
+
+- Places: home and Pictures as roots.
+- Volumes: the mounted volumes as roots.
+- Favorites: the folders the user has added, for quick access. A favorite opens with one click and expands to show its subfolders, like any other folder.
+- A folder is added with the button on its row, by right-clicking it in any tab or on its tile in the grid, with "Add current folder" in the Favorites tab, or by dragging a folder from Finder onto that tab. It is removed the same way. Removing a favorite never touches the folder itself.
+- Builder's calls: favorites keep the order they were added in and can be dragged into another; two with the same name also show their parent folder; a favorite on a disconnected drive stays listed, dimmed, and works again when the drive returns; an empty Favorites tab says how to add one; the tab in use is remembered; switching tabs never changes the open folder. When a folder is opened from the path bar or the grid, the panel shows it in the current tab if that tab contains it, and otherwise switches to Places or Volumes.
+
+Folders expand lazily. Selecting one shows only its own photos; a toggle includes subfolders. The last folder reopens at launch. A disconnected volume shows a clear message and recovers when it returns.
+
+Each row shows the icon macOS has for that folder or volume (requested by the user): home, Pictures, external drives, memory cards, and custom icons included. The same icons are used for folder tiles in the grid. They load without blocking the window, with a plain folder shape until then, and are sharp at 1x and 2x.
 
 ### Thumbnails
-A virtualized grid with adjustable size. Each cell shows the image, name, stars, label color, reject mark, RAW+JPEG mark and edited badge. Sort by capture time (default), name, rating, size or date modified. Filter by minimum or exact rating, unrated, label, rejected, file type and edited state. When a rating makes a photo leave the active filter, it stays until the selection moves on.
+A virtualized grid with adjustable size. Each cell shows the image, name, stars, label color, reject mark, RAW+JPEG mark and edited badge. Sort by capture time (default), name, rating, size or date modified. Filters are described below. When a rating makes a photo leave the active filter, it stays until the selection moves on.
+
+**Filter menu** (requested by the user, modeled on BridgeCraft's filter panel; replaces the minimum-rating filter and the separate filter buttons): one Filter button opens a panel of sections that fold open and shut. Each section lists checkboxes with their number of photos, for example "5 stars (158)".
+
+| Section | Options |
+|---|---|
+| Labels | each label, no label |
+| Ratings | each star rating, no rating, rejected |
+| File type | all RAW photos, then each type by extension, such as CR3 or JPEG |
+| Edits | edited, not edited |
+| Color mode | RGB, grayscale, CMYK, Lab and others; RAW photos count as RGB, or grayscale for a monochrome sensor |
+| Keywords | each keyword, no keywords |
+| Copyright | each copyright notice, no copyright |
+| Date created | each capture day, newest first, no date |
+| Date modified | each day, newest first |
+| Orientation | landscape, portrait, square |
+| Aspect ratio | common ratios such as 3:2, 4:3, 16:9, 1:1, and other |
+| Camera | each camera model, unknown |
+| Lens | each lens, unknown |
+| ISO | each value, lowest first, unknown |
+
+- Only values that occur in the open folder are listed.
+- Any combination can be checked, for example 3 and 5 stars without 4. Checks within a section add up; sections narrow each other. Nothing checked in a section means no limit.
+- "All keywords", at the bottom, shows only photos that have every checked keyword instead of any of them.
+- The pin keeps the checks when another folder is opened. Without it, opening another folder clears them. The X clears all checks.
+- The menu stays open while checking, and the grid updates at once.
+- Builder's calls: Labels, Ratings and File type start open, the others shut, and the app remembers this. A shut section with a check in it says so. Counts cover the whole open folder and follow new ratings. A checked option stays listed even when its count falls to 0, so it can be unchecked. The button shows clearly that a filter is on, with the active choices named beside it where there is room. A long section scrolls with the panel.
+- Orientation and aspect ratio are those of the photo as shown, after rotation and crop. A RAW+JPEG pair counts under both of its types. Keywords and copyright come from the sidecar, or from the file when the sidecar has none.
+- Color mode, keywords, copyright, capture date, orientation, aspect ratio, camera, lens and ISO need each photo to be read first. Until that is done the section says how many are left, and photos not yet read stay hidden while a check in that section is on.
+
+**Subfolders in the grid** (requested by the user): when the open folder has subfolders, each appears as a folder icon with its name, before the photos and in name order. The builder's calls:
+
+- Double-click, or Enter when it has the focus, opens the folder; the folder panel follows. A button and Cmd+Up go to the parent folder. Going back up puts the focus on the folder just left.
+- Folder tiles have the size of a photo cell and are always listed first, whatever the photo sort. Photo filters do not hide them. They are not counted as photos.
+- Arrow keys reach them. Rating, label and reject keys do nothing on a folder, and a folder is never part of a photo selection.
+- They are hidden while "Include subfolders" is on, since those photos are already shown. Hidden folders and app or library packages are left out.
+- A folder with only subfolders shows its tiles instead of "No photos here". Folders that appear or disappear on disk update the grid.
+- Photos can be dropped on a folder tile, as on the folder panel.
 
 ### Details
 Preview; file name, folder, size, dimensions, file dates; camera, lens, focal length, aperture, shutter, ISO, exposure compensation, flash, white balance, capture time, GPS as text; rating and label controls; a summary of develop edits, including those not shown. A collapsed section lists all remaining EXIF tags. Selected text can be copied.
 
 ### Full-screen and compare
-Space opens a loupe with next/previous. `Z` toggles fit and 100%. Compare shows 2 to 4 selected photos with synchronized zoom and pan; rating applies to the focused one.
+Space opens a loupe with next/previous; Space or Esc closes it.
+
+Requested by the user: a full-screen option, click to zoom, zoom with the mouse scroll, and a default zoom chosen at the top. The details are the builder's calls:
+
+- **Full screen:** a button in the loupe's bar, and `F`, show the photo alone on the whole screen, without panels or bars, on neutral dark gray. The bar and the photo's name, rating and label appear when the pointer moves to the top edge. All rating keys work and briefly show the new rating. An option, "Open in full screen", makes Space go there directly. Esc returns to where full screen was opened from.
+- **Click to zoom:** a click zooms to the default zoom, keeping the clicked point under the pointer. Another click returns to fit. Dragging while zoomed pans and never counts as a click. `Z` does the same, around the pointer, or the center if the pointer is outside the photo.
+- **Scroll to zoom:** scrolling, or pinching on a trackpad, zooms smoothly around the pointer, from fit to 800%. Fit is the smallest size.
+- **Default zoom:** a menu at the top of the loupe: 50%, 100% (initial), 200%, 300%, 400% or Fill. The bar also shows the current zoom.
+- **Keep zoom:** an option, off at first, keeps the zoom and position when moving to the next photo, to compare sharpness in a series. When it is off, each photo opens at fit.
+- 100% means one image pixel per physical screen pixel. These options are remembered between runs.
+
+Compare shows 2 to 4 selected photos with synchronized zoom and pan; rating applies to the focused one.
 
 ### Keys
 
@@ -76,7 +140,7 @@ Space opens a loupe with next/previous. `Z` toggles fit and 100%. Compare shows 
 | `1`-`5`, `0` | rate, clear rating or rejection |
 | `X` | toggle reject |
 | `6`-`9` | red, yellow, green, blue label; pressing again clears it |
-| Space, `Z`, `C`, Esc | loupe, 100% zoom, compare, back |
+| Space, `F`, `Z`, `C`, Esc | loupe, full screen, default zoom, compare, back |
 | `O` | switch between camera original and edited look |
 | Cmd+Z, Shift+Cmd+Z | undo and redo rating, label and reject changes |
 
@@ -84,6 +148,16 @@ In the grid, a rating applies to the whole selection. An option (off by default)
 
 ### Finishing
 Copy or move the selected or filtered photos to a chosen folder, with sidecars and paired files. A copy is checked by size and content hash; a move across volumes deletes the source only after that check. Name collisions are resolved up front by a choice of skip or add a suffix; never overwrite. "Move rejects to Trash" names the count and folder and asks for confirmation. There is no permanent delete.
+
+### Working with files and other apps
+Requested by the user: open photos in other apps, drag them out, create folders, and drag photos between folders. The rest of this section is the builder's call.
+
+- **Open in:** a menu, also on right click, lists the apps on the computer that can open the selected photos, the default first, plus "Other..." and recently used apps. It opens the original files, all in one request. A command shows the photos in Finder.
+- **Drag out:** dragging selected photos onto another app or a Finder window hands over the original image files, never a cached preview. Sidecars are not included, since most apps would reject them; an app that reads sidecars finds them beside the original. For a RAW+JPEG pair, the RAW is handed over. The other app can copy the files but not move them.
+- **New folder:** from the folder panel, inside the chosen folder. Renaming is possible right after creating. An existing or invalid name is explained, never overwritten.
+- **Drag to a folder:** dropping on the folder panel moves photos within a drive and copies them to another drive, as Finder does. Option always copies, and Command always moves. The pointer shows the action and the number of photos. Sidecars and paired files go along. Copies, collisions and moves follow the rules under Finishing.
+- Moves and copies can be undone with Cmd+Z while the files are unchanged. Progress is shown, and stopping midway leaves every photo complete in one place.
+- Dragging a photo that is not selected drags that photo alone.
 
 ## Formats
 
@@ -129,7 +203,11 @@ Any photo shown with develop edits has an "Edited (approx.)" badge. If masks, he
 Images are color managed: embedded profiles (sRGB, Adobe RGB, Display P3 and others) are honored, the working output and cache are Display P3, and the window is tagged so macOS converts to the actual display. Images without a profile are treated as sRGB.
 
 ### Cache
-In the user's cache folder, never beside the photos. The key covers file path, size, modification time, the develop fields of the sidecar, renderer version and output size. A rating change must not invalidate an image. Default limit 10 GB, least recently used removed first, with a clear button.
+**Nothing is cached on disk** (decided by the user). Rendered images live in memory only and are gone when the app exits, even after a crash.
+
+Thumbnails and larger previews are kept compressed in memory, beside the smaller set of decoded images on screen. Limits: 1 GB compressed and 1.5 GB decoded, least recently used removed first; a removed image is made again when needed. The key covers file path, size, modification time, the develop fields of the sidecar, renderer version and output size. A rating change must not invalidate an image. Returning to a folder within one run is fast; after a restart, its thumbnails are made again, visible ones first.
+
+The only files the app writes are sidecars, its settings, and a short note if ratings could not be saved at exit.
 
 ## Structure
 
@@ -171,4 +249,4 @@ Targets on this Mac with the reference shoot (calls, to be measured, not yet dem
 
 ## Left to the builder
 
-Crate versions, how LibRaw and libheif (both LGPL) are bound and bundled, exact develop math, cache storage format, thread counts, icon and spacing details.
+Crate versions, how LibRaw and libheif (both LGPL) are bound and bundled, exact develop math, thread counts, icon and spacing details.

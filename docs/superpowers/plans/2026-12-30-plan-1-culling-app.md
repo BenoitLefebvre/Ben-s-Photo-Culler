@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-30-photo-culler-design.md`
 
-**The three plans:** (1) this one. (2) Stage 2: full RAW development on the GPU, tuned to Lightroom exports. (3) Compare view, copy/move/Trash, `.app` bundle with bundled libraries and an `.icns` made from the user's `icon.svg`. Until plan 2, edited photos show stage 1 only.
+**The three plans:** (1) this one. (2) Stage 2: full RAW development on the GPU, tuned to Lightroom exports. (3) Compare view, copy/move/Trash, "Open in", dragging photos to other apps and between folders, new folders, `.app` bundle with bundled libraries and an `.icns` made from the user's `icon.svg`. Until plan 2, edited photos show stage 1 only.
 
 ## Global Constraints
 
@@ -239,21 +239,60 @@ pub struct Library; impl Library {
 - [ ] **Step 3:** Tag the window's Metal layer as Display P3 in `platform/macos.rs`. Use the user's `icon.svg` (repo root) as the window and Dock icon: commit a 512-pixel PNG rendered from it at `crates/culler-app/assets/icon.png` and embed that; do not alter the SVG. Free textures that scroll far out of view. Repaint only when `poll` or input requires it.
 - [ ] **Step 4:** Tests pass. Commit.
 
+### Task 9b: Keep the image cache in memory
+
+**Files:** `crates/culler-app/src/{cache,library,app}.rs`, `src/jobs*`; tests in `cache.rs` and `crates/culler-app/tests/library.rs`.
+
+Requirements: the spec's "Cache". This replaces the disk cache of Task 9 and wins over its text.
+
+- [ ] **Step 1:** Write failing tests: after opening a folder, viewing photos large and shutting down, no file exists that was not there before, except sidecars that were rated; returning to a folder in the same run decodes nothing again; a changed crop makes a new image and a rating does not; the compressed limit holds with 6,500 thumbnails and removes the least recently used first; a removed thumbnail comes back when scrolled to; background filling stops at the limit instead of replacing its own images in a loop.
+- [ ] **Step 2:** Implement. The store keeps JPEG quality 92 by the same key, shared between workers. Remove the disk code, the cache folder, `CULLER_CACHE_DIR`, `cache_limit` as a disk size, and `clear_cache`. Decompression happens on workers, never on the window's thread.
+- [ ] **Step 3:** Measure memory for 6,500 thumbnails. Tests pass. Commit.
+
+### Task 10b: Subfolders in the grid, folder icons, panel tabs and path bar
+
+**Files:** `crates/culler-core/src/kind.rs`, `crates/culler-app/src/{app,command,settings,tree}.rs`, `src/ui/{folders,grid,marks,toolbar}.rs`, a new `src/ui/path_bar.rs`, `src/platform/{mod,macos}.rs`; test `crates/culler-app/tests/ui.rs`.
+
+Requirements: the spec's "Subfolders in the grid", except dropping photos on a tile (plan 3), and the folder icons, the path bar and the three tabs described under "Folders". The groups that already exist in the tree (Favorites, Places, Volumes) become the tabs; saved favorites are kept. Listing happens off the UI thread. Also add `psb` to the file types, read as PSD.
+
+- [ ] **Step 1:** Write failing tests: tiles come first and in name order under every sort and filter; double-click and Enter open; Cmd+Up returns with the focus on the folder just left; `3`, `6` and `X` with a tile focused change no photo, including the photos selected before; Cmd+A and Shift+arrows never select a tile; no tiles with "Include subfolders" on; a folder with only subfolders shows no "No photos here"; a folder created on disk appears; a `.psb` is listed; favorites can be added from a row, a tile, the open folder and a dropped folder (a dropped file adds nothing), never twice, and are removed and reordered; tabs, favorites and their order survive a restart; an older settings file loads; a favorite on a missing drive stays and recovers; switching tabs leaves the open folder and selection alone; each part of the path opens its folder, and the panel follows, changing tab only when the current one does not contain it; a long path keeps the volume and the last folders, with the hidden parts in the "…" menu; the path of a folder on a missing drive stays visible; accented and very long names.
+- [ ] **Step 2:** Implement. Icons come from macOS (`NSWorkspace`), are fetched without blocking the window even when a drive is asleep or gone, and are cached by path and refreshed when a volume returns. A neutral vector folder stands in until then and on other systems. Names in the panel stay aligned while icons load; test this with an injected icon source.
+- [ ] **Step 3:** Render frames of the three tabs, with several favorites and with none, of the path bar with a short and a very long path at 900x600 and larger, and frames with tiles beside landscape and portrait photos at small and large sizes, and look at them. Tests pass. Commit.
+
+### Task 10c: Filter menu
+
+**Files:** `crates/culler-core/src/view.rs`, `crates/culler-app/src/app.rs`, `src/settings.rs`, `src/ui/toolbar.rs`, a new `src/ui/filter.rs`; tests in `view.rs` and `crates/culler-app/tests/ui.rs`.
+
+Requirements: the spec's "Filter menu", every section except Color mode, Keywords and Copyright (and the "All keywords" box), which are Task 10d.
+
+- [ ] **Step 1:** Write failing tests: 3 and 5 checked shows both and not 4; ratings and labels narrow each other; "No rating" and "Rejected" are separate; "All RAW photos" and one RAW type; a RAW+JPEG pair counts under both types; only occurring values are listed, with exact counts; orientation and aspect ratio follow rotation and crop; days are local calendar days; camera, lens and ISO list each value once, ISO in number order, and photos without one under "Unknown"; a photo not read yet is hidden by a check that needs its metadata, appears once read if it matches, and the section shows how many are left; rating a photo updates the counts, while it stays in place until the focus moves; a checked option with no photos left stays listed; the pin keeps the checks in another folder, and without it they are cleared; the menu stays open after a check; no rating key acts while it is open; the X shows everything; open and shut sections are remembered; a changed filter never changes which photo a later key rates without the highlight showing it.
+- [ ] **Step 2:** Implement. `Filter` holds a set of checked values per section. Counts are computed once per change, not per frame, for 6,500 photos, and not again for each single photo while a folder is being read.
+- [ ] **Step 3:** Render frames with the menu open, with few and with many options, at 900x600 and larger, and look at them. Tests pass. Commit.
+
+### Task 10d: Filter by keywords, copyright and color mode
+
+**Files:** `crates/culler-xmp/src/lib.rs`, `src/read.rs`; `crates/culler-image/src/lib.rs`, `src/meta.rs`, `src/protocol.rs`; `crates/culler-core/src/view.rs`; `crates/culler-app/src/ui/filter.rs`; tests beside each.
+
+Interfaces: `XmpData` gains `keywords: Vec<String>` (`dc:subject`) and `copyright: Option<String>` (`dc:rights`, the `x-default` text). `Metadata` gains the color mode, and the file's own keywords and copyright (embedded XMP, else EXIF Copyright and IPTC keywords where the file has them). These are only read, never written.
+
+- [ ] **Step 1:** Write failing tests: keywords and copyright from a sidecar, from embedded XMP and from EXIF; the sidecar wins; no keywords; any and all of the checked keywords; duplicate and differently cased keywords; very long or very many values stay within the reading limits; color mode of RGB, grayscale and CMYK files and of a RAW file; writing a rating leaves keywords and copyright byte-identical.
+- [ ] **Step 2:** Implement. **Step 3:** Render frames with many keywords and look at them. Tests pass. Commit.
+
 ### Task 11: Details and loupe
 
-**Files:** `crates/culler-app/src/ui/{details,loupe}.rs`; extend `tests/ui.rs`.
+**Files:** `crates/culler-app/src/ui/{details,loupe}.rs`, `src/{app,command,settings}.rs`, a zoom module without egui drawing in it; extend `tests/ui.rs`.
 
 **Interfaces — Consumes:** Task 10; `badge`, `not_shown`.
 
-- [ ] **Step 1:** Write failing tests: details for a photo with no EXIF shows file facts and no empty rows; shutter `0.004` prints `1/250 s` and `2.0` prints `2 s`; a multi-selection shows its count and total size; Space enters the loupe and Esc returns to the same photo; next stops at the last photo; `Z` toggles fit and 100 percent; `O` switches look and shows which one is active; zoom resets on photo change.
-- [ ] **Step 2:** Implement. Details follows the spec's Details section, with clickable stars and labels and selectable text. The loupe shows the best image already available, then `Large`, then `Full` at 100 percent with a loading mark; it prefetches one photo each way. 100 percent means one image pixel per physical screen pixel, centered on the pointer, with drag to pan.
+- [ ] **Step 1:** Write failing tests: details for a photo with no EXIF shows file facts and no empty rows; shutter `0.004` prints `1/250 s` and `2.0` prints `2 s`; a multi-selection shows its count and total size; Space enters the loupe and Esc returns to the same photo; next stops at the last photo; `Z` toggles fit and the default zoom; a click zooms with the clicked point staying under the pointer, and a second click returns to fit; a drag pans and does not toggle; scrolling zooms around the pointer between fit and 800 percent; each default zoom choice works and is remembered; `F` enters full screen, hides panels and bars, and rating keys still work there; Esc returns to where full screen was opened from; with "Open in full screen" on, Space goes there directly; `O` switches look and shows which one is active; zoom resets on photo change, and with "Keep zoom" on, zoom and relative position stay, also between portrait and landscape photos.
+- [ ] **Step 2:** Implement. Details follows the spec's Details section, with clickable stars and labels and selectable text. The loupe shows the best image already available, then `Large`, then `Full` when the zoom needs more pixels than `Large` has, with a loading mark and without a jump when it arrives; it prefetches one photo each way. Zoom, full screen and their options follow the spec's "Full-screen and compare". `Full` images wider than the GPU texture limit are drawn in tiles.
 - [ ] **Step 3:** Tests pass. Commit.
 
 ### Task 12: Real-shoot check
 
 **Files:** `crates/culler-app/src/bin/culler-bench.rs`, `README.md`.
 
-- [ ] **Step 1:** `culler-bench <folder>` measures time to photo list, time to first 50 grid images, images per second and peak memory, using a temporary cache. It never writes to the folder. It stops after 60 seconds.
+- [ ] **Step 1:** `culler-bench <folder>` measures time to photo list, time to first 50 grid images, images per second and peak memory. It never writes to the folder. It stops after 60 seconds.
 - [ ] **Step 2:** Run it on the reference shoot. Compare with the spec: list within 1 second, memory under 4 GB. Report the numbers as measured, including misses.
 - [ ] **Step 3:** Launch the app on a copied sample folder and take a screenshot. Check visually: cropped photos are cropped, portrait photos are upright, edits are visible, ratings match the sidecars.
 - [ ] **Step 4:** README: how to build and run, keys, what the edited badge means, and that ratings on standalone JPEG, DNG, TIFF and PSD files may not reach Adobe apps. Commit.
