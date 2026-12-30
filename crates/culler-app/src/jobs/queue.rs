@@ -316,6 +316,7 @@ mod tests {
             source: Arc::new(Source {
                 path: PathBuf::new(),
                 root: Path::new("").into(),
+                is_recursive: false,
                 size: 0,
                 modified: SystemTime::UNIX_EPOCH,
             }),

@@ -142,3 +142,31 @@ fn the_note_names_every_photo_and_what_it_lost() {
         assert!(line.starts_with(&begin), "{line}");
     }
 }
+
+#[test]
+fn a_photo_still_being_saved_when_the_user_gives_up_is_in_the_note() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    // Refused for 10 seconds, because another app may be writing it.
+    fixture.write("a.xmp", "");
+    let mut config = fixture.window_config();
+    config.library.sidecar_retry = Duration::from_secs(3600);
+    config.library.shutdown_limits = (Duration::ZERO, Duration::ZERO);
+    let mut window = fixture.window_with(config);
+    window.until("the photo", |app| app.library.progress() == (1, 1));
+    window.press(Key::ArrowRight);
+    window.press(Key::Num3);
+    ask_to_close(&mut window);
+    assert!(sent(&window, &ViewportCommand::CancelClose));
+    window.until_text("Not everything is saved yet");
+    window.harness.get_by_label("Quit anyway").click();
+    window.until("the end", |app| app.quit == Quit::Now);
+    window.app().on_exit();
+    drop(window);
+
+    let mut window = fixture.window();
+    let line = format!(
+        "{}: 3 stars. The app closed",
+        fixture.path("a.jpg").display()
+    );
+    window.until_text(&line);
+}

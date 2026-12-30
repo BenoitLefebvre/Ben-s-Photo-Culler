@@ -75,9 +75,8 @@ use ratings::{DueRetry, Ratings};
 const POLL_COUNT: usize = 500;
 const POLL_TIME: Duration = Duration::from_millis(4);
 
-/// How long `shutdown` waits for saves: for each, and in all.
+/// How long `shutdown` waits for each save, within its limits.
 const SAVE_TIME: Duration = Duration::from_millis(50);
-const SHUTDOWN_TIME: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(60));
 
 #[derive(Debug, Clone)]
 pub struct LibraryConfig {
@@ -93,6 +92,9 @@ pub struct LibraryConfig {
     /// How long after a sidecar could not be read to try once more. 10 seconds
     /// by default, after which an emptied sidecar counts as empty.
     pub sidecar_retry: Duration,
+    /// How long `shutdown` waits for saves, at least and at most. 5 and 60
+    /// seconds by default.
+    pub shutdown_limits: (Duration, Duration),
 }
 
 impl LibraryConfig {
@@ -104,6 +106,7 @@ impl LibraryConfig {
             memory_limit: 1_500_000_000,
             workers: processors.saturating_sub(2).max(2),
             sidecar_retry: Duration::from_secs(10),
+            shutdown_limits: (Duration::from_secs(5), Duration::from_secs(60)),
         }
     }
 }
@@ -126,6 +129,7 @@ pub struct Library {
     /// How often a folder was opened.
     opened: u64,
     root: Arc<Path>,
+    is_recursive: bool,
     photos: Vec<Photo>,
     /// Where each photo is in `photos`.
     index: HashMap<PhotoId, usize>,
@@ -145,9 +149,11 @@ pub struct Library {
     visible: Vec<PhotoId>,
     near: Vec<PhotoId>,
     errors: Vec<String>,
+    notice: Option<String>,
     is_listed: bool,
     folder_fault: Option<String>,
     decoder_fault: Option<String>,
+    shutdown_limits: (Duration, Duration),
     is_closed: bool,
     #[cfg(test)]
     history_updates: usize,
@@ -192,6 +198,7 @@ impl Library {
             watch: None,
             opened: 0,
             root: Path::new("").into(),
+            is_recursive: false,
             photos: Vec::new(),
             index: HashMap::new(),
             states: HashMap::new(),
@@ -207,9 +214,11 @@ impl Library {
             visible: Vec::new(),
             near: Vec::new(),
             errors: Vec::new(),
+            notice: None,
             is_listed: false,
             folder_fault: None,
             decoder_fault: None,
+            shutdown_limits: cfg.shutdown_limits,
             is_closed: false,
             #[cfg(test)]
             history_updates: 0,
@@ -231,6 +240,7 @@ impl Library {
         self.learned.clear();
         self.refused.clear();
         self.is_listed = false;
+        self.notice = None;
         self.focused = None;
         self.visible.clear();
         self.near.clear();
@@ -238,6 +248,7 @@ impl Library {
         self.decoder_fault = None;
         self.opened += 1;
         self.root = folder.as_path().into();
+        self.is_recursive = recursive;
         let (opened, outbox) = (self.opened, Arc::clone(&self.tools.outbox));
         let report = move |found| outbox.send(Finished::Folder { opened, found });
         self.watch = Some(Watch::start(folder, recursive, Box::new(report)));
@@ -356,10 +367,11 @@ impl Library {
         &self.errors
     }
 
-    /// To be called when the user has read the errors.
+    /// To be called when the user has read the errors and the notice.
     pub fn dismiss_errors(&mut self) {
         self.errors.clear();
         self.ratings.forget_lost();
+        self.notice = None;
     }
 
     /// Every photo with a rating or label that is not on disk: those of `errors`,
@@ -367,6 +379,12 @@ impl Library {
     /// if its folder is no longer open.
     pub fn unsaved(&self) -> Vec<UnsavedChange> {
         self.ratings.unsaved()
+    }
+
+    /// What the user should know about the last `mark`, `undo` or `redo`, until
+    /// the next one or `dismiss_errors`.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
     }
 
     /// Whether the photos of the folder opened last are known, even if there are
@@ -442,7 +460,7 @@ impl Library {
         self.tools.queue.close();
         let count = u32::try_from(self.ratings.pending()).unwrap_or(u32::MAX);
         let limit = SAVE_TIME.saturating_mul(count);
-        let limit = limit.clamp(SHUTDOWN_TIME.0, SHUTDOWN_TIME.1);
+        let limit = limit.clamp(self.shutdown_limits.0, self.shutdown_limits.1);
         let deadline = Instant::now() + limit;
         let mut all_saved = true;
         self.ratings.close();

@@ -126,9 +126,9 @@ impl State {
     }
 
     /// Removes the least recently used images until there are `room` bytes for
-    /// the others, but none of a photo below `kept`. If that is not enough, it
+    /// the others, but none of a photo in the folder open for `kept`. If that is not enough, it
     /// removes nothing and returns false.
-    fn shrink(&mut self, room: usize, kept: Option<&Path>) -> bool {
+    fn shrink(&mut self, room: usize, kept: Option<&Source>) -> bool {
         let mut left = self.used;
         let mut removed = Vec::new();
         for key in self.by_age.values() {
@@ -136,7 +136,7 @@ impl State {
                 break;
             }
             let entry = &self.images[key];
-            if kept.is_none_or(|kept| !entry.source.path.starts_with(kept)) {
+            if kept.is_none_or(|kept| !kept.is_with(&entry.source.path)) {
                 left -= entry.jpeg.len();
                 removed.push(*key);
             }
@@ -202,7 +202,7 @@ impl Cache {
         let jpeg: Arc<[u8]> = jpeg.into();
         let mut state = self.lock();
         state.remove(&key);
-        let kept = (!is_wanted).then_some(&*source.root);
+        let kept = (!is_wanted).then_some(&**source);
         if state.shrink(room, kept) {
             state.insert(key, jpeg, Arc::clone(source));
         } else {
@@ -253,6 +253,7 @@ mod tests {
         Arc::new(Source {
             path: root.join("a.cr3"),
             root: Arc::clone(root),
+            is_recursive: true,
             size: 0,
             modified: SystemTime::UNIX_EPOCH,
         })
@@ -344,6 +345,32 @@ mod tests {
     }
 
     #[test]
+    fn subfolders_count_only_if_they_are_open_too() {
+        let size = one();
+        let (parent, inside) = (folder("/p"), folder("/p/inside"));
+        for (is_recursive, expected) in [(true, [0, 1]), (false, [10, 11])] {
+            let cache = Cache::new(size * 2);
+            for n in 0..2 {
+                cache.store(number(n), &image(0), &photo_in(&inside), false);
+            }
+            for n in 10..13 {
+                let source = Source {
+                    path: parent.join("b.cr3"),
+                    root: Arc::clone(&parent),
+                    is_recursive,
+                    size: 0,
+                    modified: SystemTime::UNIX_EPOCH,
+                };
+                cache.store(number(n), &image(0), &Arc::new(source), false);
+            }
+            assert!(cache.is_full(&parent));
+            let state = cache.lock();
+            let is_kept = |n: &u32| state.images.contains_key(&number(*n));
+            assert!((0..13).filter(is_kept).eq(expected), "{is_recursive}");
+        }
+    }
+
+    #[test]
     fn an_image_that_finds_too_little_room_removes_nothing() {
         let size = one();
         let cache = Cache::new(size * 3);
@@ -396,6 +423,7 @@ mod tests {
         let source = |path: &str, size, seconds| Source {
             path: path.into(),
             root: Arc::from(Path::new("/p")),
+            is_recursive: false,
             size,
             modified: SystemTime::UNIX_EPOCH + Duration::from_secs(seconds),
         };

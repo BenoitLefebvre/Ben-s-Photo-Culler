@@ -318,20 +318,24 @@ impl Ratings {
         }
     }
 
-    /// Takes back changes of which it is not known what was there before. That
-    /// is possible only while they are held.
-    pub fn cancel(&mut self, primary: &Path, rating: bool, label: bool) {
+    /// Takes back changes of the rating, the label or both, of which it is not
+    /// known what was there before. That is possible only while they are held.
+    /// Returns which had to stay.
+    pub fn cancel(&mut self, primary: &Path, rating: bool, label: bool) -> (bool, bool) {
         let Some(track) = self.by_photo.get_mut(primary) else {
-            return;
+            return (false, false);
         };
-        if rating && track.rating_before == Source::Sidecar {
+        let keeps_rating = rating && track.rating_before != Source::Sidecar;
+        let keeps_label = label && track.label_before != Source::Sidecar;
+        if rating && !keeps_rating {
             track.held.rating = None;
         }
-        if label && track.label_before == Source::Sidecar {
+        if label && !keeps_label {
             track.held.label = None;
         }
         track.update_shown();
         self.tidy(primary);
+        (keeps_rating, keeps_label)
     }
 
     /// Hands the held changes to the store, if it is known what they replace.

@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use culler_core::Filter;
 use eframe::egui::{
-    self, Align, Frame, Id, Label, Layout, Modal, Panel, RichText, Slider, Ui, vec2,
+    self, Align, Frame, Id, Label, Layout, Modal, Panel, RichText, ScrollArea, Slider, TextStyle,
+    Ui, vec2,
 };
 
 use super::marks;
@@ -94,51 +95,115 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     if !app.library.photos().is_empty() {
         lines.extend(app.library.folder_fault().map(with_hint));
     }
-    lines.extend(app.library.decoder_fault().map(str::to_owned));
-    let errors = app.library.errors();
-    let has_errors = !errors.is_empty();
-    const SHOWN: usize = 3;
-    lines.extend(errors.iter().take(SHOWN).cloned());
-    if errors.len() > SHOWN {
-        lines.push(format!("And {} more.", count(errors.len() - SHOWN)));
+    // `problem` is about the decoder too, and then the cause of this.
+    if app.problem.is_none() {
+        lines.extend(app.library.decoder_fault().map(str::to_owned));
     }
-    let lost = app.unsaved.lines();
-    if let Some(lost) = lost {
-        let ending = if lost.is_empty() { "." } else { ":" };
-        lines.push(format!(
-            "Some ratings were not saved when the app was closed last time{ending}"
-        ));
-        lines.extend(lost.iter().take(SHOWN).cloned());
-        if lost.len() > SHOWN {
-            lines.push(format!("And {} more.", count(lost.len() - SHOWN)));
-        }
-    }
-    let can_dismiss = has_errors || lost.is_some();
-    if lines.is_empty() {
+    let notice = app.library.notice();
+    lines.extend(notice.map(str::to_owned));
+    let lost = Lost::new(app);
+    let has_lost = lost.count() > 0;
+    if lines.is_empty() && !has_lost {
         return;
     }
+    let can_dismiss = has_lost || notice.is_some();
+    let mut is_dismissed = false;
     Panel::bottom("problems").frame(frame).show(ui, |ui| {
         ui.horizontal_top(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(16.0, 18.0), egui::Sense::hover());
             marks::warning(ui.painter(), rect.center(), 6.5, theme::TEXT);
-            let button = if can_dismiss { 80.0 } else { 0.0 };
+            let buttons = if can_dismiss { 88.0 } else { 0.0 };
             ui.vertical(|ui| {
-                ui.set_width(ui.available_width() - button);
+                ui.set_width(ui.available_width() - buttons);
                 for line in lines {
                     ui.add(Label::new(line).wrap());
                 }
+                lost.show(ui);
             });
-            if can_dismiss
-                && ui
-                    .button("Dismiss")
-                    .on_hover_text("These ratings and labels were not saved")
-                    .clicked()
-            {
-                app.library.dismiss_errors();
-                app.unsaved.dismiss();
-            }
+            ui.vertical(|ui| {
+                if can_dismiss {
+                    let button = ui.button("Dismiss");
+                    is_dismissed = button.clicked();
+                    if has_lost {
+                        button.on_hover_text("These ratings and labels were not saved");
+                    }
+                }
+                if has_lost
+                    && ui
+                        .button("Copy list")
+                        .on_hover_text("Copy all lines about ratings that were not saved")
+                        .clicked()
+                {
+                    ui.copy_text(lost.text());
+                }
+            });
         });
     });
+    if is_dismissed {
+        app.library.dismiss_errors();
+        app.unsaved.dismiss();
+    }
+}
+
+/// The lines about ratings and labels that were not saved, now or at the end of
+/// the last run. There can be thousands.
+struct Lost<'a> {
+    errors: &'a [String],
+    heading: Option<&'static str>,
+    note: &'a [String],
+}
+
+impl<'a> Lost<'a> {
+    /// More lines than this scroll, and do not wrap.
+    const SHOWN: usize = 5;
+
+    fn new(app: &'a CullerApp) -> Self {
+        let note = app.unsaved.lines();
+        Self {
+            errors: app.library.errors(),
+            heading: note.map(|lines| match lines {
+                [] => "Some ratings were not saved when the app was closed last time.",
+                _ => "Some ratings were not saved when the app was closed last time:",
+            }),
+            note: note.unwrap_or_default(),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.errors.len() + usize::from(self.heading.is_some()) + self.note.len()
+    }
+
+    fn lines(&self) -> impl Iterator<Item = &str> {
+        let errors = self.errors.iter().map(String::as_str);
+        let note = self.note.iter().map(String::as_str);
+        errors.chain(self.heading).chain(note)
+    }
+
+    fn text(&self) -> String {
+        self.lines().collect::<Vec<_>>().join("\n")
+    }
+
+    fn show(&self, ui: &mut Ui) {
+        let count = self.count();
+        if count <= Self::SHOWN {
+            for line in self.lines() {
+                ui.add(Label::new(line).wrap());
+            }
+            return;
+        }
+        let row = ui.text_style_height(&TextStyle::Body);
+        let height = (row + ui.spacing().item_spacing.y) * Self::SHOWN as f32;
+        ScrollArea::both()
+            .id_salt("lost")
+            .min_scrolled_height(height)
+            .max_height(height)
+            .auto_shrink([false, true])
+            .show_rows(ui, row, count, |ui, rows| {
+                for line in self.lines().skip(rows.start).take(rows.len()) {
+                    ui.add(Label::new(line).extend());
+                }
+            });
+    }
 }
 
 pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {

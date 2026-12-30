@@ -364,6 +364,7 @@ impl Library {
         Arc::new(Source {
             path: photo.primary.clone(),
             root: Arc::clone(&self.root),
+            is_recursive: self.is_recursive,
             size: photo.size,
             modified: photo.modified,
         })

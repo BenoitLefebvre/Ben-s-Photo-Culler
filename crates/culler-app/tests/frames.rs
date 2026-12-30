@@ -163,6 +163,21 @@ fn made_up_photos() {
     large.until("everything", all_loaded);
     large.press(Key::ArrowRight);
     save(&mut large, "10-large-1x");
+
+    let lost: Vec<_> = (0..6500)
+        .map(|n| {
+            let name = format!("/Drive/Shoots/2026/Autumn/20260102_{n:06}.cr3");
+            format!("{name}: 3 stars, label Red. The app closed before this was saved.")
+        })
+        .collect();
+    for (name, count) in [("13-few-lost", 2), ("14-many-lost", 6500)] {
+        let note = fixture.config.path().join("unsaved.txt");
+        fs::write(note, lost[..count].join("\n")).unwrap();
+        let mut window = window(&fixture, (900.0, 600.0), 1.0);
+        window.until("everything", all_loaded);
+        window.press(Key::ArrowRight);
+        save(&mut window, name);
+    }
 }
 
 #[test]

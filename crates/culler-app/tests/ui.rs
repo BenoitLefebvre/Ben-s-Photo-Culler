@@ -12,7 +12,10 @@ use culler_app::library::Look;
 use culler_app::quit::Quit;
 use culler_core::{RatingFilter, SortKey};
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Key, Modifiers, TextureId, pos2, vec2};
+use eframe::egui::{
+    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand, TextureId, TouchPhase,
+    pos2, vec2,
+};
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
 use window::{CMD, Window};
@@ -256,6 +259,11 @@ fn a_missing_decoder_is_named() {
     window
         .harness
         .get_by_label_contains("“culler-decoder” is missing");
+    // The library finds out as well, but that is the same problem.
+    window.until("the fault", |app| app.library.decoder_fault().is_some());
+    window.harness.run();
+    let again = window.harness.query_by_label_contains("cannot start");
+    assert!(again.is_none());
 }
 
 #[test]
@@ -680,4 +688,82 @@ fn settings_that_cannot_be_saved_are_mentioned() {
         window.harness.step();
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// How many lines about lost ratings are laid out.
+fn lost_lines(window: &Window) -> usize {
+    window
+        .harness
+        .query_all_by_label_contains(": 3 stars")
+        .count()
+}
+
+fn copied(window: &Window) -> Option<String> {
+    let commands = &window.harness.output().platform_output.commands;
+    commands.iter().find_map(|command| match command {
+        OutputCommand::CopyText(text) => Some(text.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn every_lost_rating_can_be_read_in_a_small_window() {
+    let fixture = five();
+    let lines: Vec<_> = (0..6500)
+        .map(|n| format!("/shoot/{n:04}.cr3: 3 stars. The drive is full."))
+        .collect();
+    fs::write(fixture.config.path().join("unsaved.txt"), lines.join("\n")).unwrap();
+    let config = fixture.window_config();
+    let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| app.selection.visible().len() == 5);
+    window.harness.run();
+    assert!(
+        (5..30).contains(&lost_lines(&window)),
+        "{}",
+        lost_lines(&window)
+    );
+    let first = window
+        .harness
+        .get_by_label_contains("/shoot/0000.cr3")
+        .rect();
+    assert!(first.max.y < 600.0);
+    window.cell("a.jpg");
+    assert!(first.min.y > 300.0, "the photos keep half of the window");
+
+    window
+        .harness
+        .hover_at(first.left_center() + vec2(20.0, 0.0));
+    window.harness.event(Event::MouseWheel {
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0.0, -1e6),
+        phase: TouchPhase::Move,
+        source: MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    });
+    window.harness.run();
+    window.harness.get_by_label_contains("/shoot/6499.cr3");
+    assert!(lost_lines(&window) < 30);
+
+    window.harness.get_by_label("Copy list").click();
+    window.harness.step();
+    let text = copied(&window).expect("nothing was copied");
+    assert!(text.ends_with(&lines.join("\n")));
+}
+
+#[test]
+fn undo_that_keeps_a_rating_says_so() {
+    let fixture = five();
+    let mut window = fixture.window_with(listed_only(&fixture));
+    window.until("the photos", |app| app.library.progress() == (5, 5));
+    window.harness.run();
+    window.press(Key::ArrowRight);
+    window.press(Key::Num3);
+    window.press_with(CMD, Key::Z);
+    let notice = "The earlier rating of “a.jpg” is not known";
+    window.harness.get_by_label_contains(notice);
+    assert_eq!(window.rating("a"), STARS(3));
+    window.harness.get_by_label("Dismiss").click();
+    window.harness.run();
+    assert!(window.harness.query_by_label_contains(notice).is_none());
 }

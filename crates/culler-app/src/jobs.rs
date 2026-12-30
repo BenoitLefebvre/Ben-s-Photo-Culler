@@ -57,8 +57,21 @@ pub(crate) struct Source {
     pub path: PathBuf,
     /// The open folder.
     pub root: Arc<Path>,
+    /// Whether that includes its subfolders.
+    pub is_recursive: bool,
     pub size: u64,
     pub modified: SystemTime,
+}
+
+impl Source {
+    /// Whether the open folder includes the photo at `path` as well.
+    pub fn is_with(&self, path: &Path) -> bool {
+        if self.is_recursive {
+            path.starts_with(&self.root)
+        } else {
+            path.parent() == Some(&*self.root)
+        }
+    }
 }
 
 /// How to turn the decoded photo into the image to show.
