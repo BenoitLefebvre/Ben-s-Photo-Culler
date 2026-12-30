@@ -12,8 +12,10 @@ publish = false
 cc = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossbeam-channel = "0.5"
+fast_image_resize = { version = "6", features = ["rayon"] }
 pkg-config = "0.3"
 quick-xml = "0.43"
+rayon = "1"
 tempfile = "3"
 unicode-normalization = "0.1"
 xattr = "1"
