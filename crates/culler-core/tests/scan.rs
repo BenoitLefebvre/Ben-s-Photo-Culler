@@ -28,6 +28,8 @@ fn sidecar_for(extension: &str) -> String {
     )
 }
 
+const UNCLAIMED: &str = "<x:xmpmeta xmlns:x='adobe:ns:meta/'/>";
+
 fn name(path: &Path) -> &str {
     path.file_name().unwrap().to_str().unwrap()
 }
@@ -166,11 +168,13 @@ fn a_sidecar_naming_a_paired_file_belongs_to_the_pair() {
 
 #[test]
 fn an_unclaimed_sidecar_goes_to_the_raw() {
+    let dir = folder(&["A.PSD", "A.dng"]);
+    write(dir.path(), "A.xmp", UNCLAIMED);
     assert_eq!(
-        listing(&["A.PSD", "A.dng", "A.xmp"]),
+        summary(&scan(dir.path(), false).unwrap()),
         [
-            ("A.PSD".into(), vec![], "A.PSD.xmp".into(), false),
-            ("A.dng".into(), vec![], "A.xmp".into(), true),
+            ("A.PSD", vec![], "A.PSD.xmp", false),
+            ("A.dng", vec![], "A.xmp", true),
         ]
     );
 }
@@ -233,16 +237,149 @@ fn recursive_scan_orders_by_path_and_keeps_folders_apart() {
     let dir = folder(&["b.jpg", "a/b.CR3", "a/x.xmp", "x.jpg"]);
     assert_eq!(scan(dir.path(), false).unwrap().len(), 2);
     let photos = scan(dir.path(), true).unwrap();
+    let found: Vec<_> = photos
+        .iter()
+        .map(|p| (p.id, p.primary.clone(), p.sidecar.clone()))
+        .collect();
+    let row = |id, primary: &str, sidecar: &str| {
+        let sidecar = SidecarPath {
+            path: dir.path().join(sidecar),
+            exists: false,
+        };
+        (PhotoId(id), dir.path().join(primary), sidecar)
+    };
+    assert_eq!(
+        found,
+        [
+            row(0, "a/b.CR3", "a/b.xmp"),
+            row(1, "b.jpg", "b.xmp"),
+            // `a/x.xmp` belongs to another folder.
+            row(2, "x.jpg", "x.xmp"),
+        ]
+    );
+}
+
+#[test]
+fn two_raws_of_one_name_stay_apart() {
+    assert_eq!(
+        listing(&["A.dng", "A.CR3"]),
+        [
+            ("A.CR3".into(), vec![], "A.xmp".into(), false),
+            ("A.dng".into(), vec![], "A.dng.xmp".into(), false),
+        ]
+    );
+    // The first by folded name takes the JPEG, whatever the extension's case.
+    assert_eq!(
+        listing(&["A.DNG", "A.cr3", "A.jpg"]),
+        [
+            ("A.DNG".into(), vec![], "A.DNG.xmp".into(), false),
+            ("A.cr3".into(), vec!["A.jpg".into()], "A.xmp".into(), false),
+        ]
+    );
+}
+
+#[test]
+fn a_sidecar_naming_the_second_raw_is_its_own() {
+    let dir = folder(&["A.CR3", "A.dng", "A.jpg"]);
+    write(dir.path(), "A.xmp", &sidecar_for("DNG"));
+    assert_eq!(
+        summary(&scan(dir.path(), false).unwrap()),
+        [
+            ("A.CR3", vec!["A.jpg"], "A.CR3.xmp", false),
+            ("A.dng", vec![], "A.xmp", true),
+        ]
+    );
+}
+
+/// Checks that neither clashing photo was given `A.xmp`, and both say why.
+fn assert_shared_sidecar_refused(dir: &Path) {
+    let photos = scan(dir, false).unwrap();
     assert_eq!(
         summary(&photos),
         [
-            ("b.CR3", vec![], "b.xmp", false),
-            ("b.jpg", vec![], "b.xmp", false),
-            ("x.jpg", vec![], "x.xmp", false),
+            ("A.CR3", vec![], "A.CR3.xmp", true),
+            ("A.psd", vec![], "A.psd.xmp", false),
         ]
     );
-    let ids: Vec<_> = photos.iter().map(|p| p.id).collect();
-    assert_eq!(ids, [PhotoId(0), PhotoId(1), PhotoId(2)]);
+    for photo in photos {
+        let problem = photo.problem.unwrap();
+        assert!(
+            problem.contains("shared sidecar could not be read"),
+            "{problem}"
+        );
+    }
+}
+
+#[test]
+fn a_malformed_shared_sidecar_is_given_to_neither_file() {
+    let dir = folder(&["A.CR3", "A.psd", "A.CR3.xmp"]);
+    write(dir.path(), "A.xmp", "<x:xmpmeta");
+    assert_shared_sidecar_refused(dir.path());
+}
+
+#[test]
+fn an_unreadable_shared_sidecar_is_given_to_neither_file() {
+    let dir = folder(&["A.CR3", "A.psd", "A.CR3.xmp"]);
+    let shared = dir.path().join("A.xmp");
+    fs::write(&shared, sidecar_for("CR3")).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads it regardless.
+    if fs::read(&shared).is_err() {
+        assert_shared_sidecar_refused(dir.path());
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_examined_is_listed_with_the_reason() {
+    let dir = folder(&["B.jpg"]);
+    symlink("A.jpg", dir.path().join("A.jpg")).unwrap();
+    let photos = scan(dir.path(), false).unwrap();
+    assert_eq!(photos.len(), 2);
+    assert!(photos[0].problem.is_some());
+    assert_eq!((photos[0].size, photos[1].problem.as_ref()), (0, None));
+}
+
+#[test]
+fn a_sidecar_that_is_another_files_long_name_is_left_to_it() {
+    assert_eq!(
+        listing(&["A.CR3", "A.CR3.jpg", "A.CR3.xmp"]),
+        [
+            ("A.CR3".into(), vec![], "A.CR3.xmp".into(), true),
+            ("A.CR3.jpg".into(), vec![], "A.CR3.jpg.xmp".into(), false),
+        ]
+    );
+}
+
+#[test]
+fn no_two_photos_share_a_sidecar() {
+    let dir = folder(&[
+        "A.CR3",
+        "A.CR3.jpg",
+        "A.CR3.png",
+        "A.dng",
+        "A.jpg",
+        "A.psd",
+        "A.jpg.png",
+        "A.xmp",
+        "A.CR3.xmp",
+        "A.jpg.xmp",
+        "B.jpg",
+        "B.jpg.psd",
+        "B.jpg.xmp",
+        "B.psd",
+        "c.heic",
+        "c.heic.gif",
+        "c.png",
+    ]);
+    write(dir.path(), "A.xmp", UNCLAIMED);
+    let photos = scan(dir.path(), false).unwrap();
+    let mut sidecars: Vec<_> = photos
+        .iter()
+        .map(|p| name(&p.sidecar.path).to_lowercase())
+        .collect();
+    sidecars.sort();
+    sidecars.dedup();
+    assert_eq!(sidecars.len(), photos.len());
 }
 
 #[test]

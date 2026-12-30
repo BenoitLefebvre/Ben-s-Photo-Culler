@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, DirEntry};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -31,7 +31,10 @@ pub fn scan(folder: &Path, recursive: bool) -> io::Result<Vec<Photo>> {
 pub fn subfolders(folder: &Path) -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for entry in visible_entries(folder)? {
-        let file_type = entry.file_type()?;
+        // One entry that vanishes or cannot be examined does not fail the rest.
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         if file_type.is_dir() || (file_type.is_symlink() && entry.path().is_dir()) {
             found.push(entry.path());
         }
@@ -45,7 +48,8 @@ pub fn subfolders(folder: &Path) -> io::Result<Vec<PathBuf>> {
 /// `belongs_to` is asked about `NAME.xmp`, whether or not it exists: it answers
 /// with the extension of the photo that the file belongs to, or `None` if it is
 /// unclaimed. A `NAME.xmp` belonging to another extension is left alone in
-/// favour of `NAME.EXT.xmp`.
+/// favour of `NAME.EXT.xmp`. A sibling with exactly the wanted name is preferred
+/// to one that differs only in letter case or accent form.
 pub fn resolve_sidecar(
     primary: &Path,
     siblings: &[PathBuf],
@@ -53,12 +57,13 @@ pub fn resolve_sidecar(
 ) -> SidecarPath {
     let find = |path: &Path| {
         let wanted = file_name_key(path);
-        siblings.iter().find(|s| file_name_key(s) == wanted)
+        siblings
+            .iter()
+            .filter(|s| file_name_key(s) == wanted)
+            .min_by_key(|s| (s.file_name() != path.file_name(), *s))
     };
     let shared = primary.with_extension("xmp");
-    let mut long = primary.as_os_str().to_owned();
-    long.push(".xmp");
-    let long = PathBuf::from(long);
+    let long = appended(primary, ".xmp");
 
     let existing_shared = find(&shared);
     let ours = belongs_to(existing_shared.unwrap_or(&shared)).is_none_or(|owner| {
@@ -94,6 +99,12 @@ fn stem_key(path: &Path) -> String {
     key(&path.file_stem().unwrap_or_default().to_string_lossy())
 }
 
+fn appended(path: &Path, suffix: &str) -> PathBuf {
+    let mut path = path.as_os_str().to_owned();
+    path.push(suffix);
+    path.into()
+}
+
 /// The entries of `folder` whose names do not start with a dot, which also
 /// hides the `._NAME` companions that macOS writes on exFAT drives.
 fn visible_entries(folder: &Path) -> io::Result<Vec<DirEntry>> {
@@ -108,10 +119,11 @@ fn visible_entries(folder: &Path) -> io::Result<Vec<DirEntry>> {
 fn scan_folder(folder: &Path, photos: &mut Vec<Photo>) -> io::Result<Vec<PathBuf>> {
     let mut subfolders = Vec::new();
     let mut files = Vec::new();
-    // Keyed by the name without ".xmp", folded for comparison.
-    let mut sidecars: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut sidecars = Vec::new();
     for entry in visible_entries(folder)? {
-        let file_type = entry.file_type()?;
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
         if file_type.is_dir() {
             subfolders.push(path);
@@ -119,7 +131,7 @@ fn scan_folder(folder: &Path, photos: &mut Vec<Photo>) -> io::Result<Vec<PathBuf
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("xmp"))
         {
-            sidecars.entry(stem_key(&path)).or_default().push(path);
+            sidecars.push(path);
         } else if let Some(kind) = kind_of(&path) {
             // A link needs its target's metadata, not its own.
             let metadata = if file_type.is_symlink() {
@@ -135,30 +147,102 @@ fn scan_folder(folder: &Path, photos: &mut Vec<Photo>) -> io::Result<Vec<PathBuf
             }
         }
     }
+    photos.append(&mut arrange(files, sidecars, |path| fs::read(path)));
+    Ok(subfolders)
+}
 
-    // Photos sharing a base name, in path order.
-    let mut groups: HashMap<String, Vec<Photo>> = HashMap::new();
-    files.sort_by(|a, b| a.primary.cmp(&b.primary));
+/// Pairs the files of one folder and gives each resulting photo a sidecar that
+/// no other one has. `read` is called only for a `NAME.xmp` that two photos
+/// could claim.
+fn arrange(
+    mut files: Vec<Photo>,
+    sidecars: Vec<PathBuf>,
+    read: impl Fn(&Path) -> io::Result<Vec<u8>>,
+) -> Vec<Photo> {
+    // "First" below means by folded name, whatever case an extension is in.
+    files.sort_by_cached_key(|p| (file_name_key(&p.primary), p.primary.clone()));
+    let names: HashSet<String> = files.iter().map(|p| file_name_key(&p.primary)).collect();
+    // Keyed by the name without ".xmp", folded for comparison.
+    let mut by_stem: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for path in sidecars {
+        by_stem.entry(stem_key(&path)).or_default().push(path);
+    }
+    let candidates = |key: &str| by_stem.get(key).map_or(&[][..], Vec::as_slice);
+    // Photos sharing a base name.
+    let mut groups: BTreeMap<String, Vec<Photo>> = BTreeMap::new();
     for photo in files {
         groups
             .entry(stem_key(&photo.primary))
             .or_default()
             .push(photo);
     }
+
+    let mut photos = Vec::new();
+    // Folded names of the sidecars given out so far.
+    let mut taken = HashSet::new();
     for (stem, group) in groups {
         let mut group = pair(group);
-        let candidates = |name: &str| sidecars.get(name).into_iter().flatten().cloned();
-        let shared: Vec<PathBuf> = candidates(&stem).collect();
-        // Only when two photos could claim NAME.xmp does it matter whose it is.
-        let owner = (group.len() > 1).then(|| shared_owner(&group, shared.first()));
-        for photo in &mut group {
-            let mut siblings = shared.clone();
-            siblings.extend(candidates(&file_name_key(&photo.primary)));
-            photo.sidecar = resolve_sidecar(&photo.primary, &siblings, |_| owner.clone());
+        // In `A.CR3.jpg`'s case, NAME.xmp is the long sidecar of `A.CR3`.
+        let (shared, owner) = if names.contains(&stem) {
+            (None, None)
+        } else {
+            match shared_sidecar(&group, candidates(&stem), &read) {
+                Ok(found) => found,
+                Err(reason) => {
+                    for photo in &mut group {
+                        photo.problem.get_or_insert_with(|| {
+                            format!("the shared sidecar could not be read: {reason}")
+                        });
+                    }
+                    (None, None)
+                }
+            }
+        };
+        for (index, photo) in group.iter_mut().enumerate() {
+            let mut siblings = candidates(&file_name_key(&photo.primary)).to_vec();
+            siblings.extend(shared.clone());
+            // No extension is empty, so this keeps all but the owner off NAME.xmp.
+            photo.sidecar = resolve_sidecar(&photo.primary, &siblings, |_| {
+                (owner != Some(index)).then(String::new)
+            });
+        }
+
+        // The owner claims first, then those whose sidecar is named exactly.
+        let mut order: Vec<usize> = (0..group.len()).collect();
+        order.sort_by_cached_key(|&i| {
+            let primary = &group[i].primary;
+            let name = group[i].sidecar.path.file_name();
+            let exact = name == appended(primary, ".xmp").file_name()
+                || name == primary.with_extension("xmp").file_name();
+            (owner != Some(i), !exact)
+        });
+        for i in order {
+            let photo = &mut group[i];
+            if taken.insert(file_name_key(&photo.sidecar.path)) {
+                continue;
+            }
+            // Numbered in a fixed order, so the next scan finds the same file.
+            let mut number = 2;
+            let path = loop {
+                let path = appended(&photo.primary, &format!(".{number}.xmp"));
+                if taken.insert(file_name_key(&path)) {
+                    break path;
+                }
+                number += 1;
+            };
+            let existing = candidates(&stem_key(&path)).iter().min();
+            photo.sidecar = SidecarPath {
+                exists: existing.is_some(),
+                path: existing.cloned().unwrap_or(path),
+            };
+            photo.problem.get_or_insert_with(|| {
+                "another file differing only in letter case or accents has its sidecar name"
+                    .to_owned()
+            });
         }
         photos.append(&mut group);
     }
-    Ok(subfolders)
+    photos
 }
 
 fn unpaired(path: PathBuf, kind: FileKind, metadata: io::Result<fs::Metadata>) -> Photo {
@@ -198,31 +282,132 @@ fn pair(group: Vec<Photo>) -> Vec<Photo> {
     rest
 }
 
-/// The extension of the photo in `group` that owns their `NAME.xmp`: the one
-/// the sidecar names, or else the RAW, or else the first.
-fn shared_owner(group: &[Photo], sidecar: Option<&PathBuf>) -> String {
-    let named = sidecar
-        .and_then(|path| fs::read(path).ok())
-        .and_then(|bytes| culler_xmp::parse(&bytes).ok())
-        .and_then(|xmp| xmp.sidecar_for_extension)
-        .filter(|extension| !extension.is_empty());
-    let is_named = |file: &PathBuf| {
-        let named = named.as_deref();
-        named.is_some_and(|n| file.extension().is_some_and(|e| e.eq_ignore_ascii_case(n)))
-    };
-    let owner = match &named {
+/// The `NAME.xmp` of `group`, if there is one, and the index of the photo it
+/// belongs to: the one it names, or else the RAW, or else the first. `Err` says
+/// why the owner cannot be known.
+fn shared_sidecar(
+    group: &[Photo],
+    candidates: &[PathBuf],
+    read: impl Fn(&Path) -> io::Result<Vec<u8>>,
+) -> Result<(Option<PathBuf>, Option<usize>), String> {
+    let raw = group.iter().position(|p| p.kind == FileKind::Raw);
+    let wanted = group[raw.unwrap_or(0)].primary.with_extension("xmp");
+    let mut shared = candidates
+        .iter()
+        .min_by_key(|path| (path.file_name() != wanted.file_name(), *path));
+    let mut named = None;
+    // Only when two photos could claim it does it matter whose it is.
+    if group.len() > 1
+        && let Some(path) = shared
+    {
+        match read(path) {
+            Ok(bytes) => {
+                named = culler_xmp::parse(&bytes)
+                    .map_err(|e| e.to_string())?
+                    .sidecar_for_extension
+                    .filter(|extension| !extension.is_empty());
+            }
+            // Gone since it was listed.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => shared = None,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let eligible = |photo: &Photo| match &named {
         // It may name the JPEG of a pair, which stands for the whole pair.
-        Some(_) => group
-            .iter()
-            .find(|p| is_named(&p.primary) || p.paired.iter().any(is_named)),
-        None => group
-            .iter()
-            .find(|p| p.kind == FileKind::Raw)
-            .or(group.first()),
+        Some(named) => std::iter::once(&photo.primary)
+            .chain(&photo.paired)
+            .any(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case(named))),
+        None => raw.is_none() || photo.kind == FileKind::Raw,
     };
-    match owner.and_then(|p| p.primary.extension()) {
-        Some(extension) => extension.to_string_lossy().into_owned(),
-        // It names a file that is not here, so none of these may use it.
-        None => named.unwrap_or_default(),
+    // Of several, the one whose name matches the sidecar's exactly.
+    let owner = (0..group.len())
+        .filter(|&i| eligible(&group[i]))
+        .min_by_key(|&i| {
+            let own = group[i].primary.with_extension("xmp");
+            shared.is_some_and(|s| s.file_name() != own.file_name())
+        });
+    Ok((shared.cloned(), owner))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Arranges made-up files, which may differ only in case on any disk.
+    fn arranged(files: &[&str], sidecars: &[&str], content: &str) -> Vec<(String, String, bool)> {
+        let files = files.iter().map(|name| {
+            let path = Path::new("/p").join(name);
+            let kind = kind_of(&path).unwrap();
+            unpaired(path, kind, Err(io::ErrorKind::Other.into()))
+        });
+        let files = files.map(|p| Photo { problem: None, ..p }).collect();
+        let sidecars = sidecars.iter().map(|n| Path::new("/p").join(n)).collect();
+        let mut photos = arrange(files, sidecars, |_| Ok(content.into()));
+        photos.sort_by(|a, b| a.primary.cmp(&b.primary));
+        let name = |p: &Path| p.strip_prefix("/p").unwrap().display().to_string();
+        photos
+            .iter()
+            .map(|p| (name(&p.primary), name(&p.sidecar.path), p.problem.is_some()))
+            .collect()
+    }
+
+    fn expected(rows: &[(&str, &str, bool)]) -> Vec<(String, String, bool)> {
+        rows.iter()
+            .map(|&(a, b, c)| (a.to_owned(), b.to_owned(), c))
+            .collect()
+    }
+
+    const UNCLAIMED: &str = "<x:xmpmeta xmlns:x='adobe:ns:meta/'/>";
+
+    #[test]
+    fn names_differing_in_case_do_not_share_the_shared_sidecar() {
+        assert_eq!(
+            arranged(&["A.jpg", "a.jpg"], &["a.xmp"], UNCLAIMED),
+            expected(&[("A.jpg", "A.jpg.xmp", false), ("a.jpg", "a.xmp", false)])
+        );
+    }
+
+    #[test]
+    fn long_names_that_fold_together_are_numbered() {
+        let files = ["A.jpg", "a.JPG", "a.jpg"];
+        let want = expected(&[
+            ("A.jpg", "A.xmp", false),
+            ("a.JPG", "a.JPG.xmp", false),
+            ("a.jpg", "a.jpg.2.xmp", true),
+        ]);
+        assert_eq!(arranged(&files, &[], UNCLAIMED), want);
+        // Once written, the numbered sidecar is found again.
+        assert_eq!(arranged(&files, &["a.jpg.2.xmp"], UNCLAIMED), want);
+    }
+
+    #[test]
+    fn the_exact_name_wins_over_a_folded_match() {
+        assert_eq!(
+            arranged(
+                &["A.jpg", "a.jpg"],
+                &["A.xmp", "a.xmp", "a.jpg.xmp"],
+                UNCLAIMED
+            ),
+            expected(&[("A.jpg", "A.xmp", false), ("a.jpg", "a.jpg.xmp", false)])
+        );
+    }
+
+    #[test]
+    fn a_sidecar_gone_since_listing_is_absent() {
+        let files = ["A.jpg", "A.psd"].map(|name| {
+            let path = Path::new("/p").join(name);
+            unpaired(path, FileKind::Jpeg, Err(io::ErrorKind::Other.into()))
+        });
+        let photos = arrange(files.into(), vec!["/p/A.xmp".into()], |_| {
+            Err(io::ErrorKind::NotFound.into())
+        });
+        assert_eq!(
+            photos[0].sidecar,
+            SidecarPath {
+                path: "/p/A.xmp".into(),
+                exists: false
+            }
+        );
+        assert!(!photos[1].sidecar.exists);
     }
 }
