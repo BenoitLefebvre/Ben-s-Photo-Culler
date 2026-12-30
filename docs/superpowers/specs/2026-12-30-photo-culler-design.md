@@ -1,6 +1,6 @@
 # BenPhotoCuller: design
 
-Date: 2026-12-30. Status: draft, awaiting approval.
+Date: 2026-12-30. Status: approved 2026-12-30.
 
 "Decided" marks what the user asked for or chose. "Call" marks the designer's proposal, open to correction.
 
@@ -8,7 +8,7 @@ Date: 2026-12-30. Status: draft, awaiting approval.
 
 A desktop photo culling app written in Rust, in the spirit of Adobe Bridge, BridgeCraft and PhotoCuller. The assumed purpose (call): get through a large shoot quickly, then take the keepers into an Adobe editor with ratings intact.
 
-Reference workload, measured on the user's drive: one shoot with about 6,450 RAW files (6,246 Canon EOS R5 Mark II CR3, about 200 Fujifilm GFX100S II RAF at roughly 100 megapixels), of which 360 have `.xmp` sidecars. 158 are rated 5 and 158 are cropped; 358 have Camera Raw edits. The files are on an external drive.
+Reference workload: one shoot with about 6,450 RAW files (6,246 Canon EOS R5 Mark II CR3, about 200 Fujifilm GFX100S II RAF at roughly 100 megapixels), of which 360 have `.xmp` sidecars. 158 are rated 5 and 158 are cropped; 358 have Camera Raw edits. Shoots may be stored on external drives.
 
 ## Goals
 
@@ -163,8 +163,8 @@ Targets on this Mac with the reference shoot (calls, to be measured, not yet dem
 - Develop: CPU reference tests for each edit, GPU against CPU within a tolerance, and image comparison against Lightroom exports if the user supplies some. With exports, tuning to them is an early milestone; without them, the first version uses untuned standard math and the user's review comes later.
 - Decoding: at least one real file for each main format, plus truncated files.
 - File operations: collisions, cross-volume moves, full disk, read-only folders.
-- The builder reads the reference shoot and copies a small sample for tests (call). Sample photos and sidecars show real people and contain contact details, so they are never committed or uploaded.
-- All tests use copies in temporary folders. None write to the user's photo drive.
+- Tests that need real photos find them through a local setting that is never committed. The builder may read the reference shoot and copy a small sample to a temporary folder. Sample photos and sidecars are never committed or uploaded.
+- All tests use copies in temporary folders. None write to the reference shoot.
 - First build task: confirm that LibRaw decodes both reference cameras. If it does not, stop and tell the user before continuing.
 
 ## Left to the builder
