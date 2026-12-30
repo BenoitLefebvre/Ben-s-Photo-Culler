@@ -145,8 +145,13 @@ pub struct CullerApp {
     /// for.
     held: HashMap<PhotoId, Photo>,
     /// The photo that was clicked last, even if that took it out of the
-    /// selection. A double click opens it.
+    /// selection. It is held until the focus moves.
     clicked: Option<PhotoId>,
+    /// The photo that the very last click was on, if it was on one.
+    last_click: Option<PhotoId>,
+    /// The same for the click before the one in this frame: the first half, if
+    /// this is a double click.
+    first_click: Option<PhotoId>,
     /// The pointer was used, and another click may follow. Until then nothing
     /// that a click causes may move the cells: see `settle`.
     is_settling: bool,
@@ -194,6 +199,8 @@ impl CullerApp {
             is_unsaved: Arc::default(),
             held: HashMap::new(),
             clicked: None,
+            last_click: None,
+            first_click: None,
             is_settling: false,
             is_release_due: false,
             is_reveal_due: false,
@@ -223,6 +230,8 @@ impl CullerApp {
         self.is_listed = false;
         self.held.clear();
         self.clicked = None;
+        self.last_click = None;
+        self.first_click = None;
         self.is_settling = false;
         self.is_release_due = false;
         self.is_reveal_due = false;
@@ -302,13 +311,32 @@ impl CullerApp {
             }
         });
         self.clicked = Some(id);
+        self.last_click = Some(id);
         self.is_settling = true;
     }
 
+    /// Keeps track of what is clicked. To be called in each frame, before
+    /// anything reacts to a click: one on a button or in a menu counts too, so
+    /// that it is not taken for one on the photo clicked before.
+    fn notice_click(&mut self, ctx: &egui::Context) {
+        let (is_click, count) = ctx.input(|input| {
+            let is_release = |event: &&egui::Event| {
+                matches!(event, egui::Event::PointerButton { pressed: false, .. })
+            };
+            let count = input.events.iter().filter(is_release).count();
+            (input.pointer.any_click(), count)
+        });
+        if is_click {
+            let last = self.last_click.take();
+            // With both halves in one frame, nothing moved in between.
+            self.first_click = last.filter(|_| count == 1);
+        }
+    }
+
     /// Opens the photo that the first of the two clicks was on. `seen` is the
-    /// one that is there now.
+    /// one that is there now, for when the first was not on a photo.
     pub(crate) fn double_click(&mut self, seen: PhotoId) {
-        let id = self.clicked.unwrap_or(seen);
+        let id = self.first_click.unwrap_or(seen);
         self.click(id, egui::Modifiers::NONE);
         // Else it has been deleted since.
         if self.selection.focused() == Some(id) {
@@ -343,8 +371,8 @@ impl CullerApp {
         }
     }
 
-    /// Whether the cells have to stay where they are for the pointer. If not,
-    /// does what was put off for it.
+    /// Does what was put off after a click, once the cells need no longer stay
+    /// where they are for the pointer.
     ///
     /// Releasing photos closes the gaps they leave, and scrolling moves all
     /// cells. If that happened right after a click, the second half of a double
@@ -353,9 +381,12 @@ impl CullerApp {
     /// not make a double click, and the pointer has come to rest: while it
     /// moves, the user is aiming at a cell. A key needs no such wait, because it
     /// acts on the selection, wherever that is.
-    fn settle(&mut self, ctx: &egui::Context) -> bool {
+    ///
+    /// Only for frames that are drawn: while the window is hidden, the clock of
+    /// egui stands still, and there is nothing to click.
+    fn settle(&mut self, ctx: &egui::Context) {
         if !self.is_settling {
-            return false;
+            return;
         }
         let delay = ctx.options(|options| options.input_options.max_double_click_delay) as f32;
         let (is_down, since) = ctx.input(|input| {
@@ -366,19 +397,22 @@ impl CullerApp {
         });
         if is_down {
             // Letting go draws a frame.
-            return true;
+            return;
         }
         if since <= delay {
             let rest = Duration::from_secs_f32(delay - since) + Duration::from_millis(1);
             ctx.request_repaint_after(rest);
-            return true;
+            return;
         }
         self.is_settling = false;
         self.release();
         if std::mem::take(&mut self.is_reveal_due) {
             self.grid.reveal_focus();
         }
-        false
+        if self.is_stale {
+            // For `poll`, which has waited too.
+            ctx.request_repaint();
+        }
     }
 
     /// From now on, `ids` keep their place.
@@ -536,7 +570,6 @@ impl CullerApp {
             self.is_listed |= self.library.errors().len() == errors;
             self.is_stale = true;
         }
-        let is_still = self.settle(ctx);
         if !self.is_stale {
             return;
         }
@@ -545,7 +578,7 @@ impl CullerApp {
             || !photos
                 .iter()
                 .all(|photo| self.index.contains_key(&photo.id));
-        if is_still && !is_other_list {
+        if self.is_settling && !is_other_list {
             return;
         }
         match SORT_INTERVAL.checked_sub(self.sorted_at.elapsed()) {
@@ -610,6 +643,8 @@ impl eframe::App for CullerApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         platform::tag_display_p3(frame);
+        self.notice_click(ui.ctx());
+        self.settle(ui.ctx());
         // A photo that has just taken the place of a deleted one was not
         // highlighted yet when the key was pressed.
         let is_replaced = self.selection.focused() != self.seen_focus;

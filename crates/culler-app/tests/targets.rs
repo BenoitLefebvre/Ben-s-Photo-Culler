@@ -5,10 +5,13 @@ mod support;
 #[path = "support/window.rs"]
 mod window;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use culler_app::app::{CullerApp, Mode};
 use culler_app::command::Command;
 use culler_app::library::Look;
 use culler_core::{RatingFilter, SortKey};
+use eframe::App as _;
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, vec2};
 use egui_kittest::kittest::Queryable;
 use support::*;
@@ -419,7 +422,19 @@ fn a_rating_from_another_program_moves_nothing_right_after_a_click() {
     std::thread::sleep(Duration::from_millis(400));
     window.harness.step();
     assert_eq!(window.shown(), ["a", "b", "c", "d", "e"]);
+    // Then it asks for the frame that shows it.
+    window.harness.run_steps(8);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    let count = move |request: egui::RequestRepaintInfo| {
+        counter.fetch_add(usize::from(request.delay.is_zero()), Ordering::SeqCst);
+    };
+    window.harness.ctx.set_request_repaint_callback(count);
+    window.harness.step();
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
     set_double_click_delay(&window, 0.1);
+    window.harness.run_steps(2);
+    assert_ne!(requests.load(Ordering::SeqCst), 0);
     window.until("the new list", |app| app.selection.visible().len() == 4);
 }
 
@@ -526,4 +541,122 @@ fn auto_advance_skips_a_photo_that_has_just_been_deleted() {
     window.app().run(Command::Rate(1));
     assert_eq!(window.rating("a"), STARS(4));
     assert_eq!(window.rating("c"), STARS(1));
+}
+
+/// Clicks a control, too late to be part of a double click with what was
+/// clicked before. The pointer never rests on the way there.
+fn click_control(window: &mut Window, name: &str) -> Pos2 {
+    let pos = window.harness.get_by_label(name).rect().center();
+    for step in (0..8).rev() {
+        let on_the_way = pos + vec2(step as f32, 0.0);
+        window.harness.event(Event::PointerMoved(on_the_way));
+        window.harness.step();
+    }
+    click_at(window, pos, Modifiers::NONE);
+    pos
+}
+
+#[test]
+fn a_double_click_that_began_on_a_button_does_not_open_an_earlier_photo() {
+    // Long after the click on the photo, and while the grid still waits for
+    // the pointer.
+    for frames in [30, 0] {
+        let fixture = five();
+        let mut window = fixture.loaded_window(5);
+        let pos = window.cell("a.jpg").rect().center();
+        click_at(&mut window, pos, Modifiers::NONE);
+        window.harness.run_steps(frames);
+        click_control(&mut window, "Show 5 stars");
+        assert!(window.shown().is_empty());
+        let pos = click_control(&mut window, "Clear filter");
+        assert_eq!(window.shown().len(), 5);
+        assert!(window.selected().is_empty());
+        assert!(window.cell("e.jpg").rect().contains(pos));
+        click_again(&mut window, pos);
+        assert_eq!(window.selected(), ["e"]);
+        window.press(Key::Num2);
+        assert_eq!(window.rating("a"), None);
+        assert_eq!(window.rating("e"), STARS(2));
+    }
+}
+
+#[test]
+fn a_double_click_in_a_menu_does_not_bring_back_a_hidden_photo() {
+    for frames in [30, 0] {
+        let fixture = rated(&[("b", -1), ("c", -1), ("d", -1), ("e", -1)]);
+        let mut window = fixture.loaded_window(5);
+        let pos = window.cell("a.jpg").rect().center();
+        click_at(&mut window, pos, Modifiers::NONE);
+        window.harness.run_steps(frames);
+        let menu = window.harness.get_by_value("Rejects").rect().center();
+        click_at(&mut window, menu, Modifiers::NONE);
+        let pos = click_control(&mut window, "Only rejects");
+        assert_eq!(window.shown(), ["b", "c", "d", "e"]);
+        click_again(&mut window, pos);
+        let selected = window.selected();
+        assert_eq!(selected.len(), 1, "a cell was below the menu");
+        assert_ne!(selected, ["a"]);
+        window.press(Key::X);
+        window.harness.run_steps(8);
+        assert!(!window.shown().contains(&"a".to_owned()));
+        assert_eq!(window.rating("a"), None);
+    }
+}
+
+#[test]
+fn both_clicks_of_a_double_click_can_come_in_one_frame() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.click_cell("a.jpg", Modifiers::NONE);
+    window.harness.run_steps(30);
+    let pos = window.cell("c.jpg").rect().center();
+    window.harness.event(Event::PointerMoved(pos));
+    let click = [true, false, true, false].map(|pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    });
+    window.harness.input_mut().events.extend(click);
+    window.harness.step();
+    assert_eq!(window.app().mode, Mode::Loupe);
+    assert_eq!(window.selected(), ["c"]);
+}
+
+#[test]
+fn a_window_hidden_right_after_a_click_comes_to_rest() {
+    let fixture = five();
+    let mut window = first_just_rated(&fixture);
+    // Until the library has nothing left to tell.
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(50));
+        window.harness.step();
+    }
+    let pos = window.cell("b.jpg").rect().center();
+    click_at(&mut window, pos, Modifiers::NONE);
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    let count = move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    };
+    window.harness.ctx.set_request_repaint_callback(count);
+    let ctx = window.harness.ctx.clone();
+    let mut frame = eframe::Frame::_new_kittest();
+    // Hidden, only this part of the app runs, and the clock of egui stands.
+    // Other threads may still finish something at first.
+    for run in 0..30 {
+        if run == 20 {
+            requests.store(0, Ordering::SeqCst);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let app = window.app();
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx, &mut frame));
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+    // Once it is shown again, the grid closes the gap.
+    window.harness.run_steps(8);
+    assert_eq!(window.selected(), ["b"]);
+    assert_eq!(window.shown(), ["b", "c", "d", "e"]);
 }
