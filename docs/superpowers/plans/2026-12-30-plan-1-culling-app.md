@@ -261,13 +261,22 @@ Requirements: the spec's "Subfolders in the grid", except dropping photos on a t
 
 ### Task 10c: Filter menu
 
-**Files:** `crates/culler-core/src/view.rs`, `crates/culler-app/src/app.rs`, `src/ui/toolbar.rs`, a new `src/ui/filter.rs`; tests in `view.rs` and `crates/culler-app/tests/ui.rs`.
+**Files:** `crates/culler-core/src/view.rs`, `crates/culler-app/src/app.rs`, `src/settings.rs`, `src/ui/toolbar.rs`, a new `src/ui/filter.rs`; tests in `view.rs` and `crates/culler-app/tests/ui.rs`.
 
-Requirements: the spec's "Filter menu".
+Requirements: the spec's "Filter menu", every section except Color mode, Keywords and Copyright (and the "All keywords" box), which are Task 10d.
 
-- [ ] **Step 1:** Write failing tests: 3 and 5 checked shows both and not 4; ratings and labels narrow each other; "No rating" and "Rejected" are separate; only occurring values are listed, with exact counts; rating a photo updates the counts, while it stays in place until the focus moves; a checked option with no photos left stays listed; the menu stays open after a check; no rating key acts while it is open; "Clear filters" shows everything; a changed filter never changes which photo a later key rates without the highlight showing it.
-- [ ] **Step 2:** Implement. `Filter` holds sets of ratings, labels, kinds and edit states. Counts are computed once per change, not per frame, for 6,500 photos.
+- [ ] **Step 1:** Write failing tests: 3 and 5 checked shows both and not 4; ratings and labels narrow each other; "No rating" and "Rejected" are separate; "All RAW photos" and one RAW type; a RAW+JPEG pair counts under both types; only occurring values are listed, with exact counts; orientation and aspect ratio follow rotation and crop; days are local calendar days; a photo not read yet is hidden by a check that needs its metadata, appears once read if it matches, and the section shows how many are left; rating a photo updates the counts, while it stays in place until the focus moves; a checked option with no photos left stays listed; the pin keeps the checks in another folder, and without it they are cleared; the menu stays open after a check; no rating key acts while it is open; the X shows everything; open and shut sections are remembered; a changed filter never changes which photo a later key rates without the highlight showing it.
+- [ ] **Step 2:** Implement. `Filter` holds a set of checked values per section. Counts are computed once per change, not per frame, for 6,500 photos, and not again for each single photo while a folder is being read.
 - [ ] **Step 3:** Render frames with the menu open, with few and with many options, at 900x600 and larger, and look at them. Tests pass. Commit.
+
+### Task 10d: Filter by keywords, copyright and color mode
+
+**Files:** `crates/culler-xmp/src/lib.rs`, `src/read.rs`; `crates/culler-image/src/lib.rs`, `src/meta.rs`, `src/protocol.rs`; `crates/culler-core/src/view.rs`; `crates/culler-app/src/ui/filter.rs`; tests beside each.
+
+Interfaces: `XmpData` gains `keywords: Vec<String>` (`dc:subject`) and `copyright: Option<String>` (`dc:rights`, the `x-default` text). `Metadata` gains the color mode, and the file's own keywords and copyright (embedded XMP, else EXIF Copyright and IPTC keywords where the file has them). These are only read, never written.
+
+- [ ] **Step 1:** Write failing tests: keywords and copyright from a sidecar, from embedded XMP and from EXIF; the sidecar wins; no keywords; any and all of the checked keywords; duplicate and differently cased keywords; very long or very many values stay within the reading limits; color mode of RGB, grayscale and CMYK files and of a RAW file; writing a rating leaves keywords and copyright byte-identical.
+- [ ] **Step 2:** Implement. **Step 3:** Render frames with many keywords and look at them. Tests pass. Commit.
 
 ### Task 11: Details and loupe
 
