@@ -400,6 +400,37 @@ fn favorites_that_are_not_there() {
         save(&mut window, &format!("{name}-pointed-at"));
         window.harness.get_by_label_contains("Archive:").hover();
         save(&mut window, &format!("{name}-other-reason"));
+        let at = window
+            .harness
+            .get_by_label_contains("Archive:")
+            .rect()
+            .center();
+        window.right_click("Archive: This folder was not found.");
+        save(&mut window, &format!("{name}-menu"));
+        window.press(Key::Escape);
+        window.harness.run_steps(30);
+        // An unavailable one on its way down.
+        let from = window
+            .harness
+            .get_by_label_contains("Shoots:")
+            .rect()
+            .center();
+        window.harness.hover_at(from);
+        window.harness.step();
+        save(&mut window, &format!("{name}-hand"));
+        window.harness.drag_at(from);
+        window.harness.step();
+        for part in [0.5, 1.0] {
+            window
+                .harness
+                .hover_at(from + (at - from) * part + vec2(12.0, 9.0) * part);
+            window.harness.step();
+        }
+        save(&mut window, &format!("{name}-drag"));
+        window.harness.key_press(Key::Escape);
+        window.harness.step();
+        window.harness.drop_at(from);
+        window.harness.run_ok();
         fs::rename(path("Archived"), path("Archive")).unwrap();
     }
 }

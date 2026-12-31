@@ -69,6 +69,26 @@ pub fn missing(painter: &Painter, center: Pos2, side: f32) {
     cross(painter, center, radius, Stroke::new(2.0, theme::MISSING));
 }
 
+/// A plug beside its socket, 14 points wide: a drive that is not connected.
+pub fn unplugged(painter: &Painter, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    let line = |from: Vec2, to: Vec2| {
+        painter.line_segment([center + from, center + to], stroke);
+    };
+    let block = |left: f32| {
+        let corner = center + vec2(left, -3.5);
+        let block = Rect::from_min_size(corner, vec2(3.0, 7.0));
+        painter.rect_filled(block, CornerRadius::same(1), color);
+    };
+    line(vec2(-7.0, 0.0), vec2(-4.0, 0.0));
+    block(-4.5);
+    for y in [-2.0, 2.0] {
+        line(vec2(-1.5, y), vec2(0.5, y));
+    }
+    block(2.0);
+    line(vec2(5.0, 0.0), vec2(7.0, 0.0));
+}
+
 /// A triangle with an exclamation mark, about `2 * radius` wide.
 pub fn warning(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
     let corners = [

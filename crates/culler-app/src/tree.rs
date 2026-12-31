@@ -87,6 +87,12 @@ pub(crate) fn folders_in(folder: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// Is to be called with what was chosen, or `None` if that was called off.
+pub type Chosen = Box<dyn FnOnce(Option<PathBuf>) + Send>;
+/// Lets the user choose a folder, beginning in the one given. It must not wait
+/// for that, and can be called from any thread.
+pub type ChooseFolder = Arc<dyn Fn(PathBuf, Chosen) + Send + Sync>;
+
 /// Gives the mounted volumes. It may take long.
 pub type ListVolumes = Arc<dyn Fn() -> Vec<Root> + Send + Sync>;
 pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -97,6 +103,8 @@ enum News {
     Volumes(Vec<Root>),
     /// Those that are folders of what was dropped on the window.
     Dropped(Vec<PathBuf>),
+    /// What was missing, and the folder chosen for it.
+    Located(PathBuf, PathBuf),
 }
 
 #[derive(Default)]
@@ -117,6 +125,7 @@ pub struct Tree {
     /// Volumes that have just been connected.
     returned: Vec<PathBuf>,
     dropped: Vec<PathBuf>,
+    located: Vec<(PathBuf, PathBuf)>,
     /// Whether the favorites are there.
     presence: Presence,
     nodes: HashMap<PathBuf, Node>,
@@ -178,6 +187,7 @@ impl Tree {
             gone: Vec::new(),
             returned: Vec::new(),
             dropped: Vec::new(),
+            located: Vec::new(),
             presence: Presence::new(Arc::clone(&wake)),
             nodes: HashMap::new(),
             requests: 0,
@@ -215,6 +225,7 @@ impl Tree {
                 }
                 News::Volumes(volumes) => self.change_volumes(volumes),
                 News::Dropped(folders) => self.dropped.extend(folders),
+                News::Located(missing, folder) => self.located.push((missing, folder)),
             }
         }
         for (folder, was_missing) in self.presence.poll() {
@@ -318,6 +329,33 @@ impl Tree {
     /// The folders dropped on the window since the last call.
     pub fn take_dropped(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.dropped)
+    }
+
+    /// Lets the user choose the folder that `missing` is now, for `take_located`.
+    pub fn locate(&self, missing: PathBuf, choose: ChooseFolder) {
+        let (sender, wake) = (self.sender.clone(), Arc::clone(&self.wake));
+        thread::spawn(move || {
+            let mut above = missing.ancestors().skip(1);
+            let start = above.find(|folder| folder.is_dir());
+            let start = start.unwrap_or(Path::new(STARTUP_DISK)).to_owned();
+            let chosen = move |folder: Option<PathBuf>| {
+                let Some(folder) = folder else { return };
+                // This may be the window's thread.
+                thread::spawn(move || {
+                    if folder.is_dir() && !platform::is_package(&folder) {
+                        let _ = sender.send(News::Located(missing, as_on_disk(folder)));
+                        wake();
+                    }
+                });
+            };
+            choose(start, Box::new(chosen));
+        });
+    }
+
+    /// The folders chosen since the last call, each after the one it was asked
+    /// for.
+    pub fn take_located(&mut self) -> Vec<(PathBuf, PathBuf)> {
+        std::mem::take(&mut self.located)
     }
 
     /// The folders at the top of `tab`.

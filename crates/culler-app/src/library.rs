@@ -396,6 +396,11 @@ impl Library {
         self.notice.as_deref()
     }
 
+    /// Tells the user something in the same place.
+    pub(crate) fn notify(&mut self, text: String) {
+        self.notice = Some(text);
+    }
+
     pub fn dismiss_notice(&mut self) {
         self.notice = None;
     }

@@ -1,17 +1,23 @@
 //! The parts that only macOS has.
 #![allow(unsafe_code)]
 
+use std::cell::Cell;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use block2::RcBlock;
+use dispatch2::DispatchQueue;
 use eframe::CreationContext;
 use eframe::egui::{self, ColorImage, Pos2, ViewportCommand, ViewportId, pos2};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSGraphicsContext, NSMenu, NSView, NSWorkspace};
+use objc2_app_kit::{
+    NSApplication, NSGraphicsContext, NSMenu, NSModalResponse, NSModalResponseOK, NSOpenPanel,
+    NSView, NSWorkspace,
+};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, kCGColorSpaceDisplayP3,
 };
@@ -25,7 +31,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::Folders;
 use crate::icons::IconSize;
-use crate::tree::Root;
+use crate::tree::{Chosen, Root};
 
 /// `None` if the home folder is not known.
 pub fn folders() -> Option<Folders> {
@@ -202,6 +208,38 @@ pub fn volumes() -> Vec<Root> {
             })
             .collect()
     })
+}
+
+/// Lets the user choose a folder in a sheet of the window, beginning in `start`.
+/// Returns at once.
+pub fn choose_folder(start: PathBuf, chosen: Chosen) {
+    // Only this thread may show windows, and not while it draws one: the panel
+    // can handle events of the app while it opens.
+    DispatchQueue::main().exec_async(move || {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return chosen(None);
+        };
+        let panel = NSOpenPanel::openPanel(mtm);
+        panel.setCanChooseDirectories(true);
+        panel.setCanChooseFiles(false);
+        let start = NSString::from_str(&start.to_string_lossy());
+        panel.setDirectoryURL(Some(&NSURL::fileURLWithPath_isDirectory(&start, true)));
+        panel.setPrompt(Some(&NSString::from_str("Choose")));
+        let message = "Choose the folder that takes the place of this favorite.";
+        panel.setMessage(Some(&NSString::from_str(message)));
+        let (shown, chosen) = (panel.clone(), Cell::new(Some(chosen)));
+        let done = RcBlock::new(move |response: NSModalResponse| {
+            let url = shown.URL().filter(|_| response == NSModalResponseOK);
+            let path = url.and_then(|url| url.path());
+            if let Some(chosen) = chosen.take() {
+                chosen(path.map(|path| path.to_string().into()));
+            }
+        });
+        match NSApplication::sharedApplication(mtm).mainWindow() {
+            Some(window) => panel.beginSheetModalForWindow_completionHandler(&window, &done),
+            None => panel.beginWithCompletionHandler(&done),
+        }
+    });
 }
 
 /// Whether `folder` is one that the Finder does not show as a folder: it is

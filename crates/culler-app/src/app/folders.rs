@@ -168,6 +168,44 @@ impl CullerApp {
         }
     }
 
+    /// Lets the user choose the folder that takes the place of a favorite.
+    pub(crate) fn locate_favorite(&self, missing: PathBuf) {
+        let choose = Arc::clone(&self.choose_folder);
+        self.tree.locate(missing, choose);
+    }
+
+    /// The favorites may have changed while the user was choosing.
+    fn replace_favorite(&mut self, missing: &Path, folder: PathBuf) {
+        let is_known = self.is_favorite(&folder);
+        let favorites = &mut self.settings.favorites;
+        let Some(place) = favorites.iter_mut().find(|other| *other == missing) else {
+            return;
+        };
+        if !is_known {
+            *place = folder;
+        } else if folder != missing {
+            let name = crate::tree::name(&folder);
+            self.library
+                .notify(format!("“{name}” is a favorite already."));
+        }
+    }
+
+    /// Moves a favorite up or down by one place, if there is one.
+    pub(crate) fn shift_favorite(&mut self, folder: &Path, is_down: bool) {
+        let favorites = &mut self.settings.favorites;
+        let Some(from) = favorites.iter().position(|other| other == folder) else {
+            return;
+        };
+        let to = if is_down {
+            from + 1
+        } else {
+            from.wrapping_sub(1)
+        };
+        if to < favorites.len() {
+            favorites.swap(from, to);
+        }
+    }
+
     /// Notes what is dragged or dropped from another app, and where.
     pub(super) fn note_drag(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let (is_over, dropped, latest) = ctx.input(|input| {
@@ -215,6 +253,9 @@ impl CullerApp {
         for folder in self.tree.take_dropped() {
             self.panel.scroll_to(folder.clone(), folder.clone());
             self.add_favorite(folder);
+        }
+        for (missing, folder) in self.tree.take_located() {
+            self.replace_favorite(&missing, folder);
         }
     }
 }
