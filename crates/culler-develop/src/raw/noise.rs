@@ -2,8 +2,9 @@
 //!
 //! Works on square roots of balanced camera color, where noise is about as
 //! strong in dark areas as in bright ones. The distance of each channel from
-//! the brightness goes through a guided filter that the brightness leads, so
-//! colors stop at edges.
+//! the brightness goes through a guided filter with two leads: the brightness,
+//! and that same distance averaged over a few pixels. So colors stop at edges,
+//! also where both sides are equally bright.
 
 use super::camera::Balance;
 use culler_image::{SENSOR_BLACK, SENSOR_RANGE, SensorBuf};
@@ -217,6 +218,10 @@ impl<const N: usize> Sums<N> {
     }
 }
 
+/// A smoothed color is `[0] * brightness + [1] * itself + [2]`, both averaged
+/// over 3 x 3.
+type Plane = [f32; 3];
+
 /// Moves down over a strip. Holds only the rows that the filter reaches, which
 /// takes far less memory than the strip.
 struct Window<'a> {
@@ -226,12 +231,12 @@ struct Window<'a> {
     left: usize,
     wanted: std::ops::Range<usize>,
     colors: Rows<Color>,
-    /// Brightness averaged over 3 x 3, which leads the filter.
-    leads: Rows<f32>,
-    color_sums: Sums<6>,
-    /// Smoothed colors are `slope * lead + offset`: slopes, then offsets.
-    lines: Rows<[f32; 4]>,
-    line_sums: Sums<4>,
+    /// Colors averaged over 3 x 3, which lead the filter.
+    leads: Rows<Color>,
+    color_sums: Sums<14>,
+    /// How red and blue follow from their leads.
+    planes: Rows<[Plane; 2]>,
+    plane_sums: Sums<6>,
 }
 
 impl<'a> Window<'a> {
@@ -249,8 +254,8 @@ impl<'a> Window<'a> {
             colors: Rows::new(width, rows + 1),
             leads: Rows::new(width, rows),
             color_sums: Sums::new(width),
-            lines: Rows::new(width, rows),
-            line_sums: Sums::new(width),
+            planes: Rows::new(width, rows),
+            plane_sums: Sums::new(width),
         }
     }
 
@@ -282,19 +287,23 @@ impl<'a> Window<'a> {
                         .remove(products(&self.colors, &self.leads, gone));
                 }
                 self.fit(line, edge);
-                self.line_sums.add(widened(self.lines.row(line)));
+                self.plane_sums.add(widened(self.planes.row(line)));
                 line += 1;
             }
             if y > first_line + radius {
                 let gone = y - radius - 1;
-                self.line_sums.remove(widened(self.lines.row(gone)));
+                self.plane_sums.remove(widened(self.planes.row(gone)));
             }
 
             let pixels = self.colors.row(y).iter().zip(self.leads.row(y));
-            let lines = self.line_sums.means(radius);
-            let wanted = pixels.zip(lines).skip(self.wanted.start);
-            for (out, ((color, &lead), line)) in out.iter_mut().zip(wanted) {
-                let [red, blue] = [0, 1].map(|i| (line[i] * f64::from(lead) + line[i + 2]) as f32);
+            let planes = self.plane_sums.means(radius);
+            let wanted = pixels.zip(planes).skip(self.wanted.start);
+            for (out, ((color, lead), plane)) in out.iter_mut().zip(wanted) {
+                let lead = lead.map(f64::from);
+                let [red, blue] = [0, 1].map(|i| {
+                    let plane = &plane[3 * i..];
+                    (plane[0] * lead[0] + plane[1] * lead[1 + i] + plane[2]) as f32
+                });
                 *out = Source::pixel([color[0], red, blue]);
             }
         }
@@ -306,53 +315,76 @@ impl<'a> Window<'a> {
         }
     }
 
-    /// Averages brightness over 3 x 3 around row `y`.
+    /// Averages colors over 3 x 3 around row `y`.
     fn lead(&mut self, y: usize) {
         let rows = y.saturating_sub(1)..(y + 2).min(self.source.height);
         let width = self.colors.width;
         for x in 0..width {
             let columns = x.saturating_sub(1)..(x + 2).min(width);
-            let count = rows.len() * columns.len();
-            let sum: f32 = rows
-                .clone()
-                .flat_map(|y| &self.colors.row(y)[columns.clone()])
-                .map(|color| color[0])
-                .sum();
-            self.leads.row_mut(y)[x] = sum / count as f32;
+            let count = (rows.len() * columns.len()) as f32;
+            let mut sum = [0.0; 3];
+            for y in rows.clone() {
+                for color in &self.colors.row(y)[columns.clone()] {
+                    sum = [0, 1, 2].map(|i| sum[i] + color[i]);
+                }
+            }
+            self.leads.row_mut(y)[x] = sum.map(|v| v / count);
         }
     }
 
-    /// Fits a line from lead to color around each pixel of row `y`.
+    /// Fits a plane from the leads to each color around each pixel of row `y`.
     fn fit(&mut self, y: usize, edge: f64) {
         let means = self.color_sums.means(self.radius);
-        for (line, means) in self.lines.row_mut(y).iter_mut().zip(means) {
-            let [lead, square, red, blue, lead_red, lead_blue] = means;
-            let variance = (square - lead * lead).max(0.0) + edge;
-            let slopes = [
-                (lead_red - lead * red) / variance,
-                (lead_blue - lead * blue) / variance,
-            ];
-            let offsets = [red - slopes[0] * lead, blue - slopes[1] * lead];
-            *line = [slopes[0], slopes[1], offsets[0], offsets[1]].map(|v| v as f32);
+        for (planes, means) in self.planes.row_mut(y).iter_mut().zip(means) {
+            let [light, light_light, ..] = means;
+            let a = (light_light - light * light).max(0.0) + edge;
+            *planes = [0, 1].map(|i| {
+                let [color, own, own_own, own_color, light_own, light_color] =
+                    std::array::from_fn(|j| means[2 + 6 * i + j]);
+                let b = light_own - light * own;
+                let c = (own_own - own * own).max(0.0) + edge;
+                let to_light = light_color - light * color;
+                let to_own = own_color - own * color;
+                // At least the square of `edge`, but for rounding.
+                let determinant = (a * c - b * b).max(edge * edge);
+                let first = (c * to_light - b * to_own) / determinant;
+                let second = (a * to_own - b * to_light) / determinant;
+                [first, second, color - first * light - second * own].map(|v| v as f32)
+            });
         }
     }
 }
 
-/// What [`Window::fit`] needs the means of.
-fn products(colors: &Rows<Color>, leads: &Rows<f32>, y: usize) -> impl Iterator<Item = [f64; 6]> {
-    colors
-        .row(y)
-        .iter()
-        .zip(leads.row(y))
-        .map(|(color, &lead)| {
-            let [_, red, blue] = color.map(f64::from);
-            let lead = f64::from(lead);
-            [lead, lead * lead, red, blue, lead * red, lead * blue]
-        })
+/// What [`Window::fit`] needs the means of: brightness and its square, then
+/// for red and for blue the color, its lead, and products of these.
+fn products(
+    colors: &Rows<Color>,
+    leads: &Rows<Color>,
+    y: usize,
+) -> impl Iterator<Item = [f64; 14]> {
+    let pixels = colors.row(y).iter().zip(leads.row(y));
+    pixels.map(|(color, lead)| {
+        let (color, lead) = (color.map(f64::from), lead.map(f64::from));
+        let light = lead[0];
+        let of = |i: usize| {
+            let (color, own) = (color[i], lead[i]);
+            [
+                color,
+                own,
+                own * own,
+                own * color,
+                light * own,
+                light * color,
+            ]
+        };
+        let ([a, b, c, d, e, f], [g, h, i, j, k, l]) = (of(1), of(2));
+        [light, light * light, a, b, c, d, e, f, g, h, i, j, k, l]
+    })
 }
 
-fn widened(lines: &[[f32; 4]]) -> impl Iterator<Item = [f64; 4]> {
-    lines.iter().map(|line| line.map(f64::from))
+fn widened(planes: &[[Plane; 2]]) -> impl Iterator<Item = [f64; 6]> {
+    let planes = planes.as_flattened().as_flattened().as_chunks::<6>().0;
+    planes.iter().map(|plane| plane.map(f64::from))
 }
 
 #[cfg(test)]
@@ -510,6 +542,32 @@ mod tests {
         }
     }
 
+    /// Red and blue of the same brightness: only the colors show the edge.
+    #[test]
+    fn colors_do_not_bleed_over_an_edge_of_equal_brightness() {
+        let pairs = [
+            ([0.6, 0.2, 0.2], [0.2, 0.2, 0.6]),
+            ([0.55, 0.2, 0.2], [0.15, 0.25, 0.45]),
+        ];
+        for (left, right) in pairs {
+            let src = picture(160, 400, 0.02, |x, _| if x < 80 { left } else { right });
+            for reduced in [1, 2, 4] {
+                let after = smooth_color(&src, reduced, &balance(), whole(&src));
+                let side = |root: [f32; 3]| parts(&root.map(|v| v * v));
+                for channel in [1, 2] {
+                    let (from, to) = (side(left)[channel], side(right)[channel]);
+                    for x in (40..79).chain(81..120) {
+                        let column = after.iter().skip(x).step_by(160);
+                        let mean = column.map(|p| parts(p)[channel]).sum::<f32>() / 400.0;
+                        let expected = if x < 80 { from } else { to };
+                        let wrong = ((mean - expected) / (to - from)).abs();
+                        assert!(wrong < 0.05, "{wrong} of the step at {x}, {reduced}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn strips_do_not_show() {
         for noise in [0.0, 0.02] {
@@ -620,23 +678,29 @@ mod tests {
         };
         let (red, blue) = (channel(1), channel(2));
         let edge = 3.0 * (noise(&red) + noise(&blue)) / 2.0;
-        let lead = mean(&channel(0), 1);
-        let around = mean(&lead, 4);
-        let squares = mean(&times(&lead, &lead), 4);
+        let light = mean(&channel(0), 1);
+        let covariance = |a: &[f64], b: &[f64]| -> Vec<f64> {
+            let (both, a, b) = (mean(&times(a, b), 4), mean(a, 4), mean(b, 4));
+            (0..a.len()).map(|j| both[j] - a[j] * b[j]).collect()
+        };
         for (i, color) in [(1, red), (2, blue)] {
-            let own = mean(&color, 4);
-            let both = mean(&times(&lead, &color), 4);
-            let slopes: Vec<f64> = (0..own.len())
-                .map(|j| {
-                    (both[j] - around[j] * own[j]) / (squares[j] - around[j] * around[j] + edge)
-                })
-                .collect();
-            let offsets: Vec<f64> = (0..own.len())
-                .map(|j| own[j] - slopes[j] * around[j])
-                .collect();
-            let (slopes, offsets) = (mean(&slopes, 4), mean(&offsets, 4));
+            let own = mean(&color, 1);
+            let (a, b) = (covariance(&light, &light), covariance(&light, &own));
+            let c = covariance(&own, &own);
+            let (p, q) = (covariance(&light, &color), covariance(&own, &color));
+            let around = [mean(&light, 4), mean(&own, 4), mean(&color, 4)];
+            let mut planes = [const { Vec::new() }; 3];
+            for j in 0..color.len() {
+                let (a, b, c) = (a[j] + edge, b[j], c[j] + edge);
+                let first = (c * p[j] - b * q[j]) / (a * c - b * b);
+                let second = (a * q[j] - b * p[j]) / (a * c - b * b);
+                planes[0].push(first);
+                planes[1].push(second);
+                planes[2].push(around[2][j] - first * around[0][j] - second * around[1][j]);
+            }
+            let planes = planes.map(|v| mean(&v, 4));
             for (j, pixel) in after.iter().enumerate() {
-                let expected = slopes[j] * lead[j] + offsets[j];
+                let expected = planes[0][j] * light[j] + planes[1][j] * own[j] + planes[2][j];
                 let found = f64::from(parts(pixel)[i]);
                 assert!((found - expected).abs() < 1e-4, "{found} {expected} at {j}");
             }
@@ -676,21 +740,27 @@ mod tests {
 
     #[test]
     fn little_memory_is_needed() {
-        let src = SensorBuf {
-            width: 5824,
-            height: 1,
-            rgb: vec![0; 5824 * 3],
-        };
         let balance = balance();
-        let source = Source::new(&src, &balance);
-        for reduced in [1, 2, 8] {
+        // Every sensor pixel is only read for crops that are not much longer
+        // than 5120 of them. Their filter is wider, so it may take more.
+        for (reduced, width, limit) in [
+            (1, 5170, 80_000_000),
+            (2, 5824, 64_000_000),
+            (8, 5824, 64_000_000),
+        ] {
+            let src = SensorBuf {
+                width,
+                height: 1,
+                rgb: vec![0; width as usize * 3],
+            };
+            let source = Source::new(&src, &balance);
             let window = Window::new(&source, &whole(&src), radius(reduced));
             let bytes = size_of_val(&window.colors.values[..])
                 + size_of_val(&window.leads.values[..])
-                + size_of_val(&window.lines.values[..])
+                + size_of_val(&window.planes.values[..])
                 + size_of_val(&window.color_sums.columns[..])
-                + size_of_val(&window.line_sums.columns[..]);
-            assert!(10 * bytes <= 64_000_000, "{bytes} for one thread");
+                + size_of_val(&window.plane_sums.columns[..]);
+            assert!(10 * bytes <= limit, "{bytes} for one thread");
         }
         // Measuring the noise comes first and takes two sets of samples.
         let samples = 5824 * 4368 / 37;
