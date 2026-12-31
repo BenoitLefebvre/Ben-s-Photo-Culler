@@ -997,7 +997,8 @@ impl Trial {
         let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("label"));
         let painter = ctx.layer_painter(layer);
         let text = painter.layout_no_wrap(label(count), FontId::proportional(13.0), Color32::WHITE);
-        let start = at + vec2(12.0, -28.0);
+        // Where macOS draws its own.
+        let start = at + vec2(12.0, 8.0);
         let plate = Rect::from_min_size(start, text.size() + vec2(20.0, 10.0));
         painter.rect_filled(plate, 6.0, Color32::from_gray(33));
         painter.galley(start + vec2(10.0, 5.0), text, Color32::WHITE);
