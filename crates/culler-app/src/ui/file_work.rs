@@ -12,6 +12,8 @@ use crate::library::FileProgress;
 use crate::theme;
 
 const BAR: f32 = 72.0;
+/// More lines about work that was cut off are scrolled.
+const ROWS: usize = 4;
 /// "Undo" appears about where "Stop" was, so it takes no click for so many
 /// seconds: it could be the second one of a double click.
 const PAUSE: f64 = 0.6;
@@ -95,7 +97,7 @@ fn text_beside(ui: &mut Ui, text: &str) {
 }
 
 /// The buttons beside that.
-pub fn leftover_buttons(ui: &mut Ui, app: &CullerApp) -> Option<Leftover> {
+pub fn leftover_buttons(ui: &mut Ui, app: &CullerApp, lines: &[String]) -> Option<Leftover> {
     let mut decision = None;
     let mut tip = "Leave the files as they are. The note is put aside, not deleted.";
     if app.library.can_repair_files() {
@@ -116,21 +118,18 @@ pub fn leftover_buttons(ui: &mut Ui, app: &CullerApp) -> Option<Leftover> {
     if status::is_clicked(&button) {
         decision = Some(Leftover::Dismiss);
     }
+    status::copy_button(ui, lines);
     decision
 }
 
 /// The text about work that was cut off and is not put right.
 pub fn leftover(ui: &mut Ui, app: &CullerApp, lines: &[String]) {
-    for line in lines {
-        ui.add(Label::new(line).wrap());
+    status::list(ui, "lines", lines, ROWS);
+    let mut text = "Dismissing this changes no file.".to_owned();
+    if !app.library.can_repair_files()
+        && let Some(folder) = app.library.note_folder()
+    {
+        text += &format!(" The note about it is kept in “{}”.", folder.display());
     }
-    if let Some(folder) = app.library.note_folder() {
-        let folder = folder.display();
-        let end = match app.library.can_repair_files() {
-            true => "",
-            false => ", also after you dismiss this",
-        };
-        let text = format!("The note about it is kept in “{folder}”{end}.");
-        ui.add(Label::new(RichText::new(text).color(theme::WEAK_TEXT)).wrap());
-    }
+    ui.add(Label::new(RichText::new(text).color(theme::WEAK_TEXT)).wrap());
 }

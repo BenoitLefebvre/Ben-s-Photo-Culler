@@ -167,7 +167,7 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
                 if let Some(leftover) = leftover {
                     let text = |ui: &mut Ui| file_work::leftover(ui, app, leftover);
                     beside(ui, "leftover", text, |ui| {
-                        decision = file_work::leftover_buttons(ui, app);
+                        decision = file_work::leftover_buttons(ui, app, leftover);
                     });
                 }
                 if !errors.is_empty() {
@@ -269,7 +269,7 @@ fn close_button(ui: &mut Ui) -> egui::Response {
     )
 }
 
-fn copy_button(ui: &mut Ui, lines: &[String]) {
+pub fn copy_button(ui: &mut Ui, lines: &[String]) {
     let button = ui.button("Copy list");
     if button
         .on_hover_text("Copy all lines of this list")
@@ -280,7 +280,7 @@ fn copy_button(ui: &mut Ui, lines: &[String]) {
 }
 
 /// There can be thousands of lines. More than `rows` scroll, and do not wrap.
-fn list(ui: &mut Ui, name: &str, lines: &[String], rows: usize) {
+pub fn list(ui: &mut Ui, name: &str, lines: &[String], rows: usize) {
     if lines.len() <= rows {
         for line in lines {
             ui.add(Label::new(line).wrap());

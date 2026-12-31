@@ -253,17 +253,26 @@ fn a_note_that_cannot_be_read_can_be_dismissed() {
     let folder = fixture.config.path().to_str().unwrap();
     assert!(has(
         &window,
-        &format!("The note about it is kept in “{folder}”, also after")
+        &format!("Dismissing this changes no file. The note about it is kept in “{folder}”")
     ));
     assert!(window.harness.query_by_label("Repair").is_none());
     window.click("Dismiss");
     window.until("the end", |app| app.library.leftover().is_none());
     window.harness.run_ok();
     assert!(!has(&window, text));
-    let all = ids(&mut window);
-    start(&mut window, &all, renaming(&all));
-    until_done(&mut window);
-    assert_eq!(names(&fixture, "q"), 1);
+    rename_again(&mut window, &fixture);
+}
+
+/// That nothing holds up other work any more.
+#[track_caller]
+fn rename_again(window: &mut Window, fixture: &Fixture) {
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photo", |app| app.selection.visible().len() == 1);
+    let all = ids(window);
+    start(window, &all, renaming(&all));
+    until_done(window);
+    assert!(fixture.path("q0000.jpg").exists());
+    assert!(has(window, "1 photo renamed."));
 }
 
 /// As a crash leaves it: `a.xmp` is in `to` already, and `a.jpg` is not.
@@ -322,10 +331,11 @@ fn work_that_was_cut_off_can_be_repaired() {
     window.until_text("put right");
     assert!(window.harness.query_by_label("Repair").is_none());
     assert!(fixture.path("a.xmp").exists());
+    rename_again(&mut window, &fixture);
 }
 
 #[test]
-fn what_cannot_be_repaired_can_be_dismissed() {
+fn work_whose_drive_never_returns_can_be_dismissed() {
     let fixture = Fixture::with(&["a.jpg"]);
     let drive = tempfile::tempdir().unwrap();
     let mut window = beside_a_drive(&fixture, drive.path());
@@ -337,7 +347,48 @@ fn what_cannot_be_repaired_can_be_dismissed() {
         drive.path().join("away/n.xmp").exists(),
         "nothing was touched"
     );
-    assert!(fixture.path("a.jpg").exists());
+    rename_again(&mut window, &fixture);
+}
+
+/// Work that was cut off, with a photo that was changed since.
+fn leave_unsolved(fixture: &Fixture, to: &Path) {
+    fixture.write("a.xmp", sidecar(r#"xmp:Rating="4""#));
+    cut_off(fixture, to);
+    fixture.write("a.jpg", jpeg(&RgbImage::from_pixel(9, 9, Rgb(RED)), None));
+    let mut bytes = fs::read(fixture.path("a.jpg")).unwrap();
+    bytes.extend([0; 99]);
+    fixture.write("a.jpg", bytes);
+}
+
+#[test]
+fn what_the_repair_could_not_solve_is_told_until_it_is_dismissed() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let other = tempfile::tempdir().unwrap();
+    leave_unsolved(&fixture, other.path());
+    let before = fs::read(fixture.path("a.jpg")).unwrap();
+    let mut window = Window::new(working(&fixture), vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until_text("must be looked at by hand");
+    window.harness.run_ok();
+    // With the photo and both places.
+    for path in [fixture.path("a.jpg"), other.path().join("n.jpg")] {
+        assert!(has(&window, path.to_str().unwrap()));
+    }
+    assert!(has(&window, "Dismissing this changes no file."));
+    // It holds up all other work.
+    let all = ids(&mut window);
+    let library = &mut window.app().library;
+    let refused = library.prepare_files(&all, renaming(&all), OnClash::Skip);
+    assert!(refused.is_err());
+    window.click("Repair");
+    window.until_text("It could not be repaired yet.");
+    window.click("Dismiss");
+    window.until("the end", |app| app.library.leftover().is_none());
+    window.harness.run_ok();
+    assert!(!has(&window, "must be looked at by hand"));
+    assert_eq!(fs::read(fixture.path("a.jpg")).unwrap(), before);
+    assert!(other.path().join("n.xmp").exists());
+    rename_again(&mut window, &fixture);
 }
 
 /// `CULLER_FRAMES=<new folder> cargo test -p culler-app --test file_status frames -- --ignored`
@@ -385,6 +436,16 @@ fn frames() {
         window.click("Repair");
         window.until_text("It could not be repaired yet.");
         save(&mut window, "15-not-repaired");
+
+        let fixture = Fixture::with(&["a.jpg"]);
+        let other = tempfile::tempdir().unwrap();
+        leave_unsolved(&fixture, other.path());
+        let mut window = Window::new(working(&fixture), size, scale);
+        window.app().open(fixture.folder.path().to_owned());
+        window.until_text("by hand");
+        window.until("the photo", |app| app.selection.visible().len() == 1);
+        window.harness.run_ok();
+        save(&mut window, "19-unsolved");
 
         let fixture = many(1);
         fs::write(journal(&fixture), "nonsense\n").unwrap();
