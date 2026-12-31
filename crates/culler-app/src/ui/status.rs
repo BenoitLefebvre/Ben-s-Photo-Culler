@@ -3,8 +3,8 @@
 use std::time::Instant;
 
 use eframe::egui::{
-    self, Align, Frame, Id, Label, Layout, Modal, Panel, RichText, ScrollArea, Slider, Stroke,
-    TextStyle, Ui, vec2,
+    self, Align, Frame, Id, Label, Layout, Modal, Panel, RichText, ScrollArea, Stroke, TextStyle,
+    Ui, vec2,
 };
 
 use super::{file_work, marks, views};
@@ -12,15 +12,14 @@ use crate::app::CullerApp;
 use crate::library::FileProgress;
 pub use crate::numbers::{count, plural};
 use crate::quit::{Left, Quit};
-use crate::settings::THUMBNAIL_SIZES;
 use crate::theme;
 use crate::tree::PRIVACY_HINT;
 
 /// What work on files and the controls need of the bar. The numbers get the rest,
 /// but at least this part.
-const FILES: f32 = 740.0;
+const FILES: f32 = 768.0;
 /// The same where the controls have words.
-const FILES_AND_WORDS: f32 = 900.0;
+const FILES_AND_WORDS: f32 = 928.0;
 const FILES_LEAVE: f32 = 0.18;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
@@ -48,13 +47,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             ui.add(Label::new(text).truncate()).on_hover_text(tip);
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let size = &mut app.settings.thumbnail_size;
-            let slider = Slider::new(size, THUMBNAIL_SIZES).show_value(false);
-            let slider = ui.add(slider).on_hover_text("Size of the thumbnails");
-            slider.widget_info(|| {
-                let size = f64::from(app.settings.thumbnail_size);
-                egui::WidgetInfo::slider(true, size, "Size of the thumbnails")
-            });
+            views::size(ui, app);
             if views::has_words(ui) {
                 ui.label(RichText::new("Size").color(theme::WEAK_TEXT));
                 ui.add_space(8.0);

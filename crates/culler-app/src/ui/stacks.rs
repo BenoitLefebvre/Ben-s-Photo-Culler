@@ -199,8 +199,9 @@ impl All {
         Self {
             has_any,
             has_closed: app.stacks.has_closed(),
-            // Else most of what is compared would be gone.
-            can_change: has_any && !app.is_comparing(),
+            // Else most of what is compared would be gone. In the filmstrip, nothing
+            // would change.
+            can_change: has_any && !app.is_comparing() && !app.is_strip(),
         }
     }
 
@@ -215,6 +216,8 @@ impl All {
 fn why_none(app: &CullerApp) -> &'static str {
     if app.is_comparing() {
         "Return to the grid to open or close stacks"
+    } else if app.is_strip() && app.stacks.stack_count() > 0 {
+        "The filmstrip shows all photos of every stack"
     } else if !app.settings.stacks {
         "Stacks are turned off"
     } else if app.sort.key != culler_core::SortKey::Captured {

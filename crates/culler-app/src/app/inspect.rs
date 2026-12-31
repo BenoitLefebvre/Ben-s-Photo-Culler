@@ -1,7 +1,7 @@
 //! What helps to judge a photo: where the camera focused, and what is pure white
 //! or pure black.
 
-use super::{CullerApp, Mode, Said};
+use super::{CullerApp, Said};
 use crate::clipping::MarkTextures;
 use crate::exposure::Exposures;
 use crate::library::Focus;
@@ -51,7 +51,7 @@ impl CullerApp {
     pub(super) fn toggle_focus(&mut self) {
         self.inspection.shows_focus = !self.inspection.shows_focus;
         // Over a large photo, what there is to say stands on it.
-        if !self.inspection.shows_focus || self.mode != Mode::Grid {
+        if !self.inspection.shows_focus || self.has_large_photo() {
             return;
         }
         let focused = self.selection.focused();

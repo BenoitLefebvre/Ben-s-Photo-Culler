@@ -82,7 +82,9 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     let shown = CentralPanel::default()
         .frame(photos)
         .show(ui, |ui| photos_or_message(ui, app));
-    message::show(ui, app, shown.response.rect);
+    // In the filmstrip, only over the large photo.
+    let place = app.grid.above.take().unwrap_or(shown.response.rect);
+    message::show(ui, app, place);
     // Before the clocks, which can be opened from there: Escape is for them.
     rename::show(ui, app);
     clocks::show(ui, app);
@@ -184,8 +186,11 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
     };
     let folder = crate::tree::name(folder);
     new_folder::on_empty_space(ui, app, ui.max_rect());
-    if app.library.photos().is_empty() && app.tiles.is_empty() {
-        if let Some(fault) = app.folder_fault() {
+    // The filmstrip has none.
+    let has_tiles = !app.tiles.is_empty() && !app.is_strip();
+    if app.library.photos().is_empty() && !has_tiles {
+        // With folders in it, the fault is said elsewhere.
+        if let Some(fault) = app.folder_fault().filter(|_| app.tiles.is_empty()) {
             let text = status::with_hint(&fault);
             return message(ui, "This folder cannot be shown", &text);
         }
@@ -200,7 +205,9 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
                 &format!("Looking for photos in “{folder}”."),
             );
         }
-        let text = if app.settings.include_subfolders {
+        let text = if !app.tiles.is_empty() {
+            format!("There are no photos in “{folder}”, only folders. The gallery shows them.")
+        } else if app.settings.include_subfolders {
             format!("There are no photos in “{folder}” or its subfolders.")
         } else {
             format!("There are no photos and no folders in “{folder}”.")
@@ -226,7 +233,7 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
         true => "Clear search",
         false => "Clear filter",
     };
-    if !has_match && app.tiles.is_empty() {
+    if !has_match && !has_tiles {
         let count = status::plural(app.library.photos().len(), "photo");
         let text = format!("The folder “{folder}” has {count}.");
         message(ui, &no_match, &text);
@@ -253,10 +260,11 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
     {
         app.run(Command::ToggleLook);
     }
-    if app.inspection.shows_warnings && app.mode != Mode::Loupe {
+    if app.inspection.shows_warnings && app.mode != Mode::Loupe && !app.is_strip() {
         inspect::note(ui, app);
     }
     match app.mode {
+        Mode::Grid if app.is_strip() => grid::strip::show(ui, app),
         Mode::Grid => grid::show(ui, app),
         Mode::Loupe => loupe::show(ui, app),
         Mode::Compare => compare::show(ui, app),

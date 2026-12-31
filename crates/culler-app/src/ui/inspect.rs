@@ -201,12 +201,12 @@ pub fn note(ui: &mut Ui, app: &mut CullerApp) {
 /// long as that is not known.
 pub fn histogram(ui: &mut Ui, app: &mut CullerApp, id: PhotoId) {
     let shows_full = app.loupe.shows_full && app.loupe.photo == Some(id);
-    let sizes: &[Size] = match app.mode {
-        Mode::Loupe | Mode::Compare if shows_full => &[Size::Full, Size::Large, Size::Grid],
-        Mode::Loupe | Mode::Compare => IN_LOUPE,
+    let sizes: &[Size] = match app.has_large_photo() {
+        true if shows_full => &[Size::Full, Size::Large, Size::Grid],
+        true => IN_LOUPE,
         // The image of the loupe may be in memory or not. It would give slightly
         // other bars.
-        Mode::Grid => &[Size::Grid],
+        false => &[Size::Grid],
     };
     let known = sizes.iter().find_map(|&size| {
         let image = app.library.current_image(id, size, app.look)?;

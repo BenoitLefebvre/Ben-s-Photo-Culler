@@ -607,9 +607,9 @@ impl CullerApp {
         }
     }
 
-    /// Whether the grid, and not a photo, is in the middle of the window.
+    /// Whether the middle of the window shows folders.
     pub(crate) fn can_make_tile(&self) -> bool {
-        self.mode == Mode::Grid && self.settings.last_folder.is_some()
+        self.mode == Mode::Grid && !self.is_strip() && self.settings.last_folder.is_some()
     }
 }
 

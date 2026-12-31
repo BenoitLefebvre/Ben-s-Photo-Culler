@@ -252,11 +252,13 @@ impl CullerApp {
         // There may be no photo left to show.
         if self.mode == Mode::Grid {
             self.loupe.full_screen = None;
+            self.loupe.is_opened_by_click = false;
+        }
+        if !self.has_large_photo() {
             if self.loupe.photo.is_some() {
                 self.loupe.leave(self.settings.keeps_zoom);
             }
             self.loupe.toggle = None;
-            self.loupe.is_opened_by_click = false;
         }
         let window = &mut self.loupe.window;
         let wants_full = self.loupe.full_screen.is_some();

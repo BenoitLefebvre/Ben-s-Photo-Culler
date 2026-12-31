@@ -1,5 +1,7 @@
 //! The thumbnails. Only the rows on screen are laid out, and one on each side.
 
+pub mod strip;
+
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -51,10 +53,7 @@ impl Layout {
     /// As many cells of at least `wanted` as fit in `width`. They share what is
     /// left over. If `is_bare`, they have only pictures.
     fn new(width: f32, wanted: f32, is_bare: bool) -> Self {
-        let (gap, padding, rows) = match is_bare {
-            true => (BARE_GAP, BARE_PADDING, 0.0),
-            false => (GAP, PADDING, NAME_ROW + MARK_ROW),
-        };
+        let (gap, padding, rows) = measures(is_bare);
         let room = (width - gap).max(1.0);
         let columns = ((room / (wanted + gap)).floor() as usize).max(1);
         let width = (room / columns as f32 - gap).max(1.0);
@@ -147,6 +146,8 @@ pub struct GridState {
     wants_focus: bool,
     /// A cell to bring into view as soon as it is there.
     wanted: Option<Cell>,
+    /// Where the large photo above the filmstrip was drawn in this frame.
+    pub above: Option<Rect>,
 }
 
 impl GridState {
@@ -214,6 +215,29 @@ impl GridState {
         }
     }
 
+    /// The first photo on screen, if possible one that is not cut off at the start.
+    pub fn first_in_view(&self) -> Option<PhotoId> {
+        let photos = || {
+            let all = self.on_screen.iter();
+            all.filter_map(|(cell, from)| match cell {
+                Cell::Photo(id) => Some((*id, *from)),
+                Cell::Folder(_) => None,
+            })
+        };
+        let whole = photos().find(|(_, from)| *from >= 0.0);
+        whole.or(photos().next()).map(|(id, _)| id)
+    }
+
+    /// For the other view, whose cells lie in the other direction: the first photo that
+    /// was on screen will be the first there too.
+    pub fn turn_over(&mut self) {
+        let first = self.first_in_view().map(Cell::Photo);
+        self.on_screen = first.map(|cell| (cell, GAP)).into_iter().collect();
+        self.hovered = None;
+        self.is_other_list = true;
+        self.layout = None;
+    }
+
     /// Where to scroll to, if anywhere. When photos come, go or change places,
     /// the one that the user is looking at stays where it is on screen: the one
     /// under the pointer, else the focused one, else the first that is not cut
@@ -256,11 +280,11 @@ impl GridState {
             offset = offset.max(lowest).min(top - layout.gap);
         }
         self.is_other_list = false;
-        self.layout = Some(layout);
+        let is_new = self.layout.replace(layout).is_none();
         let greatest = (layout.height(shown.len()) - height).max(0.0);
         let offset = offset.clamp(0.0, greatest);
         // At the start, egui may remember an offset from the last folder.
-        (offset != self.offset || wants_top).then_some(offset)
+        (offset != self.offset || wants_top || is_new).then_some(offset)
     }
 }
 
@@ -341,7 +365,11 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         }
     });
     app.grid.offset = output.state.clamped_offset().y;
+    act(app, action);
+}
 
+/// Does what a click on a cell was for.
+fn act(app: &mut CullerApp, action: Option<Action>) {
     match action.filter(|_| !app.is_dismissing) {
         Some(Action::Select(id, modifiers)) => app.click(id, modifiers),
         Some(Action::Open(_)) if app.stacks.was_clicked_before() => {}
@@ -354,8 +382,16 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     }
 }
 
+/// The gap, the padding, and the height of what is below the image.
+fn measures(is_bare: bool) -> (f32, f32, f32) {
+    match is_bare {
+        true => (BARE_GAP, BARE_PADDING, 0.0),
+        false => (GAP, PADDING, NAME_ROW + MARK_ROW),
+    }
+}
+
 fn padding(is_bare: bool) -> f32 {
-    if is_bare { BARE_PADDING } else { PADDING }
+    measures(is_bare).1
 }
 
 /// Where in the cell `rect` the image and the name go. A folder has its name also
@@ -479,7 +515,8 @@ fn show_cell(
         plate::show(ui.painter(), photo, picture, image_area);
     }
     // Over the marks in the photo.
-    let is_stack_clicked = stacks::number(ui, id, &name, image_area, stack);
+    let has_number = !app.is_strip();
+    let is_stack_clicked = has_number && stacks::number(ui, id, &name, image_area, stack);
 
     if let Some(stack) = stack.filter(|_| is_stack_clicked) {
         *action = Some(Action::Stack(stack.id));

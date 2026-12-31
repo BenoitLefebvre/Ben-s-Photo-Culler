@@ -7,7 +7,7 @@ use eframe::egui::{
     StrokeKind, Ui, Vec2, WidgetInfo,
 };
 
-use crate::app::{CullerApp, Mode};
+use crate::app::CullerApp;
 use crate::zoom::View;
 
 /// It gets no smaller, so that it can be seen and grabbed.
@@ -22,7 +22,7 @@ pub fn show(ui: &Ui, app: &mut CullerApp, painter: &Painter, id: PhotoId, previe
     node("Preview", preview);
     // Before the size of the photo is known, the loupe can only guess.
     let is_known = app.library.framing(id).is_some() || app.library.has_metadata_answer(id);
-    let is_shown = app.mode != Mode::Grid && app.loupe.photo == Some(id) && is_known;
+    let is_shown = app.has_large_photo() && app.loupe.photo == Some(id) && is_known;
     let view = app.loupe.view.filter(|view| is_shown && !view.is_fit());
     let Some(mut view) = view else {
         app.loupe.grabbed = None;

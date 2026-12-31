@@ -20,6 +20,7 @@ mod rename;
 mod search;
 mod shortcuts;
 mod stacks;
+mod views;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -219,6 +220,9 @@ pub struct CullerApp {
     /// The one that had the focus when that was given up. The arrow keys go on from
     /// there.
     last_tile: Option<PathBuf>,
+    /// In the filmstrip, the focus is on the first photo, whichever that is, until the
+    /// folder is loaded or the user does something. See `follow_first`.
+    follows_first: bool,
     /// The folder to focus once those in the open one are known.
     arriving: Option<PathBuf>,
     pub(crate) textures: Textures,
@@ -332,6 +336,7 @@ impl CullerApp {
             tiles: Arc::default(),
             tile: None,
             last_tile: None,
+            follows_first: false,
             arriving: None,
             textures: Textures::default(),
             tree,
@@ -383,6 +388,7 @@ impl CullerApp {
         self.settings.last_folder = Some(folder);
         self.selection = Selection::default();
         self.mode = Mode::Grid;
+        self.follows_first = self.is_strip();
         self.message = Message::default();
         self.grid = GridState::default();
         self.grid.start_over(false);
@@ -516,6 +522,7 @@ impl CullerApp {
 
     fn move_focus(&mut self, dx: isize, dy: isize, extend: bool) {
         match self.mode {
+            Mode::Grid if self.is_strip() => self.move_in_strip(dx + dy, extend),
             Mode::Grid => self.move_in_grid(dx, dy, extend),
             // Here up and down are the previous and next photo too.
             Mode::Loupe if !self.is_comparing() => {
@@ -638,6 +645,7 @@ impl CullerApp {
     /// before are to be released: at once after a key, later after a click.
     fn change_selection(&mut self, change: impl FnOnce(&mut Selection)) {
         let before = self.selection.focused();
+        self.follows_first = false;
         change(&mut self.selection);
         if self.selection.focused().is_some() {
             self.tile = None;
@@ -854,7 +862,10 @@ impl CullerApp {
             self.focus_heir();
             self.grid.list_changed();
         }
-        self.hold(&self.selection.ids());
+        self.follow_first();
+        if !self.follows_first {
+            self.hold(&self.selection.ids());
+        }
         if self.selection.focused().is_none() {
             self.mode = Mode::Grid;
         }
@@ -967,6 +978,8 @@ impl CullerApp {
 impl eframe::App for CullerApp {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.notice_focus(ctx);
+        // Before a photo can take the place of the one that a key was pressed for.
+        self.end_following(ctx);
         self.poll(ctx);
         self.update_open_in(ctx);
         self.update_quit(ctx);
@@ -983,6 +996,7 @@ impl eframe::App for CullerApp {
         platform::tag_display_p3(frame);
         self.note_drag(ui.ctx(), frame);
         self.follow_drag(ui.ctx(), frame);
+        self.end_following(ui.ctx());
         self.drop_keys_before_question(ui.ctx());
         self.guard_folder_name(ui.ctx());
         ui::search::keep_tab(ui.ctx());
@@ -1030,14 +1044,15 @@ impl eframe::App for CullerApp {
                 }
                 let of = |app: &Self| (app.is_comparing(), app.mode, app.selection.focused());
                 let before = of(self);
+                let was_alone = self.mode == Mode::Loupe || self.is_strip();
                 self.run(command);
                 let after = of(self);
                 // Which photos the keys are for changes with the compare view, and
                 // in it with the focus.
                 is_unseen |= before != after && (before.0 || after.0);
-                // Nor is the next photo on screen yet while one is alone there, and
+                // Nor is the next photo on screen yet while one is large there, and
                 // back in the grid a stack may show another one.
-                is_unseen |= before.1 == Mode::Loupe && before.2 != after.2;
+                is_unseen |= was_alone && before.2 != after.2;
                 if is_search {
                     // The keys after it are for the field.
                     break;

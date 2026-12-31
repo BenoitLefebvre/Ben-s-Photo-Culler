@@ -25,7 +25,7 @@ const AHEAD: f32 = 350e6;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     bar(ui, app);
-    photo(ui, app);
+    photo(ui, app, &[]);
 }
 
 pub fn bar(ui: &mut Ui, app: &mut CullerApp) {
@@ -41,7 +41,7 @@ pub fn bar(ui: &mut Ui, app: &mut CullerApp) {
 pub fn show_full_screen(ui: &mut Ui, app: &mut CullerApp) {
     let rect = ui.max_rect();
     ui.painter().rect_filled(rect, 0.0, theme::GRID);
-    photo(ui, app);
+    photo(ui, app, &[]);
     loupe_bar::show_at_edge(ui, app, rect);
     message::errors(ui, app, rect);
 }
@@ -77,14 +77,16 @@ pub fn images(ui: &Ui, app: &mut CullerApp, id: PhotoId) -> Images {
     }
 }
 
-fn photo(ui: &mut Ui, app: &mut CullerApp) {
+/// The focused photo, in all the space there is. `thumbnails` are the photos of which
+/// thumbnails are shown besides, or will be soon.
+pub fn photo(ui: &mut Ui, app: &mut CullerApp, thumbnails: &[PhotoId]) {
     let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
     let Some(id) = app.selection.focused() else {
         return;
     };
     app.loupe.drawn = Some(id);
     let count = burst::count(ui, app, id, rect);
-    picture(ui, app, id, rect, &response, count.as_ref());
+    picture(ui, app, id, rect, &response, count.as_ref(), thumbnails);
     if let Some(count) = count {
         count.show(ui, app, rect);
     }
@@ -97,6 +99,7 @@ fn picture(
     rect: Rect,
     response: &Response,
     count: Option<&burst::Count>,
+    thumbnails: &[PhotoId],
 ) {
     let now = ui.input(|input| input.time);
     // As the histogram knew it, which is drawn before this.
@@ -110,9 +113,9 @@ fn picture(
         let name = format!("Photo {name}{}", inspect::suffix(app, id));
         response.widget_info(|| WidgetInfo::labeled(Role::Image, true, &name));
     }
-    photo_menu::on_right_click(response, app, |_| vec![id]);
+    photo_menu::on_right_click(response, app, |app| app.targets_of_click(id));
     let near = neighbours(app, id);
-    app.library.set_priority(Some(id), &[], &near);
+    app.library.set_priority(Some(id), thumbnails, &near);
     for &neighbour in &near {
         app.library.image(neighbour, Size::Large, app.look);
     }
@@ -402,7 +405,7 @@ fn mark(ui: &Ui, app: &mut CullerApp, rect: Rect, is_waiting: bool, shortcoming:
 }
 
 /// The next and the previous photo, as the arrows go.
-fn neighbours(app: &CullerApp, id: PhotoId) -> Vec<PhotoId> {
+pub fn neighbours(app: &CullerApp, id: PhotoId) -> Vec<PhotoId> {
     if app.is_comparing() {
         return app.compared_beside(id);
     }

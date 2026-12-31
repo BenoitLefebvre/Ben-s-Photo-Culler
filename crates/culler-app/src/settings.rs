@@ -20,6 +20,8 @@ pub const THUMBNAIL_SIZES: std::ops::RangeInclusive<f32> = 130.0..=420.0;
 pub const FOLDERS_WIDTHS: std::ops::RangeInclusive<f32> = 160.0..=420.0;
 pub const DETAILS_WIDTHS: std::ops::RangeInclusive<f32> = 200.0..=520.0;
 pub const FILTER_HEIGHTS: std::ops::RangeInclusive<f32> = 170.0..=900.0;
+/// Of the filmstrip.
+pub const STRIP_SIZES: std::ops::RangeInclusive<f32> = 130.0..=300.0;
 /// In seconds.
 pub const STACK_GAPS: std::ops::RangeInclusive<f32> = 0.2..=2.0;
 
@@ -28,6 +30,15 @@ const PATTERN: &str = "{date}_{time}_{name}";
 
 /// While something is being dragged, it is saved this long after the end.
 const QUIET: Duration = Duration::from_millis(300);
+
+/// How the photos of a folder are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum View {
+    #[default]
+    Gallery,
+    /// The focused photo is large, above one row of thumbnails.
+    Filmstrip,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -41,8 +52,10 @@ pub struct Settings {
     pub shows_details: bool,
     pub folders_width: f32,
     pub details_width: f32,
-    /// Width of a cell in points.
+    pub view: View,
+    /// Width of a cell in points, in the gallery and in the filmstrip.
     pub thumbnail_size: f32,
+    pub strip_size: f32,
     /// Show the pictures without names and buttons.
     pub thumbnails_only: bool,
     #[serde(with = "SortFields")]
@@ -95,7 +108,9 @@ impl Default for Settings {
             shows_details: true,
             folders_width: 220.0,
             details_width: 260.0,
+            view: View::default(),
             thumbnail_size: 200.0,
+            strip_size: 150.0,
             thumbnails_only: false,
             sort: Sort::default(),
             auto_advance: false,
@@ -163,6 +178,7 @@ impl Settings {
             (&mut settings.folders_width, FOLDERS_WIDTHS),
             (&mut settings.details_width, DETAILS_WIDTHS),
             (&mut settings.thumbnail_size, THUMBNAIL_SIZES),
+            (&mut settings.strip_size, STRIP_SIZES),
             (&mut settings.filter_height, FILTER_HEIGHTS),
             (&mut settings.stack_gap, STACK_GAPS),
         ] {
@@ -324,7 +340,9 @@ mod tests {
             shows_details: false,
             folders_width: 200.0,
             details_width: 300.0,
+            view: View::Filmstrip,
             thumbnail_size: 333.0,
+            strip_size: 222.0,
             thumbnails_only: true,
             sort: Sort {
                 key: SortKey::Rating,
@@ -445,6 +463,7 @@ mod tests {
         assert_eq!(settings.last_folder, Some("/p/2026".into()));
         assert_eq!(settings.thumbnail_size, 180.0);
         assert!(!settings.thumbnails_only);
+        assert_eq!(settings.view, View::Gallery);
         assert!(settings.auto_advance && settings.sort.descending);
         assert!(!settings.pins_filter);
         assert!(!settings.shows_filter);

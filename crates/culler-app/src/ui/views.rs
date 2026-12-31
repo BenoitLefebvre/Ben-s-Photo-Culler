@@ -1,26 +1,58 @@
 //! The controls at the bottom that say how the photos are shown.
 
 use eframe::egui::{
-    Color32, CornerRadius, Painter, Pos2, Rect, Role, Sense, Separator, Stroke, StrokeKind, Ui,
-    Vec2, WidgetInfo, vec2,
+    Color32, CornerRadius, Painter, Pos2, Rect, Role, Sense, Separator, Slider, Stroke, StrokeKind,
+    Ui, Vec2, WidgetInfo, vec2,
 };
 
 use super::marks;
 use crate::app::CullerApp;
+use crate::settings::{STRIP_SIZES, THUMBNAIL_SIZES, View};
 
 /// In a narrower window, words at the bottom would take the room of the numbers
 /// while files are being moved. It is not measured, so that nothing moves when that
 /// begins.
 const ROOM_FOR_WORDS: f32 = 1400.0;
 
+type Drawing = fn(&Painter, Pos2, Color32);
+
 pub fn has_words(ui: &Ui) -> bool {
     ui.ctx().content_rect().width() >= ROOM_FOR_WORDS
 }
 
+/// The slider, for the thumbnails of the view that is chosen.
+pub fn size(ui: &mut Ui, app: &mut CullerApp) {
+    let name = "Size of the thumbnails";
+    let settings = &mut app.settings;
+    let (size, sizes) = match settings.view {
+        View::Gallery => (&mut settings.thumbnail_size, THUMBNAIL_SIZES),
+        View::Filmstrip => (&mut settings.strip_size, STRIP_SIZES),
+    };
+    let slider = ui.add(Slider::new(size, sizes).show_value(false));
+    let size = f64::from(*size);
+    slider.widget_info(|| WidgetInfo::slider(true, size, name));
+    if slider.on_hover_text(name).changed() {
+        app.hold_focus();
+    }
+}
+
 /// From right to left, as this is at the right end of the bar.
 pub fn controls(ui: &mut Ui, app: &mut CullerApp) {
-    // There is no other view to choose yet.
-    marks::button(ui, vec2(26.0, 20.0), "Gallery", true, gallery);
+    let views: [(View, &str, Drawing); 2] = [
+        (View::Filmstrip, "Filmstrip", filmstrip),
+        (View::Gallery, "Gallery", gallery),
+    ];
+    for (view, name, draw) in views {
+        let is_on = app.settings.view == view;
+        let button = marks::button(ui, vec2(26.0, 20.0), name, is_on, draw);
+        if button.clicked() {
+            // The next key is for the photos.
+            button.surrender_focus();
+            if !app.is_dismissing {
+                app.show_view(view);
+            }
+        }
+    }
     if !has_words(ui) {
         // Only one of the views is on, but this can be on with each.
         ui.add(Separator::default().spacing(8.0));
@@ -84,6 +116,16 @@ fn gallery(painter: &Painter, center: Pos2, color: Color32) {
             let line = Stroke::new(1.0, color);
             painter.hline(picture.x_range(), picture.bottom() + 2.0, line);
         }
+    }
+}
+
+/// A large picture above a row of small ones.
+fn filmstrip(painter: &Painter, center: Pos2, color: Color32) {
+    let large = Rect::from_center_size(center - vec2(0.0, 2.5), vec2(16.0, 8.0));
+    painter.rect_filled(large, CornerRadius::ZERO, color);
+    for x in [-6.0, 0.0, 6.0] {
+        let small = Rect::from_center_size(center + vec2(x, 5.0), vec2(4.0, 3.0));
+        painter.rect_filled(small, CornerRadius::ZERO, color);
     }
 }
 

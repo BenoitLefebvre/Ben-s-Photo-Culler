@@ -87,6 +87,7 @@ impl CullerApp {
         }
         if let Some(folder) = self.arriving.take()
             && self.focused_cell().is_none()
+            && !self.is_strip()
             && self.tiles.contains(&folder)
         {
             self.tile = Some(folder);

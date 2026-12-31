@@ -6,7 +6,9 @@ mod support;
 mod window;
 
 use culler_app::app::Config;
+use culler_app::command::Command;
 use culler_app::files::Order;
+use culler_app::settings::View;
 use culler_core::files::OnClash;
 use eframe::egui::accesskit::Role;
 use eframe::egui::{
@@ -390,7 +392,8 @@ fn a_new_folder_is_named_in_its_cell() {
 
 fn bar(window: &Window) -> Vec<(&'static str, Rect)> {
     let of = |text| (text, window.harness.get_by_label(text).rect());
-    ["Auto-advance", ONLY, "Gallery", "Size of the thumbnails"]
+    let size = "Size of the thumbnails";
+    ["Auto-advance", ONLY, "Gallery", "Filmstrip", size]
         .map(of)
         .into()
 }
@@ -536,6 +539,14 @@ fn scenery(count: u32) -> Fixture {
 }
 
 fn save(window: &mut Window, name: &str) {
+    if window.app().settings.view == View::Filmstrip {
+        window.harness.run_ok();
+        window.until("the large image", |app| {
+            let is_there = |id| app.library.has_image(id, Size::Large, Look::Edited);
+            app.selection.focused().is_none_or(is_there)
+        });
+        window.harness.run_steps(6);
+    }
     window.harness.run_ok();
     // Until the last sorting is done.
     std::thread::sleep(Duration::from_millis(400));
@@ -577,6 +588,53 @@ fn frames_of_thumbnails_only() {
             window.harness.hover_at(at);
             window.harness.run_steps(8);
             save(&mut window, &name("only-small"));
+        }
+    }
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn frames_of_the_filmstrip() {
+    let fixture = scenery(40);
+    for size in SIZES {
+        for scale in [1.0, 2.0] {
+            let mut window = Window::new(fixture.window_config(), size.into(), scale);
+            window.app().open(fixture.folder.path().to_owned());
+            window.app().settings.view = View::Gallery;
+            window.app().settings.thumbnails_only = false;
+            window.until("the photos", |app| app.library.progress() == (40, 40));
+            std::thread::sleep(Duration::from_millis(400));
+            window.harness.run_ok();
+            let name = |what: &str| format!("{what}-{}-{scale}x", size.0);
+            window.click("Filmstrip");
+            window.press_with(CMD, Key::D);
+            save(&mut window, &name("strip-none"));
+            // Rated ones, a rejected one and a part of a stack are in view.
+            window.app().run(Command::Move {
+                dx: 1,
+                dy: 0,
+                extend: false,
+            });
+            for extend in [false, false, true] {
+                window.harness.run_steps(2);
+                window.app().run(Command::Move {
+                    dx: 1,
+                    dy: 0,
+                    extend,
+                });
+            }
+            save(&mut window, &name("strip"));
+            window.click(ONLY);
+            for _ in 0..3 {
+                window.press(Key::ArrowRight);
+            }
+            save(&mut window, &name("strip-only"));
+            for _ in 0..4 {
+                window.press(Key::ArrowRight);
+            }
+            window.until("the size", |app| app.loupe_view().is_some());
+            window.press(Key::Z);
+            save(&mut window, &name("strip-zoomed-in"));
         }
     }
 }

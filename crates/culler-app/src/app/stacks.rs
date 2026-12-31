@@ -8,6 +8,7 @@ use culler_core::{CameraKey, PhotoId, Selection, Shot, SortKey, Stack, StackId, 
 use culler_xmp::{Change, Rating};
 
 use super::{CullerApp, Mode, Said};
+use crate::settings::View;
 use crate::ui::status::{count, plural};
 
 /// Seconds, and billionths of one, if both are known.
@@ -29,6 +30,8 @@ pub(crate) struct StackState {
     /// Whether stacks are open, except for those in `others`.
     are_open: bool,
     others: HashSet<StackId>,
+    /// Closed ones hide nothing, as in the filmstrip.
+    shows_all: bool,
     /// How often stacks were made.
     count: usize,
     /// The next time, closed stacks may show another photo.
@@ -69,7 +72,7 @@ impl StackState {
         let pile = &self.piles[at];
         Some(InStack {
             id: pile.stack.id?,
-            is_open: pile.is_open,
+            is_open: pile.is_open || self.shows_all,
             count: pile.stack.photos.len(),
             number: place + 1,
         })
@@ -98,6 +101,9 @@ impl StackState {
 
     /// The other photos in the closed stacks of `photos`.
     pub fn hidden_behind(&self, photos: &[PhotoId]) -> Vec<PhotoId> {
+        if self.shows_all {
+            return Vec::new();
+        }
         let closed = |id: PhotoId| self.pile(id).filter(|pile| !pile.is_open);
         let photos = photos.iter().filter_map(|&id| Some((id, closed(id)?)));
         let others = photos.flat_map(|(id, pile)| {
@@ -109,7 +115,7 @@ impl StackState {
 
     /// What the grid shows: all but those that a closed stack hides.
     fn cells(&self) -> Vec<PhotoId> {
-        if self.of.is_empty() {
+        if self.of.is_empty() || self.shows_all {
             return self.photos().collect();
         }
         let mut shown = HashSet::new();
@@ -134,6 +140,29 @@ impl StackState {
 
     pub fn has_closed(&self) -> bool {
         self.stacks().any(|pile| !pile.is_open)
+    }
+
+    /// The photo that is shown instead of `id`, which a closed stack may hide.
+    fn front(&self, id: PhotoId) -> Option<PhotoId> {
+        let pile = self.pile(id).filter(|_| !self.shows_all)?;
+        pile.front
+    }
+
+    /// Opens the closed stacks of which several photos are selected. They would show
+    /// only one of them, and the others would be deselected.
+    pub fn open_selected(&mut self, selection: &Selection) {
+        self.is_renewal_due = true;
+        for at in 0..self.piles.len() {
+            let pile = &mut self.piles[at];
+            let photos = pile.stack.photos.iter();
+            let selected = photos.filter(|&&id| selection.contains(id)).count();
+            if let Some(id) = pile.stack.id.filter(|_| !pile.is_open && selected > 1) {
+                pile.is_open = true;
+                pile.front = None;
+                self.set_open(id, true);
+                self.is_unseen = true;
+            }
+        }
     }
 
     /// Lets the closed stack of `id` show it. Returns whether it did not before.
@@ -217,6 +246,7 @@ impl CullerApp {
     /// all but those that a closed stack hides.
     pub(super) fn cells_of(&mut self, photos: Vec<PhotoId>) -> Vec<PhotoId> {
         let survivor = self.survivor(&photos);
+        self.stacks.shows_all = self.settings.view == View::Filmstrip;
         self.make_stacks(&photos);
         let renews = std::mem::take(&mut self.stacks.is_renewal_due);
         let fronts = self.fronts(renews);
@@ -229,10 +259,10 @@ impl CullerApp {
         {
             self.stacks.put_in_front(id);
         }
-        let shown_for = |id| self.stacks.pile(id).and_then(|pile| pile.front);
-        self.stacks.heir = survivor.map(|id| shown_for(id).unwrap_or(id));
         let stacks = &self.stacks;
-        self.grid.stand_in(|id| stacks.pile(id)?.front);
+        let heir = survivor.map(|id| stacks.front(id).unwrap_or(id));
+        self.grid.stand_in(|id| stacks.front(id));
+        self.stacks.heir = heir;
         self.stacks.cells()
     }
 
@@ -276,7 +306,7 @@ impl CullerApp {
             return self.change_selection(select);
         }
         let stacks = &self.stacks;
-        self.grid.stand_in(|id| stacks.pile(id)?.front);
+        self.grid.stand_in(|id| stacks.front(id));
         let cells = stacks.cells();
         self.change_selection(|selection| {
             selection.set_visible(cells);
@@ -288,7 +318,7 @@ impl CullerApp {
     /// Back in the grid, the closed stack of the photo that was on screen shows its
     /// best one, which takes over the focus. Others that are selected stay so.
     pub(super) fn show_best_of_burst(&mut self) {
-        let Some(id) = self.selection.focused() else {
+        let Some(id) = self.selection.focused().filter(|_| !self.stacks.shows_all) else {
             return;
         };
         let rating = |id: PhotoId| self.photo(id).and_then(|photo| photo.xmp.rating);
@@ -456,7 +486,8 @@ impl CullerApp {
     /// Opens the closed stack that hides `id`, if one does.
     pub(super) fn uncover(&mut self, id: PhotoId) {
         let pile = self.stacks.pile(id);
-        let pile = pile.filter(|pile| !pile.is_open && pile.front != Some(id));
+        let is_hidden = |pile: &&Pile| !pile.is_open && pile.front != Some(id);
+        let pile = pile.filter(|_| !self.stacks.shows_all).filter(is_hidden);
         if let Some(stack) = pile.and_then(|pile| pile.stack.id) {
             self.toggle_stack(stack);
         }
@@ -498,15 +529,16 @@ impl CullerApp {
             let text = "Return to the grid to open or close a stack.";
             return self.say(Said::Text(text.into()));
         }
-        let Some((_, stack)) = self.focused_stack() else {
+        let Some((id, stack)) = self.focused_stack() else {
             return;
         };
+        let was_open = self.stacks.pile(id).is_some_and(|pile| pile.is_open);
         self.toggle_stack(stack.id);
         self.grid.reveal_focus();
         // In the grid, that can be seen.
-        if self.mode == Mode::Loupe {
+        if self.has_large_photo() {
             let count = stack.count;
-            self.say(Said::Text(match stack.is_open {
+            self.say(Said::Text(match was_open {
                 false => format!("The grid now shows all {count} photos of this stack."),
                 true => format!("The grid now shows one of the {count} photos of this stack."),
             }));
