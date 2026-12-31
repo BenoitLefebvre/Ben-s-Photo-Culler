@@ -69,12 +69,15 @@ impl CullerApp {
         self.settings.shows_filter = !self.settings.shows_filter;
         if !self.settings.shows_filter {
             self.filter_bar = BarState::default();
-            return;
         }
-        // The grid stays where it is scrolled to, unless the bar would push the
-        // focused cell out of sight.
+    }
+
+    /// To be called when the bar takes room from the grid. That stays where it is
+    /// scrolled to, unless the focused cell would go out of sight: the next key
+    /// is for that one.
+    pub(crate) fn hold_focus(&mut self) {
         let focused = self.focused_cell();
-        if focused.is_some_and(|cell| self.grid.shows_whole(&cell)) {
+        if focused.is_some_and(|cell| self.grid.shows_part(&cell)) {
             self.grid.reveal_focus();
         }
     }

@@ -54,6 +54,8 @@ pub struct BarState {
     wants_last: bool,
     /// How far the pointer is below the height that it drags.
     grip: f32,
+    /// As it was drawn last. 0 before that.
+    height: f32,
 }
 
 /// The rows of one section. None may move away from under the pointer, so while
@@ -134,6 +136,10 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         .frame(frame);
     // Changed below, and `app` with it.
     let mut state = std::mem::take(&mut app.filter_bar);
+    // The grid comes after the bar, so it is still as it was.
+    if height > std::mem::replace(&mut state.height, height) {
+        app.hold_focus();
+    }
     panel.show(ui, |ui| {
         let all = ui.max_rect();
         let (top, rest) = all.split_top_bottom_at_y(all.top() + TOP);

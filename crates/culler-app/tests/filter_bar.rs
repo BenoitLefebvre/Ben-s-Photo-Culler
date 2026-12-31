@@ -560,36 +560,110 @@ fn scrolling_in_the_bar_does_not_move_the_photos() {
     }
 }
 
+/// On the lower edge of the bar.
+fn edge(window: &Window) -> Pos2 {
+    let clear = window.harness.get_by_label("Clear all checks").rect();
+    pos2(300.0, clear.bottom() + 6.0)
+}
+
+fn press_at(window: &mut Window, pos: Pos2, pressed: bool) {
+    window.harness.event(Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    });
+    window.harness.step();
+}
+
+/// Moves the lower edge in two steps, and calls `look` after each.
+fn drag_and_look(window: &mut Window, by: f32, mut look: impl FnMut(&Window)) {
+    let from = edge(window);
+    window.harness.run_steps(40);
+    window.harness.event(Event::PointerMoved(from));
+    window.harness.step();
+    press_at(window, from, true);
+    for part in [0.5, 1.0] {
+        let to = from + vec2(0.0, by * part);
+        window.harness.event(Event::PointerMoved(to));
+        window.harness.step();
+        look(window);
+    }
+    press_at(window, from + vec2(0.0, by), false);
+    window.harness.run();
+}
+
+fn drag(window: &mut Window, by: f32) {
+    drag_and_look(window, by, |_| {});
+}
+
+/// Whether all of the photo is on screen.
+fn is_whole(window: &Window, name: &str) -> bool {
+    let harness = &window.harness;
+    let cell = harness.query_by_role_and_label(Role::ListBoxOption, name);
+    cell.is_some_and(|cell| {
+        cell.rect().top() >= grid_top(window) - 1.0 && cell.rect().bottom() < 768.0
+    })
+}
+
+#[test]
+fn a_focused_photo_that_is_cut_off_does_not_go_out_of_view() {
+    let fixture = sixty();
+    let mut window = wide(&fixture, 60);
+    scroll(&mut window, pos2(600.0, 600.0), -500.0);
+    window.click_cell("25.jpg", Modifiers::NONE);
+    assert_eq!(window.selected(), ["25"]);
+    let bottom = window.cell("25.jpg").rect().bottom();
+    // Only its upper half is on screen.
+    let by = 767.0 + window.cell("25.jpg").rect().height() / 2.0 - bottom;
+    scroll(&mut window, pos2(600.0, 600.0), by);
+    let middle = window.cell("25.jpg").rect().center().y;
+    assert!((middle - 767.0).abs() < 1.0, "{middle}");
+    window.click("Filter");
+    assert!(is_whole(&window, "25.jpg"));
+    window.press(Key::Num3);
+    assert_eq!(window.rating("25"), STARS(3));
+}
+
+#[test]
+fn dragging_the_edge_moves_the_photos_only_to_keep_the_focused_one_in_view() {
+    let fixture = sixty();
+    let mut window = wide(&fixture, 60);
+    scroll(&mut window, pos2(600.0, 600.0), -500.0);
+    window.click("Filter");
+    let from_top = |window: &Window, name: &str| window.cell(name).rect().top() - grid_top(window);
+    let whole = |window: &Window| -> Vec<String> {
+        let names = (10..70).map(|number| format!("{number}.jpg"));
+        names.filter(|name| is_whole(window, name)).collect()
+    };
+    let first = whole(&window).remove(0);
+    let before = from_top(&window, &first);
+    for by in [60.0, -60.0] {
+        drag_and_look(&mut window, by, |window| {
+            assert_eq!(from_top(window, &first), before);
+        });
+    }
+    // In the lowest row that is on screen as a whole.
+    let last = whole(&window).pop().unwrap();
+    window.click_cell(&last, Modifiers::NONE);
+    drag_and_look(&mut window, 200.0, |window| {
+        assert!(is_whole(window, &last))
+    });
+    assert!(window.app().settings.filter_height > 300.0);
+    assert!(is_whole(&window, &last));
+
+    // One that was out of view is not looked for.
+    drag(&mut window, -200.0);
+    scroll(&mut window, pos2(600.0, 600.0), 5000.0);
+    drag(&mut window, 100.0);
+    window.cell("10.jpg");
+}
+
 #[test]
 fn the_height_can_be_dragged_within_limits() {
     let fixture = five();
     let mut window = wide(&fixture, 5);
     window.click("Filter");
-    let edge = |window: &Window| {
-        let clear = window.harness.get_by_label("Clear all checks").rect();
-        pos2(300.0, clear.bottom() + 6.0)
-    };
-    let drag = |window: &mut Window, by: f32| {
-        let from = edge(window);
-        let press = |pos, pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        window.harness.run_steps(40);
-        window.harness.event(Event::PointerMoved(from));
-        window.harness.step();
-        window.harness.event(press(from, true));
-        window.harness.step();
-        for part in [0.5, 1.0] {
-            let to = from + vec2(0.0, by * part);
-            window.harness.event(Event::PointerMoved(to));
-            window.harness.step();
-        }
-        window.harness.event(press(from + vec2(0.0, by), false));
-        window.harness.run();
-    };
     let start = edge(&window).y;
     drag(&mut window, 50.0);
     assert!((edge(&window).y - start - 50.0).abs() < 1.5);
