@@ -142,7 +142,7 @@ impl NameIndex {
     /// is to be shown.
     pub fn search(&self, text: &str) -> Option<NameMatches> {
         let text = text.trim_matches(is_separator);
-        if text.is_empty() {
+        if fold(text).is_empty() {
             return None;
         }
         let mut found = Found::default();
@@ -489,7 +489,7 @@ mod tests {
 
     #[test]
     fn nothing_typed_is_no_search() {
-        for text in ["", "  \n", " , ;\t"] {
+        for text in ["", "  \n", " , ;\t", "\u{200b}", "\u{301}"] {
             assert_eq!(index(&["a.jpg"]).search(text), None, "{text:?}");
         }
     }
