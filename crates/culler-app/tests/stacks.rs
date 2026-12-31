@@ -917,7 +917,7 @@ fn toolbar(window: &Window) -> Vec<egui::Rect> {
     let nodes = roles.flat_map(|role| window.harness.query_all_by_role(role));
     let mut places: Vec<_> = nodes.map(|node| node.rect()).collect();
     // The toolbar is below the name bar, which is 44 points high.
-    places.retain(|rect| rect.top() < 64.0);
+    places.retain(|rect| (44.0..64.0).contains(&rect.top()));
     places.sort_by(|a, b| a.left().total_cmp(&b.left()));
     places
 }
@@ -1327,6 +1327,38 @@ fn n_does_not_call_a_photo_the_last_one_while_others_are_read() {
     window.until_text("Went on from the start. Still reading 1 photo.");
     let last = window.harness.query_by_label_contains("the last one");
     assert!(last.is_none());
+    tap.open();
+}
+
+#[test]
+fn keep_the_selected_waits_for_ratings_that_are_not_read_yet() {
+    let tap = Tap::new();
+    let (_fixture, mut window) = with_one_unread(&tap, &[]);
+    click(&mut window, "b", Modifiers::NONE);
+    window.press(Key::G);
+    window.press_with(SHIFT, Key::X);
+    window.until_text("Still reading 1 photo of this stack. Nothing was rejected.");
+    let names = ["b", "c", "d"];
+    let three = STARS(3);
+    assert_eq!(ratings(&mut window, names), [three, None, three]);
+    tap.open();
+    let id = window.id("c");
+    window.until("the rating", |app| app.library.has_marks_answer(id));
+    assert_eq!(ratings(&mut window, names), [three, STARS(5), three]);
+    window.press_with(SHIFT, Key::X);
+    assert_eq!(ratings(&mut window, names), [three, REJECTED, REJECTED]);
+}
+
+#[test]
+fn an_unread_photo_that_is_kept_does_not_stop_the_rejection_of_the_rest() {
+    let tap = Tap::new();
+    let (_fixture, mut window) = with_one_unread(&tap, &[]);
+    click(&mut window, "b", Modifiers::NONE);
+    window.press(Key::G);
+    click(&mut window, "c", Modifiers::NONE);
+    window.press_with(SHIFT, Key::X);
+    let names = ["b", "c", "d"];
+    assert_eq!(ratings(&mut window, names), [REJECTED, None, REJECTED]);
     tap.open();
 }
 

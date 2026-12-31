@@ -12,6 +12,7 @@ mod loupe;
 mod progress;
 mod rename;
 mod search;
+mod shortcuts;
 mod stacks;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -46,6 +47,7 @@ use loupe::LoupeState;
 pub(crate) use loupe::{Around, Message, Said};
 pub(crate) use rename::{About, Names, RenameWindow};
 pub(crate) use search::NameSearch;
+use shortcuts::Shortcuts;
 pub(crate) use stacks::InStack;
 use stacks::StackState;
 
@@ -223,6 +225,7 @@ pub struct CullerApp {
     /// The keyboard was in a text field when the last frame was done, so what is
     /// typed is for that.
     was_typing: bool,
+    pub(crate) shortcuts: Shortcuts,
     /// Text for the clipboard.
     copied: Option<String>,
     /// Where each photo was in the library when last looked up.
@@ -292,6 +295,7 @@ impl CullerApp {
             is_reveal_due: false,
             seen_focus: None,
             was_typing: false,
+            shortcuts: Shortcuts::default(),
             copied: None,
             index: HashMap::new(),
             is_stale: false,
@@ -405,6 +409,7 @@ impl CullerApp {
                 }
             }
             Command::ToggleFocus => self.toggle_focus(),
+            Command::ZoomToFocus => self.loupe.toggle = Some(Around::Focus),
             Command::ToggleWarnings => {
                 self.inspection.shows_warnings = !self.inspection.shows_warnings;
             }
@@ -824,13 +829,14 @@ impl eframe::App for CullerApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         platform::tag_display_p3(frame);
+        self.update_shortcuts(ui.ctx());
         self.notice_click(ui.ctx());
         self.settle(ui.ctx());
         self.update_stacks();
         // A photo that has just taken the place of a deleted one was not
         // highlighted yet when the key was pressed.
         let is_replaced = self.focused_cell() != self.seen_focus;
-        if !self.quit.is_open() && !is_replaced {
+        if !self.quit.is_open() {
             let is_dragging = !self.is_full_screen() && self.panel.takes_escape(ui.ctx());
             // The field opened by a click has the keyboard from this frame on.
             let is_typing = self.was_typing || self.search.wants_keyboard;
@@ -845,6 +851,11 @@ impl eframe::App for CullerApp {
                 }
                 has_jumped |= command == Command::NextUnreviewed;
                 let is_search = command == Command::Search;
+                // The search changes no photo. Without it, the name typed next
+                // would be keys for the photos.
+                if is_replaced && !is_search {
+                    continue;
+                }
                 self.run(command);
                 if is_search {
                     // The keys after it are for the field.

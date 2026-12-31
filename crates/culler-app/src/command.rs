@@ -35,8 +35,11 @@ pub enum Command {
     Back,
     /// Switches between the camera's original and the edited look.
     ToggleLook,
-    /// Marks where the camera focused, and in the loupe zooms there.
+    /// Marks where the camera focused.
     ToggleFocus,
+    /// Switches between the place where the camera focused, at the default zoom,
+    /// and the whole photo.
+    ZoomToFocus,
     /// Marks what is pure white or pure black.
     ToggleWarnings,
     Undo,
@@ -102,6 +105,7 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
         Key::Num7 => label(Label::Yellow),
         Key::Num8 => label(Label::Green),
         Key::Num9 => label(Label::Blue),
+        Key::A if mods.shift => Command::ZoomToFocus,
         Key::X if mods.shift => Command::KeepSelected,
         _ if mods.shift => return None,
         Key::G => Command::ToggleStack,
@@ -168,7 +172,7 @@ pub fn drop_until_search(events: &mut Vec<Event>) {
     });
 }
 
-fn command_of(event: &Event) -> Option<Command> {
+pub(crate) fn command_of(event: &Event) -> Option<Command> {
     let &Event::Key {
         key,
         physical_key,
@@ -179,6 +183,10 @@ fn command_of(event: &Event) -> Option<Command> {
     else {
         return None;
     };
+    // It is typed with a digit on some keyboards, such as Canadian French ones.
+    if key == Key::Questionmark {
+        return None;
+    }
     let digit = physical_key.filter(|key| (Key::Num0..=Key::Num9).contains(key));
     let command = command_for(digit.unwrap_or(key), modifiers)?;
     // Holding a key down must not switch a label on and off.
@@ -236,6 +244,7 @@ mod tests {
             (Key::Escape, none, Command::Back),
             (Key::O, none, Command::ToggleLook),
             (Key::A, none, Command::ToggleFocus),
+            (Key::A, Modifiers::SHIFT, Command::ZoomToFocus),
             (Key::W, none, Command::ToggleWarnings),
             (Key::Enter, none, Command::OpenFolder),
             (Key::ArrowUp, CMD, Command::OpenParent),
@@ -255,7 +264,7 @@ mod tests {
     fn other_combinations_do_nothing() {
         for (key, mods) in [
             (Key::C, Modifiers::NONE),
-            (Key::A, Modifiers::SHIFT),
+            (Key::A, CMD.plus(Modifiers::SHIFT)),
             (Key::W, CMD),
             (Key::F, CMD | Modifiers::SHIFT),
             (Key::C, CMD),
@@ -292,6 +301,9 @@ mod tests {
         assert_eq!(command_of(&quote), Some(Command::Rate(3)));
         let shifted = press(Key::Num3, Some(Key::Num3), Modifiers::SHIFT, false);
         assert_eq!(command_of(&shifted), Some(Command::Rate(3)));
+        // A Canadian French keyboard has the question mark on 6.
+        let question = press(Key::Questionmark, Some(Key::Num6), Modifiers::SHIFT, false);
+        assert_eq!(command_of(&question), None);
         // Letters go by what is printed on the key.
         let z = press(Key::Z, Some(Key::W), Modifiers::NONE, false);
         assert_eq!(command_of(&z), Some(Command::ToggleZoom));

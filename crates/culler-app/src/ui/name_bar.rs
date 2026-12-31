@@ -1,12 +1,14 @@
-//! The black bar across the top of the window: the icon and the name of the app.
+//! The black bar across the top of the window: the icon and the name of the app,
+//! and a button for the shortcuts.
 
 use eframe::egui::{
-    self, Color32, ColorImage, FontId, Frame, Id, Image, Margin, Panel, Sense, TextureHandle,
-    TextureOptions, Ui, vec2,
+    self, Align, Align2, Color32, ColorImage, FontId, Frame, Id, Image, Layout, Margin, Panel,
+    Sense, Stroke, TextureHandle, TextureOptions, Ui, vec2,
 };
 use image::imageops::{FilterType, resize};
 
-use crate::app::TITLE;
+use super::marks;
+use crate::app::{CullerApp, TITLE};
 
 const ICON_SIDE: f32 = 28.0;
 const NAME_SIZE: f32 = 17.0;
@@ -14,7 +16,7 @@ const NAME_SIZE: f32 = 17.0;
 /// `packaging/icon-small.svg`, drawn as `packaging/README.md` says.
 const ICON_PNG: &[u8] = include_bytes!("../../assets/icon-128.png");
 
-pub fn show(ui: &mut Ui) {
+pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     let bar = Frame::new()
         .fill(Color32::BLACK)
         .inner_margin(Margin::symmetric(16, 0));
@@ -30,8 +32,25 @@ pub fn show(ui: &mut Ui) {
                 .alt_text(TITLE);
             ui.add(icon);
             name(ui);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                shortcuts_button(ui, app);
+            });
         });
     });
+}
+
+fn shortcuts_button(ui: &mut Ui, app: &mut CullerApp) {
+    let name = "Keyboard shortcuts (?)";
+    // Not to be reached with Tab: who uses the keyboard has the key.
+    let (place, button) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::CLICK);
+    marks::finish_button(ui, place, &button, name, false, |painter, at, color| {
+        painter.circle_stroke(at, 8.5, Stroke::new(1.3, color));
+        let font = FontId::proportional(13.0);
+        painter.text(at, Align2::CENTER_CENTER, "?", font, color);
+    });
+    if button.on_hover_text(name).clicked() && !app.is_dismissing {
+        app.shortcuts.is_open = true;
+    }
 }
 
 /// egui has no bold font, so the name is painted three times, each a little

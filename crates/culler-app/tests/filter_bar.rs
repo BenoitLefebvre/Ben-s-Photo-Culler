@@ -177,13 +177,13 @@ fn the_button_of_the_bar_counts_and_names_only_what_is_checked_there() {
     window.click("More filters, 1 checked");
 }
 
-/// The buttons at the top, but not those of the path bar.
+/// The buttons at the top, but not those of the name bar and the path bar.
 fn toolbar(window: &Window) -> Vec<(String, Rect)> {
-    let bottom = quick(window, "rejected").bottom();
+    let row = quick(window, "rejected").y_range();
     let nodes = [Role::CheckBox, Role::Button, Role::ComboBox]
         .into_iter()
         .flat_map(|role| window.harness.query_all_by_role(role));
-    let nodes = nodes.filter(|node| node.rect().top() < bottom);
+    let nodes = nodes.filter(|node| node.rect().y_range().intersects(row));
     let mut nodes: Vec<_> = nodes
         .map(|node| {
             let label = node.accesskit_node().label().unwrap_or_default();

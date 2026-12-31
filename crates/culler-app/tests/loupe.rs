@@ -1758,3 +1758,254 @@ fn measure() {
         );
     }
 }
+
+/// The rectangle in the preview, and the preview.
+fn rectangle(window: &Window) -> Option<(Rect, Rect)> {
+    let place = |label| Some(window.harness.query_by_label(label)?.rect());
+    Some((place("Zoomed area")?, place("Preview")?))
+}
+
+/// Whether the rectangle is around what is on screen.
+#[track_caller]
+fn check_rectangle(window: &mut Window) -> (Rect, Rect) {
+    window.harness.run_steps(2);
+    let view = view(window);
+    let (rect, preview) = rectangle(window).expect("the rectangle");
+    let name = format!("Photo {}.jpg", window.selected()[0]);
+    let photo = window.harness.get_by_label(&name).rect();
+    let seen = view.rect().intersect(photo);
+    let part = |at: Pos2| (at - view.rect().min) / view.rect().size();
+    let expected = Rect::from_min_max(
+        preview.lerp_inside(part(seen.min)),
+        preview.lerp_inside(part(seen.max)),
+    );
+    // A small one is easier to grab, and stays inside.
+    let size = expected.size().max(vec2(14.0, 14.0));
+    let room = (preview.size() - size) / 2.0;
+    let middle = preview.center();
+    let center = expected.center().clamp(middle - room, middle + room);
+    let expected = Rect::from_center_size(center, size);
+    let off = (rect.min - expected.min).length() + (rect.max - expected.max).length();
+    assert!(off < 1.0, "{rect:?} instead of {expected:?}");
+    (rect, preview)
+}
+
+/// Presses at `from` and moves to `to`, without letting go.
+fn drag_to(window: &mut Window, from: Pos2, to: Pos2) {
+    window.harness.run_steps(8);
+    window.harness.hover_at(from);
+    pointer(window, from, true);
+    window.harness.run_steps(1);
+    for step in 1..=4 {
+        window.harness.hover_at(from.lerp(to, step as f32 / 4.0));
+        window.harness.run_steps(1);
+    }
+}
+
+#[test]
+fn the_preview_shows_the_part_on_screen() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    assert_eq!(rectangle(&window), None, "all of it is on screen");
+    for zoom in [
+        DefaultZoom::Actual,
+        DefaultZoom::Quadruple,
+        DefaultZoom::Fill,
+    ] {
+        window.app().settings.default_zoom = zoom;
+        window.press(Key::Z);
+        let (rect, _) = check_rectangle(&mut window);
+        assert!(rect.width() >= 14.0 && rect.height() >= 14.0);
+        window.press(Key::Z);
+        assert_eq!(rectangle(&window), None);
+    }
+    // The wheel, a drag in the photo, and another size of the window.
+    let at = view(&mut window).rect().lerp_inside(vec2(0.3, 0.4));
+    window.harness.hover_at(at);
+    notch(&mut window, 1.0);
+    notch(&mut window, 1.0);
+    let (first, _) = check_rectangle(&mut window);
+    drag_to(&mut window, at, at + vec2(-150.0, 0.0));
+    pointer(&window, at + vec2(-150.0, 0.0), false);
+    let (second, _) = check_rectangle(&mut window);
+    assert!(second.left() > first.left() + 5.0);
+    window.harness.set_size(vec2(1000.0, 700.0));
+    let (third, _) = check_rectangle(&mut window);
+    assert!(third.width() < second.width());
+    // The next photo is portrait.
+    window.app().settings.keeps_zoom = true;
+    window.press(Key::ArrowRight);
+    settled(&mut window);
+    let (fourth, preview) = check_rectangle(&mut window);
+    assert!(preview.height() > preview.width(), "{fourth:?}");
+    // Not in full screen, and not in the grid.
+    window.press(Key::F);
+    window.harness.run_steps(4);
+    assert_eq!(rectangle(&window), None);
+    window.press(Key::F);
+    window.press(Key::Space);
+    window.press_with(CMD, Key::A);
+    window.harness.run_steps(4);
+    assert_eq!(rectangle(&window), None);
+}
+
+#[test]
+fn the_rectangle_is_right_with_a_crop_at_an_angle_and_rotation() {
+    let fixture = Fixture::new();
+    let image = |orientation| {
+        let image = RgbImage::from_pixel(2600, 1800, Rgb([90; 3]));
+        jpeg(&image, Some(exif(orientation)))
+    };
+    let crop = r#"crs:HasCrop="True" crs:CropLeft="0.1" crs:CropRight="0.8" crs:CropTop="0.2"
+        crs:CropBottom="0.9" crs:CropAngle="5""#;
+    for (name, orientation) in [("a", 1), ("b", 6)] {
+        fixture.write(&format!("{name}.jpg"), image(orientation));
+        fixture.write(&format!("{name}.xmp"), sidecar(crop));
+    }
+    let mut window = opened(&fixture, 2);
+    for _ in 0..2 {
+        let whole = view(&mut window).rect();
+        window.harness.hover_at(whole.lerp_inside(vec2(0.7, 0.3)));
+        window.press(Key::Z);
+        let (rect, preview) = check_rectangle(&mut window);
+        let (rect, middle) = (rect.center(), preview.center());
+        assert!(rect.x > middle.x && rect.y < middle.y, "{rect:?}");
+        window.press(Key::Z);
+        window.press(Key::ArrowRight);
+        settled(&mut window);
+    }
+}
+
+#[test]
+fn dragging_the_rectangle_moves_the_photo() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    window.app().settings.default_zoom = DefaultZoom::Double;
+    window.press(Key::Z);
+    let (start, preview) = check_rectangle(&mut window);
+    // Not in its middle, and the grabbed point stays under the pointer.
+    let from = start.lerp_inside(vec2(0.25, 0.75));
+    let grabbed = from - start.min;
+    let to = from + vec2(-40.0, 6.0);
+    drag_to(&mut window, from, to);
+    let (now, _) = check_rectangle(&mut window);
+    assert_near(now.min + grabbed, to);
+    assert_eq!(view(&mut window).factor(), 2.0);
+    // Far beyond the edge, and out of the preview: it waits there.
+    let far = pos2(preview.left() - 300.0, to.y);
+    window.harness.hover_at(far);
+    window.harness.run_steps(1);
+    let (now, _) = check_rectangle(&mut window);
+    assert!((now.left() - preview.left()).abs() < 0.5);
+    window.harness.hover_at(far + vec2(250.0, 0.0));
+    window.harness.run_steps(1);
+    assert_near(check_rectangle(&mut window).0.min, now.min);
+    window.harness.hover_at(from);
+    window.harness.run_steps(1);
+    assert_near(check_rectangle(&mut window).0.min, start.min);
+    pointer(&window, from, false);
+    // It is let go.
+    window.harness.hover_at(from + vec2(30.0, 0.0));
+    window.harness.run_steps(2);
+    assert_near(check_rectangle(&mut window).0.min, start.min);
+}
+
+#[test]
+fn a_press_elsewhere_in_the_preview_brings_the_rectangle_there() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    let whole = view(&mut window);
+    window.app().settings.default_zoom = DefaultZoom::Quadruple;
+    // At fit there is nothing to move.
+    let area = window.harness.get_by_label("Preview").rect();
+    let at = area.lerp_inside(vec2(0.3, 0.4));
+    click_at(&mut window, at);
+    assert_eq!(view(&mut window), whole);
+    window.press(Key::Z);
+    window.harness.run_steps(8);
+    window.harness.hover_at(at);
+    pointer(&window, at, true);
+    let (rect, _) = check_rectangle(&mut window);
+    assert_near(rect.center(), at);
+    window.harness.hover_at(at + vec2(25.0, 5.0));
+    window.harness.run_steps(1);
+    let (rect, _) = check_rectangle(&mut window);
+    assert_near(rect.center(), at + vec2(25.0, 5.0));
+    pointer(&window, at + vec2(25.0, 5.0), false);
+    window.harness.run_steps(2);
+    assert_eq!(view(&mut window).factor(), 4.0);
+}
+
+#[test]
+fn another_photo_ends_the_drag_and_nothing_else_changes() {
+    let fixture = large();
+    let mut config = fixture.window_config();
+    config.settings.keeps_zoom = true;
+    let mut window = Window::new(config, vec2(1000.0, 500.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| app.library.progress() == (3, 3));
+    window.press(Key::ArrowRight);
+    window.press(Key::Space);
+    settled(&mut window);
+    window.press(Key::Z);
+    let (start, before) = check_rectangle(&mut window);
+    let from = start.center();
+    drag_to(&mut window, from, from + vec2(-20.0, 60.0));
+    let (moved, _) = check_rectangle(&mut window);
+    assert!(moved.left() < start.left());
+    let after = window.harness.get_by_label("Preview").rect();
+    assert_eq!(after, before, "the panel did not scroll");
+    window.press(Key::ArrowRight);
+    settled(&mut window);
+    let (next, _) = check_rectangle(&mut window);
+    window.harness.hover_at(from);
+    window.harness.run_steps(2);
+    assert_eq!(check_rectangle(&mut window).0, next);
+    pointer(&window, from, false);
+    window.harness.run_steps(2);
+    assert_eq!(check_rectangle(&mut window).0, next);
+    assert_eq!(window.selected(), ["b"]);
+    for name in ["a", "b", "c"] {
+        assert_eq!(window.rating(name), None);
+    }
+}
+
+#[test]
+fn a_small_rectangle_stays_inside_and_can_be_grabbed() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    let corner = view(&mut window).rect().lerp_inside(vec2(0.001, 0.999));
+    window.harness.hover_at(corner);
+    for _ in 0..12 {
+        notch(&mut window, 1.0);
+    }
+    assert_eq!(view(&mut window).factor(), 8.0);
+    let (rect, preview) = check_rectangle(&mut window);
+    assert_eq!(rect.width(), 14.0);
+    assert!(preview.expand(0.1).contains_rect(rect), "{rect:?}");
+    let from = rect.center();
+    drag_to(&mut window, from, from + vec2(50.0, -20.0));
+    let (moved, _) = check_rectangle(&mut window);
+    assert!(moved.left() > rect.left() + 35.0 && moved.top() < rect.top() - 5.0);
+    pointer(&window, from + vec2(50.0, -20.0), false);
+}
+
+#[test]
+fn a_press_that_closes_a_menu_does_not_move_the_photo() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    window.press(Key::Z);
+    window.harness.run_steps(8);
+    let before = view(&mut window);
+    let at = window.harness.get_by_label("Preview").rect();
+    let at = at.lerp_inside(vec2(0.1, 0.5));
+    let menus = window.harness.query_all_by_role(Role::ComboBox);
+    menus.last().expect("a menu").click();
+    window.harness.run_steps(4);
+    assert!(Popup::is_any_open(&window.harness.ctx));
+    click_at(&mut window, at);
+    assert!(!Popup::is_any_open(&window.harness.ctx));
+    assert_eq!(view(&mut window), before);
+    click_at(&mut window, at);
+    assert_ne!(view(&mut window), before);
+}

@@ -13,6 +13,7 @@ use culler_app::app::CullerApp;
 use culler_app::icons;
 use culler_app::quit::Quit;
 use culler_app::tree::{ListVolumes, Root, Tab};
+use culler_app::zoom::DefaultZoom;
 use culler_core::{Aperture, Name, Section, Shutter, SortKey, Value};
 use eframe::egui::{
     Event, HoveredFile, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase,
@@ -977,6 +978,13 @@ fn everything_together() {
         window.press(Key::W);
         window.harness.run_steps(10);
         save(&mut window, &format!("90-everything-{name}"));
+        window.press(Key::ArrowRight);
+        window.app().settings.default_zoom = DefaultZoom::Quadruple;
+        window.press(Key::Space);
+        window.press_with(Modifiers::SHIFT, Key::A);
+        window.harness.run_steps(20);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        save(&mut window, &format!("91-everything-in-the-loupe-{name}"));
     }
 }
 

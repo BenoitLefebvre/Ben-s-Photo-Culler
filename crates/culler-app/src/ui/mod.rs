@@ -14,10 +14,12 @@ mod loupe_bar;
 mod marks;
 mod message;
 mod name_bar;
+mod part;
 mod path_bar;
 mod rating;
 mod rename;
 pub(crate) mod search;
+mod shortcuts;
 mod stacks;
 pub(crate) mod status;
 mod tile;
@@ -39,10 +41,11 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         let rect = ui.max_rect();
         loupe::show_full_screen(ui, app);
         message::show(ui, app, rect);
+        shortcuts::show(ui, app);
         status::quit_dialog(ui, app);
         return;
     }
-    name_bar::show(ui);
+    name_bar::show(ui, app);
     let bar = Frame::new()
         .fill(theme::PANEL)
         .inner_margin(Margin::symmetric(8, 5));
@@ -69,6 +72,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     // Before the clocks, which can be opened from there: Escape is for them.
     rename::show(ui, app);
     clocks::show(ui, app);
+    shortcuts::show(ui, app);
     status::quit_dialog(ui, app);
 }
 

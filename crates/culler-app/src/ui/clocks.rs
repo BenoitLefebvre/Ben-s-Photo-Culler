@@ -104,7 +104,9 @@ fn weak(ui: &mut Ui, text: impl Into<String>) {
 /// The button that is meant to be used, and the one to leave.
 fn buttons(ui: &mut Ui, name: &str, is_enabled: bool) -> Option<Decision> {
     let mut decision = None;
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    // One row, or it would fill the height that the window had before.
+    let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
         let main = Button::new(RichText::new(name).strong());
         if ui.add_enabled(is_enabled, main).clicked() {
             decision = Some(Decision::Apply);
@@ -123,11 +125,14 @@ fn cameras(ui: &mut Ui, app: &mut CullerApp, list: &mut Cameras) -> Option<Decis
     ui.heading("Camera clocks");
     let folder = app.settings.last_folder.as_deref();
     let folder = folder.map_or_else(String::new, crate::tree::name);
+    let hidden = app.hidden_by().map_or_else(String::new, |what| {
+        format!(", also for photos hidden by {what}")
+    });
     weak(
         ui,
         format!(
             "Correct a camera whose clock was wrong. This counts for “{folder}” \
-             and the folders in it."
+             and the folders in it{hidden}."
         ),
     );
     let mut decision = None;
@@ -379,7 +384,7 @@ fn question(ui: &mut Ui, app: &mut CullerApp, moment: &mut Moment) -> Option<Dec
     let is_new = moment
         .outcome
         .as_ref()
-        .is_some_and(|it| it.forecast.changed > 0);
+        .is_some_and(|it| !it.forecast.changed.is_empty());
     buttons(ui, &format!("Correct the {name}"), is_new)
 }
 
@@ -465,7 +470,7 @@ fn outcome(ui: &mut Ui, app: &mut CullerApp, moment: &Moment) {
         return;
     };
     let name = moment.camera_name(&app.library, moment.photos[1 - right]);
-    let changed = outcome.forecast.changed;
+    let changed = outcome.forecast.changed.len();
     let was = |correction: Correction| match correction.seconds() {
         0 => "right".to_owned(),
         1.. => format!("{} behind", correction.size()),
@@ -485,9 +490,13 @@ fn outcome(ui: &mut Ui, app: &mut CullerApp, moment: &Moment) {
         1 => "1 photo gets".to_owned(),
         many => format!("{} photos get", count(many)),
     };
+    let hidden = match app.hidden_by().filter(|_| outcome.hidden > 0) {
+        Some(what) => format!(", {} of them hidden by {what}", count(outcome.hidden)),
+        None => String::new(),
+    };
     let text = match changed {
         0 => "Both clocks agree already. Nothing changes.".to_owned(),
-        _ => format!("The clock of the {name} was {was}. {photos} {direction} time."),
+        _ => format!("The clock of the {name} was {was}. {photos} {direction} time{hidden}."),
     };
     ui.add(Label::new(RichText::new(text).strong()).wrap());
     if changed == 0 {

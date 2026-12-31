@@ -439,6 +439,15 @@ impl CullerApp {
             let text = "The whole stack is selected, so nothing was rejected.";
             return self.say(Said::Text(text.into()));
         }
+        // One that is not read yet may have a rating that nobody has seen.
+        let is_unread = |id: &&PhotoId| !self.library.has_marks_answer(**id);
+        let unread = rest.iter().filter(is_unread).count();
+        if unread > 0 {
+            return self.say(Said::Text(format!(
+                "Still reading {} of this stack. Nothing was rejected.",
+                plural(unread, "photo")
+            )));
+        }
         // They stay in sight, whatever the filter, until the focus moves.
         self.hold(&rest);
         let change = Change {
