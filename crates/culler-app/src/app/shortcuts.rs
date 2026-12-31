@@ -111,7 +111,7 @@ impl CullerApp {
     }
 }
 
-fn is_typing(event: &Event) -> bool {
+pub(super) fn is_typing(event: &Event) -> bool {
     matches!(
         event,
         Event::Key { .. }

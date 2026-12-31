@@ -1,7 +1,7 @@
 //! The whole window, drawn off screen.
 #![allow(dead_code)]
 
-use culler_app::app::open_in::OtherApps;
+use culler_app::app::open_in::{OtherApps, is_gone};
 use culler_app::app::{Config, CullerApp};
 use culler_app::settings::SettingsFile;
 use culler_app::tree::Root;
@@ -46,6 +46,7 @@ fn no_apps() -> OtherApps {
         open: Arc::new(|_, _, _| panic!("nobody asked to open photos")),
         show: Arc::new(|_| panic!("nobody asked to show photos")),
         choose: Arc::new(|_| panic!("nobody asked for an app")),
+        is_gone: Arc::new(is_gone),
     }
 }
 

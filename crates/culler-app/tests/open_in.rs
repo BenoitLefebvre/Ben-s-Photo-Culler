@@ -9,11 +9,15 @@ use std::fs;
 use std::sync::Mutex;
 
 use culler_app::app::Mode;
-use culler_app::app::open_in::{App as OtherApp, Done, OtherApps};
+use culler_app::app::open_in::{App as OtherApp, Done, OtherApps, is_gone};
 use culler_app::command::Command;
+use culler_app::quit::Quit;
 use culler_app::tree::Chosen;
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Event, Key, Modifiers, Options, PointerButton, Pos2, Rect, vec2};
+use eframe::egui::{
+    Event, Key, Modifiers, Options, PointerButton, Pos2, Rect, ViewportCommand, ViewportEvent,
+    ViewportId, vec2,
+};
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::exif::Exif;
 use support::*;
@@ -35,6 +39,8 @@ struct Asked {
     shown: Vec<Vec<String>>,
     chosen: Vec<Chosen>,
     looked_for: Vec<Vec<String>>,
+    /// Whether these are gone.
+    asked_for: Vec<String>,
 }
 
 type Kinds = Vec<(&'static str, Vec<String>)>;
@@ -47,6 +53,10 @@ struct Mac {
     apps: Arc<Mutex<Kinds>>,
     /// While this is locked, no app is found.
     gate: Arc<Mutex<()>>,
+    /// While this is locked, the drive of the apps called "Far…" does not answer.
+    far: Arc<Mutex<()>>,
+    /// The same for that of the photos.
+    drive: Arc<Mutex<()>>,
 }
 
 fn file_names(files: &[PathBuf]) -> Vec<String> {
@@ -61,6 +71,8 @@ impl Mac {
             asked: Arc::default(),
             apps: Arc::default(),
             gate: Arc::default(),
+            far: Arc::default(),
+            drive: Arc::default(),
         };
         mac.has("jpg", &["Viewer", "Studio", "Albums", "Darkroom"]);
         mac
@@ -83,7 +95,8 @@ impl Mac {
         let mut config = self.fixture.window_config();
         let place = self.fixture.config.path().to_owned();
         let (apps, gate) = (Arc::clone(&self.apps), Arc::clone(&self.gate));
-        let [looked, opened, shown, chosen] = [(); 4].map(|()| Arc::clone(&self.asked));
+        let (far, drive) = (Arc::clone(&self.far), Arc::clone(&self.drive));
+        let [looked, opened, shown, chosen, asked] = [(); 5].map(|()| Arc::clone(&self.asked));
         config.other_apps = OtherApps {
             apps_for: Arc::new(move |files| {
                 looked.lock().unwrap().looked_for.push(file_names(files));
@@ -109,6 +122,16 @@ impl Mac {
             }),
             show: Arc::new(move |files| shown.lock().unwrap().shown.push(file_names(files))),
             choose: Arc::new(move |done| chosen.lock().unwrap().chosen.push(done)),
+            is_gone: Arc::new(move |file| {
+                let name = file.file_name().unwrap().to_str().unwrap().to_owned();
+                asked.lock().unwrap().asked_for.push(name.clone());
+                if name.starts_with("Far") {
+                    drop(far.lock().unwrap());
+                } else if !name.ends_with(".app") {
+                    drop(drive.lock().unwrap());
+                }
+                is_gone(file)
+            }),
         };
         config
     }
@@ -139,6 +162,15 @@ impl Mac {
         window.until("the photos to be handed over", |_| {
             self.asked.lock().unwrap().opened.len() == count
         });
+    }
+
+    /// What was shown in the Finder last.
+    #[track_caller]
+    fn take_shown(&self, window: &mut Window) -> Vec<String> {
+        window.until("the Finder", |_| {
+            !self.asked.lock().unwrap().shown.is_empty()
+        });
+        self.asked.lock().unwrap().shown.pop().unwrap()
     }
 }
 
@@ -220,6 +252,19 @@ fn click_at(window: &mut Window, pos: Pos2, button: PointerButton) {
         window.harness.step();
     }
     window.harness.run_steps(2);
+}
+
+fn double_click(window: &mut Window, at: Pos2) {
+    window.harness.hover_at(at);
+    window.harness.run_steps(2);
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            let event = half(at, PointerButton::Primary, pressed);
+            window.harness.input_mut().events.push(event);
+        }
+        window.harness.run_steps(2);
+    }
+    window.harness.run_steps(4);
 }
 
 /// Keys that would do something to a photo, in the next frame.
@@ -470,8 +515,7 @@ fn a_closed_stack_hands_over_the_photo_it_shows() {
     open_menu(&mut window, "c");
     window.harness.get_by_label("2 photos");
     window.harness.get_by_label(FINDER).click();
-    window.harness.run_steps(3);
-    assert_eq!(mac.asked.lock().unwrap().shown, [["b.jpg", "c.jpg"]]);
+    assert_eq!(mac.take_shown(&mut window), ["b.jpg", "c.jpg"]);
 }
 
 #[test]
@@ -484,8 +528,7 @@ fn it_works_in_the_loupe_in_full_screen_and_in_compare() {
         click_at(window, middle, PointerButton::Secondary);
         window.harness.get_by_label(FINDER).click();
         window.harness.run_steps(3);
-        let shown = mac.asked.lock().unwrap().shown.pop();
-        assert_eq!(shown.unwrap(), expected);
+        assert_eq!(mac.take_shown(window), expected);
     };
     select(&mut window, &["b"]);
     window.press(Key::Space);
@@ -504,7 +547,7 @@ fn it_works_in_the_loupe_in_full_screen_and_in_compare() {
     assert_eq!(window.app().mode, Mode::Compare);
     window.click(BUTTON);
     window.click(FINDER);
-    assert_eq!(mac.asked.lock().unwrap().shown.pop().unwrap(), all);
+    assert_eq!(mac.take_shown(&mut window), all);
     window.press(Key::F);
     shown(&mut window, &["d.jpg"]);
     // The way back from there, by the same menu.
@@ -529,8 +572,7 @@ fn full_screen_has_a_button_too() {
     window.harness.get_by_label(BUTTON).click();
     window.harness.run_steps(3);
     window.harness.get_by_label(FINDER).click();
-    window.harness.run_steps(3);
-    assert_eq!(mac.asked.lock().unwrap().shown, [["b.jpg"]]);
+    assert_eq!(mac.take_shown(&mut window), ["b.jpg"]);
 }
 
 #[test]
@@ -812,18 +854,384 @@ fn a_double_click_on_an_entry_reaches_no_photo() {
         window.harness.run_steps(80);
         let label = if in_list { "Studio" } else { FINDER };
         let at = window.harness.get_by_label(label).rect().center();
-        window.harness.hover_at(at);
-        window.harness.run_steps(2);
-        for _ in 0..2 {
-            for pressed in [true, false] {
-                let event = half(at, PointerButton::Primary, pressed);
-                window.harness.input_mut().events.push(event);
-            }
-            window.harness.run_steps(2);
-        }
-        window.harness.run_steps(4);
+        double_click(&mut window, at);
         assert_eq!(window.app().mode, Mode::Grid);
         assert_eq!(window.selected(), ["b", "c"], "{label}");
+    }
+}
+
+// What is said
+
+const CLOSE: &str = "Close this message";
+
+/// Opens a photo in an app that cannot, and says why.
+fn fail(mac: &Mac, window: &mut Window, (photo, app): (&str, &str), why: &str) {
+    let count = mac.opened().len();
+    open_list(window, photo);
+    window.harness.get_by_label(app).click();
+    mac.until_opened(window, count + 1);
+    let done = mac.asked.lock().unwrap().done.pop().unwrap();
+    done(Some(why.into()));
+    window.until_text(why);
+}
+
+#[test]
+fn an_error_stays_until_it_is_closed() {
+    let mac = five();
+    fs::create_dir(mac.fixture.path("other")).unwrap();
+    let mut window = mac.window(5);
+    fail(&mac, &mut window, ("a", "Studio"), "It is damaged.");
+    // Nor does the next one take its place.
+    fail(&mac, &mut window, ("a", "Albums"), "It is too large.");
+    select(&mut window, &["b"]);
+    window.press(Key::Num3);
+    window.press_with(CMD, Key::Z);
+    window.app().open(mac.fixture.path("other"));
+    window.harness.run_steps(5);
+    for text in ["Studio could not", "Albums could not"] {
+        assert!(has(&window, text), "{text}");
+    }
+    let first = |window: &Window| {
+        let mut buttons = window.harness.get_all_by_label(CLOSE);
+        buttons.next().unwrap().rect().center()
+    };
+    for left in ["Albums could not", ""] {
+        window.harness.run_steps(80);
+        let at = first(&window);
+        click_at(&mut window, at, PointerButton::Primary);
+        assert!(!has(&window, "Studio could not"));
+        assert_eq!(has(&window, "Albums could not"), !left.is_empty());
+    }
+}
+
+#[test]
+fn the_click_that_closes_an_error_reaches_no_photo() {
+    let mac = five();
+    let mut window = mac.window(5);
+    let slowly = |options: &mut Options| options.input_options.max_double_click_delay = 1.0;
+    window.harness.ctx.options_mut(slowly);
+    for full_screen in [false, true] {
+        fail(&mac, &mut window, ("a", "Studio"), "It is damaged.");
+        select(&mut window, &["b"]);
+        if full_screen {
+            window.press(Key::F);
+            assert!(has(&window, "It is damaged."));
+        }
+        window.harness.run_steps(80);
+        let at = window.harness.get_by_label(CLOSE).rect().center();
+        double_click(&mut window, at);
+        assert!(!has(&window, "It is damaged."));
+        assert_eq!(window.app().is_full_screen(), full_screen);
+        assert_eq!(window.selected(), ["b"]);
+        if full_screen {
+            // What a click on so small a photo leads to.
+            assert!(!has(&window, "Already shown"));
+        }
+    }
+}
+
+#[test]
+fn it_is_said_how_many_photos_were_left_out() {
+    let mac = five();
+    let mut window = mac.window(5);
+    select(&mut window, &["a", "b", "c", "d"]);
+    open_list(&mut window, "a");
+    fs::remove_file(mac.fixture.path("b.jpg")).unwrap();
+    window.harness.get_by_label("Studio").click();
+    mac.until_opened(&mut window, 1);
+    window.until_text("1 photo was left out because it is no longer there.");
+    window.click(CLOSE);
+    let mut window = mac.window(4);
+    select(&mut window, &["a", "c", "d", "e"]);
+    open_menu(&mut window, "a");
+    for name in ["c.jpg", "d.jpg"] {
+        fs::remove_file(mac.fixture.path(name)).unwrap();
+    }
+    window.harness.get_by_label(FINDER).click();
+    assert_eq!(mac.take_shown(&mut window), ["a.jpg", "e.jpg"]);
+    window.until_text("2 photos were left out because they are no longer there.");
+    // Of these, none is left.
+    let mut window = mac.window(2);
+    open_menu(&mut window, "e");
+    fs::remove_file(mac.fixture.path("e.jpg")).unwrap();
+    window.harness.get_by_label(FINDER).click();
+    window.until_text("The photo is no longer there.");
+    assert!(mac.asked.lock().unwrap().shown.is_empty());
+}
+
+#[test]
+fn an_app_on_a_drive_that_does_not_answer_holds_nothing_up() {
+    let mac = five();
+    let mut config = mac.config();
+    config.settings.recent_apps = vec![mac.app("Far"), mac.app("Studio")];
+    let mut window = mac.fixture.window_with(config);
+    window.until("the photos", |app| app.library.progress() == (5, 5));
+    let far = Arc::clone(&mac.far);
+    let _silent = far.lock().unwrap();
+    for _ in 0..3 {
+        open_list(&mut window, "a");
+        for name in ["Viewer (default)", "Far", "Studio", "Albums"] {
+            window.harness.get_by_label(name);
+        }
+        window.press(Key::Escape);
+    }
+    // It is not asked again while it has not answered.
+    let asked = mac.asked.lock().unwrap().asked_for.clone();
+    assert_eq!(asked.iter().filter(|name| *name == "Far.app").count(), 1);
+}
+
+#[test]
+fn full_screen_from_compare_names_no_key_that_is_for_the_others() {
+    let mac = five();
+    let mut window = mac.window(5);
+    let middle = Pos2::new(560.0, 450.0);
+    select(&mut window, &["b"]);
+    window.press(Key::F);
+    window.harness.run_steps(30);
+    click_at(&mut window, middle, PointerButton::Secondary);
+    window.harness.get_by_label("Copy name Shift+Cmd+C");
+    window.harness.get_by_label("Rename… Shift+Cmd+R");
+    window.press(Key::Escape);
+    window.press(Key::Escape);
+    select(&mut window, &["b", "c", "d"]);
+    window.press(Key::C);
+    window.harness.run_steps(30);
+    click_at(&mut window, middle, PointerButton::Secondary);
+    window.harness.get_by_label("Copy 3 names Shift+Cmd+C");
+    window.harness.get_by_label("Rename 3 photos… Shift+Cmd+R");
+    window.press(Key::Escape);
+    window.press(Key::F);
+    window.harness.run_steps(30);
+    click_at(&mut window, middle, PointerButton::Secondary);
+    window.harness.get_by_label("1 photo");
+    window.harness.get_by_label("Copy name");
+    window.harness.get_by_label("Rename…");
+    assert!(!has(&window, "Shift+Cmd"));
+}
+
+#[test]
+fn no_key_counts_in_the_frame_in_which_the_question_comes() {
+    let names: Vec<_> = (10..35).map(|number| format!("p{number}.jpg")).collect();
+    let fixture = Fixture::with(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let mac = Mac::new(fixture);
+    let mut window = mac.window(25);
+    window.press_with(CMD, Key::A);
+    open_list(&mut window, "p10");
+    window.harness.get_by_label(OTHER).click();
+    window.harness.run_steps(5);
+    let focus = window.app().selection.focused();
+    let chosen = mac.asked.lock().unwrap().chosen.pop().unwrap();
+    chosen(Some(mac.app("Elsewhere")));
+    press_all(&mut window);
+    for event in [Event::Text("?".into()), escape()] {
+        window.harness.input_mut().events.push(event);
+    }
+    window.harness.step();
+    window.harness.run_steps(3);
+    window.harness.get_by_label("Open 25 photos in Elsewhere?");
+    assert_nothing_marked(&mut window);
+    assert_eq!(window.app().selection.focused(), focus);
+    assert!(!has(&window, "Move between photos"));
+    window.press(Key::Escape);
+    // Nor if it comes from the menu, with the key in the frame of the click.
+    open_list(&mut window, "p10");
+    let at = window.harness.get_by_label("Studio").rect().center();
+    window.harness.hover_at(at);
+    window.harness.run_steps(2);
+    for pressed in [true, false] {
+        let event = half(at, PointerButton::Primary, pressed);
+        window.harness.input_mut().events.push(event);
+    }
+    window.harness.input_mut().events.push(escape());
+    window.harness.step();
+    window.harness.run_steps(3);
+    window.harness.get_by_label("Open 25 photos in Studio?");
+}
+
+fn escape() -> Event {
+    Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: NONE,
+    }
+}
+
+// Quitting
+
+/// Draws a frame in which the window is asked to close.
+fn ask_to_close(window: &mut Window) {
+    let viewports = &mut window.harness.input_mut().viewports;
+    let root = viewports.get_mut(&ViewportId::ROOT).unwrap();
+    root.events.push(ViewportEvent::Close);
+    window.harness.step();
+    let viewports = &mut window.harness.input_mut().viewports;
+    viewports.get_mut(&ViewportId::ROOT).unwrap().events.clear();
+}
+
+fn sent(window: &Window, command: &ViewportCommand) -> bool {
+    let output = &window.harness.output().viewport_output[&ViewportId::ROOT];
+    output.commands.contains(command)
+}
+
+/// Draws frames for a while, in which the window must stay.
+#[track_caller]
+fn assert_stays(window: &mut Window) {
+    for _ in 0..10 {
+        window.harness.step();
+        assert!(!sent(window, &ViewportCommand::Close));
+        assert!(window.app().quit.is_open());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `a` has just been rated, which is saved once the gate is open, and is to be
+/// opened in an app.
+fn with_waiting(mac: &Mac, slow: &Gate) -> Window {
+    let mut config = mac.config();
+    config.library.decoder = slow.decoder();
+    let mut window = mac.fixture.window_with(config);
+    window.until("the list", |app| app.selection.visible().len() == 5);
+    window.press(Key::ArrowRight);
+    window.press(Key::Num4);
+    open_list(&mut window, "a");
+    window.harness.get_by_label("Studio").click();
+    window.harness.run_steps(2);
+    assert_eq!(mac.opened(), []);
+    window
+}
+
+#[test]
+fn photos_that_wait_for_their_ratings_are_handed_over_before_the_end() {
+    let (mac, slow) = (five(), Gate::new());
+    let mut window = with_waiting(&mac, &slow);
+    let drive = Arc::clone(&mac.drive);
+    let silent = drive.lock().unwrap();
+    ask_to_close(&mut window);
+    assert!(sent(&window, &ViewportCommand::CancelClose));
+    slow.open();
+    window.until("the save", |app| app.library.pending_saves() == 0);
+    // Saved, but macOS was not asked yet.
+    assert_stays(&mut window);
+    assert!(has(&window, "Opening photos"));
+    assert_eq!(mac.opened(), []);
+    drop(silent);
+    mac.until_opened(&mut window, 1);
+    // Nor has it taken them yet.
+    assert_stays(&mut window);
+    let done = mac.asked.lock().unwrap().done.pop().unwrap();
+    done(None);
+    window.until("the end", |app| app.quit == Quit::Now);
+    assert!(sent(&window, &ViewportCommand::Close));
+    let asked = mac.asked.lock().unwrap();
+    assert_eq!(asked.opened[0].2, [Some(Rating::Stars(4))]);
+}
+
+#[test]
+fn an_app_that_never_answers_does_not_keep_the_window() {
+    let mac = five();
+    let mut window = mac.window(5);
+    open_list(&mut window, "a");
+    window.harness.get_by_label("Studio").click();
+    window.harness.run_steps(2);
+    ask_to_close(&mut window);
+    assert!(sent(&window, &ViewportCommand::CancelClose));
+    mac.until_opened(&mut window, 1);
+    let start = Instant::now();
+    window.until("the end", |app| app.quit == Quit::Now);
+    assert!(start.elapsed() < Duration::from_secs(4));
+    assert!(sent(&window, &ViewportCommand::Close));
+}
+
+#[test]
+fn ratings_that_take_too_long_end_the_waiting_when_the_app_quits() {
+    let (mac, slow) = (five(), Gate::new());
+    let mut window = with_waiting(&mac, &slow);
+    ask_to_close(&mut window);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(2500) {
+        window.harness.step();
+        assert!(!has(&window, "The other app may not"));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(mac.opened(), []);
+    // If the user stays after all, they are not forgotten.
+    window.harness.get_by_label("Do not quit").click();
+    mac.until_opened(&mut window, 1);
+    window.until_text("still being saved");
+    slow.open();
+}
+
+#[test]
+fn a_frame_comes_when_the_waiting_for_an_answer_is_over() {
+    let mac = five();
+    let mut window = mac.window(5);
+    open_list(&mut window, "a");
+    window.harness.get_by_label("Studio").click();
+    mac.until_opened(&mut window, 1);
+    window.harness.run_steps(20);
+    // Otherwise, a logout much later would be called off.
+    let output = &window.harness.output().viewport_output[&ViewportId::ROOT];
+    let delay = output.repaint_delay;
+    assert!(delay <= Duration::from_secs(2), "{delay:?}");
+}
+
+#[test]
+fn quitting_can_be_called_off_while_photos_are_handed_over() {
+    let mac = five();
+    let mut window = mac.window(5);
+    let drive = Arc::clone(&mac.drive);
+    let silent = drive.lock().unwrap();
+    open_list(&mut window, "a");
+    window.harness.get_by_label("Studio").click();
+    window.harness.run_steps(2);
+    ask_to_close(&mut window);
+    window.harness.run_steps(3);
+    window.click("Do not quit");
+    assert_eq!(window.app().quit, Quit::No);
+    drop(silent);
+    mac.until_opened(&mut window, 1);
+    window.harness.run_steps(10);
+    assert_eq!(window.app().quit, Quit::No);
+}
+
+/// `cargo test --release -p culler-app --test open_in time -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement"]
+fn time_of_a_frame_with_6000_photos_selected() {
+    let fixture = Fixture::new();
+    let photo = jpeg(&RgbImage::from_pixel(6, 4, Rgb(RED)), None);
+    for number in 0..6000 {
+        fixture.write(&format!("{number:05}.jpg"), &photo);
+    }
+    let mut config = fixture.window_config();
+    config.settings.thumbnail_size = *culler_app::settings::THUMBNAIL_SIZES.start();
+    let mut window = Window::new(config, vec2(1440.0, 900.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    let start = Instant::now();
+    while window.app().library.progress() != (6000, 6000) {
+        window.harness.step();
+        assert!(start.elapsed() < Duration::from_secs(120));
+    }
+    for what in ["none", "all"] {
+        if what == "all" {
+            window.press_with(CMD, Key::A);
+        }
+        window.harness.run_steps(60);
+        let cells = window.harness.get_all_by_role(Role::ListBoxOption).count();
+        let mut times: Vec<_> = (0..200)
+            .map(|_| {
+                let start = Instant::now();
+                window.harness.step();
+                start.elapsed()
+            })
+            .collect();
+        times.sort();
+        println!(
+            "{what} selected, {cells} cells: {:?}, at most {:?}",
+            times[100], times[199]
+        );
     }
 }
 
@@ -895,6 +1303,25 @@ fn frames() {
         window.harness.get_by_label("Browser").click();
         save(&mut window, "question");
         window.press(Key::Escape);
+        select(&mut window, &["IMG_2100"]);
+        let long = "The file is in a format that this version of the app does not know, \
+                    or it was changed while it was being read.";
+        fail(&mac, &mut window, ("IMG_2100", "Studio"), "It is damaged.");
+        fail(&mac, &mut window, ("IMG_2100", "Browser"), long);
+        save(&mut window, "problems");
+        window.press(Key::F);
+        save(&mut window, "problems-full-screen");
+        window.press(Key::Escape);
+        while window.harness.query_all_by_label(CLOSE).count() > 0 {
+            let at = window
+                .harness
+                .get_all_by_label(CLOSE)
+                .next()
+                .unwrap()
+                .rect();
+            window.harness.run_steps(80);
+            click_at(&mut window, at.center(), PointerButton::Primary);
+        }
         select(&mut window, &["IMG_2101"]);
         window.press(Key::Space);
         window.click(BUTTON);

@@ -93,7 +93,7 @@ fn photo(ui: &mut Ui, app: &mut CullerApp) {
         let name = format!("Photo {name}{}", inspect::suffix(app, id));
         response.widget_info(|| WidgetInfo::labeled(Role::Image, true, &name));
     }
-    photo_menu::on_right_click(&response, app, vec![id]);
+    photo_menu::on_right_click(&response, app, |_| vec![id]);
     let near = neighbours(app, id);
     app.library.set_priority(Some(id), &[], &near);
     for &neighbour in &near {

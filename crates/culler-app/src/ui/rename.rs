@@ -11,8 +11,8 @@ use eframe::egui::{
     TextStyle, TextWrapMode, Ui, WidgetInfo, WidgetText, pos2, vec2,
 };
 
-use super::marks;
 use super::status::{count, plural};
+use super::{marks, photo_menu};
 use crate::app::{About, CullerApp, Names, RenameWindow};
 use crate::theme;
 use crate::tree::name;
@@ -48,7 +48,7 @@ pub fn entry(ui: &mut Ui, app: &mut CullerApp, photos: &[PhotoId]) {
         many => format!("Rename {} photos…", count(many)),
     };
     if ui
-        .add(Button::new(text).shortcut_text("Shift+Cmd+R"))
+        .add(photo_menu::with_keys(Button::new(text), "Shift+Cmd+R", app))
         .clicked()
     {
         app.open_rename(photos.to_vec());

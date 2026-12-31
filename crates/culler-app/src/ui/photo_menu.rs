@@ -18,10 +18,15 @@ use crate::theme;
 const ROWS: f32 = 10.0;
 const LIST_WIDTH: f32 = 230.0;
 
-/// Opens the menu on a right click on a photo.
-pub fn on_right_click(response: &Response, app: &mut CullerApp, photos: Vec<PhotoId>) {
+/// Opens the menu on a right click on a photo. `photos` tells which ones it is
+/// about. That can take long, and this is called for each photo in each frame.
+pub fn on_right_click(
+    response: &Response,
+    app: &mut CullerApp,
+    photos: impl FnOnce(&CullerApp) -> Vec<PhotoId>,
+) {
     if response.secondary_clicked() {
-        app.begin_photo_menu(photos);
+        app.begin_photo_menu(photos(app));
     }
     show(Popup::context_menu(response), app);
 }
@@ -136,6 +141,15 @@ fn entry(ui: &mut Ui, app: &App, note: &str) -> Response {
     ui.add(Button::new(text).wrap_mode(TextWrapMode::Truncate))
 }
 
+/// `button` with the keys that do the same, unless they do it to other photos: in
+/// full screen from the compare view, the menu is only about the photo shown.
+pub fn with_keys<'a>(button: Button<'a>, keys: &'a str, app: &CullerApp) -> Button<'a> {
+    match app.is_comparing() && app.is_full_screen() {
+        true => button,
+        false => button.shortcut_text(keys),
+    }
+}
+
 fn names(ui: &mut Ui, app: &mut CullerApp, photos: &[PhotoId]) {
     let names = match photos.len() {
         1 => "Copy name".to_owned(),
@@ -149,7 +163,7 @@ fn names(ui: &mut Ui, app: &mut CullerApp, photos: &[PhotoId]) {
         let is_usual = app.settings.copies_extensions == with_extensions;
         let mut button = Button::new(text);
         if is_usual {
-            button = button.shortcut_text("Shift+Cmd+C");
+            button = with_keys(button, "Shift+Cmd+C", app);
         }
         if ui.add(button).clicked() {
             // For the next time with the keys.
@@ -165,9 +179,10 @@ pub fn question(ui: &Ui, app: &mut CullerApp) {
     if app.quit.is_open() {
         return;
     }
-    let Some(question) = app.open_in.question.take() else {
+    let Some(mut question) = app.open_in.question.take() else {
         return;
     };
+    let was_seen = std::mem::replace(&mut question.is_seen, true);
     let frame = Frame::popup(ui.style()).inner_margin(18);
     let modal = Modal::new(Id::unique("open many photos")).frame(frame);
     let answer = modal.show(ui.ctx(), |ui| {
@@ -188,7 +203,7 @@ pub fn question(ui: &Ui, app: &mut CullerApp) {
     if answer.inner.is_some() {
         app.note_closed(ui.ctx());
     }
-    let is_escape = ui.input(|input| input.key_pressed(Key::Escape));
+    let is_escape = was_seen && ui.input(|input| input.key_pressed(Key::Escape));
     match answer.inner.or(is_escape.then_some(false)) {
         None => app.open_in.question = Some(question),
         Some(true) => app.open_many(question),

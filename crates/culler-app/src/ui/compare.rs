@@ -96,9 +96,9 @@ fn show_panes(ui: &mut Ui, app: &mut CullerApp, area: Rect, panes: &mut [Pane]) 
         .collect();
 
     // The menu is about all of them, whichever was clicked.
-    let all: Vec<_> = panes.iter().map(|pane| pane.id).collect();
     for shown in &shown {
-        photo_menu::on_right_click(&shown.response, app, all.clone());
+        let all = |_: &CullerApp| panes.iter().map(|pane| pane.id).collect();
+        photo_menu::on_right_click(&shown.response, app, all);
     }
     for (pane, shown) in panes.iter().zip(&shown) {
         let is_clicked = shown.response.clicked() && !app.is_dismissing;

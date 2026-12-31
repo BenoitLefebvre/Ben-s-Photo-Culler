@@ -830,7 +830,7 @@ impl CullerApp {
     }
 
     fn update_quit(&mut self, ctx: &egui::Context) {
-        let pending = self.library.pending_saves();
+        let pending = self.library.pending_saves() + self.open_in.on_their_way();
         let errors = self.library.errors().len();
         let now = Instant::now();
         if ctx.input(|input| input.viewport().close_requested()) && self.quit != Quit::Now {
@@ -853,7 +853,7 @@ impl CullerApp {
     }
 
     fn note_unsaved(&self) {
-        let is_unsaved = self.library.pending_saves() > 0;
+        let is_unsaved = self.library.pending_saves() > 0 || self.open_in.on_their_way() > 0;
         self.is_unsaved.store(is_unsaved, Ordering::SeqCst);
     }
 
@@ -879,6 +879,7 @@ impl eframe::App for CullerApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         platform::tag_display_p3(frame);
+        self.drop_keys_before_question(ui.ctx());
         self.update_shortcuts(ui.ctx());
         self.notice_click(ui.ctx());
         self.settle(ui.ctx());

@@ -4,21 +4,23 @@
 //! Everything that asks the system or a drive is on a thread of its own, since
 //! either may take long. That includes looking whether a file is still there.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use culler_core::PhotoId;
 use eframe::egui;
 
+use super::shortcuts::is_typing;
 use super::{CullerApp, Mode, Said};
 use crate::library::Library;
 use crate::platform;
 pub use crate::platform::App;
+use crate::quit::Quit;
 use crate::tree::{Chosen, Wake, name};
 use crate::ui::status::plural;
 
@@ -29,6 +31,14 @@ const RECENT: usize = 5;
 /// How long ratings may take to get to the drive before the photos are handed
 /// over all the same.
 const PATIENCE: Duration = Duration::from_secs(2);
+/// How long the app does not quit for photos on their way: until macOS is asked,
+/// which only a drive can hold up, and then until it answers, which it may never
+/// do.
+const LIMITS: (Duration, Duration) = (Duration::from_secs(10), Duration::from_secs(2));
+/// How long the list of apps waits to know which of those used last are gone.
+const CHECK_TIME: Duration = Duration::from_millis(300);
+/// How many problems are shown at most. The oldest goes first.
+const PROBLEMS: usize = 5;
 
 /// Gets what went wrong, if anything did, on any thread. It may never be called.
 pub type Done = Box<dyn Fn(Option<String>) + Send>;
@@ -36,6 +46,7 @@ pub type Done = Box<dyn Fn(Option<String>) + Send>;
 type FindApps = dyn Fn(&[PathBuf]) -> Vec<App> + Send + Sync;
 type OpenFiles = dyn Fn(&Path, &[PathBuf], Done) + Send + Sync;
 type ShowFiles = dyn Fn(&[PathBuf]) + Send + Sync;
+type AskFile = dyn Fn(&Path) -> bool + Send + Sync;
 
 /// What the system does with other apps. Tests have their own.
 #[derive(Clone)]
@@ -43,12 +54,15 @@ pub struct OtherApps {
     /// The apps that open all of the files, the default one of the first file
     /// first. May take long.
     pub apps_for: Arc<FindApps>,
-    /// Opens the files in the app, as one request.
+    /// Opens the files in the app, as one request. Returns once the system was
+    /// asked, which can take long.
     pub open: Arc<OpenFiles>,
     /// Shows the files in the Finder. Returns at once.
     pub show: Arc<ShowFiles>,
     /// Lets the user choose an app. Returns at once.
     pub choose: Arc<dyn Fn(Chosen) + Send + Sync>,
+    /// Whether a file or app is no longer there. Takes long if its drive does.
+    pub is_gone: Arc<AskFile>,
 }
 
 pub fn system() -> OtherApps {
@@ -57,6 +71,7 @@ pub fn system() -> OtherApps {
         open: Arc::new(platform::open_in),
         show: Arc::new(platform::show_in_finder),
         choose: Arc::new(platform::choose_app),
+        is_gone: Arc::new(is_gone),
     }
 }
 
@@ -66,12 +81,22 @@ type Kind = String;
 /// What other threads have found out.
 enum News {
     Apps(Kind, Vec<App>),
-    /// This app is no longer there.
-    Gone(PathBuf),
+    /// Whether this app is no longer there.
+    Checked {
+        app: PathBuf,
+        is_gone: bool,
+    },
     /// The user has chosen an app for these files.
     Chosen(PathBuf, Vec<PathBuf>),
     Problem(String),
+    /// The system was asked to open these photos.
+    Asked(Flight),
+    /// It has answered, or there was nothing to ask.
+    Answered(Flight),
 }
+
+/// Photos that are being handed over, told apart by a number.
+type Flight = usize;
 
 /// Files on their way to an app.
 struct HandOver {
@@ -84,6 +109,8 @@ struct HandOver {
 pub(crate) struct Question {
     app: PathBuf,
     files: Vec<PathBuf>,
+    /// It was drawn, so the keys pressed since then can be meant for it.
+    pub is_seen: bool,
 }
 
 impl Question {
@@ -121,6 +148,14 @@ pub(crate) struct OpenIn {
     pub menu: PhotoMenu,
     waiting: Vec<HandOver>,
     pub question: Option<Question>,
+    /// What went wrong, until the user has closed it: it often comes while the
+    /// other app is in front.
+    pub problems: Vec<String>,
+    /// When the app no longer waits for each of these to quit.
+    flights: HashMap<Flight, Instant>,
+    last_flight: Flight,
+    /// Apps of which it is not known yet whether they are gone.
+    checking: HashSet<PathBuf>,
     sender: Sender<News>,
     news: Receiver<News>,
     wake: Wake,
@@ -136,6 +171,10 @@ impl OpenIn {
             menu: PhotoMenu::default(),
             waiting: Vec::new(),
             question: None,
+            problems: Vec::new(),
+            flights: HashMap::new(),
+            last_flight: 0,
+            checking: HashSet::new(),
             sender,
             news,
             wake,
@@ -153,16 +192,37 @@ impl OpenIn {
 
     /// Finds out which apps open these kinds of files, and which of those used last
     /// are gone. Also if that is known: apps come and go.
-    fn look_for_apps(&self, samples: BTreeMap<Kind, PathBuf>, recent: Vec<PathBuf>) {
+    fn look_for_apps(&mut self, samples: BTreeMap<Kind, PathBuf>, recent: &[PathBuf]) {
+        let start = Instant::now();
+        let (checked, checks) = bounded::<()>(RECENT);
+        for app in recent {
+            // Each on its own, and only once: its drive may never answer.
+            if self.checking.insert(app.clone()) {
+                let checked = checked.clone();
+                self.check(app.clone(), move || drop(checked));
+            }
+        }
+        drop(checked);
         let (apps_for, tell) = (Arc::clone(&self.system.apps_for), self.teller());
         thread::spawn(move || {
-            for app in recent.into_iter().filter(|app| is_gone(app)) {
-                tell(News::Gone(app));
-            }
-            for (kind, sample) in samples {
-                let apps = apps_for(std::slice::from_ref(&sample));
+            let samples = samples.into_iter();
+            let lists = samples.map(|(kind, sample)| (kind, apps_for(&[sample])));
+            let lists: Vec<_> = lists.collect();
+            // Nothing is ever sent. This ends when the last check does.
+            let _ = checks.recv_deadline(start + CHECK_TIME);
+            for (kind, apps) in lists {
                 tell(News::Apps(kind, apps));
             }
+        });
+    }
+
+    /// Finds out whether an app is gone. Does `then` after it has told that.
+    fn check(&self, app: PathBuf, then: impl FnOnce() + Send + 'static) {
+        let (is_gone, tell) = (Arc::clone(&self.system.is_gone), self.teller());
+        thread::spawn(move || {
+            let is_gone = is_gone(&app);
+            tell(News::Checked { app, is_gone });
+            then();
         });
     }
 
@@ -196,8 +256,8 @@ impl OpenIn {
 
     /// Hands the files over once their ratings are on disk, so that the other app
     /// reads those too. Returns how long to wait for the next look, and whether
-    /// some went before their ratings.
-    fn hand_over(&mut self, library: &Library) -> (Option<Duration>, bool) {
+    /// some went before their ratings. While the app quits, none do.
+    fn hand_over(&mut self, library: &Library, is_quitting: bool) -> (Option<Duration>, bool) {
         let mut next: Option<Duration> = None;
         let mut is_late = false;
         for order in std::mem::take(&mut self.waiting) {
@@ -208,6 +268,7 @@ impl OpenIn {
                     next = Some(next.map_or(left, |next| next.min(left)));
                     self.waiting.push(order);
                 }
+                None if is_saving && is_quitting => self.waiting.push(order),
                 None => {
                     is_late |= is_saving;
                     self.open(order);
@@ -217,39 +278,92 @@ impl OpenIn {
         (next, is_late)
     }
 
-    fn open(&self, order: HandOver) {
-        let (open, tell) = (Arc::clone(&self.system.open), self.teller());
+    fn open(&mut self, order: HandOver) {
+        self.last_flight += 1;
+        let flight = self.last_flight;
+        self.flights.insert(flight, Instant::now() + LIMITS.0);
+        let (open, is_gone) = (
+            Arc::clone(&self.system.open),
+            Arc::clone(&self.system.is_gone),
+        );
+        let tell = self.teller();
         thread::spawn(move || {
             let HandOver { app, files, .. } = order;
-            let count = files.len();
-            let files: Vec<_> = files.into_iter().filter(|file| !is_gone(file)).collect();
-            if files.is_empty() {
-                let text = match count {
-                    1 => "The photo is no longer there.",
-                    _ => "The photos are no longer there.",
-                };
-                return tell(News::Problem(text.into()));
-            }
+            let Some(files) = remaining(files, &*is_gone, &tell) else {
+                return tell(News::Answered(flight));
+            };
             let what = if files.len() == 1 { "photo" } else { "photos" };
             let what = format!("{} could not open the {what}.", app_name(&app));
             let opened = app.clone();
-            // Nothing may wait for this: macOS does not always answer.
+            let tell_later = tell.clone();
+            // Nothing may wait long for this: macOS does not always answer.
             let done = move |problem: Option<String>| {
-                let Some(problem) = problem else {
-                    return;
-                };
-                if is_gone(&app) {
-                    tell(News::Gone(app.clone()));
+                if let Some(problem) = problem {
+                    tell_later(News::Problem(format!("{what} {problem}")));
+                    tell_later(News::Answered(flight));
+                    let is_gone = is_gone(&app);
+                    let app = app.clone();
+                    tell_later(News::Checked { app, is_gone });
+                } else {
+                    tell_later(News::Answered(flight));
                 }
-                tell(News::Problem(format!("{what} {problem}")));
             };
             open(&opened, &files, Box::new(done));
+            tell(News::Asked(flight));
         });
+    }
+
+    fn show(&self, files: Vec<PathBuf>) {
+        let (show, is_gone) = (
+            Arc::clone(&self.system.show),
+            Arc::clone(&self.system.is_gone),
+        );
+        let tell = self.teller();
+        thread::spawn(move || {
+            if let Some(files) = remaining(files, &*is_gone, &tell) {
+                show(&files);
+            }
+        });
+    }
+
+    fn add_problem(&mut self, text: String) {
+        self.problems.retain(|other| *other != text);
+        self.problems.push(text);
+        let too_many = self.problems.len().saturating_sub(PROBLEMS);
+        self.problems.drain(..too_many);
+    }
+
+    /// How many requests the app must not quit before.
+    pub fn on_their_way(&self) -> usize {
+        self.waiting.len() + self.flights.len()
     }
 }
 
+/// Those of `files` that are still there. `None` if there are none. Says how many
+/// are not.
+fn remaining(files: Vec<PathBuf>, is_gone: &AskFile, tell: impl Fn(News)) -> Option<Vec<PathBuf>> {
+    let count = files.len();
+    let files: Vec<_> = files.into_iter().filter(|file| !is_gone(file)).collect();
+    let text = match (files.is_empty(), count - files.len()) {
+        (_, 0) => None,
+        (true, 1) => Some("The photo is no longer there.".to_owned()),
+        (true, _) => Some("The photos are no longer there.".to_owned()),
+        (false, 1) => Some("1 photo was left out because it is no longer there.".to_owned()),
+        (false, _) => {
+            let gone = plural(count - files.len(), "photo");
+            Some(format!(
+                "{gone} were left out because they are no longer there."
+            ))
+        }
+    };
+    if let Some(text) = text {
+        tell(News::Problem(text));
+    }
+    (!files.is_empty()).then_some(files)
+}
+
 /// Reads the disk. A drive that does not answer does not make a file gone.
-fn is_gone(file: &Path) -> bool {
+pub fn is_gone(file: &Path) -> bool {
     let answer = file.symlink_metadata();
     answer.is_err_and(|error| error.kind() == ErrorKind::NotFound)
 }
@@ -283,8 +397,8 @@ impl CullerApp {
         for file in self.files_in_menu() {
             samples.entry(kind(&file)).or_insert(file);
         }
-        let recent = self.settings.recent_apps.clone();
-        self.open_in.look_for_apps(samples, recent);
+        self.open_in
+            .look_for_apps(samples, &self.settings.recent_apps);
         self.update_photo_menu();
         self.open_in.menu.has_waited = self.open_in.menu.apps.is_none();
     }
@@ -314,7 +428,7 @@ impl CullerApp {
     }
 
     pub(crate) fn show_in_finder(&self) {
-        (self.open_in.system.show)(&self.files_in_menu());
+        self.open_in.show(self.files_in_menu());
     }
 
     /// Lets the user choose the app to open the photos of the menu in.
@@ -334,7 +448,11 @@ impl CullerApp {
 
     fn open_files_in(&mut self, app: PathBuf, files: Vec<PathBuf>) {
         if files.len() > MANY {
-            self.open_in.question = Some(Question { app, files });
+            self.open_in.question = Some(Question {
+                app,
+                files,
+                is_seen: false,
+            });
         } else if !files.is_empty() {
             self.order(app, files);
         }
@@ -368,18 +486,45 @@ impl CullerApp {
                         *known = apps;
                     }
                 }
-                News::Gone(app) => self.settings.recent_apps.retain(|other| *other != app),
+                News::Checked { app, is_gone } => {
+                    self.open_in.checking.remove(&app);
+                    if is_gone {
+                        self.settings.recent_apps.retain(|other| *other != app);
+                    }
+                }
                 News::Chosen(app, files) => self.open_files_in(app, files),
-                News::Problem(text) => self.library.notify(text),
+                News::Problem(text) => self.open_in.add_problem(text),
+                News::Asked(flight) => {
+                    // Unless it has answered already.
+                    if let Some(until) = self.open_in.flights.get_mut(&flight) {
+                        *until = Instant::now() + LIMITS.1;
+                    }
+                }
+                News::Answered(flight) => drop(self.open_in.flights.remove(&flight)),
             }
         }
-        let (next, is_late) = self.open_in.hand_over(&self.library);
+        let is_quitting = self.quit != Quit::No;
+        let (next, is_late) = self.open_in.hand_over(&self.library, is_quitting);
         if is_late {
             let text = "The last ratings are still being saved. The other app may not show them.";
             self.say(Said::Text(text.into()));
         }
-        if let Some(next) = next {
+        // The window has to say that it can close.
+        let now = Instant::now();
+        self.open_in.flights.retain(|_, until| *until > now);
+        let ends = self.open_in.flights.values().map(|until| *until - now);
+        if let Some(next) = ends.chain(next).min() {
             ctx.request_repaint_after(next);
+        }
+    }
+
+    /// To be called in each frame before anything reads the keys. When a question
+    /// comes by itself, those pressed until it is there are for nobody: whoever
+    /// pressed them did not know of it.
+    pub(super) fn drop_keys_before_question(&self, ctx: &egui::Context) {
+        let question = self.open_in.question.as_ref();
+        if question.is_some_and(|question| !question.is_seen) && !self.quit.is_open() {
+            ctx.input_mut(|input| input.events.retain(|event| !is_typing(event)));
         }
     }
 }

@@ -431,7 +431,7 @@ fn show_cell(
     } else if response.clicked() {
         *action = Some(Action::Select(id, ui.input(|input| input.modifiers)));
     }
-    photo_menu::on_right_click(&response, app, app.targets_of_click(id));
+    photo_menu::on_right_click(&response, app, |app| app.targets_of_click(id));
 }
 
 /// A selected cell is lighter and has a thin line around it. The focused one

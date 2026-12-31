@@ -62,43 +62,39 @@ fn apps_for_one(file: &Path) -> Vec<PathBuf> {
     apps
 }
 
-/// Opens all of `files` in `app`, as one request. Returns at once. `done` gets
-/// what went wrong, if anything did, on any thread.
+/// Opens all of `files` in `app`, as one request. Returns once macOS was asked.
+/// `done` gets what went wrong, if anything did, on any thread. Not for the
+/// window's thread, as this reads the disk.
 pub fn open_in(app: &Path, files: &[PathBuf], done: Box<dyn Fn(Option<String>) + Send>) {
-    let (app, files) = (app.to_owned(), files.to_vec());
-    thread::spawn(move || {
-        // Otherwise, macOS could open some of them, or show a message itself.
-        if let Some(problem) = std::iter::once(&app)
-            .chain(&files)
-            .find_map(|file| problem_of(file))
-        {
-            return done(Some(problem));
+    // Otherwise, macOS could open some of them, or show a message itself.
+    let mut all = std::iter::once(app).chain(files.iter().map(PathBuf::as_path));
+    if let Some(problem) = all.find_map(problem_of) {
+        return done(Some(problem));
+    }
+    if files.is_empty() {
+        return done(None);
+    }
+    let both = urls(&[app.to_owned()]).and_then(|app| Ok((app, urls(files)?)));
+    let (app, files) = match both {
+        Ok((app, files)) => (app.objectAtIndex(0), files),
+        Err(file) => {
+            let text = format!("macOS cannot open “{}”.", file_name(&file));
+            return done(Some(text));
         }
-        if files.is_empty() {
-            return done(None);
-        }
-        let both = urls(std::slice::from_ref(&app)).and_then(|app| Ok((app, urls(&files)?)));
-        let (app, files) = match both {
-            Ok((app, files)) => (app.objectAtIndex(0), files),
-            Err(file) => {
-                let text = format!("macOS cannot open “{}”.", file_name(&file));
-                return done(Some(text));
-            }
-        };
-        let done = RcBlock::new(move |_: *mut NSRunningApplication, error: *mut NSError| {
-            // SAFETY: the error is none, or valid until this returns.
-            let error = unsafe { error.as_ref() };
-            done(error.map(|error| error.localizedDescription().to_string()));
-        });
-        autoreleasepool(|_| {
-            NSWorkspace::sharedWorkspace()
-                .openURLs_withApplicationAtURL_configuration_completionHandler(
-                    &files,
-                    &app,
-                    &NSWorkspaceOpenConfiguration::configuration(),
-                    Some(&done),
-                );
-        });
+    };
+    let done = RcBlock::new(move |_: *mut NSRunningApplication, error: *mut NSError| {
+        // SAFETY: the error is none, or valid until this returns.
+        let error = unsafe { error.as_ref() };
+        done(error.map(|error| error.localizedDescription().to_string()));
+    });
+    autoreleasepool(|_| {
+        NSWorkspace::sharedWorkspace()
+            .openURLs_withApplicationAtURL_configuration_completionHandler(
+                &files,
+                &app,
+                &NSWorkspaceOpenConfiguration::configuration(),
+                Some(&done),
+            );
     });
 }
 
