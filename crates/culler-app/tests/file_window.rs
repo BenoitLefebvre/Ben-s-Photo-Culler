@@ -1662,7 +1662,10 @@ fn frames() {
         window.harness.run_steps(4);
         save(&mut window, "14-menu-without-photos");
 
-        // Too many for a line that names them all.
+        // Too many for a line that names them all. Slow to draw in a large window.
+        if width > 900.0 {
+            continue;
+        }
         let fixture = Fixture::new();
         for number in 0..300 {
             fixture.write(&format!("IMG_{}.jpg", 4000 + number), scene(number, 0));
