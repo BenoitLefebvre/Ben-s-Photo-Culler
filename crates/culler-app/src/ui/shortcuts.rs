@@ -153,7 +153,7 @@ pub fn show(ui: &Ui, app: &CullerApp) {
 }
 
 fn show_group(ui: &mut Ui, group: &Group) {
-    ui.add_space(7.0);
+    ui.add_space(5.0);
     let name = RichText::new(group.name).small().color(theme::WEAK_TEXT);
     ui.add(Label::new(name).selectable(false));
     for (keys, text) in group.lines {

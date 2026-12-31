@@ -489,10 +489,11 @@ impl CullerApp {
         self.rename.is_some()
     }
 
-    /// Whether the window has the names for its pattern, for tests.
+    /// Whether the window has the names for its pattern and for the last news about
+    /// the photos, for tests.
     #[doc(hidden)]
     pub fn has_names(&self) -> bool {
-        self.rename.as_ref().is_some_and(RenameWindow::is_current)
+        !self.is_stale && self.rename.as_ref().is_some_and(RenameWindow::is_current)
     }
 }
 

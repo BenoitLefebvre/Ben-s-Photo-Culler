@@ -1329,6 +1329,12 @@ fn a_rating_just_given_goes_along() {
     window.harness.key_press(Key::Num4);
     window.harness.step();
     open(&mut window);
+    // The new sidecars go along, so the names are made anew when they are there. A
+    // click in that moment is not taken.
+    window.until("the sidecars", |app| {
+        let mut photos = app.library.photos().iter();
+        app.has_names() && photos.all(|photo| photo.sidecar.exists)
+    });
     assert_eq!(rename(&mut window).len(), 4);
     let names = listing(&fixture);
     assert_eq!(names.len(), 8, "{names:?}");
