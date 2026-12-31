@@ -912,6 +912,39 @@ fn stacks_with_the_toolbar() {
 }
 
 #[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn the_search_with_stacks() {
+    for (size, scale, name) in [
+        ((900.0, 600.0), 1.0, "900-1x"),
+        ((900.0, 600.0), 2.0, "900-2x"),
+        ((1440.0, 900.0), 1.0, "1440-1x"),
+        ((1440.0, 900.0), 2.0, "1440-2x"),
+    ] {
+        let fixture = bursts();
+        let mut window = window(&fixture, size, scale);
+        window.until("the photos", all_loaded);
+        window.harness.run_ok();
+        let all: Vec<_> = window.app().library.photos().iter().collect();
+        let names = all.iter().step_by(2).take(9).map(|photo| {
+            let name = photo.primary.file_stem().unwrap();
+            name.to_string_lossy().into_owned()
+        });
+        let names: Vec<_> = names.collect();
+        window.press_with(CMD, Key::F);
+        let list = names.join(", ") + ", 9998, 9999";
+        window.harness.event(Event::Text(list));
+        window.harness.run_ok();
+        window.press(Key::Enter);
+        window.press_with(CMD | Modifiers::SHIFT, Key::C);
+        save(&mut window, &format!("80-search-and-stacks-{name}"));
+        window.press(Key::N);
+        window.press(Key::Num3);
+        window.press(Key::N);
+        save(&mut window, &format!("81-next-in-a-stack-{name}"));
+    }
+}
+
+#[test]
 #[ignore = "needs CULLER_SAMPLES and CULLER_FRAMES"]
 fn real_photos() {
     let fixture = Fixture::new();
