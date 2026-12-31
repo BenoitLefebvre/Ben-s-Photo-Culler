@@ -131,6 +131,37 @@ fn a_photo_is_not_read_before_its_sidecar() {
 }
 
 #[test]
+fn a_photo_that_changes_to_another_sidecar_is_still_to_be_read() {
+    let mut by_hand = ByHand::new(1);
+    let id = by_hand.ids()[0];
+    for result in by_hand.metadata(&Ok((Arc::default(), None))) {
+        by_hand.library.apply(result);
+    }
+    assert!(by_hand.library.is_read(id));
+    // It turns out to belong to a RAW file.
+    let of_other = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF
+        xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description
+        xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"
+        photoshop:SidecarForExtension="CR3"/></rdf:RDF></x:xmpmeta>"#;
+    fs::write(by_hand.folder.path().join("0000.xmp"), of_other).unwrap();
+    let primary = by_hand.library.photos[0].primary.clone();
+    by_hand.library.ratings.reload(&primary);
+    by_hand.library.ratings.load_more();
+    let mut was_unread = false;
+    let own = by_hand.folder.path().join("0000.jpg.xmp");
+    loop {
+        assert!(!by_hand.library.is_sidecar_unreadable(id));
+        let has_moved = by_hand.library.photos[0].sidecar.path == own;
+        if has_moved && by_hand.library.is_read(id) {
+            break;
+        }
+        was_unread |= has_moved;
+        by_hand.step();
+    }
+    assert!(was_unread);
+}
+
+#[test]
 fn one_poll_applies_only_so_much_and_asks_for_another() {
     let wakes = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&wakes);

@@ -16,14 +16,16 @@ impl Library {
                 state.read,
                 Some(Ok(()) | Err(Problem::Photo(_) | Problem::Passing(_)))
             );
-            state.is_answered && (is_tried || state.metadata.is_some())
+            // Not `is_answered`: the photo may have changed to another sidecar since.
+            let is_answered = state.is_sidecar_known || state.is_sidecar_unreadable;
+            is_answered && (is_tried || state.metadata.is_some())
         })
     }
 
     /// Whether the photo's sidecar was tried, but never could be read.
     pub fn is_sidecar_unreadable(&self, id: PhotoId) -> bool {
         let state = self.states.get(&id);
-        state.is_some_and(|state| state.is_answered && !state.is_sidecar_known)
+        state.is_some_and(|state| state.is_sidecar_unreadable)
     }
 
     /// Like `metadata`, to look at only.
