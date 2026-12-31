@@ -2,6 +2,8 @@
 
 #[path = "support/compare.rs"]
 mod compare;
+#[path = "support/detail.rs"]
+mod detail;
 #[path = "support/shots.rs"]
 mod shots;
 
@@ -148,4 +150,40 @@ fn developed_photos_are_close_to_lightroom() {
         }
     }
     assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// The scores above average fine detail away. Here it is all that counts.
+#[test]
+#[ignore = "needs CULLER_EXPORTS"]
+fn developed_photos_are_as_sharp_as_from_lightroom() {
+    let shots = shots::shots();
+    let pool = pool();
+    let mut finest = [vec![], vec![]];
+    println!("Detail of 1 to 2, 2 to 4 and 4 to 8 pixels, as a part of the export's");
+    for (shot, label) in shots.iter().zip(shots::labels(&shots)) {
+        let export = shot.export();
+        let edge = export.width.max(export.height);
+        let (quick, full_size) = shot.quick(&pool, shot.enough(&pool, edge), edge);
+        let new = shot.develop(&shot.sensor(&pool, full_size, edge), edge);
+        let show = |name, picture: &PixelBuf| {
+            let [ours, theirs] = detail::detail(picture, &export);
+            let part = |a: detail::Bands, b: detail::Bands| [0, 1, 2].map(|i| a[i] / b[i]);
+            let edges = part(ours.edges, theirs.edges);
+            let outlines = part(ours.outlines, theirs.outlines);
+            let flat = part(ours.flat, theirs.flat);
+            println!("{label} {name:<5} edges {edges:.2?} outlines {outlines:.2?} flat {flat:.2?}");
+            (edges, outlines, flat, theirs.flat)
+        };
+        let (edges, outlines, flat, export_flat) = show("new", &new);
+        show("quick", &quick);
+        finest[usize::from(shot.is_canon)].push(edges[0]);
+        assert!(outlines.iter().all(|&v| v < 1.1), "{label} has outlines");
+        // Less than half a level of lightness is not seen.
+        assert!(export_flat[0] < 0.5 || flat[0] < 1.6, "{label} has grain");
+    }
+    for camera in finest.iter().filter(|camera| !camera.is_empty()) {
+        let mean = camera.iter().sum::<f64>() / camera.len() as f64;
+        println!("mean of the finest detail at edges {mean:.2}");
+        assert!(mean > 0.8, "{mean}");
+    }
 }

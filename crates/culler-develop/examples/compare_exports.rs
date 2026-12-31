@@ -78,7 +78,7 @@ fn write_part(pool: &DecoderPool, shots: &[shots::Shot], part: &str, folder: &st
     let shot = &shots[index.expect("a photo of this label")];
     let export = shot.export();
     let edge = export.width.max(export.height);
-    let (quick, full_size) = shot.quick(pool, Want::Full, edge);
+    let (quick, full_size) = shot.quick(pool, shot.enough(pool, edge), edge);
     let new = shot.develop(&shot.sensor(pool, full_size, edge), edge);
     let start = |place: &str, size: u32| (place.parse::<f64>().unwrap() * f64::from(size)) as i64;
     let (x, y) = (start(left, export.width), start(top, export.height));

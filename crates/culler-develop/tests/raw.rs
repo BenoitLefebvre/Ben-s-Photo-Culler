@@ -1,8 +1,8 @@
 //! Developing made-up sensor data.
 
 use culler_develop::{
-    Geometry, Params, apply_geometry, corner_light, develop_raw, output_size, sensor_edge,
-    sensor_part, uses_lens_profile,
+    Geometry, Params, Sharpening, apply_geometry, corner_light, develop_raw, output_size,
+    sensor_edge, sensor_part, uses_lens_profile,
 };
 use culler_image::{PixelBuf, SENSOR_BLACK, SENSOR_RANGE, Sensor, SensorBuf};
 use culler_xmp::{Crop, Develop};
@@ -337,6 +337,35 @@ fn corners_are_brighter_by_their_place_in_the_whole_photo() {
     let quarter = develop_raw(&s, &quarter, &none, None, true).unwrap();
     assert!(close(at(&quarter, 99, 59), at(&whole, 0, 0)));
     assert!(close(at(&quarter, 0, 0), at(&whole, 99, 59)));
+}
+
+#[test]
+fn photos_are_sharpened_as_their_sidecar_asks() {
+    let s = photo(true, (200, 120), |x, _| {
+        [[0.02; 3], [0.1; 3]][usize::from(x % 40 < 20)]
+    });
+    let amount = |amount, max_edge| {
+        let p = Params {
+            sharpening: Sharpening {
+                amount,
+                ..Sharpening::default()
+            },
+            ..Params::default()
+        };
+        develop(&s, &UPRIGHT, &p, max_edge)
+    };
+    let spread = |image: &PixelBuf| {
+        let greens = || image.rgb.as_chunks::<3>().0.iter().map(|p| p[1]);
+        greens().max().unwrap() - greens().min().unwrap()
+    };
+    let changed = |edge| spread(&amount(40.0, edge)) - spread(&amount(0.0, edge));
+    assert!(changed(None) >= 5);
+    assert!(spread(&amount(80.0, None)) > spread(&amount(40.0, None)));
+    // Less is left of it in a picture half that size.
+    assert!(changed(Some(100)) < changed(None));
+    // The usual values count without a sidecar.
+    let usual = develop(&s, &UPRIGHT, &Params::default(), None);
+    assert!(usual == amount(40.0, None));
 }
 
 #[test]

@@ -107,15 +107,15 @@ fn blur(values: &[Lab], width: usize) -> Vec<Lab> {
     along(&across, height, &|x, y| y * width + x)
 }
 
-type Matrix = [[f64; 3]; 3];
+pub type Matrix = [[f64; 3]; 3];
 
 /// Linear light to XYZ, adapted from D65 to D50 with the Bradford method.
-const SRGB_TO_XYZ: Matrix = [
+pub const SRGB_TO_XYZ: Matrix = [
     [0.4360657, 0.3851515, 0.1430784],
     [0.2224932, 0.7168870, 0.0606198],
     [0.0139239, 0.0970813, 0.7140994],
 ];
-const P3_TO_XYZ: Matrix = [
+pub const P3_TO_XYZ: Matrix = [
     [0.5151464, 0.2920100, 0.1571393],
     [0.2412003, 0.6922225, 0.0665771],
     [-0.0010501, 0.0418783, 0.7842765],
@@ -123,7 +123,7 @@ const P3_TO_XYZ: Matrix = [
 /// D50.
 const WHITE: [f64; 3] = [0.9642957, 1.0, 0.8251046];
 
-fn to_lab(pixel: [u8; 3], to_xyz: &Matrix) -> Lab {
+pub fn to_lab(pixel: [u8; 3], to_xyz: &Matrix) -> Lab {
     let linear = pixel.map(|v| {
         let v = f64::from(v) / 255.0;
         if v <= 0.04045 {

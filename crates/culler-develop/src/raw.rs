@@ -5,6 +5,7 @@
 
 mod camera;
 mod noise;
+mod sharpen;
 mod tone;
 
 pub use camera::{Camera, LensLight, camera, corner_light, is_developed};
@@ -17,6 +18,7 @@ use culler_image::{MAX_SENSOR_PART, PixelBuf, Sensor};
 use culler_xmp::Develop;
 use noise::{Part, smooth_color};
 use rayon::prelude::*;
+use sharpen::{Scale, sharpen};
 use tone::{Area, PROPHOTO_TO_P3, Tone, log_brightness, times};
 
 /// Develops the sensor data of a RAW photo, cropped and turned upright.
@@ -41,10 +43,13 @@ pub fn develop_raw(
     } else {
         0.0
     };
-    Some(orient(
-        framed.develop(&color, &Tone::new(p, stops), stops, corner),
-        g.orientation,
-    ))
+    let mut image = framed.develop(&color, &Tone::new(p, stops), stops, corner);
+    let scale = Scale {
+        pixel: (framed.frame.long_edge() / f64::from(image.width.max(image.height))) as f32,
+        averaged: s.reduced,
+    };
+    sharpen(&mut image, &p.sharpening, scale);
+    Some(orient(image, g.orientation))
 }
 
 /// The white balance set by hand, on Adobe's scale. If only one half of it is

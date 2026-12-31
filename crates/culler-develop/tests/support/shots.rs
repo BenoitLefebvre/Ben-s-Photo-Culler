@@ -122,6 +122,14 @@ impl Shot {
         .expect("the camera is known")
     }
 
+    /// As much of the camera's JPEG as the crop needs to be `edge` pixels long.
+    pub fn enough(&self, pool: &DecoderPool, edge: u32) -> Want {
+        let full_size = pool.metadata(&self.raw).unwrap().dimensions;
+        Want::Preview {
+            min_edge: sensor_edge(full_size, &self.geometry(1), edge),
+        }
+    }
+
     /// The camera's JPEG with the edits, as shown first. Also gives the full
     /// size of the photo.
     pub fn quick(&self, pool: &DecoderPool, want: Want, edge: u32) -> (PixelBuf, (u32, u32)) {
