@@ -346,6 +346,33 @@ fn an_iso_value_above_16_bits_is_right_in_the_display_and_the_filter() {
 }
 
 #[test]
+fn the_labels_stand_in_one_row_at_any_width_of_the_panel() {
+    for width in [200.0, 230.0, 260.0, 400.0] {
+        let fixture = Fixture::with(&["a.jpg"]);
+        let mut config = fixture.window_config();
+        config.settings.details_width = width;
+        let mut window = fixture.window_with(config);
+        window.until("the photo", |app| app.library.progress() == (1, 1));
+        window.press(Key::ArrowRight);
+        window.harness.run_steps(4);
+        let place = |text: &str| {
+            let text = format!("{text} in the details");
+            window.harness.get_by_label(&text).rect()
+        };
+        let labels = [("Red", 6), ("Yellow", 7), ("Green", 8), ("Blue", 9)]
+            .map(|(name, key)| place(&format!("{name} label ({key})")));
+        for label in labels {
+            assert_eq!(label.top(), labels[0].top(), "{width}");
+            assert!(label.width() >= 20.0 && label.height() >= 22.0, "{width}");
+        }
+        let star = window.harness.get_all_by_label_contains("in the details");
+        let first = star.map(|node| node.rect()).next().unwrap();
+        let rows = (labels[0].bottom() - first.top()) / first.height();
+        assert!(rows < 2.5, "{width}: {rows}");
+    }
+}
+
+#[test]
 fn several_photos_have_their_number_and_total_size() {
     let fixture = Fixture::new();
     for (name, bytes) in [("a.jpg", 1_500_000), ("b.jpg", 2_000_000)] {
@@ -762,7 +789,12 @@ fn another_photo_opens_whole_unless_the_zoom_is_kept() {
     click_at(&mut window, at);
     let middle = |window: &mut Window| {
         let view = view(window);
-        let space = window.harness.get_by_label_contains("Photo ").rect();
+        // The photo on screen, whichever it is.
+        let is_photo = |label: String| label.starts_with("Photo ");
+        let photo = window
+            .harness
+            .get_by(|node| node.label().is_some_and(is_photo));
+        let space = photo.rect();
         view.to_shown(space.center()).to_vec2() / view.size()
     };
     let before = middle(&mut window);

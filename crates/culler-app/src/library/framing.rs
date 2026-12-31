@@ -3,13 +3,93 @@
 use std::sync::Arc;
 
 use culler_core::PhotoId;
-use culler_image::PixelBuf;
+use culler_develop::{Geometry, map_area};
+use culler_image::{FocusArea, PixelBuf};
 
-use super::{Library, Look, Size};
+use super::{Library, Look, Origin, Size};
+use crate::clipping::Marks;
 use crate::jobs::Task;
 use crate::zoom::Framing;
 
+/// Where the camera focused, in the photo as shown.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Focus {
+    /// The file has not been read yet.
+    Unread,
+    NotRecorded,
+    /// The same, for a camera whose way of recording it is not known.
+    UnknownCamera,
+    /// All of it is outside of the crop.
+    CroppedAway,
+    /// As fractions of the photo as shown. At least one.
+    At(Vec<FocusArea>),
+}
+
+/// The cameras for which `culler_image` reads it.
+fn is_known_to_record_focus(camera: &str) -> bool {
+    let camera = camera.to_ascii_lowercase();
+    ["canon eos", "fujifilm"]
+        .iter()
+        .any(|start| camera.starts_with(start))
+}
+
 impl Library {
+    pub fn focus(&self, id: PhotoId) -> Focus {
+        if !self.has_metadata_answer(id) {
+            return Focus::Unread;
+        }
+        let (Some(metadata), Some(framing)) = (self.known(id), self.framing(id)) else {
+            return Focus::NotRecorded;
+        };
+        if metadata.focus.is_empty() {
+            return match is_known_to_record_focus(&metadata.camera) {
+                true => Focus::NotRecorded,
+                false => Focus::UnknownCamera,
+            };
+        }
+        let geometry = Geometry {
+            orientation: framing.orientation,
+            crop: framing.crop,
+        };
+        let shown = |area| map_area(framing.stored, &geometry, area);
+        let areas: Vec<_> = metadata.focus.iter().filter_map(shown).collect();
+        match areas.is_empty() {
+            true => Focus::CroppedAway,
+            false => Focus::At(areas),
+        }
+    }
+
+    /// What is pure white and pure black in a photo before edits, and what that
+    /// was found in. From the first of these sizes that is in memory and shows
+    /// the photo as it is now.
+    pub(crate) fn marks(
+        &mut self,
+        id: PhotoId,
+        sizes: &[Size],
+        look: Look,
+    ) -> Option<(Arc<Marks>, Origin)> {
+        sizes.iter().find_map(|&size| {
+            self.current_image(id, size, look)?;
+            let look = self.states.get(&id)?.look(look);
+            let facts = self.memory.facts((id, size, look))?;
+            Some((Arc::clone(facts.marks.as_ref()?), facts.origin))
+        })
+    }
+
+    /// Whether this look of the photo differs from the camera's picture in more
+    /// than its crop.
+    pub fn is_edited(&self, id: PhotoId, look: Look) -> bool {
+        let state = self.states.get(&id);
+        look == Look::Edited && state.is_some_and(|state| state.recipe.params.is_some())
+    }
+
+    /// What an image in memory was made from.
+    pub fn origin(&self, id: PhotoId, size: Size, look: Look) -> Option<Origin> {
+        let state = self.states.get(&id)?;
+        let facts = self.memory.facts((id, size, state.look(look)))?;
+        Some(facts.origin)
+    }
+
     /// The size of the whole photo and what part of it is shown. `None` until
     /// the metadata is read, and for photos that do not say.
     pub fn framing(&self, id: PhotoId) -> Option<Framing> {

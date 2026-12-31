@@ -20,6 +20,8 @@ const COASTING: f64 = 0.15;
 pub(crate) enum Around {
     Click(Pos2),
     Pointer,
+    /// Where the camera focused.
+    Focus,
 }
 
 #[derive(Default)]
@@ -46,6 +48,8 @@ pub(crate) struct LoupeState {
     /// The large image and the one with every pixel.
     pub large: Tiles,
     pub full: Tiles,
+    /// The latter is drawn.
+    pub shows_full: bool,
     /// Since when a sharper image is awaited.
     pub waiting: Option<f64>,
     /// The loupe was opened by a click, and the next one may belong to it.
@@ -117,6 +121,7 @@ impl LoupeState {
         self.waiting = None;
         self.large.clear();
         self.full.clear();
+        self.shows_full = false;
     }
 }
 

@@ -1,7 +1,9 @@
 //! EXIF of made-up photos.
 
 const ASCII: u16 = 2;
+const SHORT: u16 = 3;
 const LONG: u16 = 4;
+const BYTES: u16 = 7;
 
 /// A photo of one minute in 2024, by default with a fraction of the second and
 /// a model, but no serial number.
@@ -12,6 +14,9 @@ pub struct Exif {
     has_fraction: bool,
     model: String,
     serial: Option<String>,
+    /// As Canon writes it: the size of the photo, then the area with its center
+    /// from the middle to the right and up.
+    focus: Option<[i16; 6]>,
 }
 
 impl Exif {
@@ -23,6 +28,7 @@ impl Exif {
             has_fraction: true,
             model: "Test Camera".into(),
             serial: None,
+            focus: None,
         }
     }
 
@@ -38,6 +44,13 @@ impl Exif {
 
     pub fn model(mut self, model: &str) -> Self {
         self.model = model.into();
+        self
+    }
+
+    pub fn focus(mut self, size: (i16, i16), area: [i16; 4]) -> Self {
+        let [width, height, right, up] = area;
+        self.model = "Canon EOS R5".into();
+        self.focus = Some([size.0, size.1, width, height, right, up]);
         self
     }
 
@@ -63,15 +76,42 @@ impl Exif {
         let model = [(0x0110, self.model.clone())];
         // The second list comes right after the first.
         let first = list(8, &model, None);
-        let second = 8 + first.len() as u32;
-        bytes.extend(list(8, &model, Some(second + 12)));
-        bytes.extend(list(second + 12, &exif, None));
+        let second = 8 + first.len() as u32 + 12;
+        bytes.extend(list(8, &model, Some((0x8769, LONG, 1, second))));
+        let Some([width, height, area_width, area_height, right, up]) = self.focus else {
+            bytes.extend(list(second, &exif, None));
+            return bytes;
+        };
+        let info = [
+            26,
+            9,
+            1,
+            1,
+            width,
+            height,
+            width,
+            height,
+            area_width,
+            area_height,
+            right,
+            up,
+            1,
+        ];
+        let info: Vec<u8> = info.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let notes_at = second + list(second, &exif, None).len() as u32 + 12;
+        let head = list(notes_at, &[], Some((0, 0, 0, 0))).len() as u32;
+        let area = (0x26, SHORT, info.len() as u32 / 2, notes_at + head);
+        let notes = [list(notes_at, &[], Some(area)), info].concat();
+        let notes_entry = (0x927C, BYTES, notes.len() as u32, notes_at);
+        bytes.extend(list(second, &exif, Some(notes_entry)));
+        bytes.extend(notes);
         bytes
     }
 }
 
-/// A list of texts that begins at `start`, and in it where another one is.
-fn list(start: u32, texts: &[(u16, String)], other: Option<u32>) -> Vec<u8> {
+/// A list of texts that begins at `start`, and in it where something else is: its
+/// tag, kind, count and place.
+fn list(start: u32, texts: &[(u16, String)], other: Option<(u16, u16, u32, u32)>) -> Vec<u8> {
     let count = texts.len() + usize::from(other.is_some());
     let mut data_at = start + 2 + 12 * count as u32 + 4;
     let mut bytes = (count as u16).to_le_bytes().to_vec();
@@ -95,8 +135,8 @@ fn list(start: u32, texts: &[(u16, String)], other: Option<u32>) -> Vec<u8> {
             data.extend(text);
         }
     }
-    if let Some(other) = other {
-        entry(0x8769, LONG, 1, other.to_le_bytes());
+    if let Some((tag, kind, count, place)) = other {
+        entry(tag, kind, count, place.to_le_bytes());
     }
     bytes.extend([0; 4]);
     bytes.extend(data);

@@ -3,7 +3,7 @@
 use culler_core::SortKey;
 use eframe::egui::{Align, ComboBox, Layout, Ui, vec2};
 
-use super::{clocks, filter_bar, marks, stacks};
+use super::{clocks, filter_bar, marks, search, stacks};
 use crate::app::CullerApp;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
@@ -19,6 +19,8 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             order(ui, app);
             gap(ui);
             stacks::controls(ui, app);
+            gap(ui);
+            search::button(ui, app);
             gap(ui);
             let rest = Layout::left_to_right(Align::Center);
             ui.with_layout(rest, |ui| filter_bar::active(ui, app));

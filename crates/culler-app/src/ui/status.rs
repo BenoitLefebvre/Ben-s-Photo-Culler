@@ -16,7 +16,11 @@ use crate::tree::PRIVACY_HINT;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(summary(app)).color(theme::WEAK_TEXT));
+        let text = RichText::new(summary(app)).color(theme::WEAK_TEXT);
+        ui.label(text).on_hover_text(
+            "Reviewed: rated, labeled or rejected. N goes to the next one that is not. \
+             It starts after the highlighted photo, also if Auto-advance has moved there.",
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let size = &mut app.settings.thumbnail_size;
             let slider = Slider::new(size, THUMBNAIL_SIZES).show_value(false);
@@ -38,26 +42,23 @@ fn summary(app: &CullerApp) -> String {
     if total == 0 {
         return String::new();
     }
-    let photos = if app.filter.is_on() {
+    let photos = if app.filter.is_on() || app.search.is_on() {
         let shown = count(app.stacks.photo_count());
         format!("{shown} of {}", plural(total, "photo"))
     } else {
         plural(total, "photo")
     };
-    let mut parts = vec![photos, format!("{} rated", count(app.summary.rated))];
+    let reviewed = count(app.summary.reviewed);
+    let reviewed = format!("{reviewed} of {} reviewed", count(total));
+    let mut parts = vec![photos, reviewed];
     let stacks = app.stacks.stack_count();
     if stacks > 0 {
         parts.push(plural(stacks, "stack"));
     }
     let selected = app.selection.ids();
     if !selected.is_empty() {
-        let stacks = selected.iter().filter_map(|&id| app.stacks.about(id));
-        let closed = stacks.filter(|stack| !stack.is_open);
-        let text = match closed.map(|stack| stack.count - 1).sum::<usize>() {
-            0 => String::new(),
-            hidden => format!(", not the {} hidden in their stacks", count(hidden)),
-        };
-        parts.push(format!("{} selected{text}", count(selected.len())));
+        let left_out = app.stacks.left_out(&selected);
+        parts.push(format!("{} selected{left_out}", count(selected.len())));
     }
     if done < total {
         parts.push(format!("loading {}", count(total - done)));

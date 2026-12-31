@@ -8,7 +8,7 @@ use culler_core::{CameraKey, PhotoId, Selection, Shot, SortKey, Stack, StackId, 
 use culler_xmp::{Change, Rating};
 
 use super::{CullerApp, Mode, Said};
-use crate::ui::status::plural;
+use crate::ui::status::{count, plural};
 
 /// Seconds, and billionths of one, if both are known.
 type Time = Option<(i64, u32)>;
@@ -78,6 +78,22 @@ impl StackState {
     /// How many photos there are, also those that no cell shows.
     pub fn photo_count(&self) -> usize {
         self.photos.len()
+    }
+
+    /// All of them, in order, also those that no cell shows.
+    pub fn photos(&self) -> impl Iterator<Item = PhotoId> {
+        self.photos.iter().map(|&(id, _)| id)
+    }
+
+    /// What to say after a number of `photos`, about the others in their closed
+    /// stacks.
+    pub fn left_out(&self, photos: &[PhotoId]) -> String {
+        let stacks = photos.iter().filter_map(|&id| self.about(id));
+        let closed = stacks.filter(|stack| !stack.is_open);
+        match closed.map(|stack| stack.count - 1).sum::<usize>() {
+            0 => String::new(),
+            hidden => format!(", not the {} hidden in their stacks", count(hidden)),
+        }
     }
 
     fn stacks(&self) -> impl Iterator<Item = &Pile> {
@@ -324,6 +340,17 @@ impl CullerApp {
     pub(crate) fn click_stack(&mut self, id: StackId) {
         self.stacks.is_clicked = true;
         self.toggle_stack(id);
+    }
+
+    /// Opens the closed stack that hides `id`, if one does. Returns how many photos
+    /// it has.
+    pub(super) fn uncover(&mut self, id: PhotoId) -> Option<usize> {
+        let stack = self.stacks.about(id).filter(|stack| !stack.is_open)?;
+        if self.stacks.pile(id)?.front == Some(id) {
+            return None;
+        }
+        self.toggle_stack(stack.id);
+        Some(stack.count)
     }
 
     pub(crate) fn open_all_stacks(&mut self, is_open: bool) {

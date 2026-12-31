@@ -361,6 +361,65 @@ pub fn exposure_exif(camera: &str, lens: &str, iso: u32, exposure: &Exposure) ->
     [b"II*\0\x08\0\0\0".to_vec(), first, second].concat()
 }
 
+/// EXIF of a camera that focused on `areas`: width, height, and the center, from
+/// the middle of the photo of this `size` to the right and up, in pixels. Written
+/// as Canon does.
+pub fn focus_exif(
+    camera: &str,
+    orientation: u8,
+    size: (u32, u32),
+    areas: &[(i16, i16, i16, i16)],
+) -> Vec<u8> {
+    const TEXT: u16 = 2;
+    const SHORT: u16 = 3;
+    const LONG: u16 = 4;
+    const BYTES: u16 = 7;
+    /// Entries of a tag, a kind, a count and a value, then what follows.
+    fn directory(entries: &[(u16, u16, usize, usize)], after: &[u8]) -> Vec<u8> {
+        let mut bytes = (entries.len() as u16).to_le_bytes().to_vec();
+        for &(tag, kind, count, value) in entries {
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(kind.to_le_bytes());
+            bytes.extend((count as u32).to_le_bytes());
+            bytes.extend((value as u32).to_le_bytes());
+        }
+        bytes.extend([0; 4]);
+        bytes.extend(after);
+        bytes
+    }
+    let length = |entries: usize| 2 + entries * 12 + 4;
+    let count = areas.len() as i16;
+    let (width, height) = (size.0 as i16, size.1 as i16);
+    let mut info = vec![0, 9, count, count, width, height, width, height];
+    info.extend(areas.iter().map(|area| area.0));
+    info.extend(areas.iter().map(|area| area.1));
+    info.extend(areas.iter().map(|area| area.2));
+    info.extend(areas.iter().map(|area| area.3));
+    info.push((1 << count) - 1);
+    info[0] = info.len() as i16 * 2;
+    let info: Vec<u8> = info.iter().flat_map(|value| value.to_le_bytes()).collect();
+
+    let camera = format!("{camera}\0\0\0\0").into_bytes();
+    let camera_at = 8 + length(3);
+    let exif_at = camera_at + camera.len();
+    let notes_at = exif_at + length(1);
+    let notes = directory(
+        &[(0x26, SHORT, info.len() / 2, notes_at + length(1))],
+        &info,
+    );
+    let first = [
+        (0x0110, TEXT, camera.len(), camera_at),
+        (0x0112, SHORT, 1, orientation.into()),
+        (0x8769, LONG, 1, exif_at),
+    ];
+    [
+        b"II*\0\x08\0\0\0".to_vec(),
+        directory(&first, &camera),
+        directory(&[(0x927C, BYTES, notes.len(), notes_at)], &notes),
+    ]
+    .concat()
+}
+
 pub fn jpeg(image: &RgbImage, exif: Option<Vec<u8>>) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut encoder = JpegEncoder::new_with_quality(&mut bytes, 95);

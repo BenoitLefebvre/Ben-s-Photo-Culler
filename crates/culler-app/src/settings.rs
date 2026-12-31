@@ -67,6 +67,8 @@ pub struct Settings {
     /// Corrections for cameras whose clock was wrong.
     #[serde(with = "clocks")]
     pub clocks: Clocks,
+    /// Copy the names of photos with their extensions.
+    pub copies_extensions: bool,
 }
 
 impl Default for Settings {
@@ -102,6 +104,7 @@ impl Default for Settings {
             stacks: true,
             stack_gap: 0.5,
             clocks: Clocks::default(),
+            copies_extensions: true,
         }
     }
 }
@@ -323,6 +326,7 @@ mod tests {
                 }
                 clocks
             },
+            copies_extensions: false,
         };
         file.save(&Settings::default());
         file.save(&changed);

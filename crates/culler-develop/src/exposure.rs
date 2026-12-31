@@ -12,7 +12,8 @@ const CHUNK: usize = 1 << 16;
 pub enum Clip {
     #[default]
     None,
-    /// Pure white: 255 in all three channels.
+    /// Pure white: 254 or more in all three channels. Cameras often end there,
+    /// and compression moves a level.
     Highlight,
     /// Pure black: 0 in all three channels.
     Shadow,
@@ -26,7 +27,8 @@ pub struct ClipMask {
     pub pixels: Vec<Clip>,
 }
 
-/// Finds the pure white and pure black pixels of an image as it is displayed.
+/// Finds the pure white and pure black pixels of an image. Edits move both, so
+/// this is for the picture before them.
 pub fn clip_mask(image: &PixelBuf) -> ClipMask {
     let pixels = image.rgb.as_chunks::<3>().0;
     ClipMask {
@@ -36,7 +38,7 @@ pub fn clip_mask(image: &PixelBuf) -> ClipMask {
             .par_iter()
             .with_min_len(CHUNK)
             .map(|pixel| match pixel {
-                [255, 255, 255] => Clip::Highlight,
+                [254..=255, 254..=255, 254..=255] => Clip::Highlight,
                 [0, 0, 0] => Clip::Shadow,
                 _ => Clip::None,
             })
@@ -114,16 +116,17 @@ mod tests {
             &[
                 [255, 255, 255],
                 [0, 0, 0],
-                [255, 255, 254],
+                [255, 255, 253],
                 [0, 1, 0],
                 [255, 0, 0],
-                [128, 128, 128],
+                [254, 255, 254],
             ],
         ));
         assert_eq!((mask.width, mask.height), (2, 3));
         let mut expected = [Clip::None; 6];
         expected[0] = Clip::Highlight;
         expected[1] = Clip::Shadow;
+        expected[5] = Clip::Highlight;
         assert_eq!(mask.pixels, expected);
         assert_eq!(clip_mask(&PixelBuf::default()), ClipMask::default());
     }

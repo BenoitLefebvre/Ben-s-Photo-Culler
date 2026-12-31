@@ -4,11 +4,14 @@ mod support;
 #[path = "support/window.rs"]
 mod window;
 
-use culler_app::app::Mode;
+use std::os::unix::fs::PermissionsExt;
+
+use culler_app::app::{CullerApp, Mode};
 use culler_core::{Section, SortKey, Value};
 use eframe::egui::accesskit::Role;
 use eframe::egui::{
-    self, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, pos2, vec2,
+    self, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand, TouchPhase, pos2,
+    vec2,
 };
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::exif::Exif;
@@ -58,7 +61,13 @@ fn two_bursts() -> Fixture {
 #[track_caller]
 fn loaded(fixture: &Fixture, count: usize) -> Window {
     let mut window = fixture.window();
-    let is_loaded = |app: &mut culler_app::app::CullerApp| {
+    until_loaded(&mut window, count);
+    window
+}
+
+#[track_caller]
+fn until_loaded(window: &mut Window, count: usize) {
+    let is_loaded = |app: &mut CullerApp| {
         app.library.progress() == (count, count)
             && app
                 .library
@@ -67,8 +76,7 @@ fn loaded(fixture: &Fixture, count: usize) -> Window {
                 .all(|photo| app.library.is_read(photo.id))
     };
     window.until("the photos", is_loaded);
-    until_sorted(&mut window);
-    window
+    until_sorted(window);
 }
 
 /// Lets the grid take in what has changed.
@@ -331,7 +339,7 @@ fn a_long_stack_closed_from_its_end_stays_in_view() {
     assert_eq!(window.shown().len(), 61);
     let label = cell_label(&window, "p000");
     let place = window.cell(&label).rect();
-    assert!(place.top() > 60.0 && place.bottom() < 780.0, "{place:?}");
+    assert!(place.top() > 108.0 && place.bottom() < 780.0, "{place:?}");
 }
 
 #[test]
@@ -908,14 +916,15 @@ fn toolbar(window: &Window) -> Vec<egui::Rect> {
     let roles = [Role::CheckBox, Role::Button, Role::ComboBox].into_iter();
     let nodes = roles.flat_map(|role| window.harness.query_all_by_role(role));
     let mut places: Vec<_> = nodes.map(|node| node.rect()).collect();
-    places.retain(|rect| rect.top() < 20.0);
+    // The toolbar is below the name bar, which is 44 points high.
+    places.retain(|rect| rect.top() < 64.0);
     places.sort_by(|a, b| a.left().total_cmp(&b.left()));
     places
 }
 
 #[test]
 fn nothing_in_the_toolbar_moves_for_the_stacks() {
-    for (width, count) in [(900.0, 19), (999.0, 19), (1000.0, 20), (1440.0, 20)] {
+    for (width, count) in [(900.0, 20), (999.0, 20), (1000.0, 21), (1440.0, 21)] {
         let fixture = two_bursts();
         let mut window = Window::new(fixture.window_config(), vec2(width, 1200.0), 1.0);
         window.app().settings.thumbnail_size = 130.0;
@@ -1050,6 +1059,394 @@ fn in_the_loupe_an_open_stack_is_gone_through() {
     window.until_text("Stack closed: only this one of its 3 photos is shown");
     assert_eq!(window.app().mode, Mode::Loupe);
     assert_eq!(focused(&mut window).as_deref(), Some("c"));
+}
+
+/// Types `text` into the field for names.
+fn find(window: &mut Window, text: &str) {
+    window.press_with(CMD, Key::F);
+    window.harness.event(Event::Text(text.to_owned()));
+    window.harness.run();
+}
+
+/// What Shift+Cmd+C copies.
+fn copied(window: &mut Window) -> Vec<String> {
+    let key = |pressed| Event::Key {
+        key: Key::C,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: CMD | SHIFT,
+    };
+    let events = &mut window.harness.input_mut().events;
+    events.extend([key(true), key(false)]);
+    window.harness.step();
+    let commands = &window.harness.output().platform_output.commands;
+    let text = commands.iter().find_map(|command| match command {
+        OutputCommand::CopyText(text) => Some(text.clone()),
+        _ => None,
+    });
+    window.harness.run();
+    let text = text.expect("something is copied");
+    text.lines().map(str::to_owned).collect()
+}
+
+#[test]
+fn n_opens_a_closed_stack_for_a_photo_not_reviewed_in_it() {
+    let fixture = two_bursts();
+    for name in ["a", "b", "d", "e", "f"] {
+        rated(&fixture, name, 3);
+    }
+    let mut window = loaded(&fixture, 7);
+    assert_eq!(window.shown(), ["a", "b", "e", "f"]);
+    window.press(Key::N);
+    assert_eq!(window.selected(), ["c"]);
+    // The other one stays closed.
+    assert_eq!(window.shown(), ["a", "b", "c", "d", "e", "f"]);
+    window.press(Key::Num2);
+    window.press(Key::N);
+    assert_eq!(window.selected(), ["g"]);
+    window.press(Key::Num1);
+    window.harness.get_by_label_contains("7 of 7 reviewed");
+    window.press(Key::N);
+    window.until_text("All photos are reviewed.");
+    let all = ["a", "b", "c", "d", "e", "f", "g"];
+    let (one, two, three) = (STARS(1), STARS(2), STARS(3));
+    assert_eq!(
+        ratings(&mut window, all),
+        [three, three, two, three, three, three, one]
+    );
+}
+
+#[test]
+fn n_leaves_a_stack_closed_that_shows_the_next_photo() {
+    let fixture = two_bursts();
+    let mut window = loaded(&fixture, 7);
+    click(&mut window, "a", Modifiers::NONE);
+    window.press(Key::N);
+    assert_eq!(window.selected(), ["b"]);
+    assert_eq!(window.shown(), ["a", "b", "e", "f"]);
+}
+
+#[test]
+fn n_in_the_loupe_says_that_it_opened_a_stack() {
+    let fixture = two_bursts();
+    for name in ["a", "b", "e", "f", "g"] {
+        rated(&fixture, name, 3);
+    }
+    let mut window = loaded(&fixture, 7);
+    click(&mut window, "e", Modifiers::NONE);
+    window.press(Key::Space);
+    window.press(Key::N);
+    assert_eq!(window.app().mode, Mode::Loupe);
+    assert_eq!(focused(&mut window).as_deref(), Some("c"));
+    window.until_text("That was the last one. Went on from the start. Opened a stack of 3 photos.");
+    window.press(Key::ArrowRight);
+    assert_eq!(focused(&mut window).as_deref(), Some("d"));
+}
+
+#[test]
+fn progress_counts_photos_in_closed_stacks() {
+    let fixture = two_bursts();
+    rated(&fixture, "c", 3);
+    rated(&fixture, "d", 2);
+    let mut window = loaded(&fixture, 7);
+    assert_eq!(window.shown(), ["a", "c", "e", "f"]);
+    window
+        .harness
+        .get_by_label_contains("7 photos  ·  2 of 7 reviewed  ·  2 stacks");
+    click(&mut window, "f", Modifiers::NONE);
+    window.press(Key::X);
+    window.harness.get_by_label_contains("3 of 7 reviewed");
+}
+
+#[test]
+fn a_search_narrows_the_photos_before_they_are_stacked() {
+    let fixture = two_bursts();
+    let mut window = loaded(&fixture, 7);
+    find(&mut window, "c, d, f");
+    assert_eq!(window.shown(), ["c", "f"]);
+    assert_eq!(cell_label(&window, "c"), "c.jpg, closed stack of 2 photos");
+    assert_eq!(cell_label(&window, "f"), "f.jpg");
+    window.until_text("3 photos found");
+    window.harness.get_by_label_contains("3 of 7 photos");
+    window.press(Key::Escape);
+    click(&mut window, "c", Modifiers::NONE);
+    window.press(Key::Num4);
+    let names = ["b", "c", "d", "f", "g"];
+    let four = STARS(4);
+    assert_eq!(ratings(&mut window, names), [None, four, None, None, None]);
+    window.click("End the search");
+    assert_eq!(window.shown(), ["a", "c", "e", "f"]);
+    assert_eq!(window.selected(), ["c"]);
+}
+
+#[test]
+fn what_the_filter_hides_of_a_search_is_counted_in_photos() {
+    let fixture = two_bursts();
+    for name in ["b", "c", "f"] {
+        rated(&fixture, name, 3);
+    }
+    let mut window = loaded(&fixture, 7);
+    window.filter_by(&[(Section::Ratings, Value::Stars(3))]);
+    find(&mut window, "b, c, d");
+    assert_eq!(window.shown(), ["b"]);
+    window.until_text("3 photos found, 1 hidden by the filter");
+}
+
+#[test]
+fn letters_for_a_name_open_no_stack_and_reject_nothing() {
+    let fixture = two_bursts();
+    let mut window = loaded(&fixture, 7);
+    click(&mut window, "b", Modifiers::NONE);
+    window.press_with(CMD, Key::F);
+    for (modifiers, key) in [
+        (Modifiers::NONE, Key::G),
+        (Modifiers::NONE, Key::N),
+        (SHIFT, Key::X),
+    ] {
+        window.press_with(modifiers, key);
+    }
+    assert_eq!(window.shown(), ["a", "b", "e", "f"]);
+    assert_eq!(window.selected(), ["b"]);
+    assert_eq!(ratings(&mut window, ["b", "c", "d"]), [None; 3]);
+}
+
+#[test]
+fn only_names_of_selected_photos_are_copied() {
+    let fixture = two_bursts();
+    let mut window = loaded(&fixture, 7);
+    click(&mut window, "b", Modifiers::NONE);
+    assert_eq!(copied(&mut window), ["b.jpg"]);
+    window.until_text("1 file name copied, not the 2 hidden in their stacks.");
+    window.press_with(CMD, Key::A);
+    assert_eq!(copied(&mut window), ["a.jpg", "b.jpg", "e.jpg", "f.jpg"]);
+    window.until_text("4 file names copied, not the 3 hidden in their stacks.");
+    window.click(OPEN_ALL);
+    window.press_with(CMD, Key::A);
+    assert_eq!(copied(&mut window).len(), 7);
+    window.until_text("7 file names copied.");
+    window.click(CLOSE_ALL);
+    click(&mut window, "f", Modifiers::NONE);
+    let label = cell_label(&window, "f");
+    window.right_click(&label);
+    window.click("Copy name without extension");
+    window.until_text("1 file name copied, without extensions, not the 1 hidden in their stacks.");
+}
+
+/// A decoder that can be stopped at any time.
+struct Tap {
+    folder: tempfile::TempDir,
+}
+
+impl Tap {
+    fn new() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let script = format!(
+            "#!/bin/sh\necho $$ >> '{0}/running'\n\
+             while [ -e '{0}/closed' ]; do sleep 0.02; done\nexec '{DECODER}'\n",
+            folder.path().display()
+        );
+        let path = folder.path().join("decoder");
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        Self { folder }
+    }
+
+    fn signal(&self, signal: &str) {
+        let running = fs::read_to_string(self.folder.path().join("running")).unwrap();
+        let mut kill = std::process::Command::new("kill");
+        // Some may be gone.
+        let _ = kill.arg(signal).args(running.lines()).output();
+    }
+
+    fn close(&self) {
+        fs::write(self.folder.path().join("closed"), "").unwrap();
+        self.signal("-STOP");
+    }
+
+    fn open(&self) {
+        let _ = fs::remove_file(self.folder.path().join("closed"));
+        self.signal("-CONT");
+    }
+}
+
+impl Drop for Tap {
+    /// A stopped decoder would never notice that the window is gone.
+    fn drop(&mut self) {
+        self.open();
+    }
+}
+
+/// Another program has put five stars into the closed stack's `c`, but that is
+/// not read yet. All others are rated, except for those in `unrated`.
+fn with_one_unread(tap: &Tap, unrated: &[&str]) -> (Fixture, Window) {
+    let fixture = two_bursts();
+    for name in ["a", "b", "d", "e", "f", "g"] {
+        if !unrated.contains(&name) {
+            rated(&fixture, name, 3);
+        }
+    }
+    let mut config = fixture.window_config();
+    config.library.decoder = tap.folder.path().join("decoder");
+    let mut window = fixture.window_with(config);
+    until_loaded(&mut window, 7);
+    assert_eq!(window.shown(), ["a", "b", "e", "f"]);
+    tap.close();
+    let photo = fs::read(fixture.path("c.jpg")).unwrap();
+    let five = sidecar(r#"xmp:Rating="5""#);
+    fixture.write("c.jpg", with_xmp(&photo, &five));
+    window.app().library.refocused();
+    let id = window.id("c");
+    window.until("the change", |app| !app.library.has_marks_answer(id));
+    until_sorted(&mut window);
+    (fixture, window)
+}
+
+#[test]
+fn n_opens_no_stack_for_a_photo_whose_rating_is_not_read_yet() {
+    let tap = Tap::new();
+    let (_fixture, mut window) = with_one_unread(&tap, &[]);
+    window.press(Key::N);
+    window.until_text("Still reading 1 photo.");
+    assert_eq!(window.shown(), ["a", "b", "e", "f"]);
+    assert_eq!(window.selected(), [""; 0]);
+    tap.open();
+    window.until("the rating", |app| app.library.progress() == (7, 7));
+    window.press(Key::N);
+    window.until_text("All photos are reviewed.");
+    assert_eq!(window.rating("c"), STARS(5));
+}
+
+#[test]
+fn n_does_not_call_a_photo_the_last_one_while_others_are_read() {
+    let tap = Tap::new();
+    let (_fixture, mut window) = with_one_unread(&tap, &["a"]);
+    click(&mut window, "b", Modifiers::NONE);
+    window.press(Key::N);
+    assert_eq!(window.selected(), ["a"]);
+    window.until_text("Went on from the start. Still reading 1 photo.");
+    let last = window.harness.query_by_label_contains("the last one");
+    assert!(last.is_none());
+    tap.open();
+}
+
+#[test]
+fn n_and_keeping_the_selected_at_once_reject_nothing() {
+    let fixture = two_bursts();
+    let mut window = loaded(&fixture, 7);
+    click(&mut window, "b", Modifiers::NONE);
+    window.press(Key::G);
+    click(&mut window, "a", Modifiers::NONE);
+    press_at_once(&mut window, &[(Modifiers::NONE, Key::N), (SHIFT, Key::X)]);
+    assert_eq!(window.selected(), ["b"]);
+    assert_eq!(ratings(&mut window, ["b", "c", "d"]), [None; 3]);
+}
+
+#[test]
+fn the_filters_are_in_their_place_from_the_first_frame_on() {
+    let fixture = two_bursts();
+    for width in (900..1500).step_by(10) {
+        let size = vec2(width as f32, 600.0);
+        let mut window = Window::new(fixture.window_config(), size, 1.0);
+        // The harness has drawn several frames already.
+        let context = window.harness.ctx.clone();
+        *window.app() = CullerApp::new(&context, fixture.window_config());
+        window.harness.step();
+        let first = toolbar(&window);
+        window.harness.run_steps(3);
+        assert_eq!(toolbar(&window), first, "at {width}");
+    }
+}
+
+/// How much of `area` has the color of the focus mark, and of the warning for
+/// pure white.
+fn marks_in(window: &mut Window, area: egui::Rect) -> (usize, usize) {
+    let image = window.harness.render().unwrap();
+    let mut found = (0, 0);
+    for y in area.top() as u32..area.bottom() as u32 {
+        for x in area.left() as u32..area.right() as u32 {
+            let [r, g, b, _] = image.get_pixel(x, y).0;
+            found.0 += usize::from(g > 200 && r < 190 && b < 150);
+            found.1 += usize::from(r > 200 && g < 120 && b < 120);
+        }
+    }
+    found
+}
+
+/// A stack of `b`, which is white with the focus in the upper right corner, and
+/// `c`, which is gray.
+fn white_and_gray() -> Fixture {
+    let fixture = Fixture::new();
+    let size = (480, 400);
+    // As high as a cell has room for, so that the number is over the photo.
+    let image = |color| RgbImage::from_pixel(size.0, size.1, Rgb(color));
+    let focus = Exif::at(0).focus((size.0 as i16, size.1 as i16), [70, 50, 205, 175]);
+    fixture.write("b.jpg", jpeg(&image([255; 3]), Some(focus.bytes())));
+    let gray = Exif::at(200).model("Canon EOS R5");
+    fixture.write("c.jpg", jpeg(&image([120; 3]), Some(gray.bytes())));
+    fixture
+}
+
+fn turn_marks_on(window: &mut Window) {
+    window.press(Key::A);
+    window.press(Key::W);
+    window.harness.run_steps(4);
+    std::thread::sleep(Duration::from_millis(300));
+    window.harness.run_ok();
+}
+
+#[test]
+fn marks_in_the_photo_do_not_cover_the_number_of_a_stack() {
+    let fixture = white_and_gray();
+    let mut window = loaded(&fixture, 2);
+    assert_eq!(window.shown(), ["b"]);
+    turn_marks_on(&mut window);
+    let label = cell_label(&window, "b");
+    let cell = window.cell(&label).rect();
+    let (focus, white) = marks_in(&mut window, cell);
+    assert!(focus > 20 && white > 1_000, "{focus} {white}");
+    let number = "Open the stack of 2 at “b.jpg”";
+    let number = window.harness.get_by_label(number).rect().shrink(3.0);
+    assert!(cell.contains_rect(number));
+    assert_eq!(marks_in(&mut window, number), (0, 0));
+}
+
+#[test]
+fn marks_are_those_of_the_photo_that_a_closed_stack_shows() {
+    let fixture = white_and_gray();
+    rated(&fixture, "c", 5);
+    let mut window = loaded(&fixture, 2);
+    assert_eq!(window.shown(), ["c"]);
+    turn_marks_on(&mut window);
+    let label = cell_label(&window, "c");
+    let cell = window.cell(&label).rect();
+    assert_eq!(marks_in(&mut window, cell), (0, 0));
+    click_number(&mut window, "c");
+    click(&mut window, "b", Modifiers::NONE);
+    click_number(&mut window, "b");
+    assert_eq!(window.shown(), ["b"]);
+    window.harness.run_steps(4);
+    let label = cell_label(&window, "b");
+    let cell = window.cell(&label).rect();
+    let (focus, white) = marks_in(&mut window, cell);
+    assert!(focus > 20 && white > 1_000, "{focus} {white}");
+}
+
+#[test]
+fn a_whole_row_is_in_view_in_the_smallest_window_with_all_bars() {
+    let fixture = white_and_gray();
+    let mut window = Window::new(fixture.window_config(), vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    until_loaded(&mut window, 2);
+    turn_marks_on(&mut window);
+    find(&mut window, "b, c");
+    window.press(Key::Enter);
+    let label = cell_label(&window, "b");
+    let cell = window.cell(&label).rect();
+    let bar = window.harness.get_by_label("Hide warnings").rect();
+    let status = window.harness.get_by_label_contains("2 of 2 photos").rect();
+    assert!(cell.top() >= bar.bottom(), "{cell:?} {bar:?}");
+    assert!(cell.bottom() <= status.top(), "{cell:?} {status:?}");
 }
 
 /// The best time of `count` frames, each after `change`, in milliseconds.

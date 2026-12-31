@@ -5,8 +5,10 @@
 pub mod app;
 pub mod bench;
 mod cache;
+mod clipping;
 pub mod command;
 mod day;
+mod exposure;
 pub mod icons;
 mod jobs;
 pub mod library;
