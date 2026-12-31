@@ -21,6 +21,8 @@ const ROW: f32 = 22.0;
 const SEARCH: f32 = 28.0;
 /// With more options than this, there is a field to find one.
 const MANY: usize = 12;
+/// How many options are in view, unless the user makes the bar taller.
+const IN_VIEW: usize = 10;
 const PADDING: f32 = 7.0;
 const CHECK_BOX: f32 = 14.0;
 const GAP: f32 = 7.0;
@@ -44,6 +46,24 @@ impl Change {
             }
         }
     }
+}
+
+/// What the longest of `columns` needs. The one for the sharpness, with its note,
+/// is lower than the bar can be.
+pub fn height(app: &CullerApp, columns: &[Section]) -> f32 {
+    let height = |section: &Section| {
+        let options = app.summary.options.get(section);
+        let options = options.map_or(0, |options| options.values.len());
+        let mut height = HEADER + options.min(IN_VIEW) as f32 * ROW;
+        if *section == Section::Keywords {
+            height += ROW;
+        }
+        if options > MANY {
+            height += SEARCH;
+        }
+        height
+    };
+    columns.iter().map(height).fold(0.0, f32::max)
 }
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp, state: &mut BarState, area: Rect) -> Option<Change> {

@@ -659,7 +659,7 @@ fn letters_in_other_fields_change_no_photo_either() {
     let settings = &mut window.app().settings;
     settings.filter_columns = vec!["Keywords".into()];
     settings.shows_filter = true;
-    settings.filter_height = 300.0;
+    settings.filter_height = Some(300.0);
     window.harness.run();
     window.harness.get_by_role(Role::TextInput).focus();
     window.harness.run();

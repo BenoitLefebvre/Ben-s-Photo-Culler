@@ -704,20 +704,7 @@ impl CullerApp {
         if !self.is_settling {
             return;
         }
-        let delay = ctx.options(|options| options.input_options.max_double_click_delay) as f32;
-        let (is_down, since) = ctx.input(|input| {
-            let pointer = &input.pointer;
-            let since = pointer.time_since_last_click();
-            let since = since.min(pointer.time_since_last_movement());
-            (pointer.any_down(), since)
-        });
-        if is_down {
-            // Letting go draws a frame.
-            return;
-        }
-        if since <= delay {
-            let rest = Duration::from_secs_f32(delay - since) + Duration::from_millis(1);
-            ctx.request_repaint_after(rest);
+        if !Self::is_at_rest(ctx) {
             return;
         }
         self.is_settling = false;
@@ -729,6 +716,24 @@ impl CullerApp {
             // For `poll`, which has waited too.
             ctx.request_repaint();
         }
+    }
+
+    /// Whether what is under the pointer may move. If not, a frame is drawn when it
+    /// may.
+    pub(crate) fn is_at_rest(ctx: &egui::Context) -> bool {
+        let delay = ctx.options(|options| options.input_options.max_double_click_delay) as f32;
+        let (is_down, since) = ctx.input(|input| {
+            let pointer = &input.pointer;
+            let since = pointer.time_since_last_click();
+            let since = since.min(pointer.time_since_last_movement());
+            (pointer.any_down(), since)
+        });
+        // Letting go draws a frame.
+        if !is_down && since <= delay {
+            let rest = Duration::from_secs_f32(delay - since) + Duration::from_millis(1);
+            ctx.request_repaint_after(rest);
+        }
+        !is_down && since > delay
     }
 
     /// From now on, `ids` keep their place.

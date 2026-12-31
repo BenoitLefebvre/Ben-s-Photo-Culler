@@ -59,6 +59,15 @@ pub struct BarState {
     grip: f32,
     /// As it was drawn last. 0 before that.
     height: f32,
+    fit: Option<Fit>,
+}
+
+/// The height that the columns need, for when the user has not dragged the edge.
+struct Fit {
+    height: f32,
+    columns: Vec<Section>,
+    /// How many photos were read when it was found out, or 0 if some were not.
+    photos: usize,
 }
 
 /// The rows of one section. None may move away from under the pointer, so while
@@ -128,6 +137,40 @@ impl List {
 }
 
 impl BarState {
+    /// For another folder. The height stays until its photos are read, so that it
+    /// changes only once.
+    pub fn for_next_folder(&mut self) {
+        let fit = self.fit.take().map(|fit| Fit { photos: 0, ..fit });
+        *self = Self {
+            fit,
+            ..Self::default()
+        };
+    }
+
+    /// The height that fits. It changes only with the columns and when photos have
+    /// been read, and for the latter not while the pointer is about to click.
+    fn fitting(&mut self, ui: &Ui, app: &CullerApp) -> f32 {
+        let columns = app.filter_columns();
+        let read = app.photos_if_read();
+        if let Some(fit) = self.fit.as_mut().filter(|fit| fit.columns == columns) {
+            // Fewer if some were moved away.
+            fit.photos = fit.photos.min(read.unwrap_or(fit.photos));
+            let bar = ui.available_rect_before_wrap();
+            let bar = bar.with_max_y(bar.top() + self.height);
+            let is_due = read.is_some_and(|read| read > fit.photos);
+            if !is_due || ui.rect_contains_pointer(bar) || !CullerApp::is_at_rest(ui.ctx()) {
+                return fit.height;
+            }
+        }
+        let height = columns::height(app, &columns) + HANDLE;
+        self.fit = Some(Fit {
+            height,
+            columns,
+            photos: read.unwrap_or(0),
+        });
+        height
+    }
+
     pub fn forget(&mut self, section: Section) {
         self.lists.remove(&section);
     }
@@ -141,7 +184,13 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     // At most half of what is left for the photos, however small the window is.
     let room = ((ui.available_height() - OTHER_BARS) / 2.0).floor();
     let greatest = room.clamp(*FILTER_HEIGHTS.start(), *FILTER_HEIGHTS.end());
-    let height = app.settings.filter_height.min(greatest);
+    // Changed below, and `app` with it.
+    let mut state = std::mem::take(&mut app.filter_bar);
+    let height = match app.settings.filter_height {
+        Some(height) => height,
+        None => state.fitting(ui, app).max(*FILTER_HEIGHTS.start()),
+    };
+    let height = height.min(greatest);
     let frame = Frame::new()
         .fill(theme::PANEL)
         .inner_margin(Margin::symmetric(8, 0));
@@ -149,8 +198,6 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         .resizable(false)
         .exact_size(height)
         .frame(frame);
-    // Changed below, and `app` with it.
-    let mut state = std::mem::take(&mut app.filter_bar);
     // The grid comes after the bar, so it is still as it was.
     if height > std::mem::replace(&mut state.height, height) {
         app.hold_focus();
@@ -188,13 +235,14 @@ pub(super) fn is_clicked(app: &CullerApp, response: &Response) -> bool {
     response.clicked()
 }
 
-/// The lower edge, which changes the height.
+/// The lower edge, which changes the height. A double click on it goes back to the
+/// one that fits.
 fn resize(ui: &Ui, app: &mut CullerApp, state: &mut BarState, edge: Rect, greatest: f32) {
     // Not reached with Tab.
     let response = ui.interact(edge, ui.scope_id().with("edge"), Sense::DRAG);
     let pointer = response.interact_pointer_pos();
     if let Some(pointer) = pointer.filter(|_| response.dragged()) {
-        let below = pointer.y - (edge.bottom() - app.settings.filter_height.min(greatest));
+        let below = pointer.y - (edge.bottom() - state.height);
         if response.drag_started() {
             let origin = ui.input(|input| input.pointer.press_origin());
             state.grip = origin.map_or(0.0, |origin| origin.y - edge.bottom());
@@ -203,8 +251,17 @@ fn resize(ui: &Ui, app: &mut CullerApp, state: &mut BarState, edge: Rect, greate
         // than there is room for now.
         if response.drag_delta().y != 0.0 {
             let height = (below - state.grip).round();
-            app.settings.filter_height = height.clamp(*FILTER_HEIGHTS.start(), greatest);
+            let height = height.clamp(*FILTER_HEIGHTS.start(), greatest);
+            app.settings.filter_height = Some(height);
         }
+    }
+    let is_double = ui.input(|input| {
+        let pointer = &input.pointer;
+        pointer.button_double_clicked(PointerButton::Primary)
+    });
+    if is_double && response.contains_pointer() && !app.is_dismissing {
+        app.settings.filter_height = None;
+        state.fit = None;
     }
     if response.hovered() || response.dragged() {
         ui.set_cursor_icon(CursorIcon::ResizeVertical);

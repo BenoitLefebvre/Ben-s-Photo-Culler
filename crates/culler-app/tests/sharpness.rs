@@ -600,7 +600,7 @@ fn frames() {
         window.until("the answers", |app| answers(&app.library) == 24);
         save(&mut window, &format!("sharpness-3-blurred-{name}"));
         window.filter_by(&[option(Shown::Sharp), option(Shown::NotSure)]);
-        window.app().settings.filter_height = 170.0;
+        window.app().settings.filter_height = Some(170.0);
         save(&mut window, &format!("sharpness-4-left-out-{name}"));
         window.app().settings.shows_filter = false;
         save(&mut window, &format!("sharpness-5-closed-{name}"));

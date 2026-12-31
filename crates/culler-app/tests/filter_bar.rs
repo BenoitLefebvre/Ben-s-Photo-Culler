@@ -98,7 +98,7 @@ fn show_columns(window: &mut Window, sections: &[Section]) {
     let settings = &mut window.app().settings;
     let titles = sections.iter().map(|section| section.title().to_owned());
     settings.filter_columns = titles.collect();
-    settings.filter_height = 360.0;
+    settings.filter_height = Some(360.0);
     settings.shows_filter = true;
     window.harness.run();
 }
@@ -732,7 +732,7 @@ fn tab_reaches_every_check_box() {
     let fixture = many_keywords();
     let mut window = wide(&fixture, 30);
     show_columns(&mut window, &[Section::DateModified, Section::Keywords]);
-    window.app().settings.filter_height = 200.0;
+    window.app().settings.filter_height = Some(200.0);
     window.harness.run();
     let mut reached = Vec::new();
     for _ in 0..120 {
@@ -952,7 +952,7 @@ fn dragging_the_edge_moves_the_photos_only_to_keep_the_focused_one_in_view() {
     drag_and_look(&mut window, 200.0, |window| {
         assert!(is_whole(window, &last))
     });
-    assert!(window.app().settings.filter_height > 300.0);
+    assert!(window.app().settings.filter_height > Some(300.0));
     assert!(is_whole(&window, &last));
 
     // One that was out of view is not looked for.
@@ -970,11 +970,11 @@ fn the_height_can_be_dragged_within_limits() {
     let start = edge(&window).y;
     drag(&mut window, 50.0);
     assert!((edge(&window).y - start - 50.0).abs() < 1.5);
-    assert_eq!(window.app().settings.filter_height, 290.0);
+    assert_eq!(window.app().settings.filter_height, Some(220.0));
     drag(&mut window, -500.0);
-    assert_eq!(window.app().settings.filter_height, 170.0);
+    assert_eq!(window.app().settings.filter_height, Some(170.0));
     drag(&mut window, 700.0);
-    let height = window.app().settings.filter_height;
+    let height = window.app().settings.filter_height.unwrap();
     let photos = 800.0 - 33.0 - grid_top(&window);
     assert!((height - photos).abs() < 3.0, "{height}, photos {photos}");
     drop(window);
@@ -984,7 +984,7 @@ fn the_height_can_be_dragged_within_limits() {
     window.app().open(fixture.folder.path().to_owned());
     window.until("the photos", |app| app.library.progress() == (5, 5));
     window.harness.run();
-    assert_eq!(window.app().settings.filter_height, height);
+    assert_eq!(window.app().settings.filter_height, Some(height));
     let photos = 600.0 - 33.0 - grid_top(&window);
     // Less the name bar and the toolbar above it.
     let bar = edge(&window).y - 44.0 - 45.0;
@@ -992,7 +992,11 @@ fn the_height_can_be_dragged_within_limits() {
     let below = edge(&window);
     click_at(&mut window, below);
     window.harness.run();
-    assert_eq!(window.app().settings.filter_height, height, "only a drag");
+    assert_eq!(
+        window.app().settings.filter_height,
+        Some(height),
+        "only a drag"
+    );
 }
 
 #[test]
@@ -1167,7 +1171,7 @@ fn the_click_that_closes_a_menu_does_nothing_else() {
     window.press(Key::ArrowRight);
     assert_eq!(window.selected(), ["a"]);
     window.click("More filters");
-    window.app().settings.filter_height = 170.0;
+    window.app().settings.filter_height = Some(170.0);
     let is_open = |window: &Window| Popup::is_any_open(&window.harness.ctx);
     type Open<'a> = &'a dyn Fn(&mut Window);
     let menus: [(&str, Open<'_>); 6] = [
