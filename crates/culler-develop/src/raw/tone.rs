@@ -402,6 +402,7 @@ mod tests {
                 ..*camera
             };
             let plain = CameraColor::new(&plain, multipliers, matrix, None, None);
+            let pixel = color.balance().apply(pixel);
             let own = brightness(plain.apply(pixel));
             for (p, levels) in edits.iter().zip(levels) {
                 let c = develop_in(own, color.apply(pixel), p, p.exposure + camera.offset);

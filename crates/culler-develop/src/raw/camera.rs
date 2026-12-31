@@ -95,10 +95,48 @@ const PROPHOTO_TO_XYZ: Matrix = [
     [0.003_916, -0.012_933, 1.098_075],
 ];
 
+/// The white balance, and what it does to clipped highlights.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Balance {
+    multipliers: [f32; 3],
+    /// The level at which clipped areas end.
+    white: f32,
+}
+
+impl Balance {
+    /// Multipliers that make no sense count as 1.
+    pub fn new(multipliers: [f32; 3]) -> Balance {
+        let multipliers = multipliers.map(|m| if m.is_finite() && m > 0.0 { m } else { 1.0 });
+        let [r, g, b] = multipliers;
+        Balance {
+            multipliers,
+            white: r.min(g).min(b).clamp(LOWEST_WHITE, 1.0),
+        }
+    }
+
+    /// What each channel is multiplied by.
+    pub fn multipliers(&self) -> [f32; 3] {
+        self.multipliers
+    }
+
+    /// Balances a pixel, 0 for black and 1 for a full sensor.
+    pub fn apply(&self, raw: [f32; 3]) -> [f32; 3] {
+        // Full channels stop at different levels once balanced, which would
+        // tint white areas. Close to full, all of them end at the lowest of
+        // these levels.
+        let max = raw[0].max(raw[1]).max(raw[2]);
+        let full = ((max - NEARLY_FULL) / (1.0 - NEARLY_FULL)).clamp(0.0, 1.0);
+        [0, 1, 2].map(|i| {
+            let v = raw[i] * self.multipliers[i];
+            v + (v.min(self.white) - v) * full
+        })
+    }
+}
+
 /// From a sensor's colors to linear ProPhoto.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CameraColor {
-    multipliers: [f32; 3],
+    balance: Balance,
     /// From balanced camera color.
     matrix: [[f32; 3]; 3],
 }
@@ -115,7 +153,7 @@ impl CameraColor {
         white: Option<(f32, f32)>,
         as_shot: Option<(f32, f32)>,
     ) -> CameraColor {
-        let mut multipliers = multipliers.map(|m| if m.is_finite() && m > 0.0 { m } else { 1.0 });
+        let mut balance = Balance::new(multipliers);
         let is_known =
             |&(kelvin, tint): &(f32, f32)| kelvin.is_finite() && kelvin > 0.0 && tint.is_finite();
         if let (Some(white), Some(as_shot)) = (white.filter(is_known), as_shot.filter(is_known)) {
@@ -125,47 +163,40 @@ impl CameraColor {
             let from = seen(light_xz(as_shot.0, as_shot.1), cam_xyz);
             // A light seen as weaker needs a larger multiplier. Green keeps its own.
             let gains = [0, 1, 2].map(|i| from[i] / to[i]);
-            multipliers = [0, 1, 2].map(|i| multipliers[i] * (gains[i] / gains[1]));
+            let own = balance.multipliers;
+            balance = Balance::new([0, 1, 2].map(|i| own[i] * (gains[i] / gains[1])));
         }
         CameraColor {
-            multipliers,
+            balance,
             matrix: to_prophoto(cam_xyz, camera.correction),
         }
     }
 
-    /// What each channel is multiplied by for the white balance.
-    pub fn multipliers(&self) -> [f32; 3] {
-        self.multipliers
+    /// What to do to a pixel before [`CameraColor::apply`].
+    pub fn balance(&self) -> &Balance {
+        &self.balance
     }
 
-    /// Turns a pixel, 0 for black and 1 for a full sensor, into linear
-    /// ProPhoto. The result is never negative.
-    pub fn apply(&self, camera_rgb: [f32; 3]) -> [f32; 3] {
+    /// Turns a balanced pixel into linear ProPhoto, never negative.
+    pub fn apply(&self, balanced: [f32; 3]) -> [f32; 3] {
         // Far beyond what a sensor gives, but keeps infinity out of the sums.
-        let raw = camera_rgb.map(|v| {
+        let [r, g, b] = balanced.map(|v| {
             if v.is_nan() {
                 0.0
             } else {
-                v.clamp(-100.0, 100.0)
+                v.clamp(-1000.0, 1000.0)
             }
         });
-        let max = raw[0].max(raw[1]).max(raw[2]);
-        // Full channels stop at different levels once balanced, which would
-        // tint white areas. Close to full, all of them end at 1.
-        let full = ((max - NEARLY_FULL) / (1.0 - NEARLY_FULL)).clamp(0.0, 1.0);
-        let balanced = [0, 1, 2].map(|i| {
-            let v = raw[i] * self.multipliers[i];
-            v + (v.min(1.0) - v) * full
-        });
-        self.matrix.map(|row| {
-            let v = row[0] * balanced[0] + row[1] * balanced[1] + row[2] * balanced[2];
-            v.max(0.0)
-        })
+        self.matrix
+            .map(|row| (row[0] * r + row[1] * g + row[2] * b).max(0.0))
     }
 }
 
 /// From here on, a channel may have lost some of its light.
 const NEARLY_FULL: f32 = 0.95;
+
+/// White never gets darker than this, however extreme the white balance.
+const LOWEST_WHITE: f32 = 0.5;
 
 /// Temperatures that Lightroom offers.
 const KELVIN: (f32, f32) = (2000.0, 50000.0);
@@ -260,6 +291,11 @@ mod tests {
         ]
     }
 
+    /// Both steps, without the color noise in between.
+    fn develop(color: &CameraColor, raw: [f32; 3]) -> [f32; 3] {
+        color.apply(color.balance().apply(raw))
+    }
+
     /// The largest relative change between two sets of multipliers.
     fn change(a: [f32; 3], b: [f32; 3]) -> f32 {
         (0..3)
@@ -303,7 +339,7 @@ mod tests {
             let color = shot.color(None);
             for level in [0.001, 0.02, 0.18, 0.5] {
                 let gray = shot.multipliers.map(|m| level / m);
-                assert_gray(color.apply(gray), level, shot.camera.model);
+                assert_gray(develop(&color, gray), level, shot.camera.model);
             }
         }
     }
@@ -327,7 +363,7 @@ mod tests {
                 .into_iter()
                 .zip(expected)
             {
-                let c = color.apply(pixel);
+                let c = develop(&color, pixel);
                 for (v, expected) in c.iter().zip(expected) {
                     assert!((v - expected).abs() < 2e-5, "{c:?} for {expected:?}");
                 }
@@ -338,7 +374,7 @@ mod tests {
     #[test]
     fn the_as_shot_white_balance_changes_nothing_when_set_by_hand() {
         for shot in shots() {
-            let by_hand = shot.color(Some(shot.adobe)).multipliers();
+            let by_hand = shot.color(Some(shot.adobe)).balance().multipliers();
             let off = change(by_hand, shot.multipliers);
             assert!(off < 0.01, "{}: {off}", shot.camera.model);
             assert_eq!(by_hand[1], 1.0);
@@ -354,7 +390,10 @@ mod tests {
             camera: unshifted,
             ..fuji
         };
-        let off = change(shot.color(Some(shot.adobe)).multipliers(), shot.multipliers);
+        let off = change(
+            shot.color(Some(shot.adobe)).balance().multipliers(),
+            shot.multipliers,
+        );
         assert!((0.04..0.07).contains(&off), "{off}");
     }
 
@@ -362,7 +401,7 @@ mod tests {
     fn a_higher_temperature_is_redder_and_a_higher_tint_more_magenta() {
         for shot in shots() {
             let gray = shot.multipliers.map(|m| 0.18 / m);
-            let at = |kelvin, tint| shot.color(Some((kelvin, tint))).apply(gray);
+            let at = |kelvin, tint| develop(&shot.color(Some((kelvin, tint))), gray);
             let steps = [2000.0, 3000.0, 4500.0, 6000.0, 9000.0, 20000.0, 50000.0];
             for pair in steps.map(|kelvin| at(kelvin, 10.0)).windows(2) {
                 let ratio = |c: [f32; 3]| c[0] / c[2].max(1e-6);
@@ -389,7 +428,7 @@ mod tests {
             for (white, as_shot) in unknown {
                 let color = shot.color_from(white, as_shot);
                 assert_eq!(
-                    color.multipliers(),
+                    color.balance().multipliers(),
                     shot.multipliers,
                     "{white:?} {as_shot:?}"
                 );
@@ -401,10 +440,50 @@ mod tests {
     fn a_full_pixel_is_white() {
         for shot in shots() {
             let color = shot.color(None);
-            assert_gray(color.apply([1.0; 3]), 1.0, shot.camera.model);
+            assert_gray(develop(&color, [1.0; 3]), 1.0, shot.camera.model);
             // A little above, as sensors measure it.
-            assert_gray(color.apply([1.03, 1.01, 1.05]), 1.0, shot.camera.model);
+            assert_gray(develop(&color, [1.03, 1.01, 1.05]), 1.0, shot.camera.model);
         }
+    }
+
+    #[test]
+    fn a_full_pixel_is_neutral_in_every_white_balance() {
+        for shot in shots() {
+            for kelvin in [2000.0, 2300.0, 2600.0, 4000.0, 20000.0, 50000.0] {
+                let color = shot.color(Some((kelvin, 10.0)));
+                let lowest = color
+                    .balance()
+                    .multipliers()
+                    .into_iter()
+                    .fold(1.0, f32::min);
+                assert_gray(develop(&color, [1.0; 3]), lowest, shot.camera.model);
+            }
+            let color = shot.color(Some((2000.0, 10.0)));
+            assert!(color.balance().multipliers()[0] < 0.8);
+        }
+    }
+
+    #[test]
+    fn the_level_of_white_is_1_while_no_multiplier_is_below() {
+        for multipliers in [[1.9, 1.0, 1.5], [1.0; 3], [1.3, 1.2, 2.8]] {
+            let balance = Balance::new(multipliers);
+            for raw in [
+                [0.2_f32, 0.5, 0.9],
+                [0.3, 0.97, 0.6],
+                [0.4, 1.0, 0.99],
+                [1.0; 3],
+            ] {
+                let full = ((raw[1].max(raw[2]) - 0.95) / (1.0 - 0.95_f32)).clamp(0.0, 1.0);
+                let expected = [0, 1, 2].map(|i| {
+                    let v: f32 = raw[i] * multipliers[i];
+                    v + (v.min(1.0) - v) * full
+                });
+                assert_eq!(balance.apply(raw), expected);
+            }
+        }
+        assert_gray(Balance::new([0.7, 1.0, 2.0]).apply([1.0; 3]), 0.7, "warm");
+        // The limit: white is no longer neutral, but not darker either.
+        assert_eq!(Balance::new([0.3, 1.0, 2.0]).apply([1.0; 3])[1], 0.5);
     }
 
     #[test]
@@ -412,7 +491,7 @@ mod tests {
         for shot in shots() {
             let color = shot.color(None);
             let steps: Vec<_> = (0..=12)
-                .map(|i| color.apply([0.9, 0.94 + 0.005 * i as f32, 0.9]))
+                .map(|i| develop(&color, [0.9, 0.94 + 0.005 * i as f32, 0.9]))
                 .collect();
             for pair in steps.windows(2) {
                 for (a, b) in pair[0].iter().zip(pair[1]) {
@@ -443,13 +522,13 @@ mod tests {
         for shot in shots() {
             for white in whites {
                 let color = shot.color(Some(white));
-                for m in color.multipliers() {
+                for m in color.balance().multipliers() {
                     assert!((0.1..50.0).contains(&m), "{m} at {white:?}");
                 }
                 for r in odd {
                     for g in odd {
                         for b in odd {
-                            for v in color.apply([r, g, b]) {
+                            for v in develop(&color, [r, g, b]) {
                                 assert!(v.is_finite() && v >= 0.0, "{v} for {r} {g} {b}");
                             }
                         }
@@ -462,8 +541,8 @@ mod tests {
         for matrix in [[[0.0; 3]; 3], [[f32::NAN; 3]; 3]] {
             let multipliers = [f32::NAN, 0.0, -1.0];
             let color = CameraColor::new(&canon.camera, multipliers, matrix, None, None);
-            assert_eq!(color.multipliers(), [1.0; 3]);
-            assert_gray(color.apply([0.5; 3]), 0.5, "no matrix");
+            assert_eq!(color.balance().multipliers(), [1.0; 3]);
+            assert_gray(develop(&color, [0.5; 3]), 0.5, "no matrix");
         }
     }
 }
