@@ -138,6 +138,9 @@ pub enum ColorMode {
 pub struct Metadata {
     /// The camera's clock reading in Unix seconds, as if the clock were in UTC.
     pub captured: Option<i64>,
+    /// How far into that second, in billionths. `None` if the file does not
+    /// say, which is not the same as 0.
+    pub captured_nanos: Option<u32>,
     pub camera: String,
     pub lens: String,
     pub iso: Option<f32>,

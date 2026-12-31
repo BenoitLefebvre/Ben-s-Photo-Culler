@@ -256,6 +256,7 @@ fn put_option<T>(out: &mut Vec<u8>, value: Option<T>, put: impl Fn(&mut Vec<u8>,
 
 fn put_metadata(out: &mut Vec<u8>, m: &Metadata) {
     put_option(out, m.captured, |out, v| out.extend(v.to_le_bytes()));
+    put_option(out, m.captured_nanos, |out, v| out.extend(v.to_le_bytes()));
     put_bytes(out, m.camera.as_bytes());
     put_bytes(out, m.lens.as_bytes());
     for number in [m.iso, m.shutter, m.aperture, m.focal, m.exposure_bias] {
@@ -412,6 +413,7 @@ impl<'a> Fields<'a> {
     fn metadata(&mut self) -> io::Result<Metadata> {
         Ok(Metadata {
             captured: self.option(Self::i64)?,
+            captured_nanos: self.option(Self::u32)?,
             camera: self.text()?,
             lens: self.text()?,
             iso: self.option(Self::f32)?,
@@ -489,6 +491,7 @@ mod tests {
     fn metadata() -> Metadata {
         Metadata {
             captured: Some(-5),
+            captured_nanos: Some(380_000_000),
             camera: "Caméra".into(),
             lens: "Lens".into(),
             iso: Some(100.0),

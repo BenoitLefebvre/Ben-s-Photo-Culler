@@ -343,3 +343,48 @@ fn a_blank_exif_copyright_is_none() {
     let copyright = read("a.jpg", jpeg_with(&[exif])).copyright;
     assert_eq!(copyright.as_deref(), Some("A"));
 }
+
+#[test]
+fn capture_time_has_its_fraction_if_the_file_says_it() {
+    let nanos = |date_tag: u16, fraction_tag: u16, fraction: &str| {
+        let inner_at = 8 + 2 + 12 + 4;
+        // A directory of its own, moved to where the first one ends.
+        let mut inner = tiff(&[
+            (date_tag, 2, text("2024:02:03 04:05:06")),
+            (fraction_tag, 2, text(fraction)),
+        ]);
+        inner.drain(..8);
+        for entry in inner[2..26].as_chunks_mut::<12>().0 {
+            let len = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+            if len > 4 {
+                let at = u32::from_le_bytes(entry[8..].try_into().unwrap());
+                entry[8..].copy_from_slice(&(at - 8 + inner_at).to_le_bytes());
+            }
+        }
+        let mut exif = tiff(&[(0x8769, 4, inner_at.to_le_bytes().to_vec())]);
+        exif.extend(inner);
+        let metadata = read("a.jpg", jpeg_with(&[exif_segment(&exif)]));
+        assert_eq!(metadata.captured, Some(1_706_933_106));
+        metadata.captured_nanos
+    };
+    let (date, fraction) = (0x9003, 0x9291);
+    for (text, expected) in [
+        ("38", Some(380_000_000)),
+        ("03", Some(30_000_000)),
+        ("7", Some(700_000_000)),
+        ("00", Some(0)),
+        ("123456 ", Some(123_456_000)),
+        ("1234567899", Some(123_456_789)),
+        ("", None),
+        ("  ", None),
+        ("-1", None),
+        ("3x", None),
+    ] {
+        assert_eq!(nanos(date, fraction, text), expected, "{text:?}");
+    }
+    // Each date has a fraction of its own.
+    let (digitized, its_fraction) = (0x9004, 0x9292);
+    assert_eq!(nanos(digitized, its_fraction, "5"), Some(500_000_000));
+    assert_eq!(nanos(digitized, fraction, "5"), None);
+    assert_eq!(nanos(date, its_fraction, "5"), None);
+}

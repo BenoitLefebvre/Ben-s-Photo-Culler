@@ -197,10 +197,15 @@ fn from_exif(exif: &Exif) -> Metadata {
             .unwrap_or_default()
     };
     // The time zone is left out on purpose, see `Metadata::captured`.
-    let captured = [ExifTag::DateTimeOriginal, ExifTag::CreateDate]
+    let dates = [
+        (ExifTag::DateTimeOriginal, ExifTag::SubSecTimeOriginal),
+        (ExifTag::CreateDate, ExifTag::SubSecTimeDigitized),
+    ];
+    let captured = dates
         .into_iter()
-        .find_map(|tag| exif.get(tag)?.as_datetime())
-        .map(|time| time.into_naive().and_utc().timestamp());
+        .find_map(|(date, fraction)| Some((exif.get(date)?.as_datetime()?, fraction)))
+        .map(|(time, fraction)| (time.into_naive().and_utc().timestamp(), fraction));
+    let captured_nanos = captured.and_then(|(_, fraction)| nanos(&text(fraction)));
     let gps = exif
         .gps_info()
         .and_then(|gps| Some((gps.latitude_decimal()?, gps.longitude_decimal()?)));
@@ -220,7 +225,8 @@ fn from_exif(exif: &Exif) -> Metadata {
         .collect();
     tags.sort();
     Metadata {
-        captured,
+        captured: captured.map(|(seconds, _)| seconds),
+        captured_nanos,
         camera: camera_name(&text(ExifTag::Make), &text(ExifTag::Model)),
         lens: text(ExifTag::LensModel),
         iso: positive(ExifTag::ISOSpeedRatings),
@@ -239,6 +245,14 @@ fn from_exif(exif: &Exif) -> Metadata {
         keywords: Vec::new(),
         copyright: culler_xmp::copyright_notice(&text(ExifTag::Copyright)),
     }
+}
+
+/// The digits after the decimal point of a second, as billionths.
+fn nanos(digits: &str) -> Option<u32> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    format!("{:0<9.9}", digits).parse().ok()
 }
 
 /// A tag's value for people to read.
