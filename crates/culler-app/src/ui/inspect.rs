@@ -8,7 +8,6 @@ use eframe::egui::{
     Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };
 
-use super::{filter_bar, marks};
 use crate::app::{CullerApp, Mode, why_no_focus};
 use crate::command::Command;
 use crate::exposure::{BARS, Bars};
@@ -20,21 +19,6 @@ const HISTOGRAM: f32 = 56.0;
 /// Where to look for the marks of a photo in the loupe. Those of the image with
 /// all pixels are not made, as it would take a second one in memory.
 pub const IN_LOUPE: &[Size] = &[Size::Large, Size::Grid];
-
-/// The button in the toolbar that marks where the camera focused.
-pub fn button(ui: &mut Ui, app: &mut CullerApp) {
-    let is_on = app.inspection.shows_focus;
-    let (rect, response) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
-    let name = "Focus point";
-    marks::finish_button(ui, rect, &response, name, is_on, |painter, at, color| {
-        let color = if is_on { theme::FOCUS } else { color };
-        marks::focus_frame(painter, at, color);
-    });
-    let response = response.on_hover_text("Mark where the camera focused (A)");
-    if filter_bar::is_clicked(app, &response) {
-        app.run(Command::ToggleFocus);
-    }
-}
 
 /// Draws all marks that are on over `rect`, where all of the photo is drawn.
 /// `sizes` are the images whose marks will do, the best first.

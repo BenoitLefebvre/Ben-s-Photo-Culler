@@ -196,8 +196,8 @@ fn toolbar(window: &Window) -> Vec<(String, Rect)> {
 #[test]
 fn the_smallest_window_has_room_for_every_button_in_the_toolbar() {
     let fixture = five();
-    for (width, others) in [(900.0, 0), (900.0, 2), (1100.0, 2), (1440.0, 2)] {
-        for (name, label) in ["To print", "Client"].iter().take(others).enumerate() {
+    for (width, labels) in [(900.0, 0), (900.0, 2), (1100.0, 2), (1440.0, 2)] {
+        for (name, label) in ["To print", "Client"].iter().take(labels).enumerate() {
             let label = sidecar(&format!(r#"xmp:Label="{label}""#));
             fixture.write(&format!("{}.xmp", ["d", "e"][name]), label);
         }
@@ -212,11 +212,12 @@ fn the_smallest_window_has_room_for_every_button_in_the_toolbar() {
             (Section::Ratings, Value::Stars(5)),
         ]);
         let after = toolbar(&window);
-        // Two panels, 13 ratings and labels, the bar, the focus point, the search,
-        // the stacks, the order and its menu, and the X that has just come.
-        let stacks = if width < 1000.0 { 1 } else { 2 };
-        assert_eq!(before.len(), 20 + stacks + others, "{before:?}");
-        assert_eq!(after.len(), 21 + stacks + others, "{after:?}");
+        // Two panels, 13 ratings and labels, the bar, the search, the order and its
+        // menu, those for how photos are shown and for the stacks, and the X that
+        // has just come.
+        let others = labels + if width < 1000.0 { 3 } else { 5 };
+        assert_eq!(before.len(), 19 + others, "{before:?}");
+        assert_eq!(after.len(), 20 + others, "{after:?}");
         for buttons in [&before, &after] {
             for pair in buttons.windows(2) {
                 let is_apart = pair[0].1.right() <= pair[1].1.left() + 0.1;
@@ -225,7 +226,7 @@ fn the_smallest_window_has_room_for_every_button_in_the_toolbar() {
             assert!(buttons[0].1.left() >= 0.0);
             assert!(buttons.last().unwrap().1.right() <= width);
         }
-        for ((name, a), (_, b)) in before.iter().zip(&after).take(14 + others) {
+        for ((name, a), (_, b)) in before.iter().zip(&after).take(14 + labels) {
             assert_eq!(a, b, "{name} moved");
         }
     }

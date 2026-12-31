@@ -1,9 +1,9 @@
 //! The bar at the top: filter, order, and the buttons that hide the panels.
 
 use culler_core::SortKey;
-use eframe::egui::{Align, ComboBox, Layout, Ui, vec2};
+use eframe::egui::{Align, ComboBox, Context, Layout, Ui, vec2};
 
-use super::{clocks, filter_bar, inspect, marks, search, stacks};
+use super::{clocks, filter_bar, marks, search, stacks, view};
 use crate::app::CullerApp;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
@@ -13,7 +13,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     let row = Layout::left_to_right(Align::Center);
     ui.allocate_ui_with_layout(size, row, |ui| {
         ui.set_min_height(size.y);
-        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().item_spacing.x = space(ui.ctx());
         panel_button(ui, "folders", true, &mut app.settings.shows_folders);
         gap(ui);
         filter_bar::button(ui, app);
@@ -26,7 +26,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             gap(ui);
             search::button(ui, app);
             // At this end, since "Clear" comes and goes at the other one.
-            inspect::button(ui, app);
+            view::buttons(ui, app);
             gap(ui);
             let rest = Layout::left_to_right(Align::Center);
             ui.with_layout(rest, |ui| filter_bar::active(ui, app));
@@ -35,6 +35,11 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     if (&filter, sort) != (&app.filter, app.sort) {
         app.view_changed();
     }
+}
+
+/// Between all buttons. In a narrow window the labels need some of it.
+pub fn space(ctx: &Context) -> f32 {
+    if stacks::has_two(ctx) { 6.0 } else { 4.0 }
 }
 
 /// Between groups, on top of the space between all buttons. A narrow window has no

@@ -2,29 +2,33 @@
 
 use culler_core::{Filter, Section};
 use eframe::egui::{
-    Align2, Color32, FontId, Label, Painter, Pos2, Rect, Response, RichText, Role, Sense, Shape,
-    Stroke, Ui, Vec2, WidgetInfo, pos2, vec2,
+    Align2, Color32, Context, FontId, Label, Painter, Pos2, Rect, Response, RichText, Role, Sense,
+    Shape, Stroke, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
-use super::super::{marks, stacks, status};
+use super::super::{marks, stacks, status, view};
 use super::{choices, is_clicked, names};
 use crate::app::{CullerApp, Mode};
 use crate::theme;
 
 const TITLE: &str = "More filters";
 const CLEAR: f32 = 22.0;
-/// Room for the right end of the toolbar without the stacks, until it is known.
-const RIGHT: f32 = 260.0;
 /// Less room than this is not worth a text.
 const SHORTEST: f32 = 60.0;
 
-/// The ratings and labels, the button that shows and hides the bar, and while anything
-/// is checked, one to clear it.
+/// Room for the right end of the toolbar, until it is known.
+fn right_end(ctx: &Context) -> f32 {
+    let others = if stacks::has_two(ctx) { 230.0 } else { 208.0 };
+    others + stacks::room(ctx) + view::room(ctx)
+}
+
+/// The ratings and labels, the button that shows and hides the bar, and while
+/// anything is checked, one to clear it.
 pub fn button(ui: &mut Ui, app: &mut CullerApp) {
     let start = ui.cursor().min;
     let is_grid = app.mode == Mode::Grid;
     let right = app.filter_choices.right;
-    let right = right.unwrap_or_else(|| RIGHT + stacks::room(ui.ctx()));
+    let right = right.unwrap_or_else(|| right_end(ui.ctx()));
     let end = ui.ctx().content_rect().right() - right;
     // In the loupe, a star is always the rating of the photo.
     if is_grid {

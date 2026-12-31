@@ -186,11 +186,11 @@ fn nothing_in_the_row_moves_or_overlaps() {
             let found = all.iter().find(|(other, _)| other == name);
             found.unwrap_or_else(|| panic!("no {name}: {all:?}")).1
         };
-        // Of the size of its neighbor, which comes right after it.
+        // The next one is close to it, and the search has the same size.
         let button = place(&plain, BUTTON);
         let at = plain.iter().position(|(name, _)| name == BUTTON).unwrap();
-        assert!(plain[at + 1].0.starts_with("Find photos by name"));
-        assert_eq!(button.size(), plain[at + 1].1.size());
+        assert!(plain[at + 1].1.left() - button.right() < 3.0);
+        assert_eq!(button.size(), place(&plain, "Find photos by name").size());
         let check = |window: &mut Window, what: &str| {
             for _ in 0..2 {
                 window.click(BUTTON);

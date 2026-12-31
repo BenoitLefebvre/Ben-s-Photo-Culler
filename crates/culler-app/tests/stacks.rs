@@ -924,7 +924,7 @@ fn toolbar(window: &Window) -> Vec<egui::Rect> {
 
 #[test]
 fn nothing_in_the_toolbar_moves_for_the_stacks() {
-    for (width, count) in [(900.0, 21), (999.0, 21), (1000.0, 22), (1440.0, 22)] {
+    for (width, count) in [(900.0, 22), (999.0, 22), (1000.0, 24), (1440.0, 24)] {
         let fixture = two_bursts();
         let mut window = Window::new(fixture.window_config(), vec2(width, 1200.0), 1.0);
         window.app().settings.thumbnail_size = 130.0;

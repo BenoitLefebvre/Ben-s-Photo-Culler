@@ -32,6 +32,7 @@ mod stacks;
 pub(crate) mod status;
 mod tile;
 mod toolbar;
+mod view;
 
 use std::ops::RangeInclusive;
 
