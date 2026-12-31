@@ -8,6 +8,10 @@
     expect(dead_code, reason = "nothing develops RAW photos yet")
 )]
 mod camera;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "nothing develops RAW photos yet")
+)]
 mod noise;
 #[cfg_attr(
     not(test),
