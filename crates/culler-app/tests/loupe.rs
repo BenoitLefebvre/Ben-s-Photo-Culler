@@ -1470,18 +1470,26 @@ fn a_message_does_not_cover_that_the_photo_is_loading() {
     let fixture = large();
     let long = "20260102_120001-0500_IMG_0001.jpg";
     fs::rename(fixture.path("a.jpg"), fixture.path(long)).unwrap();
-    let mut window = real_window(&fixture, 3, vec2(900.0, 600.0), 1.0);
+    let gate = Gate::for_full_size();
+    let mut config = fixture.window_config();
+    config.library.decoder = gate.decoder();
+    let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| {
+        app.library.progress() == (3, 3) && app.selection.visible().len() == 3
+    });
     window.press(Key::ArrowRight);
     window.press(Key::Num2);
     window.press(Key::Space);
     window.press(Key::ArrowRight);
     settled(&mut window);
-    window.press_with(CMD, Key::Z);
-    window.press(Key::Z);
-    let Some(loading) = window.harness.query_by_label("Loading…") else {
-        panic!("the photo was too quick for this test");
-    };
-    let loading = loading.rect();
+    // Not `run`, which goes on while other photos arrive: the zoom is only shown
+    // for 1.2 s, and each frame takes 0.25 s.
+    window.harness.key_press_modifiers(CMD, Key::Z);
+    window.harness.run_steps(2);
+    window.harness.key_press(Key::Z);
+    window.harness.run_steps(2);
+    let loading = window.harness.get_by_label("Loading…").rect();
     let undone = window.harness.get_by_label_contains("Undone").rect();
     let zoom = window.harness.get_by_label("100%").rect();
     assert!(zoom.bottom() < undone.top(), "{zoom:?} {undone:?}");
