@@ -21,8 +21,8 @@ const LIT: Color32 = Color32::from_gray(0xee);
 const UNLIT: Color32 = Color32::from_gray(0x1c);
 
 const MARGIN: f32 = 10.0;
-/// The height of the large numbers where there is enough room. Then the display
-/// grows no wider: spread apart, it would not look like one.
+/// The height of the large numbers where there is enough room. In a wider panel,
+/// only the space between the left and the right ones grows.
 const TALLEST: f32 = 38.0;
 /// The small ones, compared to these.
 const SMALL: f32 = 0.56;
@@ -194,9 +194,8 @@ fn segments(sign: char) -> u8 {
 pub fn show(ui: &mut Ui, metadata: Option<&Metadata>, is_one_of_many: bool) {
     let shutter_and_aperture =
         ONE_OVER + (SHUTTER_DIGITS + APERTURE_DIGITS) as f32 * ADVANCE + 0.3 + SLANT;
-    let widest = shutter_and_aperture * TALLEST + 2.0 * MARGIN;
-    let width = ui.available_width().min(widest.round());
-    let tall = (width - 2.0 * MARGIN) / shutter_and_aperture;
+    let width = ui.available_width();
+    let tall = ((width - 2.0 * MARGIN) / shutter_and_aperture).min(TALLEST);
     let small = tall * SMALL;
     let (camera_font, lens_font) = (theme::body(), theme::small());
     let (camera_line, lens_line) = (camera_font.size * 1.3, lens_font.size * 1.3);
