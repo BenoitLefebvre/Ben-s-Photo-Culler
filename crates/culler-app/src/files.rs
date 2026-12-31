@@ -26,6 +26,7 @@ use culler_core::files::{Done, FilePlan, Skipped, Work};
 use culler_core::{Photo, PhotoId};
 
 pub(crate) use crate::moved::{Lot, Mover};
+pub(crate) use prepare::is_in_trash;
 pub use repair::{Leftover, Repaired, forget_leftover, leftover, repair_leftover};
 pub use worker::FileWorker;
 

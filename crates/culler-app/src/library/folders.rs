@@ -65,7 +65,12 @@ impl Library {
                 _ => return None,
             })
         });
-        self.files.folder_changes.extend(changes);
+        for change in changes.collect::<Vec<_>>() {
+            if let FolderChange::Named { from, to } = &change {
+                self.follow_held_in(from, to);
+            }
+            self.files.folder_changes.push(change);
+        }
     }
 
     /// Takes over a change in `folders` and in the corrections of clocks, before

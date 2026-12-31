@@ -13,11 +13,15 @@
 //! - Its sidecar must still say what it said when the photo was rated. If it says
 //!   what is noted, that has been saved already; anything else is newer.
 //!
+//! The search takes time, and the user can work on files meanwhile. So an answer that
+//! was found before such work is not used. Where that has put the photos is known, and
+//! they are looked for there. While work is going on, nothing is looked for.
+//!
 //! A thread of its own writes the file, also while the window draws nothing. A lock
 //! beside it keeps a second instance of the app from taking the ratings of the
 //! first one for those of a crash.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -32,9 +36,12 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use super::Library;
+use super::ratings::file_in;
 use super::track::{add, label_in};
+use crate::files::is_in_trash;
 use crate::files::{is_same_time, stamp};
 use crate::jobs::{Finished, Outbox};
+use crate::moved::Moved;
 use crate::unsaved::marks_of;
 
 /// What has not waited for this long is not noted.
@@ -44,6 +51,8 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const TOGETHER: Duration = Duration::from_millis(200);
 
 const VERSION: u32 = 1;
+
+const UNCLEAR: &str = "When the app was started again, it was not clear which photo this was for.";
 
 #[derive(Serialize, Deserialize)]
 struct Content {
@@ -201,11 +210,38 @@ impl Held {
         Ok((found.size == self.size && is_same).then_some(found.number))
     }
 
-    /// Finds the photo. This can take long on a drive that does not answer.
-    fn find(&self) -> Place {
+    /// Whether the photo is still at `path`.
+    fn is_still_at(&self, path: &Path) -> bool {
+        self.is_at(path).is_ok_and(|found| found.is_some())
+    }
+
+    /// Every place where it can be.
+    fn all_places(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.photo).chain(&self.places)
+    }
+
+    /// Changes every place where it can be. Returns whether there is one left.
+    fn change_places(&mut self, change: impl Fn(&Path) -> Option<PathBuf>) -> bool {
+        let mut now: Vec<PathBuf> = Vec::new();
+        for path in self.all_places().filter_map(|path| change(path)) {
+            if !now.contains(&path) {
+                now.push(path);
+            }
+        }
+        if now.is_empty() {
+            return false;
+        }
+        self.photo = now.remove(0);
+        self.places = now;
+        true
+    }
+
+    /// Finds the photo. This can take long on a drive that does not answer. Of those
+    /// in `known`, it is known where all their files are.
+    fn find(&self, known: &[Photo], folders: &mut Folders) -> Place {
         let mut found: Vec<(&PathBuf, u64)> = Vec::new();
         let mut is_away = false;
-        for path in std::iter::once(&self.photo).chain(&self.places) {
+        for path in self.all_places() {
             match self.is_at(path) {
                 // The same file can be found under two spellings of its name.
                 Ok(Some(number)) if found.iter().all(|(_, other)| *other != number) => {
@@ -225,20 +261,28 @@ impl Held {
             [(path, _), ..] if self.is_copied && *path == self.photo => path,
             _ => return Place::Unclear,
         };
+        if let Some(photo) = known.iter().find(|photo| photo.primary == *path) {
+            return Place::At(Box::new(photo.clone()));
+        }
         let folder = path.parent().unwrap_or(path);
-        let Ok(photos) = scan(folder, false) else {
-            return Place::Away;
-        };
-        // A drive can list accents in another form.
-        let key = composed_path(path);
-        let is_it = |photo: &Photo| composed_path(&photo.primary) == key;
-        match photos.into_iter().find(is_it) {
-            Some(photo) => Place::At(Box::new(photo)),
-            // It belongs to a RAW that was not there before.
-            None => Place::Unclear,
+        let photos = folders.entry(folder.to_owned()).or_insert_with(|| {
+            let photos = scan(folder, false).ok()?.into_iter();
+            // A drive can list accents in another form.
+            Some(photos.map(|p| (composed_path(&p.primary), p)).collect())
+        });
+        match photos {
+            None => Place::Away,
+            Some(photos) => match photos.get(&composed_path(path)) {
+                Some(photo) => Place::At(Box::new(photo.clone())),
+                // It belongs to a RAW that was not there before.
+                None => Place::Unclear,
+            },
         }
     }
 }
+
+/// The photos in each folder, or `None` if it cannot be read.
+type Folders = HashMap<PathBuf, Option<HashMap<PathBuf, Photo>>>;
 
 /// Where a photo of the note is.
 #[derive(Debug, Clone, PartialEq)]
@@ -253,11 +297,19 @@ pub(crate) enum Place {
 
 pub(crate) enum HeldEvent {
     /// What a run before this one has left. Comes once.
-    Read(Vec<Held>),
+    Read {
+        left: Vec<Held>,
+        /// The last ones could not be noted, so these can be older ones.
+        doubtful: Vec<Held>,
+    },
     /// The note could not be read, and was put aside at this path.
     Unreadable(PathBuf),
-    /// The answer to `look`.
-    Found(Vec<(Held, Place)>),
+    /// There is a note at this path, but it cannot be locked, and so is not read.
+    Locked(PathBuf, String),
+    /// Nothing can be noted now. Comes once.
+    CannotNote(String),
+    /// The answer to the search with this number.
+    Found(u64, Place),
 }
 
 /// With the time from which it waits. `None` if it is to be noted at once.
@@ -266,22 +318,53 @@ pub(super) type Waiting = (Held, Option<Instant>);
 enum Order {
     /// All that waits now.
     Set(Vec<Waiting>),
+    /// The user knows of the doubtful ones.
+    Told,
     Close,
+}
+
+/// Of a run before this one, and not found yet.
+struct Left {
+    held: Held,
+    /// Where work of this run has put it, if it was the right one.
+    known: Vec<Photo>,
+    /// The number of the search for it that is going on.
+    search: Option<u64>,
+    /// Its folder or drive was missing at the last search.
+    is_away: bool,
+    /// This run has put it into the Trash, and undo can bring it back. That leaves a
+    /// sidecar there that was not there before, so none is written meanwhile.
+    is_in_trash: bool,
+}
+
+impl Left {
+    fn new(held: Held) -> Self {
+        Self {
+            held,
+            known: Vec::new(),
+            search: None,
+            is_away: false,
+            is_in_trash: false,
+        }
+    }
 }
 
 pub(super) struct HeldNote {
     orders: Sender<Order>,
     thread: Option<JoinHandle<()>>,
     outbox: Arc<Outbox>,
-    /// Of a run before this one, and not found yet.
-    left: Vec<Held>,
-    /// The same, while they are looked for.
-    looking: Vec<Held>,
+    left: Vec<Left>,
+    last_search: u64,
+    /// Some of them are to be looked for as soon as that is possible.
+    is_due: bool,
+    /// What the user is told about those that are away.
+    missing: Vec<String>,
+    /// Called by each search before its answers.
+    #[cfg(test)]
+    pub(super) hold: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(super) is_read: bool,
     /// What was set last.
     last: Vec<Waiting>,
-    /// Photos of which the user knows that they are missing.
-    told: HashSet<PathBuf>,
 }
 
 impl HeldNote {
@@ -289,7 +372,7 @@ impl HeldNote {
     pub fn open(file: PathBuf, outbox: Arc<Outbox>) -> Self {
         let (orders, received) = channel();
         let to = Arc::clone(&outbox);
-        let work = move || Note::open(file, &to).work(&received);
+        let work = move || Note::open(file, to).work(&received);
         let thread = thread::Builder::new().name("held ratings".to_owned());
         Self {
             orders,
@@ -297,10 +380,13 @@ impl HeldNote {
             thread: thread.spawn(work).ok(),
             outbox,
             left: Vec::new(),
-            looking: Vec::new(),
+            last_search: 0,
+            is_due: false,
+            missing: Vec::new(),
+            #[cfg(test)]
+            hold: None,
             is_read: false,
             last: Vec::new(),
-            told: HashSet::new(),
         }
     }
 
@@ -312,27 +398,132 @@ impl HeldNote {
         }
     }
 
-    /// Finds the photos of a run before this one, but not those in `busy`.
-    fn look(&mut self, busy: &[PathBuf]) {
-        let is_free = |held: &mut Held| {
-            let mut places = std::iter::once(&held.photo).chain(&held.places);
-            !places.any(|place| busy.contains(place))
-        };
-        let free: Vec<_> = self.left.extract_if(.., is_free).collect();
-        if free.is_empty() {
-            return;
+    /// Finds the photos of a run before this one, but not those that `is_busy` says
+    /// can be on their way. With `all`, also those that were away.
+    fn look(&mut self, all: bool, is_busy: impl Fn(&Path) -> bool) {
+        self.is_due = false;
+        // One drive that does not answer must not keep the others waiting.
+        let mut searches: HashMap<PathBuf, Vec<(u64, Held, Vec<Photo>)>> = HashMap::new();
+        let is_next =
+            |left: &&mut Left| left.search.is_none() && !left.is_in_trash && (all || !left.is_away);
+        for left in self.left.iter_mut().filter(is_next) {
+            if left.held.all_places().any(|path| is_busy(path)) {
+                self.is_due = true;
+                continue;
+            }
+            self.last_search += 1;
+            left.search = Some(self.last_search);
+            let folder = left.held.photo.parent().unwrap_or(&left.held.photo);
+            let search = (self.last_search, left.held.clone(), left.known.clone());
+            searches.entry(folder.to_owned()).or_default().push(search);
         }
-        self.looking.extend(free.iter().cloned());
-        let outbox = Arc::clone(&self.outbox);
-        // A drive that does not answer must not keep others from being noted.
-        thread::spawn(move || {
-            let find = |held: Held| {
-                let place = held.find();
-                (held, place)
-            };
-            let found = free.into_iter().map(find).collect();
-            outbox.send(Finished::Held(HeldEvent::Found(found)));
+        for search in searches.into_values() {
+            let outbox = Arc::clone(&self.outbox);
+            #[cfg(test)]
+            let hold = self.hold.clone();
+            thread::spawn(move || {
+                let mut folders = Folders::new();
+                let answers = search.into_iter().map(|(number, held, known)| {
+                    HeldEvent::Found(number, held.find(&known, &mut folders))
+                });
+                #[cfg(test)]
+                let answers = {
+                    let all: Vec<_> = answers.collect();
+                    if let Some(hold) = hold {
+                        hold();
+                    }
+                    all.into_iter()
+                };
+                for answer in answers {
+                    outbox.send(Finished::Held(answer));
+                }
+            });
+        }
+    }
+
+    /// Photos are about to be moved. What the search finds from now on can be wrong by
+    /// the time it is heard of.
+    fn stop_looking(&mut self) {
+        for left in &mut self.left {
+            if left.search.take().is_some() {
+                left.is_away = false;
+                self.is_due = true;
+            }
+        }
+    }
+
+    /// Follows the photos that the app has moved, all at once, as they can have swapped
+    /// their names. Returns those of which nobody knows where they are.
+    fn follow(&mut self, moved: &[Moved]) -> Vec<Held> {
+        if self.left.is_empty() || moved.is_empty() {
+            return Vec::new();
+        }
+        self.stop_looking();
+        let places: HashMap<PathBuf, _> = moved
+            .iter()
+            .map(|Moved { from, to }| {
+                let to = to.as_ref();
+                let now = to.map(|to| (file_in(to, from).unwrap_or(&to.primary), to));
+                (composed_path(from), now)
+            })
+            .collect();
+        let mut lost = Vec::new();
+        self.left.retain_mut(|left| {
+            let held = &mut left.held;
+            let ways = held
+                .all_places()
+                .map(|path| places.get(&composed_path(path)));
+            let ways: Vec<_> = ways.flatten().flatten().collect();
+            left.is_away &= ways.is_empty();
+            for (now, photo) in ways {
+                if photo.primary != *now {
+                    continue;
+                }
+                let is_it = photo.size == held.size
+                    && is_same_time(Some(time(held.modified)), Some(photo.modified));
+                if is_it {
+                    // Another drive can have rounded it.
+                    held.modified = nanoseconds(photo.modified);
+                }
+                left.known.push((*photo).clone());
+            }
+            let is_somewhere = held.change_places(|path| match places.get(&composed_path(path)) {
+                Some(now) => now.map(|(now, _)| now.to_owned()),
+                None => Some(path.to_owned()),
+            });
+            left.is_in_trash = held.all_places().any(|path| is_in_trash(path));
+            if !is_somewhere {
+                lost.push(held.clone());
+            }
+            is_somewhere
         });
+        self.is_due = true;
+        self.tell_missing();
+        lost
+    }
+
+    fn rename_folder(&mut self, from: &Path, to: &Path) {
+        self.stop_looking();
+        for left in &mut self.left {
+            left.known.clear();
+            left.is_away &= !left.held.all_places().any(|path| path.starts_with(from));
+            left.held.change_places(|path| {
+                let below = path.strip_prefix(from);
+                Some(below.map_or(path.to_owned(), |below| to.join(below)))
+            });
+        }
+        self.is_due = true;
+        self.tell_missing();
+    }
+
+    fn tell_missing(&mut self) {
+        let missing = self.left.iter().filter(|left| left.is_away);
+        self.missing = missing
+            .map(|left| {
+                let marks = marks_of(&left.held.change());
+                format!("{}: {marks}", left.held.photo.display())
+            })
+            .collect();
     }
 
     /// Waits until the file is as it was set last, but not for ever.
@@ -352,68 +543,101 @@ struct Note {
     /// that, and if another instance has it: then nothing is noted.
     lock: Option<File>,
     written: Vec<Held>,
+    /// There is one that was put aside.
+    has_doubtful: bool,
+    /// The user knows that nothing can be noted.
+    is_told: bool,
+    outbox: Arc<Outbox>,
 }
 
 impl Note {
-    fn open(file: PathBuf, outbox: &Outbox) -> Self {
+    fn open(file: PathBuf, outbox: Arc<Outbox>) -> Self {
         let mut note = Self {
             file,
             lock: None,
             written: Vec::new(),
+            has_doubtful: false,
+            is_told: false,
+            outbox,
         };
+        note.has_doubtful = note.doubtful().exists();
         let start = Instant::now();
-        // The app can be started again before the last one has quite ended.
-        while note.file.exists() && !note.take_lock() && start.elapsed() < PATIENCE {
-            thread::sleep(Duration::from_millis(20));
-        }
-        if note.lock.is_some() {
-            match note.read() {
-                Ok(held) => note.written = held,
-                Err(_) => {
-                    let aside = note.file.with_extension("unreadable.json");
-                    let _ = fs::rename(&note.file, &aside);
-                    outbox.send(Finished::Held(HeldEvent::Unreadable(aside)));
+        while note.file.exists() || note.has_doubtful {
+            match note.take_lock() {
+                // The app can be started again before the last one has quite ended.
+                Ok(false) if start.elapsed() < PATIENCE => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Ok(_) => break,
+                Err(error) => {
+                    let event = HeldEvent::Locked(note.file.clone(), reason(&error));
+                    note.tell(event);
+                    break;
                 }
             }
         }
-        let held = note.written.clone();
-        outbox.send(Finished::Held(HeldEvent::Read(held)));
+        let mut doubtful = Vec::new();
+        if note.lock.is_some() {
+            note.written = note.read_or_put_aside(&note.file);
+            doubtful = note.read_or_put_aside(&note.doubtful());
+        }
+        let left = note.written.clone();
+        note.tell(HeldEvent::Read { left, doubtful });
         note
     }
 
-    fn take_lock(&mut self) -> bool {
+    fn tell(&self, event: HeldEvent) {
+        self.outbox.send(Finished::Held(event));
+    }
+
+    /// Where the note goes if the last ratings cannot be added to it.
+    fn doubtful(&self) -> PathBuf {
+        self.file.with_extension("doubtful.json")
+    }
+
+    /// Whether this instance has the lock now. `Err` if nobody can have it.
+    fn take_lock(&mut self) -> io::Result<bool> {
         if self.lock.is_none() {
-            self.lock = lock(&self.file.with_extension("lock")).ok().flatten();
+            self.lock = lock(&self.file.with_extension("lock"))?;
         }
-        self.lock.is_some()
+        Ok(self.lock.is_some())
     }
 
     /// Whether the file may be written now. Not if another instance has it, or has
     /// left something in it since this one was started: the next start reads that.
-    fn may_write(&mut self) -> bool {
+    fn may_write(&mut self) -> io::Result<bool> {
         if self.lock.is_some() {
-            return true;
+            return Ok(true);
         }
-        if !self.take_lock() {
-            return false;
-        }
-        if self.file.exists() {
+        if self.take_lock()? && (self.file.exists() || self.doubtful().exists()) {
             self.lock = None;
         }
-        self.lock.is_some()
+        Ok(self.lock.is_some())
     }
 
-    fn read(&self) -> io::Result<Vec<Held>> {
-        let text = match fs::read(&self.file) {
-            Ok(text) => text,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
-        };
-        let content: Content = serde_json::from_slice(&text)?;
-        if content.version != VERSION {
-            return Err(ErrorKind::InvalidData.into());
+    fn read_or_put_aside(&self, file: &Path) -> Vec<Held> {
+        read(file).unwrap_or_else(|_| {
+            let aside = file.with_extension("unreadable.json");
+            let _ = fs::rename(file, &aside);
+            self.tell(HeldEvent::Unreadable(aside));
+            Vec::new()
+        })
+    }
+
+    /// Nothing can be written now. What the file has must not count as the last
+    /// ratings, and it can be renamed also on a full disk.
+    fn give_up(&mut self, error: &io::Error, due: &[Held]) {
+        if self.written.iter().any(|held| !due.contains(held)) {
+            let doubtful = self.doubtful();
+            let is_aside = fs::rename(&self.file, &doubtful).is_ok();
+            self.has_doubtful |= is_aside;
+            if is_aside || fs::remove_file(&self.file).is_ok() {
+                self.written.clear();
+            }
         }
-        Ok(content.ratings)
+        if !std::mem::replace(&mut self.is_told, true) {
+            self.tell(HeldEvent::CannotNote(reason(error)));
+        }
     }
 
     fn work(mut self, orders: &Receiver<Order>) {
@@ -427,6 +651,7 @@ impl Note {
             };
             match order {
                 Ok(Order::Set(now)) => waiting = Some(now),
+                Ok(Order::Told) => self.forget_doubtful(),
                 Err(RecvTimeoutError::Timeout) => {}
                 Ok(Order::Close) | Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -451,16 +676,50 @@ impl Note {
         let due: Vec<Held> = due.into_iter().map(|(held, _)| held.clone()).collect();
         let next = later.into_iter().map(|(_, since)| rest(since)).min();
         if due != self.written {
-            if !self.may_write() {
-                return Some(PATIENCE);
+            let written = match self.may_write() {
+                // Another app has it.
+                Ok(false) => return Some(PATIENCE),
+                Ok(true) => write(&self.file, &due),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = written {
+                self.give_up(&error, &due);
+                return Some(next.unwrap_or(PATIENCE).min(PATIENCE));
             }
-            match write(&self.file, &due) {
-                Ok(()) => self.written = due,
-                // Such as a full drive.
-                Err(_) => return Some(next.unwrap_or(PATIENCE).min(PATIENCE)),
-            }
+            self.written = due;
+            self.forget_doubtful();
         }
         next
+    }
+
+    fn forget_doubtful(&mut self) {
+        if self.has_doubtful && fs::remove_file(self.doubtful()).is_ok() {
+            self.has_doubtful = false;
+        }
+    }
+}
+
+fn read(file: &Path) -> io::Result<Vec<Held>> {
+    let text = match fs::read(file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let content: Content = serde_json::from_slice(&text)?;
+    if content.version != VERSION {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(content.ratings)
+}
+
+/// For a message.
+fn reason(error: &io::Error) -> String {
+    match error.kind() {
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "the disk is full".to_owned(),
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
+            "the app may not write there".to_owned()
+        }
+        _ => error.to_string(),
     }
 }
 
@@ -473,6 +732,11 @@ fn write(file: &Path, held: &[Held]) -> io::Result<()> {
         };
     }
     let folder = file.parent().unwrap_or(file);
+    // A stand-in for a full disk.
+    #[cfg(test)]
+    if folder.join("disk is full").exists() {
+        return Err(ErrorKind::StorageFull.into());
+    }
     fs::create_dir_all(folder)?;
     let mut new = NamedTempFile::new_in(folder)?;
     let content = Content {
@@ -523,8 +787,23 @@ impl Library {
         let Some(note) = &self.files.held_note else {
             return;
         };
-        let left = note.left.iter().chain(&note.looking);
-        let mut waiting: Vec<Waiting> = left.map(|held| (held.clone(), None)).collect();
+        if note.is_due {
+            self.look_for_some_held(false);
+        }
+        let Some(note) = &self.files.held_note else {
+            return;
+        };
+        let mut waiting: Vec<Waiting> = Vec::new();
+        for left in &note.left {
+            let mut held = left.held.clone();
+            // Work going on can put it there.
+            for path in left.held.all_places() {
+                let (places, is_copied) = self.files.places_of(path);
+                held.places.extend(places);
+                held.is_copied |= is_copied;
+            }
+            waiting.push((held, None));
+        }
         for (mut held, since) in self.ratings.waiting() {
             (held.places, held.is_copied) = self.files.places_of(&held.photo);
             waiting.push((held, since));
@@ -537,18 +816,80 @@ impl Library {
     }
 
     /// Looks for the photos that a run before this one has left with ratings. Not
-    /// before its file work is put right.
+    /// before its file work is put right, and not while files are moved.
     pub(super) fn look_for_held(&mut self) {
-        if !self.files.is_repair_over() || self.is_closed {
-            return;
-        }
-        let busy = match self.leftover() {
+        self.look_for_some_held(true);
+    }
+
+    fn look_for_some_held(&mut self, all: bool) {
+        let is_possible = self.files.is_repair_over() && !self.is_working_on_files();
+        let leftover = match self.leftover() {
             Some(_) => self.leftover_photos().to_vec(),
             None => Vec::new(),
         };
-        if let Some(note) = &mut self.files.held_note {
-            note.look(&busy);
+        let is_busy = |path: &Path| {
+            self.frozen.contains_key(path) || leftover.iter().any(|other| other == path)
+        };
+        // Taken out, since that looks into the rest of the library.
+        let Some(mut note) = self.files.held_note.take_if(|_| !self.is_closed) else {
+            return;
+        };
+        if is_possible {
+            note.look(all, is_busy);
+        } else {
+            note.is_due = !note.left.is_empty();
         }
+        self.files.held_note = Some(note);
+    }
+
+    /// To be called before photos are moved, or their folders.
+    pub(super) fn stop_looking_for_held(&mut self) {
+        if let Some(note) = &mut self.files.held_note {
+            note.stop_looking();
+        }
+    }
+
+    /// The app has moved photos. These can be those of ratings that are still to be
+    /// given to them.
+    pub(super) fn follow_held(&mut self, moved: &[Moved]) {
+        let Some(note) = &mut self.files.held_note else {
+            return;
+        };
+        // Also those whose sidecars were just about to be read.
+        let left = moved
+            .iter()
+            .filter_map(|it| self.ratings.take_left(&it.from));
+        note.left.extend(left.map(Left::new));
+        for held in note.follow(moved) {
+            let reason = "Nobody knows where the photo is.";
+            self.ratings.refuse(&held.photo, &held.change(), reason);
+        }
+    }
+
+    pub(super) fn follow_held_in(&mut self, from: &Path, to: &Path) {
+        let Some(note) = &mut self.files.held_note else {
+            return;
+        };
+        // Also those whose sidecars were just about to be read.
+        let left = self.ratings.take_left_in(from);
+        note.left.extend(left.into_iter().map(Left::new));
+        note.rename_folder(from, to);
+    }
+
+    /// Ratings of a run that was cut off, each with its photo, for which a folder or
+    /// drive is missing. They are saved once it is there.
+    pub fn missing_ratings(&self) -> &[String] {
+        let note = self.files.held_note.as_ref();
+        note.map_or(&[], |note| &note.missing)
+    }
+
+    /// Only for a user who has read them and says so.
+    pub fn forget_missing_ratings(&mut self) {
+        if let Some(note) = &mut self.files.held_note {
+            note.left.retain(|left| !left.is_away);
+            note.tell_missing();
+        }
+        self.note_held();
     }
 
     pub(super) fn apply_held(&mut self, event: HeldEvent) {
@@ -556,9 +897,18 @@ impl Library {
             return;
         };
         match event {
-            HeldEvent::Read(left) => {
+            HeldEvent::Read { left, doubtful } => {
                 note.is_read = true;
-                note.left = left;
+                note.left = left.into_iter().map(Left::new).collect();
+                for held in &doubtful {
+                    let reason = "This was given before the app was cut off. It may not be the \
+                                  last one, since that could not be noted.";
+                    self.ratings.refuse(&held.photo, &held.change(), reason);
+                }
+                if !doubtful.is_empty() {
+                    let _ = note.orders.send(Order::Told);
+                }
+                self.apply_sidecar_news();
                 self.look_for_held();
             }
             HeldEvent::Unreadable(file) => self.errors.push(format!(
@@ -566,50 +916,85 @@ impl Library {
                  note about them cannot be read. It is now “{}”.",
                 file.display()
             )),
-            HeldEvent::Found(found) => {
-                note.looking
-                    .retain(|held| !found.iter().any(|(other, _)| other == held));
-                for (held, place) in found {
-                    self.take_back_held(held, place);
+            HeldEvent::Locked(file, reason) => self.errors.push(format!(
+                "Ratings may be missing that were given just before the app was cut off. They \
+                 are in the note “{}”, which cannot be opened now: {reason}. The next start \
+                 tries again.",
+                file.display()
+            )),
+            HeldEvent::CannotNote(reason) => self.errors.push(format!(
+                "Ratings given to photos on their way are saved once they are there. If the app \
+                 is cut off before that, they are lost, because they cannot be noted now: \
+                 {reason}."
+            )),
+            HeldEvent::Found(number, place) => {
+                let mut all = note.left.iter();
+                // Else files were moved since then.
+                if let Some(index) = all.position(|left| left.search == Some(number)) {
+                    let left = note.left.remove(index);
+                    self.take_back_held(left, place);
+                    self.apply_sidecar_news();
+                    self.ratings.load_more();
                 }
-                self.apply_sidecar_news();
-                self.ratings.load_more();
             }
         }
         self.note_held();
     }
 
-    fn take_back_held(&mut self, held: Held, place: Place) {
+    fn take_back_held(&mut self, mut left: Left, place: Place) {
+        left.search = None;
+        let held = &left.held;
         let reason = match place {
             Place::At(photo) => {
-                let next_id = &mut self.next_id;
-                let id = *self.ids.entry(photo.primary.clone()).or_insert_with(|| {
-                    *next_id += 1;
-                    PhotoId(*next_id - 1)
-                });
-                return self.ratings.take_back(id, &photo, held);
-            }
-            Place::Away => {
-                let Some(note) = &mut self.files.held_note else {
-                    return;
-                };
-                if note.told.insert(held.photo.clone()) {
-                    self.errors.push(format!(
-                        "{}: {} is not saved yet, since the drive or folder is missing. It was \
-                         given before the app was cut off. The app keeps it, and saves it once \
-                         the photo is there.",
-                        held.photo.display(),
-                        marks_of(&held.change()),
-                    ));
+                let primary = &photo.primary;
+                let is_listed = self
+                    .ids
+                    .get(primary)
+                    .is_some_and(|id| self.index.contains_key(id));
+                let is_part =
+                    !is_listed && (self.photos.iter()).any(|photo| photo.paired.contains(primary));
+                if is_part {
+                    UNCLEAR
+                } else if self.frozen.contains_key(primary) || !held.is_still_at(primary) {
+                    // It is on its way, or has just left.
+                    return self.look_again(left);
+                } else {
+                    let next_id = &mut self.next_id;
+                    let id = *self.ids.entry(primary.clone()).or_insert_with(|| {
+                        *next_id += 1;
+                        PhotoId(*next_id - 1)
+                    });
+                    self.ratings.take_back(id, &photo, left.held);
+                    return self.tell_missing();
                 }
-                return note.left.push(held);
+            }
+            // An app may not look there without the user's leave.
+            Place::Away if is_in_trash(&held.photo) => "The photo is in the Trash.",
+            Place::Away => {
+                left.is_away = true;
+                if let Some(note) = &mut self.files.held_note {
+                    note.left.push(left);
+                }
+                return self.tell_missing();
             }
             Place::Gone => "The photo was not found when the app was started again.",
-            Place::Unclear => {
-                "When the app was started again, it was not clear which photo this was for."
-            }
+            Place::Unclear => UNCLEAR,
         };
         self.ratings.refuse(&held.photo, &held.change(), reason);
+        self.tell_missing();
+    }
+
+    fn look_again(&mut self, left: Left) {
+        if let Some(note) = &mut self.files.held_note {
+            note.left.push(left);
+            note.is_due = true;
+        }
+    }
+
+    fn tell_missing(&mut self) {
+        if let Some(note) = &mut self.files.held_note {
+            note.tell_missing();
+        }
     }
 
     /// The last ratings are saved, or are for the other note, which the user reads.

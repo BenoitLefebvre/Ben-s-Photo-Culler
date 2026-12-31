@@ -395,6 +395,7 @@ impl Library {
         }
         self.notice = None;
         self.files.outcome = None;
+        self.stop_looking_for_held();
         self.files.job = Some(job);
         if let Some(worker) = &self.files.worker {
             worker.run(plan);
@@ -652,6 +653,7 @@ impl Library {
             });
         }
         job.past = Some(past);
+        self.stop_looking_for_held();
         self.files.job = Some(job);
         self.files.asked.push_back(Asked::History);
         if let Some(worker) = &self.files.worker {

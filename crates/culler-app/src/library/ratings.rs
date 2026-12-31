@@ -20,7 +20,7 @@ mod moved;
 
 #[cfg(test)]
 pub(crate) use moved::places_of_marks;
-pub(super) use moved::{Follow, follow};
+pub(super) use moved::{Follow, file_in, follow};
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -674,6 +674,17 @@ impl Ratings {
         }
         self.use_left(primary);
         self.tidy(primary);
+    }
+
+    /// Takes what a run before this one has left for photos in `folder` or below it.
+    pub fn take_left_in(&mut self, folder: &Path) -> Vec<Held> {
+        let all = self.by_photo.iter_mut();
+        let all = all.filter(|(primary, _)| primary.starts_with(folder));
+        all.filter_map(|(_, track)| track.left.take()).collect()
+    }
+
+    pub fn take_left(&mut self, primary: &Path) -> Option<Held> {
+        self.by_photo.get_mut(primary)?.left.take()
     }
 
     /// Changes the photo as a run before this one has left it, once it is known what
