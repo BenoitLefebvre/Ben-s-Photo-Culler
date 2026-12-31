@@ -675,3 +675,53 @@ fn real_photos() {
     window.app().settings.thumbnail_size = 320.0;
     save(&mut window, "21-samples-large-2x");
 }
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn the_search_by_name() {
+    let paste = |window: &mut Window, text: &str| {
+        window.press_with(CMD, Key::F);
+        window.harness.event(Event::Paste(text.to_owned()));
+        window.harness.run_ok();
+    };
+    for (name, size, scale) in [
+        ("large", (1440.0, 900.0), 2.0),
+        ("large-1x", (1440.0, 900.0), 1.0),
+        ("small", (900.0, 600.0), 1.0),
+        ("small-2x", (900.0, 600.0), 2.0),
+    ] {
+        let fixture = mixed(60);
+        let mut window = window(&fixture, size, scale);
+        window.until("the photos", all_loaded);
+        window.press_with(CMD, Key::F);
+        save(&mut window, &format!("search-{name}-1-empty"));
+        paste(
+            &mut window,
+            "IMG_1000\nIMG_1003\nIMG_1004\nIMG_1007\nIMG_1012\nIMG_1014\nIMG_1031\n\
+             IMG_1072\nIMG_1075\n1090",
+        );
+        window.press(Key::Enter);
+        save(&mut window, &format!("search-{name}-2-list"));
+        window.harness.get_by_label_contains("3 not found").click();
+        window.harness.run_ok();
+        save(&mut window, &format!("search-{name}-3-missing"));
+        window.press(Key::Escape);
+        window.filter_by(&[(Section::Ratings, Value::Stars(5))]);
+        window.app().settings.shows_filter = true;
+        save(&mut window, &format!("search-{name}-4-filter"));
+        paste(&mut window, "IMG_1004");
+        save(&mut window, &format!("search-{name}-5-hidden"));
+        window.app().set_filter(Default::default());
+        paste(&mut window, "beach");
+        save(&mut window, &format!("search-{name}-6-nothing"));
+        window.click("End the search");
+        for _ in 0..2 {
+            window.press(Key::N);
+        }
+        let photo = format!("{}.jpg", window.selected()[0]);
+        window.harness.run_steps(30);
+        window.cell(&photo).click_secondary();
+        window.harness.run_ok();
+        save(&mut window, &format!("search-{name}-7-menu"));
+    }
+}

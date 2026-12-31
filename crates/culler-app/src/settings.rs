@@ -53,6 +53,8 @@ pub struct Settings {
     pub keeps_zoom: bool,
     /// Space opens a photo in full screen at once.
     pub opens_full_screen: bool,
+    /// Copy the names of photos with their extensions.
+    pub copies_extensions: bool,
 }
 
 impl Default for Settings {
@@ -83,6 +85,7 @@ impl Default for Settings {
             default_zoom: DefaultZoom::default(),
             keeps_zoom: false,
             opens_full_screen: false,
+            copies_extensions: true,
         }
     }
 }
@@ -280,6 +283,7 @@ mod tests {
             default_zoom: DefaultZoom::Fill,
             keeps_zoom: true,
             opens_full_screen: true,
+            copies_extensions: false,
         };
         file.save(&Settings::default());
         file.save(&changed);

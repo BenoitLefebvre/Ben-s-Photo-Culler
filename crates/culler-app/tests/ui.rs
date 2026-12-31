@@ -370,7 +370,7 @@ fn the_order_changes_the_grid() {
         window.harness.run();
     };
     // Counted again a moment after the last sidecar.
-    window.until_text("5 photos  ·  2 rated");
+    window.until_text("5 photos  ·  3 of 5 reviewed");
     window.app().sort.key = SortKey::Name;
     click(&mut window, "Ascending order. Click for descending.");
     assert_eq!(window.shown(), ["e", "d", "c", "b", "a"]);

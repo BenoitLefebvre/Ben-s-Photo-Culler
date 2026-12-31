@@ -12,7 +12,7 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
-use super::{marks, tile};
+use super::{marks, search, tile};
 use crate::app::{Cell, CullerApp};
 use crate::library::Size;
 use crate::settings::THUMBNAIL_SIZES;
@@ -250,6 +250,8 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
 
     let mut area = ScrollArea::vertical().auto_shrink(false);
     if let Some(offset) = app.grid.target(layout, shown, focused.as_ref(), height) {
+        // Else egui springs back from below where the last row was before.
+        ui.spacing_mut().scroll.kinetic.rubber_band = false;
         area = area.vertical_scroll_offset(offset);
     }
     let mut action = None;
@@ -392,6 +394,7 @@ fn show_cell(
     } else if response.clicked() {
         *action = Some(Action::Select(id, ui.input(|input| input.modifiers)));
     }
+    search::copy_menu(&response, app, id);
 }
 
 /// A selected cell is lighter and has a thin line around it. The focused one

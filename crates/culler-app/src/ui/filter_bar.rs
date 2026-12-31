@@ -246,7 +246,7 @@ fn show_footer(ui: &mut Ui, app: &mut CullerApp, row: Rect) {
     if total == 0 {
         return;
     }
-    let text = match app.filter.is_on() {
+    let text = match app.filter.is_on() || app.search.is_on() {
         true => {
             let shown = app.selection.visible().len();
             format!("Showing {} of {}", count(shown), count(total))

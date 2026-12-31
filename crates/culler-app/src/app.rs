@@ -7,6 +7,8 @@
 mod filter;
 mod folders;
 mod loupe;
+mod progress;
+mod search;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -34,6 +36,7 @@ use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
 use loupe::LoupeState;
 pub(crate) use loupe::{Around, Message, Said};
+use search::NameSearch;
 
 /// How often the grid is sorted again while metadata arrives.
 const SORT_INTERVAL: Duration = Duration::from_millis(300);
@@ -128,15 +131,10 @@ pub(crate) enum Cell {
 pub(crate) struct Summary {
     /// How often the photos have been counted.
     pub number: usize,
-    pub rated: usize,
+    /// How many are rated, labeled or rejected.
+    pub reviewed: usize,
     /// What the filter bar lists.
     pub options: BTreeMap<Section, Options>,
-}
-
-impl Summary {
-    fn count_rated(&mut self, photo: &Photo) {
-        self.rated += usize::from(matches!(photo.xmp.rating, Some(Rating::Stars(1..))));
-    }
 }
 
 pub struct CullerApp {
@@ -152,6 +150,7 @@ pub struct CullerApp {
     pub(crate) grid: GridState,
     pub(crate) panel: PanelState,
     pub(crate) filter_bar: BarState,
+    pub(crate) search: NameSearch,
     pub(crate) loupe: LoupeState,
     pub(crate) message: Message,
     pub(crate) icons: Icons,
@@ -201,6 +200,11 @@ pub struct CullerApp {
     is_reveal_due: bool,
     /// The focus that was highlighted when the last frame was done.
     seen_focus: Option<Cell>,
+    /// The keyboard was in a text field when the last frame was done, so what is
+    /// typed is for that.
+    was_typing: bool,
+    /// Text for the clipboard.
+    copied: Option<String>,
     /// Where each photo was in the library when last looked up.
     index: HashMap<PhotoId, usize>,
     /// The photos have changed since the grid was last sorted.
@@ -232,6 +236,7 @@ impl CullerApp {
             grid: GridState::default(),
             panel: PanelState::default(),
             filter_bar: BarState::default(),
+            search: NameSearch::default(),
             loupe: LoupeState::default(),
             message: Message::default(),
             icons,
@@ -257,6 +262,8 @@ impl CullerApp {
             is_release_due: false,
             is_reveal_due: false,
             seen_focus: None,
+            was_typing: false,
+            copied: None,
             index: HashMap::new(),
             is_stale: false,
             had_fault: false,
@@ -274,6 +281,7 @@ impl CullerApp {
     pub fn open(&mut self, folder: PathBuf) {
         self.leave(&folder);
         self.leave_filter(&folder);
+        self.leave_search(&folder);
         self.library
             .open(folder.clone(), self.settings.include_subfolders);
         self.tiles = Arc::clone(self.library.folders());
@@ -343,6 +351,9 @@ impl CullerApp {
                     self.change_selection(Selection::select_all);
                 }
             }
+            Command::Search => self.open_search(),
+            Command::NextUnreviewed => self.go_to_unreviewed(),
+            Command::CopyNames => self.copy_names_by_key(),
             Command::ToggleZoom => self.loupe.toggle = Some(Around::Pointer),
             Command::ToggleLook => {
                 self.look = match self.look {
@@ -664,26 +675,31 @@ impl CullerApp {
             }
             photo.is_some()
         });
+        self.search.follow(self.library.photos());
         self.arrange();
         self.is_stale = false;
         self.sorted_at = Instant::now();
     }
 
-    /// Shows the photos that passed when last counted, and those that are held.
+    /// Shows the photos that passed when last counted and that the search finds,
+    /// and those that are held.
     fn arrange(&mut self) {
-        let passes = |photo: &Photo| self.passing.contains(&photo.id);
+        let passes =
+            |photo: &Photo| self.passing.contains(&photo.id) && self.search.shows(photo.id);
         let shown = visible(self.library.photos(), passes, self.sort, &self.held);
         if shown != self.selection.visible() {
             self.selection.set_visible(shown);
             self.grid.list_changed();
         }
+        self.search.count_hidden(self.selection.visible());
         self.hold(&self.selection.ids());
         if self.selection.focused().is_none() {
             self.mode = Mode::Grid;
         }
     }
 
-    /// To be called when the user has changed the filter or the order.
+    /// To be called when the user has changed the filter, the search or
+    /// the order.
     pub(crate) fn view_changed(&mut self) {
         self.held.clear();
         self.settings.sort = self.sort;
@@ -780,8 +796,13 @@ impl eframe::App for CullerApp {
         // highlighted yet when the key was pressed.
         let is_replaced = self.focused_cell() != self.seen_focus;
         if !self.quit.is_open() && !is_replaced {
-            for command in command::pressed(ui.ctx()) {
+            for command in command::pressed(ui.ctx(), self.was_typing) {
+                let is_search = command == Command::Search;
                 self.run(command);
+                if is_search {
+                    // The keys after it are for the field.
+                    break;
+                }
             }
         }
         self.update_loupe(ui.ctx());
@@ -791,6 +812,10 @@ impl eframe::App for CullerApp {
         ui::show(ui, self);
         self.textures.end_frame();
         self.seen_focus = self.focused_cell();
+        self.was_typing = ui.ctx().text_edit_focused();
+        if let Some(text) = self.copied.take() {
+            ui.ctx().copy_text(text);
+        }
         self.note_unsaved();
     }
 
