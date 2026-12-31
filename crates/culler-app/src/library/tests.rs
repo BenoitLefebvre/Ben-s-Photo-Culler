@@ -422,6 +422,31 @@ fn room_for_developing_is_not_made_on_screen() {
 }
 
 #[test]
+fn compared_photos_keep_every_pixel_if_there_is_room_for_them() {
+    let mut by_hand = ByHand::new(3);
+    let ids = by_hand.ids();
+    let library = &mut by_hand.library;
+    let key = |id| (id, Size::Full, Look::Original);
+    let image = Arc::new(PixelBuf {
+        rgb: vec![0; 300],
+        ..PixelBuf::default()
+    });
+    // They are on screen, so they stay even if there is no room at all.
+    library.set_compared(Some(ids[0]), &ids[1..], &ids[1..2]);
+    library.tools.change_images(|images| {
+        for &id in &ids {
+            images.ask(key(id));
+            images.insert(key(id), Arc::clone(&image), FACTS, 1);
+        }
+        images.set_limits(0, 0);
+    });
+    library.set_compared(Some(ids[0]), &ids[1..], &ids[1..2]);
+    let mut images = library.tools.images();
+    let kept = ids.iter().map(|&id| images.get(key(id)).is_some());
+    assert_eq!(kept.collect::<Vec<_>>(), [true, true, false]);
+}
+
+#[test]
 fn an_image_that_has_arrived_is_no_longer_on_its_way() {
     let folder = tempfile::tempdir().unwrap();
     let config = LibraryConfig::new("/does/not/exist".into());

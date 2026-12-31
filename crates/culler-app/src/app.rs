@@ -1001,7 +1001,8 @@ impl eframe::App for CullerApp {
         ui::show(ui, self);
         self.inspection.end_frame();
         let tiles = self.loupe.texture_bytes() + self.compare.texture_bytes();
-        self.textures.end_frame(tiles);
+        self.textures
+            .end_frame(tiles + self.inspection.marks.bytes());
         // One that got the focus meanwhile may not be among the photos drawn.
         self.seen_focus = self.focused_cell().filter(|_| self.is_focus_compared());
         self.was_typing = ui.ctx().text_edit_focused();

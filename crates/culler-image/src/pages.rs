@@ -36,6 +36,20 @@ pub(crate) fn zeroed(len: usize) -> Vec<u8> {
     bytes
 }
 
+/// Room for bytes that take memory only as far as they are written, in whole
+/// pages, and give it back once they are freed. macOS's allocator would keep that
+/// of blocks smaller than `LARGE`.
+pub fn returnable() -> Vec<u8> {
+    Vec::with_capacity(LARGE)
+}
+
+/// The memory that `len` such bytes take.
+pub fn returnable_size(len: usize) -> usize {
+    /// Of a Mac with Apple's processor. Others have smaller pages.
+    const LARGEST_PAGE: usize = 16384;
+    len.next_multiple_of(LARGEST_PAGE)
+}
+
 struct Pages;
 
 #[global_allocator]

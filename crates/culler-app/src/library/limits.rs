@@ -251,6 +251,25 @@ fn zoomed(full: &mut Full, fitted: Look) {
     }
 }
 
+/// Four photos side by side with every pixel.
+fn comparing(full: &mut Full, looks: &[Look]) {
+    let ids = full.largest[..4].to_vec();
+    for &look in looks {
+        until(&mut full.library, |library| {
+            library.set_compared(
+                Some(ids[1]),
+                &[ids[0], ids[2], ids[3]],
+                &[ids[0], ids[2], ids[3]],
+            );
+            let missing = ids.iter().filter(|&&id| {
+                let is_large = is_there(library, id, Size::Large, look);
+                !(is_large & is_there(library, id, Size::Full, look))
+            });
+            missing.count() == 0
+        });
+    }
+}
+
 /// To see what the edits do.
 fn switching(full: &mut Full) {
     for look in [Look::Edited, Look::Original, Look::Edited, Look::Original] {
@@ -317,4 +336,8 @@ limits! {
     switching_the_look_with_the_zoom_kept: switching;
     back_to_the_grid: back;
     a_hidden_window: hidden;
+    comparing_four: |full| comparing(full, &[Look::Edited]);
+    switching_the_look_of_four: |full| {
+        comparing(full, &[Look::Edited, Look::Original, Look::Edited, Look::Original]);
+    };
 }

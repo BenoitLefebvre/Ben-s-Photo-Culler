@@ -157,15 +157,22 @@ impl Tools {
             // Only now, or the image would count twice and push out others.
             self.fit(images);
         });
+        self.fit_compressed();
     }
 
     fn fit_images(&self) {
         self.change_images(|images| self.fit(images));
+        self.fit_compressed();
     }
 
     fn fit(&self, images: &mut Memory) {
         let (limit, hard_limit) = self.queue.room_for_images();
         images.set_limits(limit, hard_limit);
+    }
+
+    /// Compressed images give way too if what is on screen needs that.
+    fn fit_compressed(&self) {
+        self.cache.give_way(|| self.queue.lent());
     }
 
     /// To look at the images held in memory. Only ever for a moment.
@@ -1110,6 +1117,61 @@ mod tests {
         tools.done(&finished, place);
         assert!(tools.images().get(full(2)).is_some());
         assert_eq!(tools.images().held(), 3 * 305_000_000);
+    }
+
+    #[test]
+    fn compressed_images_make_room_for_the_fourth_photo_only_while_it_is_made() {
+        let bench = Bench::new(StandIn::default());
+        let tools = Tools {
+            queue: Queue::new(8),
+            decoder: Box::new(Arc::clone(&bench.decoder)),
+            cache: Cache::new(400_000_000),
+            outbox: Arc::clone(&bench.tools.outbox),
+            images: Mutex::new(Memory::new(1_500_000_000)),
+        };
+        tools.cache.fill();
+        let before = tools.cache.usage().1;
+        let photos = [1, 2, 3, 4].map(PhotoId);
+        tools.queue.prioritize(Some(photos[0]), &photos[1..], &[]);
+        // Counts three times, but takes memory once.
+        let image = Arc::new(PixelBuf {
+            rgb: vec![0; 305_000_000],
+            ..PixelBuf::default()
+        });
+        tools.change_images(|images| {
+            images.set_shown(photos, []);
+            for photo in photos {
+                images.ask((photo, Size::Full, Look::Original));
+            }
+            for photo in &photos[..3] {
+                let key = (*photo, Size::Full, Look::Original);
+                images.insert(key, Arc::clone(&image), FACTS, 1);
+            }
+        });
+        let job = Job {
+            dimensions: Some((11_648, 8736)),
+            ..bench.job(4, Size::Full, Look::Original, &bright())
+        };
+        let takes = estimate::bytes(&job);
+        tools.queue.put(job, true);
+        let (job, place) = tools.next().unwrap();
+        let more = 3 * 305_000_000 + takes - 2_100_000_000;
+        assert_eq!(tools.queue.lent(), more);
+        assert!(tools.cache.usage().1 <= 400_000_000 - more);
+        assert_eq!(tools.images().used(), 3 * 305_000_000);
+        let finished = Finished::Image {
+            job,
+            result: Ok(Made::Pixels {
+                image,
+                facts: FACTS,
+                look: Look::Original,
+            }),
+            decoded: true,
+        };
+        tools.done(&finished, place);
+        assert_eq!(tools.queue.lent(), 0);
+        tools.cache.fill();
+        assert!(tools.cache.usage().1 >= before);
     }
 
     #[test]

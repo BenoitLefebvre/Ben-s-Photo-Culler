@@ -19,9 +19,9 @@ enum Rank {
     Background,
 }
 
-/// Rank, whether it develops a RAW after all quick work of the rank, position
-/// within the rank, step within the photo, order of arrival.
-type Order = (Rank, bool, u32, u8, u64);
+/// Rank, how slow it is and so how late within the rank, position within the
+/// rank, step within the photo, order of arrival.
+type Order = (Rank, u8, u32, u8, u64);
 type JobKey = (PhotoId, Task);
 
 /// How many photos that take much memory are worked on at once: as many as the
@@ -39,6 +39,9 @@ const LARGE_LIMIT: usize = 2;
 const ROOM: usize = 2_100_000_000;
 /// What work that does not fit otherwise may take of the spare part.
 const SPARE: usize = 200_000_000;
+/// What compressed images give way to, for an image with every pixel on screen that
+/// does not fit otherwise.
+const LENT: usize = 600_000_000;
 /// The most bytes of images to hold while a RAW is developed at `Size::Large`.
 const DEVELOPING_LIMIT: usize = 600_000_000;
 
@@ -162,7 +165,7 @@ impl State {
     /// The first job that can be done now.
     fn first_allowed(&self, ahead_limit: usize) -> Option<(Order, Place)> {
         let mut room = LARGE_LIMIT - self.large;
-        let free = ROOM.saturating_sub(self.held + self.work());
+        let taken = self.held + self.work();
         let is_quick_free = !self.taken.iter().any(|taken| taken.is_quick);
         for (&order, waiting) in &self.waiting {
             let is_ahead = matches!(order.0, Rank::Near | Rank::Background);
@@ -194,7 +197,12 @@ impl State {
             // beside work that leaves no room, or moving on would have to wait
             // for that. And what never fits is done alone.
             let is_urgent = order.0 == Rank::Focused && place.share() == 0 && is_quick_free;
-            if waiting.bytes > free && self.busy > 0 && !is_urgent {
+            let is_sharp = order.0 <= Rank::Visible && waiting.job.task.is_full();
+            let room = match is_sharp && self.held + waiting.bytes > ROOM {
+                true => ROOM + LENT,
+                false => ROOM,
+            };
+            if taken + waiting.bytes > room && self.busy > 0 && !is_urgent {
                 // Smaller ones must not pass it either.
                 return None;
             }
@@ -247,8 +255,14 @@ impl State {
             None => (Rank::Background, u32::from(job.task != Task::Metadata)),
         };
         self.arrivals += 1;
-        let is_late = rank != Rank::Focused && job.task.is_developing();
-        let order = (rank, is_late, position, job.task.step(), self.arrivals);
+        let delay = match rank {
+            Rank::Focused => 0,
+            _ if job.task.is_developing() => 2,
+            // Every photo on screen is there before one of them gets every pixel.
+            Rank::Visible if job.task.is_full() => 1,
+            _ => 0,
+        };
+        let order = (rank, delay, position, job.task.step(), self.arrivals);
         self.orders.insert((job.photo, job.task), order);
         self.waiting.insert(order, new);
     }
@@ -323,7 +337,7 @@ impl Queue {
             *is_wanted &= !task.is_developing() || ranks.contains_key(photo);
         }
         let old = std::mem::replace(&mut state.ranks, ranks);
-        let asked = (Rank::Asked, false, 0, 0, 0)..(Rank::Background, false, 0, 0, 0);
+        let asked = (Rank::Asked, 0, 0, 0, 0)..(Rank::Background, 0, 0, 0, 0);
         let mut moving: Vec<JobKey> = state
             .waiting
             .range(asked)
@@ -358,7 +372,8 @@ impl Queue {
     /// much, no more are given than the decoder does at once. Developing a RAW
     /// leaves one worker free as well, even if the user waits for it.
     ///
-    /// All of it together, with the images that must stay, keeps within `ROOM`.
+    /// All of it together, with the images that must stay, keeps within `ROOM`, or
+    /// `LENT` more for what is on screen with every pixel.
     pub fn next(&self) -> Option<(Job, Place)> {
         let mut state = self.lock();
         loop {
@@ -407,6 +422,12 @@ impl Queue {
             true => (room.min(DEVELOPING_LIMIT), most),
             false => (room, most),
         }
+    }
+
+    /// How many bytes compressed images have to give up for now.
+    pub fn lent(&self) -> usize {
+        let state = self.lock();
+        (state.held + state.work()).saturating_sub(ROOM).min(LENT)
     }
 
     /// Says how many bytes of images must stay in memory. Work has to do with
@@ -897,10 +918,10 @@ mod tests {
             (2, GRID),
             (2, LARGE),
             (2, Task::Metadata),
-            (2, FULL),
             (3, GRID),
             (3, LARGE),
             (3, Task::Metadata),
+            (2, FULL),
             (3, FULL),
             (2, RAW_GRID),
             (2, RAW_LARGE),
@@ -1219,6 +1240,39 @@ mod tests {
         assert!(take_all(&queue).is_empty());
         queue.set_held(800_000_000);
         assert_eq!(photos(&take_all(&queue)), [2]);
+    }
+
+    #[test]
+    fn compressed_images_give_way_for_every_pixel_of_what_is_on_screen() {
+        let queue = Queue::new(8);
+        queue.prioritize(Some(PhotoId(1)), &ids(&[2, 3, 4]), &[]);
+        // Three of them are there.
+        let held = 3 * 305_000_000;
+        queue.set_held(held);
+        queue.put(job(2, GRID), true);
+        assert_eq!(photos(&take_all(&queue)), [2]);
+        assert_eq!(queue.lent(), 0);
+        queue.put(sized(4, FULL, 102), true);
+        assert_eq!(photos(&take_all(&queue)), [4]);
+        let more = held + queue.lock().work() - ROOM;
+        assert!((1..LENT).contains(&more));
+        assert_eq!(queue.lent(), more);
+    }
+
+    #[test]
+    fn no_photo_on_screen_waits_for_every_pixel_of_another() {
+        let queue = Queue::new(8);
+        queue.prioritize(Some(PhotoId(1)), &ids(&[2, 3]), &[]);
+        for photo in 1..4 {
+            queue.put(sized(photo, FULL, 102), true);
+            queue.put(sized(photo, LARGE, 102), true);
+        }
+        let order = [(); 6].map(|()| {
+            let job = start(&queue);
+            (job.photo.0, job.task)
+        });
+        let expected = [(1, LARGE), (1, FULL), (2, LARGE), (3, LARGE), (2, FULL)];
+        assert_eq!(order[..5], expected);
     }
 
     #[test]

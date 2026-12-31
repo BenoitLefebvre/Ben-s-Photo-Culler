@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use blake3::{Hash, Hasher};
-use culler_image::PixelBuf;
+use culler_image::{PixelBuf, returnable, returnable_size};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageFormat};
 
@@ -92,6 +92,10 @@ struct State {
     by_age: BTreeMap<u64, Hash>,
     used: usize,
     clock: u64,
+    /// What it does without for now, see `give_way`.
+    lent: usize,
+    /// Images removed, to be freed without holding the lock.
+    dropped: Vec<Stored>,
     /// The open folder for which there was no more room.
     full_for: Option<Arc<Path>>,
 }
@@ -105,14 +109,15 @@ struct Entry {
 /// An image and what is known of it.
 #[derive(Clone)]
 struct Stored {
-    jpeg: Arc<[u8]>,
+    /// Made with `returnable`, so that others can have the memory if it goes.
+    jpeg: Arc<Vec<u8>>,
     origin: Origin,
     marks: Option<Arc<Packed>>,
 }
 
 impl Stored {
     fn bytes(&self) -> usize {
-        self.jpeg.len() + self.marks.as_ref().map_or(0, |marks| marks.bytes())
+        returnable_size(self.jpeg.len()) + self.marks.as_ref().map_or(0, |marks| marks.bytes())
     }
 }
 
@@ -131,6 +136,7 @@ impl State {
         if let Some(entry) = self.images.remove(key) {
             self.used -= entry.stored.bytes();
             self.by_age.remove(&entry.last_used);
+            self.dropped.push(entry.stored);
         }
     }
 
@@ -171,6 +177,13 @@ impl State {
         }
         true
     }
+}
+
+/// Frees what was removed, which may take a while, once others can go on.
+fn free_unlocked(mut state: MutexGuard<'_, State>) {
+    let dropped = std::mem::take(&mut state.dropped);
+    drop(state);
+    drop(dropped);
 }
 
 impl Cache {
@@ -219,7 +232,7 @@ impl Cache {
         source: &Arc<Source>,
         is_wanted: bool,
     ) {
-        let mut jpeg = Vec::new();
+        let mut jpeg = returnable();
         let encoded = JpegEncoder::new_with_quality(&mut jpeg, QUALITY).encode(
             &image.rgb,
             image.width,
@@ -231,21 +244,33 @@ impl Cache {
             return;
         }
         let stored = Stored {
-            jpeg: jpeg.into(),
+            jpeg: Arc::new(jpeg),
             origin: facts.origin,
             marks: facts.marks.as_ref().map(|marks| Arc::new(marks.pack())),
         };
-        let Some(room) = self.limit.checked_sub(stored.bytes()) else {
+        let mut state = self.lock();
+        let limit = self.limit.saturating_sub(state.lent);
+        let Some(room) = limit.checked_sub(stored.bytes()) else {
             return;
         };
-        let mut state = self.lock();
         state.remove(&key);
         let kept = (!is_wanted).then_some(&**source);
         if state.shrink(room, kept) {
             state.insert(key, stored, Arc::clone(source));
-        } else {
+        } else if state.lent == 0 {
             state.full_for = Some(Arc::clone(&source.root));
         }
+        free_unlocked(state);
+    }
+
+    /// Does without so many of its bytes from now on, for work that needs them.
+    /// `bytes` is asked under the lock, so that the last answer counts.
+    pub fn give_way(&self, bytes: impl FnOnce() -> usize) {
+        let mut state = self.lock();
+        state.lent = bytes();
+        let limit = self.limit.saturating_sub(state.lent);
+        state.shrink(limit, None);
+        free_unlocked(state);
     }
 
     /// Keeps images under other names. They are as old as before. All moves of a
@@ -263,6 +288,7 @@ impl Cache {
             let source = Arc::clone(source);
             state.images.insert(*to, Entry { source, ..entry });
         }
+        free_unlocked(state);
     }
 
     /// Whether there is no more room for images that nobody is waiting for,
@@ -276,7 +302,7 @@ impl Cache {
     /// Fills all the room, as if with images of another folder.
     #[cfg(test)]
     pub fn fill(&self) {
-        const EACH: usize = 1_000_000;
+        const EACH: usize = 300_000;
         let source = Arc::new(Source {
             path: "/elsewhere/a.jpg".into(),
             root: Path::new("/elsewhere").into(),
@@ -286,8 +312,10 @@ impl Cache {
         });
         for n in 0..self.limit / EACH {
             let key = blake3::hash(&n.to_le_bytes());
+            let mut jpeg = returnable();
+            jpeg.resize(EACH, 1);
             let stored = Stored {
-                jpeg: vec![1; EACH].into(),
+                jpeg: Arc::new(jpeg),
                 origin: Origin::File,
                 marks: None,
             };
@@ -626,6 +654,40 @@ mod tests {
             let key = |recipe| key(&photo, recipe, Size::Grid, look);
             assert_eq!(key(&one), key(&five));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn images_that_give_way_leave_their_memory_to_others() {
+        let taken = || crate::platform::memory_of(std::process::id()).unwrap();
+        // Tests that run beside this one may take memory just then.
+        let is_returned = (0..10).any(|_| {
+            let cache = Cache::new(600_000_000);
+            cache.fill();
+            let before = taken();
+            cache.give_way(|| 500_000_000);
+            taken() + 400_000_000 < before
+        });
+        assert!(is_returned);
+    }
+
+    #[test]
+    fn images_give_way_for_a_time() {
+        let each = one();
+        let cache = Cache::new(4 * each);
+        let source = photo_in(&folder("/p"));
+        let store = |n| cache.store(number(n), &image(0), &FACTS, &source, false);
+        (0..4).for_each(store);
+        cache.give_way(|| 2 * each);
+        assert_eq!(cache.usage(), (2, 2 * each));
+        // The oldest went. The folder is not too large, it only seems so.
+        assert!(!cache.touch(&number(1)) && cache.touch(&number(2)));
+        store(4);
+        assert_eq!(cache.usage().0, 2);
+        assert!(!cache.is_full(&source.root));
+        cache.give_way(|| 0);
+        (4..6).for_each(store);
+        assert_eq!(cache.usage(), (4, 4 * each));
     }
 
     #[test]

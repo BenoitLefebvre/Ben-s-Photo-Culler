@@ -441,19 +441,40 @@ impl Library {
     /// `visible`, `near`, photos asked for otherwise, the rest of the folder.
     /// What was asked for before and is in none of the lists is dropped, so
     /// call this before `image`. Full images are kept only of `focused` and
-    /// `near` photos.
+    /// `near` photos, and those of `near` ones only if there is room.
     pub fn set_priority(
         &mut self,
         focused: Option<PhotoId>,
         visible: &[PhotoId],
         near: &[PhotoId],
     ) {
+        self.show(focused, visible, near, near);
+    }
+
+    /// The same for photos that are on screen together. Those that are `sharp`,
+    /// among the `others`, keep their full images like the focused one.
+    pub fn set_compared(
+        &mut self,
+        focused: Option<PhotoId>,
+        others: &[PhotoId],
+        sharp: &[PhotoId],
+    ) {
+        self.show(focused, others, &[], sharp);
+    }
+
+    fn show(
+        &mut self,
+        focused: Option<PhotoId>,
+        visible: &[PhotoId],
+        near: &[PhotoId],
+        with_full: &[PhotoId],
+    ) {
         let is_same = (focused, visible, near) == (self.focused, &self.visible[..], &self.near[..]);
         // Before the queue learns of it, so that it knows how much room there is.
         self.change_images(|images| {
             images.begin_frame();
             images.retain(|(id, size, _)| {
-                size != Size::Full || focused == Some(id) || near.contains(&id)
+                size != Size::Full || focused == Some(id) || with_full.contains(&id)
             });
             if !is_same {
                 let on_screen = focused.iter().chain(visible).copied();

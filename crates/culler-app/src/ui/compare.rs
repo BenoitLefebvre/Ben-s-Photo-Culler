@@ -68,14 +68,11 @@ fn show_panes(ui: &mut Ui, app: &mut CullerApp, area: Rect, panes: &mut [Pane]) 
     // As the histogram knew it, which is drawn before this.
     let was_full = app.loupe.shows_full;
     let before = app.selection.focused();
-    // Of those only visible, the image with every pixel is given up.
-    let others = |has_room| {
-        let others = panes.iter().filter(|pane| before != Some(pane.id));
-        let others = others.filter(|pane| pane.has_room == has_room);
-        others.map(|pane| pane.id).collect::<Vec<_>>()
-    };
-    app.library
-        .set_priority(before, &others(false), &others(true));
+    let others = panes.iter().filter(|pane| before != Some(pane.id));
+    let sharp = others.clone().filter(|pane| pane.has_room);
+    let sharp: Vec<_> = sharp.map(|pane| pane.id).collect();
+    let others: Vec<_> = others.map(|pane| pane.id).collect();
+    app.library.set_compared(before, &others, &sharp);
 
     let known: Vec<_> = panes
         .iter()
