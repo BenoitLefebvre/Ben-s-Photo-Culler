@@ -761,6 +761,25 @@ fn a_window_does_not_keep_the_height_of_the_one_before() {
 }
 
 #[test]
+fn a_zoomed_photo_has_its_corrected_time_beside_it_in_a_small_window() {
+    let fixture = concert();
+    let mut window = Window::new(fixture.window_config(), [900.0, 600.0].into(), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    settle(&mut window, 28);
+    correct(&mut window, 1, "80");
+    let photo = window.id("DSCF0512");
+    window.app().selection.click(photo);
+    window.press(Key::Space);
+    window.press(Key::Z);
+    window.harness.run_steps(30);
+    let place = |label: &str| window.harness.get_by_label(label).rect();
+    let (part, preview) = (place("Zoomed area"), place("Preview"));
+    assert!(preview.expand(1.0).contains_rect(part), "{part:?}");
+    let time = window.harness.get_by_label_contains("(corrected)").rect();
+    assert!(time.top() > preview.bottom() && time.left() > preview.left());
+}
+
+#[test]
 fn undo_takes_back_ratings_and_corrections_in_the_order_they_were_made() {
     let fixture = event();
     let mut window = loaded(&fixture, 6);
@@ -1160,6 +1179,14 @@ fn frames() {
         save(&mut window, "4-corrected");
         window.app().selection.click(both[0]);
         save(&mut window, "7-details");
+        window.press(Key::Space);
+        window.press(Key::Z);
+        save(&mut window, "13-zoomed");
+        let taken = window.harness.get_by_label_contains("(corrected)");
+        taken.scroll_to_me();
+        window.harness.run_steps(30);
+        save(&mut window, "14-zoomed-time");
+        window.press(Key::Space);
         window.app().selection.toggle(both[1]);
         window.press(Key::Num4);
         window.filter_by(&[(Section::Ratings, Value::Stars(4))]);
