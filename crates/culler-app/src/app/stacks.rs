@@ -96,6 +96,17 @@ impl StackState {
         }
     }
 
+    /// The other photos in the closed stacks of `photos`.
+    pub fn hidden_behind(&self, photos: &[PhotoId]) -> Vec<PhotoId> {
+        let closed = |id: PhotoId| self.pile(id).filter(|pile| !pile.is_open);
+        let photos = photos.iter().filter_map(|&id| Some((id, closed(id)?)));
+        let others = photos.flat_map(|(id, pile)| {
+            let all = pile.stack.photos.iter().copied();
+            all.filter(move |&other| other != id)
+        });
+        others.collect()
+    }
+
     fn stacks(&self) -> impl Iterator<Item = &Pile> {
         self.piles.iter().filter(|pile| pile.stack.id.is_some())
     }

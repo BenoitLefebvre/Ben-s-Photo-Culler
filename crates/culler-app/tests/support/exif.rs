@@ -14,6 +14,9 @@ pub struct Exif {
     has_fraction: bool,
     model: String,
     serial: Option<String>,
+    lens: Option<String>,
+    /// Instead of the time in that minute.
+    taken: Option<String>,
     /// As Canon writes it: the size of the photo, then the area with its center
     /// from the middle to the right and up.
     focus: Option<[i16; 6]>,
@@ -28,6 +31,8 @@ impl Exif {
             has_fraction: true,
             model: "Test Camera".into(),
             serial: None,
+            lens: None,
+            taken: None,
             focus: None,
         }
     }
@@ -64,9 +69,21 @@ impl Exif {
         self
     }
 
+    pub fn lens(mut self, lens: &str) -> Self {
+        self.lens = Some(lens.into());
+        self
+    }
+
+    /// At this time, written as in EXIF: `2026:01:15 14:30:05`.
+    pub fn taken(mut self, time: &str) -> Self {
+        self.taken = Some(time.into());
+        self
+    }
+
     pub fn bytes(&self) -> Vec<u8> {
         let seconds = self.millis / 1000;
         let time = format!("2024:02:03 04:{:02}:{:02}", seconds / 60, seconds % 60);
+        let time = self.taken.clone().unwrap_or(time);
         let mut exif = Vec::new();
         if self.has_time {
             exif.push((0x9003, time));
@@ -76,6 +93,9 @@ impl Exif {
         }
         if let Some(serial) = &self.serial {
             exif.push((0xA431, serial.clone()));
+        }
+        if let Some(lens) = &self.lens {
+            exif.push((0xA434, lens.clone()));
         }
         let mut bytes = b"II*\0\x08\0\0\0".to_vec();
         let model = [(0x0110, self.model.clone())];

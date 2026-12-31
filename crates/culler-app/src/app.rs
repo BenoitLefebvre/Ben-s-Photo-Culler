@@ -10,6 +10,7 @@ mod folders;
 mod inspect;
 mod loupe;
 mod progress;
+mod rename;
 mod search;
 mod stacks;
 
@@ -43,6 +44,7 @@ use inspect::Inspection;
 pub(crate) use inspect::why_no_focus;
 use loupe::LoupeState;
 pub(crate) use loupe::{Around, Message, Said};
+pub(crate) use rename::{About, Names, RenameWindow};
 pub(crate) use search::NameSearch;
 pub(crate) use stacks::InStack;
 use stacks::StackState;
@@ -167,6 +169,8 @@ pub struct CullerApp {
     pub(crate) loupe: LoupeState,
     pub(crate) stacks: StackState,
     pub(crate) clocks: ClockWindow,
+    pub(crate) rename: Option<RenameWindow>,
+    asked_names: Vec<(PhotoId, String)>,
     pub(crate) inspection: Inspection,
     pub(crate) message: Message,
     pub(crate) icons: Icons,
@@ -260,6 +264,8 @@ impl CullerApp {
             loupe: LoupeState::default(),
             stacks: StackState::default(),
             clocks: ClockWindow::default(),
+            rename: None,
+            asked_names: Vec::new(),
             inspection: Inspection::new(exposures),
             message: Message::default(),
             icons,
@@ -318,6 +324,7 @@ impl CullerApp {
         self.held.clear();
         self.stacks = StackState::default();
         self.clocks = ClockWindow::default();
+        self.rename = None;
         self.clicked = None;
         self.last_click = None;
         self.first_click = None;
@@ -381,6 +388,7 @@ impl CullerApp {
             Command::Search => self.open_search(),
             Command::NextUnreviewed => self.go_to_unreviewed(),
             Command::CopyNames => self.copy_names_by_key(),
+            Command::Rename => self.open_rename(self.targets()),
             Command::ToggleZoom => self.loupe.toggle = Some(Around::Pointer),
             Command::ToggleLook => {
                 self.look = match self.look {
@@ -840,6 +848,10 @@ impl eframe::App for CullerApp {
                 self.run(command);
                 if is_search {
                     // The keys after it are for the field.
+                    break;
+                }
+                if self.rename.is_some() {
+                    // From here on, no key is for the photos.
                     break;
                 }
             }

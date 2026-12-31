@@ -16,6 +16,7 @@ mod message;
 mod name_bar;
 mod path_bar;
 mod rating;
+mod rename;
 pub(crate) mod search;
 mod stacks;
 pub(crate) mod status;
@@ -65,6 +66,8 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         .frame(photos)
         .show(ui, |ui| photos_or_message(ui, app));
     message::show(ui, app, shown.response.rect);
+    // Before the clocks, which can be opened from there: Escape is for them.
+    rename::show(ui, app);
     clocks::show(ui, app);
     status::quit_dialog(ui, app);
 }

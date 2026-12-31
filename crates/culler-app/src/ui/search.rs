@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 
 use super::status::{count, plural};
-use super::{clocks, marks};
+use super::{clocks, marks, rename};
 use crate::app::{CullerApp, Mode, NameSearch};
 use crate::command;
 use crate::theme;
@@ -284,6 +284,8 @@ pub fn copy_menu(response: &Response, app: &mut CullerApp, id: PhotoId) {
         }
         ui.separator();
         let asked: Option<Vec<PhotoId>> = ui.data(|data| data.get_temp(asked));
-        clocks::same_moment(ui, app, &asked.unwrap_or(photos));
+        let photos = asked.unwrap_or(photos);
+        rename::entry(ui, app, &photos);
+        clocks::same_moment(ui, app, &photos);
     });
 }

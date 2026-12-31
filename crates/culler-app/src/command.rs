@@ -46,6 +46,8 @@ pub enum Command {
     /// Goes to the next photo that is not rated, labeled or rejected.
     NextUnreviewed,
     CopyNames,
+    /// Opens the window to rename the selected photos.
+    Rename,
 }
 
 impl Command {
@@ -72,6 +74,7 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
             Key::A if !mods.shift => Some(Command::SelectAll),
             Key::F if !mods.shift => Some(Command::Search),
             Key::C if mods.shift => Some(Command::CopyNames),
+            Key::R if mods.shift => Some(Command::Rename),
             _ => None,
         };
     }
@@ -242,6 +245,7 @@ mod tests {
             (Key::F, CMD, Command::Search),
             (Key::C, CMD | shift, Command::CopyNames),
             (Key::N, none, Command::NextUnreviewed),
+            (Key::R, CMD | shift, Command::Rename),
         ] {
             assert_eq!(command_for(key, mods), Some(command));
         }
@@ -255,6 +259,8 @@ mod tests {
             (Key::W, CMD),
             (Key::F, CMD | Modifiers::SHIFT),
             (Key::C, CMD),
+            (Key::R, CMD),
+            (Key::R, Modifiers::SHIFT),
             (Key::N, CMD),
             (Key::N, Modifiers::SHIFT),
             (Key::X, CMD),
