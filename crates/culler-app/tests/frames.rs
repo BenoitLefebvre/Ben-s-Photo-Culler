@@ -881,6 +881,37 @@ fn stacks() {
 }
 
 #[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn stacks_with_the_toolbar() {
+    for (size, scale, name) in [
+        ((900.0, 600.0), 1.0, "900-1x"),
+        ((900.0, 600.0), 2.0, "900-2x"),
+        ((1440.0, 900.0), 1.0, "1440-1x"),
+        ((1440.0, 900.0), 2.0, "1440-2x"),
+    ] {
+        let fixture = bursts();
+        let volume = Root {
+            path: fixture.folder.path().to_owned(),
+            name: "Photos".into(),
+        };
+        let volumes = Arc::new(move || vec![volume.clone()]);
+        let mut window = on_volumes(&fixture, size, scale, volumes);
+        if size.0 < 1000.0 {
+            window.app().settings.thumbnail_size = 130.0;
+        }
+        window.filter_by(&[(Section::Ratings, Value::Missing)]);
+        window.press(Key::ArrowRight);
+        window.press(Key::G);
+        save(&mut window, &format!("70-one-open-one-filter-{name}"));
+        window.click("Options for stacks");
+        save(&mut window, &format!("71-options-{name}"));
+        window.press(Key::Escape);
+        window.filter_by(&[(Section::FileType, Value::Type("JPEG".into()))]);
+        save(&mut window, &format!("72-other-filter-{name}"));
+    }
+}
+
+#[test]
 #[ignore = "needs CULLER_SAMPLES and CULLER_FRAMES"]
 fn real_photos() {
     let fixture = Fixture::new();

@@ -2,8 +2,8 @@
 
 use culler_core::PhotoId;
 use eframe::egui::{
-    Align2, Color32, CornerRadius, CursorIcon, Id, Painter, PointerButton, Popup, Pos2, Rect, Role,
-    Sense, Slider, Stroke, StrokeKind, Ui, WidgetInfo, vec2,
+    Align2, Button, Color32, CornerRadius, CursorIcon, Id, Painter, PointerButton, Popup, Pos2,
+    Rect, Role, Sense, Slider, Stroke, StrokeKind, Ui, WidgetInfo, vec2,
 };
 
 use super::{marks, status};
@@ -125,13 +125,22 @@ pub fn number(ui: &Ui, id: PhotoId, name: &str, area: Rect, stack: Option<InStac
     is_clicked
 }
 
-/// The button for all stacks, and the one for what else there is. From right to
-/// left, as this is at the right end of the bar.
+/// A narrower window than this has room for one button only, beside the filters.
+const ROOM_FOR_TWO: f32 = 1000.0;
+
+/// The button for all stacks, and the one for what else there is. In a narrow
+/// window that is one, whose menu has both. From right to left, as this is at the
+/// right end of the bar. Only the width of the window decides how wide it is, or
+/// the filters would move.
 pub fn controls(ui: &mut Ui, app: &mut CullerApp) {
+    let has_two = ui.ctx().content_rect().width() >= ROOM_FOR_TWO;
     let name = "Options for stacks";
-    let more = marks::button(ui, vec2(16.0, 22.0), name, false, |painter, at, color| {
-        marks::chevron(painter, at, true, color);
-    });
+    let more = match has_two {
+        true => marks::button(ui, vec2(16.0, 22.0), name, false, |painter, at, color| {
+            marks::chevron(painter, at, true, color);
+        }),
+        false => marks::button(ui, vec2(22.0, 22.0), name, false, draw),
+    };
     // After a click, a key is for the photos again.
     if more.clicked_by(PointerButton::Primary) {
         more.surrender_focus();
@@ -139,25 +148,55 @@ pub fn controls(ui: &mut Ui, app: &mut CullerApp) {
     let close = eframe::egui::PopupCloseBehavior::CloseOnClickOutside;
     Popup::menu(&more).close_behavior(close).show(|ui| {
         ui.set_width(250.0);
+        if !has_two {
+            let all = All::of(app);
+            let button = ui.add_enabled(all.has_any, Button::new(all.name()));
+            if button.clicked() {
+                app.open_all_stacks(all.has_closed);
+            }
+            button.on_disabled_hover_text(why_none(app));
+            ui.separator();
+        }
         options(ui, app);
     });
-
-    let has_closed = app.stacks.has_closed();
-    let has_any = app.stacks.stack_count() > 0;
-    let name = match (has_any, has_closed) {
-        (true, false) => "Close all stacks",
-        _ => "Open all stacks",
-    };
-    let is_open = has_any && !has_closed;
-    ui.add_enabled_ui(has_any, |ui| {
-        let size = vec2(26.0, 22.0);
-        let button = marks::button(ui, size, name, is_open, draw);
+    if !has_two {
+        return;
+    }
+    let all = All::of(app);
+    ui.add_enabled_ui(all.has_any, |ui| {
+        let is_open = all.has_any && !all.has_closed;
+        let button = marks::button(ui, vec2(26.0, 22.0), all.name(), is_open, draw);
         if button.clicked() {
             button.surrender_focus();
-            app.open_all_stacks(has_closed);
+            // Else the click was to close a menu.
+            if !app.is_dismissing {
+                app.open_all_stacks(all.has_closed);
+            }
         }
         button.on_disabled_hover_text(why_none(app));
     });
+}
+
+/// What the button for all stacks does.
+struct All {
+    has_any: bool,
+    has_closed: bool,
+}
+
+impl All {
+    fn of(app: &CullerApp) -> Self {
+        Self {
+            has_any: app.stacks.stack_count() > 0,
+            has_closed: app.stacks.has_closed(),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match (self.has_any, self.has_closed) {
+            (true, false) => "Close all stacks",
+            _ => "Open all stacks",
+        }
+    }
 }
 
 fn why_none(app: &CullerApp) -> &'static str {

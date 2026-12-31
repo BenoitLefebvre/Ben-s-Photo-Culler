@@ -903,6 +903,91 @@ fn stacks_can_be_turned_off_and_have_another_gap() {
     window.harness.get_by_role_and_label(Role::Slider, name);
 }
 
+/// Where each button at the top is, whatever it says.
+fn toolbar(window: &Window) -> Vec<egui::Rect> {
+    let roles = [Role::CheckBox, Role::Button, Role::ComboBox].into_iter();
+    let nodes = roles.flat_map(|role| window.harness.query_all_by_role(role));
+    let mut places: Vec<_> = nodes.map(|node| node.rect()).collect();
+    places.retain(|rect| rect.top() < 20.0);
+    places.sort_by(|a, b| a.left().total_cmp(&b.left()));
+    places
+}
+
+#[test]
+fn nothing_in_the_toolbar_moves_for_the_stacks() {
+    for (width, count) in [(900.0, 19), (999.0, 19), (1000.0, 20), (1440.0, 20)] {
+        let fixture = two_bursts();
+        let mut window = Window::new(fixture.window_config(), vec2(width, 1200.0), 1.0);
+        window.app().settings.thumbnail_size = 130.0;
+        window.app().open(fixture.folder.path().to_owned());
+        window.harness.step();
+        let empty = toolbar(&window);
+        assert_eq!(empty.len(), count, "at {width}");
+        window.until("the stacks", |app| app.selection.visible().len() == 4);
+        window.harness.run();
+        assert_eq!(toolbar(&window), empty, "at {width}, closed");
+        click_number(&mut window, "b");
+        assert_eq!(toolbar(&window), empty, "at {width}, one open");
+        click_number(&mut window, "f");
+        assert_eq!(toolbar(&window), empty, "at {width}, all open");
+        window.app().settings.stacks = false;
+        window.harness.run_steps(3);
+        assert_eq!(toolbar(&window), empty, "at {width}, off");
+        // The second of all: without its number, a star has 34 points.
+        let has_numbers = empty[1].width() > 50.0;
+        assert_eq!(has_numbers, width == 1440.0, "{:?}", empty[1]);
+    }
+}
+
+#[test]
+fn a_narrow_window_has_all_in_one_menu() {
+    let fixture = two_bursts();
+    let mut window = Window::new(fixture.window_config(), vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the stacks", |app| app.selection.visible().len() == 4);
+    assert!(window.harness.query_by_label(OPEN_ALL).is_none());
+    window.click("Options for stacks");
+    window.click(OPEN_ALL);
+    assert_eq!(window.shown().len(), 7);
+    window.click(CLOSE_ALL);
+    assert_eq!(window.shown().len(), 4);
+    window.click("Stack bursts");
+    assert_eq!(window.shown().len(), 7);
+}
+
+#[test]
+fn the_click_that_closes_a_menu_opens_no_stack() {
+    let fixture = two_bursts();
+    let mut window = loaded(&fixture, 7);
+    window.click("Options for stacks");
+    window.click(OPEN_ALL);
+    assert_eq!(window.shown(), ["a", "b", "e", "f"]);
+    window.click(OPEN_ALL);
+    assert_eq!(window.shown().len(), 7);
+    window.click("Options for stacks");
+    window.click("Close the stack of 3 at “b.jpg”");
+    assert_eq!(window.shown().len(), 7);
+}
+
+#[test]
+fn the_filters_count_photos_also_in_closed_stacks() {
+    let fixture = two_bursts();
+    for name in ["b", "c", "d", "g"] {
+        rated(&fixture, name, 3);
+    }
+    let mut window = loaded(&fixture, 7);
+    assert_eq!(window.shown(), ["a", "b", "e", "g"]);
+    window.until_text("Show photos with 3 stars (4)");
+    window.until_text("Show photos without a rating (3)");
+    window.until_text("Show photos without a label (7)");
+    window.click("Show photos with 3 stars (4)");
+    assert_eq!(window.shown(), ["b", "g"]);
+    window.harness.get_by_label_contains("4 of 7 photos");
+    window.click("More filters");
+    window.until_text("Showing 4 of 7");
+    window.until_text("JPEG (7)");
+}
+
 #[test]
 fn stacks_are_not_made_anew_without_a_reason() {
     let fixture = two_bursts();
