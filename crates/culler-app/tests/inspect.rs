@@ -9,7 +9,7 @@ mod window;
 use culler_app::app::Mode;
 use culler_app::library::{ImageState, Size};
 use culler_app::zoom::DefaultZoom;
-use eframe::egui::{Key, Modifiers, Pos2, pos2, vec2};
+use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2, vec2};
 use egui_kittest::kittest::Queryable;
 use image::{Rgb, RgbImage};
 use support::*;
@@ -153,6 +153,59 @@ fn shift_a_zooms_to_the_focus_and_back() {
     window.press_with(Modifiers::SHIFT, Key::A);
     window.harness.step();
     assert!(says(&window, "No focus point known for this photo"));
+    assert!(window.app().loupe_view().unwrap().is_fit());
+}
+
+#[test]
+fn shift_a_does_nothing_while_the_rectangle_is_held() {
+    let fixture = Fixture::new();
+    fixture.write("a.jpg", photo(EOS, 1, &[AREA]));
+    let mut window = opened(&fixture, 1);
+    window.press(Key::Z);
+    window.harness.run_steps(8);
+    let at = window.harness.get_by_label("Zoomed area").rect().center();
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    window.harness.hover_at(at);
+    window.harness.event(button(true));
+    window.harness.run_steps(2);
+    let before = *window.app().loupe_view().unwrap();
+    // Each frame, as it must not even jump there for one.
+    let key = |pressed| Event::Key {
+        key: Key::A,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::SHIFT,
+    };
+    window.harness.event(key(true));
+    for _ in 0..4 {
+        window.harness.step();
+        assert_eq!(*window.app().loupe_view().unwrap(), before);
+    }
+    window.harness.event(key(false));
+    window.harness.event(button(false));
+    window.harness.run_steps(4);
+    assert_eq!(*window.app().loupe_view().unwrap(), before);
+    window.press_with(Modifiers::SHIFT, Key::A);
+    window.harness.run_steps(4);
+    assert_ne!(*window.app().loupe_view().unwrap(), before);
+}
+
+#[test]
+fn shift_a_in_the_grid_leaves_nothing_for_the_next_photo() {
+    let fixture = Fixture::new();
+    fixture.write("a.jpg", photo(EOS, 1, &[AREA]));
+    let mut window = fixture.loaded_window(1);
+    window.press(Key::ArrowRight);
+    window.press_with(Modifiers::SHIFT, Key::A);
+    window.press(Key::Space);
+    settled(&mut window);
+    window.harness.run_steps(8);
     assert!(window.app().loupe_view().unwrap().is_fit());
 }
 

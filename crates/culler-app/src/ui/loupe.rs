@@ -193,6 +193,8 @@ fn toggle(ui: &Ui, app: &mut CullerApp, response: &Response, view: &View) -> Opt
     }
     let at = match app.loupe.toggle.take()? {
         Around::Click(at) => at,
+        // The pointer that holds the rectangle would undo it at once.
+        Around::Focus if app.loupe.grabbed.is_some() => return None,
         Around::Focus => {
             let focus = app.library.focus(app.loupe.photo?);
             if focus == Focus::Unread {
