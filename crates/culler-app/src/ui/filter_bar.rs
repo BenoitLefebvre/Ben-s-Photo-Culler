@@ -1,4 +1,5 @@
-//! The filter bar: above the path bar, over the whole width of the window.
+//! The filter: ratings and labels in the toolbar, always at hand, and all else in
+//! a bar above the path bar, over the whole width of the window.
 //!
 //! It is a place to click, not a mode. A click in it leaves the keyboard to the
 //! photos, and only the search fields take what is typed.
@@ -19,13 +20,15 @@ use eframe::egui::{
 
 use super::marks;
 use super::status::count;
-use crate::app::{CullerApp, Summary};
+use crate::app::CullerApp;
 use crate::settings::FILTER_HEIGHTS;
 use crate::theme;
 pub use button::{active, button};
+pub use choices::Choices;
 
-/// What can be a column. The others are in the top row.
-pub const COLUMNS: [Section; 14] = [
+/// What can be a column. The others are in the toolbar.
+pub const COLUMNS: [Section; 15] = [
+    Section::Edits,
     Section::FileType,
     Section::Camera,
     Section::Lens,
@@ -42,7 +45,6 @@ pub const COLUMNS: [Section; 14] = [
     Section::ColorMode,
 ];
 
-const TOP: f32 = 32.0;
 const FOOTER: f32 = 28.0;
 /// The part of the lower edge that can be dragged.
 const HANDLE: f32 = 6.0;
@@ -59,9 +61,6 @@ pub struct BarState {
     grip: f32,
     /// As it was drawn last. 0 before that.
     height: f32,
-    /// How much wider the buttons of the top row are for their numbers, 0 if
-    /// there is no room for these.
-    number: Option<f32>,
 }
 
 /// The rows of one section. None may move away from under the pointer, so while
@@ -131,13 +130,6 @@ impl List {
 }
 
 impl BarState {
-    fn follow(&mut self, section: Section, summary: &Summary, is_held: bool) {
-        if let Some(options) = summary.options.get(&section) {
-            let list = self.lists.entry(section).or_default();
-            list.follow(options, summary.number, is_held);
-        }
-    }
-
     pub fn forget(&mut self, section: Section) {
         self.lists.remove(&section);
     }
@@ -167,15 +159,12 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     }
     panel.show(ui, |ui| {
         let all = ui.max_rect();
-        let (top, rest) = all.split_top_bottom_at_y(all.top() + TOP);
-        let (rest, handle) = rest.split_top_bottom_at_y(rest.bottom() - HANDLE);
+        let (rest, handle) = all.split_top_bottom_at_y(all.bottom() - HANDLE);
         let (middle, footer) = rest.split_top_bottom_at_y(rest.bottom() - FOOTER);
         let line = Stroke::new(1.0, theme::SELECTED);
-        for y in [middle.top(), middle.bottom()] {
-            ui.painter().hline(all.x_range().expand(8.0), y, line);
-        }
-        choices::show(ui, app, &mut state, top);
-        let middle = middle.shrink2(vec2(0.0, 1.0));
+        ui.painter()
+            .hline(all.x_range().expand(8.0), middle.bottom(), line);
+        let middle = middle.with_max_y(middle.bottom() - 1.0);
         let change = columns::show(ui, app, &mut state, middle);
         show_footer(ui, app, footer);
         resize(

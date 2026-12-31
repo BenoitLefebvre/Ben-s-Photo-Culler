@@ -11,7 +11,8 @@ use super::{BarState, COLUMNS, List, check_box, hover_plate, is_clicked, names::
 use crate::app::CullerApp;
 use crate::theme;
 
-const NARROWEST: f32 = 180.0;
+/// The five that are shown at first fit into the smallest window.
+const NARROWEST: f32 = 170.0;
 const WIDEST: f32 = 260.0;
 const PLUS: f32 = 30.0;
 const HEADER: f32 = 25.0;

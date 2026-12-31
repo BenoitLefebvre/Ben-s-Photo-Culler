@@ -28,7 +28,7 @@ use crate::textures::Textures;
 use crate::theme;
 use crate::tree::{ChooseFolder, ListVolumes, Root, Tree};
 use crate::ui;
-use crate::ui::filter_bar::BarState;
+use crate::ui::filter_bar::{BarState, Choices};
 use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
@@ -152,6 +152,7 @@ pub struct CullerApp {
     pub(crate) grid: GridState,
     pub(crate) panel: PanelState,
     pub(crate) filter_bar: BarState,
+    pub(crate) filter_choices: Choices,
     pub(crate) loupe: LoupeState,
     pub(crate) message: Message,
     pub(crate) icons: Icons,
@@ -232,6 +233,7 @@ impl CullerApp {
             grid: GridState::default(),
             panel: PanelState::default(),
             filter_bar: BarState::default(),
+            filter_choices: Choices::default(),
             loupe: LoupeState::default(),
             message: Message::default(),
             icons,

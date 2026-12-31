@@ -206,7 +206,14 @@ fn varied() -> Fixture {
             [(600, 400), (400, 600), (500, 500), (640, 360), (600, 200)][number % 5];
         let image = RgbImage::from_pixel(width, height, Rgb([90, 120, number as u8 * 5]));
         let iso = [100, 200, 400, 800, 1600, 3200, 6400, 12_800][number % 8];
-        let exif = camera_exif(cameras[number % 4], lenses[number % 3], iso);
+        let exposure = Exposure {
+            aperture: Some([(28, 10), (4, 1), (8, 1), (11, 1), (18, 10)][number % 5]),
+            shutter: Some([(1, 200), (1, 1000), (1, 60), (8, 10), (1, 4000), (30, 1)][number % 6]),
+            focal: Some([(24, 1), (35, 1), (50, 1), (105, 1), (400, 1), (70, 1)][number % 6]),
+            program: None,
+        };
+        let (camera, lens) = (cameras[number % 4], lenses[number % 3]);
+        let exif = exposure_exif(camera, lens, iso, &exposure);
         let name = format!("varied_{number:02}.jpg");
         let path = fixture.write(&name, jpeg(&image, Some(exif)));
         let age = Duration::from_secs(number as u64 / 3 * 86_400);
@@ -443,6 +450,67 @@ fn exposure_columns() {
         save(&mut window, &format!("71-exposure-checked-{name}"));
         window.app().settings.shows_filter = false;
         save(&mut window, &format!("72-exposure-hidden-{name}"));
+    }
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn toolbar_filters() {
+    let fixture = varied();
+    for number in 0..40 {
+        let label = match number % 4 {
+            0 | 1 => r#" xmp:Label="Green""#,
+            2 => r#" xmp:Label="Red""#,
+            _ => "",
+        };
+        let marks = format!(r#"xmp:Rating="{}"{label}"#, (number * 7 + 3) % 6);
+        fixture.write(&format!("varied_{number:02}.xmp"), sidecar(&marks));
+    }
+    let columns = [
+        Section::Edits,
+        Section::FileType,
+        Section::Camera,
+        Section::Aperture,
+        Section::Shutter,
+        Section::Focal,
+    ];
+    let checks = [
+        (Section::Ratings, Value::Stars(5)),
+        (Section::Ratings, Value::Stars(3)),
+        (Section::Labels, Value::Label(Label::Green)),
+    ];
+    for (size, scale, name) in [
+        ((900.0, 600.0), 1.0, "900-1x"),
+        ((900.0, 600.0), 2.0, "900-2x"),
+        ((1440.0, 900.0), 1.0, "1440-1x"),
+        ((1440.0, 900.0), 2.0, "1440-2x"),
+        ((2560.0, 1400.0), 1.0, "2560-1x"),
+    ] {
+        let mut window = window(&fixture, size, scale);
+        window.until("everything", all_loaded);
+        save(&mut window, &format!("80-toolbar-no-checks-{name}"));
+        window.filter_by(&checks);
+        // Past the folders.
+        for _ in 0..4 {
+            window.press(Key::ArrowRight);
+        }
+        save(&mut window, &format!("81-toolbar-hidden-{name}"));
+        show_filter(&mut window, &columns);
+        window.filter_by(
+            &[
+                &checks[..],
+                &[
+                    (Section::FileType, Value::Type("JPEG".into())),
+                    (Section::Edits, Value::NotEdited),
+                ],
+            ]
+            .concat(),
+        );
+        save(&mut window, &format!("82-toolbar-shown-{name}"));
+        window.app().settings.shows_filter = false;
+        save(&mut window, &format!("83-toolbar-hidden-with-more-{name}"));
+        window.press(Key::Space);
+        save(&mut window, &format!("84-loupe-{name}"));
     }
 }
 

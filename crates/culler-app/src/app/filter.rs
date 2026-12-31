@@ -25,6 +25,7 @@ impl CullerApp {
             return;
         }
         self.filter_bar = BarState::default();
+        self.filter_choices.forget_labels();
         if !self.settings.pins_filter {
             self.filter = Filter::default();
         }
