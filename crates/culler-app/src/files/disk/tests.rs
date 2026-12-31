@@ -69,7 +69,9 @@ checks! {
     keeps_a_source_that_is_its_own_copy
     keeps_a_locked_source
     keeps_a_source_whose_copy_the_drive_cannot_flush
+    removes_a_source_although_the_drive_cannot_flush_folders
     keeps_a_source_whose_date_the_copy_lost
+    checks_all_files_of_a_photo_before_any_source_goes
     never_copies_over_a_temporary_file
     lists_files_but_no_companions_or_folders
     tells_folders_apart
@@ -711,6 +713,7 @@ mod checks {
             hash: blake3::hash(b"photo"),
             hook: NO_HOOK,
         };
+        assert!(placed.can_remove_source().is_err());
         assert!(placed.remove_source().is_err());
         assert_eq!(read(&a), "photo");
     }
@@ -747,16 +750,21 @@ mod checks {
             }
         };
         let placed = copy_now(&a, &b, &hook).unwrap().place().unwrap();
-        for path in [&b, folder] {
-            *refused.borrow_mut() = vec![path.to_owned(); 2];
-            let problem = placed.remove_source().unwrap_err();
+        for check in [Placed::can_remove_source, Placed::remove_source] {
+            refusal.set(Errno::NOTSUP);
+            *refused.borrow_mut() = vec![b.clone(); 2];
+            let problem = check(&placed).unwrap_err();
             assert!(problem.reason().contains("safely stored"), "{problem:?}");
             assert!(!problem.ends_all());
+            // A real error is not passed over for the second best way.
+            for error in [Errno::IO, Errno::ACCESS, Errno::NOSPC, Errno::STALE] {
+                refusal.set(error);
+                for path in [&b, folder] {
+                    *refused.borrow_mut() = vec![path.to_owned()];
+                    assert!(check(&placed).is_err(), "{error}: {path:?}");
+                }
+            }
         }
-        // A real error is not passed over for the second best way.
-        refusal.set(Errno::IO);
-        *refused.borrow_mut() = vec![b.clone()];
-        assert!(placed.remove_source().is_err());
         assert_eq!((read(&a), read(&b)), ("photo".into(), "photo".into()));
 
         // The second best way will do.
@@ -769,6 +777,56 @@ mod checks {
         assert_eq!(read(&b), "photo");
     }
 
+    /// As on some network drives.
+    pub fn removes_a_source_although_the_drive_cannot_flush_folders(folder: &Path) {
+        let (a, b) = (folder.join("a.cr3"), folder.join("b.cr3"));
+        for refusal in [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::INVAL, Errno::NOTTY] {
+            old_file(&a, "photo");
+            let refused = Cell::new(0);
+            let hook = |moment, path: &Path| {
+                if moment == Moment::Flush && path == folder {
+                    refused.set(refused.get() + 1);
+                    return Err(refusal.into());
+                }
+                Ok(())
+            };
+            let placed = copy_now(&a, &b, &hook).unwrap().place().unwrap();
+            placed.can_remove_source().unwrap();
+            placed.remove_source().unwrap();
+            assert_eq!(refused.get(), 4, "both ways, each time");
+            assert!(!a.exists());
+            assert_eq!(read(&b), "photo");
+            fs::remove_file(&b).unwrap();
+        }
+    }
+
+    pub fn checks_all_files_of_a_photo_before_any_source_goes(folder: &Path) {
+        let path = |name: &str| folder.join(name);
+        old_file(&path("a.xmp"), "stars");
+        old_file(&path("a.cr3"), "photo");
+        let hook = |moment, _: &Path| {
+            assert_ne!(moment, Moment::BeforeRemove, "it only checks");
+            Ok(())
+        };
+        let sidecar = copy_now(&path("a.xmp"), &path("b.xmp"), NO_HOOK);
+        let sidecar = sidecar.unwrap().place().unwrap();
+        let photo = copy_now(&path("a.cr3"), &path("b.cr3"), &hook);
+        let photo = photo.unwrap().place().unwrap();
+        for placed in [&sidecar, &photo] {
+            placed.can_remove_source().unwrap();
+        }
+        assert_eq!(names(folder), ["a.cr3", "a.xmp", "b.cr3", "b.xmp"]);
+
+        // The removal does not rely on an earlier check.
+        write(&path("a.xmp"), "edited");
+        assert!(matches!(sidecar.remove_source(), Err(Problem::Changed)));
+        assert!(matches!(sidecar.can_remove_source(), Err(Problem::Changed)));
+        fs::rename(path("b.cr3"), path("c.cr3")).unwrap();
+        assert!(matches!(photo.can_remove_source(), Err(Problem::Different)));
+        assert_eq!(names(folder), ["a.cr3", "a.xmp", "b.xmp", "c.cr3"]);
+        assert_eq!(read(&path("a.xmp")), "edited");
+    }
+
     pub fn keeps_a_source_whose_date_the_copy_lost(folder: &Path) {
         let (a, b) = (folder.join("a.cr3"), folder.join("b.cr3"));
         old_file(&a, "photo");
@@ -776,8 +834,10 @@ mod checks {
         // As if the drive had not taken the time when the copy was made.
         set_modified(&b, SystemTime::now());
         placed.stamp = Stamp::of(&b).unwrap();
-        let problem = placed.remove_source().unwrap_err();
-        assert!(problem.reason().contains("date"), "{problem:?}");
+        for check in [Placed::can_remove_source, Placed::remove_source] {
+            let problem = check(&placed).unwrap_err();
+            assert!(problem.reason().contains("date"), "{problem:?}");
+        }
         assert_eq!((read(&a), read(&b)), ("photo".into(), "photo".into()));
     }
 

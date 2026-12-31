@@ -168,13 +168,15 @@ fn is_missing(folder: &Path) -> bool {
 /// What lasts: the file keeps its number, size and times, but not the time of
 /// its last change of any kind (`ctime`). The new name survives a power cut
 /// only once both folders were flushed, which is left to the caller, who may
-/// have many files to rename. The drive may list the name in another form, see `listed_names`.
+/// have many files to rename. The drive may list the name in another form, see
+/// `listed_names`.
 ///
 /// After a crash the file has one name or the other on most drives. FAT and
 /// exFAT cannot rename in one step without overwriting. There, a crash can
 /// leave the file under its old name and an empty file under the new one,
 /// which makes a second try fail with `AlreadyExists`. The caller's journal
-/// must know both names, to recognize the empty file and remove it. A power
+/// must know both names, to recognize the empty file and remove it, but only
+/// while the whole file is there under its old name. A power
 /// cut can do more harm to these drives, which keep no journal of their own.
 ///
 /// If the connection to a network drive breaks, an error can come although
@@ -346,6 +348,11 @@ pub(crate) struct Copied<'a> {
 /// A new name for the hidden temporary file that becomes the copy `to`. Only
 /// a name: nothing is made. So the caller can write it into a journal first,
 /// then hand it to `copy`. Take a new one for each copy.
+///
+/// After a crash, a temporary file that the journal names may be deleted only
+/// while its source is still there, whole. If the source is gone, this is the
+/// ONLY copy, and must get its name instead: a power cut can undo the rename
+/// to `to` and yet keep the deletion of the source, which is on another drive.
 pub(crate) fn temporary_path(to: &Path) -> PathBuf {
     let random = RandomState::new().build_hasher().finish() as u32;
     to.with_file_name(format!("{}{random:08x}{SUFFIX}", temporary_prefix(to)))
@@ -475,27 +482,46 @@ pub(crate) struct Placed<'a> {
 impl Placed<'_> {
     /// Deletes the source for good, which makes a move of the copy. This is
     /// the only place where a photo is deleted. Refused, with both files left
-    /// alone, unless the copy is still the verified one and has the date of
-    /// the source, the drive confirms that it has written down the copy and
-    /// its name, and the source has not changed since it was read.
+    /// alone, if `can_remove_source` finds a reason, which it is asked here
+    /// again.
     pub(crate) fn remove_source(&self) -> Result<(), Problem> {
         let from = &self.source.path;
         let from_failed = |error| Problem::new(error, &[from]);
-        let to_failed = |error| Problem::new(error, &[&self.to]);
         (self.hook)(Moment::BeforeRemove, from).map_err(from_failed)?;
+        self.can_remove_source()?;
+        fs::remove_file(from).map_err(from_failed)
+    }
+
+    /// Makes every check of `remove_source` and deletes nothing, so that all
+    /// files of one photo can be checked before the first source goes. Refuses
+    /// unless the copy is still the verified one and has the date of the
+    /// source, the drive has written down the copy, and its name where the
+    /// drive can, and the source has not changed since it was read.
+    ///
+    /// What lasts: that the copy is written down, while nobody changes it. For
+    /// the rest this is only the state of the moment. Until the removal,
+    /// another app can still change, move or delete either file, and a drive
+    /// can go away; `remove_source` looks again and refuses then. Not found
+    /// here is a source that is locked or in a folder that cannot be written:
+    /// its removal fails, and both files stay.
+    pub(crate) fn can_remove_source(&self) -> Result<(), Problem> {
+        let from = &self.source.path;
+        let from_failed = |error| Problem::new(error, &[from]);
+        let to_failed = |error| Problem::new(error, &[&self.to]);
         if !is_same_time(self.source.stamp.modified, self.stamp.modified) {
             return Err(to_failed(DATE_LOST.into()));
         }
         check_copy(&self.to, &self.stamp)?;
         // The copy and its name must outlast a power cut before the source
         // goes. It is not certain that every drive writes the name with the
-        // folder alone.
-        for path in [&self.to, folder(&self.to)] {
+        // folder alone. Some network drives cannot be asked to flush a folder
+        // at all. That is no failure; any other answer is.
+        for (path, is_required) in [(self.to.as_path(), true), (folder(&self.to), false)] {
             let ask = || (self.hook)(Moment::Flush, path);
             let is_flushed = File::open(path)
                 .and_then(|file| flush_with(&file, &ask))
                 .map_err(to_failed)?;
-            if !is_flushed {
+            if is_required && !is_flushed {
                 return Err(to_failed(NOT_FLUSHED.into()));
             }
         }
@@ -506,7 +532,7 @@ impl Placed<'_> {
         if is_same(&own, &copy) {
             return Err(Problem::Exists);
         }
-        fs::remove_file(from).map_err(from_failed)
+        Ok(())
     }
 }
 
