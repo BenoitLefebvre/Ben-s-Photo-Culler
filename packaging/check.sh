@@ -48,6 +48,8 @@ check_code() {
         fault "$name should search $program_rpath, but searches: ${rpaths:-nowhere}" ;;
     esac
 
+    ! LC_ALL=C grep -qaF -- "$HOME/" "$file" || fault "$name contains the path of the home folder"
+
     local needs
     needs=$(vtool -show-build "$file" | awk '$1 == "minos" { print $2 }' | sort -V | tail -1)
     [ -n "$needs" ] || fault "$name does not say which macOS it needs"
@@ -71,23 +73,42 @@ done
 codesign --verify --deep --strict "$app" 2>"$work/codesign" ||
     fault "the signature is not valid: $(tr '\n' ' ' <"$work/codesign")"
 plutil -lint -s "$plist" >&2 || fault "Info.plist is not valid"
+value() {
+    plutil -extract "$1" raw -o - "$plist" 2>/dev/null
+}
+program=$(value CFBundleExecutable)
+[ -n "$program" ] && [ -f "$contents/MacOS/$program" ] && [ -x "$contents/MacOS/$program" ] ||
+    fault "Info.plist names a program that is not there: ${program:-none}"
+icon=$(value CFBundleIconFile)
+icon=$contents/Resources/${icon%.icns}.icns
+[ -f "$icon" ] || fault "Info.plist names an icon that is not there: $(value CFBundleIconFile)"
+signed=$(codesign -dv "$app" 2>&1 | sed -n 's/^Identifier=//p')
+[ -n "$signed" ] && [ "$(value CFBundleIdentifier)" = "$signed" ] ||
+    fault "Info.plist has the identifier $(value CFBundleIdentifier), but the signature ${signed:-none}"
+for place in DesktopFolder DocumentsFolder DownloadsFolder NetworkVolumes RemovableVolumes; do
+    [ -n "$(value "NS${place}UsageDescription")" ] ||
+        fault "Info.plist does not say why the app needs access: NS${place}UsageDescription"
+done
+[ "$(value LSEnvironment.LIBHEIF_PLUGIN_PATH)" = /var/empty ] ||
+    fault "Info.plist does not keep libheif from loading plug-ins from elsewhere"
 if grep -nE '/(Users|home)/[A-Za-z0-9]' "$plist" "$here"/* >&2; then
     fault "a path of a home folder is in the files above"
 fi
 
 # --- Icon ---
 
-icon=$contents/Resources/AppIcon.icns
 if iconutil -c iconset -o "$work/icon.iconset" "$icon" 2>/dev/null; then
-    for size in 16 32 128 256 512; do
-        for scale in 1 2; do
-            suffix=
-            [ $scale = 2 ] && suffix=@2x
-            image=$work/icon.iconset/icon_${size}x$size$suffix.png
-            width=$(sips -g pixelWidth "$image" 2>/dev/null | awk '/pixelWidth/ { print $2 }')
-            [ "$width" = $((size * scale)) ] ||
-                fault "the icon has no image of $((size * scale)) pixels for $size points"
-        done
+    for image in 16x16@2x:32 32x32@2x:64 128x128:128 128x128@2x:256 256x256:256 256x256@2x:512 \
+        512x512:512 512x512@2x:1024; do
+        pixels=${image#*:}
+        image=${image%:*}
+        width=$(sips -g pixelWidth "$work/icon.iconset/icon_$image.png" 2>/dev/null |
+            awk '/pixelWidth/ { print $2 }')
+        [ "$width" = "$pixels" ] || fault "the icon has no image $image of $pixels pixels"
+    done
+    for image in 16x16 32x32; do
+        [ ! -e "$work/icon.iconset/icon_$image.png" ] ||
+            fault "the icon has an image $image, which macOS would put on a gray plate"
     done
 else
     fault "there is no usable icon"
@@ -133,6 +154,14 @@ $SIG{ALRM} = sub { fault("the decoder does not answer"); exit 1 };
 $SIG{PIPE} = "IGNORE";
 alarm 60;
 my $pid = open2(my $from, my $to, @command);
+# However this script ends, the decoder does too.
+END {
+    local $?;
+    if ($pid) {
+        kill "KILL", $pid;
+        waitpid $pid, 0;
+    }
+}
 binmode $_ for $from, $to;
 
 sub get {
@@ -179,6 +208,7 @@ fault("the decoder does not refuse a damaged CR3 file") if $kind != 2;
 fault("the decoder does not go on after a damaged file") if $kind != 3;
 close $to;
 waitpid $pid, 0;
+$pid = 0;
 exit($faults ? 1 : 0);
 PERL
     fault "decoding failed without the package manager's folders"
