@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+mod block;
 mod client;
 mod color;
 mod decode;
@@ -182,6 +183,15 @@ pub struct Metadata {
     /// Where the camera focused. Empty if the file does not record it, or if
     /// its camera's way of doing so is not known.
     pub focus: Vec<FocusArea>,
+}
+
+impl Metadata {
+    /// The camera body's own number, which tells two of one model apart.
+    pub fn serial_number(&self) -> Option<&str> {
+        let mut tags = self.tags.iter();
+        let (_, number) = tags.find(|(name, _)| name == "CameraSerialNumber")?;
+        Some(number)
+    }
 }
 
 #[derive(Debug)]

@@ -1,6 +1,7 @@
 //! What a photo says about itself: EXIF, camera details and embedded XMP.
 //! Runs in the helper process.
 
+use crate::block::{self, Part};
 use crate::decode::{self, Kind, LARGE, raster_decoder, raster_error};
 use crate::embedded::MAX_BLOCK;
 use crate::{ColorMode, ImageError, Metadata, RawInfo, embedded, focus, iptc, tiff};
@@ -69,8 +70,7 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
                 _ => tiff::Contents::default(),
             };
             color_mode = Some(decode::raster_color_mode(*format, &file, &tiff));
-            let place = tiff.iptc;
-            iptc_block = place.and_then(|(at, len)| embedded::read_block(&file, at, len));
+            iptc_block = tiff_iptc(path, &tiff);
             match raster_decoder(path, *format, LARGE) {
                 Ok((decoder, embedded)) => (Some(decoder.dimensions()), embedded.xmp),
                 Err(err) => {
@@ -79,7 +79,8 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
                 }
             }
         }
-        Some(Kind::Raw(raw)) => {
+        Some(Kind::Raw(raw, contents)) => {
+            iptc_block = tiff_iptc(path, contents);
             add_raw_info(&mut metadata, raw.info());
             color_mode = raw_color(raw.info().is_monochrome);
             let frame = raw.info().frame;
@@ -89,6 +90,7 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
             let err = std::mem::replace(err, ImageError::NoPreview);
             problem = Some(err);
             color_mode = raw_color(contents.is_monochrome);
+            iptc_block = tiff_iptc(path, contents);
             (decode::rejected_raw_size(path, contents), None)
         }
     };
@@ -98,7 +100,14 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
     metadata.embedded_xmp = xmp
         .map(trim_xmp)
         .filter(|x| !x.is_empty() && x.len() <= MAX_BLOCK);
-    metadata.focus = focus::areas(path, kind.as_ref(), &metadata.camera, metadata.dimensions);
+    let is_raw = matches!(kind, Some(Kind::Raw(..) | Kind::RejectedRaw(..)));
+    metadata.focus = focus::areas(
+        path,
+        kind.as_ref(),
+        &metadata.camera,
+        metadata.dimensions,
+        is_raw,
+    );
     metadata.color_mode = color_mode;
     // Others are left to the app, which reads every packet anyway.
     const MAX_PARSED: usize = 4 << 20;
@@ -114,6 +123,10 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
             .map(iptc::keywords)
             .unwrap_or_default();
     }
+    let has_tag = |exif: &Exif| exif.get(ExifTag::Copyright).is_some();
+    if metadata.copyright.is_none() && exif.as_ref().is_some_and(has_tag) {
+        metadata.copyright = editors_copyright(path, kind.as_ref());
+    }
     metadata.copyright = xmp.copyright.or(metadata.copyright);
     match problem {
         Some(err) if exif.is_none() && size.is_none() && metadata.embedded_xmp.is_none() => {
@@ -121,6 +134,22 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
         }
         _ => Ok(metadata),
     }
+}
+
+/// The IPTC block of a file built like TIFF.
+fn tiff_iptc(path: &Path, contents: &tiff::Contents) -> Option<Vec<u8>> {
+    let (at, len) = contents.iptc?;
+    embedded::read_block(&File::open(path).ok()?, at, len)
+}
+
+/// The copyright notice of the editor, which comes after a zero and a blank
+/// one of the photographer. The EXIF library stops at the zero.
+fn editors_copyright(path: &Path, kind: Option<&Kind>) -> Option<String> {
+    let block = block::find(path, kind, Part::Main)?;
+    let entry = block.find(block.directory, ExifTag::Copyright.code().into())?;
+    let value = block.value(&entry)?;
+    let editor = value.split(|&b| b == 0).nth(1)?;
+    culler_xmp::copyright_notice(&iptc::text(editor))
 }
 
 /// The size of the photo according to its EXIF.

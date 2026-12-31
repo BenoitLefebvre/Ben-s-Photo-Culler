@@ -98,7 +98,8 @@ pub(crate) enum Kind {
     Heif(HeifFile),
     Psd(PsdFile),
     Raster(ImageFormat),
-    Raw(Box<RawFile>),
+    /// With the directories of the file, if it is built like TIFF.
+    Raw(Box<RawFile>, Contents),
     /// Built like TIFF and surely RAW, but LibRaw does not accept it.
     RejectedRaw(ImageError, Contents),
 }
@@ -135,7 +136,7 @@ pub(crate) fn identify(path: &Path) -> Result<Kind, ImageError> {
             Kind::Heif(HeifFile::open(file)?)
         }
         [b'I', b'I', 42, 0, ..] | [b'M', b'M', 0, 42, ..] => tiff_kind(path, &file),
-        _ => Kind::Raw(Box::new(RawFile::open(path)?)),
+        _ => Kind::Raw(Box::new(RawFile::open(path)?), Contents::default()),
     })
 }
 
@@ -157,7 +158,7 @@ fn tiff_kind(path: &Path, file: &File) -> Kind {
         Ok(raw)
             if is_surely_raw || (!is_named(&["tif", "tiff"]) && !raw.info().make.is_empty()) =>
         {
-            Kind::Raw(Box::new(raw))
+            Kind::Raw(Box::new(raw), contents)
         }
         Err(err) if is_surely_raw => Kind::RejectedRaw(err, contents),
         _ => Kind::Raster(ImageFormat::Tiff),
@@ -170,7 +171,7 @@ pub(crate) fn image(path: &Path, want: Want, budget: &Budget) -> Result<Decoded,
         Want::Full => None,
     };
     let kind = identify(path)?;
-    if let Kind::Raw(raw) = kind {
+    if let Kind::Raw(raw, _) = kind {
         return self::raw(*raw, min_edge, budget);
     }
     let exif = meta::read_exif(path, Some(&kind));
@@ -219,7 +220,7 @@ pub(crate) fn image(path: &Path, want: Want, budget: &Budget) -> Result<Decoded,
                 None => return Err(err.into()),
             }
         }
-        Kind::Raw(_) => unreachable!("handled above"),
+        Kind::Raw(..) => unreachable!("handled above"),
     };
     Ok(Decoded {
         pixels,
