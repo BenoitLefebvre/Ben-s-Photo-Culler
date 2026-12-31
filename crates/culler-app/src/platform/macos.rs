@@ -5,6 +5,7 @@
 mod apps;
 #[allow(dead_code, reason = "for the work on files, which is still to come")]
 mod chooser;
+mod drag;
 mod trash;
 
 use std::os::unix::fs::MetadataExt;
@@ -36,6 +37,7 @@ use crate::tree::Root;
 
 pub use apps::{apps_for, open_in, show_in_finder};
 pub use chooser::{choose_app, choose_folder};
+pub use drag::{end_drag_input, is_dragging_out, modifiers, start_drag};
 pub use trash::trash;
 
 /// `None` if the home folder is not known.

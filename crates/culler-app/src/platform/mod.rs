@@ -17,8 +17,20 @@ pub struct App {
     pub name: String,
 }
 
+/// How a drag out of the window ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DragResult {
+    /// Somebody took the files, which may have been our own window.
+    pub was_dropped: bool,
+}
+
 #[cfg(target_os = "macos")]
 mod macos;
+
+#[cfg(target_os = "macos")]
+pub use macos::{end_drag_input, is_dragging_out, modifiers, start_drag};
+#[cfg(not(target_os = "macos"))]
+pub use other::{end_drag_input, is_dragging_out, modifiers, start_drag};
 
 #[cfg(target_os = "macos")]
 #[allow(
@@ -55,9 +67,9 @@ mod other {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use eframe::egui::{ColorImage, Pos2};
+    use eframe::egui::{ColorImage, Modifiers, Pos2, RawInput};
 
-    use super::{App, Folders};
+    use super::{App, DragResult, Folders};
     use crate::icons::IconSize;
     use crate::tree::{Chosen, Root};
 
@@ -119,6 +131,25 @@ mod other {
     }
 
     pub fn show_in_finder(_: &[PathBuf]) {}
+
+    pub fn start_drag(
+        _: &eframe::Frame,
+        _: &[PathBuf],
+        _: &str,
+        _: Box<dyn FnOnce(DragResult)>,
+    ) -> bool {
+        false
+    }
+
+    pub fn is_dragging_out() -> bool {
+        false
+    }
+
+    pub fn modifiers() -> Modifiers {
+        Modifiers::NONE
+    }
+
+    pub fn end_drag_input(_: &mut RawInput) {}
 
     pub fn icon(_: &Path, _: IconSize) -> Option<ColorImage> {
         None
