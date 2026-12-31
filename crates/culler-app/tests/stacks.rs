@@ -8,7 +8,8 @@ use culler_app::app::Mode;
 use culler_core::{Section, SortKey, Value};
 use eframe::egui::accesskit::Role;
 use eframe::egui::{
-    self, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, pos2, vec2,
+    self, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand, TouchPhase, pos2,
+    vec2,
 };
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::exif::Exif;
@@ -1050,6 +1051,178 @@ fn in_the_loupe_an_open_stack_is_gone_through() {
     window.until_text("Stack closed: only this one of its 3 photos is shown");
     assert_eq!(window.app().mode, Mode::Loupe);
     assert_eq!(focused(&mut window).as_deref(), Some("c"));
+}
+
+/// Types `text` into the field for names.
+fn find(window: &mut Window, text: &str) {
+    window.press_with(CMD, Key::F);
+    window.harness.event(Event::Text(text.to_owned()));
+    window.harness.run();
+}
+
+/// What Shift+Cmd+C copies.
+fn copied(window: &mut Window) -> Vec<String> {
+    let key = |pressed| Event::Key {
+        key: Key::C,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: CMD | SHIFT,
+    };
+    let events = &mut window.harness.input_mut().events;
+    events.extend([key(true), key(false)]);
+    window.harness.step();
+    let commands = &window.harness.output().platform_output.commands;
+    let text = commands.iter().find_map(|command| match command {
+        OutputCommand::CopyText(text) => Some(text.clone()),
+        _ => None,
+    });
+    window.harness.run();
+    let text = text.expect("something is copied");
+    text.lines().map(str::to_owned).collect()
+}
+
+#[test]
+fn n_opens_a_closed_stack_for_a_photo_not_reviewed_in_it() {
+    let fixture = two_bursts();
+    for name in ["a", "b", "d", "e", "f"] {
+        rated(&fixture, name, 3);
+    }
+    let mut window = loaded(&fixture, 7);
+    assert_eq!(window.shown(), ["a", "b", "e", "f"]);
+    window.press(Key::N);
+    assert_eq!(window.selected(), ["c"]);
+    // The other one stays closed.
+    assert_eq!(window.shown(), ["a", "b", "c", "d", "e", "f"]);
+    window.press(Key::Num2);
+    window.press(Key::N);
+    assert_eq!(window.selected(), ["g"]);
+    window.press(Key::Num1);
+    window.harness.get_by_label_contains("7 of 7 reviewed");
+    window.press(Key::N);
+    window.until_text("All photos are reviewed.");
+    let all = ["a", "b", "c", "d", "e", "f", "g"];
+    let (one, two, three) = (STARS(1), STARS(2), STARS(3));
+    assert_eq!(
+        ratings(&mut window, all),
+        [three, three, two, three, three, three, one]
+    );
+}
+
+#[test]
+fn n_leaves_a_stack_closed_that_shows_the_next_photo() {
+    let fixture = two_bursts();
+    let mut window = loaded(&fixture, 7);
+    click(&mut window, "a", Modifiers::NONE);
+    window.press(Key::N);
+    assert_eq!(window.selected(), ["b"]);
+    assert_eq!(window.shown(), ["a", "b", "e", "f"]);
+}
+
+#[test]
+fn n_in_the_loupe_says_that_it_opened_a_stack() {
+    let fixture = two_bursts();
+    for name in ["a", "b", "e", "f", "g"] {
+        rated(&fixture, name, 3);
+    }
+    let mut window = loaded(&fixture, 7);
+    click(&mut window, "e", Modifiers::NONE);
+    window.press(Key::Space);
+    window.press(Key::N);
+    assert_eq!(window.app().mode, Mode::Loupe);
+    assert_eq!(focused(&mut window).as_deref(), Some("c"));
+    window.until_text("That was the last one. Went on from the start. Opened a stack of 3 photos.");
+    window.press(Key::ArrowRight);
+    assert_eq!(focused(&mut window).as_deref(), Some("d"));
+}
+
+#[test]
+fn progress_counts_photos_in_closed_stacks() {
+    let fixture = two_bursts();
+    rated(&fixture, "c", 3);
+    rated(&fixture, "d", 2);
+    let mut window = loaded(&fixture, 7);
+    assert_eq!(window.shown(), ["a", "c", "e", "f"]);
+    window
+        .harness
+        .get_by_label_contains("7 photos  ·  2 of 7 reviewed  ·  2 stacks");
+    click(&mut window, "f", Modifiers::NONE);
+    window.press(Key::X);
+    window.harness.get_by_label_contains("3 of 7 reviewed");
+}
+
+#[test]
+fn a_search_narrows_the_photos_before_they_are_stacked() {
+    let fixture = two_bursts();
+    let mut window = loaded(&fixture, 7);
+    find(&mut window, "c, d, f");
+    assert_eq!(window.shown(), ["c", "f"]);
+    assert_eq!(cell_label(&window, "c"), "c.jpg, closed stack of 2 photos");
+    assert_eq!(cell_label(&window, "f"), "f.jpg");
+    window.until_text("3 photos found");
+    window.harness.get_by_label_contains("3 of 7 photos");
+    window.press(Key::Escape);
+    click(&mut window, "c", Modifiers::NONE);
+    window.press(Key::Num4);
+    let names = ["b", "c", "d", "f", "g"];
+    let four = STARS(4);
+    assert_eq!(ratings(&mut window, names), [None, four, None, None, None]);
+    window.click("End the search");
+    assert_eq!(window.shown(), ["a", "c", "e", "f"]);
+    assert_eq!(window.selected(), ["c"]);
+}
+
+#[test]
+fn what_the_filter_hides_of_a_search_is_counted_in_photos() {
+    let fixture = two_bursts();
+    for name in ["b", "c", "f"] {
+        rated(&fixture, name, 3);
+    }
+    let mut window = loaded(&fixture, 7);
+    window.filter_by(&[(Section::Ratings, Value::Stars(3))]);
+    find(&mut window, "b, c, d");
+    assert_eq!(window.shown(), ["b"]);
+    window.until_text("3 photos found, 1 hidden by the filter");
+}
+
+#[test]
+fn letters_for_a_name_open_no_stack_and_reject_nothing() {
+    let fixture = two_bursts();
+    let mut window = loaded(&fixture, 7);
+    click(&mut window, "b", Modifiers::NONE);
+    window.press_with(CMD, Key::F);
+    for (modifiers, key) in [
+        (Modifiers::NONE, Key::G),
+        (Modifiers::NONE, Key::N),
+        (SHIFT, Key::X),
+    ] {
+        window.press_with(modifiers, key);
+    }
+    assert_eq!(window.shown(), ["a", "b", "e", "f"]);
+    assert_eq!(window.selected(), ["b"]);
+    assert_eq!(ratings(&mut window, ["b", "c", "d"]), [None; 3]);
+}
+
+#[test]
+fn only_names_of_selected_photos_are_copied() {
+    let fixture = two_bursts();
+    let mut window = loaded(&fixture, 7);
+    click(&mut window, "b", Modifiers::NONE);
+    assert_eq!(copied(&mut window), ["b.jpg"]);
+    window.until_text("1 file name copied, not the 2 hidden in their stacks.");
+    window.press_with(CMD, Key::A);
+    assert_eq!(copied(&mut window), ["a.jpg", "b.jpg", "e.jpg", "f.jpg"]);
+    window.until_text("4 file names copied, not the 3 hidden in their stacks.");
+    window.click(OPEN_ALL);
+    window.press_with(CMD, Key::A);
+    assert_eq!(copied(&mut window).len(), 7);
+    window.until_text("7 file names copied.");
+    window.click(CLOSE_ALL);
+    click(&mut window, "f", Modifiers::NONE);
+    let label = cell_label(&window, "f");
+    window.right_click(&label);
+    window.click("Copy name without extension");
+    window.until_text("1 file name copied, without extensions, not the 1 hidden in their stacks.");
 }
 
 /// The best time of `count` frames, each after `change`, in milliseconds.

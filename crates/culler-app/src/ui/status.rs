@@ -53,13 +53,8 @@ fn summary(app: &CullerApp) -> String {
     }
     let selected = app.selection.ids();
     if !selected.is_empty() {
-        let stacks = selected.iter().filter_map(|&id| app.stacks.about(id));
-        let closed = stacks.filter(|stack| !stack.is_open);
-        let text = match closed.map(|stack| stack.count - 1).sum::<usize>() {
-            0 => String::new(),
-            hidden => format!(", not the {} hidden in their stacks", count(hidden)),
-        };
-        parts.push(format!("{} selected{text}", count(selected.len())));
+        let left_out = app.stacks.left_out(&selected);
+        parts.push(format!("{} selected{left_out}", count(selected.len())));
     }
     if done < total {
         parts.push(format!("loading {}", count(total - done)));

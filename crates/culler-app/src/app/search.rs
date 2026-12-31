@@ -142,12 +142,14 @@ impl CullerApp {
             .filter(|id| photos.contains(id))
             .filter_map(|&id| Some(self.photo(id)?.primary.as_path()));
         let paths: Vec<_> = paths.collect();
-        let end = if with_extensions {
-            "."
+        let how = if with_extensions {
+            ""
         } else {
-            ", without extensions."
+            ", without extensions"
         };
-        let text = format!("{} copied{end}", plural(paths.len(), "file name"));
+        let left_out = self.stacks.left_out(photos);
+        let names = plural(paths.len(), "file name");
+        let text = format!("{names} copied{how}{left_out}.");
         self.copied = Some(copied_names(paths, with_extensions));
         self.say(Said::Text(text));
     }

@@ -701,13 +701,13 @@ impl CullerApp {
         let passes =
             |photo: &Photo| self.passing.contains(&photo.id) && self.search.shows(photo.id);
         let shown = visible(self.library.photos(), passes, self.sort, &self.held);
+        self.search.count_hidden(&shown);
         let shown = self.cells_of(shown);
         if shown != self.selection.visible() {
             self.selection.set_visible(shown);
             self.focus_heir();
             self.grid.list_changed();
         }
-        self.search.count_hidden(self.selection.visible());
         self.hold(&self.selection.ids());
         if self.selection.focused().is_none() {
             self.mode = Mode::Grid;

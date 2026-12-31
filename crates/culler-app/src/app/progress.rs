@@ -2,8 +2,8 @@
 
 use culler_core::{Photo, PhotoId, is_reviewed, next_unreviewed};
 
-use super::{CullerApp, Said, Summary};
-use crate::ui::status::count;
+use super::{CullerApp, Mode, Said, Summary};
+use crate::ui::status::{count, plural};
 
 impl Summary {
     pub(super) fn count_reviewed(&mut self, photo: &Photo) {
@@ -23,7 +23,8 @@ impl CullerApp {
         self.grid.reveal_focus();
     }
 
-    /// Goes to the next photo shown that is not rated, labeled or rejected.
+    /// Goes to the next photo that is not rated, labeled or rejected, among those
+    /// that pass the filter and the search. If a closed stack hides it, opens that.
     pub(super) fn go_to_unreviewed(&mut self) {
         let shown = self.selection.visible();
         if shown.is_empty() {
@@ -34,18 +35,27 @@ impl CullerApp {
             Some(_) => None,
             None => self.selection.cursor().map(|at| shown[at]),
         };
+        let photos: Vec<_> = self.stacks.photos().collect();
         // One that was deleted meanwhile is nothing to go to.
         let is_done = |id| self.photo(id).is_none_or(is_done);
-        let Some(next) = next_unreviewed(shown, after, is_done) else {
+        let Some(next) = next_unreviewed(&photos, after, is_done) else {
             return self.say(Said::Text(self.nothing_left()));
         };
         let is_same = self.selection.focused() == Some(next.id);
+        let opened = self.uncover(next.id);
         self.go_to_photo(next.id);
+        let mut said = Vec::new();
         if is_same {
-            self.say(Said::Text("This is the only photo left to review.".into()));
+            said.push("This is the only photo left to review.".to_owned());
         } else if next.wrapped {
-            let text = "That was the last one. Went on from the start.";
-            self.say(Said::Text(text.into()));
+            said.push("That was the last one. Went on from the start.".to_owned());
+        }
+        // In the grid, that can be seen.
+        if let Some(count) = opened.filter(|_| self.mode == Mode::Loupe) {
+            said.push(format!("Opened a stack of {}.", plural(count, "photo")));
+        }
+        if !said.is_empty() {
+            self.say(Said::Text(said.join(" ")));
         }
     }
 
