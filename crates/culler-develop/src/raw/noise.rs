@@ -53,13 +53,14 @@ fn smooth_in_strips(
     );
     let source = Source::new(src, balance);
     let radius = radius(reduced);
+    let near = near(reduced);
     // Three times the noise. Without any, the smallest differences count.
     let edge = (3.0 * source.noise(if reduced == 1 { 2 } else { 1 })).max(1e-9);
     out.par_chunks_mut(part.width * strip)
         .enumerate()
         .for_each(|(i, out)| {
             let top = part.top + i * strip;
-            Window::new(&source, &part, radius).smooth(top, edge, out);
+            Window::new(&source, &part, radius, near).smooth(top, edge, out);
         });
     out
 }
@@ -67,6 +68,13 @@ fn smooth_in_strips(
 /// The radius of the filter in pixels, 12 on the sensor.
 fn radius(reduced: u32) -> usize {
     ((12.0 / reduced.max(1) as f32).round() as usize).max(1)
+}
+
+/// The radius of the averages that lead the filter: 1, or as much of the sensor
+/// if every pixel was read. Only one of four measured red and one blue then, and
+/// with fewer of them their noise would lead the filter.
+fn near(reduced: u32) -> usize {
+    if reduced == 1 { 3 } else { 1 }
 }
 
 /// The picture as square roots of balanced color.
@@ -226,7 +234,7 @@ impl<const N: usize> Sums<N> {
 }
 
 /// A smoothed color is `[0] * brightness + [1] * itself + [2]`, both averaged
-/// over 3 x 3.
+/// over the nearest pixels.
 type Plane = [f32; 3];
 
 /// Moves down over a strip. Holds only the rows that the filter reaches, which
@@ -234,12 +242,15 @@ type Plane = [f32; 3];
 struct Window<'a> {
     source: &'a Source<'a>,
     radius: usize,
+    near: usize,
     /// The columns to work on, and which of them are wanted.
     left: usize,
     wanted: std::ops::Range<usize>,
     colors: Rows<Color>,
-    /// Colors averaged over 3 x 3, which lead the filter.
+    /// Colors averaged over the nearest pixels, which lead the filter.
     leads: Rows<Color>,
+    /// Sums of a few rows of colors, for [`Self::lead`].
+    columns: Vec<Color>,
     color_sums: Sums<14>,
     /// How red and blue follow from their leads.
     planes: Rows<[Plane; 2]>,
@@ -247,19 +258,21 @@ struct Window<'a> {
 }
 
 impl<'a> Window<'a> {
-    fn new(source: &'a Source<'a>, part: &Part, radius: usize) -> Window<'a> {
-        let margin = 2 * radius + 1;
+    fn new(source: &'a Source<'a>, part: &Part, radius: usize, near: usize) -> Window<'a> {
+        let margin = 2 * radius + near;
         let left = part.left.saturating_sub(margin);
         let right = (part.left + part.width + margin).min(source.width);
         let (width, rows) = (right - left, 2 * radius + 2);
         Window {
             source,
             radius,
+            near,
             left,
             wanted: part.left - left..part.left - left + part.width,
-            // Leads look one row further down.
-            colors: Rows::new(width, rows + 1),
+            // Leads look further down and up.
+            colors: Rows::new(width, rows + near),
             leads: Rows::new(width, rows),
+            columns: vec![[0.0; 3]; width],
             color_sums: Sums::new(width),
             planes: Rows::new(width, rows),
             plane_sums: Sums::new(width),
@@ -273,13 +286,13 @@ impl<'a> Window<'a> {
         let first_line = top.saturating_sub(radius);
         let first_lead = first_line.saturating_sub(radius);
         let (mut line, mut lead) = (first_line, first_lead);
-        let mut color = first_lead.saturating_sub(1);
+        let mut color = first_lead.saturating_sub(self.near);
 
         for (i, out) in out.chunks_exact_mut(self.wanted.len()).enumerate() {
             let y = top + i;
             while line < (y + radius + 1).min(height) {
                 while lead < (line + radius + 1).min(height) {
-                    while color < (lead + 2).min(height) {
+                    while color < (lead + self.near + 1).min(height) {
                         self.read(color);
                         color += 1;
                     }
@@ -322,20 +335,25 @@ impl<'a> Window<'a> {
         }
     }
 
-    /// Averages colors over 3 x 3 around row `y`.
+    /// Averages colors over the nearest pixels, for row `y`.
     fn lead(&mut self, y: usize) {
-        let rows = y.saturating_sub(1)..(y + 2).min(self.source.height);
-        let width = self.colors.width;
-        for x in 0..width {
-            let columns = x.saturating_sub(1)..(x + 2).min(width);
+        let near = self.near;
+        let rows = y.saturating_sub(near)..(y + near + 1).min(self.source.height);
+        self.columns.fill([0.0; 3]);
+        for y in rows.clone() {
+            for (sum, color) in self.columns.iter_mut().zip(self.colors.row(y)) {
+                *sum = [0, 1, 2].map(|i| sum[i] + color[i]);
+            }
+        }
+        let width = self.columns.len();
+        for (x, lead) in self.leads.row_mut(y).iter_mut().enumerate() {
+            let columns = x.saturating_sub(near)..(x + near + 1).min(width);
             let count = (rows.len() * columns.len()) as f32;
             let mut sum = [0.0; 3];
-            for y in rows.clone() {
-                for color in &self.colors.row(y)[columns.clone()] {
-                    sum = [0, 1, 2].map(|i| sum[i] + color[i]);
-                }
+            for column in &self.columns[columns] {
+                sum = [0, 1, 2].map(|i| sum[i] + column[i]);
             }
-            self.leads.row_mut(y)[x] = sum.map(|v| v / count);
+            *lead = sum.map(|v| v / count);
         }
     }
 
@@ -521,7 +539,7 @@ mod tests {
 
     /// Neighbors that share most of their noise, as after interpolation.
     #[test]
-    fn noise_is_found_in_interpolated_pixels() {
+    fn noise_is_found_and_smoothed_in_interpolated_pixels() {
         let raw = picture(400, 300, 0.02, |_, _| [0.4; 3]);
         let balance = balance();
         // Each color is measured at one pixel of four, and means fill the gaps.
@@ -552,6 +570,13 @@ mod tests {
         let truth = ((variance(1) + variance(2)) / 2.0).sqrt();
         assert!(near < 0.8 * truth, "{near} of {truth}");
         assert!((0.8..1.2).contains(&(apart / truth)), "{apart} of {truth}");
+
+        // And it goes away, although neighbors are alike.
+        let after = smooth_color(&src, 1, &balance, whole(&src));
+        for channel in [1, 2] {
+            let left = f64::from(spread(after.iter().map(|p| parts(p)[channel])));
+            assert!(left < 0.08 * truth, "{left} of {truth}");
+        }
     }
 
     #[test]
@@ -598,7 +623,9 @@ mod tests {
                 let side = |root: [f32; 3]| parts(&root.map(|v| v * v));
                 for channel in [1, 2] {
                     let (from, to) = (side(left)[channel], side(right)[channel]);
-                    for x in (40..79).chain(81..120) {
+                    // From the second pixel on, or as far on the sensor.
+                    let blurred = if reduced == 1 { 3 } else { 1 };
+                    for x in (40..80 - blurred).chain(80 + blurred..120) {
                         let column = after.iter().skip(x).step_by(160);
                         let mean = column.map(|p| parts(p)[channel]).sum::<f32>() / 400.0;
                         let expected = if x < 80 { from } else { to };
@@ -796,9 +823,10 @@ mod tests {
                 rgb: vec![0; width as usize * 3],
             };
             let source = Source::new(&src, &balance);
-            let window = Window::new(&source, &whole(&src), radius(reduced));
+            let window = Window::new(&source, &whole(&src), radius(reduced), near(reduced));
             let bytes = size_of_val(&window.colors.values[..])
                 + size_of_val(&window.leads.values[..])
+                + size_of_val(&window.columns[..])
                 + size_of_val(&window.planes.values[..])
                 + size_of_val(&window.color_sums.columns[..])
                 + size_of_val(&window.plane_sums.columns[..]);
