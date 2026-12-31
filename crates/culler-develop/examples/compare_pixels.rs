@@ -7,6 +7,8 @@
 //! writes photo `index` developed with every pixel, as bytes. `truth` takes the
 //! photo reduced, where every pixel has all colors, leaves one of them, and says
 //! how far each way is from what was there. `exports` compares with Lightroom.
+//! `whole` develops it in pieces, and says how far their brightness is from that
+//! of the picture of 2560 pixels, and how long they take.
 
 #[path = "../tests/support/compare.rs"]
 #[allow(dead_code)]
@@ -15,7 +17,10 @@ mod compare;
 mod detail;
 
 use compare::{P3_TO_XYZ, ciede2000, to_lab};
-use culler_develop::{Geometry, Params, develop_raw, uses_lens_profile};
+use culler_develop::{
+    Geometry, Params, develop_raw, noise_patches, sensor_edge, sensor_part, uses_lens_profile,
+    white_balance, whole,
+};
 use culler_image::raw::RawFile;
 use culler_image::{DecoderPool, Frame, PixelBuf, Sensor, SensorBuf};
 use culler_xmp::Develop;
@@ -80,6 +85,7 @@ fn main() {
                 truth(photo, &about, by, out);
             }
         }
+        "whole" => whole_photo(photo, &about),
         _ => panic!("what is {mode}?"),
     }
 }
@@ -147,6 +153,145 @@ fn pixels(photo: &Photo, about: &Sensor, out: &Path) {
         let file = format!("{name}-{}x{}.rgb", image.width, image.height);
         std::fs::write(out.join(file), image.rgb).unwrap();
     }
+}
+
+/// Pieces against the picture that is shown before them.
+fn whole_photo(photo: &Photo, about: &Sensor) {
+    const EDGE: u32 = 2560;
+    const SIDE: u32 = 1024;
+    let own = Params::from_develop(&photo.develop);
+    let strong = Params {
+        exposure: own.exposure + 0.5,
+        shadows: 90.0,
+        highlights: -90.0,
+        ..own.clone()
+    };
+    let full = about.full_size;
+    let wide = 4000.0 / full.0.max(full.1) as f32;
+    let middle = culler_xmp::Crop {
+        left: 0.5 - wide / 2.0,
+        top: 0.5 - wide / 2.0,
+        right: 0.5 + wide / 2.0,
+        bottom: 0.5 + wide / 2.0,
+        angle: 0.0,
+    };
+    let mut file = RawFile::open(&photo.raw).unwrap();
+    for (name, params, crop) in [
+        ("own", own, None),
+        ("strong", strong.clone(), None),
+        ("strong crop", strong, Some(middle)),
+    ] {
+        let g = Geometry {
+            orientation: about.orientation,
+            crop,
+        };
+        let white = white_balance(about, &params).unwrap();
+        let with_lens = uses_lens_profile(&photo.develop);
+        let sensor = |pixels: SensorBuf, origin: (u32, u32), reduced: u32| Sensor {
+            pixels,
+            origin,
+            reduced,
+            neutral_for: Some(white),
+            ..about.clone()
+        };
+        let edge = sensor_edge(full, &g, EDGE);
+        let long = full.0.max(full.1);
+        let by = [8, 6, 4].into_iter().find(|by| long / by >= edge);
+        let by = by.unwrap_or(2);
+        let reduced = sensor(file.sensor_for(by, white).unwrap(), (0, 0), by);
+        let large = match sensor_part(full, &g, EDGE) {
+            Some(part) => {
+                let pixels = file.sensor_part(part, white).unwrap();
+                sensor(pixels, (part.left, part.top), 1)
+            }
+            None => reduced.clone(),
+        };
+        let large = develop_raw(&large, &g, &params, Some(EDGE), with_lens).unwrap();
+
+        let start = Instant::now();
+        let mut patches = Vec::new();
+        for place in noise_patches(full) {
+            let pixels = file.piece(place, white, 1).unwrap();
+            patches.push(sensor(pixels, (place.left, place.top), 1));
+        }
+        let for_patches = start.elapsed().as_secs_f64();
+        let start = Instant::now();
+        let whole = whole(&reduced, &patches, &g, &params, EDGE, with_lens).unwrap();
+        let for_whole = start.elapsed().as_secs_f64();
+
+        let size = whole.size(1);
+        let (mut sums, mut count, mut worst) = ([0.0; 3], 0.0, 0.0_f64);
+        let (mut reading, mut developing) = (Vec::new(), Vec::new());
+        for top in (0..size.1).step_by(SIDE as usize) {
+            for left in (0..size.0).step_by(SIDE as usize) {
+                let part = Frame {
+                    left,
+                    top,
+                    width: SIDE.min(size.0 - left),
+                    height: SIDE.min(size.1 - top),
+                };
+                let place = whole.sensor_frame(part, 1).unwrap();
+                let start = Instant::now();
+                let pixels = file.piece(place, white, 1).unwrap();
+                reading.push(start.elapsed().as_secs_f64());
+                let start = Instant::now();
+                let read = sensor(pixels, (place.left, place.top), 1);
+                let image = whole.develop(&read, part).unwrap();
+                developing.push(start.elapsed().as_secs_f64());
+                let ours = mean(&image, [0.0, 0.0, 1.0, 1.0]);
+                let place = |v: u32, of: u32| f64::from(v) / f64::from(of);
+                let theirs = mean(
+                    &large,
+                    [
+                        place(left, size.0),
+                        place(top, size.1),
+                        place(left + part.width, size.0),
+                        place(top + part.height, size.1),
+                    ],
+                );
+                let weight = f64::from(part.width) * f64::from(part.height);
+                count += weight;
+                for c in 0..3 {
+                    sums[c] += (ours[c] - theirs[c]) * weight;
+                    if part.width.min(part.height) == SIDE {
+                        worst = worst.max((ours[c] - theirs[c]).abs());
+                    }
+                }
+            }
+        }
+        for times in [&mut reading, &mut developing] {
+            times.sort_by(f64::total_cmp);
+        }
+        println!(
+            "{} {name}, by {by}: levels apart {:.2?}, in one piece {worst:.2}; patches {:.0} ms, whole {:.0} ms, a piece {:.0} + {:.0} ms",
+            about.model,
+            sums.map(|sum| sum / count),
+            for_patches * 1000.0,
+            for_whole * 1000.0,
+            reading[reading.len() / 2] * 1000.0,
+            developing[developing.len() / 2] * 1000.0
+        );
+    }
+}
+
+/// The mean of each color in an area, given in parts of the width and height.
+fn mean(image: &PixelBuf, [left, top, right, bottom]: [f64; 4]) -> [f64; 3] {
+    let at = |v: f64, of: u32| (v * f64::from(of)).round() as usize;
+    let (left, right) = (at(left, image.width), at(right, image.width));
+    let rows = image.rgb.chunks_exact(image.width as usize * 3);
+    let (mut sums, mut count) = ([0_u64; 3], 0_u64);
+    for row in rows
+        .take(at(bottom, image.height))
+        .skip(at(top, image.height))
+    {
+        for pixel in &row.as_chunks::<3>().0[left..right] {
+            for c in 0..3 {
+                sums[c] += u64::from(pixel[c]);
+            }
+            count += 1;
+        }
+    }
+    sums.map(|sum| sum as f64 / count.max(1) as f64)
 }
 
 /// The detail at edges as a part of that of the export, and the grain.

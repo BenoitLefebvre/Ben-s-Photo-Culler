@@ -1,0 +1,390 @@
+//! Developing made-up photos in pieces.
+
+use culler_develop::{
+    Geometry, Params, Sharpening, Whole, apply_geometry, develop_raw, noise_patches, output_size,
+    sensor_part, white_balance, whole,
+};
+use culler_image::{Frame, PixelBuf, SENSOR_BLACK, SENSOR_RANGE, Sensor, SensorBuf};
+use culler_xmp::Crop;
+
+const FULL: (u32, u32) = (520, 380);
+
+/// From -0.5 to 0.5, without a pattern.
+fn noise(x: u32, y: u32, color: u32) -> f32 {
+    let mixed = x.wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263) ^ color << 20;
+    let mixed = (mixed ^ (mixed >> 13)).wrapping_mul(1_274_126_177);
+    ((mixed ^ (mixed >> 16)) & 1023) as f32 / 1023.0 - 0.5
+}
+
+/// A photo with every pixel, from its balanced colors, with grain.
+fn photo(grain: f32, color: impl Fn(u32, u32) -> [f32; 3]) -> Sensor {
+    let multipliers = [1935.0 / 1024.0, 1.0, 1572.0 / 1024.0];
+    let places = (0..FULL.1).flat_map(|y| (0..FULL.0).map(move |x| (x, y)));
+    let rgb = places.flat_map(|(x, y)| {
+        let color = color(x, y);
+        [0, 1, 2].map(|c| {
+            // Pixels resemble their neighbors where they are filled in.
+            let v = color[c] + grain * noise(x / 2, y / 2, c as u32) * color[c].sqrt();
+            (v / multipliers[c] * SENSOR_RANGE + SENSOR_BLACK).round() as u16
+        })
+    });
+    Sensor {
+        pixels: SensorBuf {
+            width: FULL.0,
+            height: FULL.1,
+            rgb: rgb.collect(),
+        },
+        origin: (0, 0),
+        reduced: 1,
+        neutral_for: None,
+        full_size: FULL,
+        orientation: 1,
+        multipliers,
+        cam_xyz: [
+            [0.9396, -0.2598, -0.1207],
+            [-0.4408, 1.2296, 0.2369],
+            [-0.0505, 0.1575, 0.6077],
+        ],
+        as_shot: Some((5355.0, 4.8)),
+        model: "EOS R5 Mark II".into(),
+        lens: "RF24-105mm F2.8 L IS USM Z".into(),
+    }
+}
+
+/// Bright and dark areas with fine lines and grain.
+fn busy() -> Sensor {
+    photo(0.03, |x, y| {
+        let wave = |v: u32, by: f32| 0.5 + 0.45 * (v as f32 / by).sin();
+        let light = 0.02 + 0.5 * wave(x + y / 2, 90.0) * wave(y, 70.0);
+        let line = if (x * 3 + y * 2) % 23 < 5 { 0.4 } else { 1.0 };
+        [wave(x, 9.0), wave(y, 13.0), wave(x + y, 31.0)].map(|v| light * line * (0.5 + v))
+    })
+}
+
+/// As the reader gives a part of it, in averages of `by`.
+fn read(s: &Sensor, part: Frame, by: u32) -> Sensor {
+    let (width, height) = (part.width / by, part.height / by);
+    let mut rgb = Vec::new();
+    for (y, x) in (0..height).flat_map(|y| (0..width).map(move |x| (y, x))) {
+        for c in 0..3 {
+            let mut sum = 0;
+            for (dy, dx) in (0..by).flat_map(|dy| (0..by).map(move |dx| (dy, dx))) {
+                let (x, y) = (part.left + x * by + dx, part.top + y * by + dy);
+                sum += u32::from(s.pixels.rgb[((y * FULL.0 + x) * 3 + c) as usize]);
+            }
+            rgb.push(((sum + by * by / 2) / (by * by)) as u16);
+        }
+    }
+    Sensor {
+        pixels: SensorBuf { width, height, rgb },
+        origin: (part.left, part.top),
+        reduced: by,
+        ..s.clone()
+    }
+}
+
+fn all(size: (u32, u32)) -> Frame {
+    Frame {
+        left: 0,
+        top: 0,
+        width: size.0,
+        height: size.1,
+    }
+}
+
+fn whole_of(s: &Sensor, g: &Geometry, p: &Params, by: u32, max_edge: u32) -> Whole {
+    // A few are enough here.
+    let places: Vec<Frame> = noise_patches(FULL).into_iter().step_by(13).collect();
+    let patches: Vec<Sensor> = [1, 2]
+        .into_iter()
+        .flat_map(|by| places.iter().map(move |&place| read(s, place, by)))
+        .collect();
+    whole(&read(s, all(FULL), by), &patches, g, p, max_edge, true).unwrap()
+}
+
+/// Read and develop one piece.
+fn piece(s: &Sensor, whole: &Whole, part: Frame, by: u32) -> PixelBuf {
+    let place = whole.sensor_frame(part, by).unwrap();
+    let image = whole.develop(&read(s, place, by), part).unwrap();
+    assert_eq!((image.width, image.height), (part.width, part.height));
+    image
+}
+
+fn strong() -> Params {
+    Params {
+        exposure: 0.4,
+        shadows: 80.0,
+        highlights: -80.0,
+        contrast: 20.0,
+        sharpening: Sharpening {
+            amount: 150.0,
+            radius: 3.0,
+            detail: 100.0,
+            ..Sharpening::default()
+        },
+        ..Params::default()
+    }
+}
+
+fn crop(left: f32, top: f32, right: f32, bottom: f32, angle: f32) -> Option<Crop> {
+    Some(Crop {
+        left,
+        top,
+        right,
+        bottom,
+        angle,
+    })
+}
+
+/// Pieces put together are the whole picture. The filter for color noise adds
+/// numbers in another order for each, so a few pixels may be a level off, but
+/// not along the edge of a piece.
+#[test]
+fn pieces_fit_together() {
+    const SIDE: u32 = 130;
+    let s = busy();
+    let (mut count, mut off, mut off_at_edges) = (0_u32, 0_u32, 0_u32);
+    let mut look = |crop: Option<Crop>, orientation: u8, by: u32| {
+        let g = Geometry { orientation, crop };
+        let whole = whole_of(&s, &g, &strong(), 4, 130);
+        let size = whole.size(by);
+        if by == 1 {
+            assert_eq!(size, output_size(FULL, &g));
+        }
+        let expected = whole.develop(&read(&s, all(FULL), by), all(size)).unwrap();
+        for top in (0..size.1).step_by(SIDE as usize) {
+            for left in (0..size.0).step_by(SIDE as usize) {
+                let part = Frame {
+                    left,
+                    top,
+                    width: SIDE.min(size.0 - left),
+                    height: SIDE.min(size.1 - top),
+                };
+                let found = piece(&s, &whole, part, by);
+                for (i, pixel) in found.rgb.as_chunks::<3>().0.iter().enumerate() {
+                    let (x, y) = (i as u32 % part.width, i as u32 / part.width);
+                    let at = ((top + y) * size.0 + left + x) as usize;
+                    let other = &expected.rgb.as_chunks::<3>().0[at];
+                    let apart = (0..3).map(|c| pixel[c].abs_diff(other[c])).max().unwrap();
+                    assert!(apart <= 1, "{crop:?} {orientation} {part:?}: {x}, {y}");
+                    count += 1;
+                    if apart > 0 {
+                        off += 1;
+                        let is_edge =
+                            x == 0 || y == 0 || x + 1 == part.width || y + 1 == part.height;
+                        off_at_edges += u32::from(is_edge);
+                    }
+                }
+            }
+        }
+    };
+    // The edges of some are within a pixel, and some are a fraction of one longer
+    // than a whole number.
+    let crops = [
+        None,
+        crop(0.1, 0.1, 0.9, 0.8, 0.0),
+        crop(0.123_4, 0.201_7, 0.791_1, 0.876_5, 0.0),
+        crop(0.25, 0.1, 0.8, 0.75, 3.0),
+        crop(0.501, 0.05, 0.499_7, 0.9, 45.0),
+        crop(0.3, 0.4, 0.7, 0.55, -7.0),
+    ];
+    for crop in crops {
+        for by in [1, 2] {
+            look(crop, 1, by);
+        }
+    }
+    for orientation in 2..=8 {
+        look(crops[2], orientation, 1);
+        look(crops[3], orientation, 2);
+    }
+    println!("{off} of {count} pixels are a level off, {off_at_edges} at edges");
+    assert!(off * 10_000 <= count, "{off} of {count}");
+    assert!(off_at_edges <= 2 + off / 10, "{off_at_edges} of {off}");
+}
+
+/// The picture is in the same place as when it is developed at once.
+#[test]
+fn pieces_show_what_the_photo_shows() {
+    // Soft, as turned crops are up to a pixel smaller when developed at once.
+    let s = photo(0.0, |x, y| {
+        let wave = |v: u32, by: f32| 0.5 + 0.45 * (v as f32 / by).sin();
+        [wave(x, 60.0), wave(y, 45.0), wave(x + y, 80.0)].map(|v| 0.02 + 0.3 * v)
+    });
+    for crop in [
+        None,
+        crop(0.1, 0.1, 0.9, 0.8, 0.0),
+        crop(0.25, 0.1, 0.8, 0.75, 3.0),
+    ] {
+        for orientation in 1..=8 {
+            if crop.is_none() && orientation > 1 {
+                continue;
+            }
+            let g = Geometry { orientation, crop };
+            let p = Params::default();
+            let whole = whole_of(&s, &g, &p, 2, 260);
+            let found = piece(&s, &whole, all(whole.size(1)), 1);
+            let expected = develop_raw(&s, &g, &p, None, true).unwrap();
+            let most = u32::from(crop.is_some_and(|c| c.angle != 0.0));
+            assert!(found.width.abs_diff(expected.width) <= most, "{crop:?}");
+            assert!(found.height.abs_diff(expected.height) <= most, "{crop:?}");
+            let width = found.width.min(expected.width);
+            let height = found.height.min(expected.height);
+            let mut sum = 0;
+            for (y, x) in (0..height).flat_map(|y| (0..width).map(move |x| (y, x))) {
+                let at =
+                    |image: &PixelBuf| image.rgb.as_chunks::<3>().0[(y * image.width + x) as usize];
+                let (a, b) = (at(&found), at(&expected));
+                sum += (0..3).map(|c| u32::from(a[c].abs_diff(b[c]))).sum::<u32>();
+            }
+            let mean = f64::from(sum) / f64::from(width * height * 3);
+            assert!(mean < 0.7, "{crop:?} {orientation}: {mean}");
+        }
+    }
+}
+
+/// When a piece appears over the smaller picture, neither brightness nor color
+/// jump, however strong the edits are.
+#[test]
+fn pieces_are_as_bright_as_the_smaller_picture() {
+    // Without fine lines, which come out differently when they are averaged.
+    let s = photo(0.02, |x, y| {
+        let wave = |v: u32, by: f32| 0.5 + 0.48 * (v as f32 / by).sin();
+        let light = 0.01 + 0.7 * wave(x, 80.0) * wave(y, 60.0);
+        [1.1, 1.0, 0.8].map(|v| light * v)
+    });
+    let edits = Params {
+        sharpening: Sharpening {
+            amount: 0.0,
+            ..Sharpening::default()
+        },
+        ..strong()
+    };
+    // The second is one for which the smaller picture is read with every pixel.
+    for (crop, by) in [(None, 4), (crop(0.1, 0.2, 0.55, 0.6, 0.0), 2)] {
+        let g = Geometry {
+            orientation: 1,
+            crop,
+        };
+        const EDGE: u32 = 130;
+        let large = match sensor_part(FULL, &g, EDGE) {
+            Some(part) => read(&s, part, 1),
+            None => read(&s, all(FULL), by),
+        };
+        assert_eq!(large.reduced, if crop.is_some() { 1 } else { 4 });
+        let large = develop_raw(&large, &g, &edits, Some(EDGE), true).unwrap();
+        let whole = whole_of(&s, &g, &edits, by, EDGE);
+        for by in [1, 2] {
+            let found = piece(&s, &whole, all(whole.size(by)), by);
+            let upright = Geometry {
+                orientation: 1,
+                crop: None,
+            };
+            // Half of the pixels of the crop are fewer than the smaller picture has.
+            let [found, large] =
+                [&found, &large].map(|image| apply_geometry(image, &upright, Some(110)));
+            assert_eq!((found.width, found.height), (large.width, large.height));
+            for c in 0..3 {
+                let of = |image: &PixelBuf| -> Vec<f64> {
+                    image
+                        .rgb
+                        .iter()
+                        .skip(c)
+                        .step_by(3)
+                        .map(|&v| f64::from(v))
+                        .collect()
+                };
+                let (a, b) = (of(&found), of(&large));
+                let apart: Vec<f64> = a.iter().zip(&b).map(|(a, b)| a - b).collect();
+                let mean = apart.iter().sum::<f64>() / apart.len() as f64;
+                assert!(mean.abs() < 0.5, "{crop:?} {by} {c}: {mean}");
+                // And in each area.
+                for rows in apart.chunks(large.width as usize * 20) {
+                    let mean = rows.iter().sum::<f64>() / rows.len() as f64;
+                    assert!(mean.abs() < 1.0, "{crop:?} {by} {c}: {mean}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn what_does_not_belong_to_a_piece_is_refused() {
+    let s = busy();
+    let upright = Geometry {
+        orientation: 1,
+        crop: None,
+    };
+    let p = Params::default();
+    let photo = whole_of(&s, &upright, &p, 4, 130);
+    assert_eq!(Some(photo.multipliers()), white_balance(&s, &p));
+    let part = Frame {
+        left: 300,
+        top: 200,
+        width: 100,
+        height: 90,
+    };
+    let place = photo.sensor_frame(part, 1).unwrap();
+    let good = read(&s, place, 1);
+    assert!(photo.develop(&good, part).is_some());
+    // More than what is needed does no harm.
+    assert_eq!(
+        photo
+            .develop(&read(&s, all(FULL), 1), part)
+            .unwrap()
+            .rgb
+            .len(),
+        photo.develop(&good, part).unwrap().rgb.len()
+    );
+    let next = Frame { left: 310, ..part };
+    assert_eq!(photo.develop(&good, next), None);
+    let mut cut = good.clone();
+    cut.pixels.rgb.pop();
+    assert_eq!(photo.develop(&cut, part), None);
+    let other = Sensor {
+        full_size: (500, 380),
+        ..good.clone()
+    };
+    assert_eq!(photo.develop(&other, part), None);
+    for by in [0, 3, 4] {
+        assert_eq!(photo.sensor_frame(part, by), None);
+        let reduced = Sensor {
+            reduced: by,
+            ..good.clone()
+        };
+        assert_eq!(photo.develop(&reduced, part), None);
+    }
+    let outside = Frame { left: 450, ..part };
+    assert_eq!(photo.sensor_frame(outside, 1), None);
+
+    // Only with patches of the same kind.
+    let patches = noise_patches(FULL)
+        .into_iter()
+        .map(|place| read(&s, place, 2));
+    let patches: Vec<Sensor> = patches.collect();
+    let reduced = read(&s, all(FULL), 4);
+    let half = whole(&reduced, &patches, &upright, &p, 130, true).unwrap();
+    assert_eq!(half.develop(&good, part), None);
+    let unknown = Sensor {
+        model: "Another".into(),
+        ..reduced
+    };
+    assert!(whole(&unknown, &patches, &upright, &p, 130, true).is_none());
+}
+
+#[test]
+fn patches_lie_in_the_photo() {
+    for full in [
+        (8192, 5464),
+        (11_648, 8736),
+        (900, 640),
+        (50, 7000),
+        (31, 9),
+    ] {
+        let patches = noise_patches(full);
+        assert_eq!(patches.len(), 96);
+        for patch in patches {
+            assert!(patch.is_inside(full), "{patch:?} in {full:?}");
+            assert_eq!((patch.left % 2, patch.top % 2), (0, 0));
+        }
+    }
+}
