@@ -554,7 +554,7 @@ fn it_works_in_the_loupe_in_full_screen_and_in_compare() {
     shown(&mut window, &["d.jpg"]);
     // The way back from there, by the same menu.
     click_at(&mut window, middle, PointerButton::Secondary);
-    window.click("Back to comparing");
+    window.click("Back to comparing C");
     assert_eq!(window.app().mode, Mode::Compare);
     assert_eq!(window.app().compared().len(), 3);
     click_at(&mut window, middle, PointerButton::Secondary);
@@ -1039,7 +1039,8 @@ fn a_key_is_named_only_if_it_acts_on_the_same_photos() {
     window.press(Key::Escape);
     window.press(Key::F);
     open_here(&mut window);
-    assert_keys(&window, "full screen from compare", [false; 3]);
+    // C leads back to all of them, and so does its entry.
+    assert_keys(&window, "full screen from compare", [true, false, false]);
     window.press(Key::Escape);
     window.press(Key::Escape);
     window.press(Key::Escape);

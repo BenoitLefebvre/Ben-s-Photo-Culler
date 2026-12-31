@@ -425,11 +425,14 @@ impl CullerApp {
         }
     }
 
-    /// Whether a key, pressed now, would act on exactly the photos of the menu.
+    /// Whether a key, pressed now, would do the same as its entry in the menu, to
+    /// exactly the same photos.
     pub(crate) fn acts_on_menu(&self, command: &Command) -> bool {
         let of_key = match command {
+            // Both only leave the compare view, or return to it.
+            Command::ToggleCompare if self.is_comparing() => return true,
             // Unlike the others, it is for the selection in the loupe too.
-            Command::ToggleCompare if !self.is_comparing() => self.selection.ids(),
+            Command::ToggleCompare => self.selection.ids(),
             _ => self.compared_or_targets(),
         };
         // Sorting may have changed their order since the menu was opened.
