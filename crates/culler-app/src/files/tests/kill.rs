@@ -167,8 +167,15 @@ fn kill_everywhere(work: &str, folder: &dyn Fn(usize) -> PathBuf) {
             run_child(&folder, "repair", repairs % 7);
         }
         let repaired = repair_with(&journal, &plain());
-        assert!(repaired.is_over, "{at}: {repaired:?}");
-        assert!(!journal.exists(), "{at}");
+        // What nobody can put right is told until the user has seen it.
+        assert_eq!(repaired.is_over, repaired.lines.is_empty(), "{at}");
+        assert_eq!(repaired.is_over, !journal.exists(), "{at}");
+        if !repaired.is_over {
+            assert_eq!(work, "trash", "{at}: {repaired:?}");
+            assert_eq!(repair_with(&journal, &plain()), repaired, "{at}");
+            forget_leftover(&journal);
+            assert!(!journal.exists(), "{at}");
+        }
         let now = files(&folder);
         let is_told = left
             .iter()

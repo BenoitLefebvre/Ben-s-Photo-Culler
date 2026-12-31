@@ -7,21 +7,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use culler_core::files::{FilePlan, OnClash, Skipped, Work};
 use culler_core::{Photo, PhotoId};
 
+use super::disk::Moment;
 use super::prepare::{photos_in, prepare};
-use super::repair::{Leftover, folders, forget_leftover, is_away, leftover, repair_with};
+use super::repair::{Leftover, contents, forget_leftover, is_away, leftover, repair_with};
 use super::run::{Runner, mains};
 use super::{CHANGED, FileEvent, INTERNAL, Mover, Order, Outcome, Prepared, STOPPED, Tools};
 
 /// How often to look whether the drive is back that a repair needs.
 const LOOK: Duration = Duration::from_secs(2);
 
+/// How long to wait for the end when it is dropped.
+const LEAVE: Duration = Duration::from_secs(60);
+
 /// Works on files on a thread of its own, one order after the other. Dropping it
-/// stops the work after the photo that it is at, and waits for that.
+/// stops the work after the photo that it is at, and waits for that, though not
+/// for ever.
 ///
 /// The course of an order: `prepare`, wait for `Prepared` and ask the user,
 /// `run` with its plan, wait for `Freeze`, freeze these photos and wait until
@@ -67,6 +72,7 @@ impl FileWorker {
                 waiting: VecDeque::new(),
                 last: None,
                 is_drive_away: false,
+                held: None,
             }
             .work();
         };
@@ -76,6 +82,16 @@ impl FileWorker {
             stop: Mutex::default(),
             // Without a thread, each command says so by a missing answer.
             thread: thread.ok(),
+        }
+    }
+
+    /// As if the Mac had no thread left.
+    #[cfg(test)]
+    pub(crate) fn without_thread() -> Self {
+        Self {
+            commands: Some(channel().0),
+            stop: Mutex::default(),
+            thread: None,
         }
     }
 
@@ -121,6 +137,19 @@ impl FileWorker {
         self.send(Command::Forget);
     }
 
+    /// Takes no more orders, and ends the run as `stop` does. It does not wait:
+    /// `is_alive` says when all is done.
+    pub fn close(&mut self) {
+        self.stop();
+        self.commands = None;
+    }
+
+    /// Does not wait when this is dropped. If the drive never answers, nothing
+    /// else is left to do; the note about the work is there for the next start.
+    pub fn leave(&mut self) {
+        self.thread = None;
+    }
+
     /// Whether it can answer at all.
     pub fn is_alive(&self) -> bool {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
@@ -135,10 +164,10 @@ impl FileWorker {
 
 impl Drop for FileWorker {
     fn drop(&mut self) {
-        self.stop();
-        self.commands = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        self.close();
+        let start = Instant::now();
+        while self.is_alive() && start.elapsed() < LEAVE {
+            thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -154,6 +183,8 @@ struct Thread {
     last: Option<Last>,
     /// A repair waits for it.
     is_drive_away: bool,
+    /// Holds the ratings of photos whose files are in two places.
+    held: Option<Mover>,
 }
 
 struct Last {
@@ -178,6 +209,7 @@ impl Thread {
                     (self.events)(FileEvent::Prepared(prepared));
                 }
                 Command::Run(plan, stop) => {
+                    self.held = None;
                     let run = || self.run(&plan, &stop);
                     let result = catch_unwind(AssertUnwindSafe(run));
                     let outcome = result.unwrap_or_else(|_| self.lost(&plan));
@@ -191,6 +223,10 @@ impl Thread {
                     self.repair();
                 }
             }
+        }
+        // The app ends. The ratings go where the photos are then.
+        if self.held.is_some() {
+            self.repair();
         }
     }
 
@@ -206,14 +242,19 @@ impl Thread {
             match self.received.recv_timeout(LOOK) {
                 Ok(command) => return Some(command),
                 Err(RecvTimeoutError::Disconnected) => return None,
-                Err(RecvTimeoutError::Timeout) if is_away(&self.journal) => {}
+                Err(RecvTimeoutError::Timeout) if self.is_away() => {}
                 Err(RecvTimeoutError::Timeout) => return Some(Command::Repair),
             }
         }
     }
 
     fn repair(&mut self) {
-        (self.events)(FileEvent::Repairing(folders(&self.journal)));
+        let look = || {
+            let _ = (self.tools.hook)(Moment::Look, &self.journal);
+            contents(&self.journal)
+        };
+        let (folders, photos) = caught(look).unwrap_or_default();
+        (self.events)(FileEvent::Repairing { folders, photos });
         let work = || match leftover(&self.journal) {
             None => (Vec::new(), Vec::new(), true),
             Some(Leftover {
@@ -230,17 +271,21 @@ impl Thread {
                 (lines, repaired.lines, repaired.is_over)
             }
         };
-        let result = catch_unwind(AssertUnwindSafe(work));
-        let (found, left, is_over) = result.unwrap_or_else(|_| {
+        let (found, left, is_over) = caught(work).unwrap_or_else(|| {
             let line = format!("Earlier file work could not be put right: {INTERNAL}.");
             (vec![line], Vec::new(), false)
         });
-        self.is_drive_away = !is_over && is_away(&self.journal);
+        self.is_drive_away = !is_over && self.is_away();
+        self.held = None;
         (self.events)(FileEvent::Repaired {
             found,
             left,
             is_over,
         });
+    }
+
+    fn is_away(&self) -> bool {
+        caught(|| is_away(&self.journal)).unwrap_or(false)
     }
 
     /// The outcome after a panic outside of all that is prepared for one.
@@ -253,7 +298,8 @@ impl Thread {
                     reason: INTERNAL.to_owned(),
                 })
                 .collect(),
-            needs_repair: leftover(&self.journal).is_some_and(|left| !left.is_whole),
+            needs_repair: caught(|| leftover(&self.journal))
+                .is_none_or(|left| left.is_some_and(|left| !left.is_whole)),
             ..Outcome::nothing(plan.work)
         }
     }
@@ -313,9 +359,17 @@ impl Thread {
         if catch_unwind(AssertUnwindSafe(work)).is_err() {
             runner.give_up(&now, &self.journal);
         }
-        // The mover is dropped before anyone hears of the end.
+        // Else the mover is dropped here, before anyone hears of the end.
+        if runner.outcome.needs_repair {
+            self.held = runner.mover.take();
+        }
         runner.outcome
     }
+}
+
+/// `None` after a panic.
+fn caught<T>(work: impl FnOnce() -> T) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(work)).ok()
 }
 
 /// `None` if it was stopped before the photos were ready.

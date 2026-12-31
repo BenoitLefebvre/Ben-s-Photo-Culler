@@ -12,9 +12,17 @@ pub enum Quit {
     No,
     /// Files are being moved. Is that to be stopped? `errors` is how many there
     /// were at the start, here and below.
-    AskFiles { errors: usize },
+    /// `until` is when stopping has taken so long that a drive may not answer,
+    /// once it was asked for.
+    AskFiles {
+        errors: usize,
+        until: Option<Instant>,
+    },
     /// Goes on by itself when no more files are being moved.
-    Files { errors: usize },
+    Files {
+        errors: usize,
+        until: Option<Instant>,
+    },
     /// Closes by itself when everything is saved.
     Saving { until: Instant, errors: usize },
     /// The time ran out with changes left.
@@ -29,6 +37,8 @@ pub enum Quit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Left {
     pub is_moving_files: bool,
+    /// They stop as soon as the drives answer.
+    pub is_stopping: bool,
     /// Changes that are not saved yet.
     pub pending: usize,
     /// All that went wrong so far.
@@ -38,13 +48,19 @@ pub struct Left {
 impl Quit {
     /// Starts to quit, or to wait again.
     pub fn request(&mut self, left: Left, now: Instant) {
+        if left.is_moving_files && self.is_late(now) {
+            *self = Self::Now;
+        }
         let errors = match *self {
             Self::Now | Self::Saving { .. } | Self::AskFiles { .. } | Self::Files { .. } => return,
             Self::AskUnsaved { errors } => errors,
             Self::No | Self::AskFailed => left.errors,
         };
         if left.is_moving_files {
-            *self = Self::AskFiles { errors };
+            *self = Self::AskFiles {
+                errors,
+                until: None,
+            };
         } else {
             self.save(errors, left, now);
         }
@@ -62,15 +78,20 @@ impl Quit {
 
     /// Waits for the files. Those who want them to stop say so to the library.
     pub fn wait_for_files(&mut self) {
-        if let Self::AskFiles { errors } = *self {
-            *self = Self::Files { errors };
+        if let Self::AskFiles { errors, until } = *self {
+            *self = Self::Files { errors, until };
         }
     }
 
     /// Goes on when what it waits for is done or the time has run out.
     pub fn update(&mut self, left: Left, now: Instant) {
+        if let Self::AskFiles { until, .. } | Self::Files { until, .. } = self
+            && left.is_stopping
+        {
+            until.get_or_insert(now + LIMITS.0);
+        }
         let (until, before) = match *self {
-            Self::AskFiles { errors } | Self::Files { errors } => {
+            Self::AskFiles { errors, .. } | Self::Files { errors, .. } => {
                 if !left.is_moving_files {
                     self.save(errors, left, now);
                 }
@@ -91,6 +112,17 @@ impl Quit {
         }
     }
 
+    /// Whether stopping takes so long that the user can quit all the same. To be
+    /// asked to quit again, as by a logout, is then enough.
+    pub fn is_late(self, now: Instant) -> bool {
+        match self {
+            Self::AskFiles { until, .. } | Self::Files { until, .. } => {
+                until.is_some_and(|until| now >= until)
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_open(self) -> bool {
         !matches!(self, Self::No | Self::Now)
     }
@@ -105,6 +137,7 @@ mod tests {
     fn left(pending: usize, errors: usize) -> Left {
         Left {
             is_moving_files: false,
+            is_stopping: false,
             pending,
             errors,
         }
@@ -184,16 +217,65 @@ mod tests {
         let now = Instant::now();
         let mut quit = Quit::No;
         quit.request(moving(3, 1), now);
-        assert_eq!(quit, Quit::AskFiles { errors: 1 });
+        assert_eq!(
+            quit,
+            Quit::AskFiles {
+                errors: 1,
+                until: None,
+            }
+        );
         quit.wait_for_files();
         // However long it takes.
         quit.update(moving(3, 1), now + 1000 * SECOND);
-        assert_eq!(quit, Quit::Files { errors: 1 });
+        assert_eq!(
+            quit,
+            Quit::Files {
+                errors: 1,
+                until: None,
+            }
+        );
         quit.request(moving(3, 1), now + 1000 * SECOND);
-        assert_eq!(quit, Quit::Files { errors: 1 }, "asked again");
+        assert_eq!(
+            quit,
+            Quit::Files {
+                errors: 1,
+                until: None,
+            },
+            "asked again"
+        );
         quit.update(left(3, 1), now + 1000 * SECOND);
         assert!(matches!(quit, Quit::Saving { errors: 1, .. }));
         quit.update(left(0, 1), now + 1001 * SECOND);
+        assert_eq!(quit, Quit::Now);
+    }
+
+    #[test]
+    fn when_stopping_takes_too_long_it_can_quit_all_the_same() {
+        let now = Instant::now();
+        let stopping = Left {
+            is_stopping: true,
+            ..moving(3, 0)
+        };
+        let mut quit = Quit::No;
+        quit.request(moving(3, 0), now);
+        quit.update(moving(3, 0), now + 100 * SECOND);
+        assert!(
+            !quit.is_late(now + 100 * SECOND),
+            "nobody has asked to stop"
+        );
+        // From now on it counts.
+        quit.wait_for_files();
+        quit.update(stopping, now + 100 * SECOND);
+        quit.request(stopping, now + 104 * SECOND);
+        assert!(quit.is_open() && !quit.is_late(now + 104 * SECOND));
+        quit.update(stopping, now + 105 * SECOND);
+        assert!(quit.is_open(), "not by itself");
+        assert!(quit.is_late(now + 105 * SECOND));
+        // It can still end well.
+        let mut ended = quit;
+        ended.update(left(0, 0), now + 106 * SECOND);
+        assert_eq!(ended, Quit::Now);
+        quit.request(stopping, now + 106 * SECOND);
         assert_eq!(quit, Quit::Now);
     }
 

@@ -1212,7 +1212,14 @@ fn copies_that_differ_are_both_kept() {
     fs::write(desk.output().join("a.cr3"), "phOto a").unwrap();
     let repaired = repair_with(&desk.journal(), &plain());
     assert_eq!(repaired.lines.len(), 1);
-    assert!(repaired.is_over);
+    assert_eq!(files(&desk.input()).len(), 3);
+    assert_eq!(files(&desk.output()).len(), 3);
+    // It is told again and again, until the user has seen it.
+    assert!(!repaired.is_over);
+    assert_eq!(repair_with(&desk.journal(), &plain()), repaired);
+    assert!(leftover(&desk.journal()).is_some());
+    forget_leftover(&desk.journal());
+    assert_eq!(leftover(&desk.journal()), None);
     assert_eq!(files(&desk.input()).len(), 3);
     assert_eq!(files(&desk.output()).len(), 3);
 }

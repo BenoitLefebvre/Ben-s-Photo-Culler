@@ -28,7 +28,7 @@ use culler_core::files::{Done, FilePlan, OnClash, Role, Skipped, Step, Work};
 use culler_core::{Entry, Photo, PhotoId, composed_path};
 
 use super::Library;
-use crate::files::{FileEvent, FileWorker, Order, Outcome, Prepared, STOPPED, name};
+use crate::files::{FileEvent, FileWorker, Order, Outcome, Prepared, STOPPED, follow_steps, name};
 use crate::moved::{Moved, Mover};
 
 /// While work runs, for everything that has to wait for it.
@@ -82,6 +82,8 @@ pub(super) struct FileWork {
     past: HashMap<u64, Past>,
     last_work: u64,
     repair: Repair,
+    /// Holds the ratings of the photos that are being put right.
+    held: Option<Mover>,
     /// What could not be repaired yet.
     leftover: Option<Vec<String>>,
     /// The open folder is scanned once the repair is over.
@@ -172,10 +174,12 @@ impl FileWork {
             worker.repair();
         }
         Self {
-            repair: match worker {
-                Some(_) => Repair::Unknown,
-                None => Repair::Over,
+            // Without a thread, nobody would say that it is over.
+            repair: match &worker {
+                Some(worker) if worker.is_alive() => Repair::Unknown,
+                _ => Repair::Over,
             },
+            held: None,
             worker,
             asked: VecDeque::new(),
             photos: Vec::new(),
@@ -196,6 +200,15 @@ impl FileWork {
 }
 
 impl Library {
+    /// With stand-ins for what the work needs, as if the app had just started.
+    #[cfg(test)]
+    pub(crate) fn work_with(&mut self, journal: PathBuf, tools: crate::files::Tools) {
+        let to = std::sync::Arc::clone(&self.tools.outbox);
+        let events = move |event| to.send(crate::jobs::Finished::Files(event));
+        let worker = FileWorker::with_tools(journal, Box::new(events), tools);
+        self.files = FileWork::new(Some(worker));
+    }
+
     /// Finds out what `order` would do to these photos, without doing any of it.
     /// `take_prepared` has the answer later. An earlier question that is not
     /// answered yet is dropped, so this can be called again when the user changes
@@ -533,7 +546,8 @@ impl Library {
                 }
             }
             FileEvent::Finished(outcome) => self.finish_files(outcome),
-            FileEvent::Repairing(folders) => {
+            FileEvent::Repairing { folders, photos } => {
+                self.files.held = (!photos.is_empty()).then(|| self.freeze(&photos));
                 self.files.repair = Repair::In(folders);
                 self.start_due_scan();
             }
@@ -543,6 +557,7 @@ impl Library {
                 is_over,
             } => {
                 self.files.repair = Repair::Over;
+                self.files.held = None;
                 self.take_repair(found, left, is_over);
                 self.start_due_scan();
             }
@@ -777,11 +792,31 @@ impl Library {
         }
     }
 
-    /// Ends the work after the photo that it is at, and waits for that.
+    /// Ends the work after the photo that it is at. `is_ending_files` says when
+    /// that is done.
     pub(super) fn close_files(&mut self) {
-        self.files.worker = None;
+        if let Some(worker) = &mut self.files.worker {
+            worker.close();
+        }
         if let Some(job) = &mut self.files.job {
             job.waiting = None;
+        }
+    }
+
+    /// Whether the thread still works after `close_files`. All its events are
+    /// there once it does not.
+    pub(super) fn is_ending_files(&self) -> bool {
+        self.files.worker.as_ref().is_some_and(FileWorker::is_alive)
+    }
+
+    /// Nothing more comes from the thread, or it is not waited for any longer.
+    /// What it holds then stays held, as its photos may be on their way.
+    pub(super) fn leave_files(&mut self) {
+        if !self.is_ending_files() {
+            self.files.held = None;
+        }
+        if let Some(mut worker) = self.files.worker.take() {
+            worker.leave();
         }
     }
 }
@@ -846,13 +881,7 @@ impl Past {
         let mut photos = HashMap::new();
         for done in &done {
             for id in &done.unit.photos {
-                let copy = || {
-                    let photo = job.photos.get(id)?;
-                    Some(Photo {
-                        primary: place(&done.unit.steps, &photo.primary)?,
-                        ..photo.clone()
-                    })
-                };
+                let copy = || follow_steps(job.photos.get(id)?, &done.unit.steps);
                 if let Some(photo) = job.moved.get(id).cloned().or_else(copy) {
                     photos.insert(*id, photo);
                 }
@@ -913,17 +942,6 @@ impl Listed {
 /// The photos of it, or 1 for a folder.
 fn count(done: &Done) -> usize {
     done.unit.photos.len().max(1)
-}
-
-/// Where these steps have put the file that was at `path`.
-fn place(steps: &[Step], path: &Path) -> Option<PathBuf> {
-    let mut now = None;
-    for step in steps {
-        if step.from == now.unwrap_or(path) {
-            now = Some(step.to.as_deref()?);
-        }
-    }
-    now.map(Path::to_owned)
 }
 
 impl Label {

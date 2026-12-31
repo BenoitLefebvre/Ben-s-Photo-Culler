@@ -4,7 +4,7 @@
 use std::fs;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use culler_core::files::OnClash;
@@ -23,6 +23,8 @@ const LIMIT: Duration = Duration::from_secs(120);
 struct Desk {
     folder: TempDir,
     library: Library,
+    /// Opened at the end.
+    stops: Vec<Stop>,
 }
 
 type Hook = dyn Fn(Moment, &Path) -> io::Result<()> + Send + Sync;
@@ -37,6 +39,42 @@ fn trash(path: &Path) -> Result<PathBuf, String> {
     }
     fs::rename(path, &to).map_err(|_| "It was refused.".to_owned())?;
     Ok(to)
+}
+
+fn tools(hook: Box<Hook>) -> Tools {
+    Tools {
+        trash: Box::new(trash),
+        hook,
+    }
+}
+
+/// Where the thread waits, like a call to a drive that does not answer.
+#[derive(Clone, Default)]
+struct Stop(Arc<(AtomicBool, AtomicBool)>);
+
+impl Stop {
+    /// For the hook.
+    fn wait(&self) {
+        self.0.0.store(true, Ordering::SeqCst);
+        while !self.0.1.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn is_reached(&self) -> bool {
+        self.0.0.load(Ordering::SeqCst)
+    }
+
+    fn open(&self) {
+        self.0.1.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Also when a test fails.
+impl Drop for Desk {
+    fn drop(&mut self) {
+        self.stops.iter().for_each(Stop::open);
+    }
 }
 
 impl Desk {
@@ -54,19 +92,16 @@ impl Desk {
         }
         let config = LibraryConfig::new("/does/not/exist".into());
         let mut library = Library::new(config, Arc::new(|| {}));
-        let to = Arc::clone(&library.tools.outbox);
-        let worker = FileWorker::with_tools(
-            folder.path().join("journal"),
-            Box::new(move |event| to.send(Finished::Files(event))),
-            Tools {
-                trash: Box::new(trash),
-                hook,
-            },
-        );
-        library.files = FileWork::new(Some(worker));
+        library.work_with(folder.path().join("journal"), tools(hook));
         library.open(folder.path().join("in"), false);
-        let mut desk = Self { folder, library };
-        desk.listed(names.len());
+        let mut desk = Self {
+            folder,
+            library,
+            stops: Vec::new(),
+        };
+        // A JPEG here is always one of a pair.
+        let photos = names.iter().filter(|name| !name.ends_with(".jpg"));
+        desk.listed(photos.count());
         desk
     }
 
@@ -625,4 +660,287 @@ fn renames_of_6000_photos_take() {
     println!("undone: {:?}", start.elapsed());
     println!("longest poll: {longest:?}");
     assert!(library.errors().is_empty());
+}
+
+/// The last photo is not part of the work.
+#[test]
+fn the_app_can_end_while_a_drive_does_not_answer() {
+    let stop = Stop::default();
+    let at = stop.clone();
+    let hook = move |moment, _: &Path| {
+        if moment == Moment::Copied {
+            at.wait();
+        }
+        Ok(())
+    };
+    let mut desk = Desk::with(&["a.cr3", "b.cr3", "c.cr3"], Box::new(hook));
+    desk.stops.push(stop.clone());
+    let ids = desk.listed(3);
+    desk.start(&ids[..2], desk.to_out(How::Copy), false);
+    desk.until(|_| stop.is_reached().then_some(()));
+    desk.library.mark(&ids, rate(4));
+    let limits = (Duration::from_millis(500), Duration::from_millis(500));
+    desk.library.shutdown_limits = limits;
+    let start = Instant::now();
+    assert!(!desk.library.shutdown());
+    assert!(start.elapsed() < Duration::from_secs(20));
+    assert_eq!(rating_in(&desk.path("in/c.xmp")), Some(Rating::Stars(4)));
+    // These are for the note, as nobody knows where the photos will be.
+    let unsaved = desk.library.unsaved();
+    let unsaved: Vec<_> = unsaved.into_iter().map(|u| (u.photo, u.change)).collect();
+    let held = ["in/a.cr3", "in/b.cr3"].map(|name| (desk.path(name), rate(4)));
+    assert_eq!(unsaved, held);
+    assert!(desk.path("journal").exists());
+    assert_eq!(desk.names("in"), ["a.cr3", "b.cr3", "c.cr3", "c.xmp"]);
+}
+
+#[test]
+fn the_app_can_end_while_the_look_for_earlier_work_gets_no_answer() {
+    let mut desk = Desk::new(&["a.cr3"]);
+    let ids = desk.listed(1);
+    let stop = Stop::default();
+    let at = stop.clone();
+    let hook = move |moment, _: &Path| {
+        if moment == Moment::Look {
+            at.wait();
+        }
+        Ok(())
+    };
+    let journal = desk.path("journal");
+    desk.library.work_with(journal, tools(Box::new(hook)));
+    desk.stops.push(stop.clone());
+    desk.until(|_| stop.is_reached().then_some(()));
+    desk.library.mark(&ids, rate(4));
+    let limits = (Duration::from_millis(500), Duration::from_millis(500));
+    desk.library.shutdown_limits = limits;
+    assert!(desk.library.shutdown(), "all ratings are saved");
+    assert_eq!(rating_in(&desk.path("in/a.xmp")), Some(Rating::Stars(4)));
+}
+
+/// The rest would take far longer than there is time.
+#[test]
+fn ending_the_app_ends_the_work_before_the_ratings_are_saved() {
+    let names: Vec<String> = (0..100).map(|n| format!("{n:03}.cr3")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let hook = |moment, _: &Path| {
+        if moment == Moment::Copied {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    };
+    let mut desk = Desk::with(&names, Box::new(hook));
+    let ids = desk.listed(100);
+    desk.start(&ids, desk.to_out(How::Copy), false);
+    desk.until(|library| (library.file_progress()?.photos.0 > 0).then_some(()));
+    desk.library.mark(&ids[99..], rate(4));
+    let limits = (Duration::from_secs(5), Duration::from_secs(5));
+    desk.library.shutdown_limits = limits;
+    assert!(desk.library.shutdown());
+    assert!(!desk.library.is_working_on_files());
+    assert_eq!(rating_in(&desk.path("in/099.xmp")), Some(Rating::Stars(4)));
+}
+
+/// Another file takes the place of the first one before the second fails.
+#[test]
+fn what_could_not_be_repaired_is_told_at_each_start_until_it_is_dismissed() {
+    let first = std::sync::Mutex::new(None);
+    let hook = move |moment, path: &Path| {
+        if moment != Moment::BeforeName {
+            return Ok(());
+        }
+        let mut first = first.lock().unwrap();
+        let old = |to: &PathBuf| {
+            let input = to.parent().unwrap().with_file_name("in");
+            input.join(to.file_name().unwrap())
+        };
+        if let Some(first) = &*first {
+            fs::write(old(first), "another").unwrap();
+            return Err(io::Error::other("failed"));
+        }
+        *first = Some(path.to_owned());
+        Ok(())
+    };
+    let mut desk = Desk::with(&["a.cr3", "a.jpg", "b.cr3"], Box::new(hook));
+    let ids = desk.listed(2);
+    desk.start(&ids[..1], desk.to_out(How::Move), false);
+    assert!(desk.until(Library::take_outcome).needs_repair);
+    let lines = desk.until(|library| library.leftover().map(<[String]>::to_vec));
+    assert!(lines[0].contains("out/a."), "{lines:?}");
+    let before = (desk.names("in"), desk.names("out"));
+
+    // The app starts, and ends before anybody has read it.
+    let journal = desk.path("journal");
+    let plain = || tools(Box::new(|_, _| Ok(())));
+    desk.library.work_with(journal.clone(), plain());
+    desk.library.shutdown();
+    assert!(journal.exists());
+
+    let mut desk = {
+        let mut library = Library::new(
+            LibraryConfig::new("/does/not/exist".into()),
+            Arc::new(|| {}),
+        );
+        library.work_with(journal.clone(), plain());
+        library.open(desk.path("in"), false);
+        Desk {
+            folder: std::mem::replace(&mut desk.folder, tempfile::tempdir().unwrap()),
+            library,
+            stops: Vec::new(),
+        }
+    };
+    let told = desk.until(|library| library.leftover().map(<[String]>::to_vec));
+    assert!(told[0].contains("out/a."), "{told:?}");
+    assert!(desk.library.errors().contains(&told[0]));
+    desk.library.forget_leftover();
+    desk.until(|library| library.leftover().is_none().then_some(()));
+    assert!(!journal.exists());
+    assert_eq!(desk.library.errors(), Vec::<String>::new());
+    assert_eq!((desk.names("in"), desk.names("out")), before);
+    let id = desk.until(|library| {
+        let mut photos = library.photos().iter();
+        Some(photos.find(|photo| photo.primary.ends_with("b.cr3"))?.id)
+    });
+    assert_eq!(desk.run(&[id], Order::Trash).failed, []);
+}
+
+/// Else it would make a sidecar at a place that the photo is about to leave.
+#[test]
+fn a_rating_waits_for_the_repair() {
+    let (moving, first, second) = (Stop::default(), Stop::default(), Stop::default());
+    let stops = [moving.clone(), first.clone(), second.clone()];
+    // How often a file was about to be moved after the second one had failed.
+    let tries = AtomicUsize::new(0);
+    let hook = move |moment, _: &Path| {
+        let failed = || Err(io::Error::other("failed"));
+        match moment {
+            Moment::BeforeName if !moving.is_reached() => moving.wait(),
+            Moment::BeforeName if tries.load(Ordering::SeqCst) == 0 => {
+                tries.store(1, Ordering::SeqCst);
+                return failed();
+            }
+            Moment::Step if tries.load(Ordering::SeqCst) > 0 => {
+                match tries.fetch_add(1, Ordering::SeqCst) {
+                    // Putting it back at once.
+                    1 => return failed(),
+                    // The repair.
+                    2 => {
+                        first.wait();
+                        return failed();
+                    }
+                    3 => second.wait(),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    };
+    let mut desk = Desk::with(&["a.cr3", "a.jpg"], Box::new(hook));
+    desk.stops.extend(stops.clone());
+    let [moving, first, second] = stops;
+    let ids = desk.listed(1);
+    let sidecar = desk.path("in/a.xmp");
+    desk.start(&ids, desk.to_out(How::Move), false);
+    desk.until(|_| moving.is_reached().then_some(()));
+    desk.library.mark(&ids, rate(3));
+    moving.open();
+    // Time enough to save it.
+    let look = |desk: &mut Desk, stop: &Stop| {
+        desk.until(|_| stop.is_reached().then_some(()));
+        let start = Instant::now();
+        desk.until(|_| (start.elapsed() > Duration::from_millis(300)).then_some(()));
+        assert_eq!(desk.library.pending_saves(), 1);
+        assert!(!sidecar.exists());
+        stop.open();
+    };
+    look(&mut desk, &first);
+    // It has failed, and the photo is still in two places. What was held is
+    // saved, which this test undoes.
+    desk.until(|library| library.leftover().map(|_| ()));
+    desk.until(|library| (library.pending_saves() == 0).then_some(()));
+    fs::remove_file(desk.path("in/a.xmp")).unwrap();
+    desk.library.repair_files();
+    desk.until(|_| second.is_reached().then_some(()));
+    let ids = desk.listed(1);
+    desk.library.mark(&ids, rate(5));
+    look(&mut desk, &second);
+    desk.until(|library| library.leftover().is_none().then_some(()));
+    desk.until(|library| (library.pending_saves() == 0).then_some(()));
+    assert_eq!(desk.names("in"), ["a.cr3", "a.jpg", "a.xmp"]);
+    assert_eq!(desk.names("out"), Vec::<String>::new());
+    assert_eq!(rating_in(&desk.path("in/a.xmp")), Some(Rating::Stars(5)));
+}
+
+#[test]
+fn a_folder_is_shown_without_a_thread_for_files_and_after_a_panic_in_it() {
+    let mut desk = Desk::new(&["a.cr3"]);
+    desk.library.files = FileWork::new(Some(FileWorker::without_thread()));
+    desk.library.open(desk.path("in"), false);
+    let ids = desk.listed(1);
+    let order = desk.to_out(How::Move);
+    let refused = desk.library.prepare_files(&ids, order, OnClash::Skip);
+    assert!(refused.is_err());
+
+    let hook = |moment, _: &Path| {
+        assert_ne!(moment, Moment::Look, "on purpose");
+        Ok(())
+    };
+    let journal = desk.path("journal");
+    desk.library.work_with(journal, tools(Box::new(hook)));
+    desk.library.open(desk.path("in"), false);
+    desk.listed(1);
+}
+
+/// The sidecar is made after the photo was listed, and the folder is not scanned
+/// between the two.
+#[test]
+fn a_photo_from_the_trash_has_all_its_files_and_its_rating_at_once() {
+    let mut desk = Desk::new(&["a.cr3", "a.jpg"]);
+    let ids = desk.listed(1);
+    desk.library.mark(&ids, rate(3));
+    desk.until(|library| (library.pending_saves() == 0).then_some(()));
+    let before = desk.library.photos()[0].clone();
+    assert_eq!(desk.run(&ids, Order::Trash).failed, []);
+    let past = desk.library.files.past.values().next().unwrap();
+    let photo = &past.photos[&ids[0]];
+    let there = |name: &str| desk.path(".Trash").join(name);
+    assert_eq!(photo.primary, there("a.cr3"));
+    assert_eq!(photo.paired, [there("a.jpg")]);
+    assert_eq!(photo.sidecar.path, there("a.xmp"));
+    assert!(photo.sidecar.exists);
+    desk.undo();
+    desk.listed(1);
+    let photo = desk.library.photos()[0].clone();
+    assert_eq!((photo.id, &photo.primary), (ids[0], &before.primary));
+    assert_eq!(photo.paired, before.paired);
+    assert!(photo.sidecar.exists);
+    desk.until(|library| (library.photos()[0].xmp.rating == Some(Rating::Stars(3))).then_some(()));
+}
+
+/// As above, without what the library is told of each move.
+#[test]
+fn the_steps_alone_say_where_all_files_of_a_photo_are() {
+    let mut desk = Desk::new(&["a.cr3", "a.jpg"]);
+    fs::write(desk.path("in/a.xmp"), "").unwrap();
+    let ids = desk.listed(1);
+    let outcome = desk.run(&ids, Order::Trash);
+    let photo = Photo {
+        primary: desk.path("in/a.cr3"),
+        paired: vec![desk.path("in/a.jpg")],
+        sidecar: culler_core::SidecarPath {
+            path: desk.path("in/a.xmp"),
+            exists: false,
+        },
+        ..desk.library.files.past.values().next().unwrap().photos[&ids[0]].clone()
+    };
+    let label = Label::of(Work::Trash, std::iter::empty());
+    let photos = HashMap::from([(ids[0], photo)]);
+    let job = Job::new(1, Purpose::Do, Work::Trash, photos, &label);
+    let past = Past::new(Work::Trash, outcome.done, &job, label);
+    let photo = &past.photos[&ids[0]];
+    let there = |name: &str| desk.path(".Trash").join(name);
+    assert_eq!(photo.primary, there("a.cr3"));
+    assert_eq!(photo.paired, [there("a.jpg")]);
+    assert_eq!(photo.sidecar.path, there("a.xmp"));
+    assert!(photo.sidecar.exists);
 }

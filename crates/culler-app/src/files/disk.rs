@@ -58,6 +58,8 @@ const MOST_HOURS: u32 = 14;
 /// Moments at which the tests step in.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Moment {
+    /// The worker is about to look for earlier work, noted at the path given.
+    Look,
     /// The worker is about to take the next step, or to take one back. The path
     /// is that of the file as it is now.
     Step,
