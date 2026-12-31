@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod files;
 mod kind;
 mod photo;
 mod scan;

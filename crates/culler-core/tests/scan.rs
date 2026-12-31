@@ -446,3 +446,24 @@ fn subfolders_sort_like_photos() {
     let names: Vec<_> = found.iter().map(|p| name(p)).collect();
     assert_eq!(names, ["e", summer, "f", "Shoot 2", "Shoot 10"]);
 }
+
+#[test]
+fn a_shared_sidecar_for_an_absent_type_is_given_to_neither_and_both_say_so() {
+    let dir = folder(&["A.jpg", "A.psd"]);
+    write(dir.path(), "A.xmp", &sidecar_for("DNG"));
+    let photos = scan(dir.path(), false).unwrap();
+    assert_eq!(
+        summary(&photos),
+        [
+            ("A.jpg", vec![], "A.jpg.xmp", false),
+            ("A.psd", vec![], "A.psd.xmp", false),
+        ]
+    );
+    for photo in photos {
+        let problem = photo.sidecar_problem.unwrap();
+        assert_eq!(problem, "A.xmp is not used: it names another file type");
+    }
+    write(dir.path(), "A.xmp", &sidecar_for("PSD"));
+    let photos = scan(dir.path(), false).unwrap();
+    assert!(photos.iter().all(|p| p.sidecar_problem.is_none()));
+}

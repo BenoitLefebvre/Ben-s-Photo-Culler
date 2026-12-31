@@ -157,7 +157,7 @@ fn scan_folder(folder: &Path, photos: &mut Vec<Photo>) -> io::Result<Vec<PathBuf
 /// Pairs the files of one folder and gives each resulting photo a sidecar that
 /// no other one has. `read` is called only for a `NAME.xmp` that two photos
 /// could claim.
-fn arrange(
+pub(crate) fn arrange(
     mut files: Vec<Photo>,
     sidecars: Vec<PathBuf>,
     read: impl Fn(&Path) -> io::Result<Vec<u8>>,
@@ -196,6 +196,14 @@ fn arrange(
                 .cloned()
                 .collect();
             match shared_sidecar(&group, candidates(&stem), &long, &read) {
+                Ok((Some(path), None)) => {
+                    let name = path.file_name().unwrap_or_default().display();
+                    for photo in &mut group {
+                        photo.sidecar_problem =
+                            Some(format!("{name} is not used: it names another file type"));
+                    }
+                    (Some(path), None)
+                }
                 Ok(found) => found,
                 Err(reason) => {
                     for photo in &mut group {
