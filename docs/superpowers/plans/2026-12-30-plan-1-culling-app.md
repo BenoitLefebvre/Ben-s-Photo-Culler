@@ -382,6 +382,27 @@ Requirements: "Zoomed area in the preview" in the spec's "Full-screen and compar
 - [ ] **Step 3:** Write failing tests for the focus point: `A` changes no zoom; it stays on for the next photo; `Shift+A` zooms to the point and back; the mark is in the preview too, with the rectangle around it.
 - [ ] **Step 4:** Implement. Tests pass. Look at frames with rectangle, focus point and warnings together. Commit.
 
+### Task 11i: Camera clocks
+
+**Files:** create `crates/culler-core/src/clocks.rs`, `crates/culler-app/src/{app,ui}/clocks.rs`; modify `library/apply.rs`, `settings.rs`, `ui/{toolbar,facts}.rs`; tests in `clocks.rs` and `crates/culler-app/tests/clocks.rs`. Comes after Task 11b, whose `CameraKey` tells the cameras apart.
+
+Requirements: "Camera clocks" in the spec. **Produces**, for the batch rename window: the camera's own time and the corrected time of a photo, and the correction in words.
+
+Approach: `Photo::captured` holds the corrected time, so that sorting, bursts, filters and renaming need no change; the camera's own time is kept beside it. It is set in one place, when a photo has been read and when a correction changes.
+
+- [ ] **Step 1:** Write failing core tests: a correction forward and back, over midnight, a month's end and by days; photos without a time or camera stay as they are; the fraction of a second is kept; two bodies of one model with serial numbers are told apart; the correction from two photos, either camera being right; two photos of one camera or without a time are refused with the reason; the nearest folder's correction counts.
+- [ ] **Step 2:** Write failing window tests: two cameras 80 seconds apart interleave after "Taken at the same moment…"; focus and selection stay; the capture date filter and bursts follow; photos read after the change are corrected too; details shows both times; the correction is there after a restart and in a subfolder, and not in another folder; undo; no key rates while the window is open; no file or sidecar changes.
+- [ ] **Step 3:** Implement. Tests pass. Look at frames of the menu, the window and the question. Measure a change with 6,000 photos. Commit.
+
+### Task 11h: Shortcut sheet
+
+**Files:** create `crates/culler-app/src/ui/shortcuts.rs`; modify `command.rs`, `app.rs`, `ui/toolbar.rs`; test `crates/culler-app/tests/shortcuts.rs`. Comes after Tasks 11b, 11c, 11d and 11g are merged, since each adds keys.
+
+Requirements: "Shortcut sheet" in the spec. `?` is a typed character, not a key: on French keyboards it is elsewhere.
+
+- [ ] **Step 1:** Write failing tests: `?` opens and closes it, also on a French keyboard, in the grid, loupe and full screen, and not in a text field; no rating key works while it is open; every key that has a command is listed and every listed key has one; it fits a window of 900 by 600 or scrolls.
+- [ ] **Step 2:** Implement. Tests pass. Look at frames. Commit.
+
 ### Task 11d: Search, copy names and progress
 
 **Files:** `crates/culler-core/src/view.rs`, `crates/culler-app/src/{app,command}.rs`, `src/ui/{toolbar,status}.rs`; tests beside each.

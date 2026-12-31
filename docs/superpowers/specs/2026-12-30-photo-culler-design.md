@@ -168,6 +168,12 @@ Requested by the user from a list of suggestions. The details are the builder's 
 - **Highlight and shadow warnings:** `W` marks pure white and pure black areas in two colors. The details panel shows a small histogram. The histogram describes the image as displayed, edits included. The warnings describe the picture before the approximate edits, with the same crop and rotation, because those edits can turn a blown area gray or push normal white to the top; they show what the camera lost. Both say what they were made from: the camera's JPEG, where the RAW data may still have detail, or the RAW data. Once a photo has been developed from the RAW, the warnings describe that picture.
 - **Search by name** (Cmd+F): shows photos whose file name contains the text. A pasted list of names or numbers, separated by spaces, commas or lines, shows all of them and names those not found. It combines with the filter.
 - **Copy names** (Shift+Cmd+C): the file names of the selected photos, one per line, with or without extension.
+- **Camera clocks** (requested by the user, who also names files by time): photos of one event taken with two cameras are in the right order although their clocks differ. "Camera clocks…" in the sort menu lists the cameras of the open folder, each body by itself, with its number of photos and a correction in days, hours, minutes and seconds, forward or back.
+  - The easy way: select two photos of the same moment, one from each camera, and choose "Taken at the same moment…". The app asks which camera is right and works out the correction for the other. It shows the result, and the photos around it in the new order, before it is applied.
+  - The corrected time counts everywhere in the app: sorting, bursts, the capture date filter, and the date and time in batch rename. Details shows the corrected time, marked as such, with the camera's own time beside it.
+  - Nothing is written to a photo or sidecar, so other apps still see the camera's own time. The window says so, and that renaming by time carries the right order over to them.
+  - Calls: a correction is remembered for the folder where it was made and the folders inside it, since a clock can be set again later; the nearest one counts. A camera without a serial number counts by its model. Changing a correction can be undone, and it never renames anything by itself. The correction is in whole seconds, as finer matching by eye is not possible; fractions of a second are kept.
+- **Shortcut sheet** (requested by the user): `?` shows every key with what it does, in groups, over the window; `?`, Esc or a click closes it. It is also in the menu of the toolbar or window, for those who do not know the key. Keys do nothing else while it is open. The sheet is made from the same table as the keys themselves or checked against it by a test, so it cannot be out of date.
 - **Progress:** the status bar shows how many photos have been reviewed, meaning rated, labeled or rejected, for example "1,240 of 6,246 reviewed". `N` goes to the next photo not yet reviewed.
 
 ### Keys
@@ -180,6 +186,7 @@ Requested by the user from a list of suggestions. The details are the builder's 
 | `6`-`9` | red, yellow, green, blue label; pressing again clears it |
 | Space, `F`, `Z`, `C`, Esc | loupe, full screen, default zoom, compare, back |
 | `G`, `Shift+X` | open or close a stack; keep the selected and reject the rest of it |
+| `?` | all shortcuts |
 | `A`, `Shift+A`, `W` | focus point, zoom to it, highlight and shadow warnings |
 | `N`, Cmd+F, Shift+Cmd+C | next photo not reviewed, search by name, copy names |
 | `O` | switch between camera original and edited look |
@@ -197,6 +204,7 @@ Requested by the user: open photos in other apps, drag them out, create folders,
 - **Drag out:** dragging selected photos onto another app or a Finder window hands over the original image files, never a cached preview. Sidecars are not included, since most apps would reject them; an app that reads sidecars finds them beside the original. For a RAW+JPEG pair, the RAW is handed over. The other app can copy the files but not move them.
 - **Batch rename** (requested by the user): renames the selected photos by a pattern with variables, for example `{date}_{time}_{name}` for "20260115_143005_IMG_0001.CR3".
   - Variables: date and time of capture (with a choice of format), current name, camera's own file name part, camera, lens, ISO, aperture, shutter, focal length, rating, label, folder name, and a counter with a start and a number of digits. Any text can go between them. Patterns can be saved.
+  - Date and time are the corrected ones if a camera's clock has a correction (requested by the user). The window says so, for example "The clock of the X-T5 is corrected by +1 min 20 s", and has a switch to use the camera's own time instead. If the photos come from several cameras and none has a correction, it offers "Camera clocks…".
   - A preview lists every old and new name before anything happens. Clashes, missing values and characters that are not allowed are shown there and must be solved first; nothing is ever overwritten. A name that already begins with the same date and time is pointed out.
   - Sidecars and paired files get the same new name. The extension stays. Cmd+Z undoes the whole batch. Stopping midway leaves every photo together with its sidecar.
   - The window warns that Lightroom Classic loses track of photos renamed outside it, so this belongs before the import.
