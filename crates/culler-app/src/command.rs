@@ -47,6 +47,8 @@ pub enum Command {
     ZoomToFocus,
     /// Marks what is pure white or pure black.
     ToggleWarnings,
+    /// Hides both side panels, or brings back those that this hid.
+    TogglePanels,
     Undo,
     Redo,
     /// Opens the field to search by name.
@@ -128,6 +130,7 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
         Key::N => Command::NextUnreviewed,
         Key::A => Command::ToggleFocus,
         Key::W => Command::ToggleWarnings,
+        Key::P => Command::TogglePanels,
         Key::Escape => Command::Back,
         _ => return None,
     })
@@ -283,6 +286,7 @@ mod tests {
             (Key::A, none, Command::ToggleFocus),
             (Key::A, Modifiers::SHIFT, Command::ZoomToFocus),
             (Key::W, none, Command::ToggleWarnings),
+            (Key::P, none, Command::TogglePanels),
             (Key::Enter, none, Command::OpenFolder),
             (Key::ArrowUp, CMD, Command::OpenParent),
             (Key::A, CMD, Command::SelectAll),
@@ -305,6 +309,8 @@ mod tests {
             (Key::C, Modifiers::SHIFT),
             (Key::A, CMD.plus(Modifiers::SHIFT)),
             (Key::W, CMD),
+            (Key::P, CMD),
+            (Key::P, Modifiers::SHIFT),
             (Key::F, CMD | Modifiers::SHIFT),
             (Key::C, CMD),
             (Key::R, CMD),

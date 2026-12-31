@@ -97,6 +97,10 @@ const RIGHT: &[Group] = &[
             (Keys::One(SHIFT, Key::A), "Zoom to the focus point"),
             (Keys::One(NONE, Key::W), "Mark pure white and pure black"),
             (Keys::One(NONE, Key::O), "With or without edits"),
+            (
+                Keys::One(NONE, Key::P),
+                "Hide both side panels, or show them",
+            ),
             (Keys::One(NONE, Key::Escape), "Back"),
             (Keys::Typed("?"), "Show or close this list"),
         ],

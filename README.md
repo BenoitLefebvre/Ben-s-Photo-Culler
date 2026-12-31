@@ -83,6 +83,7 @@ favorites included.
 | Space | Show the photo large, and go back |
 | Esc | Go back to the thumbnails |
 | `A` | Mark where the camera focused, or stop marking it |
+| `P` | Hide both side panels, or bring them back |
 | `O` | Switch between the edited look and the camera's original |
 | Enter | Open the folder that has the focus |
 | Cmd + Up | Go to the folder above |

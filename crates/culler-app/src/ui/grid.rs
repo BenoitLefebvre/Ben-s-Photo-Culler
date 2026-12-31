@@ -125,6 +125,7 @@ pub struct GridState {
     layout: Option<Layout>,
     offset: f32,
     /// Of the part of the grid on screen.
+    width: f32,
     height: f32,
     image_pixels: f32,
     /// The cells on screen, and how far from the top each is.
@@ -266,6 +267,10 @@ pub enum Action {
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     let bar = ui.spacing().scroll.allocated_width();
     let layout = Layout::new(ui.available_width() - bar, app.settings.thumbnail_size);
+    if ui.available_width() != std::mem::replace(&mut app.grid.width, ui.available_width()) {
+        // More rows or fewer, as when a side panel goes.
+        app.hold_focus();
+    }
     let height = ui.available_height();
     app.grid.height = height;
     let image = layout.cell.x - 2.0 * PADDING;
