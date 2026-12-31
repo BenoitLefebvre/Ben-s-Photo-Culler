@@ -137,6 +137,8 @@ pub struct GridState {
     /// Of the part of the grid on screen.
     height: f32,
     image_pixels: f32,
+    /// How much of the end of a cell has to be on screen for its marks to be seen.
+    marks: f32,
     /// The cells on screen, and how far from the top each is.
     on_screen: Vec<(Cell, f32)>,
     hovered: Option<Cell>,
@@ -157,11 +159,11 @@ impl GridState {
         self.image_pixels
     }
 
-    /// Whether a photo is on screen with its marks, which are at its lower end.
+    /// Whether a photo is on screen with its marks.
     pub fn shows(&self, id: PhotoId) -> bool {
         let cell = self.layout.map_or(0.0, |layout| layout.cell.y);
         self.on_screen.iter().any(|(other, y)| {
-            *other == Cell::Photo(id) && *y + cell > MARK_ROW && *y + cell <= self.height
+            *other == Cell::Photo(id) && *y + cell > self.marks && *y + cell <= self.height
         })
     }
 
@@ -285,6 +287,12 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     app.grid.height = height;
     let image = layout.cell.x - 2.0 * padding(is_bare);
     app.grid.image_pixels = image * ui.pixels_per_point();
+    // On a picture, how high they stand depends on its shape. They are in the lower
+    // half of the cell.
+    app.grid.marks = match is_bare {
+        true => layout.cell.y / 2.0,
+        false => MARK_ROW,
+    };
     let (folders, photos) = (app.tiles.clone(), app.selection.visible().to_vec());
     let shown = Cells {
         folders: &folders,
@@ -414,7 +422,7 @@ fn show_cell(
 
     let painter = ui.painter();
     stacks::paint_band(painter, rect, gap, stack);
-    paint_plate(painter, rect, is_selected, is_focused, is_hovered);
+    paint_ground(painter, rect, is_selected, is_hovered);
     let (mut image_area, name_row) = image_and_name(rect, is_bare);
     if is_bare {
         image_area = rect.shrink(BARE_PADDING);
@@ -432,6 +440,8 @@ fn show_cell(
         stacks::paint_behind(painter, picture, stack);
         painter.rect_filled(picture, CornerRadius::ZERO, theme::PLACEHOLDER);
     }
+    // The photos behind a closed stack may reach below it.
+    paint_line(painter, rect, is_selected, is_focused);
     if let Some(problem) = &photo.problem {
         let center = image_area.center();
         marks::warning(painter, center - vec2(0.0, 10.0), 9.0, theme::WEAK_TEXT);
@@ -486,6 +496,8 @@ fn show_cell(
     photo_menu::on_right_click(&response, app, |app| app.targets_of_click(id));
 }
 
+const RADIUS: CornerRadius = CornerRadius::same(4);
+
 /// A selected cell is lighter and has a thin line around it. The focused one
 /// has a thick line.
 pub fn paint_plate(
@@ -495,17 +507,24 @@ pub fn paint_plate(
     is_focused: bool,
     is_hovered: bool,
 ) {
-    let radius = CornerRadius::same(4);
+    paint_ground(painter, rect, is_selected, is_hovered);
+    paint_line(painter, rect, is_selected, is_focused);
+}
+
+fn paint_ground(painter: &Painter, rect: Rect, is_selected: bool, is_hovered: bool) {
     let fill = match (is_selected, is_hovered) {
         (true, _) => theme::SELECTED,
         (false, true) => theme::HOVERED,
         (false, false) => return,
     };
-    painter.rect_filled(rect, radius, fill);
+    painter.rect_filled(rect, RADIUS, fill);
+}
+
+fn paint_line(painter: &Painter, rect: Rect, is_selected: bool, is_focused: bool) {
     if is_selected {
         let width = if is_focused { 3.0 } else { 1.0 };
         let stroke = Stroke::new(width, theme::ACCENT);
-        painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+        painter.rect_stroke(rect, RADIUS, stroke, StrokeKind::Inside);
     }
 }
 

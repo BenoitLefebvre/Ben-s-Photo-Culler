@@ -1,7 +1,8 @@
 //! The controls at the bottom that say how the photos are shown.
 
 use eframe::egui::{
-    Color32, CornerRadius, Painter, Pos2, Rect, Sense, Separator, Stroke, StrokeKind, Ui, vec2,
+    Color32, CornerRadius, Painter, Pos2, Rect, Role, Sense, Separator, Stroke, StrokeKind, Ui,
+    Vec2, WidgetInfo, vec2,
 };
 
 use super::marks;
@@ -22,14 +23,19 @@ pub fn controls(ui: &mut Ui, app: &mut CullerApp) {
     marks::button(ui, vec2(26.0, 20.0), "Gallery", true, gallery);
     if !has_words(ui) {
         // Only one of the views is on, but this can be on with each.
-        ui.add(Separator::default().spacing(4.0));
+        ui.add(Separator::default().spacing(8.0));
     }
+    let was_on = app.settings.thumbnails_only;
     let is_on = &mut app.settings.thumbnails_only;
     let tip = "Show only the pictures, without names and buttons";
     check(ui, is_on, "Thumbnails only", tip, pictures);
+    if app.settings.thumbnails_only != was_on {
+        // The cells have another height.
+        app.hold_focus();
+    }
 }
 
-/// A checkbox, or where words have no room a button with a drawing.
+/// A checkbox. Where words have no room, a drawing takes the place of its name.
 pub fn check(
     ui: &mut Ui,
     is_on: &mut bool,
@@ -41,14 +47,30 @@ pub fn check(
         ui.checkbox(is_on, name).on_hover_text(tip);
         return;
     }
-    let size = vec2(26.0, 20.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    marks::finish_button(ui, rect, &response, name, *is_on, draw);
+    let (rect, response) = ui.allocate_exact_size(vec2(38.0, 20.0), Sense::click());
     if response.clicked() {
         *is_on = !*is_on;
         // The next key is for the photos.
         response.surrender_focus();
     }
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), *is_on, name));
+    let look = *ui.style().interact(&response);
+    let painter = ui.painter();
+    let center = rect.left_center() + vec2(9.0, 0.0);
+    let square = Rect::from_center_size(center, Vec2::splat(ui.spacing().icon_width));
+    painter.rect(
+        square,
+        look.corner_radius,
+        look.bg_fill,
+        look.bg_stroke,
+        StrokeKind::Inside,
+    );
+    if *is_on {
+        let hook = [vec2(-3.5, 0.0), vec2(-1.0, 3.0), vec2(3.5, -3.0)];
+        painter.line(hook.map(|v| center + v).to_vec(), look.fg_stroke);
+    }
+    draw(painter, center + vec2(18.0, 0.0), look.fg_stroke.color);
+    marks::focus_ring(ui, rect, &response);
     response.on_hover_text(format!("{name}: {tip}"));
 }
 

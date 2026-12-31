@@ -9,7 +9,10 @@ use culler_app::app::Config;
 use culler_app::files::Order;
 use culler_core::files::OnClash;
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, vec2};
+use eframe::egui::{
+    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, Rect, TouchPhase,
+    Vec2, vec2,
+};
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::exif::Exif;
 use support::*;
@@ -65,13 +68,20 @@ fn has(window: &Window, text: &str) -> bool {
 
 /// How many pixels in `area` are dark, although the photo is white.
 fn dark(window: &mut Window, area: Rect) -> usize {
+    pixels(window, area, |color| color.iter().all(|&v| v < 140))
+}
+
+fn pixels(window: &mut Window, area: Rect, is_so: impl Fn([u8; 3]) -> bool) -> usize {
     window.harness.run_ok();
     let image = window.harness.render().unwrap();
     let columns = area.left() as u32..area.right() as u32;
     let rows = area.top() as u32..area.bottom() as u32;
     let all = rows.flat_map(|y| columns.clone().map(move |x| (x, y)));
-    all.filter(|&(x, y)| image.get_pixel(x, y).0[..3].iter().all(|&v| v < 140))
-        .count()
+    all.filter(|&(x, y)| {
+        let [r, g, b, _] = image.get_pixel(x, y).0;
+        is_so([r, g, b])
+    })
+    .count()
 }
 
 /// The part of the cell of `name` where only the picture is.
@@ -110,8 +120,13 @@ fn only_the_pictures_are_left_and_closer_together() {
 #[test]
 fn marks_stand_on_a_dark_ground_only_where_there_are_any() {
     let fixture = marked();
+    for name in ["g", "h"] {
+        let black = RgbImage::from_pixel(60, 40, Rgb([0, 0, 0]));
+        black.save(fixture.path(&format!("{name}.png"))).unwrap();
+    }
+    fixture.write("g.xmp", sidecar(r#"xmp:Rating="4""#));
     for size in [130.0, 220.0] {
-        let mut window = fixture.loaded_window(6);
+        let mut window = fixture.loaded_window(8);
         window.app().settings.thumbnail_size = size;
         window.app().settings.thumbnails_only = true;
         window.harness.run_steps(6);
@@ -123,6 +138,12 @@ fn marks_stand_on_a_dark_ground_only_where_there_are_any() {
             let upper = upper.intersect(picture);
             assert!(dark(&mut window, picture) > 100, "{name} {size}");
             assert_eq!(dark(&mut window, upper), 0, "{name} {size}");
+        }
+        let is_light = |color: [u8; 3]| color.iter().all(|&v| v > 200);
+        for (name, least, most) in [("g", 60, 9999), ("h", 0, 0)] {
+            let picture = inside(&window, name);
+            let light = pixels(&mut window, picture, is_light);
+            assert!((least..=most).contains(&light), "{name} {size}: {light}");
         }
         // The plate of the tall one is in its cell, not over the next one.
         let whole = cell(&window, "b");
@@ -136,9 +157,12 @@ fn marks_stand_on_a_dark_ground_only_where_there_are_any() {
 fn the_name_and_the_edits_are_in_the_tooltip() {
     let fixture = marked();
     fixture.write("e.xmp", "<not xmp");
-    let mut window = fixture.loaded_window(6);
+    fixture.write("g.jpg", jpeg(&RgbImage::from_pixel(8, 8, Rgb(RED)), None));
+    fixture.write("g.cr3", "raw");
+    let mut window = fixture.loaded_window(7);
     window.click(ONLY);
     for (name, texts) in [
+        ("g", &["g.", "Rated together with g."][..]),
         ("a", &["a.png"][..]),
         ("f", &["f.png", "Edited"]),
         ("e", &["e.png", "could not be read"]),
@@ -150,7 +174,7 @@ fn the_name_and_the_edits_are_in_the_tooltip() {
             let labels = window.harness.query_all_by_role(Role::Label);
             let labels: Vec<_> = labels
                 .filter_map(|it| it.accesskit_node().value())
-                .filter(|it| it.starts_with(&format!("{name}.png\n")) || it == texts[0])
+                .filter(|it| it.starts_with(&format!("{name}.")))
                 .collect();
             assert!(
                 labels.iter().any(|it| it.contains(text)),
@@ -225,6 +249,108 @@ fn the_photo_that_is_looked_at_stays_in_view() {
     }
 }
 
+fn turn_wheel(window: &mut Window, at: Pos2, by: Vec2) {
+    window.harness.hover_at(at);
+    window.harness.step();
+    window.harness.event(Event::MouseWheel {
+        unit: MouseWheelUnit::Point,
+        delta: by,
+        phase: TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+        source: MouseWheelSource::Unknown,
+    });
+    window.harness.run_steps(12);
+}
+
+/// The part of the window that the photos have.
+fn view(window: &Window) -> Rect {
+    let bar = window.harness.get_by_label(ONLY).rect();
+    let up = window
+        .harness
+        .get_by_label("Go to the parent folder (Cmd+Up)");
+    let left_top = Pos2::new(bar.left(), up.rect().bottom() + 3.0);
+    Rect::from_min_max(left_top, Pos2::new(bar.left(), bar.top() - 5.0))
+}
+
+#[test]
+fn the_highlight_is_not_lost_when_the_cells_change_their_height() {
+    let fixture = many(200);
+    for size in [vec2(1200.0, 800.0), vec2(900.0, 600.0)] {
+        // In the last whole row, with only the pictures.
+        let mut window = Window::new(fixture.window_config(), size, 1.0);
+        window.app().open(fixture.folder.path().to_owned());
+        window.until("the photos", |app| app.library.progress() == (200, 200));
+        window.app().settings.thumbnails_only = true;
+        window.harness.run_steps(3);
+        for _ in 0..12 {
+            window.press(Key::ArrowDown);
+        }
+        let name = window.selected().remove(0);
+        window.click(ONLY);
+        let (place, room) = (cell(&window, &name), view(&window));
+        assert!(
+            place.bottom() <= room.bottom() && place.top() >= room.top(),
+            "{size:?}: {place:?} {room:?}"
+        );
+
+        // Cut off at the top, so that only the name and the stars are left.
+        let middle = Pos2::new(size.x / 2.0, room.center().y);
+        let down = place.bottom() - room.top() - 24.0;
+        turn_wheel(&mut window, middle, vec2(0.0, -down));
+        let left = cell(&window, &name).bottom() - room.top();
+        assert!((10.0..40.0).contains(&left), "{left}");
+        window.click(ONLY);
+        let place = cell(&window, &name);
+        assert!(place.top() >= room.top(), "{size:?}: {place:?} {room:?}");
+        assert_eq!(window.selected(), [name.as_str()]);
+        window.app().settings.thumbnails_only = false;
+        window.harness.run_steps(3);
+    }
+}
+
+#[test]
+fn undo_names_a_photo_whose_marks_are_out_of_view() {
+    let fixture = many(200);
+    let mut window = fixture.loaded_window(200);
+    window.app().settings.thumbnails_only = true;
+    window.harness.run_steps(3);
+    window.click_cell("p000.jpg", Modifiers::NONE);
+    window.press(Key::Num4);
+    window.press_with(CMD, Key::Z);
+    assert!(!has(&window, "Undone for"), "it can be seen");
+    window.press(Key::Num4);
+    let (place, room) = (cell(&window, "p000"), view(&window));
+    // The lower edge is still there, below the picture.
+    let down = place.bottom() - room.top() - 22.0;
+    turn_wheel(&mut window, Pos2::new(600.0, 400.0), vec2(0.0, -down));
+    window.press_with(CMD, Key::Z);
+    assert!(has(&window, "Undone for “p000.jpg”: now no rating"));
+}
+
+#[test]
+fn the_line_around_a_selected_stack_is_whole() {
+    let fixture = Fixture::new();
+    let image = RgbImage::from_pixel(60, 40, Rgb(WHITE));
+    for n in 0..4 {
+        let bytes = jpeg(&image, Some(Exif::at(1000 + n * 100).bytes()));
+        fixture.write(&format!("s{n}.jpg"), bytes);
+    }
+    let mut window = fixture.window();
+    window.app().open(fixture.folder.path().to_owned());
+    window.app().settings.thumbnails_only = true;
+    window.until("the stack", |app| {
+        app.library.progress() == (4, 4) && app.selection.visible().len() == 1
+    });
+    window.click_cell("s0.jpg, closed stack of 4 photos", Modifiers::NONE);
+    let cell = cell(&window, "s0");
+    let middle = cell.center().y - 20.0..=cell.center().y + 20.0;
+    let line = Rect::from_x_y_ranges(cell.right() - 2.5..=cell.right() - 0.5, middle);
+    // Blue and green, and much less red.
+    let is_line = |[r, g, b]: [u8; 3]| g > 150 && b > 150 && r < 130;
+    let count = pixels(&mut window, line, is_line);
+    assert!(count >= 40, "{count}");
+}
+
 #[test]
 fn a_new_folder_is_named_in_its_cell() {
     let fixture = marked();
@@ -269,6 +395,28 @@ fn bar(window: &Window) -> Vec<(&'static str, Rect)> {
         .into()
 }
 
+/// Returns while it is going on.
+fn rename_all(window: &mut Window) {
+    let ids = window.app().selection.visible().to_vec();
+    let count = ids.len();
+    let names = ids.iter().zip(0..);
+    let order = Order::Rename(names.map(|(id, n)| (*id, format!("q{n:03}"))).collect());
+    let library = &mut window.app().library;
+    library.prepare_files(&ids, order, OnClash::Skip).unwrap();
+    let start = Instant::now();
+    let plan = loop {
+        let library = &mut window.app().library;
+        library.poll();
+        if let Some(prepared) = library.take_prepared() {
+            break prepared.plan;
+        }
+        assert!(start.elapsed() < LIMIT);
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    window.app().library.run_files(plan);
+    window.until_text(&format!("Renaming {count} photos in"));
+}
+
 #[test]
 fn the_bar_fits_with_work_on_files_going_on() {
     const COUNT: usize = 700;
@@ -279,23 +427,7 @@ fn the_bar_fits_with_work_on_files_going_on() {
         window.until("the photos", |app| app.library.progress() == (COUNT, COUNT));
         window.press_with(CMD, Key::A);
         let before = bar(&window);
-        let ids = window.app().selection.visible().to_vec();
-        let names = ids.iter().zip(0..);
-        let order = Order::Rename(names.map(|(id, n)| (*id, format!("q{n:03}"))).collect());
-        let library = &mut window.app().library;
-        library.prepare_files(&ids, order, OnClash::Skip).unwrap();
-        let start = Instant::now();
-        let plan = loop {
-            let library = &mut window.app().library;
-            library.poll();
-            if let Some(prepared) = library.take_prepared() {
-                break prepared.plan;
-            }
-            assert!(start.elapsed() < LIMIT);
-            std::thread::sleep(Duration::from_millis(1));
-        };
-        window.app().library.run_files(plan);
-        window.until_text("Renaming 700 photos in");
+        rename_all(&mut window);
         // Nothing moves, and all of it is side by side.
         assert_eq!(bar(&window), before);
         let mut edge = window.harness.get_by_label("Stop").rect().right();
@@ -337,6 +469,10 @@ fn a_narrow_window_has_icons_that_do_the_same() {
     let mut window = Window::new(fixture.window_config(), vec2(900.0, 600.0), 1.0);
     window.app().open(fixture.folder.path().to_owned());
     window.until("the photos", |app| app.library.progress() == (6, 6));
+    // They look like checkboxes, not like the views beside them.
+    for name in [ONLY, "Auto-advance"] {
+        window.harness.get_by_role_and_label(Role::CheckBox, name);
+    }
     window.click(ONLY);
     window.click("Auto-advance");
     let settings = window.app().settings.clone();
@@ -433,6 +569,8 @@ fn frames_of_thumbnails_only() {
             window.click_cell("IMG_1001.jpg, 3 stars, label Green", Modifiers::NONE);
             window.click_cell("IMG_1002.jpg, 5 stars, label Red", CMD);
             window.click_cell("IMG_1006.jpg, rejected", CMD);
+            // A closed stack.
+            window.click_cell("IMG_1003.jpg, 4 stars, closed stack of 3 photos", CMD);
             save(&mut window, &name("only"));
             window.app().settings.thumbnail_size = 130.0;
             let at = cell(&window, "IMG_1000").center();
@@ -440,5 +578,24 @@ fn frames_of_thumbnails_only() {
             window.harness.run_steps(8);
             save(&mut window, &name("only-small"));
         }
+    }
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn frames_of_the_bar_with_work_on_files() {
+    for size in SIZES {
+        let fixture = many(700);
+        let mut window = Window::new(working(&fixture), size.into(), 1.0);
+        window.app().open(fixture.folder.path().to_owned());
+        window.until("the photos", |app| app.library.progress() == (700, 700));
+        window.press_with(CMD, Key::A);
+        rename_all(&mut window);
+        let folder = PathBuf::from(std::env::var_os("CULLER_FRAMES").expect("CULLER_FRAMES"));
+        let image = window.harness.render().unwrap();
+        let name = format!("work-on-files-{}-1x.png", size.0);
+        image.save(folder.join(name)).unwrap();
+        window.app().library.stop_files();
+        window.until("the end", |app| !app.library.is_working_on_files());
     }
 }
