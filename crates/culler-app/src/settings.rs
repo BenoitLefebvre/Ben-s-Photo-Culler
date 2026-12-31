@@ -18,6 +18,8 @@ pub const THUMBNAIL_SIZES: std::ops::RangeInclusive<f32> = 130.0..=420.0;
 pub const FOLDERS_WIDTHS: std::ops::RangeInclusive<f32> = 160.0..=420.0;
 pub const DETAILS_WIDTHS: std::ops::RangeInclusive<f32> = 200.0..=520.0;
 pub const FILTER_HEIGHTS: std::ops::RangeInclusive<f32> = 170.0..=900.0;
+/// In seconds.
+pub const STACK_GAPS: std::ops::RangeInclusive<f32> = 0.2..=2.0;
 
 /// While something is being dragged, it is saved this long after the end.
 const QUIET: Duration = Duration::from_millis(300);
@@ -53,6 +55,10 @@ pub struct Settings {
     pub keeps_zoom: bool,
     /// Space opens a photo in full screen at once.
     pub opens_full_screen: bool,
+    /// Show photos taken in quick succession as one.
+    pub stacks: bool,
+    /// How long after the one before a photo still belongs to a stack.
+    pub stack_gap: f32,
 }
 
 impl Default for Settings {
@@ -83,6 +89,8 @@ impl Default for Settings {
             default_zoom: DefaultZoom::default(),
             keeps_zoom: false,
             opens_full_screen: false,
+            stacks: true,
+            stack_gap: 0.5,
         }
     }
 }
@@ -123,6 +131,7 @@ impl Settings {
             (&mut settings.details_width, DETAILS_WIDTHS),
             (&mut settings.thumbnail_size, THUMBNAIL_SIZES),
             (&mut settings.filter_height, FILTER_HEIGHTS),
+            (&mut settings.stack_gap, STACK_GAPS),
         ] {
             *value = value.clamp(*range.start(), *range.end());
         }
@@ -280,6 +289,8 @@ mod tests {
             default_zoom: DefaultZoom::Fill,
             keeps_zoom: true,
             opens_full_screen: true,
+            stacks: false,
+            stack_gap: 1.5,
         };
         file.save(&Settings::default());
         file.save(&changed);
@@ -303,8 +314,10 @@ mod tests {
             assert_eq!(Settings::read(&path), Settings::default());
         }
         // From another version, and out of range.
-        std::fs::write(&path, r#"{"thumbnail_size": 1e30, "new": 1}"#).unwrap();
+        let text = r#"{"thumbnail_size": 1e30, "new": 1, "stack_gap": 60}"#;
+        std::fs::write(&path, text).unwrap();
         let settings = Settings::read(&path);
+        assert_eq!(settings.stack_gap, *STACK_GAPS.end());
         assert_eq!(settings.thumbnail_size, *THUMBNAIL_SIZES.end());
         assert_eq!(settings.folders_width, Settings::default().folders_width);
     }
@@ -353,6 +366,8 @@ mod tests {
         );
         assert_eq!(settings.default_zoom, DefaultZoom::Actual);
         assert!(!settings.keeps_zoom && !settings.opens_full_screen);
+        assert!(settings.stacks);
+        assert_eq!(settings.stack_gap, 0.5);
         // A tab of a later version loses only itself.
         std::fs::write(&path, r#"{"tab": "Recent", "favorites": ["/a"]}"#).unwrap();
         let settings = Settings::read(&path);

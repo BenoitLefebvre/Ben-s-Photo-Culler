@@ -1,0 +1,389 @@
+//! Bursts as stacks: which are open, what each closed one shows, and keeping the
+//! best of one.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use culler_core::{CameraKey, PhotoId, Shot, SortKey, Stack, StackId, Stacks};
+use culler_xmp::{Change, Rating};
+
+use super::{CullerApp, Mode, Said};
+use crate::ui::status::plural;
+
+/// Seconds, and billionths of one, if both are known.
+type Time = Option<(i64, u32)>;
+
+#[derive(Default)]
+pub(crate) struct StackState {
+    maker: Stacks,
+    /// What the stacks were made of: the photos that pass the filter, in order,
+    /// and the gap, if there are stacks.
+    photos: Vec<(PhotoId, Time)>,
+    gap: Option<Duration>,
+    piles: Vec<Pile>,
+    /// The pile of each photo that is in a stack.
+    of: HashMap<PhotoId, usize>,
+    /// Whether stacks are open, except for those in `others`.
+    are_open: bool,
+    others: HashSet<StackId>,
+    /// How often stacks were made.
+    count: usize,
+    /// The next time, closed stacks may show another photo.
+    is_renewal_due: bool,
+    /// They have changed since the grid was last drawn, so the user may not have
+    /// seen which photos are in one.
+    is_unseen: bool,
+    /// The very last click was on a number, and the click before that.
+    is_clicked: bool,
+    was_clicked: bool,
+}
+
+/// A stack, or a photo on its own.
+struct Pile {
+    stack: Stack,
+    is_open: bool,
+    /// What it shows while closed. `None` if that is still to be found.
+    front: Option<PhotoId>,
+}
+
+/// What there is to say about a photo in a stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InStack {
+    pub id: StackId,
+    pub is_open: bool,
+    /// How many photos the stack has, and which one this is, from 1.
+    pub count: usize,
+    pub number: usize,
+}
+
+impl StackState {
+    fn pile(&self, id: PhotoId) -> Option<&Pile> {
+        self.of.get(&id).map(|&at| &self.piles[at])
+    }
+
+    pub fn about(&self, id: PhotoId) -> Option<InStack> {
+        let pile = self.pile(id)?;
+        let photos = &pile.stack.photos;
+        Some(InStack {
+            id: pile.stack.id?,
+            is_open: pile.is_open,
+            count: photos.len(),
+            number: photos.iter().position(|&other| other == id)? + 1,
+        })
+    }
+
+    /// How many photos there are, also those that no cell shows.
+    pub fn photo_count(&self) -> usize {
+        self.photos.len()
+    }
+
+    fn stacks(&self) -> impl Iterator<Item = &Pile> {
+        self.piles.iter().filter(|pile| pile.stack.id.is_some())
+    }
+
+    pub fn stack_count(&self) -> usize {
+        self.stacks().count()
+    }
+
+    pub fn has_closed(&self) -> bool {
+        self.stacks().any(|pile| !pile.is_open)
+    }
+
+    fn set_open(&mut self, id: StackId, is_open: bool) {
+        match is_open == self.are_open {
+            true => self.others.remove(&id),
+            false => self.others.insert(id),
+        };
+    }
+
+    /// Takes in new stacks. One stays open if any photo of it was seen in an
+    /// open one, so that nothing the user has laid open goes out of sight.
+    fn replace(&mut self, stacks: Vec<Stack>) {
+        let before = std::mem::take(&mut self.piles);
+        let of = std::mem::take(&mut self.of);
+        let pile = |id: &PhotoId| of.get(id).map(|&at| &before[at]);
+        for stack in stacks {
+            let Some(id) = stack.id else {
+                self.piles.push(Pile {
+                    front: stack.photos.first().copied(),
+                    stack,
+                    is_open: false,
+                });
+                continue;
+            };
+            let mut photos = stack.photos.iter();
+            let is_open = self.are_open != self.others.contains(&id)
+                || photos.any(|id| pile(id).is_some_and(|pile| pile.is_open));
+            self.set_open(id, is_open);
+            let is_front = |id: &&PhotoId| pile(id).is_some_and(|pile| pile.front == Some(**id));
+            let front = stack.photos.iter().find(is_front).copied();
+            let at = self.piles.len();
+            self.of.extend(stack.photos.iter().map(|&id| (id, at)));
+            self.piles.push(Pile {
+                front: front.filter(|_| !is_open),
+                stack,
+                is_open,
+            });
+        }
+    }
+
+    /// To be called with each click, before anything reacts to it.
+    pub fn notice_click(&mut self) {
+        self.was_clicked = std::mem::take(&mut self.is_clicked);
+    }
+
+    /// Whether the click before the one in this frame was on a number. That has
+    /// brought other photos under the pointer, so a double click is not for them.
+    pub fn was_clicked_before(&self) -> bool {
+        self.was_clicked
+    }
+}
+
+impl CullerApp {
+    /// How often stacks were made, which is only when the photos, their times,
+    /// the filter or the gap have changed.
+    pub fn restacks(&self) -> usize {
+        self.stacks.count
+    }
+
+    /// Between two photos of a stack, if there are stacks now.
+    fn gap(&self) -> Option<Duration> {
+        let is_on = self.settings.stacks && self.sort.key == SortKey::Captured;
+        let millis = (self.settings.stack_gap * 1000.0).round() as u64;
+        is_on.then(|| Duration::from_millis(millis))
+    }
+
+    /// What the grid shows of `photos`, which pass the filter and are in order:
+    /// all but those that a closed stack hides.
+    pub(super) fn cells_of(&mut self, photos: Vec<PhotoId>) -> Vec<PhotoId> {
+        self.make_stacks(&photos);
+        let renews = std::mem::take(&mut self.stacks.is_renewal_due);
+        let fronts = self.fronts(renews);
+        for (pile, front) in self.stacks.piles.iter_mut().zip(fronts) {
+            pile.front = front;
+        }
+        if self.stacks.of.is_empty() {
+            return photos;
+        }
+        let mut cells = Vec::new();
+        for pile in &self.stacks.piles {
+            match pile.front {
+                Some(front) => cells.push(front),
+                None => cells.extend(&pile.stack.photos),
+            }
+        }
+        // Stacks of two cameras can overlap: opened, each photo goes where it
+        // was taken.
+        let shown: HashSet<_> = cells.iter().copied().collect();
+        let mut cells = photos;
+        cells.retain(|id| shown.contains(id));
+        let stacks = &self.stacks;
+        self.grid.stand_in(|id| stacks.pile(id)?.front);
+        cells
+    }
+
+    fn make_stacks(&mut self, photos: &[PhotoId]) {
+        let gap = self.gap();
+        let with_time = |&id: &PhotoId| {
+            // Where a held photo stands goes by the time it had.
+            let photo = self.held.get(&id).or_else(|| self.photo(id));
+            (id, photo.and_then(|it| it.captured.zip(it.captured_nanos)))
+        };
+        let photos: Vec<_> = photos.iter().map(with_time).collect();
+        if gap == self.stacks.gap && photos == self.stacks.photos {
+            return;
+        }
+        let stacks = gap.map_or(Vec::new(), |gap| {
+            let camera = |&(id, _): &(PhotoId, Time)| {
+                let known = self.library.known(id);
+                known.map_or(CameraKey::default(), |known| {
+                    CameraKey::new(&known.camera, known.serial_number())
+                })
+            };
+            let cameras: Vec<_> = photos.iter().map(camera).collect();
+            let shots = photos.iter().zip(&cameras).map(|(&(id, time), camera)| {
+                let nanos = |(seconds, nanos): (i64, u32)| {
+                    i128::from(seconds) * 1_000_000_000 + i128::from(nanos)
+                };
+                let time = time.map(nanos);
+                Shot { id, time, camera }
+            });
+            let shots: Vec<_> = shots.collect();
+            self.stacks.maker.group(&shots, gap)
+        });
+        self.stacks.replace(stacks);
+        self.stacks.gap = gap;
+        self.stacks.photos = photos;
+        self.stacks.count += 1;
+        self.stacks.is_unseen = true;
+    }
+
+    /// What each closed stack is to show. While the user is at a photo, none
+    /// changes, whatever is rated meanwhile, unless `renews` says that the focus
+    /// has moved. Then those that are held in place still do not.
+    fn fronts(&self, renews: bool) -> Vec<Option<PhotoId>> {
+        let focused = self.selection.focused();
+        let keeps_all = !renews && focused.is_some();
+        let rating = |id: PhotoId| self.photo(id).and_then(|photo| photo.xmp.rating);
+        let front = |pile: &Pile| {
+            let photos = &pile.stack.photos;
+            if pile.is_open {
+                return None;
+            }
+            if photos.len() == 1 {
+                return pile.front;
+            }
+            if let Some(id) = focused.filter(|id| photos.contains(id)) {
+                return Some(id);
+            }
+            let is_kept = |id: &PhotoId| keeps_all || self.held.contains_key(id);
+            if let Some(id) = pile.front.filter(is_kept) {
+                return Some(id);
+            }
+            // What is selected stays so.
+            let mut selected = photos.clone();
+            selected.retain(|&id| self.selection.contains(id));
+            if selected.is_empty() {
+                return Some(pile.stack.front(rating));
+            }
+            let selected = Stack {
+                id: None,
+                photos: selected,
+            };
+            Some(selected.front(rating))
+        };
+        self.stacks.piles.iter().map(front).collect()
+    }
+
+    /// Lets closed stacks show another photo, because the focus has moved.
+    /// Returns whether any will.
+    pub(super) fn renew_stacks(&mut self) -> bool {
+        let fronts = self.fronts(true);
+        let before = self.stacks.piles.iter().map(|pile| pile.front);
+        self.stacks.is_renewal_due = !before.eq(fronts);
+        self.stacks.is_renewal_due
+    }
+
+    /// Brings the stacks in line with the settings.
+    pub(super) fn update_stacks(&mut self) {
+        if self.gap() != self.stacks.gap {
+            self.arrange();
+        }
+    }
+
+    /// To be called before the window is drawn.
+    pub(super) fn show_stacks(&mut self) {
+        self.stacks.is_unseen = self.mode != Mode::Grid;
+    }
+
+    /// Opens or closes a stack.
+    pub(crate) fn toggle_stack(&mut self, id: StackId) {
+        let mut piles = self.stacks.piles.iter_mut();
+        let Some(pile) = piles.find(|pile| pile.stack.id == Some(id)) else {
+            return;
+        };
+        pile.is_open = !pile.is_open;
+        pile.front = None;
+        let is_open = pile.is_open;
+        self.stacks.set_open(id, is_open);
+        self.stacks.is_unseen = true;
+        self.arrange();
+    }
+
+    /// The same by a click on its number.
+    pub(crate) fn click_stack(&mut self, id: StackId) {
+        self.stacks.is_clicked = true;
+        self.toggle_stack(id);
+    }
+
+    pub(crate) fn open_all_stacks(&mut self, is_open: bool) {
+        self.stacks.are_open = is_open;
+        self.stacks.others.clear();
+        self.stacks.is_unseen = true;
+        for pile in &mut self.stacks.piles {
+            if pile.stack.id.is_some() && pile.is_open != is_open {
+                pile.is_open = is_open;
+                pile.front = None;
+            }
+        }
+        self.arrange();
+    }
+
+    /// The stack of the focused photo. Without one, says why.
+    fn focused_stack(&mut self) -> Option<(PhotoId, InStack)> {
+        let id = self.selection.focused()?;
+        let stack = self.stacks.about(id);
+        if stack.is_none() {
+            let text = if !self.settings.stacks {
+                "Stacks are turned off."
+            } else if self.gap().is_none() {
+                "Stacks need the order by capture time."
+            } else {
+                "This photo is not in a stack."
+            };
+            self.say(Said::Text(text.into()));
+        }
+        Some((id, stack?))
+    }
+
+    pub(super) fn toggle_focused_stack(&mut self) {
+        let Some((_, stack)) = self.focused_stack() else {
+            return;
+        };
+        self.toggle_stack(stack.id);
+        self.grid.reveal_focus();
+        // In the grid, that can be seen.
+        if self.mode == Mode::Loupe {
+            let count = stack.count;
+            self.say(Said::Text(match stack.is_open {
+                false => format!("Stack opened: the arrow keys go through its {count} photos."),
+                true => format!("Stack closed: only this one of its {count} photos is shown."),
+            }));
+        }
+    }
+
+    /// Rejects the photos of the open stack with the focus that are not
+    /// selected.
+    pub(super) fn keep_selected(&mut self) {
+        let Some((id, stack)) = self.focused_stack() else {
+            return;
+        };
+        let refusal = match (stack.is_open, self.mode) {
+            (false, _) => Some("Open the stack first (G). Nothing was rejected."),
+            // There the rest is out of sight.
+            (true, Mode::Loupe) => {
+                Some("Return to the grid to reject the rest of a stack. Nothing was rejected.")
+            }
+            (true, Mode::Grid) if self.stacks.is_unseen => {
+                Some("This stack has just changed. Look at it, then press Shift+X again.")
+            }
+            (true, Mode::Grid) => None,
+        };
+        if let Some(text) = refusal {
+            return self.say(Said::Text(text.into()));
+        }
+        let mut rest = self
+            .stacks
+            .pile(id)
+            .map_or(Vec::new(), |pile| pile.stack.photos.clone());
+        rest.retain(|&id| !self.selection.contains(id));
+        if rest.is_empty() {
+            let text = "The whole stack is selected, so nothing was rejected.";
+            return self.say(Said::Text(text.into()));
+        }
+        // They stay in sight, whatever the filter, until the focus moves.
+        self.hold(&rest);
+        let change = Change {
+            rating: Some(Rating::Rejected),
+            label: None,
+        };
+        self.library.mark(&rest, change);
+        self.refresh();
+        self.grid.reveal_focus();
+        self.say(Said::Text(format!(
+            "Rejected {} of this stack and kept {}. Cmd+Z takes it back.",
+            plural(rest.len(), "photo"),
+            stack.count - rest.len()
+        )));
+    }
+}

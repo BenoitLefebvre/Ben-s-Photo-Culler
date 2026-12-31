@@ -39,15 +39,25 @@ fn summary(app: &CullerApp) -> String {
         return String::new();
     }
     let photos = if app.filter.is_on() {
-        let shown = count(app.selection.visible().len());
+        let shown = count(app.stacks.photo_count());
         format!("{shown} of {}", plural(total, "photo"))
     } else {
         plural(total, "photo")
     };
     let mut parts = vec![photos, format!("{} rated", count(app.summary.rated))];
-    let selected = app.selection.ids().len();
-    if selected > 0 {
-        parts.push(format!("{} selected", count(selected)));
+    let stacks = app.stacks.stack_count();
+    if stacks > 0 {
+        parts.push(plural(stacks, "stack"));
+    }
+    let selected = app.selection.ids();
+    if !selected.is_empty() {
+        let stacks = selected.iter().filter_map(|&id| app.stacks.about(id));
+        let closed = stacks.filter(|stack| !stack.is_open);
+        let text = match closed.map(|stack| stack.count - 1).sum::<usize>() {
+            0 => String::new(),
+            hidden => format!(", not the {} hidden in their stacks", count(hidden)),
+        };
+        parts.push(format!("{} selected{text}", count(selected.len())));
     }
     if done < total {
         parts.push(format!("loading {}", count(total - done)));

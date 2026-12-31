@@ -7,6 +7,7 @@
 mod filter;
 mod folders;
 mod loupe;
+mod stacks;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -34,6 +35,8 @@ use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
 use loupe::LoupeState;
 pub(crate) use loupe::{Around, Message, Said};
+pub(crate) use stacks::InStack;
+use stacks::StackState;
 
 /// How often the grid is sorted again while metadata arrives.
 const SORT_INTERVAL: Duration = Duration::from_millis(300);
@@ -153,6 +156,7 @@ pub struct CullerApp {
     pub(crate) panel: PanelState,
     pub(crate) filter_bar: BarState,
     pub(crate) loupe: LoupeState,
+    pub(crate) stacks: StackState,
     pub(crate) message: Message,
     pub(crate) icons: Icons,
     pub(crate) choose_folder: ChooseFolder,
@@ -233,6 +237,7 @@ impl CullerApp {
             panel: PanelState::default(),
             filter_bar: BarState::default(),
             loupe: LoupeState::default(),
+            stacks: StackState::default(),
             message: Message::default(),
             icons,
             choose_folder: config.choose_folder,
@@ -285,6 +290,7 @@ impl CullerApp {
         self.grid.start_over(false);
         self.textures.clear();
         self.held.clear();
+        self.stacks = StackState::default();
         self.clicked = None;
         self.last_click = None;
         self.first_click = None;
@@ -309,6 +315,8 @@ impl CullerApp {
                 self.rate_by_key(rating);
                 self.show_marks_of(focused);
             }
+            Command::KeepSelected => self.keep_selected(),
+            Command::ToggleStack => self.toggle_focused_stack(),
             Command::ToggleLabel(label) => {
                 let targets = self.targets();
                 let has_label = |photo: &Photo| photo.xmp.label.as_ref() == Some(&label);
@@ -433,6 +441,7 @@ impl CullerApp {
             let last = self.last_click.take();
             // With both halves in one frame, nothing moved in between.
             self.first_click = last.filter(|_| count == 1);
+            self.stacks.notice_click();
         }
     }
 
@@ -489,7 +498,7 @@ impl CullerApp {
         let (selection, clicked) = (&self.selection, self.clicked);
         self.held
             .retain(|&id, _| selection.contains(id) || clicked == Some(id));
-        if self.held.len() != count {
+        if self.renew_stacks() || self.held.len() != count {
             self.arrange();
         }
     }
@@ -673,6 +682,7 @@ impl CullerApp {
     fn arrange(&mut self) {
         let passes = |photo: &Photo| self.passing.contains(&photo.id);
         let shown = visible(self.library.photos(), passes, self.sort, &self.held);
+        let shown = self.cells_of(shown);
         if shown != self.selection.visible() {
             self.selection.set_visible(shown);
             self.grid.list_changed();
@@ -776,6 +786,7 @@ impl eframe::App for CullerApp {
         platform::tag_display_p3(frame);
         self.notice_click(ui.ctx());
         self.settle(ui.ctx());
+        self.update_stacks();
         // A photo that has just taken the place of a deleted one was not
         // highlighted yet when the key was pressed.
         let is_replaced = self.focused_cell() != self.seen_focus;
@@ -792,6 +803,7 @@ impl eframe::App for CullerApp {
         self.note_drag(ui.ctx(), frame);
         self.icons.begin_frame(ui.ctx());
         self.textures.begin_frame(self.grid.image_pixels());
+        self.show_stacks();
         ui::show(ui, self);
         self.textures.end_frame();
         self.seen_focus = self.focused_cell();

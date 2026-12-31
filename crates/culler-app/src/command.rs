@@ -14,6 +14,10 @@ pub enum Command {
     /// 0 clears the rating or the rejection.
     Rate(u8),
     ToggleReject,
+    /// Rejects the photos of an open stack that are not selected.
+    KeepSelected,
+    /// Opens or closes the stack of the focused photo.
+    ToggleStack,
     ToggleLabel(Label),
     /// Opens the focused photo, or returns to the grid.
     ToggleLoupe,
@@ -74,7 +78,9 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
         Key::Num7 => label(Label::Yellow),
         Key::Num8 => label(Label::Green),
         Key::Num9 => label(Label::Blue),
+        Key::X if mods.shift => Command::KeepSelected,
         _ if mods.shift => return None,
+        Key::G => Command::ToggleStack,
         Key::X => Command::ToggleReject,
         Key::Space => Command::ToggleLoupe,
         Key::Enter => Command::OpenFolder,
@@ -172,6 +178,8 @@ mod tests {
         }
         for (key, mods, command) in [
             (Key::X, none, Command::ToggleReject),
+            (Key::X, shift, Command::KeepSelected),
+            (Key::G, none, Command::ToggleStack),
             (Key::Space, none, Command::ToggleLoupe),
             (Key::Z, none, Command::ToggleZoom),
             (Key::F, none, Command::ToggleFullScreen),
@@ -197,7 +205,8 @@ mod tests {
             (Key::Num3, CMD),
             (Key::Num3, Modifiers::ALT),
             (Key::Z, Modifiers::CTRL),
-            (Key::X, Modifiers::SHIFT),
+            (Key::G, Modifiers::SHIFT),
+            (Key::X, CMD | Modifiers::SHIFT),
             (Key::Enter, Modifiers::SHIFT),
             (Key::ArrowUp, CMD | Modifiers::SHIFT),
             (Key::A, CMD | Modifiers::SHIFT),

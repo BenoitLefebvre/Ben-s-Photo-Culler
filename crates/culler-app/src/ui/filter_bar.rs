@@ -248,7 +248,7 @@ fn show_footer(ui: &mut Ui, app: &mut CullerApp, row: Rect) {
     }
     let text = match app.filter.is_on() {
         true => {
-            let shown = app.selection.visible().len();
+            let shown = app.stacks.photo_count();
             format!("Showing {} of {}", count(shown), count(total))
         }
         false => format!("Showing all {}", count(total)),

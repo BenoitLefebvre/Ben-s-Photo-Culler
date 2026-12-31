@@ -19,6 +19,7 @@ use eframe::egui::{
     accesskit::Role, pos2, vec2,
 };
 use egui_kittest::kittest::Queryable;
+use support::exif::Exif;
 use support::*;
 use window::{CMD, Window};
 
@@ -651,6 +652,89 @@ fn folders_and_problems() {
     window.press(Key::ArrowUp);
     window.press(Key::ArrowUp);
     save(&mut window, "47-tiles-and-problems-1x");
+}
+
+/// Pictures of a ball that flies on through each burst.
+fn bursts() -> Fixture {
+    let fixture = Fixture::new();
+    let mut number = 1000;
+    for (burst, count) in [1, 5, 1, 112, 2, 1, 4, 1, 3, 1, 1].into_iter().enumerate() {
+        for shot in 0..count {
+            let (width, height) = if burst == 6 { (400, 600) } else { (600, 400) };
+            let hue = (burst * 53 % 160) as u8;
+            let flown = (shot % 12) as f32 / 12.0;
+            let ball = (width as f32 * (0.15 + flown * 0.7), height as f32 * 0.4);
+            let image = RgbImage::from_fn(width, height, |x, y| {
+                let away = (x as f32 - ball.0).hypot(y as f32 - ball.1);
+                let light = (y * 120 / height) as u8;
+                if away < 38.0 {
+                    Rgb([230, 200, 90])
+                } else if y > height * 2 / 3 {
+                    Rgb([50 + hue / 3, 90, 50 + light / 4])
+                } else {
+                    Rgb([light + hue / 2, 90 + light / 2, 200 - hue / 2])
+                }
+            });
+            let exif = Exif::at(burst as u32 * 20_000 + shot * 120).bytes();
+            let name = format!("20260102_IMG_{number}");
+            number += 1;
+            fixture.write(&format!("{name}.jpg"), jpeg(&image, Some(exif)));
+            let attributes = match (burst, shot) {
+                (0, _) => r#"xmp:Rating="3""#,
+                (1, 2) => r#"xmp:Rating="4" xmp:Label="Green""#,
+                (1, 0) | (6, 3) => r#"xmp:Rating="-1""#,
+                (6, 1) => r#"xmp:Rating="2""#,
+                _ => continue,
+            };
+            fixture.write(&format!("{name}.xmp"), sidecar(attributes));
+        }
+    }
+    fixture
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn stacks() {
+    for (size, scale, name) in [
+        ((900.0, 600.0), 1.0, "60-small-1x"),
+        ((900.0, 600.0), 2.0, "61-small-2x"),
+        ((1440.0, 900.0), 1.0, "62-usual-1x"),
+        ((1440.0, 900.0), 2.0, "63-usual-2x"),
+    ] {
+        let fixture = bursts();
+        let volume = Root {
+            path: fixture.folder.path().to_owned(),
+            name: "Photos".into(),
+        };
+        let volumes = Arc::new(move || vec![volume.clone()]);
+        let mut window = on_volumes(&fixture, size, scale, volumes);
+        if size.0 < 1000.0 {
+            window.app().settings.thumbnail_size = 130.0;
+        }
+        window.until("everything", all_loaded);
+        save(&mut window, &format!("{name}-closed"));
+        window.press(Key::ArrowRight);
+        window.press(Key::ArrowRight);
+        window.press(Key::G);
+        window.press_with(Modifiers::SHIFT, Key::ArrowRight);
+        save(&mut window, &format!("{name}-open"));
+        let label = "Open the stack of 112 at “20260102_IMG_1007.jpg”";
+        window.harness.get_by_label(label).hover();
+        save(&mut window, &format!("{name}-number"));
+        window.press_with(Modifiers::SHIFT, Key::X);
+        window
+            .harness
+            .get_by_label("Close the stack of 5 at “20260102_IMG_1005.jpg”")
+            .hover();
+        save(&mut window, &format!("{name}-rejected"));
+        window.click("Options for stacks");
+        save(&mut window, &format!("{name}-options"));
+        window.press(Key::Escape);
+        window.press_with(CMD, Key::A);
+        save(&mut window, &format!("{name}-all"));
+        window.click("Open all stacks");
+        save(&mut window, &format!("{name}-all-open"));
+    }
 }
 
 #[test]
