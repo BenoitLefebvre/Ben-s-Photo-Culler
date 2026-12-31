@@ -132,6 +132,15 @@ impl CullerApp {
         }
     }
 
+    /// What is done to the selected photos together, unlike a rating, is done to all
+    /// that are compared.
+    pub(super) fn compared_or_targets(&self) -> Vec<PhotoId> {
+        match self.is_comparing() {
+            true => self.compare.panes.iter().map(|pane| pane.id).collect(),
+            false => self.targets(),
+        }
+    }
+
     /// The next and the previous of the compared photos.
     pub(crate) fn compared_beside(&self, id: PhotoId) -> Vec<PhotoId> {
         let ids: Vec<_> = self.compare.panes.iter().map(|pane| pane.id).collect();

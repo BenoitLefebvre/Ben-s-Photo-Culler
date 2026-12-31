@@ -407,7 +407,7 @@ impl CullerApp {
             Command::Search => self.open_search(),
             Command::NextUnreviewed => self.go_to_unreviewed(),
             Command::CopyNames => self.copy_names_by_key(),
-            Command::Rename => self.open_rename(self.targets()),
+            Command::Rename => self.open_rename(self.compared_or_targets()),
             Command::ToggleZoom => self.loupe.toggle = Some(Around::Pointer),
             Command::ToggleLook => {
                 self.look = match self.look {

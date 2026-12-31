@@ -12,10 +12,10 @@ use culler_app::library::{Look, Size};
 use culler_app::zoom::{DefaultZoom, View};
 use culler_core::{PhotoId, Section, Sort, Value};
 use culler_xmp::Label;
-use eframe::egui::accesskit::Toggled;
+use eframe::egui::accesskit::{Role, Toggled};
 use eframe::egui::{
-    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, Rect, TouchPhase,
-    Vec2, vec2,
+    Event, Id, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, Rect,
+    TouchPhase, Vec2, vec2,
 };
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
@@ -921,6 +921,136 @@ fn a_name_without_room_is_whole_under_the_pointer() {
     assert_eq!(count(&window), before + 1);
 }
 
+// Other windows over it
+
+const RENAMES: &str = " becomes ";
+
+fn top_window(window: &Window) -> Option<&'static str> {
+    let top = window
+        .harness
+        .ctx
+        .memory(|memory| memory.top_modal_layer())?;
+    let names = ["shortcuts", "rename", "clocks"];
+    names.into_iter().find(|name| top.id == Id::unique(name))
+}
+
+/// Everything that would do something to the photos compared, in each of the next
+/// frames, also where one window gives way to another.
+#[track_caller]
+fn check_nothing_gets_through(window: &mut Window, top: &str) {
+    let before = (compared(window), views(window), focused(window));
+    let at = place(window, "b").center();
+    window.harness.hover_at(at);
+    for frame in 0..5 {
+        window.harness.event(Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0.0, 1.0),
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Wheel,
+            modifiers: NONE,
+        });
+        let keys = [Key::Num3, Key::X, Key::Num6, Key::ArrowLeft, Key::Z];
+        at_once(window, &keys);
+        at_once(window, &[Key::F, Key::C, Key::N, Key::G]);
+        // A window is measured in its first frame.
+        assert!(
+            frame == 0 || top_window(window) == Some(top),
+            "{top} {frame}"
+        );
+    }
+    assert_eq!(window.app().mode, Mode::Compare, "{top}");
+    assert!(!window.app().is_full_screen(), "{top}");
+    let after = (compared(window), views(window), focused(window));
+    assert_eq!(after, before, "{top}");
+    let photos = window.app().library.photos().iter();
+    let mut marks = photos.map(|photo| (photo.xmp.rating, photo.xmp.label.clone()));
+    assert!(marks.all(|mark| mark == (None, None)), "{top}");
+}
+
+#[test]
+fn no_key_gets_through_the_sheet() {
+    let fixture = five();
+    let mut window = comparing(&fixture, 5, &["b", "c", "d"]);
+    window.harness.event(Event::Text("?".into()));
+    window.harness.step();
+    check_nothing_gets_through(&mut window, "shortcuts");
+    window.press(Key::Escape);
+    assert_eq!(top_window(&window), None);
+    assert_eq!(window.app().mode, Mode::Compare);
+
+    // While one is alone on the screen, it is over that one.
+    window.press(Key::F);
+    window.harness.event(Event::Text("?".into()));
+    window.harness.run();
+    assert_eq!(top_window(&window), Some("shortcuts"));
+    for key in [Key::Num3, Key::X, Key::ArrowLeft, Key::F, Key::C, Key::N] {
+        window.press(key);
+    }
+    assert_eq!(top_window(&window), Some("shortcuts"));
+    window.press(Key::Escape);
+    assert_eq!(top_window(&window), None);
+    assert!(window.app().is_full_screen());
+    assert_eq!(focused(&mut window), "d");
+    assert_eq!(rated(&mut window), []);
+    window.press(Key::Escape);
+    assert_eq!(compared(&mut window), ["b", "c", "d"]);
+}
+
+#[test]
+fn all_that_are_compared_are_renamed_together() {
+    // Only photos of two cameras lead to the clocks.
+    let fixture = five();
+    for (name, model) in [("b", "Camera 7"), ("c", "Camera 8"), ("d", "Camera 7")] {
+        let exif = support::exif::Exif::at(0).model(model);
+        let image = RgbImage::from_pixel(60, 40, Rgb(RED));
+        fixture.write(&format!("{name}.jpg"), jpeg(&image, Some(exif.bytes())));
+    }
+    let mut window = comparing(&fixture, 5, &["b", "c", "d"]);
+    window.press(Key::ArrowLeft);
+    for is_alone in [false, true] {
+        if is_alone {
+            window.press(Key::F);
+        }
+        window.press_with(CMD | Modifiers::SHIFT, Key::R);
+        window.until("the names", |app| app.has_names());
+        window.harness.run_ok();
+        let rows = window.harness.query_all_by_label_contains(RENAMES);
+        assert_eq!(rows.count(), 3, "{is_alone}");
+        // The first Escape ends the typing. Then keys could be for the photos.
+        window.press(Key::Escape);
+        check_nothing_gets_through(&mut window, "rename");
+        window.click("Camera clocks…");
+        check_nothing_gets_through(&mut window, "clocks");
+        window.press(Key::Escape);
+        check_nothing_gets_through(&mut window, "rename");
+        window.press(Key::Escape);
+        assert_eq!(top_window(&window), None);
+        assert_eq!(window.app().mode, Mode::Compare);
+        assert_eq!(compared(&mut window), ["b", "c", "d"]);
+        assert_eq!(marked(&window), ["c"]);
+    }
+    window.press(Key::Num2);
+    assert_eq!(rated(&mut window), [("c".into(), STARS(2))]);
+}
+
+#[test]
+fn no_key_gets_through_the_clocks() {
+    let fixture = five();
+    let mut window = comparing(&fixture, 5, &["b", "c", "d"]);
+    // The one below is for the zoom.
+    let boxes = window.harness.get_all_by_role(Role::ComboBox);
+    let places = boxes.map(|node| node.rect().center());
+    let order = places.min_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    click_at(&mut window, order);
+    window.harness.run();
+    window.harness.get_by_label("Camera clocks…").click();
+    window.harness.run_steps(2);
+    check_nothing_gets_through(&mut window, "clocks");
+    window.press(Key::Escape);
+    assert_eq!(top_window(&window), None);
+    assert_eq!(compared(&mut window), ["b", "c", "d"]);
+}
+
 // What is drawn
 
 #[test]
@@ -1038,6 +1168,42 @@ fn scene((width, height): (u32, u32), number: u32) -> Vec<u8> {
 
 /// `CULLER_FRAMES=<new folder> cargo test -p culler-app --test compare frames --
 /// --ignored`. With photos in `CULLER_SAMPLES`, these are shown too.
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn frames_of_the_lines_with_little_room() {
+    let folder = folder_from("CULLER_FRAMES");
+    fs::create_dir_all(&folder).unwrap();
+    let names = ["IMG_2101", "IMG_2102", "20260101_120000_IMG_2103", "x"];
+    for scale in [1.0, 2.0] {
+        let fixture = Fixture::new();
+        for (number, name) in (0..).zip(names) {
+            fixture.write(&format!("{name}.jpg"), scene(WIDE, number));
+        }
+        let mut window = Window::new(fixture.window_config(), vec2(900.0, 600.0), scale);
+        window.app().open(fixture.folder.path().to_owned());
+        window.until("the photos", |app| {
+            app.library.progress() == (4, 4) && app.selection.visible().len() == 4
+        });
+        window.press_with(CMD, Key::A);
+        for key in [Key::Num5, Key::Num6, Key::C] {
+            window.press(key);
+        }
+        settled(&mut window);
+        window.press(Key::O);
+        settled(&mut window);
+        window.harness.run_steps(8);
+        let image = window.harness.render().unwrap();
+        image
+            .save(folder.join(format!("lines-{scale}x.png")))
+            .unwrap();
+        window.press(Key::Z);
+        window.harness.run_steps(8);
+        let image = window.harness.render().unwrap();
+        let file = format!("lines-zoomed-{scale}x.png");
+        image.save(folder.join(file)).unwrap();
+    }
+}
+
 #[test]
 #[ignore = "writes images to CULLER_FRAMES"]
 fn frames() {
