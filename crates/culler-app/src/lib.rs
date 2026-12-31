@@ -7,6 +7,7 @@ pub mod bench;
 mod cache;
 pub mod command;
 mod day;
+mod files;
 pub mod icons;
 mod jobs;
 pub mod library;

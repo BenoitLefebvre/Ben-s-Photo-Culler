@@ -17,6 +17,7 @@ culler-xmp = { path = "../culler-xmp" }
 eframe.workspace = true
 image = { workspace = true, features = ["jpeg"] }
 notify.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
