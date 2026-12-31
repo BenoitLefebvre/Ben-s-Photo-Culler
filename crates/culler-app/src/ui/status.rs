@@ -9,7 +9,8 @@ use eframe::egui::{
 
 use super::marks;
 use crate::app::CullerApp;
-use crate::quit::Quit;
+use crate::library::FileProgress;
+use crate::quit::{Left, Quit};
 use crate::settings::THUMBNAIL_SIZES;
 use crate::theme;
 use crate::tree::PRIVACY_HINT;
@@ -267,7 +268,7 @@ pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {
         return;
     }
     let pending = app.library.pending_saves();
-    let failed = app.library.errors().len();
+    let files = app.library.file_progress();
     let frame = Frame::popup(ui.style()).inner_margin(18);
     let modal = Modal::new(Id::unique("quit")).frame(frame);
     modal.show(ui.ctx(), |ui| {
@@ -278,6 +279,26 @@ pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {
             ui.add_space(8.0);
         };
         match app.quit {
+            Quit::AskFiles { .. } | Quit::Files { .. } => {
+                text(
+                    "Files are still being moved",
+                    &files.as_ref().map(files_left).unwrap_or_default(),
+                );
+                let is_asked = matches!(app.quit, Quit::AskFiles { .. });
+                let is_stopping = files.is_some_and(|files| files.is_stopping);
+                ui.horizontal(|ui| {
+                    if !is_stopping && ui.button("Stop after this photo").clicked() {
+                        app.library.stop_files();
+                        app.quit.wait_for_files();
+                    }
+                    if is_asked && ui.button("Wait").clicked() {
+                        app.quit.wait_for_files();
+                    }
+                    if ui.button("Do not quit").clicked() {
+                        app.quit = Quit::No;
+                    }
+                });
+            }
             Quit::Saving { .. } => {
                 let left = plural(pending, "photo");
                 text(
@@ -299,10 +320,22 @@ pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {
                 );
                 ui.horizontal(|ui| {
                     if ui.button("Keep waiting").clicked() {
-                        app.quit.request(pending, failed, Instant::now());
+                        let left = Left {
+                            is_moving_files: false,
+                            pending,
+                            errors: app.library.errors().len(),
+                        };
+                        app.quit.request(left, Instant::now());
                     }
                     quit_buttons(ui, app);
                 });
+            }
+            Quit::AskFailed if app.library.unsaved().is_empty() => {
+                text(
+                    "Some files could not be moved",
+                    "They are listed at the bottom of the window.",
+                );
+                ui.horizontal(|ui| quit_buttons(ui, app));
             }
             Quit::AskFailed => {
                 text(
@@ -314,6 +347,28 @@ pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {
             Quit::No | Quit::Now => {}
         }
     });
+}
+
+fn files_left(files: &FileProgress) -> String {
+    let (done, all) = files.photos;
+    let end = match (files.is_stopping, files.can_stop) {
+        (false, true) => "The app closes when this is done.",
+        (true, true) => "It stops after this photo, and the app closes.",
+        (false, false) => {
+            "These photos take over each other's names, so this can only stop after the last of \
+             them. Then the app closes."
+        }
+        (true, false) => {
+            "These photos take over each other's names, so it stops after the last of them, and \
+             the app closes."
+        }
+    };
+    format!(
+        "{}: {} of {} done. {end}",
+        files.text,
+        count(done),
+        count(all)
+    )
 }
 
 fn quit_buttons(ui: &mut Ui, app: &mut CullerApp) {

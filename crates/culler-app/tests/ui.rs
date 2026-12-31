@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use culler_app::app::{Mode, missing_decoder};
+use culler_app::files::{How, Order};
 use culler_app::library::Look;
 use culler_app::quit::Quit;
+use culler_core::files::OnClash;
 use culler_core::{Section, SortKey, Value};
 use eframe::App as _;
 use eframe::egui::accesskit::Role;
@@ -18,6 +20,7 @@ use eframe::egui::{
     TextureId, TouchPhase, Vec2, pos2, vec2,
 };
 use egui_kittest::kittest::{NodeT, Queryable};
+use std::cell::RefCell;
 use support::*;
 use window::{CMD, Window};
 
@@ -1019,4 +1022,77 @@ fn a_long_line_is_shown_whole_under_the_pointer() {
     std::thread::sleep(Duration::from_millis(10));
     harness.run();
     assert_eq!(harness.query_all_by_label(&line).count(), 2);
+}
+
+const MOVING: &str = "Files are still being moved.";
+
+#[test]
+fn a_folder_that_waits_for_moved_photos_is_not_called_empty() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let mut window = fixture.loaded_window(1);
+    let mover = window.app().library.freeze(&[fixture.path("a.jpg")]);
+    let (begun, has_begun) = std::sync::mpsc::channel();
+    let (end, may_end) = std::sync::mpsc::channel::<()>();
+    let photos = std::thread::spawn(move || {
+        let _ = mover.run(|_| {
+            begun.send(()).unwrap();
+            let _ = may_end.recv();
+        });
+    });
+    has_begun.recv().unwrap();
+    let folder = fixture.folder.path().to_owned();
+    window.app().open(folder);
+    for _ in 0..5 {
+        window.harness.step();
+        assert!(window.app().library.waits_for_files());
+        window.harness.get_by_label(MOVING);
+    }
+    end.send(()).unwrap();
+    photos.join().unwrap();
+    window.until("the photo", |app| app.library.photos().len() == 1);
+    assert!(window.harness.query_by_label(MOVING).is_none());
+}
+
+#[test]
+fn undo_of_a_move_in_another_folder_asks_first() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let (other, third) = (tempfile::tempdir().unwrap(), Fixture::with(&["c.jpg"]));
+    let mut config = fixture.window_config();
+    config.library.journal = Some(fixture.config.path().join("file-work.jsonl"));
+    let mut window = fixture.window_with(config);
+    window.until("the photo", |app| app.library.photos().len() == 1);
+    let library = &mut window.app().library;
+    let id = library.photos()[0].id;
+    let order = Order::Transfer {
+        to: other.path().to_owned(),
+        how: How::Move,
+    };
+    library.prepare_files(&[id], order, OnClash::Skip).unwrap();
+    let plan = RefCell::new(None);
+    window.until("the plan", |app| {
+        *plan.borrow_mut() = app.library.take_prepared();
+        plan.borrow().is_some()
+    });
+    let plan = plan.into_inner().unwrap().plan;
+    window.app().library.run_files(plan);
+    window.until("the move", |app| app.library.file_progress().is_none());
+    window.app().open(third.folder.path().to_owned());
+    window.until("the other photo", |app| app.library.photos().len() == 1);
+
+    window.press_with(CMD, Key::Z);
+    assert!(other.path().join("a.jpg").exists());
+    let notice = window.app().library.notice().unwrap().to_owned();
+    let to = other.path().file_name().unwrap().to_str().unwrap();
+    assert!(
+        notice.contains(to) && notice.contains("Moving 1 photo"),
+        "{notice}"
+    );
+    // Once it is dismissed, the question comes again.
+    window.app().library.dismiss_notice();
+    window.press_with(CMD, Key::Z);
+    assert_eq!(window.app().library.notice(), Some(&*notice));
+    assert!(window.app().library.file_progress().is_none());
+    window.press_with(CMD, Key::Z);
+    window.until("the undo", |app| app.library.file_progress().is_none());
+    assert!(fixture.path("a.jpg").exists());
 }
