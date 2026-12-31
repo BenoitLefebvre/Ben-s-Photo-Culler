@@ -3,22 +3,55 @@
 
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::sync::Arc;
 
 use culler_core::{FileKind, kind_of};
 use culler_develop::{
-    Geometry, WhitePoint, apply_geometry, develop_preview, match_tones, output_size,
+    Geometry, Params, WhitePoint, apply_geometry, develop_preview, develop_raw, match_tones,
+    output_size, sensor_edge, sensor_part, uses_lens_profile,
 };
-use culler_image::{Decoded, DecoderPool, ImageError, Metadata, Want};
+use culler_image::{Decoded, DecoderPool, Frame, ImageError, Metadata, PixelBuf, Sensor, Want};
 use culler_xmp::XmpData;
 
 use super::{Finished, Job, Look, Made, Outbox, Place, Problem, Queue, Recipe, Size, Source, Task};
 use crate::cache::{self, Cache};
 
+/// Reads photo files. See [`DecoderPool`], which tests replace.
+pub(crate) trait Decoder: Send + Sync {
+    fn metadata(&self, path: &Path) -> Result<Metadata, ImageError>;
+    fn image(&self, path: &Path, want: Want) -> Result<Decoded, ImageError>;
+    fn modest_image(&self, path: &Path, want: Want) -> Result<Option<Decoded>, ImageError>;
+    fn sensor(&self, path: &Path, min_edge: u32) -> Result<Sensor, ImageError>;
+    fn sensor_part(&self, path: &Path, part: Frame) -> Result<Sensor, ImageError>;
+}
+
+impl Decoder for DecoderPool {
+    fn metadata(&self, path: &Path) -> Result<Metadata, ImageError> {
+        self.metadata(path)
+    }
+
+    fn image(&self, path: &Path, want: Want) -> Result<Decoded, ImageError> {
+        self.image(path, want)
+    }
+
+    fn modest_image(&self, path: &Path, want: Want) -> Result<Option<Decoded>, ImageError> {
+        self.modest_image(path, want)
+    }
+
+    fn sensor(&self, path: &Path, min_edge: u32) -> Result<Sensor, ImageError> {
+        self.sensor(path, min_edge)
+    }
+
+    fn sensor_part(&self, path: &Path, part: Frame) -> Result<Sensor, ImageError> {
+        self.sensor_part(path, part)
+    }
+}
+
 /// What the workers share.
 pub(crate) struct Tools {
     pub queue: Queue,
-    pub decoder: DecoderPool,
+    pub decoder: Box<dyn Decoder>,
     pub cache: Cache,
     pub outbox: Arc<Outbox>,
 }
@@ -38,10 +71,15 @@ pub(crate) fn work(tools: &Tools) {
                     tools.queue.put_back(job, place);
                     continue;
                 };
+                let image = match image {
+                    // Whatever is wrong, the photo is still shown as `Edited`.
+                    Err(Problem::Photo(_)) if look == Look::Developed => Ok(Made::NotDevelopable),
+                    image => image,
+                };
                 let is_wanted = tools.queue.is_wanted(&job);
                 Finished::Image {
                     result: image.map(|made| match made {
-                        Made::Pixels(_) if !is_wanted => Made::Unseen,
+                        Made::Pixels { .. } if !is_wanted => Made::Unseen,
                         made => made,
                     }),
                     job,
@@ -82,19 +120,33 @@ impl Tools {
         used_decoder: &mut bool,
     ) -> Result<Option<Made>, Problem> {
         let source = &job.source;
-        let key = (size != Size::Full).then(|| cache::key(source, &job.recipe, size, look));
-        if let Some(key) = &key {
+        let key_of = |look| cache::key(source, &job.recipe, size, look);
+        let key = (size != Size::Full).then(|| key_of(look));
+        if let Some(key) = key {
+            let mut found = vec![(key, look)];
+            if look == Look::Edited {
+                // Better, and what is shown in the end.
+                found.insert(0, (key_of(Look::Developed), Look::Developed));
+            }
             // Somebody who starts to wait after this asks again.
             if !self.queue.is_waited_for(job) {
-                if self.cache.touch(key) {
+                if found.iter().any(|(key, _)| self.cache.touch(key)) {
                     return Ok(Some(Made::Unseen));
                 }
                 if self.cache.is_full(&source.root) {
                     return Ok(Some(Made::Skipped));
                 }
-            } else if let Some(image) = self.cache.load(key) {
-                return Ok(Some(Made::Pixels(Arc::new(image))));
+            } else {
+                for (key, look) in found {
+                    if let Some(image) = self.cache.load(&key) {
+                        let image = Arc::new(image);
+                        return Ok(Some(Made::Pixels { image, look }));
+                    }
+                }
             }
+        }
+        if look == Look::Developed {
+            return self.develop(job, size, used_decoder).map(Some);
         }
         let decoded = self.decode(job, size, place);
         let Some(mut decoded) = decoded.map_err(|error| problem(source, &error))? else {
@@ -122,7 +174,79 @@ impl Tools {
             let is_wanted = self.queue.is_waited_for(job);
             self.cache.store(key, &image, source, is_wanted);
         }
-        Ok(Some(Made::Pixels(Arc::new(image))))
+        let image = Arc::new(image);
+        Ok(Some(Made::Pixels { image, look }))
+    }
+
+    /// Develops the photo from its RAW.
+    fn develop(&self, job: &Job, size: Size, used_decoder: &mut bool) -> Result<Made, Problem> {
+        let (source, recipe) = (&job.source, &*job.recipe);
+        let Some(edge) = size.max_edge() else {
+            // Not offered yet: it would take far more memory than is planned for.
+            return Ok(Made::NotDevelopable);
+        };
+        // Also if it fails: that this cannot be developed is a result as well,
+        // which is worth nothing if the file was not the photo.
+        *used_decoder = true;
+        let sensor = self.read_sensor(job, edge);
+        let sensor = sensor.map_err(|error| problem(source, &error))?;
+        // Reading takes a second or so, in which the user may have gone on.
+        if !job.fill && !self.queue.is_waited_for(job) {
+            return Ok(Made::Skipped);
+        }
+        let edits = recipe.develop.as_ref();
+        // Not those of the recipe: without any other edit, it has none, but the
+        // sharpening of the sidecar counts here.
+        let params = edits.map(Params::from_develop).unwrap_or_default();
+        let geometry = geometry(recipe, sensor.orientation);
+        let with_lens = edits.is_some_and(uses_lens_profile);
+        let image = develop_raw(&sensor, &geometry, &params, Some(edge), with_lens);
+        drop(sensor);
+        let Some(image) = image else {
+            return Ok(Made::NotDevelopable);
+        };
+        if is_current(source) {
+            self.keep_developed(job, size, &image);
+        }
+        Ok(Made::Pixels {
+            image: Arc::new(image),
+            look: Look::Developed,
+        })
+    }
+
+    /// Stores a developed image, and the thumbnail that comes with a large one.
+    fn keep_developed(&self, job: &Job, size: Size, image: &PixelBuf) {
+        let key = |size| cache::key(&job.source, &job.recipe, size, Look::Developed);
+        let is_wanted = self.queue.is_waited_for(job);
+        self.cache.store(key(size), image, &job.source, is_wanted);
+        let grid = key(Size::Grid);
+        if size == Size::Large && !self.cache.touch(&grid) {
+            let as_it_is = Geometry {
+                orientation: 1,
+                crop: None,
+            };
+            let small = apply_geometry(image, &as_it_is, Size::Grid.max_edge());
+            self.cache.store(grid, &small, &job.source, false);
+        }
+    }
+
+    /// Reads as much of the sensor data as an image of this `edge` needs. Every
+    /// pixel of a small crop, else the whole photo, reduced.
+    fn read_sensor(&self, job: &Job, edge: u32) -> Result<Sensor, ImageError> {
+        let path = &job.source.path;
+        let full_size = match job.dimensions {
+            Some(size) => size,
+            None => self.decoder.metadata(path)?.dimensions,
+        };
+        // The orientation does not matter for this.
+        let geometry = geometry(&job.recipe, 1);
+        match sensor_part(full_size, &geometry, edge) {
+            Some(part) => self.decoder.sensor_part(path, part),
+            None => {
+                let edge = sensor_edge(full_size, &geometry, edge);
+                self.decoder.sensor(path, edge)
+            }
+        }
     }
 
     /// A photo developed from the RAW is darker and paler than the camera's own
@@ -148,7 +272,7 @@ impl Tools {
         let path = &job.source.path;
         let decode = |want| match place {
             Place::Now | Place::Ahead => self.decoder.modest_image(path, want),
-            Place::LargeNow | Place::LargeAhead => self.decoder.image(path, want).map(Some),
+            _ => self.decoder.image(path, want).map(Some),
         };
         let Some(edge) = size.max_edge() else {
             return decode(Want::Full);
@@ -216,10 +340,461 @@ fn problem(source: &Source, error: &ImageError) -> Problem {
 
 #[cfg(test)]
 mod tests {
-    use culler_image::PixelBuf;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    use crossbeam_channel::{Receiver, unbounded};
+    use culler_core::PhotoId;
+    use culler_image::{PixelBuf, SensorBuf};
     use culler_xmp::{Crop, Develop};
+    use tempfile::NamedTempFile;
 
     use super::*;
+
+    /// Of the photo that `StandIn` reads.
+    const SIZE: (u32, u32) = (1200, 800);
+
+    #[derive(Debug, PartialEq)]
+    enum Asked {
+        Metadata,
+        Preview,
+        Sensor(u32),
+        Part(Frame),
+    }
+
+    type Failure = Box<dyn Fn() -> ImageError + Send + Sync>;
+
+    /// Gives a photo with a bright right half instead of reading files.
+    struct StandIn {
+        asked: Mutex<Vec<Asked>>,
+        model: &'static str,
+        failure: Option<Failure>,
+        /// Called while sensor data is read.
+        reading: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl Default for StandIn {
+        fn default() -> Self {
+            Self {
+                asked: Mutex::default(),
+                model: "EOS R5 Mark II",
+                failure: None,
+                reading: Box::new(|| {}),
+            }
+        }
+    }
+
+    impl StandIn {
+        fn note(&self, asked: Asked) {
+            self.asked.lock().unwrap().push(asked);
+        }
+
+        fn read(&self, part: Frame, reduced: u32) -> Result<Sensor, ImageError> {
+            (self.reading)();
+            if let Some(failure) = &self.failure {
+                return Err(failure());
+            }
+            let (width, height) = (part.width / reduced, part.height / reduced);
+            let rgb = (0..width * height).flat_map(|i| {
+                let x = part.left + i % width * reduced;
+                let level = if x < SIZE.0 / 2 { 1000 } else { 9000 };
+                [2000 + level / 2, 2000 + level, 2000 + level / 2]
+            });
+            Ok(Sensor {
+                pixels: SensorBuf {
+                    width,
+                    height,
+                    rgb: rgb.collect(),
+                },
+                origin: (part.left, part.top),
+                reduced,
+                full_size: SIZE,
+                orientation: 1,
+                multipliers: [1.89, 1.0, 1.535],
+                cam_xyz: [
+                    [0.9396, -0.2598, -0.1207],
+                    [-0.4408, 1.2296, 0.2369],
+                    [-0.0505, 0.1575, 0.6077],
+                ],
+                as_shot: Some((5355.0, 4.8)),
+                model: self.model.into(),
+                lens: String::new(),
+            })
+        }
+    }
+
+    const WHOLE: Frame = Frame {
+        left: 0,
+        top: 0,
+        width: SIZE.0,
+        height: SIZE.1,
+    };
+
+    impl Decoder for Arc<StandIn> {
+        fn metadata(&self, _: &Path) -> Result<Metadata, ImageError> {
+            self.note(Asked::Metadata);
+            Ok(Metadata {
+                dimensions: SIZE,
+                ..Metadata::default()
+            })
+        }
+
+        fn image(&self, _: &Path, _: Want) -> Result<Decoded, ImageError> {
+            self.note(Asked::Preview);
+            Ok(Decoded {
+                pixels: PixelBuf {
+                    width: 60,
+                    height: 40,
+                    rgb: vec![0; 60 * 40 * 3],
+                },
+                full_size: SIZE,
+                orientation: 1,
+                as_shot_kelvin: None,
+                as_shot_tint: None,
+                from_preview: true,
+            })
+        }
+
+        fn modest_image(&self, path: &Path, want: Want) -> Result<Option<Decoded>, ImageError> {
+            self.image(path, want).map(Some)
+        }
+
+        fn sensor(&self, _: &Path, min_edge: u32) -> Result<Sensor, ImageError> {
+            self.note(Asked::Sensor(min_edge));
+            self.read(WHOLE, 2)
+        }
+
+        fn sensor_part(&self, _: &Path, part: Frame) -> Result<Sensor, ImageError> {
+            self.note(Asked::Part(part));
+            self.read(part, 1)
+        }
+    }
+
+    /// Workers with a stand-in for the decoder, and one photo.
+    struct Bench {
+        tools: Arc<Tools>,
+        decoder: Arc<StandIn>,
+        finished: Receiver<Finished>,
+        file: NamedTempFile,
+    }
+
+    impl Bench {
+        fn new(decoder: StandIn) -> Self {
+            let decoder = Arc::new(decoder);
+            let (sender, finished) = unbounded();
+            let tools = Arc::new(Tools {
+                queue: Queue::new(8),
+                decoder: Box::new(Arc::clone(&decoder)),
+                cache: Cache::new(1 << 30),
+                outbox: Arc::new(Outbox::new(sender, Arc::new(|| {}))),
+            });
+            for _ in 0..8 {
+                let tools = Arc::clone(&tools);
+                thread::spawn(move || work(&tools));
+            }
+            let file = NamedTempFile::with_suffix(".cr3").unwrap();
+            Self {
+                tools,
+                decoder,
+                finished,
+                file,
+            }
+        }
+
+        fn job(&self, photo: u32, size: Size, look: Look, develop: &Develop) -> Job {
+            let about = self.file.as_file().metadata().unwrap();
+            Job {
+                photo: PhotoId(photo),
+                task: Task::Image(size, look),
+                revision: 1,
+                fill: false,
+                source: Arc::new(Source {
+                    path: self.file.path().to_owned(),
+                    root: self.file.path().parent().unwrap().into(),
+                    is_recursive: false,
+                    size: about.len(),
+                    modified: about.modified().unwrap(),
+                }),
+                recipe: Arc::new(Recipe::new(None, Some(develop.clone()))),
+                dimensions: Some(SIZE),
+            }
+        }
+
+        fn result(&self) -> Result<Made, Problem> {
+            let finished = self.finished.recv_timeout(Duration::from_secs(60));
+            let Ok(Finished::Image { job, result, .. }) = finished else {
+                panic!("no image");
+            };
+            self.tools.queue.received(&job);
+            result
+        }
+
+        fn run(&self, job: Job) -> Result<Made, Problem> {
+            self.tools.queue.put(job, true);
+            self.result()
+        }
+
+        fn make(&self, size: Size, look: Look, develop: &Develop) -> Result<Made, Problem> {
+            self.run(self.job(1, size, look, develop))
+        }
+
+        fn pixels(&self, size: Size, look: Look, develop: &Develop) -> (Arc<PixelBuf>, Look) {
+            match self.make(size, look, develop) {
+                Ok(Made::Pixels { image, look }) => (image, look),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// What the decoder was asked since the last time.
+        fn asked(&self) -> Vec<Asked> {
+            std::mem::take(&mut self.decoder.asked.lock().unwrap())
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            self.tools.queue.close();
+        }
+    }
+
+    fn edits(fields: &[(&str, &str)]) -> Develop {
+        let fields = fields.iter().map(|&(k, v)| (k.to_owned(), v.to_owned()));
+        Develop {
+            fields: fields.collect(),
+            ..Develop::default()
+        }
+    }
+
+    fn bright() -> Develop {
+        edits(&[("Exposure2012", "+1.00")])
+    }
+
+    /// The mean difference of two images.
+    fn difference(a: &PixelBuf, b: &PixelBuf) -> f64 {
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        let off = a.rgb.iter().zip(&b.rgb);
+        off.map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / a.rgb.len() as f64
+    }
+
+    #[test]
+    fn a_developed_image_takes_the_place_of_the_quick_one() {
+        let bench = Bench::new(StandIn::default());
+        let (quick, look) = bench.pixels(Size::Grid, Look::Edited, &bright());
+        assert_eq!((quick.width, look), (60, Look::Edited));
+        let (developed, look) = bench.pixels(Size::Grid, Look::Developed, &bright());
+        assert_eq!((developed.width, look), (512, Look::Developed));
+        assert_eq!(bench.asked(), [Asked::Preview, Asked::Sensor(512)]);
+
+        let (found, look) = bench.pixels(Size::Grid, Look::Edited, &bright());
+        assert_eq!(look, Look::Developed);
+        assert!(difference(&found, &developed) < 2.0);
+        assert_eq!(bench.asked(), []);
+        // Not for the camera's picture, nor for other edits.
+        let (_, look) = bench.pixels(Size::Grid, Look::Original, &bright());
+        assert_eq!(look, Look::Original);
+        let darker = edits(&[("Exposure2012", "-1.00")]);
+        let (_, look) = bench.pixels(Size::Grid, Look::Edited, &darker);
+        assert_eq!(look, Look::Edited);
+    }
+
+    #[test]
+    fn a_large_developed_image_brings_its_thumbnail() {
+        let bench = Bench::new(StandIn::default());
+        let (large, _) = bench.pixels(Size::Large, Look::Developed, &bright());
+        assert_eq!((large.width, large.height), SIZE);
+        assert_eq!(bench.asked(), [Asked::Part(WHOLE)]);
+        let (grid, _) = bench.pixels(Size::Grid, Look::Developed, &bright());
+        assert_eq!((grid.width, grid.height), (512, 341));
+        assert_eq!(bench.asked(), []);
+        let own = Bench::new(StandIn::default());
+        let (own, _) = own.pixels(Size::Grid, Look::Developed, &bright());
+        assert!(difference(&grid, &own) < 3.0);
+
+        // One that is there already stays.
+        let bench = Bench::new(StandIn::default());
+        let job = bench.job(1, Size::Grid, Look::Developed, &bright());
+        let key = cache::key(&job.source, &job.recipe, Size::Grid, Look::Developed);
+        let there = PixelBuf {
+            width: 9,
+            height: 6,
+            rgb: vec![0; 9 * 6 * 3],
+        };
+        bench.tools.cache.store(key, &there, &job.source, true);
+        bench.pixels(Size::Large, Look::Developed, &bright());
+        let (grid, _) = bench.pixels(Size::Grid, Look::Developed, &bright());
+        assert_eq!(grid.width, 9);
+    }
+
+    #[test]
+    fn what_cannot_be_developed_is_no_problem_of_the_photo() {
+        let failing = |failure: Failure| StandIn {
+            failure: Some(failure),
+            ..StandIn::default()
+        };
+        let make = |decoder| Bench::new(decoder).make(Size::Grid, Look::Developed, &bright());
+        let unsupported = || ImageError::Unsupported("no mosaic".into());
+        let corrupt = || ImageError::Corrupt("cut short".into());
+        assert_eq!(
+            make(failing(Box::new(unsupported))),
+            Ok(Made::NotDevelopable)
+        );
+        assert_eq!(make(failing(Box::new(corrupt))), Ok(Made::NotDevelopable));
+        let unknown = StandIn {
+            model: "EOS 5D",
+            ..StandIn::default()
+        };
+        assert_eq!(make(unknown), Ok(Made::NotDevelopable));
+        let panicking = StandIn {
+            reading: Box::new(|| panic!("a mistake")),
+            ..StandIn::default()
+        };
+        assert_eq!(make(panicking), Ok(Made::NotDevelopable));
+
+        let busy = || ImageError::Io(std::io::ErrorKind::TimedOut.into());
+        let crashed = || ImageError::Crashed("it stopped".into());
+        for failure in [Box::new(busy) as Failure, Box::new(crashed)] {
+            let made = make(failing(failure));
+            assert!(matches!(made, Err(Problem::Passing(_))), "{made:?}");
+        }
+        let broken = || ImageError::Decoder("it is not there".into());
+        let made = make(failing(Box::new(broken)));
+        assert!(matches!(made, Err(Problem::Decoder(_))), "{made:?}");
+    }
+
+    /// Another photo may have taken the name of this one meanwhile. Whoever
+    /// checks for that has to know that the file was read, also if it failed.
+    #[test]
+    fn what_was_read_of_a_changed_file_is_not_kept() {
+        for (model, expected) in [("EOS R5 Mark II", true), ("EOS 5D", false)] {
+            let file: Arc<Mutex<Option<std::fs::File>>> = Arc::default();
+            let changing = Arc::clone(&file);
+            let bench = Bench::new(StandIn {
+                model,
+                reading: Box::new(move || {
+                    let file = changing.lock().unwrap();
+                    file.as_ref().unwrap().set_len(5).unwrap();
+                }),
+                ..StandIn::default()
+            });
+            *file.lock().unwrap() = Some(bench.file.reopen().unwrap());
+            let job = bench.job(1, Size::Large, Look::Developed, &bright());
+            bench.tools.queue.put(job, true);
+            let finished = bench.finished.recv_timeout(Duration::from_secs(60));
+            let Ok(Finished::Image {
+                result, decoded, ..
+            }) = finished
+            else {
+                panic!("no image");
+            };
+            assert!(decoded);
+            assert_eq!(matches!(result, Ok(Made::Pixels { .. })), expected);
+            assert_eq!(bench.tools.cache.usage().0, 0);
+        }
+    }
+
+    #[test]
+    fn a_small_crop_is_read_with_every_pixel() {
+        let bench = Bench::new(StandIn::default());
+        let crop = Crop {
+            left: 0.5,
+            top: 0.5,
+            right: 0.75,
+            bottom: 0.75,
+            angle: 0.0,
+        };
+        let develop = Develop {
+            crop: Some(crop),
+            ..bright()
+        };
+        let (image, _) = bench.pixels(Size::Grid, Look::Developed, &develop);
+        assert_eq!((image.width, image.height), (300, 200));
+        let part = Frame {
+            left: 560,
+            top: 360,
+            width: 380,
+            height: 280,
+        };
+        assert_eq!(bench.asked(), [Asked::Part(part)]);
+        // Before the metadata is there, the size has to be asked for.
+        let job = Job {
+            dimensions: None,
+            ..bench.job(1, Size::Large, Look::Developed, &develop)
+        };
+        assert!(matches!(bench.run(job), Ok(Made::Pixels { .. })));
+        assert_eq!(bench.asked(), [Asked::Metadata, Asked::Part(part)]);
+    }
+
+    /// Also when the recipe has no edits but the crop.
+    #[test]
+    fn a_developed_photo_is_sharpened_as_its_sidecar_says() {
+        let bench = Bench::new(StandIn::default());
+        let made = |sharpness: &[(&str, &str)]| {
+            let develop = edits(sharpness);
+            assert_eq!(Recipe::new(None, Some(develop.clone())).params, None);
+            let (image, _) = bench.pixels(Size::Large, Look::Developed, &develop);
+            // How far the bright half goes above its own level at the edge.
+            let row = &image.rgb[400 * SIZE.0 as usize * 3..][..SIZE.0 as usize * 3];
+            let green: Vec<_> = row.iter().skip(1).step_by(3).copied().collect();
+            i32::from(*green[600..620].iter().max().unwrap()) - i32::from(green[900])
+        };
+        let none = made(&[("Sharpness", "0")]);
+        let usual = made(&[]);
+        let strong = made(&[("Sharpness", "80")]);
+        assert_eq!(none, 0);
+        assert!(usual > none && strong > usual, "{none} {usual} {strong}");
+        assert_eq!(made(&[("Sharpness", "40")]), usual);
+    }
+
+    #[test]
+    fn a_photo_left_while_it_is_read_is_not_developed() {
+        let (left, gone) = unbounded::<()>();
+        let (started, reading) = unbounded();
+        let bench = Bench::new(StandIn {
+            reading: Box::new(move || {
+                started.send(()).unwrap();
+                gone.recv().unwrap();
+            }),
+            ..StandIn::default()
+        });
+        let queue = &bench.tools.queue;
+        for (fill, expected) in [(false, Made::Skipped), (true, Made::Unseen)] {
+            queue.prioritize(Some(PhotoId(1)), &[], &[]);
+            let job = bench.job(1, Size::Grid, Look::Developed, &bright());
+            queue.put(Job { fill, ..job }, true);
+            reading.recv_timeout(Duration::from_secs(60)).unwrap();
+            queue.prioritize(Some(PhotoId(2)), &[], &[]);
+            left.send(()).unwrap();
+            assert_eq!(bench.result(), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn no_more_than_two_photos_are_read_at_once() {
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        let bench = Bench::new(StandIn {
+            reading: Box::new(|| {
+                let now = NOW.fetch_add(1, Ordering::SeqCst) + 1;
+                MOST.fetch_max(now, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(50));
+                NOW.fetch_sub(1, Ordering::SeqCst);
+            }),
+            ..StandIn::default()
+        });
+        for photo in 0..8 {
+            // Each its own, or the first would serve them all.
+            let exposure = format!("+0.{photo}1");
+            let develop = edits(&[("Exposure2012", &exposure)]);
+            let job = bench.job(photo, Size::Grid, Look::Developed, &develop);
+            bench.tools.queue.put(job, true);
+        }
+        for _ in 0..8 {
+            assert!(matches!(bench.result(), Ok(Made::Pixels { .. })));
+        }
+        assert_eq!(MOST.load(Ordering::SeqCst), 2);
+    }
 
     fn cropped(left: f32, top: f32, right: f32, bottom: f32, angle: f32) -> Recipe {
         let crop = Crop {

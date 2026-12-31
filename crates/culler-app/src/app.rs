@@ -351,14 +351,14 @@ impl CullerApp {
             Command::ToggleZoom => self.loupe.toggle = Some(Around::Pointer),
             Command::ToggleLook => {
                 self.look = match self.look {
-                    Look::Edited => Look::Original,
                     Look::Original => Look::Edited,
+                    _ => Look::Original,
                 };
                 // Elsewhere, a line above the photos says so.
                 if self.is_full_screen() {
                     let text = match self.look {
-                        Look::Edited => "Edited look",
                         Look::Original => "Original look, without edits",
+                        _ => "Edited look",
                     };
                     self.say(Said::Text(text.into()));
                 }

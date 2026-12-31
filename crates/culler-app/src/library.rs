@@ -170,7 +170,7 @@ impl Library {
         let workers = cfg.workers.max(1);
         let tools = Arc::new(Tools {
             queue: Queue::new(workers),
-            decoder: DecoderPool::new(cfg.decoder, workers),
+            decoder: Box::new(DecoderPool::new(cfg.decoder, workers)),
             cache: Cache::new(cfg.compressed_limit),
             outbox: Arc::clone(&outbox),
         });
@@ -315,7 +315,7 @@ impl Library {
         if image.is_none() {
             // Edits that came or went may have changed which look is stored.
             let other = match look {
-                Look::Edited => Look::Original,
+                Look::Edited | Look::Developed => Look::Original,
                 Look::Original => Look::Edited,
             };
             let earlier = self.memory.get((id, size, other));

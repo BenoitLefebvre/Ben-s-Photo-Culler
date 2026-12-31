@@ -19,7 +19,7 @@ use crate::jobs::{Look, Recipe, Size, Source};
 
 /// Part of every key. Raise it when the same photo and edits give other pixels
 /// than before.
-const RENDERER_VERSION: u32 = 1;
+const RENDERER_VERSION: u32 = 2;
 
 const QUALITY: u8 = 92;
 
@@ -48,7 +48,7 @@ pub(crate) fn key(source: &Source, recipe: &Recipe, size: Size, look: Look) -> H
             add(&value.to_le_bytes());
         }
     }
-    if look == Look::Edited
+    if look != Look::Original
         && let Some(develop) = develop
     {
         add(b"fields");
@@ -473,11 +473,53 @@ mod tests {
         for (i, key) in keys.iter().enumerate() {
             assert!(!keys[..i].contains(key), "{i}");
         }
+        // The same goes for what is developed from the RAW, which must not pass
+        // for one of the others either.
+        let looks = [Look::Edited, Look::Original, Look::Developed];
+        let of_edited = looks.map(|look| key(&photo, &edited, grid, look));
+        assert!(of_edited[0] != of_edited[1] && !of_edited[..2].contains(&of_edited[2]));
+        let sharper = recipe(
+            None,
+            develop(Some(0.1), &[("Exposure2012", "+1.00"), ("Sharpness", "80")]),
+        );
+        let developed = [
+            key(&photo, &plain, grid, Look::Developed),
+            key(&photo, &edited, grid, Look::Developed),
+            key(&photo, &sharper, grid, Look::Developed),
+            key(&photo, &edited, Size::Large, Look::Developed),
+            key(&source("/p/b.cr3", 5, 7), &edited, grid, Look::Developed),
+        ];
+        for (i, key) in developed.iter().enumerate() {
+            assert!(!developed[..i].contains(key), "developed {i}");
+        }
         // The original look has the crop, but not the other edits.
         let brighter = recipe(None, develop(Some(0.1), &[("Exposure2012", "+2.00")]));
         assert_eq!(
             key(&photo, &edited, grid, Look::Original),
             key(&photo, &brighter, grid, Look::Original)
         );
+    }
+
+    #[test]
+    fn a_rating_changes_no_key() {
+        let photo = photo_in(&folder("/p"));
+        let recipe = |rating: &str| {
+            let sidecar = format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF
+ xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description
+ xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+ xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+ xmp:Rating="{rating}" crs:ProcessVersion="15.4" crs:Exposure2012="+1.00"/>
+</rdf:RDF></x:xmpmeta>"#
+            );
+            let data = culler_xmp::parse(sidecar.as_bytes()).unwrap();
+            assert!(data.develop.is_some());
+            Recipe::new(data.orientation, data.develop)
+        };
+        let (one, five) = (recipe("1"), recipe("5"));
+        for look in [Look::Edited, Look::Original, Look::Developed] {
+            let key = |recipe| key(&photo, recipe, Size::Grid, look);
+            assert_eq!(key(&one), key(&five));
+        }
     }
 }

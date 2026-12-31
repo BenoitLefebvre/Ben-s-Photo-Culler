@@ -49,6 +49,9 @@ pub enum Look {
     Edited,
     /// The camera's picture.
     Original,
+    /// Developed from the RAW, with the develop settings. Only the library asks
+    /// for it: it shows this in place of `Edited` once it is there.
+    Developed,
 }
 
 /// The photo file as the folder scan found it.
@@ -101,25 +104,34 @@ pub(crate) enum Task {
     Image(Size, Look),
 }
 
-const TASKS: [Task; 7] = [
+const TASKS: [Task; 10] = [
     Task::Image(Size::Grid, Look::Edited),
     Task::Image(Size::Grid, Look::Original),
     Task::Image(Size::Large, Look::Edited),
     Task::Image(Size::Large, Look::Original),
     Task::Metadata,
+    Task::Image(Size::Grid, Look::Developed),
+    Task::Image(Size::Large, Look::Developed),
     Task::Image(Size::Full, Look::Edited),
     Task::Image(Size::Full, Look::Original),
+    Task::Image(Size::Full, Look::Developed),
 ];
 
 impl Task {
     /// Quick work of one photo comes first.
     fn step(self) -> u8 {
         match self {
+            Self::Image(Size::Full, _) => 5,
+            Self::Image(Size::Grid, Look::Developed) => 3,
+            Self::Image(Size::Large, Look::Developed) => 4,
             Self::Image(Size::Grid, _) => 0,
             Self::Image(Size::Large, _) => 1,
             Self::Metadata => 2,
-            Self::Image(Size::Full, _) => 3,
         }
+    }
+
+    fn is_developing(self) -> bool {
+        matches!(self, Self::Image(_, Look::Developed))
     }
 }
 
@@ -155,11 +167,20 @@ pub(crate) enum Problem {
 /// them.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Made {
-    Pixels(Arc<PixelBuf>),
+    Pixels {
+        image: Arc<PixelBuf>,
+        /// `Developed` also for a job that asked for `Edited`, if that was there
+        /// already.
+        look: Look,
+    },
     /// The image can be made, and was.
     Unseen,
-    /// There was no room to keep it, so it was not made.
+    /// There was no room to keep it, or nobody wants it any more, so it was not
+    /// made.
     Skipped,
+    /// This file cannot be developed from the RAW. That is no fault of the photo,
+    /// which is still shown as `Edited`.
+    NotDevelopable,
 }
 
 /// What other threads tell the library.

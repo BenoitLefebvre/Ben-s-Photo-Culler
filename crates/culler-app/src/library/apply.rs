@@ -221,11 +221,11 @@ impl Library {
         let photo = &mut self.photos[self.index[&job.photo]];
         state.is_filled |= job.fill;
         match result {
-            Ok(Made::Skipped) => {}
+            Ok(Made::Skipped | Made::NotDevelopable) => {}
             Ok(made) => {
                 state.is_shown = true;
                 photo.problem = None;
-                if let Made::Pixels(image) = made {
+                if let Made::Pixels { image, look } = made {
                     self.memory
                         .insert((job.photo, size, look), image, job.revision);
                 }
