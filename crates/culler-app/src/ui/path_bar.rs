@@ -149,7 +149,7 @@ fn show_part(
     let mut left = rect.left() + PADDING;
     if is_volume {
         let center = pos2(left + icon::SMALL / 2.0, rect.center().y);
-        let is_gone = app.tree.is_gone(&part.path);
+        let is_gone = app.tree.absence(&part.path).is_some();
         icon::show(ui, app, &part.path, center, icon::SMALL, is_gone);
         left += ICON;
     }

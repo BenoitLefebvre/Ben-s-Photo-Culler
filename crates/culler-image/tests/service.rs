@@ -41,6 +41,32 @@ impl Fixture {
     }
 }
 
+/// What a decoder at `place` in a folder is told about plug-ins.
+fn plug_ins(place: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join(place);
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    let script = "#!/bin/sh\nprintf %s \"$LIBHEIF_PLUGIN_PATH\" > \"$0.told\"\n";
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+    let pool = DecoderPool::new(program.clone(), 1);
+    assert!(pool.metadata(Path::new("a.heic")).is_err());
+    std::fs::read_to_string(program.with_added_extension("told")).unwrap()
+}
+
+#[test]
+fn only_a_decoder_in_a_bundle_is_kept_from_other_plug_ins() {
+    let given = std::env::var("LIBHEIF_PLUGIN_PATH").unwrap_or_default();
+    assert_eq!(plug_ins("debug/culler-decoder"), given);
+    let expected = if given.is_empty() {
+        "/var/empty"
+    } else {
+        &given
+    };
+    assert_eq!(plug_ins("A b.app/Contents/MacOS/culler-decoder"), expected);
+}
+
 /// Red on the left half, blue on the right.
 fn red_blue(width: u32, height: u32) -> RgbImage {
     RgbImage::from_fn(width, height, |x, _| {

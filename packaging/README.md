@@ -31,5 +31,5 @@ app has its own copies.
 The app is for your own Mac. It is not notarized, so other Macs would refuse it.
 It also contains x265, which libheif brings along and which is under the GPL:
 passing the app on would need a build without it, or the terms of the GPL for
-the whole app. The licenses of all libraries in it are in
+the whole app. The licenses of the bundled dynamic libraries are in
 `Contents/Resources/Licenses`.

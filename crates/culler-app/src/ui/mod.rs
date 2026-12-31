@@ -138,8 +138,8 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
     };
     let folder = crate::tree::name(folder);
     if app.library.photos().is_empty() && app.tiles.is_empty() {
-        if let Some(fault) = app.library.folder_fault() {
-            let text = status::with_hint(fault);
+        if let Some(fault) = app.folder_fault() {
+            let text = status::with_hint(&fault);
             return message(ui, "This folder cannot be shown", &text);
         }
         if !app.library.is_listed() {

@@ -7,10 +7,12 @@ mod support;
 #[path = "support/window.rs"]
 mod window;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use culler_app::app::CullerApp;
 use culler_app::icons;
 use culler_app::quit::Quit;
-use culler_app::tree::{Root, Tab};
+use culler_app::tree::{ListVolumes, Root, Tab};
 use culler_core::{Name, Section, SortKey, Value};
 use eframe::egui::{
     Event, HoveredFile, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase,
@@ -418,9 +420,6 @@ fn drive() -> Fixture {
 
 /// The window with the folder of `fixture` as a volume and real icons.
 fn on_drive(fixture: &Fixture, size: (f32, f32), scale: f32) -> Window {
-    let mut config = fixture.window_config();
-    config.library.workers = 6;
-    config.icons = icons::system();
     let volumes = [
         (Path::new("/"), "Macintosh HD"),
         (fixture.folder.path(), "Photo Drive"),
@@ -429,7 +428,14 @@ fn on_drive(fixture: &Fixture, size: (f32, f32), scale: f32) -> Window {
         path: path.to_owned(),
         name: name.into(),
     });
-    config.volumes = Arc::new(move || volumes.to_vec());
+    on_volumes(fixture, size, scale, Arc::new(move || volumes.to_vec()))
+}
+
+fn on_volumes(fixture: &Fixture, size: (f32, f32), scale: f32, volumes: ListVolumes) -> Window {
+    let mut config = fixture.window_config();
+    config.library.workers = 6;
+    config.icons = icons::system();
+    config.volumes = volumes;
     let home = std::env::home_dir().unwrap();
     let pictures = home.join("Pictures");
     config.places = [(home, "Home"), (pictures, "Pictures")]
@@ -478,7 +484,7 @@ fn folders_and_paths() {
         path("2025/Selects"),
         path("2026/Selects"),
         path(long),
-        "/Volumes/Old Drive/Shoots".into(),
+        path("Old Drive/Shoots"),
         path("Été d'or"),
         fixture.folder.path().to_owned(),
     ];
@@ -538,6 +544,56 @@ fn folders_and_paths() {
     save(&mut large, "46-large-tiles-and-photos-2x");
     drop(large);
     folders_and_problems();
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn favorites_that_are_not_there() {
+    let fixture = drive();
+    let path = |name: &str| fixture.path(name);
+    let long = "Un très long nom de dossier pour une séance de l'été au bord de la mer";
+    let photos = fixture.folder.path().to_owned();
+    let old = fixture.config.path().join("Old Drive");
+    for (size, scale, width, name) in [
+        ((900.0, 600.0), 1.0, 160.0, "50-narrow-1x"),
+        ((900.0, 600.0), 1.0, 220.0, "51-usual-1x"),
+        ((1440.0, 900.0), 2.0, 160.0, "52-narrow-2x"),
+        ((1440.0, 900.0), 2.0, 220.0, "53-usual-2x"),
+    ] {
+        // One of the drives is there only at the start.
+        let drives = [&photos, &old].map(|path| Root {
+            path: path.clone(),
+            name: culler_app::tree::name(path),
+        });
+        let is_start = AtomicBool::new(true);
+        let list = move || match is_start.swap(false, Ordering::SeqCst) {
+            true => drives.to_vec(),
+            false => drives[..1].to_vec(),
+        };
+        let mut window = on_volumes(&fixture, size, scale, Arc::new(list));
+        window.app().go_to(path("Archive"));
+        window.app().settings.folders_width = width;
+        window.app().settings.tab = Tab::Favorites;
+        window.app().settings.favorites = vec![
+            path("2025/Selects"),
+            path("Archive"),
+            path("2027/Selects"),
+            path(long),
+            old.join("Shoots"),
+            path(&format!("{long}, deuxième partie")),
+            fixture.folder.path().to_owned(),
+        ];
+        // The open one goes too, so that one of them is selected.
+        fs::rename(path("Archive"), path("Archived")).unwrap();
+        window.until_text("Archive: This folder was not found.");
+        window.until_text("Shoots: This drive is not connected.");
+        save(&mut window, name);
+        window.harness.get_by_label_contains("Shoots:").hover();
+        save(&mut window, &format!("{name}-pointed-at"));
+        window.harness.get_by_label_contains("Archive:").hover();
+        save(&mut window, &format!("{name}-other-reason"));
+        fs::rename(path("Archived"), path("Archive")).unwrap();
+    }
 }
 
 /// Folders with an error, the list of the last run and a message about undo.

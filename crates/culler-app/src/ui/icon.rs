@@ -46,11 +46,7 @@ pub fn show(ui: &Ui, app: &mut CullerApp, folder: &Path, center: Pos2, side: f32
                 .image(texture.id(), area, whole, Color32::WHITE);
         }
         None => {
-            let color = if is_gone {
-                theme::SELECTED
-            } else {
-                theme::FAINT
-            };
+            let color = if is_gone { theme::GONE } else { theme::FAINT };
             marks::folder(ui.painter(), area, color);
         }
     }

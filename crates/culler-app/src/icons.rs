@@ -220,6 +220,9 @@ impl Icons {
         if let Some(thread) = self.drives.get_mut(volume) {
             thread.replace();
         }
+        // It may wait for this drive too. What it had yet to answer has no icon,
+        // or not in that size, and is asked for again.
+        self.links.replace();
         for (folder, entry) in &mut self.entries {
             if folder.starts_with(volume) {
                 entry.asked.clear();
@@ -488,6 +491,39 @@ mod tests {
             paths.iter().map(there).filter(|is| *is).count() == paths.len()
         });
         assert_eq!(threads.lock().unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_work_again_when_a_volume_returns() {
+        let ctx = egui::Context::default();
+        let temporary = tempfile::tempdir().unwrap();
+        let folder = temporary.path().canonicalize().unwrap();
+        let link = |name: &str| {
+            let link = folder.join(name);
+            std::os::unix::fs::symlink("/", &link).unwrap();
+            link.to_string_lossy().into_owned()
+        };
+        let (stuck, other) = (link("stuck"), link("other"));
+        let (gate, closed) = unbounded::<()>();
+        let (asked, was_asked) = unbounded();
+        let mut icons = icons(move |folder, size| {
+            if folder.ends_with("stuck") {
+                let _ = asked.send(());
+                let _ = closed.recv();
+            }
+            gray(size, 1)
+        });
+        side(&mut icons, &stuck, SMALL);
+        until(&mut icons, &ctx, |_| was_asked.try_recv().is_ok());
+        icons.refresh(Path::new("/drives/any"));
+        until(&mut icons, &ctx, |icons| {
+            side(icons, &other, SMALL).is_some()
+        });
+        drop(gate);
+        until(&mut icons, &ctx, |icons| {
+            side(icons, &stuck, SMALL).is_some()
+        });
     }
 
     #[test]

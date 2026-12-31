@@ -2,20 +2,13 @@
 //! What they mean is known for Canon EOS and Fujifilm cameras only.
 
 use crate::FocusArea;
+use crate::block::{self, Block, Part};
 use crate::decode::Kind;
-use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::rc::Rc;
 
-/// More than any camera writes. Damaged files can claim anything.
-const MAX_ENTRIES: usize = 1000;
-const MAX_VALUE: usize = 1 << 16;
-const MAX_NOTES: u64 = 1 << 20;
 const MAX_AREAS: usize = 2000;
-const MAX_SEGMENTS: usize = 100;
-const MAX_BOXES: usize = 100;
 
+const PROGRAM: u32 = 305;
 const EXIF: u32 = 34665;
 const WIDTH: u32 = 40962;
 const HEIGHT: u32 = 40963;
@@ -23,11 +16,15 @@ const MAKER_NOTE: u32 = 37500;
 
 /// The areas in focus. Empty if the file does not record them, or not in a way
 /// that is known to be right. `size` is that of the unrotated photo.
+///
+/// Programs keep the maker's notes when they crop or turn a JPEG, although the
+/// places in them are wrong from then on. RAW files stay as they are.
 pub(crate) fn areas(
     path: &Path,
     kind: Option<&Kind>,
     camera: &str,
     size: (u32, u32),
+    is_raw: bool,
 ) -> Vec<FocusArea> {
     let maker = if starts_with(camera, "Canon EOS") {
         canon
@@ -36,10 +33,11 @@ pub(crate) fn areas(
     } else {
         return Vec::new();
     };
-    find(path, kind)
+    block::find(path, kind, Part::Notes)
         .and_then(|notes| maker(&notes))
-        .filter(|(measured_on, _)| have_same_shape(*measured_on, size))
-        .map(|(_, areas)| areas)
+        .filter(|found| have_same_shape(found.measured_on, size))
+        .filter(|found| is_raw || (found.is_untouched && found.recorded == size))
+        .map(|found| found.areas)
         .unwrap_or_default()
 }
 
@@ -55,110 +53,15 @@ fn have_same_shape(a: (u32, u32), b: (u32, u32)) -> bool {
     (0.98..1.02).contains(&(shape(a) / shape(b)))
 }
 
-/// Reads bytes at a place, if there are that many.
-type Read = Rc<dyn Fn(u64, usize) -> Option<Vec<u8>>>;
-
-/// A block in the form of a TIFF file, or the notes inside one. Places are
-/// counted from its start.
-struct Block {
-    read: Read,
-    /// Where it starts.
-    base: u64,
-    is_big_endian: bool,
-    /// The first directory.
-    directory: u64,
-    /// The block has nothing but the notes.
-    is_notes_only: bool,
+struct Found {
+    areas: Vec<FocusArea>,
+    /// The size of the image that they are measured on.
+    measured_on: (u32, u32),
+    /// The size of the image as the camera saved it.
+    recorded: (u32, u32),
+    /// No other program has left its name.
+    is_untouched: bool,
 }
-
-struct Entry {
-    tag: u32,
-    kind: u32,
-    count: u32,
-    value: [u8; 4],
-}
-
-impl Block {
-    fn open(read: Read, is_notes_only: bool) -> Option<Self> {
-        let start = read(0, 8)?;
-        let is_big_endian = match &start[..4] {
-            b"II*\0" => false,
-            b"MM\0*" => true,
-            _ => return None,
-        };
-        let mut block = Self {
-            read,
-            base: 0,
-            is_big_endian,
-            directory: 0,
-            is_notes_only,
-        };
-        block.directory = block.number(&start[4..]).into();
-        Some(block)
-    }
-
-    fn bytes(&self, at: u64, len: usize) -> Option<Vec<u8>> {
-        (self.read)(self.base.checked_add(at)?, len)
-    }
-
-    fn number(&self, bytes: &[u8]) -> u32 {
-        let add = |n: u32, &b: &u8| n << 8 | u32::from(b);
-        if self.is_big_endian {
-            bytes.iter().fold(0, add)
-        } else {
-            bytes.iter().rev().fold(0, add)
-        }
-    }
-
-    fn find(&self, directory: u64, tag: u32) -> Option<Entry> {
-        let count = self.number(&self.bytes(directory, 2)?) as usize;
-        if count > MAX_ENTRIES {
-            return None;
-        }
-        let bytes = self.bytes(directory + 2, count * 12)?;
-        let mut entries = bytes.as_chunks::<12>().0.iter().map(|entry| Entry {
-            tag: self.number(&entry[..2]),
-            kind: self.number(&entry[2..4]),
-            count: self.number(&entry[4..8]),
-            value: *entry.last_chunk().expect("12 bytes"),
-        });
-        entries.find(|entry| entry.tag == tag)
-    }
-
-    /// The place that an entry points to.
-    fn place(&self, entry: &Entry) -> u64 {
-        self.number(&entry.value).into()
-    }
-
-    /// The 16-bit numbers of an entry.
-    fn shorts(&self, entry: &Entry) -> Option<Vec<u16>> {
-        let size = match entry.kind {
-            1 | 7 => 1,
-            3 => 2,
-            _ => return None,
-        };
-        let len = usize::try_from(entry.count).ok()?.checked_mul(size)?;
-        let bytes = match len {
-            0..=4 => entry.value[..len].to_vec(),
-            5..=MAX_VALUE => self.bytes(self.place(entry), len)?,
-            _ => return None,
-        };
-        let pairs = bytes.as_chunks::<2>().0.iter();
-        Some(pairs.map(|pair| self.number(pair) as u16).collect())
-    }
-
-    /// A single number of 16 or 32 bits.
-    fn single(&self, entry: &Entry) -> Option<u32> {
-        match (entry.kind, entry.count) {
-            (3, 1) => Some(self.number(&entry.value[..2])),
-            (4, 1) => Some(self.number(&entry.value)),
-            _ => None,
-        }
-    }
-}
-
-/// The areas, and the size of the image that they were measured on.
-type Found = ((u32, u32), Vec<FocusArea>);
 
 /// `AFInfo2`: a list of numbers that begins with its own length in bytes. The
 /// areas are relative to the center of the image, and up is positive.
@@ -171,7 +74,18 @@ fn canon(block: &Block) -> Option<Found> {
         block.place(&block.find(exif, MAKER_NOTE)?)
     };
     let info = block.shorts(&block.find(notes, AF_INFO_2)?)?;
-    let &[length, _, count, valid, _, _, width, height, ref lists @ ..] = info.as_slice() else {
+    let &[
+        length,
+        _,
+        count,
+        valid,
+        saved_width,
+        saved_height,
+        width,
+        height,
+        ref lists @ ..,
+    ] = info.as_slice()
+    else {
         return None;
     };
     if usize::from(length) != info.len() * 2 || width == 0 || height == 0 {
@@ -195,13 +109,22 @@ fn canon(block: &Block) -> Option<Found> {
         .filter(|area| (0.0..=1.0).contains(&area.x) && (0.0..=1.0).contains(&area.y))
         .take(MAX_AREAS)
         .collect();
-    Some(((width.into(), height.into()), areas))
+    Some(Found {
+        areas,
+        measured_on: (width.into(), height.into()),
+        recorded: (saved_width.into(), saved_height.into()),
+        // These cameras leave the name out.
+        is_untouched: block.is_notes_only || block.find(block.directory, PROGRAM).is_none(),
+    })
 }
 
 /// `FocusPixel`: a pixel of the camera's own JPEG, whose size the EXIF gives.
 /// In a RAW file that is the JPEG inside it, which is smaller than the photo.
+/// It counts only if the camera focused by itself and had no doubts.
 fn fujifilm(block: &Block) -> Option<Found> {
+    const FOCUS_MODE: u32 = 0x1021;
     const FOCUS_PIXEL: u32 = 0x1023;
+    const FOCUS_WARNING: u32 = 0x1301;
     let exif = block.place(&block.find(block.directory, EXIF)?);
     let size = |tag| block.single(&block.find(exif, tag)?);
     let (width, height) = (size(WIDTH)?, size(HEIGHT)?);
@@ -209,14 +132,13 @@ fn fujifilm(block: &Block) -> Option<Found> {
     // not depend on that of the rest.
     let base = block.place(&block.find(exif, MAKER_NOTE)?);
     let header = block.bytes(base, 12)?;
-    let mut notes = Block {
-        read: Rc::clone(&block.read),
-        base: block.base.checked_add(base)?,
-        is_big_endian: false,
-        directory: 0,
-        is_notes_only: true,
-    };
-    notes.directory = notes.number(header.strip_prefix(b"FUJIFILM")?).into();
+    let directory = header.strip_prefix(b"FUJIFILM")?;
+    let notes = block.little_endian_part(base, directory)?;
+    let setting = |tag| notes.single(&notes.find(notes.directory, tag)?);
+    let is_auto = setting(FOCUS_MODE) == Some(0);
+    if !is_auto || setting(FOCUS_WARNING).is_some_and(|warning| warning != 0) {
+        return None;
+    }
     let pixel = notes.shorts(&notes.find(notes.directory, FOCUS_PIXEL)?)?;
     let &[x, y] = pixel.as_slice() else {
         return None;
@@ -233,130 +155,14 @@ fn fujifilm(block: &Block) -> Option<Found> {
         width: 0.0,
         height: 0.0,
     };
-    Some(((width, height), vec![area]))
-}
-
-/// The block that holds the maker's notes.
-fn find(path: &Path, kind: Option<&Kind>) -> Option<Block> {
-    if let Some(Kind::Heif(heif)) = kind {
-        return Block::open(in_memory(heif.exif()?), false);
-    }
-    let file = File::open(path).ok()?;
-    let mut start = [0; 16];
-    file.read_exact_at(&mut start, 0).ok()?;
-    match &start {
-        [b'I', b'I', 42, 0, ..] | [b'M', b'M', 0, 42, ..] => {
-            let read = move |at, len| read_at(&file, at, len);
-            Block::open(Rc::new(read), false)
-        }
-        [0xFF, 0xD8, ..] => jpeg_exif(&file, 0),
-        // Fujifilm RAW: the place of its JPEG.
-        start if start.starts_with(b"FUJIFILMCCD-RAW") => {
-            let place = read_at(&file, 84, 4)?.try_into().ok()?;
-            jpeg_exif(&file, u32::from_be_bytes(place).into())
-        }
-        [
-            _,
-            _,
-            _,
-            _,
-            b'f',
-            b't',
-            b'y',
-            b'p',
-            b'c',
-            b'r',
-            b'x',
-            b' ',
-            ..,
-        ] => Block::open(in_memory(cr3_notes(&file)?), true),
-        _ => None,
-    }
-}
-
-fn read_at(file: &File, at: u64, len: usize) -> Option<Vec<u8>> {
-    let mut bytes = vec![0; len];
-    file.read_exact_at(&mut bytes, at).ok()?;
-    Some(bytes)
-}
-
-fn in_memory(bytes: Vec<u8>) -> Read {
-    Rc::new(move |at, len| {
-        let at = usize::try_from(at).ok()?;
-        bytes.get(at..at.checked_add(len)?).map(<[u8]>::to_vec)
+    let program = block.find(block.directory, PROGRAM);
+    let program = program.and_then(|entry| block.value(&entry));
+    Some(Found {
+        areas: vec![area],
+        measured_on: (width, height),
+        recorded: (width, height),
+        is_untouched: program.is_some_and(|name| name.starts_with(b"Digital Camera")),
     })
-}
-
-/// The EXIF of the JPEG that starts at `at`.
-fn jpeg_exif(file: &File, at: u64) -> Option<Block> {
-    let mut at = at + 2;
-    for _ in 0..MAX_SEGMENTS {
-        let &[0xFF, marker, high, low] = read_at(file, at, 4)?.as_slice() else {
-            return None;
-        };
-        let len = usize::from(u16::from_be_bytes([high, low]));
-        // The pixels follow.
-        if marker == 0xDA || len < 2 {
-            return None;
-        }
-        if marker == 0xE1 {
-            let segment = read_at(file, at + 4, len - 2)?;
-            if let Some(exif) = segment.strip_prefix(b"Exif\0\0") {
-                return Block::open(in_memory(exif.to_vec()), false);
-            }
-        }
-        at += 2 + len as u64;
-    }
-    None
-}
-
-/// The box of a Canon CR3 file with the maker's notes.
-fn cr3_notes(file: &File) -> Option<Vec<u8>> {
-    const CANON: [u8; 16] = [
-        0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a,
-        0x48,
-    ];
-    let end = file.metadata().ok()?.len();
-    let movie = find_box(file, (0, end), b"moov", &[])?;
-    let (at, end) = find_box(file, movie, b"uuid", &CANON)?;
-    let (at, end) = find_box(file, (at, end), b"CMT3", &[])?;
-    let len = Some(end - at).filter(|&len| len <= MAX_NOTES)?;
-    read_at(file, at, len as usize)
-}
-
-/// Where the content of the first box of this kind starts and ends, of those
-/// between two places. It must begin with `start`, which is left out.
-fn find_box(
-    file: &File,
-    (mut at, end): (u64, u64),
-    kind: &[u8; 4],
-    start: &[u8],
-) -> Option<(u64, u64)> {
-    for _ in 0..MAX_BOXES {
-        let header = read_at(file, at, 8)?;
-        let (len, name) = header.split_first_chunk()?;
-        let (header, len) = match u32::from_be_bytes(*len) {
-            0 => (8, end.checked_sub(at)?),
-            1 => {
-                let len = read_at(file, at + 8, 8)?.try_into().ok()?;
-                (16, u64::from_be_bytes(len))
-            }
-            len => (8, len.into()),
-        };
-        let next = at.checked_add(len).filter(|&next| next <= end)?;
-        let content = at + header;
-        if content > next {
-            return None;
-        }
-        if name == kind {
-            let after = content + start.len() as u64;
-            if after <= next && read_at(file, content, start.len())? == start {
-                return Some((after, next));
-            }
-        }
-        at = next;
-    }
-    None
 }
 
 #[cfg(test)]
@@ -417,14 +223,26 @@ mod tests {
 
     /// EXIF whose notes are made by `notes` for the place they will have.
     fn exif(big: bool, notes: impl Fn(usize) -> Vec<u8>) -> Vec<u8> {
-        let exif_at = 8 + 2 + 12 + 4;
+        exif_by("Digital Camera X", big, notes)
+    }
+
+    /// The same with the name of the program that wrote it, if any.
+    fn exif_by(program: &str, big: bool, notes: impl Fn(usize) -> Vec<u8>) -> Vec<u8> {
+        let mut program = program.as_bytes().to_vec();
+        program.resize(program.len().next_multiple_of(2), 0);
+        let has_program = !program.is_empty();
+        let far = if program.len() > 4 { program.len() } else { 0 };
+        let exif_at = 8 + 2 + 12 * (1 + usize::from(has_program)) + 4 + far;
         let notes_at = exif_at + 2 + 3 * 12 + 4;
         let inner = [
             (MAKER_NOTE, 7, notes(notes_at)),
             (WIDTH, 3, shorts(&[4000], big)),
             (HEIGHT, 4, number(3000, 4, big)),
         ];
-        let first = [(EXIF, 4, number(exif_at, 4, big))];
+        let mut first = vec![(EXIF, 4, number(exif_at, 4, big))];
+        if has_program {
+            first.insert(0, (0x131, 2, program));
+        }
         [
             header(big),
             directory(&first, 8, big),
@@ -458,10 +276,14 @@ mod tests {
     }
 
     fn fuji_notes(x: i32, y: i32) -> Vec<u8> {
-        let entries = [
-            (0x1000, 2, b"FINE \0\0\0".to_vec()),
-            (0x1023, 3, shorts(&[x, y], false)),
-        ];
+        fuji_notes_with(x, y, Some(0), Some(0))
+    }
+
+    fn fuji_notes_with(x: i32, y: i32, mode: Option<i32>, warning: Option<i32>) -> Vec<u8> {
+        let mut entries = vec![(0x1000, 2, b"FINE \0\0\0".to_vec())];
+        entries.extend(mode.map(|mode| (0x1021, 3, shorts(&[mode], false))));
+        entries.push((0x1023, 3, shorts(&[x, y], false)));
+        entries.extend(warning.map(|warning| (0x1301, 3, shorts(&[warning], false))));
         let directory = directory(&entries, 12, false);
         [&b"FUJIFILM\x0C\0\0\0"[..], &directory].concat()
     }
@@ -497,7 +319,7 @@ mod tests {
             [&len[..], name, content].concat()
         };
         let id = b"\x85\xc0\xb6\x87\x82\x0f\x11\xe0\x81\x11\xf4\xce\x46\x2b\x6a\x48";
-        let canon = [boxed(b"CMT1", b"II*\0"), boxed(b"CMT3", notes)].concat();
+        let canon = [boxed(b"CMT1", b"II*\0\x4D\0\0\0"), boxed(b"CMT3", notes)].concat();
         let movie = [
             boxed(b"uuid", &[7; 20]),
             boxed(b"uuid", &[&id[..], &canon].concat()),
@@ -508,10 +330,15 @@ mod tests {
         [&start[..], long, &boxed(b"moov", &movie.concat())].concat()
     }
 
+    /// In a RAW file.
     fn found(bytes: &[u8], camera: &str, size: (u32, u32)) -> Vec<FocusArea> {
+        found_in(bytes, camera, size, true)
+    }
+
+    fn found_in(bytes: &[u8], camera: &str, size: (u32, u32), is_raw: bool) -> Vec<FocusArea> {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(bytes).unwrap();
-        areas(file.path(), None, camera, size)
+        areas(file.path(), None, camera, size, is_raw)
     }
 
     fn area(x: f32, y: f32, width: f32, height: f32) -> FocusArea {
@@ -549,6 +376,16 @@ mod tests {
             let notes = [header(big), canon_notes(&three(), 8, big)].concat();
             assert_eq!(found(&cr3(&notes), EOS, SIZE), three_found(), "{big}");
         }
+    }
+
+    #[test]
+    fn the_two_blocks_of_a_cr3_file_are_told_apart() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&cr3(&header(false))).unwrap();
+        let open = |part| block::find(file.path(), None, part).unwrap();
+        let (main, notes) = (open(Part::Main), open(Part::Notes));
+        assert_eq!((main.directory, main.is_notes_only), (0x4D, false));
+        assert_eq!((notes.directory, notes.is_notes_only), (8, true));
     }
 
     #[test]
@@ -608,7 +445,51 @@ mod tests {
         }
         assert_eq!(found(&canon, EOS, (800, 601)), three_found());
         assert_eq!(found(b"nothing", EOS, SIZE), []);
-        assert_eq!(areas(Path::new("/nowhere"), None, EOS, SIZE), []);
+        assert_eq!(areas(Path::new("/nowhere"), None, EOS, SIZE, true), []);
+    }
+
+    #[test]
+    fn an_image_that_a_program_has_changed_is_not_recorded() {
+        let canon = |program: &str| {
+            jpeg(&exif_by(program, false, |at| {
+                canon_notes(&three(), at, false)
+            }))
+        };
+        let fuji = |program: &str| jpeg(&exif_by(program, false, |_| fuji_notes(5, 5)));
+        let camera = "Digital Camera X";
+        assert_eq!(found_in(&canon(""), EOS, SIZE, false), three_found());
+        assert_eq!(found_in(&fuji(camera), GFX, (4000, 3000), false).len(), 1);
+        // Cropped or made smaller in the same proportions.
+        for (width, height) in [(4000, 3000), (7999, 6000), (2000, 1500)] {
+            assert_eq!(found_in(&canon(""), EOS, (width, height), false), []);
+            // The size inside a RAW file is another matter.
+            assert_eq!(found(&canon(""), EOS, (width, height)), three_found());
+        }
+        for size in [(2000, 1500), (8000, 6000)] {
+            assert_eq!(found_in(&fuji(camera), GFX, size, false), []);
+        }
+        // Turned by 180 degrees, the size is the same: the program's name is
+        // the only trace.
+        for program in ["GIMP 2.10", "15.1"] {
+            assert_eq!(found_in(&canon(program), EOS, SIZE, false), []);
+            assert_eq!(found_in(&fuji(program), GFX, (4000, 3000), false), []);
+        }
+        // Fujifilm cameras always give theirs, so somebody took it out.
+        assert_eq!(found_in(&fuji(""), GFX, (4000, 3000), false), []);
+    }
+
+    #[test]
+    fn fujifilm_must_have_focused_by_itself_and_with_success() {
+        let read = |mode, warning| {
+            let exif = exif(false, |_| fuji_notes_with(5, 5, mode, warning));
+            found(&jpeg(&exif), GFX, SIZE).len()
+        };
+        assert_eq!(read(Some(0), Some(0)), 1);
+        assert_eq!(read(Some(0), None), 1);
+        assert_eq!(read(Some(1), Some(0)), 0, "manual");
+        assert_eq!(read(Some(65535), Some(0)), 0, "movie");
+        assert_eq!(read(None, Some(0)), 0, "unknown");
+        assert_eq!(read(Some(0), Some(1)), 0, "out of focus");
     }
 
     #[test]
@@ -626,7 +507,7 @@ mod tests {
         for (bytes, camera) in files {
             let check = |bytes: &[u8]| {
                 std::fs::write(&path, bytes).unwrap();
-                let found = areas(&path, None, camera, SIZE);
+                let found = areas(&path, None, camera, SIZE, true);
                 for area in &found {
                     let numbers = [area.x, area.y, area.width, area.height];
                     assert!(numbers.iter().all(|v| (0.0..=1.0).contains(v)), "{area:?}");

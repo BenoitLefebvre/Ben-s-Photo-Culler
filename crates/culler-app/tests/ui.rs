@@ -217,13 +217,10 @@ fn every_state_without_photos_has_its_message() {
     window.harness.run();
     window.harness.get_by_label("No folder is open");
 
-    window.app().open("/Volumes/not connected/shoot".into());
+    window.app().open(fixture.path("not there"));
     window.until("the fault", |app| app.library.folder_fault().is_some());
-    window.harness.run();
+    window.until_text("This folder was not found.");
     window.harness.get_by_label("This folder cannot be shown");
-    window
-        .harness
-        .get_by_label_contains("Its drive may be disconnected");
 
     window.app().open(fixture.folder.path().to_owned());
     window.until("the photos", |app| app.selection.visible().len() == 5);
@@ -387,6 +384,7 @@ fn settings_and_the_last_folder_come_back() {
     window.harness.get_by_label("Hide the details").click();
     window.harness.run();
     window.app().settings.thumbnail_size = 300.0;
+    fs::create_dir(fixture.path("favorite")).unwrap();
     window.app().settings.favorites = vec![fixture.path("favorite")];
     window.click("Favorites");
     window.harness.run();
@@ -639,7 +637,7 @@ fn a_missing_decoder_does_not_hide_that_the_folder_is_gone() {
     window.app().open(folder.clone());
     window.until("the photo", |app| app.selection.visible().len() == 1);
     fs::rename(&folder, fixture.path("elsewhere")).unwrap();
-    window.until_text("Its drive may be disconnected");
+    window.until_text("This folder was not found.");
     window
         .harness
         .get_by_label_contains("“culler-decoder” is missing");
@@ -655,7 +653,7 @@ fn a_broken_decoder_and_a_missing_folder_are_both_mentioned() {
     window.app().open(folder.clone());
     window.until_text("/does/not/exist");
     fs::rename(&folder, fixture.path("elsewhere")).unwrap();
-    window.until_text("Its drive may be disconnected");
+    window.until_text("This folder was not found.");
     window.harness.get_by_label_contains("/does/not/exist");
 }
 

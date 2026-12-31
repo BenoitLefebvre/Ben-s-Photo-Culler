@@ -20,18 +20,21 @@ fn samples(extension: &str) -> Vec<PathBuf> {
 
 /// The numbers in a tag, as ExifTool gives them without interpreting them.
 fn exiftool(path: &Path, tag: &str) -> Vec<f32> {
-    let output = Command::new("exiftool")
-        .args(["-s3", "-n", &format!("-{tag}")])
-        .arg(path)
-        .output()
-        .expect("exiftool must be installed");
-    let text = String::from_utf8(output.stdout).unwrap();
-    let numbers: Vec<f32> = text
+    let numbers: Vec<f32> = exiftool_text(path, tag)
         .split_whitespace()
         .map(|number| number.parse().unwrap())
         .collect();
     assert!(!numbers.is_empty(), "no {tag}");
     numbers
+}
+
+fn exiftool_text(path: &Path, tag: &str) -> String {
+    let output = Command::new("exiftool")
+        .args(["-s3", "-n", &format!("-{tag}")])
+        .arg(path)
+        .output()
+        .expect("exiftool must be installed");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
 /// The largest difference, as a part of the photo.
@@ -50,7 +53,10 @@ fn compare(extension: &str, expected: impl Fn(&Path) -> Vec<FocusArea>) {
     let (mut areas, mut largest) = (0, 0f32);
     let samples = samples(extension);
     for path in &samples {
-        let found = pool.metadata(path).unwrap().focus;
+        let metadata = pool.metadata(path).unwrap();
+        let serial = exiftool_text(path, "ExifIFD:SerialNumber");
+        assert_eq!(metadata.serial_number(), Some(serial.as_str()));
+        let found = metadata.focus;
         let expected = expected(path);
         assert!(!expected.is_empty());
         areas += found.len();

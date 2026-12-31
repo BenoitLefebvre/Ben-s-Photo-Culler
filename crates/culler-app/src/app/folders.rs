@@ -187,7 +187,28 @@ impl CullerApp {
         }
     }
 
+    /// Why the open folder cannot be shown, with the same reason as in the panel.
+    pub(crate) fn folder_fault(&self) -> Option<String> {
+        let fault = self.library.folder_fault()?;
+        let folder = self.settings.last_folder.as_ref();
+        Some(match folder.and_then(|folder| self.tree.absence(folder)) {
+            Some(absence) => format!("{fault} {}", absence.text()),
+            None => fault.to_owned(),
+        })
+    }
+
+    /// Looks again and again whether the favorites are there, while they are
+    /// shown, and the open folder, while it has a fault.
+    pub(crate) fn watch_favorites(&mut self) {
+        let is_shown = self.settings.shows_folders && self.settings.tab == Tab::Favorites;
+        let favorites = self.settings.favorites.iter().filter(|_| is_shown);
+        let has_fault = self.library.folder_fault().is_some();
+        let open = self.settings.last_folder.iter().filter(|_| has_fault);
+        self.tree.watch(favorites.chain(open));
+    }
+
     pub(super) fn take_tree_news(&mut self) {
+        self.watch_favorites();
         for volume in self.tree.take_returned() {
             self.icons.refresh(&volume);
         }

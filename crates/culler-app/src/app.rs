@@ -36,7 +36,7 @@ use crate::unsaved::{self, Unsaved};
 const SORT_INTERVAL: Duration = Duration::from_millis(300);
 /// News from other threads within this time share a frame.
 const WAKE_DELAY: Duration = Duration::from_millis(20);
-const DECODER: &str = "culler-decoder";
+pub(crate) const DECODER: &str = "culler-decoder";
 
 /// Where things are. Tests give temporary folders.
 pub struct Config {
@@ -668,7 +668,8 @@ impl CullerApp {
         self.is_stale |= self.library.poll();
         // Its drive may have been away for so short a time that nobody noticed.
         let has_fault = self.library.folder_fault().is_some();
-        if std::mem::replace(&mut self.had_fault, has_fault) && !has_fault {
+        // And the panel is to say the same as the middle of the window.
+        if std::mem::replace(&mut self.had_fault, has_fault) != has_fault {
             self.tree.refresh();
         }
         if self.has_other_tiles() && !self.is_settling {
@@ -782,14 +783,14 @@ impl eframe::App for CullerApp {
 pub const TITLE: &str = "Ben's Photo Culler";
 
 fn window_options() -> eframe::NativeOptions {
-    let icon = include_bytes!("../assets/icon.png");
-    let icon = eframe::icon_data::from_png_bytes(icon).expect("the icon is a PNG");
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([900.0, 600.0])
-            .with_icon(icon),
+            // Empty, so that the Dock keeps the icon of the bundle. Without this,
+            // eframe would show its own.
+            .with_icon(egui::IconData::default()),
         ..Default::default()
     }
 }
@@ -816,5 +817,11 @@ mod tests {
     fn the_window_has_the_name_of_the_app() {
         let title = window_options().viewport.title;
         assert_eq!(title.as_deref(), Some("Ben's Photo Culler"));
+    }
+
+    #[test]
+    fn the_icon_of_the_bundle_stays_in_the_dock() {
+        let icon = window_options().viewport.icon;
+        assert_eq!(icon.as_deref(), Some(&egui::IconData::default()));
     }
 }
