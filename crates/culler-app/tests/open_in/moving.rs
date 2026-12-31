@@ -303,6 +303,18 @@ fn the_app_can_quit_anyway_with_photos_on_their_way() {
 
 // From the menu to the end
 
+/// In the window for new names.
+#[track_caller]
+fn type_pattern(window: &mut Window, pattern: &str) {
+    let field = window.harness.get_by_role(Role::TextInput);
+    field.focus();
+    window.harness.run_steps(2);
+    window.press_with(CMD, Key::A);
+    window.harness.event(Event::Text(pattern.into()));
+    window.harness.run_steps(4);
+    window.until("the names", |app| app.has_names());
+}
+
 #[test]
 fn photos_renamed_from_the_menu_are_told_and_taken_back() {
     let mac = five();
@@ -312,13 +324,7 @@ fn photos_renamed_from_the_menu_are_told_and_taken_back() {
     window.click("Rename 2 photos… Shift+Cmd+R");
     window.until("the window for names", |app| app.is_renaming());
     window.harness.run_steps(4);
-    let field = window.harness.get_by_role(Role::TextInput);
-    field.focus();
-    window.harness.run_steps(2);
-    window.press_with(CMD, Key::A);
-    window.harness.event(Event::Text("menu-{counter}".into()));
-    window.harness.run_steps(4);
-    window.until("the names", |app| app.has_names());
+    type_pattern(&mut window, "menu-{counter:1}");
     window.click("Rename");
     window.until("the start", |app| !app.is_renaming());
     until_done(&mut window);
@@ -368,24 +374,184 @@ fn a_problem_answers_no_question_about_files() {
 
 #[test]
 fn a_problem_answers_no_question_about_ratings() {
-    let mac = five();
-    let mut window = window(&mac, 5);
     for quit in [Quit::AskUnsaved { errors: 0 }, Quit::AskFailed] {
-        let slow = mac.fixture.path("d.xmp");
-        // Refused for 10 seconds, because another app may be writing it.
-        fs::write(&slow, "").unwrap();
-        select(&mut window, &["d"]);
-        window.press(Key::Num2);
+        let mac = five();
+        let mut window = window(&mac, 5);
         open_list(&mut window, "c");
         window.click("Studio");
-        window.until("the photo to be handed over", |_| {
-            !mac.asked.lock().unwrap().done.is_empty()
-        });
+        mac.until_opened(&mut window, 1);
+        // Refused for 10 seconds, because another app may be writing it.
+        fs::write(mac.fixture.path("d.xmp"), "").unwrap();
+        select(&mut window, &["d"]);
+        window.press(Key::Num2);
+        assert_eq!(window.app().library.pending_saves(), 1);
         window.app().quit = quit;
         fail_while_quitting(&mac, &mut window);
         assert_eq!(window.app().quit, quit);
-        window.app().quit = Quit::No;
-        window.harness.run_steps(2);
-        window.click("Close this message");
+    }
+}
+
+// All messages at once
+
+const LONG: &str = "The file is in a format that this version of the app does not know, or it was \
+                    changed while it was being read.";
+const NOTICE: &str = "2 of these photos have been in Lightroom.";
+const NOT_SAVED: &str = "IMG_2101.xmp” was not saved";
+
+/// Two renamed photos that Lightroom knows, ratings that could not be saved, and
+/// two problems with other apps. Or, with work that was cut off, no renaming.
+fn with_messages(mac: &Mac, is_cut_off: bool, (width, height): (f32, f32), scale: f32) -> Window {
+    let mut config = working(mac);
+    config.settings.thumbnail_size = *culler_app::settings::THUMBNAIL_SIZES.start();
+    if is_cut_off {
+        fs::write(config.library.journal.as_ref().unwrap(), "nonsense\n").unwrap();
+    }
+    let count = 24;
+    let mut window = Window::new(config, vec2(width, height), scale);
+    let folder = mac.fixture.folder.path().to_owned();
+    window.app().open(folder.clone());
+    window.until("the photos", |app| app.library.progress() == (count, count));
+    select(&mut window, &["IMG_2100", "IMG_2101"]);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    window.press(Key::Num3);
+    window.until("the errors", |app| app.library.errors().len() >= 2);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    // The grid moves to make room.
+    window.harness.run_steps(10);
+    let names = ["IMG_2102", "IMG_2103"];
+    select(&mut window, &names);
+    if is_cut_off {
+        window.until("the leftover", |app| app.library.leftover().is_some());
+    } else {
+        open_menu(&mut window, names[0]);
+        window.click("Rename 2 photos… Shift+Cmd+R");
+        window.until("the window for names", |app| app.is_renaming());
+        window.harness.run_steps(4);
+        type_pattern(&mut window, "menu-{counter:1}");
+        window.click("Rename anyway");
+        window.until("the start", |app| !app.is_renaming());
+        until_done(&mut window);
+    }
+    select(&mut window, &["IMG_2100"]);
+    fail(mac, &mut window, ("IMG_2100", "Studio"), "It is damaged.");
+    fail(mac, &mut window, ("IMG_2100", "Darkroom"), LONG);
+    window.harness.run_steps(10);
+    window
+}
+
+fn known_to_lightroom() -> Mac {
+    let fixture = Fixture::new();
+    for number in 0..24 {
+        fixture.write(&format!("IMG_21{number:02}.jpg"), scene(number % 5));
+    }
+    let sidecar = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:CreatorTool="Adobe Photoshop Lightroom Classic 14.0 (Macintosh)" xmp:Rating="4"/></rdf:RDF></x:xmpmeta>"#;
+    for number in 2..4 {
+        fixture.write(&format!("IMG_21{number:02}.xmp"), sidecar);
+    }
+    Mac::new(fixture)
+}
+
+/// Goes to full screen. A rename that is still going on tells its end there.
+#[track_caller]
+fn to_full_screen(window: &mut Window, mac: &Mac, is_renaming: bool) {
+    let mover = is_renaming.then(|| {
+        let at = middle_of(window, "menu-1");
+        click_at(window, at, PointerButton::Primary);
+        let path = mac.fixture.path("menu-1.jpg");
+        let mover = window.app().library.freeze(&[path]);
+        window.press_with(CMD | Modifiers::SHIFT, Key::R);
+        window.until("the window for names", |app| app.is_renaming());
+        window.harness.run_steps(4);
+        type_pattern(window, "again-{counter:1}");
+        window.click("Rename anyway");
+        window.until("the start", |app| !app.is_renaming());
+        mover
+    });
+    window.press(Key::F);
+    window.harness.run_steps(6);
+    drop(mover);
+    until_done(window);
+    assert!(window.app().is_full_screen());
+}
+
+/// Where the messages are that contain these texts.
+#[track_caller]
+fn places(window: &Window, texts: &[&str]) -> Vec<Rect> {
+    let place = |text: &&str| {
+        let mut all = window.harness.query_all_by_label_contains(text);
+        let first = all.next().unwrap_or_else(|| panic!("no “{text}”"));
+        first.rect()
+    };
+    texts.iter().map(place).collect()
+}
+
+#[track_caller]
+fn assert_apart(places: &[Rect], screen: Rect) {
+    for (index, place) in places.iter().enumerate() {
+        assert!(screen.contains_rect(*place), "{index}: {place:?}");
+        for other in &places[index + 1..] {
+            let both = place.intersect(*other);
+            assert!(!both.is_positive(), "{place:?} covers {other:?}");
+        }
+    }
+}
+
+#[test]
+fn all_messages_fit_a_small_window_together() {
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
+    for is_cut_off in [false, true] {
+        let mac = known_to_lightroom();
+        let mut window = with_messages(&mac, is_cut_off, (900.0, 600.0), 1.0);
+        let damaged = "Studio could not open the photo. It is damaged.";
+        let unread = "Darkroom could not open the photo.";
+        let first = if is_cut_off { "cannot be read" } else { NOTICE };
+        let mut texts = vec![damaged, unread, first, NOT_SAVED];
+        if !is_cut_off {
+            texts.push("2 photos renamed.");
+        }
+        let shown = places(&window, &texts);
+        assert_apart(&shown, screen);
+        // There is still a row of photos above them.
+        let top = shown.iter().map(Rect::top).fold(f32::MAX, f32::min);
+        let cells = window.harness.get_all_by_role(Role::ListBoxOption);
+        let whole = cells.filter(|cell| cell.rect().bottom() <= top);
+        assert!(whole.count() > 0);
+
+        to_full_screen(&mut window, &mac, !is_cut_off);
+        let mut texts = vec![damaged, unread];
+        if !is_cut_off {
+            texts.extend([
+                "1 of these photos has been in Lightroom.",
+                "1 photo renamed.",
+            ]);
+        }
+        assert_apart(&places(&window, &texts), screen);
+    }
+}
+
+/// `CULLER_FRAMES=<folder> cargo test -p culler-app --test open_in messages_frames -- --ignored`
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn messages_frames() {
+    let folder = PathBuf::from(std::env::var_os("CULLER_FRAMES").unwrap());
+    for (width, height, scale) in [
+        (900.0, 600.0, 1.0),
+        (900.0, 600.0, 2.0),
+        (1440.0, 900.0, 2.0),
+    ] {
+        for is_cut_off in [false, true] {
+            let mac = known_to_lightroom();
+            let mut window = with_messages(&mac, is_cut_off, (width, height), scale);
+            let what = if is_cut_off { "cut-off" } else { "renamed" };
+            let save = |window: &mut Window, place: &str| {
+                window.harness.run_steps(8);
+                let image = window.harness.render().unwrap();
+                let file = format!("messages-{what}{place}-{width}-{scale}x.png");
+                image.save(folder.join(file)).unwrap();
+            };
+            save(&mut window, "");
+            to_full_screen(&mut window, &mac, !is_cut_off);
+            save(&mut window, "-full-screen");
+        }
     }
 }
