@@ -25,7 +25,7 @@ use crate::quit::Quit;
 use crate::settings::{Settings, SettingsFile};
 use crate::textures::Textures;
 use crate::theme;
-use crate::tree::{ListVolumes, Root, Tree};
+use crate::tree::{ChooseFolder, ListVolumes, Root, Tree};
 use crate::ui;
 use crate::ui::filter::MenuState;
 use crate::ui::folders::PanelState;
@@ -47,6 +47,7 @@ pub struct Config {
     pub places: Vec<Root>,
     pub volumes: ListVolumes,
     pub icons: IconSource,
+    pub choose_folder: ChooseFolder,
     /// What is wrong with the app as installed.
     pub problem: Option<String>,
     pub unsaved: Unsaved,
@@ -87,6 +88,7 @@ impl Config {
             settings_file,
             places,
             volumes: Arc::new(platform::volumes),
+            choose_folder: Arc::new(platform::choose_folder),
             icons: system(),
         }
     }
@@ -148,6 +150,7 @@ pub struct CullerApp {
     pub(crate) panel: PanelState,
     pub(crate) filter_menu: MenuState,
     pub(crate) icons: Icons,
+    pub(crate) choose_folder: ChooseFolder,
     /// The folders in the open one that the grid shows, before the photos.
     pub(crate) tiles: Arc<[PathBuf]>,
     /// The focused one of them. A folder is never selected: while one has the
@@ -225,6 +228,7 @@ impl CullerApp {
             panel: PanelState::default(),
             filter_menu: MenuState::default(),
             icons,
+            choose_folder: config.choose_folder,
             tiles: Arc::default(),
             tile: None,
             arriving: None,

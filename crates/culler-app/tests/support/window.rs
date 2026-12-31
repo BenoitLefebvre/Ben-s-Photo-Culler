@@ -59,6 +59,7 @@ impl Fixture {
             }],
             volumes: Arc::new(Vec::new),
             icons: Arc::new(|_, _| None),
+            choose_folder: Arc::new(|_, _| panic!("nobody asked for a folder")),
             problem: None,
             unsaved: Unsaved::open(self.config.path().join("unsaved.txt")),
         }
