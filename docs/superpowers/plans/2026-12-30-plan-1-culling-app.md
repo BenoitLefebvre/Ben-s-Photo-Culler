@@ -371,6 +371,17 @@ Requirements: the spec's "Focus point" and "Highlight and shadow warnings". Cano
 - [ ] **Step 1:** Write failing tests: both formats; a point through rotation and crop; a point outside the crop; damaged maker notes; warnings only for 0 and 255 in all channels; histogram totals.
 - [ ] **Step 2:** Implement; work on pixels happens on workers. **Step 3:** Render frames and compare the point with the sharp area on sample photos. Tests pass. Commit.
 
+### Task 11g: Zoomed area in the preview, and the focus point as an option
+
+**Files:** modify `crates/culler-app/src/{zoom,command,app/inspect,app/loupe,ui/details,ui/inspect,ui/loupe}.rs`; tests in `zoom.rs`, `crates/culler-app/tests/{loupe,inspect}.rs`. Comes after Task 11c.
+
+Requirements: "Zoomed area in the preview" in the spec's "Full-screen and compare", and "Focus point".
+
+- [ ] **Step 1:** Write failing tests for the rectangle: none at fit, in the grid and with several photos selected; its place and size at 100%, 400% and Fill, with crop, crop angle and rotation, and when only one side is larger than the window; it follows scrolling, panning, the window's size and the next photo with "Keep zoom".
+- [ ] **Step 2:** Write failing tests for dragging: the photo moves with the pointer so that the grabbed point stays under it; it stops at the edges and starts again only when the pointer is back; a press elsewhere brings the rectangle there; leaving the preview while dragging keeps the drag; a photo change ends it; no rating, selection or zoom change comes from it; the drag does not scroll the panel.
+- [ ] **Step 3:** Write failing tests for the focus point: `A` changes no zoom; it stays on for the next photo; `Shift+A` zooms to the point and back; the mark is in the preview too, with the rectangle around it.
+- [ ] **Step 4:** Implement. Tests pass. Look at frames with rectangle, focus point and warnings together. Commit.
+
 ### Task 11d: Search, copy names and progress
 
 **Files:** `crates/culler-core/src/view.rs`, `crates/culler-app/src/{app,command}.rs`, `src/ui/{toolbar,status}.rs`; tests beside each.
