@@ -3,7 +3,7 @@
 
 use culler_core::PhotoId;
 use culler_xmp::{Label, Rating};
-use eframe::egui::{self, MouseWheelSource, Pos2, TouchPhase, ViewportCommand};
+use eframe::egui::{self, MouseWheelSource, Pos2, TouchPhase, Vec2, ViewportCommand};
 
 use super::{CullerApp, Mode};
 use crate::theme;
@@ -41,6 +41,9 @@ pub(crate) struct LoupeState {
     /// To zoom in or out, as soon as the size of the photo is known.
     pub toggle: Option<Around>,
     pub view: Option<View>,
+    /// While the rectangle in the preview is dragged: from the pointer to where
+    /// the middle of the loupe is in the preview.
+    pub grabbed: Option<Vec2>,
     /// When the zoom last changed, while that is shown, and how much of the
     /// space below that is taken. See `Message::raised`.
     pub zoomed: Option<f64>,
@@ -117,6 +120,7 @@ impl LoupeState {
             self.toggle = None;
         }
         self.view = None;
+        self.grabbed = None;
         self.zoomed = None;
         self.waiting = None;
         self.large.clear();

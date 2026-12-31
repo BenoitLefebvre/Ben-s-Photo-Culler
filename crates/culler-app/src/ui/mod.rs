@@ -14,6 +14,7 @@ mod loupe_bar;
 mod marks;
 mod message;
 mod name_bar;
+mod part;
 mod path_bar;
 mod rating;
 pub(crate) mod search;

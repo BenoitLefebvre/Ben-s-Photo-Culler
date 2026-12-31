@@ -152,6 +152,43 @@ impl View {
         self.rect
     }
 
+    /// What the user has chosen, as far as it is possible.
+    pub fn zoom(&self) -> Zoom {
+        self.zoom
+    }
+
+    /// The part of the photo that is on screen, as fractions of its width and
+    /// height.
+    pub fn visible(&self) -> Rect {
+        let on_screen = self.rect.intersect(self.area);
+        let part = |at: Pos2| ((at - self.rect.min) / self.rect.size()).to_pos2();
+        Rect::from_min_max(part(on_screen.min), part(on_screen.max))
+    }
+
+    /// What is in the middle of the space, as fractions too. Near an edge, that
+    /// is not the middle of what is visible.
+    pub fn center(&self) -> Vec2 {
+        self.zoom.center
+    }
+
+    /// With `center` in the middle of the space, as far as the edges allow it.
+    pub fn moved_to(&self, center: Vec2) -> Self {
+        let zoom = Zoom {
+            center,
+            ..self.zoom
+        };
+        Self::new(self.size, self.area, self.pixels_per_point, zoom)
+    }
+
+    /// Whether `zoom` would show the same.
+    pub fn is_at(&self, zoom: Zoom) -> bool {
+        let other = Self::new(self.size, self.area, self.pixels_per_point, zoom);
+        let is_as_large = self.factor() / other.factor() < SAME;
+        is_as_large
+            && other.factor() / self.factor() < SAME
+            && (self.corner - other.corner).length() < 1.0
+    }
+
     /// The size of the photo as shown, in its own pixels.
     pub fn size(&self) -> Vec2 {
         self.size
@@ -703,5 +740,42 @@ mod tests {
         for none in [Focus::Unread, Focus::NotRecorded, Focus::CroppedAway] {
             assert_eq!(centered(LANDSCAPE, none), None);
         }
+    }
+
+    #[test]
+    fn the_visible_part_is_what_is_on_screen() {
+        let all = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        assert_eq!(fit(LANDSCAPE).visible(), all);
+        let actual = view(LANDSCAPE, zoom_at(1.0, 0.5, 0.5)).visible();
+        assert_near(actual.size(), vec2(2000.0 / 6000.0, 1400.0 / 4000.0));
+        assert_near(actual.center().to_vec2(), vec2(0.5, 0.5));
+        // As much as there is, if one side fits.
+        let filled = view(PORTRAIT, zoom_at(0.5, 0.5, 0.3)).visible();
+        assert_near(filled.size(), vec2(1.0, 1400.0 / 3000.0));
+        // Nothing beyond the edge.
+        let corner = view(LANDSCAPE, zoom_at(4.0, 0.0, 1.0)).visible();
+        assert_near(corner.left_bottom().to_vec2(), vec2(0.0, 1.0));
+    }
+
+    #[test]
+    fn moving_the_center_stops_at_the_edges() {
+        let middle = view(LANDSCAPE, zoom_at(1.0, 0.5, 0.5));
+        let moved = middle.moved_to(vec2(0.4, 0.6));
+        assert_eq!(moved.factor(), 1.0);
+        assert_near(moved.center(), vec2(0.4, 0.6));
+        let edge = middle.moved_to(vec2(-3.0, 0.5)).visible();
+        assert_eq!(edge.left(), 0.0);
+        assert_eq!(fit(LANDSCAPE).moved_to(vec2(0.1, 0.1)), fit(LANDSCAPE));
+    }
+
+    fn zoom_at(factor: f32, x: f32, y: f32) -> Zoom {
+        Zoom {
+            factor: Some(factor),
+            center: vec2(x, y),
+        }
+    }
+
+    fn assert_near(a: Vec2, b: Vec2) {
+        assert!((a - b).length() < 1e-3, "{a:?} {b:?}");
     }
 }

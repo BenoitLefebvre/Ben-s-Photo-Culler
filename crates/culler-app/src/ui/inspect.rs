@@ -30,12 +30,29 @@ pub fn marks(
     sizes: &[Size],
     rect: Rect,
 ) {
+    warnings(ui, app, painter, id, sizes, rect);
+    focus(app, painter, id, sizes, rect);
+}
+
+/// Colors what is pure white or pure black, if that is on.
+pub fn warnings(
+    ui: &Ui,
+    app: &mut CullerApp,
+    painter: &Painter,
+    id: PhotoId,
+    sizes: &[Size],
+    rect: Rect,
+) {
     if app.inspection.shows_warnings
         && let Some((marks, _)) = app.library.marks(id, sizes, app.look)
     {
         let textures = &mut app.inspection.marks;
         textures.paint(ui.ctx(), painter, &marks, rect);
     }
+}
+
+/// Marks where the camera focused, if that is on.
+pub fn focus(app: &mut CullerApp, painter: &Painter, id: PhotoId, sizes: &[Size], rect: Rect) {
     // Else what is drawn is from before a change of the crop.
     let is_current = |&size: &Size| app.library.current_image(id, size, app.look).is_some();
     if app.inspection.shows_focus

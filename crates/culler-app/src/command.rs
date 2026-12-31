@@ -35,8 +35,11 @@ pub enum Command {
     Back,
     /// Switches between the camera's original and the edited look.
     ToggleLook,
-    /// Marks where the camera focused, and in the loupe zooms there.
+    /// Marks where the camera focused.
     ToggleFocus,
+    /// Switches between the place where the camera focused, at the default zoom,
+    /// and the whole photo.
+    ZoomToFocus,
     /// Marks what is pure white or pure black.
     ToggleWarnings,
     Undo,
@@ -99,6 +102,7 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
         Key::Num7 => label(Label::Yellow),
         Key::Num8 => label(Label::Green),
         Key::Num9 => label(Label::Blue),
+        Key::A if mods.shift => Command::ZoomToFocus,
         Key::X if mods.shift => Command::KeepSelected,
         _ if mods.shift => return None,
         Key::G => Command::ToggleStack,
@@ -233,6 +237,7 @@ mod tests {
             (Key::Escape, none, Command::Back),
             (Key::O, none, Command::ToggleLook),
             (Key::A, none, Command::ToggleFocus),
+            (Key::A, Modifiers::SHIFT, Command::ZoomToFocus),
             (Key::W, none, Command::ToggleWarnings),
             (Key::Enter, none, Command::OpenFolder),
             (Key::ArrowUp, CMD, Command::OpenParent),
@@ -251,7 +256,7 @@ mod tests {
     fn other_combinations_do_nothing() {
         for (key, mods) in [
             (Key::C, Modifiers::NONE),
-            (Key::A, Modifiers::SHIFT),
+            (Key::A, CMD.plus(Modifiers::SHIFT)),
             (Key::W, CMD),
             (Key::F, CMD | Modifiers::SHIFT),
             (Key::C, CMD),

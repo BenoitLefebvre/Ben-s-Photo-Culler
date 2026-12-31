@@ -1331,6 +1331,38 @@ fn n_does_not_call_a_photo_the_last_one_while_others_are_read() {
 }
 
 #[test]
+fn keep_the_selected_waits_for_ratings_that_are_not_read_yet() {
+    let tap = Tap::new();
+    let (_fixture, mut window) = with_one_unread(&tap, &[]);
+    click(&mut window, "b", Modifiers::NONE);
+    window.press(Key::G);
+    window.press_with(SHIFT, Key::X);
+    window.until_text("Still reading 1 photo of this stack. Nothing was rejected.");
+    let names = ["b", "c", "d"];
+    let three = STARS(3);
+    assert_eq!(ratings(&mut window, names), [three, None, three]);
+    tap.open();
+    let id = window.id("c");
+    window.until("the rating", |app| app.library.has_marks_answer(id));
+    assert_eq!(ratings(&mut window, names), [three, STARS(5), three]);
+    window.press_with(SHIFT, Key::X);
+    assert_eq!(ratings(&mut window, names), [three, REJECTED, REJECTED]);
+}
+
+#[test]
+fn an_unread_photo_that_is_kept_does_not_stop_the_rejection_of_the_rest() {
+    let tap = Tap::new();
+    let (_fixture, mut window) = with_one_unread(&tap, &[]);
+    click(&mut window, "b", Modifiers::NONE);
+    window.press(Key::G);
+    click(&mut window, "c", Modifiers::NONE);
+    window.press_with(SHIFT, Key::X);
+    let names = ["b", "c", "d"];
+    assert_eq!(ratings(&mut window, names), [REJECTED, None, REJECTED]);
+    tap.open();
+}
+
+#[test]
 fn n_and_keeping_the_selected_at_once_reject_nothing() {
     let fixture = two_bursts();
     let mut window = loaded(&fixture, 7);
