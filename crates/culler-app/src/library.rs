@@ -361,6 +361,10 @@ impl Library {
             self.tools.outbox.wake();
         }
         self.ratings.load_more();
+        if let Some(text) = self.ratings.take_differences() {
+            self.errors.push(text);
+            has_changed = true;
+        }
         has_changed
     }
 

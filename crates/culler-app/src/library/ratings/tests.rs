@@ -308,7 +308,7 @@ impl Fixture {
         fs::rename(&from, &to).unwrap();
         let mut photos = scan(self.folder.path(), false).unwrap().into_iter();
         let photo = photos.find(|photo| photo.primary == to);
-        self.ratings.relocate(&[Moved { from, to: photo }]);
+        self.ratings.relocate(&[Moved { from, to: photo }], true);
         self.photos[0] = to;
     }
 
@@ -495,7 +495,9 @@ fn photos_that_swap_their_names_keep_their_ratings() {
         from: from.clone(),
         to: photos.iter().find(|photo| photo.primary == *to).cloned(),
     };
-    fixture.ratings.relocate(&[moved(&a, &b), moved(&b, &a)]);
+    fixture
+        .ratings
+        .relocate(&[moved(&a, &b), moved(&b, &a)], true);
     for photo in [&a, &b] {
         fixture.ratings.thaw(photo);
     }
@@ -515,7 +517,7 @@ fn a_rating_of_a_photo_nobody_can_find_is_reported() {
     fixture.freeze();
     fixture.rate(4);
     let from = fixture.photos[0].clone();
-    fixture.ratings.relocate(&[Moved { from, to: None }]);
+    fixture.ratings.relocate(&[Moved { from, to: None }], true);
     assert_eq!(fixture.ratings.pending(), 0);
     let unsaved = fixture.ratings.unsaved();
     assert_eq!(unsaved.len(), 1);

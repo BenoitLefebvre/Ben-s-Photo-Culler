@@ -146,15 +146,18 @@ fn a_repair_waits_for_a_rating_given_just_before() {
 fn a_rating_of_half_a_pair_goes_to_the_pair_or_is_refused() {
     let (mut given, mut refused) = (0, 0);
     for count in 0..8 {
-        for is_both in [false, true] {
+        for (is_both, has_sidecar) in [(false, true), (true, true), (false, false), (true, false)] {
             let (hook, is_failing, repairing) = fails_from(count);
             let mut desk = Desk::with(&["a.cr3", "a.jpg"], hook);
             desk.stops.push(repairing.clone());
-            fs::write(desk.path("in/a.xmp"), sidecar(1, "CR3")).unwrap();
+            if has_sidecar {
+                fs::write(desk.path("in/a.xmp"), sidecar(1, "CR3")).unwrap();
+            }
             desk.library.refocused();
             desk.until(|library| {
-                let one = library.photos()[0].xmp.rating == Some(Rating::Stars(1));
-                one.then_some(())
+                let stars = has_sidecar.then_some(Rating::Stars(1));
+                let photo = library.photos().first()?;
+                (photo.xmp.rating == stars).then_some(())
             });
             let ids = desk.listed(1);
             desk.start(&ids, Order::Rename([(ids[0], "b".into())].into()), false);
@@ -357,8 +360,6 @@ const STATES: [State; 6] = [
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Event {
     RawComes,
-    /// Its sidecar was there before.
-    RatedRawComes,
     /// Beside a JPEG and a HEIF.
     RawJoinsTwo,
     /// Its JPEG stays.
@@ -372,9 +373,8 @@ enum Event {
     Repaired,
 }
 
-const EVENTS: [Event; 9] = [
+const EVENTS: [Event; 8] = [
     Event::RawComes,
-    Event::RatedRawComes,
     Event::RawJoinsTwo,
     Event::RawGoes,
     Event::JpegGoes,
@@ -383,6 +383,14 @@ const EVENTS: [Event; 9] = [
     Event::PutBack,
     Event::Repaired,
 ];
+
+/// What `a.xmp` says at the start: 1 star, for a file of this type.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum First {
+    Nothing,
+    Jpeg,
+    Raw,
+}
 
 /// What became of a rating of 4 stars.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -393,18 +401,16 @@ enum End {
     Silent,
 }
 
-fn end_of(state: State, event: Event) -> End {
-    let case = format!("{state:?}, {event:?}");
+fn end_of(first: First, state: State, event: Event) -> End {
+    let case = format!("{first:?}, {state:?}, {event:?}");
     let files: &[&str] = match event {
-        Event::RawComes | Event::RatedRawComes | Event::RawJoinsTwo => &["a.jpg"],
+        Event::RawComes | Event::RawJoinsTwo => &["a.jpg"],
         _ => &["a.cr3", "a.jpg"],
     };
     let is_run = matches!(event, Event::Renamed | Event::Moved | Event::PutBack);
     // So many names are given before it fails, and the RAW is among them.
-    let count = match state {
-        State::Failed => 2,
-        _ => 1,
-    };
+    let has_sidecar = first != First::Nothing || state == State::Failed;
+    let count = if has_sidecar { 2 } else { 1 };
     let (is_failing, is_stopping) = (
         Arc::new(AtomicBool::new(true)),
         Arc::new(AtomicBool::new(false)),
@@ -437,14 +443,19 @@ fn end_of(state: State, event: Event) -> End {
     if event == Event::RawJoinsTwo {
         fs::write(desk.path("in/a.heic"), "photo").unwrap();
     }
-    match (state, event) {
-        (State::Failed, _) => fs::write(desk.path("in/a.xmp"), "<x:xmpmeta").unwrap(),
-        (_, Event::RatedRawComes) => fs::write(desk.path("in/a.xmp"), sidecar(1, "CR3")).unwrap(),
-        _ => {}
+    let content = match (state, first) {
+        (State::Failed, _) => Some(b"<x:xmpmeta".to_vec()),
+        (_, First::Nothing) => None,
+        (_, First::Jpeg) => Some(sidecar(1, "JPG")),
+        (_, First::Raw) => Some(sidecar(1, "CR3")),
+    };
+    if let Some(content) = content {
+        fs::write(desk.path("in/a.xmp"), content).unwrap();
     }
     desk.library.refocused();
     let count = if event == Event::RawJoinsTwo { 2 } else { 1 };
     desk.listed(count);
+    desk.quiet();
     if event == Event::Repaired {
         let ids = desk.listed(1);
         desk.start(&ids, Order::Rename([(ids[0], "b".into())].into()), false);
@@ -462,6 +473,11 @@ fn end_of(state: State, event: Event) -> End {
     // With a pair in two places, each of its files in turn would do; the JPEG is the
     // one that disappears.
     let photo = photos.last().unwrap().clone();
+    let earlier = match (first, event) {
+        // The photo is the RAW by then, with what that had.
+        (First::Raw, Event::RawComes) => rate(1).rating,
+        _ => photo.xmp.rating,
+    };
     if state == State::Held {
         desk.library.ratings.reload(&photo.primary);
         desk.library.ratings.load_more();
@@ -485,7 +501,7 @@ fn end_of(state: State, event: Event) -> End {
     }
     let folder = if state == State::Away { "gone" } else { "in" };
     match event {
-        Event::RawComes | Event::RatedRawComes | Event::RawJoinsTwo => {
+        Event::RawComes | Event::RawJoinsTwo => {
             fs::write(desk.path(folder).join("a.cr3"), "raw").unwrap();
         }
         Event::RawGoes => fs::remove_file(desk.path(folder).join("a.cr3")).unwrap(),
@@ -544,74 +560,330 @@ fn end_of(state: State, event: Event) -> End {
         (is_over && library.frozen.is_empty() && library.pending_saves() == 0).then_some(())
     });
     desk.library.refocused();
-    let is_here = event != Event::Moved || !desk.path("out/a.cr3").exists();
-    let folder = desk.path(if is_here { "in" } else { "out" });
-    let start = Instant::now();
-    loop {
-        desk.library.poll();
+    let end = desk.end(event);
+    if is_run && end == End::Kept {
+        // Its sidecar has gone along, so there is nothing to tell.
+        let errors = desk.library.errors();
+        assert!(
+            !errors.iter().any(|line| line.contains(" had ")),
+            "{case}: {errors:?}"
+        );
+    }
+    if end == End::Silent {
+        println!(
+            "{case}: {:?}, {:?}, {:?}",
+            desk.names("in"),
+            desk.library.errors(),
+            desk.library.notice()
+        );
+    }
+    if end == End::Kept && !desk.undo_and_redo(&case, earlier) {
+        return End::Silent;
+    }
+    end
+}
+
+/// What a new start shows for a photo of a scan, which does not look whether the
+/// sidecar is for another file.
+fn rating_after_start(photo: &Photo) -> Option<Rating> {
+    let path = &photo.sidecar.path;
+    let data = fs::read(path)
+        .ok()
+        .and_then(|data| culler_xmp::parse(&data).ok());
+    let named = data.and_then(|data| data.sidecar_for_extension);
+    let mut files = std::iter::once(&photo.primary).chain(&photo.paired);
+    let is_own = named.is_none_or(|named| {
+        files.any(|file| file.extension().unwrap().eq_ignore_ascii_case(&named))
+    });
+    if is_own {
+        return rating_in(path);
+    }
+    let mut name = photo.primary.clone().into_os_string();
+    name.push(".xmp");
+    rating_in(Path::new(&name))
+}
+
+impl Desk {
+    /// Nothing is to be read, saved or moved for half a second.
+    fn quiet(&mut self) {
+        let mut since = Instant::now();
+        self.until(|library| {
+            let mut photos = library.photos.iter();
+            let is_settled = photos.all(|photo| library.ratings.is_settled(&photo.primary));
+            let is_busy = library.is_working_on_files() || library.pending_saves() > 0;
+            if !is_settled || is_busy {
+                since = Instant::now();
+            }
+            (since.elapsed() > Duration::from_millis(500)).then_some(())
+        });
+    }
+
+    /// Whether a photo has these stars, in the list and after a new start.
+    fn has(&self, rating: Option<Rating>) -> bool {
+        let is_out = self.path("out/a.cr3").exists();
+        let folder = self.path(if is_out { "out" } else { "in" });
         let photos = culler_core::scan(&folder, false).unwrap();
-        let four = rate(4).rating;
-        let is_saved = photos
-            .iter()
-            .any(|photo| rating_in(&photo.sidecar.path) == four);
-        let mut shown = desk.library.photos().iter();
-        if is_saved && (!is_here || shown.any(|photo| photo.xmp.rating == four)) {
+        let mut saved = photos.iter().map(rating_after_start);
+        let mut shown = self.library.photos().iter().map(|photo| photo.xmp.rating);
+        let is_same = |now: Option<Rating>| {
+            now.unwrap_or(Rating::Stars(0)) == rating.unwrap_or(Rating::Stars(0))
+        };
+        saved.any(is_same) && (is_out || shown.any(is_same))
+    }
+
+    /// What became of the 4 stars, once nothing changes any more.
+    fn end(&mut self, event: Event) -> End {
+        self.quiet();
+        let photos = culler_core::scan(&self.path("in"), false).unwrap();
+        let is_right = self.library.photos().iter().all(|photo| {
+            let there = photos.iter().find(|there| there.primary == photo.primary);
+            there.is_some_and(|there| photo.xmp.rating == rating_after_start(there))
+        });
+        assert_eq!(self.library.photos().len(), photos.len(), "{event:?}");
+        if self.has(rate(4).rating) {
             return End::Kept;
         }
-        let is_quiet = desk.library.photos().len() == if is_here { photos.len() } else { 0 }
-            && start.elapsed() > Duration::from_millis(500);
-        let mut shown = desk.library.photos().iter();
-        // The list says what is in the sidecars. The scan does not look whether that
-        // of a single photo is for another file.
-        let is_right = event == Event::RawGoes
-            || desk.library.photos().iter().all(|photo| {
-                let mut there = photos.iter();
-                let there = there.find(|there| there.primary == photo.primary);
-                there.is_some_and(|there| {
-                    let is_same = photo.sidecar.path == there.sidecar.path;
-                    is_same && photo.xmp.rating == rating_in(&there.sidecar.path)
-                })
-            });
-        let is_told = desk
-            .library
-            .unsaved()
-            .iter()
-            .any(|lost| lost.change == rate(4))
-            || desk
-                .library
+        let library = &self.library;
+        let is_told = library.unsaved().iter().any(|lost| lost.change == rate(4))
+            || library
                 .errors()
                 .iter()
-                .any(|line| line.contains("4 stars") || line.contains("“a.cr3” is gone"))
-            || shown.any(|photo| photo.sidecar_problem.is_some());
-        if is_quiet && is_told && is_right {
-            return End::Told;
+                .any(|line| line.contains("4 stars") && line.contains("still to be found in"))
+            || (library.photos().iter()).any(|photo| photo.sidecar_problem.is_some());
+        match is_told && is_right {
+            true => End::Told,
+            false => End::Silent,
         }
-        if start.elapsed() > Duration::from_secs(4) {
+    }
+
+    /// Takes back the 4 stars, and gives them again. Work on files done since then
+    /// comes first. Returns whether both did that or a message says why not.
+    fn undo_and_redo(&mut self, case: &str, earlier: Option<Rating>) -> bool {
+        let mut is_told = false;
+        let mut files = 0;
+        while let Some(culler_core::Entry::Files(_)) = self.library.undo.next_undo() {
+            self.library.undo();
+            self.quiet();
+            files += 1;
+            if files > 1 {
+                println!("{case}: {:?}", self.library.notice());
+                return self.library.notice().is_some();
+            }
+        }
+        self.library.undo();
+        is_told |= self.library.notice().is_some();
+        self.quiet();
+        is_told |= self
+            .library
+            .errors()
+            .iter()
+            .any(|line| line.contains("1 star "));
+        let now: Vec<_> = self
+            .library
+            .photos()
+            .iter()
+            .map(|photo| photo.xmp.rating)
+            .collect();
+        let is_back = is_told || self.has(earlier);
+        if !is_back {
             println!(
-                "{case}: {:?}, {:?}, {:?}",
-                desk.names("in"),
-                desk.library.errors(),
-                desk.library.notice()
+                "undo, {case}: {now:?} for {earlier:?}, {:?}",
+                self.library.errors()
             );
-            return End::Silent;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        self.library.redo();
+        let is_told = self.library.notice().is_some();
+        self.quiet();
+        let is_again = is_told || self.has(rate(4).rating);
+        if !is_again {
+            println!("redo, {case}");
+        }
+        is_back && is_again
     }
 }
 
 /// Every state that a rating can be in, with every way in which the sidecar of its
 /// photo can change.
-#[test]
-fn no_rating_is_lost_without_a_word_when_its_photo_gets_another_sidecar() {
+fn check_all(first: First) {
     let mut silent = Vec::new();
     for event in EVENTS {
-        let ends = STATES.map(|state| (state, end_of(state, event)));
-        println!("{event:?}: {ends:?}");
-        silent.extend(
-            ends.iter()
-                .filter(|(_, end)| *end == End::Silent)
-                .map(|(state, _)| (*state, event)),
-        );
+        let states = STATES.iter().copied();
+        // One that cannot be read says nothing.
+        let states = states.filter(|state| *state != State::Failed || first == First::Nothing);
+        let ends: Vec<_> = states
+            .map(|state| (state, end_of(first, state, event)))
+            .collect();
+        println!("{first:?}, {event:?}: {ends:?}");
+        let lost = ends.iter().filter(|(_, end)| *end == End::Silent);
+        silent.extend(lost.map(|(state, _)| (*state, event)));
     }
     assert_eq!(silent, []);
+}
+
+#[test]
+fn no_rating_is_lost_without_a_word_when_its_photo_gets_another_sidecar() {
+    check_all(First::Nothing);
+}
+
+#[test]
+fn no_rating_is_lost_without_a_word_when_the_first_sidecar_names_the_jpeg() {
+    check_all(First::Jpeg);
+}
+
+#[test]
+fn no_rating_is_lost_without_a_word_when_the_first_sidecar_names_the_raw() {
+    check_all(First::Raw);
+}
+
+impl Desk {
+    /// Waits until the only photo has this rating, and returns the only message.
+    fn only_error(&mut self, rating: Option<Rating>) -> String {
+        self.quiet();
+        assert_eq!(self.library.photos()[0].xmp.rating, rating);
+        let errors = self.library.errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        errors[0].clone()
+    }
+}
+
+fn names_all(error: &str, parts: &[&str]) {
+    for part in parts {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+}
+
+/// `a.xmp` names the JPEG, and the RAW has used it as long as they were a pair.
+#[test]
+fn a_raw_whose_jpeg_goes_says_that_its_rating_stays_behind() {
+    let mut desk = Desk::new(&["a.jpg"]);
+    desk.is_listed(&["in/a.jpg"]);
+    let id = desk.id_of("in/a.jpg");
+    desk.library.mark(&[id], rate(4));
+    desk.all_saved();
+    fs::write(desk.path("in/a.cr3"), "raw").unwrap();
+    desk.library.refocused();
+    desk.is_listed(&["in/a.cr3"]);
+    desk.quiet();
+    assert_eq!(desk.library.photos()[0].xmp.rating, rate(4).rating);
+    assert_eq!(desk.library.errors(), [""; 0]);
+    fs::remove_file(desk.path("in/a.jpg")).unwrap();
+    desk.library.refocused();
+    let error = desk.only_error(None);
+    names_all(&error, &["“a.cr3”", "no stars", "4 stars", "“a.xmp”"]);
+}
+
+#[test]
+fn a_raw_whose_jpeg_comes_back_says_that_its_rating_is_in_another_sidecar() {
+    let mut desk = Desk::new(&["a.cr3"]);
+    fs::write(desk.path("in/a.xmp"), sidecar(1, "JPG")).unwrap();
+    desk.library.refocused();
+    desk.is_listed(&["in/a.cr3"]);
+    let id = desk.id_of("in/a.cr3");
+    desk.library.mark(&[id], rate(4));
+    desk.all_saved();
+    assert_eq!(rating_in(&desk.path("in/a.cr3.xmp")), rate(4).rating);
+    fs::write(desk.path("in/a.jpg"), "photo").unwrap();
+    desk.library.refocused();
+    let error = desk.only_error(rate(1).rating);
+    names_all(&error, &["“a.cr3”", "1 star ", "4 stars", "“a.cr3.xmp”"]);
+}
+
+#[test]
+fn many_photos_with_other_ratings_give_one_message() {
+    let names: Vec<_> = (0..40).map(|number| format!("{number:02}.cr3")).collect();
+    let mut desk = Desk::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    for name in &names {
+        let stem = desk.path("in").join(name);
+        fs::write(stem.with_extension("xmp"), sidecar(1, "JPG")).unwrap();
+    }
+    desk.library.refocused();
+    desk.listed(40);
+    let ids: Vec<_> = desk.library.photos().iter().map(|photo| photo.id).collect();
+    desk.library.mark(&ids, rate(4));
+    desk.all_saved();
+    for name in &names {
+        let jpeg = desk.path("in").join(name).with_extension("jpg");
+        fs::write(jpeg, "photo").unwrap();
+    }
+    desk.library.refocused();
+    let error = desk.only_error(rate(1).rating);
+    names_all(
+        &error,
+        &["1 star ", "4 stars", ".cr3.xmp", "39 more photos"],
+    );
+}
+
+/// Both halves of a pair were rated and saved, and only one of them had been moved.
+#[test]
+fn a_repair_of_a_pair_with_two_ratings_says_which_it_has() {
+    let mut orders = Vec::new();
+    for (count, first) in [(1, None), (2, Some("CR3")), (2, Some("JPG"))] {
+        let (hook, is_failing, repairing) = fails_from(count);
+        let mut desk = Desk::with(&["a.cr3", "a.jpg"], hook);
+        desk.stops.push(repairing.clone());
+        if let Some(extension) = first {
+            fs::write(desk.path("in/a.xmp"), sidecar(1, extension)).unwrap();
+        }
+        desk.library.refocused();
+        let ids = desk.listed(1);
+        desk.quiet();
+        desk.start(&ids, Order::Rename([(ids[0], "b".into())].into()), false);
+        desk.until(|library| library.leftover().map(|_| ()));
+        desk.library.refocused();
+        desk.until(|library| (library.photos().len() == 2).then_some(()));
+        desk.until(|library| library.frozen.is_empty().then_some(()));
+        let is_raw = |photo: &&Photo| photo.primary.extension().unwrap() == "cr3";
+        orders.push(desk.names("in").contains(&"b.jpg".into()));
+        let photos = desk.library.photos().to_vec();
+        let raw = photos.iter().find(is_raw).unwrap().id;
+        let jpeg = photos.iter().find(|photo| !is_raw(photo)).unwrap().id;
+        desk.library.mark(&[raw], rate(3));
+        desk.library.mark(&[jpeg], rate(4));
+        desk.all_saved();
+        is_failing.store(false, Ordering::SeqCst);
+        repairing.open();
+        desk.library.repair_files();
+        desk.quiet();
+        let errors = desk.library.errors().to_vec();
+        let case = format!("{first:?}, {:?}, {errors:?}", desk.names("in"));
+        // A new sidecar where one is to be moved to: then the files stay in two places.
+        let is_refused = desk.library.leftover().is_some();
+        let photos = desk.library.photos();
+        assert_eq!(photos.len(), if is_refused { 2 } else { 1 }, "{case}");
+        for photo in photos {
+            assert_eq!(photo.xmp.rating, rating_in(&photo.sidecar.path), "{case}");
+        }
+        for given in [3, 4] {
+            let mut photos = photos.iter();
+            let is_kept = photos.any(|photo| photo.xmp.rating == rate(given).rating);
+            let text = format!("{given} stars");
+            let is_told = errors.iter().any(|line| line.contains(&text));
+            assert!(is_kept || is_told, "{given}, {case}");
+        }
+        println!("{case}");
+    }
+    assert!(
+        orders.contains(&true) && orders.contains(&false),
+        "{orders:?}"
+    );
+}
+
+/// The RAW was rated and saved. A newer rating of the JPEG goes over that.
+#[test]
+fn a_raw_that_gets_the_newer_rating_of_its_jpeg_says_what_it_had() {
+    let mut desk = Desk::new(&["a.jpg"]);
+    fs::write(desk.path("in/a.xmp"), sidecar(2, "CR3")).unwrap();
+    desk.library.refocused();
+    desk.is_listed(&["in/a.jpg"]);
+    let photo = desk.library.photos()[0].clone();
+    let mover = desk.library.freeze(std::slice::from_ref(&photo.primary));
+    desk.library.mark(&[photo.id], rate(4));
+    fs::write(desk.path("in/a.cr3"), "raw").unwrap();
+    desk.library.refocused();
+    desk.is_listed(&["in/a.cr3"]);
+    drop(mover);
+    desk.until(|library| library.frozen.is_empty().then_some(()));
+    let error = desk.only_error(rate(4).rating);
+    assert_eq!(rating_in(&desk.path("in/a.xmp")), rate(4).rating);
+    names_all(&error, &["“a.cr3”", "4 stars", "2 stars", "“a.jpg”"]);
 }

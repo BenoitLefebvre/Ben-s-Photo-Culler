@@ -20,8 +20,9 @@ mod moved;
 
 #[cfg(test)]
 pub(crate) use moved::places_of_marks;
+pub(super) use moved::{Follow, follow};
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -29,7 +30,7 @@ use crossbeam_channel::Sender;
 use culler_core::{Photo, PhotoId, Values};
 use culler_xmp::{Change, XmpData};
 
-use super::track::{Embedded, Load, Retry, Source, Track, add, remove_settled};
+use super::track::{Before, Embedded, Load, Retry, Source, Track, add, remove_settled};
 use crate::sidecars::{SidecarEvent, SidecarStore};
 
 /// How many loads the store has at a time. Few enough that a photo the user is
@@ -67,6 +68,10 @@ pub(super) struct Ratings {
     is_closing: bool,
     /// By photo, what was given up and why, until the user has read it.
     lost: BTreeMap<PathBuf, (Change, String)>,
+    /// What photos that are not listed yet were a part of.
+    inherited: HashMap<PathBuf, Vec<Before>>,
+    /// Photos with other marks than before, and what to say about them.
+    differences: Vec<(PathBuf, String)>,
     news: News,
 }
 
@@ -96,6 +101,8 @@ impl Ratings {
             last_retry: 0,
             is_closing: false,
             lost: BTreeMap::new(),
+            inherited: HashMap::new(),
+            differences: Vec::new(),
             news: News::default(),
         }
     }
@@ -121,6 +128,7 @@ impl Ratings {
         if let Some(track) = self.by_photo.get_mut(primary) {
             track.id = id;
             track.is_listed = true;
+            track.heirs.clear();
             if track.path == scanned {
                 track.exists = photo.sidecar.exists;
             }
@@ -133,7 +141,8 @@ impl Ratings {
             }
             return;
         }
-        let track = Track::new(id, extension, extensions, scanned.clone());
+        let mut track = Track::new(id, extension, extensions, scanned.clone());
+        track.before = self.inherited.remove(primary).unwrap_or_default();
         self.by_photo.insert(primary.clone(), track);
         self.use_sidecar(primary, scanned);
         if let Some(track) = self.by_photo.get_mut(primary) {
@@ -156,6 +165,7 @@ impl Ratings {
         for primary in photos {
             self.unlist(&primary);
         }
+        self.inherited.clear();
     }
 
     /// Sets the XMP found in the photo itself, if any.
@@ -164,6 +174,7 @@ impl Ratings {
             track.embedded = embedded;
             track.reading = Embedded::Read;
             self.send(primary);
+            self.compare(primary);
         }
     }
 
@@ -210,9 +221,11 @@ impl Ratings {
         let is_held = track.is_held();
         if !track.is_listed && !is_held && !track.is_frozen {
             let path = track.path.clone();
-            self.by_photo.remove(primary);
             if self.by_sidecar.get(&path).is_some_and(|p| p == primary) {
                 self.by_sidecar.remove(&path);
+            }
+            if let Some(track) = self.by_photo.remove(primary) {
+                self.hand_down(primary, track);
             }
         } else if track.is_frozen {
             // The sidecar in use must stay known to whoever moves it. `thaw`
@@ -234,11 +247,15 @@ impl Ratings {
     }
 
     /// Makes `path` the sidecar of a photo. Its content is then unknown, and
-    /// changes not yet saved go there.
+    /// changes not yet saved go there. This is the one place where a photo gets
+    /// another sidecar while it stays where it is; see `relocate` for the others.
     fn use_sidecar(&mut self, primary: &Path, path: PathBuf) {
         let Some(track) = self.by_photo.get_mut(primary) else {
             return;
         };
+        if track.path != path {
+            track.note_before(primary);
+        }
         track.hold_all(&path);
         let old = std::mem::replace(&mut track.path, path.clone());
         track.load = Load::Queued;
@@ -448,6 +465,7 @@ impl Ratings {
             SidecarEvent::Loaded { data, .. } => {
                 if !owner.owns(&data) {
                     self.use_own_sidecar(&primary);
+                    self.note_foreign(&primary, &path, Some(&data));
                     return;
                 }
                 track.is_answered = true;
@@ -456,7 +474,7 @@ impl Ratings {
                 track.exists |= data != XmpData::default();
                 track.confirmed = Some(data);
                 track.update_shown();
-                self.news.errors.extend(track.compare_parts(&primary));
+                track.note_replaced(&primary);
                 if is_answer && matches!(track.load, Load::Asked | Load::Failed) {
                     track.load = Load::Loaded;
                     track.retry = Retry::Unused;
@@ -491,6 +509,7 @@ impl Ratings {
             SidecarEvent::Foreign { .. } => {
                 if !is_moot {
                     self.use_own_sidecar(&primary);
+                    self.note_foreign(&primary, &path, None);
                 }
                 return;
             }
@@ -552,7 +571,65 @@ impl Ratings {
                 }
             }
         }
+        self.compare(&primary);
         self.tidy(&primary);
+    }
+
+    /// The sidecar at `path` is not that of this photo, and says `data`, if that is
+    /// known. So another app may have replaced what the photo had there.
+    fn note_foreign(&mut self, primary: &Path, path: &Path, data: Option<&XmpData>) {
+        if let Some(track) = self.by_photo.get_mut(primary) {
+            let all = track.before.iter_mut();
+            for before in all.filter(|before| before.sidecar == path) {
+                before.is_there = data
+                    .is_some_and(|data| data.rating == before.rating && data.label == before.label);
+            }
+        }
+    }
+
+    /// Compares what a photo has now with what was saved for it before, once both
+    /// are certain.
+    fn compare(&mut self, primary: &Path) {
+        if let Some(track) = self.by_photo.get_mut(primary)
+            && track.is_listed
+            && !track.before.is_empty()
+            && track.load == Load::Loaded
+            && !track.is_frozen
+            && !track.is_stale
+            && !track.is_pending()
+        {
+            let sentences = track.compare(primary).into_iter();
+            let sentences = sentences.map(|sentence| (primary.to_owned(), sentence));
+            self.differences.extend(sentences);
+        }
+    }
+
+    /// One text about all photos that have other marks than before, once there is
+    /// nothing more to be compared soon.
+    pub fn take_differences(&mut self) -> Option<String> {
+        let (first, _) = self.differences.first()?;
+        let is_comparing = |track: &Track| {
+            let is_coming = matches!(track.load, Load::Queued | Load::Asked)
+                || track.load == Load::Loaded && track.is_pending();
+            track.is_listed && !track.before.is_empty() && !track.is_frozen && is_coming
+        };
+        if self.by_photo.values().any(is_comparing) {
+            return None;
+        }
+        let (own, others): (Vec<_>, Vec<_>) =
+            (self.differences.iter()).partition(|(photo, _)| photo == first);
+        let others: HashSet<_> = others.into_iter().map(|(photo, _)| photo).collect();
+        let mut text: Vec<_> = own.into_iter().map(|(_, text)| text.clone()).collect();
+        match others.len() {
+            0 => {}
+            1 => text.push("The same goes for one more photo.".into()),
+            count => text.push(format!(
+                "The same goes for {} more photos.",
+                crate::numbers::count(count)
+            )),
+        }
+        self.differences.clear();
+        Some(text.join(" "))
     }
 
     /// The number of photos with changes that are neither saved nor given up.

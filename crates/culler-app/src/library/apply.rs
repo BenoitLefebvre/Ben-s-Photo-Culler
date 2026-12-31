@@ -369,13 +369,15 @@ impl Library {
         self.finish_list();
         if !changes.moved.is_empty() {
             self.note_respelled(&changes.moved);
-            self.relocate(&changes.moved);
+            self.relocate(&changes.moved, false);
             for to in changes.moved.iter().filter_map(|moved| moved.to.as_ref()) {
                 self.ratings.reload(&to.primary);
             }
         }
         let joined = self.join_before(&mut changes);
-        self.tell_parted(&changes.parted);
+        for (raw, part) in &changes.parted {
+            self.ratings.part(raw, part);
+        }
         // The app may have moved a photo to where a scan then finds it anew.
         let known = changes.added.extract_if(.., |photo| {
             let id = self.ids.get(&photo.primary);

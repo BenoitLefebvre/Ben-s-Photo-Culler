@@ -116,17 +116,43 @@ pub(super) struct Track {
     pub is_stale: bool,
     /// Why the sidecar could not be read or saved.
     pub problem: Option<String>,
-    /// The JPEG and HEIF files that were photos of their own before. The user is told
-    /// if the sidecar of the pair says something else than theirs.
-    pub parts: Vec<Part>,
+    /// What was saved for the photo in other sidecars than this one, until it is
+    /// known what this one says. The user is told of what differs.
+    pub before: Vec<Before>,
+    /// A photo that belongs to this one now, and what was still to be saved for it.
+    /// That goes over what is saved for this one.
+    pub taken_over: Option<(PathBuf, Change)>,
+    /// If this photo is gone: those that were a part of it and are photos of their
+    /// own now.
+    pub heirs: Vec<PathBuf>,
 }
 
-/// A photo that belongs to a RAW now, and what its own sidecar said.
-pub(super) struct Part {
+/// Marks saved in a sidecar that a photo does not use any more.
+#[derive(Clone)]
+pub(super) struct Before {
+    /// The photo they were given to.
     pub photo: PathBuf,
     pub sidecar: PathBuf,
+    /// Whether the sidecar is known to still have them.
+    pub is_there: bool,
     pub rating: Option<Rating>,
     pub label: Option<Label>,
+    /// Newer marks, which were still to be saved and go along.
+    pub pending: Change,
+    pub reason: Reason,
+}
+
+/// Why a photo has other marks than before.
+#[derive(Clone, PartialEq)]
+pub(super) enum Reason {
+    /// It uses another sidecar.
+    Itself,
+    /// It has become a pair with that photo.
+    Joined,
+    /// It was a part of that photo, which is gone.
+    Gone,
+    /// It got those of this photo, which were newer.
+    Replaced(PathBuf),
 }
 
 impl Track {
@@ -158,73 +184,122 @@ impl Track {
             label_before: Source::Nobody,
             is_stale: false,
             problem: None,
-            parts: Vec::new(),
+            before: Vec::new(),
+            taken_over: None,
+            heirs: Vec::new(),
         }
     }
 
-    /// What is saved for this photo, if it becomes a part of another, and is at `now`
-    /// by then. What is still
-    /// to be saved goes along, so it does not count.
-    pub fn as_part(&self, primary: &Path, now: &Path) -> Option<Part> {
-        let saved = self.confirmed.as_ref()?;
-        let changes = [&self.sent, &self.held, &self.later];
-        let has_rating = changes.iter().any(|change| change.rating.is_some());
-        let has_label = changes.iter().any(|change| change.label.is_some());
-        let named = |path: &Path| {
-            let mut name = path.as_os_str().to_owned();
-            name.push(".xmp");
-            PathBuf::from(name)
-        };
-        let part = Part {
-            photo: now.to_owned(),
-            sidecar: if self.path == named(primary) {
-                named(now)
-            } else {
-                self.path.clone()
-            },
-            rating: saved.rating.filter(|_| !has_rating),
-            label: saved.label.clone().filter(|_| !has_label),
-        };
-        (part.rating.is_some() || part.label.is_some()).then_some(part)
+    /// Remembers what is saved for `photo`, this one, before it gets another sidecar.
+    pub fn note_before(&mut self, photo: &Path) {
+        let before = self.as_before(photo, Reason::Itself);
+        self.add_before(before);
     }
 
-    /// Whether something is saved for this photo in a sidecar that is not for `part`.
-    pub fn keeps_marks_from(&self, part: &Path) -> bool {
-        self.confirmed.as_ref().is_some_and(|saved| {
-            let has_marks = saved.rating.is_some() || saved.label.is_some();
-            let is_for_part = saved.sidecar_for_extension.as_ref().is_none_or(|named| {
-                let extension = part.extension().unwrap_or_default();
-                named.is_empty() || extension.eq_ignore_ascii_case(named)
-            });
-            has_marks && !is_for_part
+    /// What is saved for `photo`, this one.
+    pub fn as_before(&self, photo: &Path, reason: Reason) -> Option<Before> {
+        let saved = self.confirmed.as_ref()?;
+        let mut pending = Change::default();
+        for change in [&self.sent, &self.held, &self.later] {
+            add(&mut pending, change);
+        }
+        (saved.rating.is_some() || saved.label.is_some()).then(|| Before {
+            photo: photo.to_owned(),
+            sidecar: self.path.clone(),
+            // What was sent may have replaced it by now.
+            is_there: !self.is_sent(),
+            rating: saved.rating,
+            label: saved.label.clone(),
+            pending,
+            reason,
         })
     }
 
-    /// Sentences about parts whose own sidecar says something else than this one.
-    pub fn compare_parts(&mut self, primary: &Path) -> Vec<String> {
-        let name = |path: &Path| path.file_name().unwrap_or_default().display().to_string();
-        let parts = std::mem::take(&mut self.parts);
-        let differs = |part: &Part| {
-            let rating = self.shown.rating.unwrap_or(Rating::Stars(0));
-            part.rating.is_some_and(|before| before != rating)
-                || (part.label.is_some() && part.label != self.shown.label)
+    /// Of the same sidecar, only the newest counts.
+    pub fn add_before(&mut self, all: impl IntoIterator<Item = Before>) {
+        for new in all {
+            self.before.retain(|old| {
+                let is_same = old.sidecar == new.sidecar && old.photo == new.photo;
+                !is_same || old.reason != new.reason
+            });
+            self.before.push(new);
+        }
+    }
+
+    /// To be called while it is known what is saved for `photo`, this one, and
+    /// before that is replaced by what it has taken over.
+    pub fn note_replaced(&mut self, photo: &Path) {
+        if self.taken_over.is_none() || self.is_frozen || self.is_stale {
+            return;
+        }
+        let Some((part, change)) = self.taken_over.take() else {
+            return;
         };
-        let parts = parts.into_iter().filter(|part| differs(part));
-        parts
-            .map(|part| {
-                format!(
-                    "“{}” and “{}” are one photo now, with {} from “{}”. “{}” had {}, still \
-                     to be found in “{}”.",
-                    name(primary),
-                    name(&part.photo),
-                    marks(self.shown.rating, self.shown.label.as_ref()),
-                    name(&self.path),
-                    name(&part.photo),
-                    marks(part.rating, part.label.as_ref()),
-                    name(&part.sidecar),
-                )
-            })
-            .collect()
+        let before = self.as_before(photo, Reason::Replaced(part));
+        self.add_before(before.map(|before| Before {
+            rating: before.rating.filter(|_| change.rating.is_some()),
+            label: before.label.filter(|_| change.label.is_some()),
+            pending: Change::default(),
+            ..before
+        }));
+    }
+
+    /// Sentences about what was saved before and is not what `primary`, this photo,
+    /// has now.
+    pub fn compare(&mut self, primary: &Path) -> Vec<String> {
+        let shown = Some(self.shown.clone());
+        let now = merge(shown, self.embedded.clone());
+        let has_sidecar = self
+            .confirmed
+            .as_ref()
+            .is_some_and(|c| *c != XmpData::default());
+        let rating = now.rating.unwrap_or(Rating::Stars(0));
+        let differs = |before: &Before| {
+            // With the same sidecar, it is another app that has changed it.
+            let is_same = before.sidecar == self.path && has_sidecar;
+            if is_same && !matches!(before.reason, Reason::Replaced(_)) {
+                return false;
+            }
+            let has_newer = before.pending.rating == Some(rating);
+            let has_newer_label = before.pending.label.as_ref() == Some(&now.label);
+            before.rating.is_some_and(|before| before != rating) && !has_newer
+                || before.label.is_some() && before.label != now.label && !has_newer_label
+        };
+        let name = |path: &Path| path.file_name().unwrap_or_default().display().to_string();
+        let mut has = marks(now.rating, now.label.as_ref());
+        if has_sidecar {
+            has = format!("{has} from “{}”", name(&self.path));
+        }
+        let sentence = |before: &Before| {
+            let (photo, part) = (name(primary), name(&before.photo));
+            let had = marks(before.rating, before.label.as_ref());
+            let sidecar = name(&before.sidecar);
+            let place = if before.is_there && before.sidecar != self.path {
+                format!("still to be found in “{sidecar}”")
+            } else {
+                format!("from “{sidecar}”")
+            };
+            match &before.reason {
+                Reason::Itself => {
+                    format!("“{photo}” has {has} now. It had {had} before, {place}.")
+                }
+                Reason::Joined => format!(
+                    "“{photo}” and “{part}” are one photo now, with {has}. “{part}” had {had}, \
+                     {place}."
+                ),
+                Reason::Gone => format!(
+                    "“{part}” is gone, and “{photo}” has {has}. “{part}” had {had}, {place}."
+                ),
+                Reason::Replaced(from) => format!(
+                    "“{photo}” has {} now, as given to “{}”. It had {had} before.",
+                    marks(now.rating, now.label.as_ref()),
+                    name(from),
+                ),
+            }
+        };
+        let before = std::mem::take(&mut self.before);
+        let different = before.iter().filter(|before| differs(before));
+        different.map(sentence).collect()
     }
 
     pub fn is_held(&self) -> bool {
