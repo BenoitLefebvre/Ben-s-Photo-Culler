@@ -170,9 +170,15 @@ pub fn errors(ui: &Ui, app: &mut CullerApp, rect: Rect) {
     let mut lines = Vec::from_iter(app.problem.clone());
     lines.extend(app.settings_problem().map(str::to_owned));
     if let Some(count @ 1..) = new {
-        let what = status::plural(count, "rating or label change");
-        let verb = if count == 1 { "was" } else { "were" };
-        lines.push(format!("{what} {verb} not saved. Esc shows the reason."));
+        let is_lost = app.library.unsaved().iter().any(|it| it.reason.is_some());
+        lines.push(if is_lost {
+            let what = status::plural(count, "rating or label change");
+            let verb = if count == 1 { "was" } else { "were" };
+            format!("{what} {verb} not saved. Esc shows the reason.")
+        } else {
+            let what = status::plural(count, "problem");
+            format!("{what} with files. Esc shows more.")
+        });
     }
     lines.extend(app.library.notice().map(str::to_owned));
     lines.extend(app.library.folder_fault().map(str::to_owned));

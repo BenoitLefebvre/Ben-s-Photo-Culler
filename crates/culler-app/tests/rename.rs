@@ -6,8 +6,8 @@ mod window;
 
 use std::collections::BTreeMap;
 
-use culler_app::app::CullerApp;
-use culler_core::SortKey;
+use culler_app::app::{Config, CullerApp};
+use culler_core::{PhotoId, Section, SortKey, Value};
 use eframe::egui::accesskit::Role;
 use eframe::egui::{Event, Id, Key, Modifiers, Shape, vec2};
 use egui_kittest::Node;
@@ -20,7 +20,6 @@ const SHIFT: Modifiers = Modifiers::SHIFT;
 const CANON: &str = "Canon EOS R5";
 const FUJIFILM: &str = "X-T5";
 const USUAL: &str = "{date}_{time}_{name}";
-const NOT_READY: &str = "Renaming is not ready yet.";
 const LIGHTROOM: &str = r#"xmp:CreatorTool="Adobe Photoshop Lightroom Classic 16.0.1 (Macintosh)""#;
 
 fn photo(fixture: &Fixture, file: &str, exif: &Exif) -> PathBuf {
@@ -59,9 +58,16 @@ fn settle(window: &mut Window, count: usize) {
 
 #[track_caller]
 fn loaded(fixture: &Fixture, count: usize) -> Window {
-    let mut window = fixture.window();
+    let mut window = fixture.window_with(working(fixture));
     settle(&mut window, count);
     window
+}
+
+/// The app with what it needs to work on files.
+fn working(fixture: &Fixture) -> Config {
+    let mut config = fixture.window_config();
+    config.library.journal = Some(fixture.config.path().join("file-work.jsonl"));
+    config
 }
 
 /// Opens the window for the names of what is selected.
@@ -174,20 +180,48 @@ fn can_rename(window: &Window) -> bool {
     !button.unwrap().accesskit_node().is_disabled()
 }
 
-/// What part B of the task is given.
-fn asked(window: &mut Window) -> Vec<(String, String)> {
-    let app = window.app();
-    let asked = app.asked_names().iter();
-    let name = |id| {
-        let photo = app.photo(id).unwrap();
-        photo
-            .primary
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned()
-    };
-    asked.map(|(id, new)| (name(*id), new.clone())).collect()
+/// The files of all photos, by their ids.
+fn main_files(window: &mut Window) -> BTreeMap<PhotoId, String> {
+    let photos = window.app().library.photos().iter();
+    let name = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();
+    photos
+        .map(|photo| (photo.id, name(&photo.primary)))
+        .collect()
+}
+
+#[track_caller]
+fn until_done(window: &mut Window) {
+    window.until("the end of the work", |app| {
+        !app.library.is_working_on_files()
+    });
+    window.harness.run_ok();
+}
+
+/// Clicks this button and waits for the end. Returns the photos that have other
+/// names then, and their new ones without extension.
+#[track_caller]
+fn rename_with(window: &mut Window, button: &str) -> Vec<(String, String)> {
+    let before = main_files(window);
+    window.harness.run_steps(30);
+    // News about a photo can have made them anew.
+    window.until("the names", |app| app.has_names());
+    window.harness.get_by_label(button).click();
+    window.harness.run_ok();
+    window.until("the start", |app| !app.is_renaming());
+    until_done(window);
+    let now = main_files(window);
+    let new = before.into_iter().filter_map(|(id, old)| {
+        let new = now.get(&id).filter(|new| **new != old)?;
+        Some((old, new.rsplit_once('.')?.0.to_owned()))
+    });
+    let mut new: Vec<_> = new.collect();
+    new.sort();
+    new
+}
+
+#[track_caller]
+fn rename(window: &mut Window) -> Vec<(String, String)> {
+    rename_with(window, "Rename")
 }
 
 fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -257,12 +291,19 @@ fn the_example_of_the_design_with_all_its_files() {
     let row = format!("IMG_0001.CR3 becomes {new}.CR3: with .JPG, .xmp, .acr");
     assert_eq!(rows(&window), [row]);
     assert!(can_rename(&window));
-    window.click("Rename");
+    let done = rename(&mut window);
     assert!(!is_open(&window), "the window has closed");
-    assert!(has(&window, NOT_READY));
-    assert_eq!(asked(&mut window), pairs(&[("IMG_0001.CR3", new)]));
-    drop(window);
-    assert_eq!(files(fixture.folder.path()), before, "nothing has changed");
+    assert_eq!(done, pairs(&[("IMG_0001.CR3", new)]));
+    assert!(has(&window, "1 photo renamed."));
+    let now = files(fixture.folder.path());
+    for (old, bytes) in &before {
+        let kind = old.extension().unwrap().to_str().unwrap();
+        assert_eq!(now[&fixture.path(&format!("{new}.{kind}"))], *bytes);
+    }
+    assert_eq!(now.len(), before.len());
+    window.press_with(CMD, Key::Z);
+    until_done(&mut window);
+    assert_eq!(files(fixture.folder.path()), before, "all is as before");
 }
 
 #[test]
@@ -308,10 +349,9 @@ fn corrected_clocks_put_two_cameras_in_order_by_name() {
     window.click("Use the camera's own time");
     until_named(&mut window);
     assert_eq!(names(&window), right);
-    window.click("Rename");
-    let asked = asked(&mut window);
-    assert_eq!(asked[1], ("f1.jpg".into(), "20240203_040140_f1".into()));
-    assert_eq!(asked.len(), 6);
+    let done = rename(&mut window);
+    assert_eq!(done[3], ("f1.jpg".into(), "20240203_040140_f1".into()));
+    assert_eq!(done.len(), 6);
 }
 
 #[test]
@@ -462,7 +502,7 @@ fn a_file_that_stays_keeps_its_name() {
 fn photos_still_being_read_are_counted_and_wait() {
     let fixture = four();
     let gate = Gate::new();
-    let mut config = fixture.window_config();
+    let mut config = working(&fixture);
     config.library.decoder = gate.decoder();
     let mut window = Window::new(config, vec2(1200.0, 800.0), 1.0);
     window.app().open(fixture.folder.path().to_owned());
@@ -517,7 +557,7 @@ fn a_long_new_name_can_be_read_in_a_small_window() {
     let fixture = Fixture::new();
     let lens = "XF 16-55 mm f/2.8 R LM WR";
     photo(&fixture, "DSCF1200.JPG", &Exif::at(0).lens(lens));
-    let mut window = Window::new(fixture.window_config(), vec2(900.0, 600.0), 1.0);
+    let mut window = Window::new(working(&fixture), vec2(900.0, 600.0), 1.0);
     window.app().open(fixture.folder.path().to_owned());
     settle(&mut window, 1);
     open_for_all(&mut window);
@@ -603,7 +643,7 @@ fn the_pattern_used_last_comes_back() {
     open(&mut window);
     assert_eq!(pattern(&window), USUAL, "it was not used");
     type_valid(&mut window, "{name}-x");
-    window.click("Rename");
+    assert_eq!(rename(&mut window).len(), 4);
     assert_eq!(window.app().settings.last_pattern, "{name}-x");
     open(&mut window);
     assert_eq!(pattern(&window), "{name}-x");
@@ -875,8 +915,12 @@ fn a_warning_about_photos_that_have_been_in_lightroom() {
     assert!(has(&window, warning));
     assert!(!has(&window, usual));
     assert!(can_rename(&window));
-    window.click("Rename anyway");
-    assert_eq!(asked(&mut window).len(), 4);
+    assert_eq!(rename_with(&mut window, "Rename anyway").len(), 4);
+    assert!(has(
+        &window,
+        "2 of these photos have been in Lightroom. It does not find them under their new names. \
+         Undo repairs that."
+    ));
 }
 
 #[test]
@@ -970,9 +1014,8 @@ fn names_that_have_the_date_already_are_pointed_out() {
     assert!(can_rename(&window));
     type_valid(&mut window, "{date}_{time}_{original}");
     assert!(has(&window, "1 photo gets a new name, 1 stays as it is."));
-    window.click("Rename");
     let expected = pairs(&[("IMG_0002.jpg", "20240203_040001_IMG_0002")]);
-    assert_eq!(asked(&mut window), expected);
+    assert_eq!(rename(&mut window), expected);
 }
 
 #[test]
@@ -984,6 +1027,7 @@ fn a_photo_alone_on_the_screen_can_be_renamed() {
     assert!(window.app().is_full_screen());
     open(&mut window);
     assert_eq!(names(&window), ["20240203_040002_c.jpg"]);
+    assert_eq!(rename(&mut window).len(), 1);
 }
 
 #[test]
@@ -1049,9 +1093,8 @@ fn a_stack_that_forms_meanwhile_changes_nothing() {
     until_named(&mut window);
     assert_eq!(names(&window), ["x-a.jpg", "x-e.jpg"]);
     assert!(has(&window, "Rename 2 photos"));
-    window.click("Rename");
     let expected = pairs(&[("a.jpg", "x-a"), ("e.jpg", "x-e")]);
-    assert_eq!(asked(&mut window), expected);
+    assert_eq!(rename(&mut window), expected);
 }
 
 #[test]
@@ -1065,8 +1108,239 @@ fn one_of_two_photos_with_the_same_name() {
     open(&mut window);
     type_valid(&mut window, "x-{name}");
     assert_eq!(rows(&window), ["a.jpg becomes x-a.jpg: with .xmp"]);
+    assert_eq!(rename(&mut window), pairs(&[("a.jpg", "x-a")]));
+    assert!(fixture.path("a.psd").exists());
+    assert!(fixture.path("x-a.xmp").exists());
+}
+
+/// The names of all files, in order.
+fn listing(fixture: &Fixture) -> Vec<String> {
+    let files = files(fixture.folder.path()).into_keys();
+    files
+        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn two_cameras_sort_by_their_new_names_and_undo_brings_everything_back() {
+    let fixture = Fixture::new();
+    for (name, exif) in [
+        ("IMG_0001", canon(100)),
+        ("IMG_0002", canon(110)),
+        ("DSCF0001", fujifilm(20)),
+        ("DSCF0002", fujifilm(25)),
+    ] {
+        photo(&fixture, &format!("{name}.CR3"), &exif);
+        photo(&fixture, &format!("{name}.JPG"), &exif);
+        fixture.write(&format!("{name}.xmp"), sidecar(r#"xmp:Rating="3""#));
+    }
+    let before = files(fixture.folder.path());
+    let mut window = loaded(&fixture, 4);
+    open_for_all(&mut window);
+    window.click("Camera clocks…");
+    correct(&mut window);
+    until_named(&mut window);
+    let photos = main_files(&mut window);
+    let (shown, selected) = (window.shown(), window.app().selection.ids());
+    assert_eq!(shown, ["DSCF0001", "IMG_0001", "DSCF0002", "IMG_0002"]);
+    let order = window.app().selection.visible().to_vec();
+    assert_eq!(rename(&mut window).len(), 4);
+
+    let expected = [
+        "20240203_040140_DSCF0001",
+        "20240203_040140_IMG_0001",
+        "20240203_040145_DSCF0002",
+        "20240203_040150_IMG_0002",
+    ];
+    let ends = ["CR3", "JPG", "xmp"];
+    let all = expected
+        .iter()
+        .flat_map(|name| ends.map(|end| format!("{name}.{end}")));
+    assert_eq!(listing(&fixture), all.collect::<Vec<_>>());
+    window.until("the order", |app| app.selection.visible().len() == 4);
+    let mut shown = window.shown();
+    shown.sort();
+    assert_eq!(shown, expected);
+    assert_eq!(window.app().selection.ids(), selected);
+    assert_eq!(window.rating("20240203_040145"), Some(Rating::Stars(3)));
+
+    window.click("Undo");
+    until_done(&mut window);
+    assert_eq!(files(fixture.folder.path()), before);
+    settle(&mut window, 4);
+    assert_eq!(main_files(&mut window), photos);
+    assert_eq!(window.app().selection.visible(), order);
+    assert_eq!(window.app().selection.ids(), selected);
+    assert_eq!(window.rating("DSCF0002"), Some(Rating::Stars(3)));
+    assert!(!has(&window, "4 photos renamed"));
+}
+
+#[test]
+fn a_photo_of_three_files_that_stays_does_not_stop_the_others() {
+    let fixture = Fixture::new();
+    let same = "20240203_040000_IMG_0001";
+    for file in [
+        &format!("{same}.CR3"),
+        &format!("{same}.JPG"),
+        "IMG_0002.jpg",
+    ] {
+        photo(&fixture, file, &Exif::at(0));
+    }
+    fixture.write(&format!("{same}.HEIC"), "not a picture");
+    let mut window = loaded(&fixture, 2);
+    open_for_all(&mut window);
+    type_valid(&mut window, "{date}_{time}_{original}");
+    assert!(has(&window, "1 photo gets a new name, 1 stays as it is."));
+    let expected = pairs(&[("IMG_0002.jpg", "20240203_040000_IMG_0002")]);
+    assert_eq!(rename(&mut window), expected);
+    // With a new name, all three go along.
+    open_for_all(&mut window);
+    type_valid(&mut window, "{original}");
+    assert_eq!(rename(&mut window).len(), 2);
+    let expected = [
+        "IMG_0001.CR3",
+        "IMG_0001.HEIC",
+        "IMG_0001.JPG",
+        "IMG_0002.jpg",
+    ];
+    assert_eq!(listing(&fixture), expected);
+}
+
+/// What stands in the way can only be seen by looking at the files.
+#[track_caller]
+fn refuse(window: &mut Window) {
+    window.harness.run_steps(30);
+    window.until("the names", |app| app.has_names());
+    window.harness.get_by_label("Rename").click();
+    window.until_text("Nothing was renamed");
+    window.harness.run_ok();
+    assert!(is_open(window));
+}
+
+#[test]
+fn a_name_taken_meanwhile_is_told_before_anything_is_renamed() {
+    let fixture = four();
+    let mut window = loaded(&fixture, 4);
+    open_for_all(&mut window);
+    // It is not a photo, so the list does not notice it.
+    fixture.write("20240203_040001_b.xmp", "of another photo");
+    let before = files(fixture.folder.path());
+    refuse(&mut window);
+    assert!(has(&window, "Nothing was renamed: 1 photo has a problem."));
+    let row = "b.jpg becomes 20240203_040001_b.jpg: \
+               The name 20240203_040001_b.jpg is taken.";
+    assert_eq!(rows(&window)[1], row);
+    assert!(rows(&window)[0].ends_with("_a.jpg"));
+    assert_eq!(files(fixture.folder.path()), before);
+    window.click("Show only problems");
+    assert_eq!(rows(&window), [row]);
+    // All or nothing here, as others could need the name.
+    assert!(!has(&window, "Rename the other"));
+    // Another pattern is another question.
+    type_valid(&mut window, "{name}-x");
+    assert!(!has(&window, "Nothing was renamed"));
+    assert_eq!(rows(&window).len(), 4);
+    assert_eq!(rename(&mut window).len(), 4);
+}
+
+#[test]
+fn a_link_is_refused_and_the_others_can_go_on() {
+    let fixture = four();
+    let elsewhere = Fixture::new();
+    let target = photo(&elsewhere, "far.jpg", &Exif::at(9000));
+    std::os::unix::fs::symlink(target, fixture.path("e.jpg")).unwrap();
+    let mut window = loaded(&fixture, 5);
+    open_for_all(&mut window);
+    let before = files(fixture.folder.path());
+    refuse(&mut window);
+    assert_eq!(
+        rows(&window)[4],
+        "e.jpg becomes 20240203_040009_e.jpg: It is a link."
+    );
+    assert_eq!(files(fixture.folder.path()), before);
+    let done = rename_with(&mut window, "Rename the other 4");
+    assert_eq!(done.len(), 4);
+    assert_eq!(done[0], ("a.jpg".into(), "20240203_040000_a".into()));
+    assert!(fixture.path("e.jpg").exists());
+}
+
+#[test]
+fn a_shared_sidecar_that_cannot_be_read_is_refused() {
+    let fixture = Fixture::new();
+    photo(&fixture, "a.jpg", &Exif::at(0));
+    fixture.write("a.psd", "not a picture");
+    fixture.write("a.xmp", "no sidecar at all");
+    let mut window = loaded(&fixture, 2);
+    window.click_cell("a.jpg", Modifiers::NONE);
+    open(&mut window);
+    type_valid(&mut window, "x-{name}");
+    refuse(&mut window);
+    assert!(rows(&window)[0].contains("a.xmp"), "{:?}", rows(&window));
+    assert_eq!(listing(&fixture), ["a.jpg", "a.psd", "a.xmp"]);
+}
+
+#[test]
+fn a_rating_just_given_goes_along() {
+    let fixture = four();
+    let mut window = loaded(&fixture, 4);
+    window.press_with(CMD, Key::A);
+    window.harness.key_press(Key::Num4);
+    window.harness.step();
+    open(&mut window);
+    assert_eq!(rename(&mut window).len(), 4);
+    let names = listing(&fixture);
+    assert_eq!(names.len(), 8, "{names:?}");
+    assert!(names.iter().all(|name| name.starts_with("20240203_")));
+    let sidecar = fixture.path("20240203_040000_a.xmp");
+    assert_eq!(rating_in(&sidecar), Some(Rating::Stars(4)));
+}
+
+#[test]
+fn news_about_other_things_does_not_swallow_a_click() {
+    let fixture = four();
+    let mut window = loaded(&fixture, 4);
+    open_for_all(&mut window);
+    window.filter_by(&[(Section::Ratings, Value::Stars(4))]);
+    assert!(can_rename(&window), "the names are the same");
+}
+
+#[test]
+fn it_waits_for_ratings_that_are_not_saved_yet() {
+    let fixture = four();
+    // No sidecar can be written there.
+    fs::create_dir(fixture.path("a.xmp")).unwrap();
+    let mut config = working(&fixture);
+    config.library.sidecar_retry = Duration::from_secs(3600);
+    let mut window = fixture.window_with(config);
+    settle(&mut window, 4);
+    window.press_with(CMD, Key::A);
+    window.press(Key::Num4);
+    open(&mut window);
     window.click("Rename");
-    assert_eq!(asked(&mut window), pairs(&[("a.jpg", "x-a")]));
+    assert!(has(&window, "Saving the ratings first…"));
+    assert!(!can_rename(&window));
+    window.click("Cancel");
+    assert!(!is_open(&window));
+    std::thread::sleep(Duration::from_millis(500));
+    window.harness.run_ok();
+    assert!(fixture.path("b.jpg").exists());
+}
+
+#[test]
+fn the_summary_is_never_cut() {
+    let fixture = Fixture::new();
+    for number in 0..12 {
+        let name = format!("20240203_0400{number:02}_IMG_{number:04}.jpg");
+        photo(&fixture, &name, &Exif::at(number * 1000));
+    }
+    // Narrower than the window can be, for the numbers are shorter here.
+    let mut window = Window::new(working(&fixture), vec2(620.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    settle(&mut window, 12);
+    open_for_all(&mut window);
+    assert!(has(&window, "12 names already begin"));
+    let texts = painted(&window).join(" ");
+    assert!(texts.contains("leaves that out."), "{texts}");
 }
 
 #[test]
@@ -1079,7 +1353,7 @@ fn everything_fits_a_small_window() {
         let exif = canon(300 + number).lens("Some long lens 24-70 mm f/2.8 S");
         photo(&fixture, &format!("x{number}.jpg"), &exif);
     }
-    let mut window = Window::new(fixture.window_config(), vec2(900.0, 600.0), 1.0);
+    let mut window = Window::new(working(&fixture), vec2(900.0, 600.0), 1.0);
     window.app().open(fixture.folder.path().to_owned());
     settle(&mut window, 16);
     window.press_with(CMD, Key::A);
@@ -1151,7 +1425,7 @@ fn frames() {
             }
         }
         let show = |fixture: &Fixture, count| {
-            let mut window = Window::new(fixture.window_config(), size, scale);
+            let mut window = Window::new(working(fixture), size, scale);
             window.app().open(fixture.folder.path().to_owned());
             settle(&mut window, count);
             window.press_with(CMD, Key::A);
@@ -1194,6 +1468,20 @@ fn frames() {
         let mut window = show(&fixture, 60);
         open(&mut window);
         save(&mut window, "9-lightroom");
+
+        // A name that is taken, seen only after the click.
+        let taken = Fixture::new();
+        for n in 0..5 {
+            photo(&taken, &format!("IMG_{n:04}.jpg"), &Exif::at(n * 1000));
+        }
+        let mut window = show(&taken, 5);
+        open(&mut window);
+        taken.write("20240203_040003_IMG_0003.xmp", "of another photo");
+        refuse(&mut window);
+        save(&mut window, "17-refused");
+        type_valid(&mut window, "{name}-x");
+        assert_eq!(rename(&mut window).len(), 5);
+        save(&mut window, "18-renamed");
     }
 }
 
@@ -1251,4 +1539,47 @@ fn time_of_typing_with_6000_photos() {
         let (middle, worst) = (times[times.len() / 2], times[times.len() - 1]);
         println!("{what}: {middle:?}, at most {worst:?}");
     }
+}
+
+/// `cargo test --release -p culler-app --test rename renaming_6000 -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement"]
+fn time_of_renaming_6000_photos() {
+    let fixture = Fixture::new();
+    let image = RgbImage::from_pixel(6, 4, Rgb(RED));
+    for number in 0..6000_u32 {
+        let bytes = jpeg(&image, Some(canon(number).bytes()));
+        fixture.write(&format!("{number:05}.jpg"), bytes);
+        fixture.write(&format!("{number:05}.xmp"), sidecar(r#"xmp:Rating="3""#));
+    }
+    let mut window = loaded(&fixture, 6000);
+    open_for_all(&mut window);
+    window.harness.run_steps(30);
+    window.harness.get_by_label("Rename").click();
+    let start = Instant::now();
+    let (mut worst, mut is_started) = (Duration::ZERO, false);
+    loop {
+        let frame = Instant::now();
+        window.harness.step();
+        worst = worst.max(frame.elapsed());
+        let app = window.app();
+        if !is_started && !app.is_renaming() {
+            is_started = true;
+            println!("until the work begins: {:?}", start.elapsed());
+        }
+        if is_started && !app.library.is_working_on_files() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    println!(
+        "until the outcome: {:?}, longest frame {worst:?}",
+        start.elapsed()
+    );
+    assert!(has(&window, "6,000 photos renamed."));
+    window.press_with(CMD, Key::Z);
+    let start = Instant::now();
+    until_done(&mut window);
+    println!("undo: {:?}", start.elapsed());
+    assert!(fixture.path("05999.jpg").exists());
 }

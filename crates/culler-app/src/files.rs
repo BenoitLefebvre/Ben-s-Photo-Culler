@@ -112,6 +112,8 @@ pub enum FileEvent {
         found: Vec<String>,
         left: Vec<String>,
         is_over: bool,
+        /// If not over, trying again can help.
+        can_repair: bool,
     },
 }
 

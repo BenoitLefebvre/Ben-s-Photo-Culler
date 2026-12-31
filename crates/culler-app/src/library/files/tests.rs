@@ -63,7 +63,7 @@ impl Desk {
                 hook,
             },
         );
-        library.files = FileWork::new(Some(worker));
+        library.files = FileWork::new(Some(worker), None);
         library.open(folder.path().join("in"), false);
         let mut desk = Self { folder, library };
         desk.listed(names.len());

@@ -215,6 +215,7 @@ impl Library {
         }
 
         let to = Arc::clone(&outbox);
+        let note = cfg.journal.clone();
         let worker = cfg.journal.map(|journal| {
             let events = move |event| to.send(Finished::Files(event));
             FileWorker::new(journal, Box::new(events))
@@ -259,7 +260,7 @@ impl Library {
             ratings: Ratings::new(store, retries),
             undo: UndoStack::default(),
             clocks: Clocks::default(),
-            files: FileWork::new(worker),
+            files: FileWork::new(worker, note),
             learned: HashMap::new(),
             refused: HashSet::new(),
             focused: None,

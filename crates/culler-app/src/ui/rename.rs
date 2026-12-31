@@ -13,7 +13,7 @@ use eframe::egui::{
 
 use super::marks;
 use super::status::{count, plural};
-use crate::app::{About, CullerApp, Names, RenameWindow};
+use crate::app::{About, CullerApp, Names, Refusal, RenameWindow, Stage};
 use crate::theme;
 use crate::tree::name;
 
@@ -39,6 +39,8 @@ const SAMPLE: usize = 16;
 enum Decision {
     Cancel,
     Rename,
+    /// Only those that nothing is wrong with.
+    RenameRest,
 }
 
 /// The entry in the menu of a photo.
@@ -63,7 +65,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     let Some(mut window) = app.rename.take() else {
         return;
     };
-    if !app.renew_rename(&mut window, ui.ctx()) {
+    if !app.renew_rename(&mut window, ui.ctx()) || app.advance_rename(&mut window) {
         return;
     }
     // Escape ends the typing or closes a menu before this is drawn, and then it
@@ -78,7 +80,16 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     match shown.inner.or(is_cancelled.then_some(Decision::Cancel)) {
         None => app.rename = Some(window),
         Some(Decision::Cancel) => {}
-        Some(Decision::Rename) => app.apply_rename(window),
+        Some(Decision::Rename) => {
+            window.confirm();
+            app.rename = Some(window);
+            ui.ctx().request_repaint();
+        }
+        Some(Decision::RenameRest) => {
+            if !app.rename_rest(&mut window) {
+                app.rename = Some(window);
+            }
+        }
     }
 }
 
@@ -403,6 +414,7 @@ fn clocks(ui: &mut Ui, app: &mut CullerApp, window: &mut RenameWindow) {
         ..
     } = &window.about;
     if corrections.is_empty() {
+        let mut is_leaving = false;
         if *cameras > 1 {
             ui.horizontal(|ui| {
                 let text = format!(
@@ -411,8 +423,13 @@ fn clocks(ui: &mut Ui, app: &mut CullerApp, window: &mut RenameWindow) {
                 ui.label(weak(text));
                 if ui.button("Camera clocks…").clicked() {
                     app.open_clocks();
+                    is_leaving = true;
                 }
             });
+        }
+        if is_leaving {
+            // The names can be others after that.
+            window.choices_changed();
         }
         return;
     }
@@ -446,9 +463,22 @@ fn clock_text(camera: &str, correction: Correction) -> String {
 fn list(ui: &mut Ui, window: &RenameWindow, height: f32) {
     let names = window.names();
     let photos = &window.about.photos;
-    let only = names.filter(|names| window.shows_only_problems && !names.problems.is_empty());
+    let refused: Vec<usize>;
+    let mut only = None;
+    if let Some(names) = names.filter(|_| window.shows_only_problems) {
+        only = match window.refusal() {
+            Some(refusal) if names.problems.is_empty() => {
+                let photos = names.from.iter().zip(0..);
+                let refused_of = photos.filter(|(photo, _)| refusal.reason(photo).is_some());
+                refused = refused_of.map(|(_, at)| at).collect();
+                Some(&refused)
+            }
+            _ => Some(&names.problems),
+        };
+    }
+    let only = only.filter(|only| !only.is_empty());
     let number = match (only, names) {
-        (Some(names), _) => names.problems.len(),
+        (Some(only), _) => only.len(),
         (None, Some(names)) => names.photos.len(),
         (None, None) => photos.len(),
     };
@@ -476,11 +506,13 @@ fn list(ui: &mut Ui, window: &RenameWindow, height: f32) {
             .auto_shrink([false, false])
             .show_rows(ui, ROW, number, |ui, rows| {
                 for row in rows {
-                    let at = only.map_or(row, |names| names.problems[row]);
+                    let at = only.map_or(row, |only| only[row]);
                     match names {
                         Some(names) => {
                             let from = name(&names.from[at].file);
-                            let state = state_of(window, &names.photos[at]);
+                            let refused = window.refusal();
+                            let refused = refused.and_then(|it| it.reason(&names.from[at]));
+                            let state = state_of(window, &names.photos[at], refused);
                             draw_row(ui, columns, &from, &names.photos[at], &state);
                         }
                         None => old_name(ui, columns, &name(&photos[at].file)),
@@ -535,12 +567,15 @@ struct State {
     is_old: bool,
 }
 
-fn state_of(window: &RenameWindow, photo: &RenamedPhoto) -> State {
+/// `refused` is why the library will not rename the photo.
+fn state_of(window: &RenameWindow, photo: &RenamedPhoto, refused: Option<&str>) -> State {
     let joined = |parts: Vec<String>| parts.join(" ");
     let note = if window.about.unread.contains(&photo.id) {
         "Still being read…".to_owned()
     } else if !photo.problems.is_empty() {
         joined(photo.problems.iter().map(ToString::to_string).collect())
+    } else if let Some(reason) = refused {
+        reason.to_owned()
     } else if photo.notices.contains(&RenameNotice::Unchanged) {
         joined(photo.notices.iter().map(ToString::to_string).collect())
     } else {
@@ -558,7 +593,7 @@ fn state_of(window: &RenameWindow, photo: &RenamedPhoto) -> State {
     };
     State {
         note,
-        is_problem: !photo.problems.is_empty(),
+        is_problem: !photo.problems.is_empty() || refused.is_some(),
         is_old: window.pattern.is_err(),
     }
 }
@@ -653,11 +688,16 @@ fn end(ui: &mut Ui, window: &mut RenameWindow) -> Option<Decision> {
             _ => "Rename anyway",
         };
         let button = Button::new(RichText::new(text).strong());
-        if ui
-            .add_enabled(window.ready_names().is_some(), button)
-            .clicked()
-        {
+        let is_ready = window.ready_names().is_some() && !window.is_waiting();
+        if ui.add_enabled(is_ready, button).clicked() {
             decision = Some(Decision::Rename);
+        }
+        let rest = window.refusal().map_or(0, Refusal::rest);
+        if rest > 0 {
+            let button = ui.button(format!("Rename the other {}", count(rest)));
+            if button.clicked() {
+                decision = Some(Decision::RenameRest);
+            }
         }
         if ui.button("Cancel").clicked() {
             decision = Some(Decision::Cancel);
@@ -670,9 +710,26 @@ fn end(ui: &mut Ui, window: &mut RenameWindow) -> Option<Decision> {
 fn summary(ui: &mut Ui, window: &mut RenameWindow) {
     let unread = window.about.unread.len();
     let problems = window.names().map_or(0, |names| names.problems.len());
+    let refused = window.refusal().map_or(0, Refusal::count);
     ui.horizontal(|ui| {
         ui.set_min_height(ROW);
-        if let Some(fault) = window.names().and_then(|names| names.fault.clone()) {
+        if let Some(refusal) = window.refusal() {
+            let text = match (&refusal.problem, refused) {
+                (Some(problem), _) => format!("Nothing was renamed: {problem}"),
+                (None, 0) => "Nothing was renamed.".to_owned(),
+                (None, 1) => "Nothing was renamed: 1 photo has a problem.".to_owned(),
+                (None, many) => {
+                    let photos = plural(many, "photo");
+                    format!("Nothing was renamed: {photos} have a problem.")
+                }
+            };
+            warning_sign(ui);
+            ui.add(Label::new(RichText::new(text).color(theme::WARNING)).wrap());
+        } else if let Stage::Saving(_) = window.stage {
+            ui.label("Saving the ratings first…");
+        } else if let Stage::Checking = window.stage {
+            ui.label("Checking the files…");
+        } else if let Some(fault) = window.names().and_then(|names| names.fault.clone()) {
             warning_sign(ui);
             ui.add(Label::new(RichText::new(fault).color(theme::WARNING)).truncate());
         } else if window.pattern.is_err() {
@@ -695,9 +752,9 @@ fn summary(ui: &mut Ui, window: &mut RenameWindow) {
                 ui.label(weak(tip));
             }
         } else if let Some(names) = window.names() {
-            ui.add(Label::new(outcome(names)).truncate());
+            ui.add(Label::new(outcome(names)).wrap());
         }
-        if problems > 0 {
+        if problems > 0 || refused > 0 {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.checkbox(&mut window.shows_only_problems, "Show only problems");
             });

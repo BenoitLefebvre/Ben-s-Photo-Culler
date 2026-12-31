@@ -95,6 +95,11 @@ pub(super) fn is_away(path: &Path) -> bool {
     record.is_some_and(|record| away(&record.lot).is_some())
 }
 
+/// Whether what the note says can be understood. If not, there is no repair.
+pub(super) fn is_readable(path: &Path) -> bool {
+    Left::open(path).is_ok()
+}
+
 /// Drops the note about earlier work, with the files left as they are. For a
 /// user who does not want the repair or has done it by hand. A note that cannot
 /// be read is only put aside, under another name in the same folder: it is the

@@ -1,12 +1,14 @@
 //! The window for new names: which photos it is about, what is known about them,
 //! and their names to be. Those are made on a thread, as they depend on all
-//! files of the folders. Nothing is renamed here.
+//! files of the folders. The library renames them, see `advance_rename`.
 
 mod maker;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use culler_core::files::{FilePlan, OnClash};
 use culler_core::{
     CameraKey, Correction, PatternError, Photo, PhotoId, RenameNotice, RenamePattern, RenamePhoto,
     RenameValues, RenamedPhoto, Sidecar, Variable, plan_names,
@@ -14,6 +16,7 @@ use culler_core::{
 use eframe::egui;
 
 use super::{CullerApp, Said};
+use crate::files::{Order, Prepared};
 use crate::theme;
 use maker::Maker;
 pub(crate) use maker::Names;
@@ -45,10 +48,71 @@ pub(crate) struct RenameWindow {
     /// How often the photos had been counted when `about` was made.
     counted: Option<usize>,
     maker: Option<Maker>,
+    pub stage: Stage,
+}
+
+/// How far the user is.
+pub(crate) enum Stage {
+    /// Still at the pattern.
+    Editing,
+    /// The button was clicked, for these names. A rating that is not saved yet
+    /// can make a new sidecar, which would stay behind.
+    Saving(Vec<(PhotoId, String)>),
+    /// The library looks at the files, which can have changed since they were
+    /// listed.
+    Checking,
+    Refused(Refusal),
+}
+
+/// Why the library will not rename all of them. Nothing has changed then.
+#[derive(Default)]
+pub(crate) struct Refusal {
+    /// Why nothing can be done at all.
+    pub problem: Option<String>,
+    /// What is wrong with a photo, by its main file.
+    reasons: HashMap<PathBuf, String>,
+    /// What can be done without those.
+    rest: Option<FilePlan>,
+}
+
+impl Refusal {
+    fn new(prepared: Prepared) -> Self {
+        let sentence = |reason: &str| {
+            let mut letters = reason.chars();
+            let first = letters.next().map(|it| it.to_uppercase().to_string());
+            format!("{}{}.", first.unwrap_or_default(), letters.as_str())
+        };
+        let skipped = prepared.plan.skipped.iter();
+        let reasons: HashMap<_, _> = skipped
+            .map(|it| (it.photo.clone(), sentence(&it.reason)))
+            .collect();
+        let is_possible = prepared.problem.is_none() && !prepared.plan.units.is_empty();
+        Self {
+            // It says no more than the reasons do.
+            problem: prepared.problem.filter(|_| reasons.is_empty()),
+            rest: is_possible.then_some(prepared.plan),
+            reasons,
+        }
+    }
+
+    pub fn reason(&self, photo: &RenamePhoto) -> Option<&str> {
+        self.reasons.get(&photo.file).map(String::as_str)
+    }
+
+    /// How many photos cannot be renamed.
+    pub fn count(&self) -> usize {
+        self.reasons.len()
+    }
+
+    /// How many others there are that can.
+    pub fn rest(&self) -> usize {
+        let units = self.rest.iter().flat_map(|plan| &plan.units);
+        units.map(|unit| unit.photos.len()).sum()
+    }
 }
 
 /// What is known about the photos to rename.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(crate) struct About {
     pub photos: Arc<[RenamePhoto]>,
     /// Those that are still to be read. Their values are not known yet.
@@ -94,6 +158,7 @@ impl RenameWindow {
             about: About::default(),
             counted: None,
             maker: None,
+            stage: Stage::Editing,
         }
     }
 
@@ -105,12 +170,33 @@ impl RenameWindow {
     /// To be called when the user has changed which photos or which times count.
     pub fn choices_changed(&mut self) {
         self.counted = None;
+        self.stage = Stage::Editing;
     }
 
     /// To be called when `text` has changed.
     pub fn text_changed(&mut self) {
         self.pattern = RenamePattern::parse(&self.text);
+        self.stage = Stage::Editing;
         self.order_names();
+    }
+
+    /// To be called when the button is clicked.
+    pub fn confirm(&mut self) {
+        if let Some(names) = self.ready_names().map(new_names) {
+            self.stage = Stage::Saving(names);
+        }
+    }
+
+    pub fn refusal(&self) -> Option<&Refusal> {
+        match &self.stage {
+            Stage::Refused(refusal) => Some(refusal),
+            _ => None,
+        }
+    }
+
+    /// Whether the button was clicked and there is no answer yet.
+    pub fn is_waiting(&self) -> bool {
+        matches!(self.stage, Stage::Saving(_) | Stage::Checking)
     }
 
     fn order_names(&mut self) {
@@ -177,12 +263,21 @@ impl CullerApp {
         }
         if window.counted != Some(self.summary.number) {
             window.counted = Some(self.summary.number);
-            window.about = self.about(window);
+            let about = self.about(window);
+            // Most news is about something else, such as another thumbnail. With
+            // new names for each, the button would keep refusing clicks.
+            let is_same = window.maker.is_some() && about == window.about;
+            if !is_same && let Stage::Refused(_) = window.stage {
+                window.stage = Stage::Editing;
+            }
+            window.about = about;
             if window.maker.is_none() {
                 let waker = ctx.clone();
                 window.maker = Some(Maker::new(move || waker.request_repaint()));
             }
-            window.order_names();
+            if !is_same {
+                window.order_names();
+            }
         }
         let is_any_left = !window.about.photos.is_empty();
         if !is_any_left {
@@ -273,33 +368,72 @@ impl CullerApp {
         }
     }
 
-    /// Does what the button of the window says, if nothing stands in the way.
-    pub(crate) fn apply_rename(&mut self, window: RenameWindow) {
-        let Some(names) = window.ready_names() else {
-            return;
-        };
-        let names = new_names(names);
-        self.settings.last_pattern = window.text;
-        self.rename_photos(names);
+    /// Goes on after a click on the button, as soon as that is possible. Returns
+    /// whether the photos are being renamed, so that the window can close.
+    pub(crate) fn advance_rename(&mut self, window: &mut RenameWindow) -> bool {
+        if let Stage::Saving(names) = &window.stage
+            && self.library.pending_saves() == 0
+            && window.is_current()
+        {
+            let names = names.clone();
+            if window.ready_names().map(new_names).as_ref() != Some(&names) {
+                // The photos have changed meanwhile, and the list shows how.
+                window.stage = Stage::Editing;
+                return false;
+            }
+            let ids: Vec<PhotoId> = names.iter().map(|(id, _)| *id).collect();
+            let order = Order::Rename(names);
+            window.stage = match self.library.prepare_files(&ids, order, OnClash::Skip) {
+                Ok(()) => Stage::Checking,
+                Err(problem) => Stage::Refused(Refusal {
+                    problem: Some(problem),
+                    ..Refusal::default()
+                }),
+            };
+        }
+        if let Stage::Checking = window.stage
+            && let Some(prepared) = self.library.take_prepared()
+        {
+            if prepared.problem.is_none() && prepared.plan.skipped.is_empty() {
+                self.start_rename(window, prepared.plan);
+                return true;
+            }
+            window.stage = Stage::Refused(Refusal::new(prepared));
+        }
+        false
     }
 
-    /// Renames these photos, with all files that belong to them. Each comes with
-    /// its new name without extension.
-    fn rename_photos(&mut self, names: Vec<(PhotoId, String)>) {
-        // The work on the files is still to be connected here.
-        self.asked_names = names;
-        self.say(Said::Text("Renaming is not ready yet.".into()));
+    /// Renames the photos that nothing is wrong with. Returns whether there were
+    /// any.
+    pub(crate) fn rename_rest(&mut self, window: &mut RenameWindow) -> bool {
+        let Stage::Refused(Refusal { rest, .. }) = &mut window.stage else {
+            return false;
+        };
+        let Some(plan) = rest.take() else {
+            return false;
+        };
+        self.start_rename(window, plan);
+        true
+    }
+
+    fn start_rename(&mut self, window: &RenameWindow, plan: FilePlan) {
+        self.settings.last_pattern.clone_from(&window.text);
+        let photos = plan.units.iter().flat_map(|unit| &unit.photos);
+        let known = &window.about.from_lightroom;
+        let from_lightroom = photos.filter(|id| known.contains(id)).count();
+        self.library.run_files(plan);
+        self.file_work.begun(from_lightroom);
+    }
+
+    /// Whether the window for new names is open, for tests.
+    #[doc(hidden)]
+    pub fn is_renaming(&self) -> bool {
+        self.rename.is_some()
     }
 
     /// Whether the window has the names for its pattern, for tests.
     #[doc(hidden)]
     pub fn has_names(&self) -> bool {
         self.rename.as_ref().is_some_and(RenameWindow::is_current)
-    }
-
-    /// What `rename_photos` was asked for last, for tests.
-    #[doc(hidden)]
-    pub fn asked_names(&self) -> &[(PhotoId, String)] {
-        &self.asked_names
     }
 }

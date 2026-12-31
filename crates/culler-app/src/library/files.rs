@@ -84,6 +84,12 @@ pub(super) struct FileWork {
     repair: Repair,
     /// What could not be repaired yet.
     leftover: Option<Vec<String>>,
+    /// Trying again can put it right.
+    is_repairable: bool,
+    /// The user has asked for that, and there is no answer yet.
+    is_repair_asked: bool,
+    /// Where the note about work going on is kept.
+    note: Option<PathBuf>,
     /// The open folder is scanned once the repair is over.
     is_scan_due: bool,
 }
@@ -167,7 +173,7 @@ struct Label {
 }
 
 impl FileWork {
-    pub fn new(worker: Option<FileWorker>) -> Self {
+    pub fn new(worker: Option<FileWorker>, note: Option<PathBuf>) -> Self {
         if let Some(worker) = &worker {
             worker.repair();
         }
@@ -185,6 +191,9 @@ impl FileWork {
             past: HashMap::new(),
             last_work: 0,
             leftover: None,
+            is_repairable: false,
+            is_repair_asked: false,
+            note,
             is_scan_due: false,
         }
     }
@@ -364,8 +373,25 @@ impl Library {
         self.files.leftover.as_deref()
     }
 
+    /// Whether `repair_files` can put `leftover` right. If not, there is only
+    /// `forget_leftover`.
+    pub fn can_repair_files(&self) -> bool {
+        self.files.leftover.is_some() && self.files.is_repairable
+    }
+
+    /// Whether `repair_files` has not ended yet.
+    pub fn is_repairing_files(&self) -> bool {
+        self.files.is_repair_asked
+    }
+
+    /// The folder with the note about `leftover`.
+    pub fn note_folder(&self) -> Option<&Path> {
+        self.files.note.as_deref()?.parent()
+    }
+
     /// Tries again to put `leftover` right.
     pub fn repair_files(&mut self) {
+        self.files.is_repair_asked = self.files.worker.is_some();
         if let Some(worker) = &self.files.worker {
             worker.repair();
         }
@@ -541,8 +567,11 @@ impl Library {
                 found,
                 left,
                 is_over,
+                can_repair,
             } => {
                 self.files.repair = Repair::Over;
+                self.files.is_repair_asked = false;
+                self.files.is_repairable = can_repair;
                 self.take_repair(found, left, is_over);
                 self.start_due_scan();
             }

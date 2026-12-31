@@ -13,7 +13,9 @@ use culler_core::files::{FilePlan, OnClash, Skipped, Work};
 use culler_core::{Photo, PhotoId};
 
 use super::prepare::{photos_in, prepare};
-use super::repair::{Leftover, folders, forget_leftover, is_away, leftover, repair_with};
+use super::repair::{
+    Leftover, folders, forget_leftover, is_away, is_readable, leftover, repair_with,
+};
 use super::run::{Runner, mains};
 use super::{CHANGED, FileEvent, INTERNAL, Mover, Order, Outcome, Prepared, STOPPED, Tools};
 
@@ -240,6 +242,7 @@ impl Thread {
             found,
             left,
             is_over,
+            can_repair: !is_over && is_readable(&self.journal),
         });
     }
 

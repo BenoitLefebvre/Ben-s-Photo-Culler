@@ -7,7 +7,7 @@ use eframe::egui::{
     TextStyle, Ui, vec2,
 };
 
-use super::marks;
+use super::{file_work, marks};
 use crate::app::CullerApp;
 use crate::library::FileProgress;
 use crate::quit::{Left, Quit};
@@ -15,13 +15,21 @@ use crate::settings::THUMBNAIL_SIZES;
 use crate::theme;
 use crate::tree::PRIVACY_HINT;
 
+/// The part of the bar that the numbers get beside work on files.
+const FILES_LEAVE: f32 = 0.3;
+
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     ui.horizontal(|ui| {
         let text = RichText::new(summary(app)).color(theme::WEAK_TEXT);
-        ui.label(text).on_hover_text(
-            "Reviewed: rated, labeled or rejected. N goes to the next one that is not. \
-             It starts after the highlighted photo, also if Auto-advance has moved there.",
-        );
+        let has_files = file_work::has_status(app);
+        let tip = "Reviewed: rated, labeled or rejected. N goes to the next one that is not. \
+                   It starts after the highlighted photo, also if Auto-advance has moved there.";
+        ui.scope(|ui| {
+            if has_files {
+                ui.set_max_width(ui.available_width() * FILES_LEAVE);
+            }
+            ui.add(Label::new(text).truncate()).on_hover_text(tip);
+        });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let size = &mut app.settings.thumbnail_size;
             let slider = Slider::new(size, THUMBNAIL_SIZES).show_value(false);
@@ -34,6 +42,10 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             ui.add_space(8.0);
             ui.checkbox(&mut app.settings.auto_advance, "Auto-advance")
                 .on_hover_text("Go on to the next photo after rating a single one");
+            if has_files {
+                ui.add_space(10.0);
+                file_work::status(ui, app);
+            }
         });
     });
 }
@@ -112,8 +124,20 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     }
     let notice = app.library.notice();
     let errors = app.library.errors();
+    let leftover = app.library.leftover();
+    // What it says is among the errors as well.
+    let others: Vec<String>;
+    let errors = match leftover {
+        Some(leftover) => {
+            let others_of = errors.iter().filter(|line| !leftover.contains(line));
+            others = others_of.cloned().collect();
+            &others[..]
+        }
+        None => errors,
+    };
     let note = app.unsaved.lines();
-    if lines.is_empty() && notice.is_none() && errors.is_empty() && note.is_none() {
+    let is_quiet = lines.is_empty() && notice.is_none() && leftover.is_none();
+    if is_quiet && errors.is_empty() && note.is_none() {
         return;
     }
     // The note keeps its height, so that it stays in place when the errors go.
@@ -123,6 +147,7 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     let mut closes_notice = false;
     let mut closes_errors = false;
     let mut closes_note = false;
+    let mut decision = None;
     let panel = Panel::bottom("problems").frame(frame).show(ui, |ui| {
         ui.horizontal_top(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(16.0, 18.0), egui::Sense::hover());
@@ -139,12 +164,20 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
                         closes_notice = is_clicked(&close_button(ui));
                     });
                 }
+                if let Some(leftover) = leftover {
+                    let text = |ui: &mut Ui| file_work::leftover(ui, app, leftover);
+                    beside(ui, "leftover", text, |ui| {
+                        decision = file_work::leftover_buttons(ui, app);
+                    });
+                }
                 if !errors.is_empty() {
                     let text = |ui: &mut Ui| list(ui, "errors", errors, error_rows);
                     beside(ui, "errors", text, |ui| {
-                        let button = ui
-                            .button("Dismiss")
-                            .on_hover_text("Clear these messages. The ratings stay unsaved.");
+                        let tip = match app.library.unsaved().iter().any(|it| it.reason.is_some()) {
+                            false => "Clear these messages",
+                            true => "Clear these messages. The ratings stay unsaved.",
+                        };
+                        let button = ui.button("Dismiss").on_hover_text(tip);
                         closes_errors = is_clicked(&button);
                         copy_button(ui, errors);
                     });
@@ -178,6 +211,11 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     }
     if closes_errors {
         app.library.dismiss_errors();
+    }
+    match decision {
+        Some(file_work::Leftover::Repair) => app.repair_files(),
+        Some(file_work::Leftover::Dismiss) => app.library.forget_leftover(),
+        None => {}
     }
     if closes_note {
         app.unsaved.dismiss();
@@ -214,7 +252,7 @@ fn beside(ui: &mut Ui, name: &str, text: impl FnOnce(&mut Ui), buttons: impl FnO
 
 /// Whether `button` was clicked, but not as the second click of a double-click:
 /// the first may have moved it under the pointer.
-fn is_clicked(button: &egui::Response) -> bool {
+pub fn is_clicked(button: &egui::Response) -> bool {
     button.clicked() && !button.double_clicked() && !button.triple_clicked()
 }
 

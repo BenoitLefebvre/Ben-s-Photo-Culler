@@ -4,6 +4,7 @@ mod clocks;
 pub mod details;
 mod display;
 mod facts;
+mod file_work;
 pub mod filter_bar;
 pub mod folders;
 pub mod grid;

@@ -5,6 +5,7 @@
 //! `Library` and `Tree` when they have news, and by egui for input.
 
 mod clocks;
+mod file_work;
 mod filter;
 mod folders;
 mod inspect;
@@ -41,11 +42,12 @@ use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
 pub(crate) use clocks::{AROUND, Cameras, ClockWindow, Draft, Moment};
+use file_work::FileWorkState;
 use inspect::Inspection;
 pub(crate) use inspect::why_no_focus;
 use loupe::LoupeState;
 pub(crate) use loupe::{Around, Message, Said};
-pub(crate) use rename::{About, Names, RenameWindow};
+pub(crate) use rename::{About, Names, Refusal, RenameWindow, Stage};
 pub(crate) use search::NameSearch;
 use shortcuts::Shortcuts;
 pub(crate) use stacks::InStack;
@@ -175,7 +177,7 @@ pub struct CullerApp {
     pub(crate) stacks: StackState,
     pub(crate) clocks: ClockWindow,
     pub(crate) rename: Option<RenameWindow>,
-    asked_names: Vec<(PhotoId, String)>,
+    pub(crate) file_work: FileWorkState,
     pub(crate) inspection: Inspection,
     pub(crate) message: Message,
     pub(crate) icons: Icons,
@@ -272,7 +274,7 @@ impl CullerApp {
             stacks: StackState::default(),
             clocks: ClockWindow::default(),
             rename: None,
-            asked_names: Vec::new(),
+            file_work: FileWorkState::default(),
             inspection: Inspection::new(exposures),
             message: Message::default(),
             icons,
@@ -787,6 +789,7 @@ impl CullerApp {
         self.tree.poll();
         self.take_tree_news();
         self.is_stale |= self.library.poll();
+        self.update_file_work();
         // Its drive may have been away for so short a time that nobody noticed.
         let has_fault = self.library.folder_fault().is_some();
         // And the panel is to say the same as the middle of the window.
