@@ -356,6 +356,36 @@ fn name_folder(folder: &Path, new: &str) -> Result<Prepared, String> {
     Ok(prepared(plan, Vec::new()))
 }
 
+/// The folder and the base name, in the form in which names are compared.
+fn stem_key(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default();
+    folder(path).join(file_name_key(Path::new(stem)))
+}
+
+/// Which file type each sidecar of these photos names, as far as it was written
+/// since the work. One that cannot be read is left out.
+fn named(
+    files: &[Entry],
+    photos: &HashSet<PathBuf>,
+    stamps: &HashMap<&Path, &Stamp>,
+) -> HashMap<PathBuf, Option<String>> {
+    let is_sidecar = |file: &&Entry| {
+        let extension = file.path.extension().unwrap_or_default();
+        extension.eq_ignore_ascii_case("xmp") && photos.contains(&stem_key(&file.path))
+    };
+    let is_old = |file: &Entry| {
+        stamps.get(file.path.as_path()).is_some_and(|stamp| {
+            (stamp.size, stamp.modified, stamp.number) == (file.size, file.modified, file.file.1)
+        })
+    };
+    let sidecars = files.iter().filter(is_sidecar).filter(|file| !is_old(file));
+    let read = |file: &Entry| {
+        let data = culler_xmp::parse(&fs::read(&file.path).ok()?).ok()?;
+        Some((file.path.clone(), data.sidecar_for_extension))
+    };
+    sidecars.filter_map(read).collect()
+}
+
 fn undo(work: Work, done: &[Done]) -> Result<Prepared, String> {
     if matches!(work, Work::NewFolder | Work::RemoveFolder) {
         let mut plan = plan_undo(work, done, &[]);
@@ -380,6 +410,15 @@ fn undo(work: Work, done: &[Done]) -> Result<Prepared, String> {
             paths.extend(step.to.as_deref().map(folder));
         }
     }
+    let stamps = done.iter().flat_map(|done| {
+        let ends = done.unit.steps.iter().map(|step| step.to.as_deref());
+        ends.zip(&done.stamps)
+    });
+    let stamps: HashMap<&Path, &Stamp> = stamps.filter_map(|(to, s)| Some((to?, s))).collect();
+    let photos = steps().filter(|step| step.role == Role::Photo);
+    let photos: HashSet<PathBuf> = photos
+        .filter_map(|step| Some(stem_key(step.to.as_deref()?)))
+        .collect();
     let folders = paths.into_iter().filter_map(|path| {
         let files = if is_in_trash(path) {
             Vec::new()
@@ -387,16 +426,12 @@ fn undo(work: Work, done: &[Done]) -> Result<Prepared, String> {
             disk::list(path).ok()?
         };
         let path = path.to_owned();
-        Some(Folder { path, files })
+        let named = named(&files, &photos, &stamps);
+        Some(Folder { path, files, named })
     });
     let folders: Vec<Folder> = folders.collect();
     let plan = plan_undo(work, done, &folders);
 
-    let stamps = done.iter().flat_map(|done| {
-        let ends = done.unit.steps.iter().map(|step| step.to.as_deref());
-        ends.zip(&done.stamps)
-    });
-    let stamps: HashMap<&Path, &Stamp> = stamps.filter_map(|(to, s)| Some((to?, s))).collect();
     let mut locks = Locks::default();
     let is_leaving = plan.work != Work::Copy;
     let plan = without(plan, |unit| {

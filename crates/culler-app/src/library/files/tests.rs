@@ -511,6 +511,57 @@ fn a_photo_whose_name_is_read_in_another_form_during_the_work_is_followed() {
     assert_eq!(desk.listed(1), ids);
 }
 
+/// The RAW and the PSD have one name. Adobe's programs read only the short name
+/// of the sidecar, so it has to come back with that.
+#[test]
+fn a_sidecar_written_since_goes_back_to_its_photo_under_the_same_name() {
+    let mut desk = Desk::new(&["a.cr3", "a.psd"]);
+    let sidecar = |stars: u8| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF
+             xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description
+             xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+             xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"
+             xmp:Rating="{stars}" photoshop:SidecarForExtension="CR3"/></rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    fs::write(desk.path("in/a.xmp"), sidecar(2)).unwrap();
+    desk.library.refocused();
+    let raw = desk.until(|library| {
+        let mut photos = library.photos().iter();
+        let photo = photos.find(|photo| photo.primary.ends_with("a.cr3"))?;
+        (photo.sidecar.exists && photo.xmp.rating == Some(Rating::Stars(2))).then_some(photo.id)
+    });
+    assert_eq!(desk.run(&[raw], desk.to_out(How::Move)).failed, []);
+    assert_eq!(desk.names("out"), ["a.cr3", "a.xmp"]);
+    fs::write(desk.path("out/a.xmp"), sidecar(4)).unwrap();
+    desk.undo();
+    assert!(
+        desk.library.errors().is_empty(),
+        "{:?}",
+        desk.library.errors()
+    );
+    assert_eq!(desk.names("in"), ["a.cr3", "a.psd", "a.xmp"]);
+    assert_eq!(rating_in(&desk.path("in/a.xmp")), Some(Rating::Stars(4)));
+}
+
+#[test]
+fn a_sidecar_that_cannot_be_read_goes_back_with_its_photo() {
+    let mut desk = Desk::new(&["a.cr3", "b.cr3"]);
+    let ids = desk.listed(2);
+    desk.library.mark(&ids, rate(1));
+    let names = [(ids[0], "n".to_owned()), (ids[1], "m".to_owned())];
+    assert_eq!(desk.run(&ids, Order::Rename(names.to_vec())).failed, []);
+    fs::write(desk.path("in/n.xmp"), "nonsense").unwrap();
+    desk.undo();
+    // Not read, so left out of what undo knows; it goes along all the same.
+    assert_eq!(desk.names("in"), ["a.cr3", "a.xmp", "b.cr3", "b.xmp"]);
+    assert_eq!(
+        fs::read_to_string(desk.path("in/a.xmp")).unwrap(),
+        "nonsense"
+    );
+}
+
 /// Prints how long the window's thread is busy with 6,000 photos.
 #[test]
 #[ignore = "only measures"]

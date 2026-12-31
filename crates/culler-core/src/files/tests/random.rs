@@ -10,10 +10,11 @@ use std::rc::Rc;
 
 use super::*;
 
-const ROUNDS: u64 = 150;
+const ROUNDS: u64 = 250;
 const SOURCES: [&str; 2] = ["/d/x", "/d/y"];
 const TARGET: &str = "/d/t";
 const TRASH: &str = "/bin";
+const PHOTOS: [&str; 7] = ["CR3", "dng", "JPG", "jpg", "heic", "psd", "PNG"];
 
 /// Xorshift: the same numbers in every run.
 struct Random(u64);
@@ -59,6 +60,8 @@ struct MadeUpDisk {
     // Shared, because every try works on a copy of the disk.
     files: BTreeMap<Rc<str>, Rc<File>>,
     last_number: Cell<u64>,
+    /// The sidecars, by content, that may come to belong to another photo.
+    loose: Rc<BTreeSet<String>>,
 }
 
 impl MadeUpDisk {
@@ -67,6 +70,7 @@ impl MadeUpDisk {
             drive,
             files: BTreeMap::new(),
             last_number: Cell::new(0),
+            loose: Rc::default(),
         }
     }
 
@@ -457,6 +461,8 @@ fn check_photos(
     let old = photos(before);
     let earlier = photos(earlier);
     let trash: Vec<String> = disk.list(&[TRASH]).into_iter().map(|(_, c)| c).collect();
+    let is_loose = |content: &String| disk.loose.contains(content);
+    let firm = |shown: &Shown| shown.sidecar.clone().filter(|s| !is_loose(s));
     // The files of a pair are in the same places, even if a stranger came.
     let places = |disk: &MadeUpDisk, content: &str| -> BTreeSet<PathBuf> {
         let files = disk.all();
@@ -500,11 +506,12 @@ fn check_photos(
             let has_all = old.group.as_ref().is_none_or(|(members, _)| {
                 let known = new.group.as_ref();
                 let is_known = |m: &String| {
-                    known.is_some_and(|(now, left)| now.contains(m) || left.contains(m))
+                    is_loose(m)
+                        || known.is_some_and(|(now, left)| now.contains(m) || left.contains(m))
                 };
                 members.iter().all(is_known)
             });
-            old.pair == new.pair && old.sidecar == new.sidecar && (has_all || !with_companions)
+            old.pair == new.pair && firm(old) == firm(new) && (has_all || !with_companions)
         };
         assert!(
             same.iter().any(is_same),
@@ -519,6 +526,120 @@ fn check_photos(
             disk.all()
         );
     }
+}
+
+/// A RAW that came back with a sidecar called `NAME.xmp`, and had one before the
+/// work, still has it by that name, unless it would then be another photo's.
+/// Returns how many had to have it.
+fn check_short_names(
+    before: &MadeUpDisk,
+    middle: &MadeUpDisk,
+    disk: &MadeUpDisk,
+    undo: &FilePlan,
+    context: &str,
+) -> usize {
+    let owned = |disk: &MadeUpDisk| -> HashMap<PathBuf, PathBuf> {
+        let photos = scanned(&disk.all()).into_iter();
+        let owned = photos.filter(|p| p.sidecar.exists);
+        owned.map(|p| (p.primary, p.sidecar.path)).collect()
+    };
+    let (before, middle, now) = (owned(before), owned(middle), owned(disk));
+    let mut count = 0;
+    for step in undo.units.iter().flat_map(|u| &u.steps) {
+        let Some(to) = &step.to else { continue };
+        let is_short = |photo: &Path, sidecar: Option<&PathBuf>| {
+            sidecar.is_some_and(|s| fold(stem_of(name_of(s))) == fold(stem_of(name_of(photo))))
+        };
+        if kind_of(to) != Some(crate::FileKind::Raw)
+            || !is_short(to, before.get(to))
+            || !is_short(&step.from, middle.get(&step.from))
+        {
+            continue;
+        }
+        count += 1;
+        let Some(long) = now.get(to).filter(|s| !is_short(to, Some(s))) else {
+            continue;
+        };
+        let short = &before[to];
+        if disk.find(short).is_some() {
+            continue;
+        }
+        let mut other = disk.clone();
+        other.rename(long, short);
+        let mut expected = now.clone();
+        expected.insert(to.clone(), short.clone());
+        assert!(
+            owned(&other) != expected,
+            "{long:?} could be {short:?}\n{context}\n{undo:?}\n{:?}",
+            disk.all()
+        );
+    }
+    count
+}
+
+/// By content, each sidecar in use and the photo that a scan gives it to. Empty
+/// ones cannot be told apart.
+fn owners(disk: &MadeUpDisk) -> BTreeMap<String, String> {
+    let owned = photos(disk).into_iter();
+    let owned = owned.filter_map(|p| Some((p.sidecar?, p.photo)));
+    owned.filter(|(sidecar, _)| !sidecar.is_empty()).collect()
+}
+
+/// The sidecars that `undo` does not promise to leave with their photo, if other
+/// programs wrote some: those that it does not move, those of nobody, and those
+/// that it names after a photo alone although they were not read.
+fn loose(middle: &MadeUpDisk, undo: &FilePlan, is_read: bool) -> BTreeSet<String> {
+    let owners = owners(middle);
+    let files = middle.all().into_iter();
+    let sidecars = files.filter(|(p, _)| has_extension(name_of(p), &["xmp"]));
+    let loose = sidecars.filter(|(path, content)| {
+        // In a ring it can have stepped aside first.
+        let steps = undo.units.iter().flat_map(|u| &u.steps);
+        let end = steps.fold(path, |at, step| match &step.to {
+            Some(to) if step.from == *at => to,
+            _ => at,
+        });
+        let is_long = is_photo(stem_of(name_of(end)));
+        !owners.contains_key(content) || end == path || (!is_read && is_long)
+    });
+    loose.map(|(_, content)| content).collect()
+}
+
+/// Every sidecar that `undo` moved is still that of the same photo: the one it had
+/// just before, or before the work if it was in the Trash. Returns how many.
+fn check_owners(
+    before: &MadeUpDisk,
+    middle: &MadeUpDisk,
+    disk: &MadeUpDisk,
+    undo: &FilePlan,
+    context: &str,
+) -> usize {
+    let (before, now) = (owners(before), owners(disk));
+    let old = owners(middle);
+    let mut count = 0;
+    for step in undo.units.iter().flat_map(|u| &u.steps) {
+        let Some(to) = step.to.as_ref().filter(|_| step.role == Role::Sidecar) else {
+            continue;
+        };
+        let Some(content) = disk.find(to).map(|_| disk.content(to)) else {
+            continue;
+        };
+        let was = if step.from.starts_with(TRASH) {
+            before.get(content)
+        } else {
+            old.get(content)
+        };
+        if was.is_some() && !disk.loose.contains(content) {
+            count += 1;
+            assert_eq!(
+                now.get(content),
+                was,
+                "the owner of {to:?}\n{context}\n{undo:?}\n{:?}",
+                disk.all()
+            );
+        }
+    }
+    count
 }
 
 /// Carries out `plan`, trying out before each change what a crash would do. With
@@ -608,17 +729,44 @@ fn word(path: &Path) -> (PathBuf, String) {
 }
 
 /// Lets others write, replace and remove files, mostly near those in `done`.
-/// Returns the words of the files.
+/// Returns the words of the files, and whether other programs wrote sidecars.
 fn meddle(
     disk: &mut MadeUpDisk,
     random: &mut Random,
     done: &[Done],
-) -> BTreeSet<(PathBuf, String)> {
+) -> (BTreeSet<(PathBuf, String)>, bool) {
     const NEW: [&str; 10] = [
         "xmp", "xmp", "CR3.xmp", "jpg.xmp", "acr", "CR3", "JPG", "dng", "psd", "CR3.dop",
     ];
     let mut words = BTreeSet::new();
-    for _ in 0..random.below(4) {
+    let is_foreign = random.one_in(2);
+    // Other programs name no file type, or an empty one, or that of any photo.
+    let foreign = |random: &mut Random, count: u64| match random.below(4) {
+        0 | 1 => format!("{UNCLAIMED}<!--{count}-->"),
+        2 => sidecar(count as usize, ""),
+        _ => sidecar(count as usize, random.pick(&PHOTOS)),
+    };
+    // What people do most after the work: rate the photos.
+    for step in done.iter().flat_map(|d| &d.unit.steps) {
+        let path = step.to.as_deref().unwrap();
+        if path.starts_with(TRASH) {
+            continue;
+        }
+        let count = 500 + disk.number();
+        if is_foreign && step.role == Role::Photo && random.one_in(2) {
+            let path = path.with_extension("xmp");
+            if disk.find(&path).is_some() {
+                disk.remove(&path);
+            }
+            disk.create(&path, foreign(random, count));
+            words.insert(word(&path));
+        } else if step.role == Role::Sidecar && disk.find(path).is_some() && random.one_in(3) {
+            let content = disk.remove(path).content.clone();
+            disk.create(path, format!("{content}<!--{count}-->"));
+            words.insert(word(path));
+        }
+    }
+    for _ in 0..random.below(if is_foreign { 2 } else { 4 }) {
         let count = 500 + disk.number();
         let files = disk.all();
         if files.is_empty() {
@@ -646,6 +794,8 @@ fn meddle(
                 let content = if !has_extension(name_of(&new), &["xmp"]) {
                     // As long as those of other photos.
                     format!("{count}")
+                } else if is_foreign {
+                    foreign(random, count)
                 } else if random.one_in(3) {
                     format!("{UNCLAIMED}<!--{count}-->")
                 } else {
@@ -674,10 +824,12 @@ fn meddle(
             _ => {}
         }
     }
-    words
+    (words, is_foreign)
 }
 
-fn random_disk(random: &mut Random, drive: Drive) -> MadeUpDisk {
+/// With `is_small`, it has few photos, most with the same base name but for letter
+/// case.
+fn random_disk(random: &mut Random, drive: Drive, is_small: bool) -> MadeUpDisk {
     const BASES: [&str; 9] = [
         "A",
         "a",
@@ -689,12 +841,13 @@ fn random_disk(random: &mut Random, drive: Drive) -> MadeUpDisk {
         "B (renaming)",
         "C",
     ];
-    const PHOTOS: [&str; 7] = ["CR3", "dng", "JPG", "jpg", "heic", "psd", "PNG"];
+    let bases = if is_small { &BASES[..3] } else { &BASES };
     let mut disk = MadeUpDisk::new(drive);
     let mut count = 0;
-    for (folder, most) in [(SOURCES[0], 5), (SOURCES[1], 3), (TARGET, 3)] {
+    let most = if is_small { [2, 1, 1] } else { [5, 3, 3] };
+    for (folder, most) in [SOURCES[0], SOURCES[1], TARGET].into_iter().zip(most) {
         for _ in 0..=random.below(most) {
-            let base = *random.pick(&BASES);
+            let base = *random.pick(bases);
             let extensions: Vec<_> = (0..=random.below(3))
                 .map(|_| *random.pick(&PHOTOS))
                 .collect();
@@ -752,7 +905,7 @@ pub(super) fn sidecar(count: usize, extension: &str) -> String {
 
 /// New names for the selected photos: often those of other photos of the
 /// folder, turned round.
-fn random_names(random: &mut Random, groups: &[Group]) -> Vec<(PhotoId, String)> {
+fn random_names(random: &mut Random, groups: &[Group], is_small: bool) -> Vec<(PhotoId, String)> {
     let mut names = Vec::new();
     for folder in SOURCES {
         let groups = || {
@@ -763,7 +916,9 @@ fn random_names(random: &mut Random, groups: &[Group]) -> Vec<(PhotoId, String)>
         bases.sort_by_key(|b| fold(b));
         bases.dedup_by_key(|b| fold(b));
         let mut new: Vec<String> = bases.iter().map(|b| (*b).to_owned()).collect();
-        if new.len() > 1 {
+        if is_small && new.len() == 1 {
+            new = vec!["B".to_owned()];
+        } else if new.len() > 1 {
             let shift = 1 + random.below(new.len() - 1);
             new.rotate_left(shift);
         }
@@ -777,7 +932,13 @@ fn random_names(random: &mut Random, groups: &[Group]) -> Vec<(PhotoId, String)>
         }
         names.extend(groups().map(|g| {
             let index = bases.iter().position(|b| fold(b) == fold(g.base()));
-            (g.id, new[index.unwrap()].clone())
+            let name = &new[index.unwrap()];
+            let name = match is_small.then(|| random.below(3)) {
+                Some(0) => name.to_lowercase(),
+                Some(1) => name.to_uppercase(),
+                _ => name.clone(),
+            };
+            (g.id, name)
         }));
     }
     names
@@ -788,14 +949,16 @@ fn random_work_loses_nothing_wherever_it_is_cut_off() {
     let mut random = Random(0x2026_1230_5eed);
     let mut units: HashMap<Work, usize> = HashMap::new();
     let (mut rings, mut failed, mut refused, mut brought_back) = (0, 0, 0, 0);
+    let (mut short, mut owned) = (0, 0);
     let drives = [Drive::Apfs, Drive::ExFat, Drive::CaseSensitive];
     for round in 0..ROUNDS {
-        let before = random_disk(&mut random, drives[(round % 3) as usize]);
+        let is_small = random.one_in(2);
+        let before = random_disk(&mut random, drives[(round % 3) as usize], is_small);
         let files = before.list(&SOURCES);
         let listing = before.entries(&SOURCES);
         let photos: Vec<Photo> = scanned(&files)
             .into_iter()
-            .filter(|_| !random.one_in(6))
+            .filter(|_| !random.one_in(if is_small { 3 } else { 6 }))
             .collect();
         let groups: Vec<Group> = groups(&photos, &listing).into_iter().flatten().collect();
         let works = [
@@ -812,7 +975,7 @@ fn random_work_loses_nothing_wherever_it_is_cut_off() {
         let on_clash = *random.pick(&[OnClash::Skip, OnClash::Suffix]);
         let plan = match work {
             Work::Rename => {
-                let mut names = random_names(&mut random, &groups);
+                let mut names = random_names(&mut random, &groups, is_small);
                 // Those that cannot have their name keep the old one.
                 loop {
                     match plan_rename(&groups, &names, &listing) {
@@ -855,18 +1018,24 @@ fn random_work_loses_nothing_wherever_it_is_cut_off() {
         rings += plan.units.iter().filter(|u| u.photos.len() > 1).count();
         failed += count;
 
-        let mut words = if random.one_in(2) {
+        let (mut words, is_foreign) = if random.one_in(2) {
             meddle(&mut disk, &mut random, &done)
         } else {
-            BTreeSet::new()
+            (BTreeSet::new(), false)
         };
         let middle = disk.clone();
+        let is_read = !random.one_in(4);
         let undo = plan_undo(
             work,
             &done,
             &[SOURCES[0], SOURCES[1], TARGET].map(|folder| Folder {
                 path: folder.into(),
                 files: disk.entries(&[folder]),
+                named: if is_read {
+                    named(&disk.list(&[folder]))
+                } else {
+                    HashMap::new()
+                },
             }),
         );
         let context = format!("undo of {context}\nafter {:?}", middle.all());
@@ -875,6 +1044,9 @@ fn random_work_loses_nothing_wherever_it_is_cut_off() {
             "{undo:?}\n{context}"
         );
         refused += undo.skipped.len();
+        if is_foreign {
+            disk.loose = Rc::new(loose(&middle, &undo, is_read));
+        }
         let fails = random.one_in(3);
         let (_, count) = carry_out(&mut disk, &undo, &mut random, fails, &before, &context);
         failed += count;
@@ -884,6 +1056,12 @@ fn random_work_loses_nothing_wherever_it_is_cut_off() {
         }
         if words.is_empty() {
             assert_eq!(disk.all(), before.all(), "{context}");
+        }
+        if work != Work::Copy {
+            owned += check_owners(&before, &middle, &disk, &undo, &context);
+        }
+        if is_read {
+            short += check_short_names(&before, &middle, &disk, &undo, &context);
         }
         // What nobody came near goes back, unless it shared a name with a photo
         // that somebody came near.
@@ -925,7 +1103,7 @@ fn random_work_loses_nothing_wherever_it_is_cut_off() {
         "{units:?}"
     );
     assert!(
-        rings > 10 && failed > 20 && refused > 10 && brought_back > 20,
-        "{rings} {failed} {refused} {brought_back}"
+        rings > 10 && failed > 20 && refused > 10 && brought_back > 20 && short > 20 && owned > 100,
+        "{rings} {failed} {refused} {brought_back} {short} {owned}"
     );
 }
