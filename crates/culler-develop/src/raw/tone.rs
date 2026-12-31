@@ -278,6 +278,7 @@ mod tests {
     use super::*;
     use crate::params::{Hsl, Parametric};
     use crate::raw::camera::{Camera, CameraColor, camera};
+    use crate::raw::noise::{Part, SENSOR_BLACK, SENSOR_RANGE, SensorBuf, smooth_color};
 
     type Field = fn(&mut Params) -> &mut f32;
 
@@ -344,7 +345,8 @@ mod tests {
     }
 
     /// The levels come from the study's own program, without light in the
-    /// corners. They also check the colors of the camera.
+    /// corners. They also check the colors of the camera
+    /// and the order of the steps.
     #[test]
     fn levels_match_the_study() {
         const UNCORRECTED: Matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -402,7 +404,19 @@ mod tests {
                 ..*camera
             };
             let plain = CameraColor::new(&plain, multipliers, matrix, None, None);
-            let pixel = color.balance().apply(pixel);
+            let level = |v: f32| (v * SENSOR_RANGE + SENSOR_BLACK).round() as u16;
+            let src = SensorBuf {
+                width: 8,
+                height: 8,
+                rgb: pixel.map(level).repeat(64),
+            };
+            let part = Part {
+                left: 3,
+                top: 3,
+                width: 1,
+                height: 1,
+            };
+            let pixel = smooth_color(&src, 2, color.balance(), part)[0];
             let own = brightness(plain.apply(pixel));
             for (p, levels) in edits.iter().zip(levels) {
                 let c = develop_in(own, color.apply(pixel), p, p.exposure + camera.offset);

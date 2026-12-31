@@ -5,6 +5,7 @@
 //! the brightness goes through a guided filter that the brightness leads, so
 //! colors stop at edges.
 
+use super::camera::Balance;
 use rayon::prelude::*;
 
 /// The sensor data that the helper sends: 2000 is black, 62000 a full sensor.
@@ -28,16 +29,17 @@ pub(crate) struct Part {
     pub height: usize,
 }
 
-/// Rows of camera color, 0 black and 1 full, smoothed. `reduced` is how many
+/// Rows of balanced camera color, smoothed. Clipped highlights become neutral
+/// first, or their color would spread around them. `reduced` is how many
 /// sensor pixels each pixel spans. `part` must lie inside `src`; what is
 /// around it counts, so parts fit together.
 pub(crate) fn smooth_color(
     src: &SensorBuf,
     reduced: u32,
-    multipliers: [f32; 3],
+    balance: &Balance,
     part: Part,
 ) -> Vec<[f32; 3]> {
-    smooth_in_strips(src, reduced, multipliers, part, STRIP)
+    smooth_in_strips(src, reduced, balance, part, STRIP)
 }
 
 /// Rows that one thread works on.
@@ -46,7 +48,7 @@ const STRIP: usize = 256;
 fn smooth_in_strips(
     src: &SensorBuf,
     reduced: u32,
-    multipliers: [f32; 3],
+    balance: &Balance,
     part: Part,
     strip: usize,
 ) -> Vec<[f32; 3]> {
@@ -59,7 +61,7 @@ fn smooth_in_strips(
         part.left + part.width <= width && part.top + part.height <= height,
         "{part:?} is outside of {width} x {height}"
     );
-    let source = Source::new(src, multipliers);
+    let source = Source::new(src, balance);
     let radius = radius(reduced);
     // Three times the noise. Without any, the smallest differences count.
     let edge = (3.0 * source.noise()).max(1e-9);
@@ -82,37 +84,35 @@ struct Source<'a> {
     pixels: &'a [[u16; 3]],
     width: usize,
     height: usize,
-    multipliers: [f32; 3],
+    balance: &'a Balance,
 }
 
 /// Brightness, and how far red and blue are from it. Green is then half of
 /// that away on the other side, as brightness is `(r + 2g + b) / 4`.
 type Color = [f32; 3];
 
-impl Source<'_> {
-    fn new(src: &SensorBuf, multipliers: [f32; 3]) -> Source<'_> {
+impl<'a> Source<'a> {
+    fn new(src: &'a SensorBuf, balance: &'a Balance) -> Source<'a> {
         Source {
             pixels: src.rgb.as_chunks().0,
             width: src.width as usize,
             height: src.height as usize,
-            multipliers: multipliers.map(|m| if m.is_finite() && m > 0.0 { m } else { 1.0 }),
+            balance,
         }
     }
 
     fn color(&self, x: usize, y: usize) -> Color {
         let pixel = self.pixels[y * self.width + x];
-        let [r, g, b] = [0, 1, 2].map(|i| {
-            let v = (f32::from(pixel[i]) - SENSOR_BLACK) / SENSOR_RANGE * self.multipliers[i];
-            v.abs().sqrt().copysign(v)
-        });
+        let raw = pixel.map(|v| (f32::from(v) - SENSOR_BLACK) / SENSOR_RANGE);
+        let [r, g, b] = self.balance.apply(raw).map(|v| v.abs().sqrt().copysign(v));
         let brightness = (r + 2.0 * g + b) / 4.0;
         [brightness, r - brightness, b - brightness]
     }
 
-    /// Back to camera color.
-    fn pixel(&self, [brightness, red, blue]: Color) -> [f32; 3] {
+    /// Back to balanced color.
+    fn pixel([brightness, red, blue]: Color) -> [f32; 3] {
         let roots = [red, -(red + blue) / 2.0, blue].map(|v| brightness + v);
-        [0, 1, 2].map(|i| roots[i] * roots[i].abs() / self.multipliers[i])
+        roots.map(|v| v * v.abs())
     }
 
     /// The variance of the noise in red and blue: how far pixels usually are
@@ -306,7 +306,7 @@ impl<'a> Window<'a> {
             let wanted = pixels.zip(lines).skip(self.wanted.start);
             for (out, ((color, &lead), line)) in out.iter_mut().zip(wanted) {
                 let [red, blue] = [0, 1].map(|i| (line[i] * f64::from(lead) + line[i + 2]) as f32);
-                *out = self.source.pixel([color[0], red, blue]);
+                *out = Source::pixel([color[0], red, blue]);
             }
         }
     }
@@ -372,6 +372,10 @@ mod tests {
 
     const BALANCE: [f32; 3] = [1.9, 1.0, 1.5];
 
+    fn balance() -> Balance {
+        Balance::new(BALANCE)
+    }
+
     /// Repeatable noise with a spread of 1.
     struct Noise(u64);
 
@@ -423,17 +427,20 @@ mod tests {
         }
     }
 
+    /// Balanced, but not smoothed.
     fn plain(src: &SensorBuf) -> Vec<[f32; 3]> {
         let pixels = src.rgb.as_chunks::<3>().0.iter();
         pixels
-            .map(|p| p.map(|v| (f32::from(v) - SENSOR_BLACK) / SENSOR_RANGE))
+            .map(|p| {
+                [0, 1, 2].map(|i| (f32::from(p[i]) - SENSOR_BLACK) / SENSOR_RANGE * BALANCE[i])
+            })
             .collect()
     }
 
     /// Brightness, and red and blue minus it, of square roots.
     fn parts(pixel: &[f32; 3]) -> [f32; 3] {
         let [r, g, b] = [0, 1, 2].map(|i| {
-            let v = pixel[i] * BALANCE[i];
+            let v = pixel[i];
             v.signum() * v.abs().sqrt()
         });
         let y = (r + 2.0 * g + b) / 4.0;
@@ -469,7 +476,7 @@ mod tests {
         for reduced in [2, 4, 8] {
             let src = picture(120, 90, 0.02, |_, _| [0.4; 3]);
             let before: Vec<_> = plain(&src).iter().map(parts).collect();
-            let after: Vec<_> = smooth_color(&src, reduced, BALANCE, whole(&src))
+            let after: Vec<_> = smooth_color(&src, reduced, &balance(), whole(&src))
                 .iter()
                 .map(parts)
                 .collect();
@@ -490,7 +497,7 @@ mod tests {
             let v = 0.2 + 0.6 * x as f32 / 150.0 + 0.1 * y as f32 / 100.0;
             [v, 0.8 * v, 0.6 * v]
         });
-        let after = smooth_color(&src, 2, BALANCE, whole(&src));
+        let after = smooth_color(&src, 2, &balance(), whole(&src));
         let off = largest_difference(&plain(&src), &after);
         assert!(off < 1e-3, "{off}");
     }
@@ -499,9 +506,9 @@ mod tests {
     fn colors_stay_on_their_side_of_an_edge() {
         let (red, gray) = ([0.6, 0.25, 0.2], [0.5; 3]);
         let src = picture(160, 80, 0.02, |x, _| if x < 80 { red } else { gray });
-        let after = smooth_color(&src, 2, BALANCE, whole(&src));
+        let after = smooth_color(&src, 2, &balance(), whole(&src));
         let radius = 6;
-        let side = |root: [f32; 3]| parts(&[0, 1, 2].map(|i| root[i] * root[i] / BALANCE[i]));
+        let side = |root: [f32; 3]| parts(&root.map(|v| v * v));
         for (i, pixel) in after.iter().enumerate() {
             let x = i % 160;
             let expected = if x < 80 { side(red) } else { side(gray) };
@@ -519,7 +526,8 @@ mod tests {
         for noise in [0.0, 0.02] {
             let src = busy(90, 300, noise);
             for reduced in [1, 4] {
-                let smooth = |strip| smooth_in_strips(&src, reduced, BALANCE, whole(&src), strip);
+                let smooth =
+                    |strip| smooth_in_strips(&src, reduced, &balance(), whole(&src), strip);
                 let one = smooth(300);
                 for strip in [1, 7, 64, 256, 299] {
                     let off = largest_difference(&one, &smooth(strip));
@@ -532,7 +540,7 @@ mod tests {
     #[test]
     fn a_part_is_the_same_as_in_the_whole() {
         let src = busy(140, 330, 0.02);
-        let all = smooth_color(&src, 2, BALANCE, whole(&src));
+        let all = smooth_color(&src, 2, &balance(), whole(&src));
         for (left, top, width, height) in [
             (0, 0, 1, 1),
             (139, 329, 1, 1),
@@ -550,8 +558,37 @@ mod tests {
                 .flat_map(|y| &all[y * 140 + left..][..width])
                 .copied()
                 .collect();
-            let off = largest_difference(&cut, &smooth_color(&src, 2, BALANCE, part));
+            let off = largest_difference(&cut, &smooth_color(&src, 2, &balance(), part));
             assert!(off < 1e-5, "{off} in {part:?}");
+        }
+    }
+
+    /// Smoothing must not spread the magenta of clipped white.
+    #[test]
+    fn gray_beside_clipped_white_stays_gray() {
+        let canon = [1935.0 / 1024.0, 1.0, 1572.0 / 1024.0];
+        let fuji = [577.0 / 302.0, 1.0, 548.0 / 302.0];
+        for multipliers in [canon, fuji] {
+            let level = |v: f32| (v * SENSOR_RANGE + SENSOR_BLACK).round() as u16;
+            let src = SensorBuf {
+                width: 80,
+                height: 40,
+                rgb: (0..80 * 40)
+                    .flat_map(|i| match i % 80 {
+                        0..40 => [level(1.0); 3],
+                        _ => multipliers.map(|m| level(0.3 / m)),
+                    })
+                    .collect(),
+            };
+            let balance = Balance::new(multipliers);
+            let after = smooth_color(&src, 2, &balance, whole(&src));
+            for (i, pixel) in after.iter().enumerate() {
+                let expected = if i % 80 < 40 { 1.0 } else { 0.3 };
+                for v in pixel {
+                    let off = (v - expected).abs();
+                    assert!(off < 1e-3, "{pixel:?} for {expected} at {}", i % 80);
+                }
+            }
         }
     }
 
@@ -560,7 +597,7 @@ mod tests {
     fn the_window_follows_the_formula() {
         let (width, height) = (41, 37);
         let src = busy(width, height, 0.02);
-        let after = smooth_color(&src, 3, BALANCE, whole(&src));
+        let after = smooth_color(&src, 3, &balance(), whole(&src));
         let colors: Vec<_> = plain(&src)
             .iter()
             .map(|p| parts(p).map(f64::from))
@@ -621,7 +658,7 @@ mod tests {
     fn tiny_pictures_and_strange_values_work() {
         for (width, height) in [(1, 1), (1, 40), (40, 1), (2, 3), (5, 5), (37, 2)] {
             let src = picture(width, height, 0.0, |_, _| [0.5, 0.4, 0.3]);
-            let after = smooth_color(&src, 1, BALANCE, whole(&src));
+            let after = smooth_color(&src, 1, &balance(), whole(&src));
             let off = largest_difference(&plain(&src), &after);
             assert!(off < 1e-4, "{off} in {width} x {height}");
         }
@@ -634,7 +671,7 @@ mod tests {
             rgb: odd.to_vec(),
         };
         for multipliers in [BALANCE, [f32::NAN, 0.0, -1.0], [1e-3, 1.0, 50.0]] {
-            let after = smooth_color(&src, 0, multipliers, whole(&src));
+            let after = smooth_color(&src, 0, &Balance::new(multipliers), whole(&src));
             assert!(after.as_flattened().iter().all(|v| v.is_finite()));
         }
         let nothing = Part {
@@ -643,9 +680,9 @@ mod tests {
             width: 0,
             height: 5,
         };
-        assert!(smooth_color(&src, 2, BALANCE, nothing).is_empty());
+        assert!(smooth_color(&src, 2, &balance(), nothing).is_empty());
         let empty = SensorBuf::default();
-        assert!(smooth_color(&empty, 2, BALANCE, whole(&empty)).is_empty());
+        assert!(smooth_color(&empty, 2, &balance(), whole(&empty)).is_empty());
     }
 
     #[test]
@@ -655,7 +692,8 @@ mod tests {
             height: 1,
             rgb: vec![0; 5824 * 3],
         };
-        let source = Source::new(&src, BALANCE);
+        let balance = balance();
+        let source = Source::new(&src, &balance);
         for reduced in [1, 2, 8] {
             let window = Window::new(&source, &whole(&src), radius(reduced));
             let bytes = size_of_val(&window.colors.values[..])
