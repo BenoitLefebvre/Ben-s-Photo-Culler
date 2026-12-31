@@ -3,7 +3,7 @@
 use crate::protocol::{
     Reply, Request, SPENT, TOO_LARGE_STATUS, check_request, read_reply, write_request,
 };
-use crate::{Decoded, ImageError, Metadata, Want};
+use crate::{Decoded, ImageError, Metadata, Sensor, Want};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -99,6 +99,43 @@ impl DecoderPool {
     pub fn metadata(&self, path: &Path) -> Result<Metadata, ImageError> {
         match self.ask(&Request::Metadata(path.into()))? {
             Reply::Metadata(metadata) => Ok(*metadata),
+            Reply::Failed(err) => Err(err),
+            _ => Err(wrong_reply()),
+        }
+    }
+
+    /// Reads what the sensor of a RAW photo measured. `min_edge` is for the
+    /// long edge of the whole photo, before any crop: the data is reduced by
+    /// the largest even number that keeps it, and at least by 2. Blocks, so
+    /// call it from worker threads.
+    ///
+    /// `Unsupported` for everything that is not a RAW photo with the usual
+    /// mosaic of 2 x 2 colors, or whose colors are not known.
+    pub fn sensor(&self, path: &Path, min_edge: u32) -> Result<Sensor, ImageError> {
+        if let Some(sensor) = self.try_sensor(path, min_edge, false)? {
+            return Ok(sensor);
+        }
+        // No worker is held while waiting here, so others can go on.
+        let _permit = self.large_permit();
+        let sensor = self.try_sensor(path, min_edge, true)?;
+        sensor.ok_or_else(wrong_reply)
+    }
+
+    /// `None` if it needs the permission for large images.
+    fn try_sensor(
+        &self,
+        path: &Path,
+        min_edge: u32,
+        allow_large: bool,
+    ) -> Result<Option<Sensor>, ImageError> {
+        let request = Request::Sensor {
+            path: path.into(),
+            min_edge,
+            allow_large,
+        };
+        match self.ask(&request)? {
+            Reply::Sensor(sensor) => Ok(Some(*sensor)),
+            Reply::Large => Ok(None),
             Reply::Failed(err) => Err(err),
             _ => Err(wrong_reply()),
         }

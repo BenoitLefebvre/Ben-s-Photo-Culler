@@ -5,7 +5,7 @@ use crate::decode::{Budget, Stop};
 use crate::protocol::{
     MAX_REPLY, Reply, Request, SPENT, TOO_LARGE_STATUS, read_request, write_reply,
 };
-use crate::{decode, meta};
+use crate::{decode, meta, sensor};
 use std::fs::File;
 use std::io::{self, BufWriter};
 use std::os::fd::AsFd;
@@ -31,6 +31,9 @@ pub fn helper_main() -> ! {
         let allow_large = matches!(
             request,
             Request::Image {
+                allow_large: true,
+                ..
+            } | Request::Sensor {
                 allow_large: true,
                 ..
             }
@@ -141,12 +144,28 @@ fn answer(request: &Request) -> Reply {
         Request::Metadata(path) => {
             meta::metadata(path).map_or_else(Reply::Failed, |m| Reply::Metadata(Box::new(m)))
         }
+        Request::Sensor {
+            path,
+            min_edge,
+            allow_large,
+        } => {
+            let budget = Budget {
+                allow_large: *allow_large,
+            };
+            match sensor::sensor(path, *min_edge, &budget) {
+                Ok(sensor) => Reply::Sensor(Box::new(sensor)),
+                Err(Stop::Failed(err)) => Reply::Failed(err),
+                Err(Stop::Large) => Reply::Large,
+            }
+        }
         Request::Ping => Reply::Pong,
     }
 }
 
 fn run_test_command(request: &Request) {
-    let (Request::Image { path, .. } | Request::Metadata(path)) = request else {
+    let (Request::Image { path, .. } | Request::Metadata(path) | Request::Sensor { path, .. }) =
+        request
+    else {
         return;
     };
     if path.ends_with("abort.test-command") {
