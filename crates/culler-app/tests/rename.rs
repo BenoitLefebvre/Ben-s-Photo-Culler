@@ -1548,13 +1548,15 @@ fn time_of_renaming_6000_photos() {
     let fixture = Fixture::new();
     let image = RgbImage::from_pixel(6, 4, Rgb(RED));
     for number in 0..6000_u32 {
-        let bytes = jpeg(&image, Some(canon(number).bytes()));
+        let bytes = jpeg(&image, Some(canon(number / 2).bytes()));
         fixture.write(&format!("{number:05}.jpg"), bytes);
         fixture.write(&format!("{number:05}.xmp"), sidecar(r#"xmp:Rating="3""#));
     }
     let mut window = loaded(&fixture, 6000);
     open_for_all(&mut window);
     window.harness.run_steps(30);
+    window.until("the names", |app| app.has_names());
+    assert!(can_rename(&window));
     window.harness.get_by_label("Rename").click();
     let start = Instant::now();
     let (mut worst, mut is_started) = (Duration::ZERO, false);
@@ -1563,6 +1565,10 @@ fn time_of_renaming_6000_photos() {
         window.harness.step();
         worst = worst.max(frame.elapsed());
         let app = window.app();
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "it does not end"
+        );
         if !is_started && !app.is_renaming() {
             is_started = true;
             println!("until the work begins: {:?}", start.elapsed());
