@@ -521,6 +521,55 @@ fn check_photos(
     }
 }
 
+/// A RAW that came back with a sidecar called `NAME.xmp`, and had one before the
+/// work, still has it by that name, unless it would then be another photo's.
+/// Returns how many had to have it.
+fn check_short_names(
+    before: &MadeUpDisk,
+    middle: &MadeUpDisk,
+    disk: &MadeUpDisk,
+    undo: &FilePlan,
+    context: &str,
+) -> usize {
+    let owned = |disk: &MadeUpDisk| -> HashMap<PathBuf, PathBuf> {
+        let photos = scanned(&disk.all()).into_iter();
+        let owned = photos.filter(|p| p.sidecar.exists);
+        owned.map(|p| (p.primary, p.sidecar.path)).collect()
+    };
+    let (before, middle, now) = (owned(before), owned(middle), owned(disk));
+    let mut count = 0;
+    for step in undo.units.iter().flat_map(|u| &u.steps) {
+        let Some(to) = &step.to else { continue };
+        let is_short = |photo: &Path, sidecar: Option<&PathBuf>| {
+            sidecar.is_some_and(|s| fold(stem_of(name_of(s))) == fold(stem_of(name_of(photo))))
+        };
+        if kind_of(to) != Some(crate::FileKind::Raw)
+            || !is_short(to, before.get(to))
+            || !is_short(&step.from, middle.get(&step.from))
+        {
+            continue;
+        }
+        count += 1;
+        let Some(long) = now.get(to).filter(|s| !is_short(to, Some(s))) else {
+            continue;
+        };
+        let short = &before[to];
+        if disk.find(short).is_some() {
+            continue;
+        }
+        let mut other = disk.clone();
+        other.rename(long, short);
+        let mut expected = now.clone();
+        expected.insert(to.clone(), short.clone());
+        assert!(
+            owned(&other) != expected,
+            "{long:?} could be {short:?}\n{context}\n{undo:?}\n{:?}",
+            disk.all()
+        );
+    }
+    count
+}
+
 /// Carries out `plan`, trying out before each change what a crash would do. With
 /// `fails`, some units fail and are put back. Returns what was done and how many
 /// units were not.
@@ -618,6 +667,21 @@ fn meddle(
         "xmp", "xmp", "CR3.xmp", "jpg.xmp", "acr", "CR3", "JPG", "dng", "psd", "CR3.dop",
     ];
     let mut words = BTreeSet::new();
+    // What people do most after the work: rate the photos.
+    for step in done.iter().flat_map(|d| &d.unit.steps) {
+        let path = step.to.as_deref().unwrap();
+        if step.role != Role::Sidecar
+            || path.starts_with(TRASH)
+            || disk.find(path).is_none()
+            || !random.one_in(3)
+        {
+            continue;
+        }
+        let content = disk.remove(path).content.clone();
+        let content = format!("{content}<!--{}-->", 500 + disk.number());
+        disk.create(path, content);
+        words.insert(word(path));
+    }
     for _ in 0..random.below(4) {
         let count = 500 + disk.number();
         let files = disk.all();
@@ -788,6 +852,7 @@ fn random_work_loses_nothing_wherever_it_is_cut_off() {
     let mut random = Random(0x2026_1230_5eed);
     let mut units: HashMap<Work, usize> = HashMap::new();
     let (mut rings, mut failed, mut refused, mut brought_back) = (0, 0, 0, 0);
+    let mut short = 0;
     let drives = [Drive::Apfs, Drive::ExFat, Drive::CaseSensitive];
     for round in 0..ROUNDS {
         let before = random_disk(&mut random, drives[(round % 3) as usize]);
@@ -867,6 +932,7 @@ fn random_work_loses_nothing_wherever_it_is_cut_off() {
             &[SOURCES[0], SOURCES[1], TARGET].map(|folder| Folder {
                 path: folder.into(),
                 files: disk.entries(&[folder]),
+                named: named(&disk.list(&[folder])),
             }),
         );
         let context = format!("undo of {context}\nafter {:?}", middle.all());
@@ -885,6 +951,7 @@ fn random_work_loses_nothing_wherever_it_is_cut_off() {
         if words.is_empty() {
             assert_eq!(disk.all(), before.all(), "{context}");
         }
+        short += check_short_names(&before, &middle, &disk, &undo, &context);
         // What nobody came near goes back, unless it shared a name with a photo
         // that somebody came near.
         loop {
@@ -925,7 +992,7 @@ fn random_work_loses_nothing_wherever_it_is_cut_off() {
         "{units:?}"
     );
     assert!(
-        rings > 10 && failed > 20 && refused > 10 && brought_back > 20,
-        "{rings} {failed} {refused} {brought_back}"
+        rings > 10 && failed > 20 && refused > 10 && brought_back > 20 && short > 20,
+        "{rings} {failed} {refused} {brought_back} {short}"
     );
 }

@@ -25,8 +25,8 @@ pub struct Begun {
     pub unit: Unit,
     /// For each step of a copy, the file number of the copy, without that of the
     /// drive, which changes when the drive is plugged in again. To be noted
-    /// before the copy is given its name; `None` says that it has none yet. A
-    /// copy without an entry for each step is `Unclear`. Not used for all other
+    /// before its name is claimed: with `None`, a file that has the name is not
+    /// the app's. A copy without an entry for each step is `Unclear`. Not used for all other
     /// work.
     pub placed: Vec<Option<u64>>,
 }
@@ -644,7 +644,8 @@ fn repair_copy(begun: &Begun, work: Work, find: impl Fn(&Path) -> Option<Found>)
         } else {
             gone.extend(ends(step));
         }
-        if is_empty && is_next_claimed {
+        // The number is noted first, then the name is claimed.
+        if is_empty && is_next_claimed && placed.is_some() {
             claims.push(to.clone());
         }
         if is_copied {
