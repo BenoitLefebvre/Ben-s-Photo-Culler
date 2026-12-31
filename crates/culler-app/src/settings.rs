@@ -62,6 +62,8 @@ pub struct Settings {
     pub stacks: bool,
     /// How long after the one before a photo still belongs to a stack.
     pub stack_gap: f32,
+    /// Copy the names of photos with their extensions.
+    pub copies_extensions: bool,
 }
 
 impl Default for Settings {
@@ -96,6 +98,7 @@ impl Default for Settings {
             opens_full_screen: false,
             stacks: true,
             stack_gap: 0.5,
+            copies_extensions: true,
         }
     }
 }
@@ -302,6 +305,7 @@ mod tests {
             opens_full_screen: true,
             stacks: false,
             stack_gap: 1.5,
+            copies_extensions: false,
         };
         file.save(&Settings::default());
         file.save(&changed);

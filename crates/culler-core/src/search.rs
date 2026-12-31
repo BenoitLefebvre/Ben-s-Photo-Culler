@@ -180,26 +180,23 @@ impl NameIndex {
         let mut at = 0;
         // Where the last numbers joined by dashes end.
         let mut joined_until = 0;
+        // Where the first separator other than a space comes.
+        let mut together_until = 0;
         while at < count {
             let most = self.longest.clamp(1, count - at);
             let entry = |length: usize| line.folded(at, length);
-            let together = line.together(at);
-            let mut range = (1..=together.min(LONGEST_RANGE))
-                .rev()
-                .find(|&length| at >= joined_until && joined_frames(entry(length)) == 2);
-            if let Some(mut length) = range {
-                let mut frames = 2;
-                // A dash, a word and its number at most.
-                while let Some(longer) = (length + 1..=together.min(length + 3))
-                    .rev()
-                    .find(|&longer| joined_frames(entry(longer)) > frames)
-                {
-                    frames = joined_frames(entry(longer));
-                    length = longer;
-                }
+            if at >= together_until {
+                together_until = at + line.together(at);
+            }
+            let together = together_until - at;
+            let mut range = None;
+            if at >= joined_until
+                && let Some((length, frames)) = line.joined(at, together)
+            {
                 if frames > 2 {
                     joined_until = at + length;
-                    range = None;
+                } else {
+                    range = Some(length);
                 }
             }
             // The first photo of a range alone is not what was meant.
@@ -396,25 +393,26 @@ fn is_ignored(piece: &str) -> bool {
         .all(|c| c.is_ascii_punctuation() || DASHES.contains(&c) || BULLETS.contains(&c))
 }
 
-/// How many frames `entry` joins with dashes, each with a space beside it. 0 if
-/// it contains anything else. Two are a range, more are a list.
-fn joined_frames(entry: &str) -> usize {
+/// How many frames `entry` joins with dashes, each with a space beside it, and
+/// where the last one starts. 0 if it contains anything else. Two are a range,
+/// more are a list.
+fn joined_frames(entry: &str) -> (usize, usize) {
     let mut frames = 0;
     let mut start = 0;
     for (at, dash) in entry.match_indices(DASHES) {
         let end = at + dash.len();
         if entry[..at].ends_with(' ') || entry[end..].starts_with(' ') {
             if !is_frame(&entry[start..at]) {
-                return 0;
+                return (0, 0);
             }
             frames += 1;
             start = end;
         }
     }
     if is_frame(&entry[start..]) {
-        frames + 1
+        (frames + 1, start)
     } else {
-        0
+        (0, 0)
     }
 }
 
@@ -524,6 +522,27 @@ impl<'a> Line<'a> {
         let gaps = self.pieces[at..].windows(2);
         let gaps = gaps.map(|pair| &self.folded[pair[0].1.end..pair[1].1.start]);
         1 + gaps.take_while(|gap| gap.trim().is_empty()).count()
+    }
+
+    /// How many of the `together` pieces from `at` on are frames joined by
+    /// dashes, and how many frames these are. `None` for less than two.
+    fn joined(&self, at: usize, together: usize) -> Option<(usize, usize)> {
+        let (mut length, (mut frames, mut last)) = (1..=together.min(LONGEST_RANGE))
+            .rev()
+            .map(|length| (length, joined_frames(self.folded(at, length))))
+            .find(|(_, (frames, _))| *frames == 2)?;
+        // A dash, a word and its number at most. Only what follows the last dash
+        // is read again, or a long list would take very long.
+        while let Some((longer, (more, start))) = (length + 1..=together.min(length + 3))
+            .rev()
+            .map(|longer| (longer, joined_frames(&self.folded(at, longer)[last..])))
+            .find(|(_, (more, _))| *more > 1)
+        {
+            length = longer;
+            frames += more - 1;
+            last += start;
+        }
+        Some((length, frames))
     }
 }
 
@@ -1024,5 +1043,20 @@ mod tests {
         let typed = start.elapsed();
         println!("built {built:?}, list {listed:?}, one piece {typed:?}");
         assert!(listed + typed < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_long_list_on_one_line_is_searched_quickly() {
+        let names: Vec<String> = (0..6500).map(|i| format!("IMG_{i:04}.CR3")).collect();
+        let index = NameIndex::new((0..).zip(&names).map(|(i, n)| (PhotoId(i), Path::new(n))));
+        for sign in [" - ", " "] {
+            let numbers: Vec<String> = (0..5_000).map(|i| format!("{i:04}")).collect();
+            let start = Instant::now();
+            let found = index.search(&numbers.join(sign)).unwrap();
+            let time = start.elapsed();
+            println!("with {sign:?}: {time:?}");
+            assert_eq!((found.photos.len(), found.missing.len()), (5000, 0));
+            assert!(time < Duration::from_secs(3), "with {sign:?}: {time:?}");
+        }
     }
 }

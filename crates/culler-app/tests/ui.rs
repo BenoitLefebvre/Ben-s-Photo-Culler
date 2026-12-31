@@ -370,7 +370,7 @@ fn the_order_changes_the_grid() {
         window.harness.run();
     };
     // Counted again a moment after the last sidecar.
-    window.until_text("5 photos  ·  2 rated");
+    window.until_text("5 photos  ·  3 of 5 reviewed");
     window.app().sort.key = SortKey::Name;
     click(&mut window, "Ascending order. Click for descending.");
     assert_eq!(window.shown(), ["e", "d", "c", "b", "a"]);
@@ -961,7 +961,8 @@ fn folders_stay_in_view_and_focused_while_problems_come_and_go() {
         let name = format!("Shoot {number}/In");
         fs::create_dir_all(problems.fixture.path(&name)).unwrap();
     }
-    problems.window.until_text("Shoot 0, folder");
+    // The last one: the focused photo stays in view, below all folders.
+    problems.window.until_text("Shoot 39, folder");
     problems.undo();
     problems.window.press(Key::ArrowUp);
     assert_folder_in_view(&mut problems.window);

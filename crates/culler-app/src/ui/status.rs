@@ -38,13 +38,15 @@ fn summary(app: &CullerApp) -> String {
     if total == 0 {
         return String::new();
     }
-    let photos = if app.filter.is_on() {
+    let photos = if app.filter.is_on() || app.search.is_on() {
         let shown = count(app.stacks.photo_count());
         format!("{shown} of {}", plural(total, "photo"))
     } else {
         plural(total, "photo")
     };
-    let mut parts = vec![photos, format!("{} rated", count(app.summary.rated))];
+    let reviewed = count(app.summary.reviewed);
+    let reviewed = format!("{reviewed} of {} reviewed", count(total));
+    let mut parts = vec![photos, reviewed];
     let stacks = app.stacks.stack_count();
     if stacks > 0 {
         parts.push(plural(stacks, "stack"));
