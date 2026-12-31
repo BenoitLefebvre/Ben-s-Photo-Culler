@@ -2,6 +2,7 @@
 //! photo is only half done, and what the repair makes of it.
 
 use super::*;
+use crate::library::{Library, LibraryConfig};
 
 /// The drive of `out` is pulled out at `moment` for a file with this name.
 fn pull_out(desk: &Desk, moment: Moment, name: &'static str) -> Tools {
@@ -1242,11 +1243,137 @@ fn a_repair_that_ends_a_move_tells_where_the_photo_is() {
     let send = Box::new(move |event| drop(send.send(event)));
     let worker = FileWorker::with_tools(desk.journal(), send, plain());
     worker.repair();
-    let told = events.iter().find_map(|event| match event {
-        FileEvent::Repaired { is_over, moved, .. } => Some((is_over, moved)),
+    let (mover, news) = mover();
+    let mut mover = Some(mover);
+    let is_over = events.iter().find_map(|event| match event {
+        FileEvent::Repairing { go_on, .. } => {
+            go_on.send(mover.take().unwrap()).unwrap();
+            None
+        }
+        FileEvent::Repaired { is_over, .. } => Some(is_over),
         _ => None,
     });
+    assert_eq!(is_over, Some(true));
     let place = (desk.input().join("a.cr3"), desk.output().join("a.cr3"));
     assert!(!place.0.exists() && place.1.exists());
-    assert_eq!(told, Some((true, vec![place])));
+    let moves = news.moves().into_iter();
+    let moves: Vec<_> = moves
+        .map(|(from, to)| (from, to.unwrap().primary))
+        .collect();
+    assert_eq!(moves, [place]);
+}
+
+fn stars(stars: u8) -> culler_xmp::Change {
+    culler_xmp::Change {
+        rating: Some(culler_xmp::Rating::Stars(stars)),
+        label: None,
+    }
+}
+
+fn stars_in(sidecar: &Path) -> Option<culler_xmp::Rating> {
+    culler_xmp::parse(&fs::read(sidecar).ok()?).unwrap().rating
+}
+
+#[track_caller]
+fn until(library: &mut Library, is_so: impl Fn(&Library) -> bool) {
+    let start = std::time::Instant::now();
+    while !is_so(library) {
+        assert!(start.elapsed() < Duration::from_secs(60), "waited too long");
+        library.poll();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// `a`, with one star, was copied to another drive, and the original is still
+/// there. The repair waits before it removes that, until `go_on` is dropped.
+struct Copied {
+    desk: Desk,
+    library: Library,
+    go_on: crossbeam_channel::Sender<()>,
+}
+
+impl Copied {
+    fn new(is_after_run: bool, is_recursive: bool) -> Self {
+        let desk = Desk::new(&["a"]);
+        let sidecar = culler_xmp::apply(None, &stars(1), "2026", "CR3").unwrap();
+        fs::write(desk.input().join("a.xmp"), sidecar).unwrap();
+        crash(&desk, &desk.plan_across(), Moment::BeforeRemove, "in/a.cr3");
+        let config = LibraryConfig::new("/does/not/exist".into());
+        let mut library = Library::new(config, Arc::new(|| {}));
+        let folder = match is_recursive {
+            true => desk.path().to_owned(),
+            false => desk.input(),
+        };
+        library.open(folder, is_recursive);
+        let count = if is_recursive { 2 } else { 1 };
+        until(&mut library, |library| {
+            let photos = library.photos().iter();
+            let one = stars(1).rating;
+            photos.filter(|photo| photo.xmp.rating == one).count() == count
+        });
+        let (reached, moments) = crossbeam_channel::unbounded();
+        let (go_on, orders) = crossbeam_channel::unbounded::<()>();
+        let tools = tools(move |moment, _| {
+            if moment == Moment::BeforeRemove {
+                let _ = reached.send(());
+                let _ = orders.recv();
+            }
+            Ok(())
+        });
+        match is_after_run {
+            true => library.repair_after_run(desk.journal(), tools),
+            false => library.work_with(desk.journal(), tools),
+        }
+        until(&mut library, |_| moments.try_recv().is_ok());
+        Self {
+            desk,
+            library,
+            go_on,
+        }
+    }
+}
+
+/// What was rated meanwhile waits for the repair, also for the one right after the
+/// run.
+#[test]
+fn a_held_rating_follows_a_move_to_another_drive_that_the_repair_ends() {
+    for is_after_run in [true, false] {
+        let copied = Copied::new(is_after_run, false);
+        let (desk, mut library) = (copied.desk, copied.library);
+        let id = library.photos()[0].id;
+        library.mark(&[id], stars(3));
+        assert_eq!(library.pending_saves(), 1);
+        drop(copied.go_on);
+        until(&mut library, |library| library.pending_saves() == 0);
+        assert_eq!(library.unsaved(), []);
+        let sidecar = desk.output().join("a.xmp");
+        assert_eq!(stars_in(&sidecar), stars(3).rating, "{is_after_run}");
+        assert!(!desk.input().join("a.xmp").exists());
+        let [from, to] = [desk.input(), desk.output()].map(|folder| folder.join("a.cr3"));
+        let lots = library.take_places();
+        let is_told = lots
+            .iter()
+            .any(|lot| lot.get(&from) == Some(&Some(to.clone())));
+        assert!(is_told, "{lots:?}");
+    }
+}
+
+/// Only one of the two can be kept.
+#[test]
+fn of_two_ratings_for_one_photo_at_two_places_one_is_refused_with_a_message() {
+    let copied = Copied::new(false, true);
+    let (desk, mut library) = (copied.desk, copied.library);
+    let [from, to] = [desk.input(), desk.output()].map(|folder| folder.join("a.cr3"));
+    for (path, rating) in [(&to, 4), (&from, 3)] {
+        let mut photos = library.photos().iter();
+        let id = photos.find(|photo| photo.primary == *path).unwrap().id;
+        library.mark(&[id], stars(rating));
+    }
+    drop(copied.go_on);
+    until(&mut library, |library| library.pending_saves() == 0);
+    assert_eq!(stars_in(&to.with_extension("xmp")), stars(4).rating);
+    let unsaved = library.unsaved();
+    assert_eq!(unsaved.len(), 1);
+    assert_eq!((&unsaved[0].photo, &unsaved[0].change), (&from, &stars(3)));
+    assert_eq!(library.errors().len(), 1, "{:?}", library.errors());
 }

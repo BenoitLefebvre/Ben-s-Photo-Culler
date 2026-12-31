@@ -23,11 +23,13 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
 
 use culler_core::files::{Done, FilePlan, OnClash, Role, Skipped, Step, Work};
 use culler_core::{Entry, Photo, PhotoId, composed_path};
 
 use super::Library;
+use super::track::Track;
 use crate::files::{FileEvent, FileWorker, Order, Outcome, Prepared, STOPPED, follow_steps, name};
 use crate::moved::{Moved, Mover};
 use crate::numbers::{count as count_of, plural};
@@ -86,8 +88,9 @@ pub(super) struct FileWork {
     past: HashMap<u64, Past>,
     last_work: u64,
     repair: Repair,
-    /// Holds the ratings of the photos that are being put right.
+    /// A repair that is not waited for any longer. Ratings of its photos stay held.
     held: Option<Mover>,
+    saving: Option<Saving>,
     /// What could not be repaired yet.
     leftover: Option<Vec<String>>,
     /// Trying again can put it right.
@@ -159,6 +162,14 @@ struct Waiting {
     mains: Vec<PathBuf>,
 }
 
+/// A repair waits until no rating of these photos is being saved.
+struct Saving {
+    photos: Vec<PathBuf>,
+    /// `None` if there are no photos.
+    mover: Option<Mover>,
+    go_on: Sender<Mover>,
+}
+
 /// Work that can be undone or redone.
 struct Past {
     work: Work,
@@ -190,6 +201,7 @@ impl FileWork {
                 _ => Repair::Over,
             },
             held: None,
+            saving: None,
             worker,
             asked: VecDeque::new(),
             photos: Vec::new(),
@@ -220,6 +232,19 @@ impl Library {
         let to = std::sync::Arc::clone(&self.tools.outbox);
         let events = move |event| to.send(crate::jobs::Finished::Files(event));
         let worker = FileWorker::with_tools(journal.clone(), Box::new(events), tools);
+        self.files = FileWork::new(Some(worker), Some(journal));
+    }
+
+    /// The same, as right after a run that has left the files of all photos in the
+    /// list in two places. The repair begins.
+    #[cfg(test)]
+    pub(crate) fn repair_after_run(&mut self, journal: PathBuf, tools: crate::files::Tools) {
+        let paths: Vec<_> = self.photos.iter().map(|p| p.primary.clone()).collect();
+        let photos = self.photos.iter().map(|p| (p.id, p.clone())).collect();
+        let held = (self.freeze(&paths), photos);
+        let to = std::sync::Arc::clone(&self.tools.outbox);
+        let events = move |event| to.send(crate::jobs::Finished::Files(event));
+        let worker = FileWorker::holding(journal.clone(), Box::new(events), tools, held);
         self.files = FileWork::new(Some(worker), Some(journal));
     }
 
@@ -588,9 +613,19 @@ impl Library {
                 }
             }
             FileEvent::Finished(outcome) => self.finish_files(outcome),
-            FileEvent::Repairing { folders, photos } => {
-                self.files.held = (!photos.is_empty()).then(|| self.freeze(&photos));
+            FileEvent::Repairing {
+                folders,
+                photos,
+                go_on,
+            } => {
                 self.files.repair = Repair::In(folders);
+                let mover = (!photos.is_empty()).then(|| self.freeze(&photos));
+                self.files.saving = Some(Saving {
+                    photos,
+                    mover,
+                    go_on,
+                });
+                self.settle_repair();
                 self.start_due_scan();
             }
             FileEvent::Repaired {
@@ -598,15 +633,10 @@ impl Library {
                 left,
                 is_over,
                 can_repair,
-                moved,
             } => {
-                // Before they are released, as what waits for them goes on then.
-                let places = moved.into_iter().map(|(from, to)| (from, Some(to)));
-                self.places.push(places.collect());
                 self.files.repair = Repair::Over;
                 self.files.is_repair_asked = false;
                 self.files.is_repairable = can_repair;
-                self.files.held = None;
                 self.take_repair(found, left, is_over);
                 self.start_due_scan();
             }
@@ -615,7 +645,7 @@ impl Library {
     }
 
     fn start_due_scan(&mut self) {
-        if self.files.is_scan_due && !self.is_being_repaired() {
+        if self.files.is_scan_due && !self.is_closed && !self.is_being_repaired() {
             self.start_watch();
         }
     }
@@ -628,8 +658,20 @@ impl Library {
         self.settle_files();
     }
 
+    /// Lets the repair go on once nothing is being saved beside its photos.
+    pub(super) fn settle_repair(&mut self) {
+        let is_sent = |main: &PathBuf| self.ratings.get(main).is_some_and(Track::is_sent);
+        let is_quiet = |saving: &mut Saving| !saving.photos.iter().any(is_sent);
+        if let Some(saving) = self.files.saving.take_if(is_quiet)
+            && let Some(mover) = saving.mover
+        {
+            let _ = saving.go_on.send(mover);
+        }
+    }
+
     /// Tells the thread as soon as its photos can be moved.
     pub(super) fn settle_files(&mut self) {
+        self.settle_repair();
         let Some(job) = &self.files.job else { return };
         let is_settled =
             |waiting: &Waiting| self.settled(&waiting.mover) && !self.is_in_use(&waiting.mover);
@@ -880,6 +922,9 @@ impl Library {
     /// Nothing more comes from the thread, or it is not waited for any longer.
     /// What it holds then stays held, as its photos may be on their way.
     pub(super) fn leave_files(&mut self) {
+        if let Some(saving) = self.files.saving.take() {
+            self.files.held = saving.mover;
+        }
         if !self.is_ending_files() {
             self.files.held = None;
         }

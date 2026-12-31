@@ -10,9 +10,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use culler_core::files::{FilePlan, OnClash, Skipped, Step, Work};
-use culler_core::{Photo, PhotoId};
+use culler_core::{Photo, PhotoId, composed_path, kind_of, scan};
 
-use super::disk::Moment;
+use super::disk::{Moment, folder};
 use super::prepare::{photos_in, prepare};
 use super::repair::{
     Leftover, contents, forget_leftover, is_away, is_readable, leftover, repair_noting,
@@ -64,6 +64,26 @@ impl FileWorker {
         events: Box<dyn Fn(FileEvent) + Send>,
         tools: Tools,
     ) -> Self {
+        Self::start(journal, events, tools, None)
+    }
+
+    /// As right after a run that has left the files of these photos in two places.
+    #[cfg(test)]
+    pub(crate) fn holding(
+        journal: PathBuf,
+        events: Box<dyn Fn(FileEvent) + Send>,
+        tools: Tools,
+        held: (Mover, HashMap<PhotoId, Photo>),
+    ) -> Self {
+        Self::start(journal, events, tools, Some(held))
+    }
+
+    fn start(
+        journal: PathBuf,
+        events: Box<dyn Fn(FileEvent) + Send>,
+        tools: Tools,
+        held: Option<(Mover, HashMap<PhotoId, Photo>)>,
+    ) -> Self {
         let (commands, received) = channel();
         let work = move || {
             Thread {
@@ -74,7 +94,7 @@ impl FileWorker {
                 waiting: VecDeque::new(),
                 last: None,
                 is_drive_away: false,
-                held: None,
+                held,
             }
             .work();
         };
@@ -257,9 +277,14 @@ impl Thread {
             contents(&self.journal)
         };
         let (folders, photos) = caught(look).unwrap_or_default();
-        (self.events)(FileEvent::Repairing { folders, photos });
+        let (go_on, is_quiet) = channel();
+        (self.events)(FileEvent::Repairing {
+            folders,
+            photos,
+            go_on,
+        });
+        let given = is_quiet.recv().ok();
         let mut taken_back = Vec::new();
-        let is_told = self.held.is_some();
         let work = |taken_back: &mut Vec<Step>| match leftover(&self.journal) {
             None => (Vec::new(), Vec::new(), true),
             Some(Leftover {
@@ -276,14 +301,19 @@ impl Thread {
                 (lines, repaired.lines, repaired.is_over)
             }
         };
-        let result = match self.held.take() {
+        // That of the run before knows the photos better.
+        let (held, given) = match self.held.take() {
+            Some(held) => (Some(held), given),
+            None => (given.map(|mover| (mover, HashMap::new())), None),
+        };
+        let result = match held {
             None => caught(|| work(&mut taken_back)),
             // The library has to hear where they are before they are released.
             Some((mover, photos)) => {
                 let mut result = None;
                 let _ = mover.run(|lot| {
                     result = caught(|| work(&mut taken_back));
-                    lot.unit(&[], || returned(&photos, &taken_back));
+                    lot.unit(&[], || placed(&photos, &taken_back));
                 });
                 result
             }
@@ -292,17 +322,13 @@ impl Thread {
             let line = format!("Earlier file work could not be put right: {INTERNAL}.");
             (vec![line], Vec::new(), false)
         });
+        drop(given);
         self.is_drive_away = !is_over && self.is_away();
         (self.events)(FileEvent::Repaired {
             found,
             left,
             is_over,
             can_repair: !is_over && caught(|| is_readable(&self.journal)).unwrap_or(false),
-            moved: if is_told {
-                Vec::new()
-            } else {
-                ends(&taken_back)
-            },
         });
     }
 
@@ -390,15 +416,33 @@ impl Thread {
     }
 }
 
-/// The photos that a repair has taken back to where they were before a run, by
-/// where their main files were in between.
-fn returned(photos: &HashMap<PhotoId, Photo>, steps: &[Step]) -> Vec<(PathBuf, Option<Photo>)> {
+/// The photos that a repair has moved, by where their main files were before it.
+/// `None` for one that is not the main file of a photo now, as the JPEG of a pair
+/// that was listed alone. `photos` are as they were before the run.
+pub(super) fn placed(
+    photos: &HashMap<PhotoId, Photo>,
+    steps: &[Step],
+) -> Vec<(PathBuf, Option<Photo>)> {
+    let mut listed: HashMap<PathBuf, Vec<Photo>> = HashMap::new();
+    let mut find = |to: &Path| {
+        if let Some(photo) = photos.values().find(|photo| photo.primary == to) {
+            return Some(photo.clone());
+        }
+        let folder = folder(to);
+        let there = listed.entry(folder.to_owned()).or_insert_with(|| {
+            let found = caught(|| scan(folder, false).ok());
+            found.flatten().unwrap_or_default()
+        });
+        // A drive can list accents in another form.
+        let name = composed_path(to);
+        let mut there = there.iter();
+        there
+            .find(|photo| composed_path(&photo.primary) == name)
+            .cloned()
+    };
     let ends = ends(steps).into_iter();
-    ends.filter_map(|(from, to)| {
-        let photo = photos.values().find(|photo| photo.primary == to)?;
-        Some((from, Some(photo.clone())))
-    })
-    .collect()
+    let ends = ends.filter(|(from, _)| kind_of(from).is_some());
+    ends.map(|(from, to)| (from, find(&to))).collect()
 }
 
 /// Where the files that `steps` move were before all of them, and are after.

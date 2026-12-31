@@ -18,6 +18,7 @@ mod worker;
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
 
 use culler_core::files::{Done, FilePlan, Skipped, Work};
 use culler_core::{Photo, PhotoId};
@@ -107,8 +108,11 @@ pub enum FileEvent {
     /// Work that was cut off is looked for, or put right.
     Repairing {
         folders: Vec<PathBuf>,
-        /// The main files, before and after. Hold their ratings until `Repaired`.
+        /// The main files, before and after.
         photos: Vec<PathBuf>,
+        /// Nothing is moved before this gets what freezing the photos returned,
+        /// once no rating of theirs is being saved, or is dropped.
+        go_on: Sender<Mover>,
     },
     /// `found` is what there was, one sentence or more each; nothing if all is
     /// well. `left` is what could not be put right. Unless that `is_over`, no
@@ -120,9 +124,6 @@ pub enum FileEvent {
         is_over: bool,
         /// If not over, trying again can help.
         can_repair: bool,
-        /// The files of photos that are elsewhere now, before and after, all at
-        /// once. Empty if the `Mover` of the run before has told where they are.
-        moved: Vec<(PathBuf, PathBuf)>,
     },
 }
 

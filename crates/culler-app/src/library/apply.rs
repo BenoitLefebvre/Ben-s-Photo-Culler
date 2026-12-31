@@ -97,11 +97,23 @@ impl Library {
     /// given up.
     pub(super) fn apply_last(&mut self, finished: Finished) -> bool {
         if let Finished::Files(event) = finished {
-            // How it ended is told. That is not about ratings.
-            if let FileEvent::Finished(_) = event {
+            // How it ended is told. Ratings have to go where a repair puts the
+            // photos.
+            let given_up = |library: &Self| {
+                let unsaved = library.ratings.unsaved();
+                unsaved
+                    .iter()
+                    .filter(|change| change.reason.is_some())
+                    .count()
+            };
+            let before = given_up(self);
+            if let FileEvent::Finished(_)
+            | FileEvent::Repairing { .. }
+            | FileEvent::Repaired { .. } = event
+            {
                 self.apply_file_event(event);
             }
-            return true;
+            return given_up(self) <= before;
         }
         let before = self.errors.len();
         if matches!(
@@ -112,6 +124,7 @@ impl Library {
                 | Finished::Thaw(_)
         ) {
             self.apply(finished);
+            self.settle_repair();
         }
         self.errors.len() == before
     }

@@ -9,7 +9,7 @@ use culler_core::files::{
     Done, Entry, FilePlan, Folder, Group, NEEDED, OnClash, Role, Skipped, Stamp, Step, Unit, Work,
     clashes, groups, plan_rename, plan_transfer, plan_trash, plan_undo,
 };
-use culler_core::{Photo, PhotoId, file_name_key};
+use culler_core::{Photo, PhotoId, composed_path, file_name_key};
 use rustix::fs::statvfs;
 
 use super::disk::{self, Problem, folder};
@@ -432,10 +432,22 @@ fn undo(work: Work, done: &[Done]) -> Result<Prepared, String> {
     let folders: Vec<Folder> = folders.collect();
     let plan = plan_undo(work, done, &folders);
 
+    // By the places of the copies.
+    let is_copied = work == Work::Copy && !is_from_trash;
+    let originals = steps().filter(|step| step.role == Role::Photo);
+    let originals: HashMap<PathBuf, &Step> = originals
+        .filter_map(|step| Some((composed_path(step.to.as_deref()?), step)))
+        .collect();
+
     let mut locks = Locks::default();
     let is_leaving = plan.work != Work::Copy;
     let plan = without(plan, |unit| {
         let files: Vec<&Path> = starts(unit).map(|step| step.from.as_path()).collect();
+        if is_copied {
+            for step in starts(unit).filter(|step| step.role == Role::Photo) {
+                check_original(originals.get(&composed_path(&step.from)).copied())?;
+            }
+        }
         if work == Work::Trash {
             for file in &files {
                 check_in_trash(file, stamps.get(file).copied())?;
@@ -457,6 +469,15 @@ fn undo(work: Work, done: &[Done]) -> Result<Prepared, String> {
 pub(super) fn is_in_trash(path: &Path) -> bool {
     let mut parts = path.components();
     parts.any(|part| part.as_os_str() == ".Trash" || part.as_os_str() == ".Trashes")
+}
+
+/// A copy goes to the Trash only while its original is there.
+fn check_original(step: Option<&Step>) -> Result<(), String> {
+    let is_there = |step: &Step| disk::stamp(&step.from).is_ok_and(|now| now.size == step.size);
+    match step {
+        Some(step) if is_there(step) => Ok(()),
+        _ => Err("its original is not where it was, so this can be the only one".to_owned()),
+    }
 }
 
 /// The planning cannot see into the Trash.

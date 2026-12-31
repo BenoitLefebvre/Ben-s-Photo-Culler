@@ -7,6 +7,7 @@ use std::sync::Arc;
 use culler_core::{Photo, PhotoId};
 
 use super::Library;
+use super::track::Track;
 use crate::cache;
 use crate::jobs::{Look, Size};
 use crate::moved::{Gate, Moved, Mover, lock};
@@ -157,6 +158,7 @@ impl Library {
                 *from = now;
             }
         }
+        self.refuse_doubles(&mut found);
         self.relocate(&found);
         // The scan did not wait for a lot that was begun in another folder. And a
         // photo that was given up may still be there.
@@ -177,6 +179,20 @@ impl Library {
         self.release(mover, &done);
         self.apply_sidecar_news();
         self.ratings.load_more();
+    }
+
+    /// A photo that was at two places before a repair can have been rated at both. It
+    /// is not certain which rating the user wants, so that of the original is given
+    /// up, which the user is told.
+    fn refuse_doubles(&self, moved: &mut [Moved]) {
+        let left: HashSet<PathBuf> = moved.iter().map(|moved| moved.from.clone()).collect();
+        let is_pending = |main: &Path| self.ratings.get(main).is_some_and(Track::is_pending);
+        for Moved { from, to } in moved {
+            to.take_if(|to| {
+                let was_there = !left.contains(&to.primary);
+                was_there && is_pending(from) && is_pending(&to.primary)
+            });
+        }
     }
 
     /// Follows photos to where they are now. They keep their ids, revisions and
