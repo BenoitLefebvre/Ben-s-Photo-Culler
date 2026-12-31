@@ -563,6 +563,55 @@ int shim_sensor_part(shim_raw *raw, const float *multipliers, uint32_t left, uin
   });
 }
 
+int shim_every_pixel(shim_raw *raw, int quality, uint32_t *width, uint32_t *height) {
+  return guarded([&]() -> int {
+    if (int err = open_mosaic(raw))
+      return err;
+    auto &params = raw->lib.imgdata.params;
+    const auto before = params;
+    params.output_color = 0;
+    params.output_bps = 16;
+    params.use_camera_wb = params.use_auto_wb = 0;
+    for (float &multiplier : params.user_mul)
+      multiplier = 1;
+    params.no_auto_scale = params.no_auto_bright = 1;
+    // Else the level at which the sensor is full would follow the photo.
+    params.adjust_maximum_thr = 0;
+    params.highlight = 1;
+    params.user_flip = 0;
+    params.half_size = 0;
+    params.user_qual = quality;
+    params.cropbox[0] = raw->info.frame_left;
+    params.cropbox[1] = raw->info.frame_top;
+    params.cropbox[2] = raw->info.frame_width;
+    params.cropbox[3] = raw->info.frame_height;
+    const int err = raw->lib.dcraw_process();
+    params = before;
+    if (err)
+      return err;
+    *width = raw->lib.imgdata.sizes.width;
+    *height = raw->lib.imgdata.sizes.height;
+    return 0;
+  });
+}
+
+int shim_every_pixel_copy(shim_raw *raw, uint16_t *dst) {
+  return guarded([&]() -> int {
+    const auto &data = raw->lib.imgdata;
+    // Black is gone from the pixels, and from this.
+    const float white = data.color.maximum;
+    if (!data.image || !(white > 0))
+      return LIBRAW_OUT_OF_ORDER_CALL;
+    const ushort(*from)[4] = data.image;
+    for (size_t left = size_t(data.sizes.width) * data.sizes.height; left; left--, from++, dst += 3)
+      for (int c = 0; c < 3; c++)
+        dst[c] = static_cast<uint16_t>(
+            std::min((*from)[c] / white * 60000 + 2000.5f, 65535.0f));
+    raw->lib.free_image();
+    return 0;
+  });
+}
+
 const char *shim_error_text(int code) {
   const char *text = nullptr;
   guarded([&] {

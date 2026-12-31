@@ -3,12 +3,15 @@
 //! with nothing else to do for the computer. See `limits` for the samples and the
 //! commands; here it is `library::pace::zooming_in` and so on.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use culler_core::FileKind;
+use culler_image::{Decoded, DecoderPool, Frame, ImageError, Metadata, Modest, Sensor, Want};
 
 use super::*;
+use crate::jobs::Decoder;
 
 /// How often each sample is in the folder.
 const COPIES: usize = 4;
@@ -61,6 +64,15 @@ impl Viewer {
 /// A viewer who has just opened a folder and sees the first thumbnails, and how
 /// long that took.
 fn open() -> (Viewer, tempfile::TempDir, Duration) {
+    let cfg = LibraryConfig::new(path("CULLER_DECODER"));
+    let pool = DecoderPool::new(cfg.decoder.clone(), cfg.workers);
+    open_with(cfg, Box::new(pool))
+}
+
+fn open_with(
+    cfg: LibraryConfig,
+    decoder: Box<dyn Decoder>,
+) -> (Viewer, tempfile::TempDir, Duration) {
     let folder = tempfile::tempdir().unwrap();
     for file in std::fs::read_dir(path("CULLER_SAMPLES")).unwrap() {
         let file = file.unwrap().path();
@@ -69,7 +81,7 @@ fn open() -> (Viewer, tempfile::TempDir, Duration) {
             std::fs::copy(&file, folder.path().join(format!("{copy}{name}"))).unwrap();
         }
     }
-    let library = Library::new(LibraryConfig::new(path("CULLER_DECODER")), Arc::new(|| {}));
+    let library = Library::with_decoder(cfg, Arc::new(|| {}), decoder);
     let mut viewer = Viewer { library };
     let start = Instant::now();
     viewer.library.open(folder.path().to_owned(), false);
@@ -266,4 +278,134 @@ fn zooming_in_with_full_caches() {
 #[ignore = "measures with the photos in CULLER_SAMPLES and the program CULLER_DECODER"]
 fn zooming_into_the_largest_with_full_caches() {
     zoom_beside_others("zoom largest with full caches", 1, is_raf);
+}
+
+/// What the workers asked the decoder for, from when to when.
+type Calls = Arc<Mutex<Vec<(String, Instant, Option<Instant>)>>>;
+
+/// The usual decoder, which notes what it is asked for.
+struct Noting {
+    pool: DecoderPool,
+    calls: Calls,
+}
+
+impl Noting {
+    fn note<T>(&self, what: String, work: impl FnOnce(&DecoderPool) -> T) -> T {
+        let at = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((what, Instant::now(), None));
+            calls.len() - 1
+        };
+        let result = work(&self.pool);
+        self.calls.lock().unwrap()[at].2 = Some(Instant::now());
+        result
+    }
+}
+
+impl Decoder for Noting {
+    fn metadata(&self, path: &Path) -> Result<Metadata, ImageError> {
+        self.note("metadata".into(), |pool| pool.metadata(path))
+    }
+
+    fn image(&self, path: &Path, want: Want) -> Result<Decoded, ImageError> {
+        self.note(format!("{want:?}"), |pool| pool.image(path, want))
+    }
+
+    fn modest_image(&self, path: &Path, want: Want, most: u64) -> Result<Modest, ImageError> {
+        self.note(format!("{want:?}"), |pool| {
+            pool.modest_image(path, want, most)
+        })
+    }
+
+    fn sensor_colors(&self, path: &Path) -> Result<Sensor, ImageError> {
+        self.note("sensor, colors".into(), |pool| pool.sensor_colors(path))
+    }
+
+    fn sensor_for(
+        &self,
+        path: &Path,
+        min_edge: u32,
+        multipliers: [f32; 3],
+    ) -> Result<Sensor, ImageError> {
+        self.note(format!("sensor for {min_edge}"), |pool| {
+            pool.sensor_for(path, min_edge, multipliers)
+        })
+    }
+
+    fn sensor_part(&self, path: &Path, part: Frame) -> Result<Sensor, ImageError> {
+        self.note("sensor, a part".into(), |pool| pool.sensor_part(path, part))
+    }
+}
+
+/// Where the time goes until every pixel of one of the largest is there: from
+/// asking for it to the decoder being asked, which is waiting for other work and
+/// for memory, then the decoder, then the rest. Also how long the decoder takes
+/// with nothing beside it, and what else it did meanwhile.
+#[test]
+#[ignore = "measures with the photos in CULLER_SAMPLES and the program CULLER_DECODER"]
+fn parts_of_zooming_into_the_largest() {
+    let cfg = LibraryConfig::new(path("CULLER_DECODER"));
+    let new_pool = || DecoderPool::new(cfg.decoder.clone(), cfg.workers);
+    let samples = std::fs::read_dir(path("CULLER_SAMPLES")).unwrap();
+    let mut samples: Vec<_> = samples.map(|file| file.unwrap().path()).collect();
+    samples.retain(|file| {
+        let extension = file.extension();
+        extension.is_some_and(|extension| extension.eq_ignore_ascii_case("raf"))
+    });
+    let pool = new_pool();
+    let mut alone = Vec::new();
+    for file in &samples {
+        let start = Instant::now();
+        let image = pool.image(file, Want::Full).unwrap();
+        alone.push(start.elapsed());
+        assert!(!image.from_preview, "this has a JPEG with every pixel");
+    }
+    drop(pool);
+    report("decoder alone", alone);
+
+    let calls = Calls::default();
+    let noting = Noting {
+        pool: new_pool(),
+        calls: Arc::clone(&calls),
+    };
+    let (mut viewer, _folder, _) = open_with(cfg, Box::new(noting));
+    let ids = viewer.ids(is_raf);
+    let (mut waiting, mut decoding, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    // Once each, whether they are in the order of their names or of their times.
+    for &id in ids.iter().step_by(COPIES) {
+        viewer.library.set_priority(Some(id), &[], &[]);
+        viewer.wait(&[(id, Size::Large)]);
+        let asked = Instant::now();
+        viewer.wait(&[(id, Size::Full)]);
+        let ready = Instant::now();
+        let calls = calls.lock().unwrap().clone();
+        let full = calls
+            .iter()
+            .rev()
+            .find(|(what, begun, _)| what == "Full" && *begun >= asked);
+        let &(_, begun, ended) = full.expect("nothing was decoded");
+        let ended = ended.expect("it is still being decoded");
+        waiting.push(begun - asked);
+        decoding.push(ended - begun);
+        rest.push(ready - ended);
+        let seconds = |time: Instant| match time.checked_duration_since(asked) {
+            Some(after) => after.as_secs_f64(),
+            None => -(asked - time).as_secs_f64(),
+        };
+        println!(
+            "asked at 0, decoder asked at {:.2}, done at {:.2}, shown at {:.2} s. Beside it:",
+            seconds(begun),
+            seconds(ended),
+            seconds(ready)
+        );
+        for (what, from, to) in &calls {
+            if to.is_none_or(|to| to > asked) && *from < ended && *from != begun {
+                let to = to.map_or(f64::INFINITY, seconds);
+                println!("  {what}: {:.2} to {to:.2}", seconds(*from));
+            }
+        }
+    }
+    report("waiting", waiting);
+    report("decoder", decoding);
+    report("rest", rest);
 }

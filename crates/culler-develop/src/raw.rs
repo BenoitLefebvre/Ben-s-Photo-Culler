@@ -33,9 +33,25 @@ pub fn develop_raw(
     max_edge: Option<u32>,
     with_lens: bool,
 ) -> Option<PixelBuf> {
+    develop_raw_in_steps(s, g, p, max_edge, with_lens, usize::MAX, &mut |_| {})
+}
+
+/// The same, sharpening so many rows at a time, and naming each step once it is
+/// done. Only for measuring.
+#[doc(hidden)]
+pub fn develop_raw_in_steps(
+    s: &Sensor,
+    g: &Geometry,
+    p: &Params,
+    max_edge: Option<u32>,
+    with_lens: bool,
+    sharpened_rows: usize,
+    is_done: &mut dyn FnMut(&'static str),
+) -> Option<PixelBuf> {
     let (camera, color) = camera_color(s, p)?;
     let balance = color.balance().after(s.neutral_for);
     let framed = Framed::new(s, g, max_edge, &balance)?;
+    is_done("color noise and frame");
     let stops = p.exposure.clamp(-5.0, 5.0) + camera.offset;
     let corner = if with_lens {
         corner_light(&s.model, &s.lens)
@@ -43,12 +59,16 @@ pub fn develop_raw(
         0.0
     };
     let mut image = framed.develop(&color, &Tone::new(p, stops), stops, corner);
+    is_done("color and tone");
     let scale = Scale {
         pixel: (framed.frame.long_edge() / f64::from(image.width.max(image.height))) as f32,
         averaged: s.reduced,
     };
-    sharpen(&mut image, &p.sharpening, scale);
-    Some(orient(image, g.orientation))
+    sharpen(&mut image, &p.sharpening, scale, sharpened_rows);
+    is_done("sharpening");
+    let image = orient(image, g.orientation);
+    is_done("turning upright");
+    Some(image)
 }
 
 /// The white balance set by hand, on Adobe's scale. If only one half of it is

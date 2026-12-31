@@ -31,7 +31,10 @@ pub(crate) struct Scale {
 
 /// Sharpens a picture as if that had been done at full size, and the picture
 /// made smaller afterwards.
-pub(crate) fn sharpen(image: &mut PixelBuf, s: &Sharpening, scale: Scale) {
+///
+/// Works on `strip` rows at a time, for which it needs four numbers of 32 bits
+/// for each pixel. The result is the same for any number.
+pub(crate) fn sharpen(image: &mut PixelBuf, s: &Sharpening, scale: Scale, strip: usize) {
     // `max` and `min` turn what is not a number into a limit.
     let within = |v: f32, low: f32, high: f32| v.max(low).min(high);
     let amount = within(s.amount, 0.0, 150.0);
@@ -46,26 +49,45 @@ pub(crate) fn sharpen(image: &mut PixelBuf, s: &Sharpening, scale: Scale) {
     let most = 10.0 * (detail / 25.0).exp();
     let masking = within(s.masking, 0.0, 100.0);
 
-    let light: Vec<f32> = image
-        .rgb
-        .par_chunks_exact(3)
-        .map(|p| 0.23 * f32::from(p[0]) + 0.69 * f32::from(p[1]) + 0.08 * f32::from(p[2]))
-        .collect();
-    let blurred = blur(&light, width, radius * radius);
     // Averages over squares blur too, by about this much.
     let square = scale.averaged as f32 / pixel;
-    let averaged = (scale.averaged > 1).then(|| blur(&light, width, square * square / 12.0));
+    let averaged = (scale.averaged > 1).then(|| bell(f64::from(square * square / 12.0)));
+    let kernels = Kernels {
+        blurred: bell(f64::from(radius * radius)),
+        averaged,
+        calm: bell(CALM),
+    };
     let restored = (amount / 40.0).min(1.0);
-    // Without the finest grain, to tell edges from flat areas.
-    let calm = blur(&light, width, 2.25);
     let in_flat_areas = (detail / 100.0).powf(0.75);
-    let rows = light.len() / width;
 
-    image
-        .rgb
-        .par_chunks_exact_mut(width * 3)
-        .enumerate()
-        .for_each(|(y, row)| {
+    let line = width * 3;
+    let rows = image.rgb.len() / line;
+    let reach = kernels.reach();
+    // Rows are changed in place, but the next ones need them as they were.
+    let mut above: Vec<u8> = Vec::new();
+    let mut top = 0;
+    while top < rows {
+        let end = top.saturating_add(strip.max(reach)).min(rows);
+        let below = (end + reach).min(rows);
+        let first = above.len() / line;
+        let light: Vec<f32> = above
+            .par_chunks_exact(3)
+            .chain(image.rgb[top * line..below * line].par_chunks_exact(3))
+            .map(|p| 0.23 * f32::from(p[0]) + 0.69 * f32::from(p[1]) + 0.08 * f32::from(p[2]))
+            .collect();
+        let blurred = blur(&light, width, &kernels.blurred);
+        let averaged = kernels.averaged.as_ref();
+        let averaged = averaged.map(|weights| blur(&light, width, weights));
+        let calm = blur(&light, width, &kernels.calm);
+        let last = light.len() / width - 1;
+        if end < rows {
+            above = image.rgb[(end - reach) * line..end * line].to_vec();
+        }
+
+        let changed = &mut image.rgb[top * line..end * line];
+        let changed = changed.par_chunks_exact_mut(line).enumerate();
+        changed.for_each(|(y, row)| {
+            let y = first + y;
             for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 let i = y * width + x;
                 let mut more = strength * (light[i] - blurred[i]);
@@ -78,7 +100,7 @@ pub(crate) fn sharpen(image: &mut PixelBuf, s: &Sharpening, scale: Scale) {
                 let across = calm[y * width + (x + 1).min(width - 1)]
                     - calm[y * width + x.saturating_sub(1)];
                 let down =
-                    calm[(y + 1).min(rows - 1) * width + x] - calm[y.saturating_sub(1) * width + x];
+                    calm[(y + 1).min(last) * width + x] - calm[y.saturating_sub(1) * width + x];
                 let steep = across.hypot(down) / 2.0;
                 more *= in_flat_areas + (1.0 - in_flat_areas) * (steep / EDGE).min(1.0);
                 if masking > 0.0 {
@@ -89,13 +111,32 @@ pub(crate) fn sharpen(image: &mut PixelBuf, s: &Sharpening, scale: Scale) {
                 *pixel = pixel.map(|v| (f32::from(v) + more) as u8);
             }
         });
+        top = end;
+    }
 }
 
-/// Blurs with a bell curve of this variance, in pixels. It is made for small
-/// ones: the values of a usual bell curve at whole pixels would do nothing
-/// below about 0.1. Pixels at the borders continue beyond them.
-fn blur(values: &[f32], width: usize, variance: f32) -> Vec<f32> {
-    let weights = bell(f64::from(variance));
+/// The variance of the blur without the finest grain, which tells edges from
+/// flat areas.
+const CALM: f64 = 2.25;
+
+/// The weights of each blur, as [`bell`] gives them.
+struct Kernels {
+    blurred: Vec<f32>,
+    averaged: Option<Vec<f32>>,
+    calm: Vec<f32>,
+}
+
+impl Kernels {
+    /// How many rows further up and down count for a pixel.
+    fn reach(&self) -> usize {
+        let averaged = self.averaged.as_ref().map_or(0, Vec::len);
+        // The slope of the calm picture takes one more.
+        self.blurred.len().max(averaged).max(self.calm.len() + 1)
+    }
+}
+
+/// Blurs with the weights of [`bell`]. Pixels at the borders continue beyond them.
+fn blur(values: &[f32], width: usize, weights: &[f32]) -> Vec<f32> {
     let rows = values.len() / width;
     let mut across = vec![0.0; values.len()];
     across
@@ -128,8 +169,9 @@ fn blur(values: &[f32], width: usize, variance: f32) -> Vec<f32> {
     out
 }
 
-/// The weights of a pixel and its neighbors to one side: the bell curve for
-/// whole steps, whose variance is exact however small it is.
+/// The weights of a pixel and its neighbors to one side, for a blur of this
+/// variance in pixels: the bell curve for whole steps, whose variance is exact
+/// however small it is. The values of a usual one would do nothing below about 0.1.
 fn bell(variance: f64) -> Vec<f32> {
     // Modified Bessel functions as their series.
     let weight = |k: u32| {
@@ -176,7 +218,7 @@ mod tests {
 
     fn sharpened(image: &PixelBuf, s: Sharpening, scale: Scale) -> PixelBuf {
         let mut out = image.clone();
-        sharpen(&mut out, &s, scale);
+        sharpen(&mut out, &s, scale, usize::MAX);
         out
     }
 
@@ -418,6 +460,32 @@ mod tests {
         }
     }
 
+    /// Bit by bit, or a picture would show where its strips meet.
+    #[test]
+    fn strips_give_the_same_picture() {
+        let src = image(40, 150, |x, y| {
+            [(random(x, y) * 255.0) as u8, (x * 6) as u8, y as u8]
+        });
+        let large = Sharpening {
+            radius: 3.0,
+            masking: 30.0,
+            ..Sharpening::default()
+        };
+        let small = Scale {
+            pixel: 2.0,
+            averaged: 4,
+        };
+        for (s, scale) in [(large, FULL), (Sharpening::default(), small)] {
+            let whole = sharpened(&src, s, scale);
+            assert!(whole != src);
+            for strip in [0, 1, 20, 37, 75, 149, 150, 151] {
+                let mut out = src.clone();
+                sharpen(&mut out, &s, scale, strip);
+                assert!(out == whole, "{strip}");
+            }
+        }
+    }
+
     #[test]
     fn tiny_pictures_and_strange_values_work() {
         let values = [f32::NAN, f32::INFINITY, -1e9, 0.0, 1e9];
@@ -438,6 +506,11 @@ mod tests {
                 sharpened(&src, Sharpening::default(), scale);
             }
         }
-        sharpen(&mut PixelBuf::default(), &Sharpening::default(), FULL);
+        sharpen(
+            &mut PixelBuf::default(),
+            &Sharpening::default(),
+            FULL,
+            usize::MAX,
+        );
     }
 }

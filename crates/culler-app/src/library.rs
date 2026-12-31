@@ -711,6 +711,8 @@ impl Drop for Library {
 }
 
 #[cfg(test)]
+mod every_pixel;
+#[cfg(test)]
 mod limits;
 #[cfg(test)]
 mod pace;

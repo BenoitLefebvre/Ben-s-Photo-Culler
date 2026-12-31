@@ -102,6 +102,13 @@ mod ffi {
             height: u32,
             dst: *mut u16,
         ) -> c_int;
+        pub fn shim_every_pixel(
+            raw: *mut Raw,
+            quality: c_int,
+            width: *mut u32,
+            height: *mut u32,
+        ) -> c_int;
+        pub fn shim_every_pixel_copy(raw: *mut Raw, dst: *mut u16) -> c_int;
         #[cfg(test)]
         pub fn shim_layout(out: *mut usize) -> usize;
         pub fn shim_error_text(code: c_int) -> *const c_char;
@@ -259,6 +266,31 @@ impl RawFile {
         }
         check_multipliers(multipliers)?;
         self.attempt(|raw| raw.read_sensor_part(part, multipliers))
+    }
+
+    /// Every pixel of [`RawInfo::frame`] on the levels of [`Self::sensor`], with
+    /// the missing colors filled in by LibRaw: `quality` 0 is quick, 3 its usual
+    /// one. An edge can lose a few pixels. `is_developed` is called before the
+    /// result is copied. Only for measuring.
+    #[doc(hidden)]
+    pub fn every_pixel(
+        &mut self,
+        quality: i32,
+        is_developed: impl FnOnce(),
+    ) -> Result<SensorBuf, ImageError> {
+        self.attempt(|raw| {
+            let (mut width, mut height) = (0, 0);
+            // SAFETY: the handle is open and both outputs are writable.
+            check(unsafe {
+                ffi::shim_every_pixel(raw.handle.as_ptr(), quality, &mut width, &mut height)
+            })?;
+            is_developed();
+            let mut rgb = vec![0u16; width as usize * height as usize * 3];
+            // SAFETY: `rgb` holds three samples for each pixel of the size that
+            // shim_every_pixel just gave.
+            check(unsafe { ffi::shim_every_pixel_copy(raw.handle.as_ptr(), rgb.as_mut_ptr()) })?;
+            Ok(SensorBuf { width, height, rgb })
+        })
     }
 
     fn attempt<T>(
