@@ -51,6 +51,8 @@ pub enum Command {
     /// Goes to the next photo that is not rated, labeled or rejected.
     NextUnreviewed,
     CopyNames,
+    /// Opens the window to rename the selected photos.
+    Rename,
 }
 
 impl Command {
@@ -77,6 +79,7 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
             Key::A if !mods.shift => Some(Command::SelectAll),
             Key::F if !mods.shift => Some(Command::Search),
             Key::C if mods.shift => Some(Command::CopyNames),
+            Key::R if mods.shift => Some(Command::Rename),
             _ => None,
         };
     }
@@ -172,7 +175,7 @@ pub fn drop_until_search(events: &mut Vec<Event>) {
     });
 }
 
-fn command_of(event: &Event) -> Option<Command> {
+pub(crate) fn command_of(event: &Event) -> Option<Command> {
     let &Event::Key {
         key,
         physical_key,
@@ -183,6 +186,10 @@ fn command_of(event: &Event) -> Option<Command> {
     else {
         return None;
     };
+    // It is typed with a digit on some keyboards, such as Canadian French ones.
+    if key == Key::Questionmark {
+        return None;
+    }
     let digit = physical_key.filter(|key| (Key::Num0..=Key::Num9).contains(key));
     let command = command_for(digit.unwrap_or(key), modifiers)?;
     // Holding a key down must not switch a label on and off.
@@ -251,6 +258,7 @@ mod tests {
             (Key::F, CMD, Command::Search),
             (Key::C, CMD | shift, Command::CopyNames),
             (Key::N, none, Command::NextUnreviewed),
+            (Key::R, CMD | shift, Command::Rename),
         ] {
             assert_eq!(command_for(key, mods), Some(command));
         }
@@ -264,6 +272,8 @@ mod tests {
             (Key::W, CMD),
             (Key::F, CMD | Modifiers::SHIFT),
             (Key::C, CMD),
+            (Key::R, CMD),
+            (Key::R, Modifiers::SHIFT),
             (Key::N, CMD),
             (Key::N, Modifiers::SHIFT),
             (Key::X, CMD),
@@ -295,6 +305,9 @@ mod tests {
         assert_eq!(command_of(&quote), Some(Command::Rate(3)));
         let shifted = press(Key::Num3, Some(Key::Num3), Modifiers::SHIFT, false);
         assert_eq!(command_of(&shifted), Some(Command::Rate(3)));
+        // A Canadian French keyboard has the question mark on 6.
+        let question = press(Key::Questionmark, Some(Key::Num6), Modifiers::SHIFT, false);
+        assert_eq!(command_of(&question), None);
         // Letters go by what is printed on the key.
         let z = press(Key::Z, Some(Key::W), Modifiers::NONE, false);
         assert_eq!(command_of(&z), Some(Command::ToggleZoom));

@@ -11,7 +11,9 @@ mod folders;
 mod inspect;
 mod loupe;
 mod progress;
+mod rename;
 mod search;
+mod shortcuts;
 mod stacks;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -46,7 +48,9 @@ use inspect::Inspection;
 pub(crate) use inspect::why_no_focus;
 use loupe::LoupeState;
 pub(crate) use loupe::{Around, Message, Said};
+pub(crate) use rename::{About, Names, RenameWindow};
 pub(crate) use search::NameSearch;
+use shortcuts::Shortcuts;
 pub(crate) use stacks::InStack;
 use stacks::StackState;
 
@@ -173,6 +177,8 @@ pub struct CullerApp {
     pub(crate) compare: CompareState,
     pub(crate) stacks: StackState,
     pub(crate) clocks: ClockWindow,
+    pub(crate) rename: Option<RenameWindow>,
+    asked_names: Vec<(PhotoId, String)>,
     pub(crate) inspection: Inspection,
     pub(crate) message: Message,
     pub(crate) icons: Icons,
@@ -230,6 +236,7 @@ pub struct CullerApp {
     /// The keyboard was in a text field when the last frame was done, so what is
     /// typed is for that.
     was_typing: bool,
+    pub(crate) shortcuts: Shortcuts,
     /// Text for the clipboard.
     copied: Option<String>,
     /// Where each photo was in the library when last looked up.
@@ -272,6 +279,8 @@ impl CullerApp {
             compare: CompareState::default(),
             stacks: StackState::default(),
             clocks: ClockWindow::default(),
+            rename: None,
+            asked_names: Vec::new(),
             inspection: Inspection::new(exposures),
             message: Message::default(),
             icons,
@@ -300,6 +309,7 @@ impl CullerApp {
             is_reveal_due: false,
             seen_focus: None,
             was_typing: false,
+            shortcuts: Shortcuts::default(),
             copied: None,
             index: HashMap::new(),
             is_stale: false,
@@ -332,6 +342,7 @@ impl CullerApp {
         self.held.clear();
         self.stacks = StackState::default();
         self.clocks = ClockWindow::default();
+        self.rename = None;
         self.clicked = None;
         self.last_click = None;
         self.first_click = None;
@@ -396,6 +407,7 @@ impl CullerApp {
             Command::Search => self.open_search(),
             Command::NextUnreviewed => self.go_to_unreviewed(),
             Command::CopyNames => self.copy_names_by_key(),
+            Command::Rename => self.open_rename(self.targets()),
             Command::ToggleZoom => self.loupe.toggle = Some(Around::Pointer),
             Command::ToggleLook => {
                 self.look = match self.look {
@@ -856,6 +868,7 @@ impl eframe::App for CullerApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         platform::tag_display_p3(frame);
+        self.update_shortcuts(ui.ctx());
         self.notice_click(ui.ctx());
         self.settle(ui.ctx());
         self.update_stacks();
@@ -896,6 +909,10 @@ impl eframe::App for CullerApp {
                 is_unseen |= before != after && (before.0 || after.0);
                 if is_search {
                     // The keys after it are for the field.
+                    break;
+                }
+                if self.rename.is_some() {
+                    // From here on, no key is for the photos.
                     break;
                 }
             }

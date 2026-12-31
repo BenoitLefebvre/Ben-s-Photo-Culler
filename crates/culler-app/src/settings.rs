@@ -23,6 +23,9 @@ pub const FILTER_HEIGHTS: std::ops::RangeInclusive<f32> = 170.0..=900.0;
 /// In seconds.
 pub const STACK_GAPS: std::ops::RangeInclusive<f32> = 0.2..=2.0;
 
+/// The pattern for new names to begin with.
+const PATTERN: &str = "{date}_{time}_{name}";
+
 /// While something is being dragged, it is saved this long after the end.
 const QUIET: Duration = Duration::from_millis(300);
 
@@ -69,6 +72,10 @@ pub struct Settings {
     pub clocks: Clocks,
     /// Copy the names of photos with their extensions.
     pub copies_extensions: bool,
+    /// The patterns for new names that the user has saved.
+    pub rename_patterns: Vec<String>,
+    /// The one that was used last.
+    pub last_pattern: String,
 }
 
 impl Default for Settings {
@@ -105,6 +112,8 @@ impl Default for Settings {
             stack_gap: 0.5,
             clocks: Clocks::default(),
             copies_extensions: true,
+            rename_patterns: vec![PATTERN.to_owned()],
+            last_pattern: PATTERN.to_owned(),
         }
     }
 }
@@ -327,6 +336,8 @@ mod tests {
                 clocks
             },
             copies_extensions: false,
+            rename_patterns: vec!["{name}".into(), "{counter:01}".into()],
+            last_pattern: "{counter:01}".into(),
         };
         file.save(&Settings::default());
         file.save(&changed);
@@ -424,6 +435,8 @@ mod tests {
         assert!(settings.stacks);
         assert_eq!(settings.stack_gap, 0.5);
         assert_eq!(settings.clocks, Clocks::default());
+        assert_eq!(settings.last_pattern, "{date}_{time}_{name}");
+        assert_eq!(settings.rename_patterns, ["{date}_{time}_{name}"]);
         // A tab of a later version loses only itself.
         std::fs::write(&path, r#"{"tab": "Recent", "favorites": ["/a"]}"#).unwrap();
         let settings = Settings::read(&path);

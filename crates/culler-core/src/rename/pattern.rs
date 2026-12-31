@@ -282,6 +282,35 @@ impl RenamePattern {
         &self.text
     }
 
+    /// The text of the pattern with `format` for every `variable` in it. `None`
+    /// if it has none.
+    pub fn with_format(&self, variable: Variable, format: &str) -> Option<String> {
+        let mut text = String::new();
+        let mut has_it = false;
+        let mut rest = self.text.as_str();
+        while let Some(first) = rest.chars().next() {
+            let is_brace = rest.starts_with("{{") || rest.starts_with("}}");
+            let length = match rest.find('}') {
+                _ if is_brace => 2,
+                Some(end) if first == '{' => end + 1,
+                _ => first.len_utf8(),
+            };
+            let (part, after) = rest.split_at(length);
+            rest = after;
+            let inside = part.strip_prefix('{').and_then(|it| it.strip_suffix('}'));
+            let value = inside.unwrap_or_default();
+            let (value, fallback) = value.split_at(value.find('|').unwrap_or(value.len()));
+            let name = value.split(':').next().unwrap_or_default();
+            if !is_brace && name.trim().eq_ignore_ascii_case(variable.key()) {
+                text += &format!("{{{name}:{format}{fallback}}}");
+                has_it = true;
+            } else {
+                text += part;
+            }
+        }
+        has_it.then_some(text)
+    }
+
     pub fn uses(&self, variable: Variable) -> bool {
         let is_it = |part: &Part| matches!(part, Part::Value { variable: v, .. } if *v == variable);
         self.parts.iter().any(is_it)
@@ -435,6 +464,35 @@ mod tests {
         );
         assert!(pattern.uses(Variable::Date));
         assert!(!pattern.uses(Variable::Time));
+    }
+
+    #[test]
+    fn a_format_takes_the_place_of_the_one_in_the_pattern() {
+        for (text, variable, format, expected) in [
+            (
+                "{date}_{time}",
+                Variable::Date,
+                "YYMMDD",
+                Some("{date:YYMMDD}_{time}"),
+            ),
+            (
+                "x{Date:YYYY|no}{date}",
+                Variable::Date,
+                "DD",
+                Some("x{Date:DD|no}{date:DD}"),
+            ),
+            (
+                "{{date}}_{counter:7}é",
+                Variable::Counter,
+                "01",
+                Some("{{date}}_{counter:01}é"),
+            ),
+            ("{{date}}_{name}", Variable::Date, "DD", None),
+        ] {
+            let pattern = RenamePattern::parse(text).unwrap();
+            let changed = pattern.with_format(variable, format);
+            assert_eq!(changed.as_deref(), expected, "{text}");
+        }
     }
 
     #[test]

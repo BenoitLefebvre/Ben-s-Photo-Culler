@@ -1,0 +1,277 @@
+//! The sheet with all shortcuts. A test compares it with the keys themselves.
+
+use eframe::egui::{
+    Color32, CornerRadius, Frame, Id, Key, Label, Layout, Margin, Modal, Modifiers, RichText,
+    ScrollArea, Ui, vec2,
+};
+
+use crate::app::CullerApp;
+use crate::theme;
+
+const COLUMN: f32 = 384.0;
+const GAP: f32 = 28.0;
+const KEYS: f32 = 124.0;
+const MARGIN: i8 = 20;
+
+const NONE: Modifiers = Modifiers::NONE;
+const SHIFT: Modifiers = Modifiers::SHIFT;
+const CMD: Modifiers = Modifiers::COMMAND;
+const SHIFT_CMD: Modifiers = SHIFT.plus(CMD);
+
+enum Keys {
+    One(Modifiers, Key),
+    /// From the first digit to the last.
+    Digits(&'static [Key]),
+    Arrows(Modifiers),
+    /// A character, wherever it is on the keyboard.
+    Typed(&'static str),
+    Mouse(&'static [&'static str]),
+}
+
+struct Group {
+    name: &'static str,
+    lines: &'static [(Keys, &'static str)],
+}
+
+const LEFT: &[Group] = &[
+    Group {
+        name: "Rate",
+        lines: &[
+            (
+                Keys::Digits(&[Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]),
+                "Give 1 to 5 stars",
+            ),
+            (
+                Keys::One(NONE, Key::Num0),
+                "Clear the rating or the rejection",
+            ),
+            (Keys::One(NONE, Key::X), "Reject, or take that back"),
+            (
+                Keys::Digits(&[Key::Num6, Key::Num7, Key::Num8, Key::Num9]),
+                "Label red, yellow, green or blue, again to clear",
+            ),
+            (Keys::One(CMD, Key::Z), "Undo"),
+            (Keys::One(SHIFT_CMD, Key::Z), "Redo"),
+        ],
+    },
+    Group {
+        name: "Go through photos",
+        lines: &[
+            (Keys::Arrows(NONE), "Go to another photo"),
+            (Keys::Arrows(SHIFT), "Select more photos"),
+            (Keys::One(CMD, Key::A), "Select all photos"),
+            (Keys::One(NONE, Key::N), "Next photo not reviewed"),
+            (Keys::One(NONE, Key::G), "Open or close a stack"),
+            (
+                Keys::One(SHIFT, Key::X),
+                "Keep what is selected in a stack, reject the rest",
+            ),
+        ],
+    },
+    Group {
+        name: "Folders and names",
+        lines: &[
+            (Keys::One(NONE, Key::Enter), "Open the folder"),
+            (Keys::One(CMD, Key::ArrowUp), "Go to the parent folder"),
+            (Keys::One(CMD, Key::F), "Find photos by name"),
+            (Keys::One(SHIFT_CMD, Key::R), "Rename the selected photos"),
+            (Keys::One(SHIFT_CMD, Key::C), "Copy the names"),
+        ],
+    },
+];
+
+const RIGHT: &[Group] = &[
+    Group {
+        name: "Look at a photo",
+        lines: &[
+            (Keys::One(NONE, Key::Space), "Show it large, or go back"),
+            (Keys::One(NONE, Key::F), "Full screen"),
+            (Keys::One(NONE, Key::C), "Compare 2 to 4 photos, or go back"),
+            (Keys::One(NONE, Key::Z), "Zoom in or out"),
+            (Keys::One(NONE, Key::A), "Mark the focus point"),
+            (Keys::One(SHIFT, Key::A), "Zoom to the focus point"),
+            (Keys::One(NONE, Key::W), "Mark pure white and pure black"),
+            (Keys::One(NONE, Key::O), "With or without edits"),
+            (Keys::One(NONE, Key::Escape), "Back"),
+            (Keys::Typed("?"), "Show or close this list"),
+        ],
+    },
+    Group {
+        name: "Mouse",
+        lines: &[
+            (Keys::Mouse(&["Cmd", "Click"]), "Add a photo or take it out"),
+            (Keys::Mouse(&["Shift", "Click"]), "Select all up to there"),
+            (
+                Keys::Mouse(&["Double-click"]),
+                "Show a photo large, open a folder",
+            ),
+            (Keys::Mouse(&["Right-click"]), "Menu of a photo or folder"),
+            (
+                Keys::Mouse(&["Click"]),
+                "In the large photo: zoom in there, or out",
+            ),
+            (Keys::Mouse(&["Wheel"]), "In the large photo: zoom in steps"),
+            (Keys::Mouse(&["Drag"]), "Move the zoomed photo"),
+            (Keys::Mouse(&["Drag in preview"]), "Move the zoomed area"),
+        ],
+    },
+];
+
+pub fn show(ui: &Ui, app: &CullerApp) {
+    if !app.shortcuts.is_open {
+        return;
+    }
+    let frame = Frame::popup(ui.style()).inner_margin(MARGIN);
+    let modal = Modal::new(Id::unique("shortcuts"))
+        .frame(frame)
+        .backdrop_color(Color32::from_black_alpha(150));
+    let most = ui.ctx().content_rect().height() - 2.0 * f32::from(MARGIN) - 24.0;
+    modal.show(ui.ctx(), |ui| {
+        ui.set_max_height(most);
+        ScrollArea::vertical().max_height(most).show(ui, |ui| {
+            ui.set_width(2.0 * COLUMN + GAP);
+            let title = RichText::new("Keyboard shortcuts").heading();
+            ui.add(Label::new(title.color(theme::TEXT)).selectable(false));
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                for groups in [LEFT, RIGHT] {
+                    let size = vec2(COLUMN, 0.0);
+                    ui.allocate_ui_with_layout(size, Layout::default(), |ui| {
+                        ui.set_width(COLUMN);
+                        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+                        groups.iter().for_each(|group| show_group(ui, group));
+                    });
+                }
+            });
+        });
+    });
+}
+
+fn show_group(ui: &mut Ui, group: &Group) {
+    ui.add_space(7.0);
+    let name = RichText::new(group.name).small().color(theme::WEAK_TEXT);
+    ui.add(Label::new(name).selectable(false));
+    for (keys, text) in group.lines {
+        ui.horizontal(|ui| {
+            let size = vec2(KEYS, 20.0);
+            let layout = Layout::left_to_right(eframe::egui::Align::Center);
+            ui.allocate_ui_with_layout(size, layout, |ui| {
+                ui.set_width(KEYS);
+                for cap in keys.caps() {
+                    show_cap(ui, &cap);
+                }
+            });
+            ui.add(Label::new(*text).selectable(false));
+        });
+    }
+}
+
+fn show_cap(ui: &mut Ui, cap: &str) {
+    let text = Label::new(RichText::new(cap).color(theme::TEXT)).selectable(false);
+    if cap == "–" {
+        ui.add(text);
+        return;
+    }
+    let frame = Frame::new()
+        .fill(theme::SELECTED)
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(6, 1));
+    frame.show(ui, |ui| ui.add(text));
+}
+
+impl Keys {
+    /// What is printed on the keys to press.
+    fn caps(&self) -> Vec<String> {
+        let with = |modifiers: &Modifiers, key: &str| {
+            let held = [(modifiers.shift, "Shift"), (modifiers.command, "Cmd")];
+            let held = held.into_iter().filter(|(is_held, _)| *is_held);
+            held.map(|(_, name)| name.to_owned())
+                .chain([key.to_owned()])
+                .collect()
+        };
+        match self {
+            Self::One(modifiers, key) => with(modifiers, name(*key)),
+            Self::Arrows(modifiers) => with(modifiers, "Arrows"),
+            Self::Digits(keys) => {
+                let ends = [keys.first(), keys.last()].map(|key| key.map_or("", |key| name(*key)));
+                [ends[0], "–", ends[1]].map(str::to_owned).to_vec()
+            }
+            Self::Typed(text) => vec![(*text).to_owned()],
+            Self::Mouse(caps) => caps.iter().map(|&cap| cap.to_owned()).collect(),
+        }
+    }
+}
+
+fn name(key: Key) -> &'static str {
+    match key {
+        Key::Escape => "Esc",
+        Key::ArrowUp => "Up",
+        key => key.name(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::command_for;
+
+    fn listed() -> Vec<(Modifiers, Key)> {
+        let lines = LEFT.iter().chain(RIGHT).flat_map(|group| group.lines);
+        lines
+            .flat_map(|(keys, _)| match keys {
+                Keys::One(modifiers, key) => vec![(*modifiers, *key)],
+                Keys::Digits(keys) => keys.iter().map(|&key| (NONE, key)).collect(),
+                Keys::Arrows(modifiers) => [
+                    Key::ArrowLeft,
+                    Key::ArrowRight,
+                    Key::ArrowUp,
+                    Key::ArrowDown,
+                ]
+                .map(|key| (*modifiers, key))
+                .to_vec(),
+                Keys::Typed(_) | Keys::Mouse(_) => Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_key_with_a_command_is_listed_once_and_no_other() {
+        let listed = listed();
+        let digits = Key::Num0..=Key::Num9;
+        let all = [
+            NONE,
+            SHIFT,
+            CMD,
+            SHIFT_CMD,
+            Modifiers::ALT,
+            Modifiers::CTRL,
+            CMD.plus(Modifiers::ALT),
+        ];
+        for modifiers in all {
+            for &key in Key::ALL {
+                let count = listed
+                    .iter()
+                    .filter(|line| **line == (modifiers, key))
+                    .count();
+                let command = command_for(key, modifiers);
+                // French keyboards need Shift for these, so it changes nothing.
+                if modifiers == SHIFT && digits.contains(&key) {
+                    assert_eq!(command, command_for(key, NONE), "{key:?}");
+                    assert_eq!(count, 0, "{key:?}");
+                    continue;
+                }
+                let expected = usize::from(command.is_some());
+                assert_eq!(count, expected, "{modifiers:?} {key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_keys_are_written_as_they_are_pressed() {
+        let caps = |keys: Keys| keys.caps().join(" ");
+        assert_eq!(caps(Keys::One(SHIFT_CMD, Key::Z)), "Shift Cmd Z");
+        assert_eq!(caps(Keys::One(CMD, Key::ArrowUp)), "Cmd Up");
+        assert_eq!(caps(Keys::Digits(&[Key::Num6, Key::Num9])), "6 – 9");
+        assert_eq!(caps(Keys::Arrows(SHIFT)), "Shift Arrows");
+    }
+}

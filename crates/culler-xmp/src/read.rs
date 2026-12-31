@@ -26,6 +26,9 @@ const MASKS: [&str; 4] = [
 ];
 const HEALING: [&str; 2] = ["RetouchAreas", "RetouchInfo"];
 
+/// In the names of all its editions.
+const LIGHTROOM: &str = "Lightroom";
+
 struct Name {
     uri: Option<String>,
     local: String,
@@ -91,8 +94,9 @@ pub(crate) fn parse_dated(bytes: &[u8]) -> Result<(XmpData, Option<String>), Xmp
     let mut develop = Develop::default();
     let mut date = None;
 
-    let descriptions = root
-        .find(ns::RDF, "RDF")
+    let rdf = root.find(ns::RDF, "RDF");
+    data.is_from_lightroom = rdf.is_some_and(is_saved_by_lightroom);
+    let descriptions = rdf
         .into_iter()
         .flat_map(|rdf| &rdf.children)
         .filter(|c| c.name.is(ns::RDF, "Description"));
@@ -101,6 +105,9 @@ pub(crate) fn parse_dated(bytes: &[u8]) -> Result<(XmpData, Option<String>), Xmp
         let value = property.value;
         match property.name.uri.as_deref() {
             Some(ns::XMP) if local == "Rating" => data.rating = value.and_then(rating),
+            Some(ns::XMP) if local == "CreatorTool" => {
+                data.is_from_lightroom |= value.is_some_and(|v| v.contains(LIGHTROOM));
+            }
             Some(ns::XMP) if local == "MetadataDate" => {
                 date = value.map(|v| v.trim().to_owned());
             }
@@ -139,6 +146,16 @@ pub(crate) fn parse_dated(bytes: &[u8]) -> Result<(XmpData, Option<String>), Xmp
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
     data.develop = Some(develop).filter(|d| !applied && has_edits(d));
     Ok((data, date))
+}
+
+/// Whether the history inside `element` names Lightroom.
+fn is_saved_by_lightroom(element: &Element) -> bool {
+    let is_it =
+        |name: &Name, value: &str| name.is(ns::EVENT, "softwareAgent") && value.contains(LIGHTROOM);
+    let mut attributes = element.attributes.iter();
+    attributes.any(|(name, value)| is_it(name, value))
+        || is_it(&element.name, &element.text)
+        || element.children.iter().any(is_saved_by_lightroom)
 }
 
 /// Whether the settings change the picture. A sidecar that only holds
@@ -198,6 +215,7 @@ pub fn merge(sidecar: Option<XmpData>, embedded: Option<XmpData>) -> XmpData {
             sidecar.keywords
         },
         copyright: sidecar.copyright.or(embedded.copyright),
+        is_from_lightroom: sidecar.is_from_lightroom,
     }
 }
 

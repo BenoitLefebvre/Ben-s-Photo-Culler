@@ -15,7 +15,7 @@ const DAY: i64 = 24 * HOUR;
 
 /// Whole seconds to add to what a camera's clock said. Positive if the clock was
 /// behind, so that its photos get a later time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Correction(i64);
 
 impl Correction {

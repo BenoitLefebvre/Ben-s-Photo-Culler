@@ -126,6 +126,10 @@ impl CullerApp {
         })
     }
 
+    pub(crate) fn is_correcting_clocks(&self) -> bool {
+        !matches!(self.clocks, ClockWindow::None)
+    }
+
     pub(crate) fn open_clocks(&mut self) {
         self.clocks = ClockWindow::Cameras(self.list_cameras(HashMap::new()));
     }

@@ -34,6 +34,9 @@ pub const GONE: Color32 = Color32::from_gray(0x6c);
 /// The X over it.
 pub const MISSING: Color32 = Color32::from_rgb(0xff, 0x5c, 0x52);
 
+/// What has to be solved, or may do harm.
+pub const WARNING: Color32 = MISSING;
+
 /// Marks on what is pure white, pure black, and where the camera focused. They
 /// have to be seen on any photo.
 pub const PURE_WHITE: Color32 = Color32::from_rgb(0xff, 0x46, 0x3c);
