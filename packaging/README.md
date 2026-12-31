@@ -29,10 +29,12 @@ app has its own copies.
 ## The icon in the window
 
 The bar at the top of the window shows `crates/culler-app/assets/icon-128.png`,
-which is built into the app. After a change to `icon-small.svg`, make it again:
+which is built into the app. It is the round `icon.svg` without its empty edge.
+After a change to `icon.svg`, make it again:
 
 ```sh
-rsvg-convert -w 128 -h 128 packaging/icon-small.svg -o crates/culler-app/assets/icon-128.png
+sed 's/viewBox="0 0 200 200"/viewBox="19 19 162 162"/' icon.svg |
+    rsvg-convert -w 128 -h 128 -o crates/culler-app/assets/icon-128.png
 ```
 
 ## Not for passing on

@@ -10,10 +10,10 @@ use image::imageops::{FilterType, resize};
 use super::marks;
 use crate::app::{CullerApp, TITLE};
 
-const ICON_SIDE: f32 = 28.0;
+const ICON_SIDE: f32 = 32.0;
 const NAME_SIZE: f32 = 17.0;
 
-/// `packaging/icon-small.svg`, drawn as `packaging/README.md` says.
+/// The round `icon.svg`, drawn as `packaging/README.md` says.
 const ICON_PNG: &[u8] = include_bytes!("../../assets/icon-128.png");
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {

@@ -78,10 +78,10 @@ fn check_the_bar(window: &Window, width: f32) {
     assert_eq!(black_bars(window, width), [bar]);
 
     let (icon, _) = icon(window);
-    assert_eq!(icon, Rect::from_min_size(pos2(16.0, 8.0), vec2(28.0, 28.0)));
+    assert_eq!(icon, Rect::from_min_size(pos2(16.0, 6.0), vec2(32.0, 32.0)));
 
     let (name, format) = name(window).expect("the name is painted");
-    assert_eq!(name.left(), 54.0);
+    assert_eq!(name.left(), 58.0);
     assert!((name.center().y - 22.0).abs() <= 1.0, "{name:?}");
     assert_eq!(format.font_id.size, 17.0);
     assert_eq!(format.color, Color32::WHITE);
@@ -154,7 +154,7 @@ fn the_icon_is_one_texture_of_the_size_on_screen() {
         assert_eq!(icon(&window).1, first, "not loaded again");
         let textures = window.harness.ctx.tex_manager();
         let size = textures.read().meta(first).map(|meta| meta.resolution);
-        let pixels = (28.0 * scale) as usize;
+        let pixels = (32.0 * scale) as usize;
         assert_eq!(size, Some([pixels, pixels]));
     }
 }
