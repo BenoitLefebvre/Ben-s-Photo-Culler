@@ -13,7 +13,7 @@ use culler_core::SortKey;
 use eframe::egui::accesskit::{Role, Toggled};
 use eframe::egui::{
     self, Color32, ColorImage, DroppedFile, Event, HoveredFile, Key, Modifiers, PointerButton,
-    Pos2, vec2,
+    Pos2, ViewportId, vec2,
 };
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
@@ -765,7 +765,8 @@ fn a_favorite_on_a_missing_drive_stays_and_recovers() {
     let before = std::mem::take(&mut *mounted.lock().unwrap());
     let gone = format!("Shoot: {NO_DRIVE}");
     until_rows(&mut window, &[&gone]);
-    window.until_text("Its drive may be disconnected");
+    let text = format!("“Shoot” is not available. {NO_DRIVE}");
+    window.until_text(&text);
     assert_eq!(path(&window), ["Drive", "Été", "Shoot"], "the path stays");
     fs::rename(&away, drive.path()).unwrap();
     *mounted.lock().unwrap() = before;
@@ -1407,6 +1408,18 @@ fn a_favorite_has_an_x_while_its_drive_is_not_connected() {
     assert!(!has_x(&mut portable.window, "Trip"));
 }
 
+/// Well before a folder that is there is looked for again anyway.
+const SOON: Duration = Duration::from_secs(20);
+
+/// Goes to another app and back, as after deleting a folder in the Finder.
+fn come_back(window: &mut Window) {
+    for is_focused in [false, true] {
+        let viewports = &mut window.harness.input_mut().viewports;
+        viewports.entry(ViewportId::ROOT).or_default().focused = Some(is_focused);
+        window.harness.step();
+    }
+}
+
 #[test]
 fn a_favorite_has_an_x_while_its_folder_is_not_there() {
     let mut portable = Portable::new();
@@ -1418,16 +1431,21 @@ fn a_favorite_has_an_x_while_its_folder_is_not_there() {
     until_rows(window, &["Trip", "Shoot 2", "Selects"]);
     // What was in it is not shown any more, and is again later.
     fs::rename(&folder, &away).unwrap();
+    come_back(window);
     until_rows(window, &["Trip", &format!("Shoot 2: {NO_FOLDER}")]);
     assert!(has_x(window, "Shoot 2"));
     assert!(!has_x(window, "Trip"));
     fs::rename(&away, &folder).unwrap();
     until_rows(window, &["Trip", "Shoot 2", "Selects"]);
     assert!(!has_x(window, "Shoot 2"));
+    window.click("Close the folder Shoot 2");
     // A file of that name is no folder.
     fs::rename(&folder, &away).unwrap();
     fs::write(&folder, "").unwrap();
+    let start = Instant::now();
+    come_back(window);
     until_rows(window, &["Trip", &format!("Shoot 2: {NO_FOLDER}")]);
+    assert!(start.elapsed() < SOON);
 }
 
 #[test]
@@ -1483,4 +1501,52 @@ fn a_click_on_a_favorite_that_is_not_there_changes_nothing() {
     choose(window, "Remove from favorites");
     assert!(!window.app().settings.favorites.contains(&trip));
     assert_eq!(rows(window), ["Shoot 2"]);
+}
+
+#[test]
+fn a_missing_open_folder_has_the_same_reason_in_the_middle() {
+    let mut portable = Portable::new();
+    let folder = portable.fixture.path("Shoot 2");
+    let away = portable.fixture.path("Other name");
+    portable.window.app().go_to(folder.clone());
+    listed(&mut portable.window);
+    fs::rename(&folder, &away).unwrap();
+    let start = Instant::now();
+    // Also in the panel, though nobody has come back to the window.
+    let window = &mut portable.window;
+    window.until_text(&format!("“Shoot 2” is not available. {NO_FOLDER}"));
+    until_rows(window, &["Trip", &format!("Shoot 2: {NO_FOLDER}")]);
+    assert!(start.elapsed() < SOON);
+    // In a tab without favorites too.
+    window.click("Places");
+    window.until_text(&format!("“Shoot 2” is not available. {NO_FOLDER}"));
+    fs::rename(&away, &folder).unwrap();
+    window.until_text("Selects, folder");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_drive_listed_in_another_letter_case_is_there() {
+    let fixture = both();
+    let place = tempfile::tempdir().unwrap();
+    let (before, after) = (place.path().join("Drive"), place.path().join("DRIVE"));
+    fs::create_dir_all(before.join("Trip")).unwrap();
+    let mut config = fixture.window_config();
+    let trip = before.join("Trip");
+    config.settings.favorites = vec![before.clone(), trip.clone()];
+    config.settings.tab = Tab::Favorites;
+    let mounted = volumes(&mut config, &[(&before, "Drive")]);
+    let mut window = fixture.window_with(config);
+    until_rows(&mut window, &["Drive", "Trip"]);
+    fs::rename(&before, &after).unwrap();
+    mounted.lock().unwrap()[0].path = after;
+    // Long enough for the list to be read again.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(4) {
+        window.harness.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(rows(&window), ["Drive", "Trip"]);
+    window.click("Trip");
+    assert_eq!(opened(&mut window), trip);
 }

@@ -93,7 +93,7 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     lines.extend(app.settings_problem().map(str::to_owned));
     // With nothing to show, the fault is in the middle of the window.
     if !(app.library.photos().is_empty() && app.tiles.is_empty()) {
-        lines.extend(app.library.folder_fault().map(with_hint));
+        lines.extend(app.folder_fault().as_deref().map(with_hint));
     }
     // `problem` is about the decoder too, and then the cause of this.
     if app.problem.is_none() {

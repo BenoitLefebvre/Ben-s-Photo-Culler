@@ -314,7 +314,7 @@ impl FolderWatcher {
         if self.folder.is_dir() {
             format!("The folder “{name}” cannot be read: {error}.")
         } else {
-            format!("The folder “{name}” is not available. Its drive may be disconnected.")
+            format!("The folder “{name}” is not available.")
         }
     }
 }

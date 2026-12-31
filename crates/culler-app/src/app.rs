@@ -624,7 +624,8 @@ impl CullerApp {
         self.is_stale |= self.library.poll();
         // Its drive may have been away for so short a time that nobody noticed.
         let has_fault = self.library.folder_fault().is_some();
-        if std::mem::replace(&mut self.had_fault, has_fault) && !has_fault {
+        // And the panel is to say the same as the middle of the window.
+        if std::mem::replace(&mut self.had_fault, has_fault) != has_fault {
             self.tree.refresh();
         }
         if self.has_other_tiles() && !self.is_settling {

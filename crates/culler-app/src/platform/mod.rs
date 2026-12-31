@@ -17,16 +17,16 @@ mod macos;
 pub use macos::{child_processes, memory_of};
 #[cfg(target_os = "macos")]
 pub use macos::{
-    folders, icon, is_left_out, is_package, name_app, pointer, prepare_window, tag_display_p3,
-    volumes,
+    folders, icon, is_left_out, is_package, is_plain_folder, name_app, pointer, prepare_window,
+    tag_display_p3, volumes,
 };
 #[cfg(not(target_os = "macos"))]
 pub use other::{child_processes, memory_of};
 
 #[cfg(not(target_os = "macos"))]
 pub use other::{
-    folders, icon, is_left_out, is_package, name_app, pointer, prepare_window, tag_display_p3,
-    volumes,
+    folders, icon, is_left_out, is_package, is_plain_folder, name_app, pointer, prepare_window,
+    tag_display_p3, volumes,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -65,6 +65,10 @@ mod other {
     }
 
     pub fn is_package(_: &Path) -> bool {
+        false
+    }
+
+    pub fn is_plain_folder(_: &Path) -> bool {
         false
     }
 
