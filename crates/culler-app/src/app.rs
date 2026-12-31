@@ -817,8 +817,10 @@ impl CullerApp {
     }
 
     fn update_quit(&mut self, ctx: &egui::Context) {
+        let files = self.library.file_progress();
         let left = quit::Left {
-            is_moving_files: self.library.is_working_on_files(),
+            is_moving_files: files.is_some(),
+            is_stopping: files.is_some_and(|files| files.is_stopping),
             pending: self.library.pending_saves(),
             errors: self.library.errors().len(),
         };
@@ -844,6 +846,8 @@ impl CullerApp {
 
     fn note_unsaved(&self) {
         let is_unsaved = self.library.pending_saves() > 0 || self.library.is_working_on_files();
+        // Else a drive that never answers would call off every logout.
+        let is_unsaved = is_unsaved && !self.quit.is_late(Instant::now());
         self.is_unsaved.store(is_unsaved, Ordering::SeqCst);
     }
 
@@ -977,9 +981,12 @@ mod tests {
     use std::fs;
 
     use culler_core::files::OnClash;
+    use culler_xmp::{Change, Rating};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
 
     use super::*;
-    use crate::files::{How, Order};
+    use crate::files::{How, Moment, Order, Tools};
 
     #[test]
     fn the_window_has_the_name_of_the_app() {
@@ -993,16 +1000,10 @@ mod tests {
         assert_eq!(icon.as_deref(), Some(&egui::IconData::default()));
     }
 
-    /// A logout is called off by that.
-    #[test]
-    fn files_that_are_being_moved_count_as_not_saved() {
-        let folder = tempfile::tempdir().unwrap();
-        let path = |name: &str| folder.path().join(name);
-        fs::create_dir(path("in")).unwrap();
-        fs::create_dir(path("out")).unwrap();
-        fs::write(path("in/a.jpg"), "a").unwrap();
+    fn config_in(folder: &Path) -> Config {
+        let path = |name: &str| folder.join(name);
         let (settings, settings_file) = SettingsFile::open(path("settings.json"));
-        let config = Config {
+        Config {
             library: LibraryConfig {
                 journal: Some(path("journal")),
                 ..LibraryConfig::new("/does/not/exist".into())
@@ -1015,8 +1016,18 @@ mod tests {
             choose_folder: Arc::new(|_, _| ()),
             problem: None,
             unsaved: Unsaved::open(path("unsaved.txt")),
-        };
-        let mut app = CullerApp::new(&egui::Context::default(), config);
+        }
+    }
+
+    /// A logout is called off by that.
+    #[test]
+    fn files_that_are_being_moved_count_as_not_saved() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        fs::create_dir(path("in")).unwrap();
+        fs::create_dir(path("out")).unwrap();
+        fs::write(path("in/a.jpg"), "a").unwrap();
+        let mut app = CullerApp::new(&egui::Context::default(), config_in(folder.path()));
         app.library.open(path("in"), false);
         let start = Instant::now();
         let wait = |library: &mut Library| {
@@ -1052,5 +1063,112 @@ mod tests {
         app.note_unsaved();
         assert!(!app.is_unsaved.load(Ordering::SeqCst));
         assert!(path("out/a.jpg").exists());
+    }
+
+    /// The drive answers only when the test is over.
+    #[test]
+    fn a_drive_that_never_answers_stops_neither_the_app_nor_a_logout() {
+        struct Open(Arc<AtomicBool>);
+        impl Drop for Open {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        fs::create_dir(path("in")).unwrap();
+        fs::create_dir(path("out")).unwrap();
+        fs::write(path("in/a.jpg"), "a").unwrap();
+        let mut config = config_in(folder.path());
+        let limit = Duration::from_millis(300);
+        config.library.shutdown_limits = (limit, limit);
+        let mut harness = Harness::builder()
+            .with_size([1200.0, 800.0])
+            .build_eframe(|cc| CullerApp::new(&cc.egui_ctx, config));
+        let answers = Open(Arc::default());
+        let is_asked = Arc::<AtomicBool>::default();
+        let (answered, asked) = (Arc::clone(&answers.0), Arc::clone(&is_asked));
+        let hook = move |moment, _: &Path| {
+            while moment == Moment::BeforeName && !answered.load(Ordering::SeqCst) {
+                asked.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        };
+        let tools = Tools {
+            hook: Box::new(hook),
+            ..Tools::default()
+        };
+        harness
+            .state_mut()
+            .library
+            .work_with(path("journal"), tools);
+        harness.state_mut().open(path("in"));
+        let start = Instant::now();
+        let until = |harness: &mut Harness<'_, CullerApp>,
+                     what: &dyn Fn(&mut CullerApp) -> bool| {
+            while !what(harness.state_mut()) {
+                assert!(start.elapsed() < Duration::from_secs(60));
+                harness.step();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        until(&mut harness, &|app| !app.library.photos().is_empty());
+        let ids = [harness.state().library.photos()[0].id];
+        let order = Order::Transfer {
+            to: path("out"),
+            how: How::Move,
+        };
+        let library = &mut harness.state_mut().library;
+        library.prepare_files(&ids, order, OnClash::Skip).unwrap();
+        let plan = std::cell::RefCell::new(None);
+        until(&mut harness, &|app| {
+            *plan.borrow_mut() = app.library.take_prepared();
+            plan.borrow().is_some()
+        });
+        let library = &mut harness.state_mut().library;
+        library.run_files(plan.into_inner().unwrap().plan);
+        until(&mut harness, &|_| is_asked.load(Ordering::SeqCst));
+        let three = Change {
+            rating: Some(Rating::Stars(3)),
+            label: None,
+        };
+        harness.state_mut().library.mark(&ids, three);
+
+        let close = |harness: &mut Harness<'_, CullerApp>| {
+            let id = egui::ViewportId::ROOT;
+            let root = |harness: &mut Harness<'_, CullerApp>, events| {
+                harness.input_mut().viewports.get_mut(&id).unwrap().events = events;
+            };
+            root(harness, vec![egui::ViewportEvent::Close]);
+            harness.step();
+            root(harness, Vec::new());
+            let output = &harness.output().viewport_output[&id];
+            output.commands.contains(&ViewportCommand::CancelClose)
+        };
+        assert!(close(&mut harness));
+        harness.step();
+        assert!(harness.query_by_label("Quit anyway").is_none());
+        harness.get_by_label("Stop after this photo").click();
+        harness.step();
+        harness.step();
+        assert!(harness.state().is_unsaved.load(Ordering::SeqCst));
+        assert!(close(&mut harness), "not before the time is up");
+        match &mut harness.state_mut().quit {
+            Quit::Files { until, .. } => *until = Some(Instant::now()),
+            other => panic!("{other:?}"),
+        }
+        harness.step();
+        harness.get_by_label("Quit anyway");
+        harness.get_by_label_contains("puts it right at the next start");
+        // What a logout looks at, and then it asks the window to close.
+        assert!(!harness.state().is_unsaved.load(Ordering::SeqCst));
+        assert!(!close(&mut harness));
+        assert_eq!(harness.state().quit, Quit::Now);
+        eframe::App::on_exit(harness.state_mut());
+        let note = fs::read_to_string(path("unsaved.txt")).unwrap();
+        assert!(note.contains("a.jpg: 3 stars"), "{note}");
+        assert!(path("journal").exists());
+        assert!(path("in/a.jpg").exists());
     }
 }

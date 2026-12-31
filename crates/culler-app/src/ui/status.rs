@@ -322,6 +322,11 @@ pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {
                     "Files are still being moved",
                     &files.as_ref().map(files_left).unwrap_or_default(),
                 );
+                let is_late = app.quit.is_late(Instant::now());
+                if is_late {
+                    ui.add(Label::new(LATE).wrap());
+                    ui.add_space(8.0);
+                }
                 let is_asked = matches!(app.quit, Quit::AskFiles { .. });
                 let is_stopping = files.is_some_and(|files| files.is_stopping);
                 ui.horizontal(|ui| {
@@ -332,7 +337,9 @@ pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {
                     if is_asked && ui.button("Wait").clicked() {
                         app.quit.wait_for_files();
                     }
-                    if ui.button("Do not quit").clicked() {
+                    if is_late {
+                        quit_buttons(ui, app);
+                    } else if ui.button("Do not quit").clicked() {
                         app.quit = Quit::No;
                     }
                 });
@@ -360,6 +367,7 @@ pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {
                     if ui.button("Keep waiting").clicked() {
                         let left = Left {
                             is_moving_files: false,
+                            is_stopping: false,
                             pending,
                             errors: app.library.errors().len(),
                         };
@@ -386,6 +394,12 @@ pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {
         }
     });
 }
+
+/// Said when stopping takes too long.
+const LATE: &str = "This takes long. Maybe a drive does not answer. If you quit now, the files of \
+                    the photo that is being moved can be in two places, but none is lost. The app \
+                    puts it right at the next start. It then also lists the ratings that it could \
+                    not save.";
 
 fn files_left(files: &FileProgress) -> String {
     let (done, all) = files.photos;

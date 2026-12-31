@@ -58,6 +58,8 @@ const MOST_HOURS: u32 = 14;
 /// Moments at which the tests step in.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Moment {
+    /// The worker is about to look for earlier work, noted at the path given.
+    Look,
     /// The worker is about to take the next step, or to take one back. The path
     /// is that of the file as it is now.
     Step,
@@ -550,7 +552,7 @@ impl Placed<'_> {
 /// Removes the file. On exFAT, macOS finds it for this only by the form of
 /// accents in which it was named, which nobody can tell: the drive lists the
 /// other one. For everything else either form will do.
-fn remove(path: &Path) -> io::Result<()> {
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
     let Err(error) = fs::remove_file(path) else {
         return Ok(());
     };

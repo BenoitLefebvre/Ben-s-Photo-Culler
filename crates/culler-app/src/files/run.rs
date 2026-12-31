@@ -558,13 +558,19 @@ impl<'a> Runner<'a> {
                 failure.copied = Some(Box::new(done));
                 return failure;
             }
-            let stayed = sources.iter().copied().filter(|source| !is_gone(source));
-            failure.reason = format!(
-                "it was copied, but not all of the original could be removed. Still in “{}”: \
-                 {}. The reason: {reason}",
-                folder(sources[0]).display(),
-                list(stayed)
-            );
+            // The last ones go first. Of a drive that is away, nothing else is known.
+            let rest = sources[..sources.len() - removed].iter().copied();
+            let mut stayed = rest.filter(|source| !is_surely_gone(source)).peekable();
+            failure.reason = if stayed.peek().is_some() {
+                format!(
+                    "it was copied, but not all of the original could be removed. Still in \
+                     “{}”: {}. The reason: {reason}",
+                    folder(sources[0]).display(),
+                    list(stayed)
+                )
+            } else {
+                format!("it was copied, and then files of the original went away: {reason}")
+            };
             failure.is_unfinished = true;
             failure
         });
@@ -591,7 +597,15 @@ impl<'a> Runner<'a> {
             .map(|(from, now)| (from.as_path(), now.as_deref()));
         let places: HashMap<&Path, Option<&Path>> = places.collect();
         let photos = unit.photos.iter().filter_map(|id| self.photos.get(id));
-        photos.filter_map(|photo| follow(photo, &places)).collect()
+        let mut moves: Moves = photos.filter_map(|photo| follow(photo, &places)).collect();
+        for now in moves.iter_mut().filter_map(|(_, now)| now.as_mut()) {
+            if let Ok(metadata) = fs::metadata(&now.primary) {
+                // Another drive can have rounded them.
+                now.modified = metadata.modified().unwrap_or(now.modified);
+                now.created = metadata.created().ok();
+            }
+        }
+        moves
     }
 
     /// Makes, names or removes folders. A crash leaves such a step done or not
@@ -770,6 +784,19 @@ fn done(unit: &Unit, ends: &[Option<PathBuf>], before: &[Stamp]) -> Done {
     Done { unit, stamps }
 }
 
+/// As the library may not have heard of it: where the steps have put the photo.
+pub(crate) fn follow_steps(photo: &Photo, steps: &[Step]) -> Option<Photo> {
+    let mut places: Vec<(&Path, Option<&Path>)> = Vec::new();
+    for step in steps {
+        let to = step.to.as_deref();
+        match places.iter_mut().find(|(_, now)| *now == Some(&step.from)) {
+            Some((_, now)) => *now = to,
+            None => places.push((&step.from, to)),
+        }
+    }
+    follow(photo, &places.into_iter().collect())?.1
+}
+
 /// The photo with the new places of its files, if its main file has moved.
 fn follow(
     photo: &Photo,
@@ -790,6 +817,8 @@ fn follow(
     if let Some(to) = find(sidecar) {
         if let Some(to) = to {
             *sidecar = to.to_owned();
+            // It can be newer than what is known of the photo.
+            now.sidecar.exists = true;
         }
     } else if !photo.sidecar.exists {
         // Where a new one belongs.
@@ -799,11 +828,6 @@ fn follow(
         } else {
             main.with_extension("xmp")
         };
-    }
-    if let Ok(metadata) = fs::metadata(main) {
-        // Another drive can have rounded them.
-        now.modified = metadata.modified().unwrap_or(now.modified);
-        now.created = metadata.created().ok();
     }
     Some((photo.primary.clone(), Some(now)))
 }

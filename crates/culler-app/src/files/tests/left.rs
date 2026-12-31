@@ -216,7 +216,7 @@ fn a_sidecar_made_before_the_repair_stays_with_a_photo() {
     let repaired = repair_with(&desk.journal(), &plain());
     assert_eq!(files(&desk.input()).len(), 4);
     assert_eq!(files(&desk.output()).len(), 3);
-    assert!(repaired.is_over);
+    assert!(!repaired.is_over);
     assert!(repaired.lines[0].contains("a.cr3.xmp"), "{repaired:?}");
 
     // At the new place, where the photo already is, but not all of its files.
@@ -227,9 +227,16 @@ fn a_sidecar_made_before_the_repair_stays_with_a_photo() {
     let before = desk.files();
     let repaired = repair_with(&desk.journal(), &plain());
     assert_eq!(desk.files(), before);
-    assert!(repaired.is_over);
     assert!(repaired.lines[0].contains("a.cr3.xmp"), "{repaired:?}");
     assert!(repaired.lines[0].contains("a.cr3.dop"), "{repaired:?}");
+    // The note stays, so the repair goes on once the user has dealt with it.
+    assert!(!repaired.is_over);
+    assert!(desk.journal().exists());
+    fs::remove_file(desk.output().join("a.cr3.xmp")).unwrap();
+    let repaired = repair_with(&desk.journal(), &plain());
+    assert!(repaired.is_over && repaired.lines.is_empty());
+    assert_eq!(files(&desk.input()).len(), 3);
+    assert_eq!(names(&desk.output()), Vec::<String>::new());
 }
 
 /// The names in a ring are all in use, so a sidecar there is mostly that of
@@ -564,4 +571,69 @@ fn a_journal_that_is_locked_for_a_moment_is_found() {
     holder.join().unwrap();
     assert_eq!(files(&desk.input()), before);
     assert_eq!(names(&desk.output()), Vec::<String>::new());
+}
+
+/// Nothing is known about a drive that is away, but some files were on it.
+#[test]
+fn originals_on_a_drive_that_goes_away_in_the_middle_are_named() {
+    let desk = Desk::new(&["a"]);
+    let (input, away) = (desk.input(), desk.path().join("unplugged"));
+    let tools = tools(move |moment, path| {
+        if moment == Moment::BeforeRemove && path.ends_with("in/a.xmp") {
+            fs::rename(&input, &away).unwrap();
+        }
+        Ok(())
+    });
+    let (outcome, _) = desk.carry_out(&desk.plan_across(), &tools);
+    let reason = &outcome.failed[0].reason;
+    assert!(reason.contains("Still in"), "{reason}");
+    assert!(reason.contains("a.xmp"), "{reason}");
+    // These had gone before.
+    assert!(!reason.contains("a.cr3"), "{reason}");
+    assert!(outcome.needs_repair);
+}
+
+/// Another program removes the last of them.
+#[test]
+fn originals_that_somebody_else_removes_leave_no_empty_list() {
+    let desk = Desk::new(&["a"]);
+    let sidecar = desk.input().join("a.xmp");
+    let tools = tools(move |moment, path| {
+        if moment == Moment::BeforeRemove && path.ends_with("in/a.xmp") {
+            fs::remove_file(&sidecar).unwrap();
+        }
+        Ok(())
+    });
+    let (outcome, _) = desk.carry_out(&desk.plan_across(), &tools);
+    let reason = &outcome.failed[0].reason;
+    assert!(!reason.contains("Still in"), "{reason}");
+    assert!(repair_with(&desk.journal(), &plain()).is_over);
+    assert_eq!(names(&desk.input()), Vec::<String>::new());
+    assert_eq!(files(&desk.output()).len(), 3);
+}
+
+/// The drive lists the old name in another form of accents than the new name,
+/// which the user has typed and with which the empty file was made.
+#[test]
+#[ignore = "attaches a disk image"]
+fn a_claim_with_accents_does_not_block_the_repair_on_exfat() {
+    for forms in [["\u{e9}", "e\u{301}"], ["e\u{301}", "\u{e9}"]] {
+        let [typed, listed] = forms;
+        let drive = drive::Drive::new("ExFAT", 16);
+        let folder = tempfile::tempdir_in(drive.path()).unwrap();
+        let mut desk = Desk::within(folder, &[listed, "x"]);
+        desk.photos[0] = photo(0, &desk.input().join(format!("{listed}.cr3")));
+        let plan = desk.plan(&desk.rename(&["y", typed]));
+        let claim = format!("in/{typed}.xmp");
+        cut_off(&desk, &plan, Box::leak(claim.clone().into_boxed_str()));
+        // The first photo has its new name, and nothing has happened to the second.
+        let before = desk.files();
+        fs::File::create_new(desk.path().join(claim)).unwrap();
+        let repaired = repair_with(&desk.journal(), &plain());
+        assert!(
+            repaired.is_over && repaired.lines.is_empty(),
+            "{repaired:?}"
+        );
+        assert_eq!(desk.files(), before);
+    }
 }

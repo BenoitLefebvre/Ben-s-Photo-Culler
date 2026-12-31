@@ -32,8 +32,8 @@ pub struct Leftover {
 pub struct Repaired {
     /// What could not be repaired and why. Empty if all is well.
     pub lines: Vec<String>,
-    /// Whether other file work can start. If not, trying again can help, for
-    /// example once a drive is connected.
+    /// Whether other file work can start. If not, the note about it is still
+    /// there. Trying again can help, for example once a drive is connected.
     pub is_over: bool,
 }
 
@@ -73,19 +73,30 @@ pub fn leftover(path: &Path) -> Option<Leftover> {
     })
 }
 
-/// The folders that earlier work is about.
-pub(super) fn folders(path: &Path) -> Vec<PathBuf> {
+/// The folders that earlier work is about, and the main files of its photos,
+/// before and after.
+pub(super) fn contents(path: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let Ok(Some(Left {
         record: Some(record),
         ..
     })) = Left::open(path)
     else {
-        return Vec::new();
+        return Default::default();
     };
     let steps = record.lot.iter().flat_map(|s| &s.begun.unit.steps);
-    let ends = steps.flat_map(|step| [Some(step.from.as_path()), step.to.as_deref()]);
-    let folders: HashSet<PathBuf> = ends.flatten().map(|end| folder(end).to_owned()).collect();
-    folders.into_iter().collect()
+    let ends = steps.flat_map(|step| {
+        let ends = [Some(&step.from), step.to.as_ref()].into_iter().flatten();
+        ends.map(|end| (step.role, end))
+    });
+    let mut folders = HashSet::new();
+    let mut photos = HashSet::new();
+    for (role, end) in ends {
+        folders.insert(folder(end).to_owned());
+        if role == Role::Photo {
+            photos.insert(end.clone());
+        }
+    }
+    (folders.into_iter().collect(), photos.into_iter().collect())
 }
 
 /// Whether a folder that the repair needs is missing.
@@ -170,15 +181,7 @@ pub(super) fn repair_with(path: &Path, tools: &Tools) -> Repaired {
         };
     }
     let mut lines = Vec::new();
-    let mut can_try_again = false;
-    let mut add = |result: Result<(), Trouble>| match result {
-        Ok(()) => {}
-        Err(Trouble::Unclear(line)) => lines.push(line),
-        Err(Trouble::Failed(line)) => {
-            lines.push(line);
-            can_try_again = true;
-        }
-    };
+    let mut add = |result: Result<(), String>| lines.extend(result.err());
     for (started, index, temporary) in temporaries(&record.lot) {
         add(settle_temporary(started, index, temporary, tools));
     }
@@ -194,13 +197,13 @@ pub(super) fn repair_with(path: &Path, tools: &Tools) -> Repaired {
             .iter()
             .flat_map(|started| &started.begun.unit.steps),
     );
-    if !can_try_again {
+    // Else the note stays until the user has read what is wrong and says so: it
+    // is the one record of where the files are.
+    let is_over = lines.is_empty();
+    if is_over {
         let _ = left.remove();
     }
-    Repaired {
-        lines,
-        is_over: !can_try_again,
-    }
+    Repaired { lines, is_over }
 }
 
 /// Every place that the work knows of.
@@ -222,7 +225,7 @@ fn key(path: &Path) -> PathBuf {
 /// Fails if a photo of the unit has got a sidecar since the work was cut off, at
 /// the end of the steps or at their start: moving or removing the photo would
 /// part it from what was written there.
-fn check_sidecars(begun: &Begun, at_end: bool, known: &HashSet<PathBuf>) -> Result<(), Trouble> {
+fn check_sidecars(begun: &Begun, at_end: bool, known: &HashSet<PathBuf>) -> Result<(), String> {
     let photos = begun.unit.steps.iter().filter(|s| s.role == Role::Photo);
     let places = photos.filter_map(|step| match at_end {
         true => step.to.as_deref(),
@@ -241,20 +244,14 @@ fn check_sidecars(begun: &Begun, at_end: bool, known: &HashSet<PathBuf>) -> Resu
     let mut ends: Vec<String> = ends.map(|path| path.display().to_string()).collect();
     ends.sort_unstable();
     ends.dedup();
-    Err(Trouble::Unclear(format!(
+    // Once the user has dealt with it, the rest can be done.
+    Err(format!(
         "{} was written after the work was cut off, so nothing of {} was changed. Its files \
          must be put together by hand: {}.",
         new.display(),
         photo_of(begun),
         ends.join(", ")
-    )))
-}
-
-enum Trouble {
-    /// Nothing more can be done but to tell.
-    Unclear(String),
-    /// It can work the next time.
-    Failed(String),
+    ))
 }
 
 /// What is there of the last lot.
@@ -456,12 +453,10 @@ fn settle_temporary(
     index: usize,
     temporary: &Path,
     tools: &Tools,
-) -> Result<(), Trouble> {
+) -> Result<(), String> {
     let step = &started.begun.unit.steps[index];
     let photo = name(&step.from);
-    let failed = |problem: Problem| {
-        Trouble::Failed(format!("{}: {}", temporary.display(), problem.reason()))
-    };
+    let failed = |problem: Problem| format!("{}: {}", temporary.display(), problem.reason());
     let hook = |path: &Path| {
         let result = (tools.hook)(Moment::Step, path);
         result.map_err(|error| failed(Problem::new(error, &[path])))
@@ -472,17 +467,17 @@ fn settle_temporary(
             match disk::compare(temporary, &step.from, &*tools.hook) {
                 Ok(_) => {}
                 Err(Problem::Different | Problem::Changed) => {
-                    return Err(Trouble::Unclear(format!(
+                    return Err(format!(
                         "{} is a complete copy of {photo}, but another file has that name now. \
                          Both were left there.",
                         temporary.display()
-                    )));
+                    ));
                 }
                 Err(problem) => return Err(failed(problem)),
             }
         }
-        return match fs::remove_file(temporary) {
-            Err(error) if error.kind() != ErrorKind::NotFound => {
+        return match disk::remove(temporary) {
+            Err(error) if error.kind() != ErrorKind::NotFound || !is_gone(temporary) => {
                 Err(failed(Problem::new(error, &[temporary])))
             }
             _ => Ok(()),
@@ -495,12 +490,12 @@ fn settle_temporary(
     let is_whole = started.is_verified && found(temporary).is_some_and(is_ours);
     let to = step.to.as_deref().filter(|to| is_gone(to));
     let (true, true, Some(to)) = (is_whole, is_gone(&step.from), to) else {
-        return Err(Trouble::Unclear(format!(
+        return Err(format!(
             "{photo} is missing or was changed. {} is what was copied of it{}. It was left \
              there.",
             temporary.display(),
             if is_whole { "" } else { ", maybe not all" }
-        )));
+        ));
     };
     // The drive kept that the original was deleted, and not the name of the copy.
     hook(temporary)?;
@@ -513,18 +508,18 @@ fn carry_out(
     repair: &Repair,
     known: &HashSet<PathBuf>,
     tools: &Tools,
-) -> Result<(), Trouble> {
+) -> Result<(), String> {
     let photo = photo_of(begun);
     let failed = |path: &Path, problem: Problem| {
-        Trouble::Failed(format!(
+        format!(
             "{photo}: {} could not be put back: {}.",
             path.display(),
             problem.reason()
-        ))
+        )
     };
     match repair {
         Repair::Nothing => Ok(()),
-        Repair::Unclear(places) => Err(Trouble::Unclear(unclear(&photo, places))),
+        Repair::Unclear(places) => Err(unclear(&photo, places)),
         Repair::Back { claims, steps } => {
             check_sidecars(begun, true, known)?;
             for claim in claims {
@@ -533,13 +528,11 @@ fn carry_out(
                 // Something can have been written into it meanwhile.
                 match found(claim) {
                     None => {}
-                    Some(file) if file.size == 0 => fs::remove_file(claim)
-                        .map_err(|e| failed(claim, Problem::new(e, &[claim])))?,
+                    Some(file) if file.size == 0 => {
+                        disk::remove(claim).map_err(|e| failed(claim, Problem::new(e, &[claim])))?
+                    }
                     Some(_) => {
-                        return Err(Trouble::Unclear(unclear(
-                            &photo,
-                            std::slice::from_ref(claim),
-                        )));
+                        return Err(unclear(&photo, std::slice::from_ref(claim)));
                     }
                 }
             }
@@ -572,7 +565,7 @@ fn back(step: &Step, tools: &Tools) -> Result<(), Problem> {
 }
 
 /// All files are at the new place, and these are at the old one, too.
-fn finish_move(photo: &str, steps: &[Step], tools: &Tools) -> Result<(), Trouble> {
+fn finish_move(photo: &str, steps: &[Step], tools: &Tools) -> Result<(), String> {
     let hook = &*tools.hook;
     let both = steps
         .iter()
@@ -581,15 +574,11 @@ fn finish_move(photo: &str, steps: &[Step], tools: &Tools) -> Result<(), Trouble
     let told = |problem: Problem| {
         let places = both.iter().flat_map(|(a, b)| [a, b]);
         let places: Vec<String> = places.map(|p| p.display().to_string()).collect();
-        let line = format!(
+        format!(
             "{photo} was copied, but the original is still there: {}. Both were left: {}.",
             problem.reason(),
             places.join(", ")
-        );
-        match problem {
-            Problem::Gone | Problem::Io(_) => Trouble::Failed(line),
-            _ => Trouble::Unclear(line),
-        }
+        )
     };
     let mut placed = Vec::new();
     for (from, to) in &both {

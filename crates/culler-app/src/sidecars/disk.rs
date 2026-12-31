@@ -12,10 +12,12 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use chrono::{Local, SecondsFormat};
+use culler_core::composed_path;
 use culler_xmp::{Change, XmpData, XmpError, apply, parse};
 use tempfile::{NamedTempFile, TempPath};
 
 use super::Owner;
+use crate::files::remove;
 
 /// How often to start again when another app keeps changing the file.
 const ATTEMPTS: u32 = 5;
@@ -365,9 +367,15 @@ fn temporary_prefix(path: &Path) -> String {
 /// Deletes temporary files of this sidecar that an earlier crash left. Not
 /// being able to is harmless.
 fn remove_leftovers(path: &Path) {
-    let prefix = temporary_prefix(path);
+    // A drive can list accents in another form than they were given.
+    let composed = |name: &OsStr| {
+        composed_path(Path::new(name))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let prefix = composed(OsStr::new(&temporary_prefix(path)));
     let is_ours = |name: &OsStr| {
-        name.to_string_lossy()
+        composed(name)
             .strip_prefix(prefix.as_str())
             .and_then(|rest| rest.strip_suffix(SUFFIX))
             .is_some_and(|random| {
@@ -380,7 +388,7 @@ fn remove_leftovers(path: &Path) {
     };
     for entry in fs::read_dir(folder(path)).into_iter().flatten().flatten() {
         if is_ours(&entry.file_name()) && is_old(&entry) {
-            let _ = fs::remove_file(entry.path());
+            let _ = remove(&entry.path());
         }
     }
 }
@@ -480,6 +488,7 @@ mod tests {
     use culler_xmp::{Label, Rating};
 
     use super::*;
+    use crate::files::tests::drive::Drive;
 
     const FIVE: Change = Change {
         rating: Some(Rating::Stars(5)),
@@ -719,6 +728,26 @@ mod tests {
         save_five(&path, Step::BeforeApply, || {}).0.unwrap();
         assert!(!folder.path().join(".A.xmp.abc123.culler-tmp").exists());
         assert_eq!(count(folder.path()), 6);
+    }
+
+    /// The drive lists one form of accents, whatever the file was named with.
+    #[test]
+    #[ignore = "attaches a disk image"]
+    fn removes_leftovers_with_accents_from_exfat() {
+        let drive = Drive::new("ExFAT", 16);
+        let old = SystemTime::now() - 2 * LEFTOVER_AGE;
+        let forms = ["\u{e9}", "e\u{301}"];
+        for (n, made) in forms.iter().enumerate() {
+            for (m, asked) in forms.iter().enumerate() {
+                let folder = drive.path().join(format!("{n}{m}"));
+                fs::create_dir(&folder).unwrap();
+                let leftover = folder.join(format!(".{made}.xmp.abc123.culler-tmp"));
+                fs::write(&leftover, "x").unwrap();
+                set_modified(&leftover, old);
+                remove_leftovers(&folder.join(format!("{asked}.xmp")));
+                assert!(!leftover.exists(), "{n}{m}");
+            }
+        }
     }
 
     #[test]

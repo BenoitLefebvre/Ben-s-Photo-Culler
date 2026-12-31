@@ -13,7 +13,7 @@ mod prepare;
 mod repair;
 mod run;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod worker;
 
 use std::io;
@@ -26,7 +26,8 @@ pub(crate) use crate::moved::{Lot, Mover};
 pub use repair::{Leftover, Repaired, forget_leftover, leftover, repair_leftover};
 pub use worker::FileWorker;
 
-pub(crate) use disk::Moment;
+pub(crate) use disk::{Moment, remove};
+pub(crate) use run::follow_steps;
 
 /// What the user wants.
 #[derive(Debug, Clone)]
@@ -101,13 +102,18 @@ pub enum FileEvent {
         reason: String,
     },
     /// Comes once for each `run`, whatever happened, after the `Mover` was
-    /// dropped.
+    /// dropped. Only if it `needs_repair`, the mover is dropped after that.
     Finished(Outcome),
-    /// Work that was cut off is looked for, or put right, in these folders.
-    Repairing(Vec<PathBuf>),
+    /// Work that was cut off is looked for, or put right.
+    Repairing {
+        folders: Vec<PathBuf>,
+        /// The main files, before and after. Hold their ratings until `Repaired`.
+        photos: Vec<PathBuf>,
+    },
     /// `found` is what there was, one sentence or more each; nothing if all is
     /// well. `left` is what could not be put right. Unless that `is_over`, no
-    /// other work can start.
+    /// other work can start, and the same is told at each start, until it was
+    /// put right or `forget_leftover` is called.
     Repaired {
         found: Vec<String>,
         left: Vec<String>,

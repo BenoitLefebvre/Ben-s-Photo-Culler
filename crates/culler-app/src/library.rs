@@ -65,7 +65,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, unbounded};
 use culler_core::{Clocks, Photo, PhotoId, UndoStack, Values};
 use culler_image::{DecoderPool, Metadata, PixelBuf};
 
@@ -91,6 +91,9 @@ const POLL_TIME: Duration = Duration::from_millis(4);
 
 /// How long `shutdown` waits for each save, within its limits.
 const SAVE_TIME: Duration = Duration::from_millis(50);
+
+/// How often `shutdown` looks whether the work on files has ended.
+const END_LOOK: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Clone)]
 pub struct LibraryConfig {
@@ -526,9 +529,13 @@ impl Library {
         self.tools.cache.usage()
     }
 
-    /// Ends the work, that on files after the photo it is at, and waits until the changes are saved, for 5 to 60
-    /// seconds, depending on how many there are. Returns whether all of them
-    /// were. If not, `errors` says why, unless the time ran out.
+    /// Ends the work, that on files after the photo it is at, and waits for that
+    /// and until the changes are saved, for 5 to 60 seconds in all, depending on
+    /// how many changes there are. Returns whether all of them were saved. If
+    /// not, `errors` says why, unless the time ran out. Work on files that has
+    /// not ended by then, since a drive does not answer, is left as it is: its
+    /// journal says where the files are, and `unsaved` has the changes to these
+    /// photos.
     ///
     /// This is final: no more images are made, and the library is only good for
     /// `errors` and being dropped. It blocks, so the window should first go on
@@ -553,19 +560,32 @@ impl Library {
         let mut all_saved = true;
         self.ratings.close();
         loop {
+            // Asked before the events are taken, as none comes after its end.
+            let is_working = self.is_ending_files();
+            if !is_working {
+                self.leave_files();
+            }
             // First what is there already, so that `pending` is up to date.
             for finished in self.finished.try_iter().collect::<Vec<_>>() {
                 all_saved &= self.apply_last(finished);
             }
             self.ratings.load_more();
-            if self.ratings.pending() == 0 {
+            if self.ratings.pending() == 0 && !is_working {
                 break;
             }
-            match self.finished.recv_deadline(deadline) {
+            // The end of the work itself does not wake this.
+            let next = match is_working {
+                true => deadline.min(Instant::now() + END_LOOK),
+                false => deadline,
+            };
+            match self.finished.recv_deadline(next) {
                 Ok(finished) => all_saved &= self.apply_last(finished),
-                Err(_) => return false,
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                Err(_) => break,
             }
         }
+        self.leave_files();
+        all_saved &= self.ratings.pending() == 0;
         let left = deadline.saturating_duration_since(Instant::now());
         self.ratings.store().flush(left) && all_saved
     }
