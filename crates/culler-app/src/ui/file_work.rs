@@ -14,7 +14,7 @@ use crate::theme;
 
 const BAR: f32 = 72.0;
 /// More text about work that was cut off is scrolled.
-const ROWS: f32 = 8.0;
+const ROWS: f32 = 6.0;
 /// "Undo" appears about where "Stop" was, so it takes no click for so many
 /// seconds: it could be the second one of a double click.
 const PAUSE: f64 = 0.6;

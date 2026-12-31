@@ -398,13 +398,34 @@ const LONG: &str = "The file is in a format that this version of the app does no
 const NOTICE: &str = "2 of these photos have been in Lightroom.";
 const NOT_SAVED: &str = "IMG_2101.xmp” was not saved";
 
+/// What is noted of moving photos that are all missing now. There is a long
+/// message about each.
+fn long_note(mac: &Mac) -> String {
+    let folder = mac.fixture.folder.path().display();
+    let unit = |n: usize| {
+        let step = |kind: &str, role: &str| {
+            format!(
+                r#"{{"from":"{folder}/gone{n}.{kind}","to":"{folder}/away{n}.{kind}","role":"{role}","size":9}}"#
+            )
+        };
+        let steps = [step("xmp", "sidecar"), step("jpg", "photo")].join(",");
+        format!(r#"{{"index":{n},"photos":[{n}],"steps":[{steps}]}}"#)
+    };
+    let units: Vec<String> = (0..256).map(unit).collect();
+    format!(
+        "{{\"work\":{{\"version\":1,\"work\":\"move\",\"photos\":256}}}}\n{{\"lot\":[{}]}}\n",
+        units.join(",")
+    )
+}
+
 /// Two renamed photos that Lightroom knows, ratings that could not be saved, and
 /// two problems with other apps. Or, with work that was cut off, no renaming.
 fn with_messages(mac: &Mac, is_cut_off: bool, (width, height): (f32, f32), scale: f32) -> Window {
     let mut config = working(mac);
     config.settings.thumbnail_size = *culler_app::settings::THUMBNAIL_SIZES.start();
     if is_cut_off {
-        fs::write(config.library.journal.as_ref().unwrap(), "nonsense\n").unwrap();
+        let journal = config.library.journal.as_ref().unwrap();
+        fs::write(journal, long_note(mac)).unwrap();
     }
     let count = 24;
     let mut window = Window::new(config, vec2(width, height), scale);
@@ -504,7 +525,11 @@ fn all_messages_fit_a_small_window_together() {
         let mut window = with_messages(&mac, is_cut_off, (900.0, 600.0), 1.0);
         let damaged = "Studio could not open the photo. It is damaged.";
         let unread = "Darkroom could not open the photo.";
-        let first = if is_cut_off { "cannot be read" } else { NOTICE };
+        let first = if is_cut_off {
+            "Dismissing this changes no file."
+        } else {
+            NOTICE
+        };
         let mut texts = vec![damaged, unread, first, NOT_SAVED];
         if !is_cut_off {
             texts.push("2 photos renamed.");
@@ -512,6 +537,14 @@ fn all_messages_fit_a_small_window_together() {
         let shown = places(&window, &texts);
         assert_apart(&shown, screen);
         // There is still a row of photos above them.
+        if is_cut_off {
+            // Also "Dismiss" for the ratings that were not saved.
+            for (button, count) in [("Repair", 1), ("Dismiss", 2)] {
+                let all = window.harness.get_all_by_label(button);
+                let seen = all.filter(|it| screen.contains_rect(it.rect()));
+                assert_eq!(seen.count(), count, "{button}");
+            }
+        }
         let top = shown.iter().map(Rect::top).fold(f32::MAX, f32::min);
         let cells = window.harness.get_all_by_role(Role::ListBoxOption);
         let whole = cells.filter(|cell| cell.rect().bottom() <= top);
