@@ -60,7 +60,7 @@ Creating or changing develop edits, cloud sync, AI picking, a catalog to import 
 └──────────────────────────────────────────────────────────────┘
 ```
 
-**Name bar** (requested by the user, as in their Fisheye Processor app): a black bar across the top of the window, directly under the window's own title bar and above the toolbar, shows the app icon and "Ben's Photo Culler" in bold white at the left. Calls: it is 44 points high, a little lower than in the other app, to leave room for photos; it is there in the grid and the loupe but not in full screen; the toolbar stays as it is below it; the icon is the small version of the app icon.
+**Name bar** (requested by the user, as in their Fisheye Processor app): a black bar across the top of the window, directly under the window's own title bar and above the toolbar, shows the app icon and "Ben's Photo Culler" in bold white at the left. Calls: it is 44 points high, a little lower than in the other app, to leave room for photos; it is there in the grid and the loupe but not in full screen; the toolbar stays as it is below it; the icon is the round app icon, without the dark square around it (the user asked for the round one).
 
 All three panels are resizable, and the side panels can be hidden. Dark neutral theme (call), so the interface does not tint how color is judged.
 
