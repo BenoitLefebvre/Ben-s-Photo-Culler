@@ -1,5 +1,7 @@
 //! What is known about each camera, and the way from its colors to ProPhoto.
 
+use crate::cpu::light_xz;
+
 /// How a camera's photos differ from what LibRaw knows about it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Camera {
@@ -119,8 +121,8 @@ impl CameraColor {
         if let (Some(white), Some(as_shot)) = (white.filter(is_known), as_shot.filter(is_known)) {
             let kelvin = white.0.clamp(KELVIN.0, KELVIN.1);
             let kelvin = 1e6 / (1e6 / kelvin - camera.mired);
-            let to = seen(light(kelvin, white.1 - camera.tint), cam_xyz);
-            let from = seen(light(as_shot.0, as_shot.1), cam_xyz);
+            let to = seen(light_xz(kelvin, white.1 - camera.tint), cam_xyz);
+            let from = seen(light_xz(as_shot.0, as_shot.1), cam_xyz);
             // A light seen as weaker needs a larger multiplier. Green keeps its own.
             let gains = [0, 1, 2].map(|i| from[i] / to[i]);
             multipliers = [0, 1, 2].map(|i| multipliers[i] * (gains[i] / gains[1]));
@@ -198,34 +200,10 @@ fn inverse(m: Matrix) -> Option<Matrix> {
     is_usable.then_some(inverse)
 }
 
-/// How strongly the sensor sees a light in each channel. Extreme lights lie
+/// How strongly the sensor sees a light, given as X and Z, in each channel. Extreme lights lie
 /// outside of what a matrix can describe, so nothing gets close to 0.
-fn seen(light: [f32; 3], cam_xyz: [[f32; 3]; 3]) -> [f32; 3] {
-    cam_xyz.map(|row| (row[0] * light[0] + row[1] * light[1] + row[2] * light[2]).max(0.05))
-}
-
-/// The color of the light that a temperature and tint describe, in XYZ with a
-/// luminance of 1. The same as `light` in `cpu.rs`, which goes on to Display P3
-/// and limits the result there.
-fn light(kelvin: f32, tint: f32) -> [f32; 3] {
-    // Krystek's approximation of black body light in CIE 1960 (u, v).
-    let black_body = |t: f32| {
-        let u = (0.860_117_76 + 1.541_182_5e-4 * t + 1.286_412e-7 * t * t)
-            / (1.0 + 8.424_202e-4 * t + 7.081_451_6e-7 * t * t);
-        let v = (0.317_398_73 + 4.228_062_5e-5 * t + 4.204_817e-8 * t * t)
-            / (1.0 - 2.897_418_2e-5 * t + 1.614_560_5e-7 * t * t);
-        (u, v)
-    };
-    let kelvin = kelvin.clamp(KELVIN.0, KELVIN.1);
-    let (u, v) = black_body(kelvin);
-    // Tint moves at a right angle to the line of black bodies.
-    let (u2, v2) = black_body(kelvin * 1.01);
-    let (du, dv) = (u2 - u, v2 - v);
-    let offset = tint.clamp(-150.0, 150.0) / 3000.0 / du.hypot(dv);
-    let (u, v) = (u + dv * offset, v - du * offset);
-    let scale = 2.0 * u - 8.0 * v + 4.0;
-    let (x, y) = (3.0 * u / scale, 2.0 * v / scale);
-    [x / y, 1.0, (1.0 - x - y) / y]
+fn seen((x, z): (f32, f32), cam_xyz: [[f32; 3]; 3]) -> [f32; 3] {
+    cam_xyz.map(|row| (row[0] * x + row[1] + row[2] * z).max(0.05))
 }
 
 #[cfg(test)]
@@ -415,21 +393,6 @@ mod tests {
                     shot.multipliers,
                     "{white:?} {as_shot:?}"
                 );
-            }
-        }
-    }
-
-    #[test]
-    fn the_light_is_the_one_of_the_quick_version() {
-        for (kelvin, tint) in [(3000.0, -20.0), (5273.0, 23.0), (9000.0, 60.0)] {
-            let [x, y, z] = light(kelvin, tint);
-            let p3 = [
-                2.493_497 * x - 0.931_383_6 * y - 0.402_710_8 * z,
-                -0.829_489 * x + 1.762_664 * y + 0.023_624_7 * z,
-                0.035_845_8 * x - 0.076_172_4 * y + 0.956_884_5 * z,
-            ];
-            for (a, b) in p3.iter().zip(crate::cpu::light(kelvin, tint)) {
-                assert!((a - b).abs() < 1e-5, "{p3:?} at {kelvin}");
             }
         }
     }

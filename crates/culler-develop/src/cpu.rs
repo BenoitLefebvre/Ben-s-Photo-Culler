@@ -316,7 +316,20 @@ fn white_balance(p: &Params, as_shot: WhitePoint) -> [f32; 3] {
 
 /// The color of the light that a temperature and tint describe, in linear
 /// Display P3.
-pub(crate) fn light(kelvin: f32, tint: f32) -> [f32; 3] {
+fn light(kelvin: f32, tint: f32) -> [f32; 3] {
+    let (x, z) = light_xz(kelvin, tint);
+    [
+        2.493_497 * x - 0.931_383_6 - 0.402_710_8 * z,
+        -0.829_489 * x + 1.762_664 + 0.023_624_7 * z,
+        0.035_845_8 * x - 0.076_172_4 + 0.956_884_5 * z,
+    ]
+    // Candle light has next to no blue.
+    .map(|v| v.max(0.05))
+}
+
+/// The same light as X and Z in CIE XYZ, for a Y of 1. Temperature and tint
+/// are limited to what Lightroom offers.
+pub(crate) fn light_xz(kelvin: f32, tint: f32) -> (f32, f32) {
     // Krystek's approximation of black body light in CIE 1960 (u, v).
     let black_body = |t: f32| {
         let u = (0.860_117_76 + 1.541_182_5e-4 * t + 1.286_412e-7 * t * t)
@@ -336,14 +349,7 @@ pub(crate) fn light(kelvin: f32, tint: f32) -> [f32; 3] {
 
     let scale = 2.0 * u - 8.0 * v + 4.0;
     let (x, y) = (3.0 * u / scale, 2.0 * v / scale);
-    let (x, z) = (x / y, (1.0 - x - y) / y);
-    [
-        2.493_497 * x - 0.931_383_6 - 0.402_710_8 * z,
-        -0.829_489 * x + 1.762_664 + 0.023_624_7 * z,
-        0.035_845_8 * x - 0.076_172_4 + 0.956_884_5 * z,
-    ]
-    // Candle light has next to no blue.
-    .map(|v| v.max(0.05))
+    (x / y, (1.0 - x - y) / y)
 }
 
 /// Highlights and shadows. They follow the brightness of the area around a
@@ -1152,5 +1158,24 @@ mod tests {
     fn empty_image_stays_empty() {
         let p = set(|p| &mut p.shadows, 50.0);
         assert_eq!(develop(&PixelBuf::default(), &p), PixelBuf::default());
+    }
+
+    /// Fixed numbers, from before RAW photos used the same light.
+    #[test]
+    fn the_light_of_a_white_balance_stays() {
+        let expected = [
+            (1000.0, 0.0, [2.187_376_5, 0.709_145_8, 0.108_503_16]),
+            (2000.0, 10.0, [2.174_099, 0.718_721, 0.063_308_42]),
+            (3000.0, -20.0, [1.643_146_5, 0.852_517_1, 0.429_355_14]),
+            (5273.0, 23.0, [1.069_614_8, 1.005_385_2, 0.751_973_6]),
+            (9000.0, 200.0, [0.388_058_9, 1.212_175, 0.916_117_37]),
+            (60000.0, -150.0, [1.495_827, 0.709_933_46, 2.098_773_5]),
+        ];
+        for (kelvin, tint, expected) in expected {
+            for (found, expected) in light(kelvin, tint).iter().zip(expected) {
+                let off: f32 = found - expected;
+                assert!(off.abs() < 2e-6, "{found} for {expected} at {kelvin}");
+            }
+        }
     }
 }
