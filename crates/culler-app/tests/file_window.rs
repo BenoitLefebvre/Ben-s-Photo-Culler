@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use culler_app::app::{Config, CullerApp, Mode};
 use culler_app::command::Command;
 use culler_app::files::{How, Order, TrashCan};
-use culler_core::{Correction, PhotoId, Section, Value};
+use culler_core::{Correction, PhotoId, Section, Sharpness, Value};
 use culler_xmp::Label;
 use eframe::egui::accesskit::Role;
 use eframe::egui::{
@@ -703,6 +703,40 @@ fn rejects_go_to_the_trash_with_those_that_are_not_shown() {
     until_done(&mut window);
     assert_eq!(names(&desk.trash), ["b.jpg", "b.xmp", "c.jpg", "c.xmp"]);
     assert_eq!(desk.names(), ["a.cr3", "a.jpg", "a.xmp", "d.jpg"]);
+}
+
+#[test]
+fn rejects_that_the_filter_for_blurred_photos_hides_are_told_and_can_be_left_out() {
+    for leaves_out in [false, true] {
+        let fixture = Fixture::new();
+        for (name, blur) in [("a", 0.3), ("b", 3.0), ("c", 3.0), ("d", 0.3)] {
+            fixture.write(&format!("{name}.jpg"), sharp::discs(blur));
+        }
+        let desk = Desk::new(fixture);
+        rejected(&desk.fixture, "a.xmp");
+        rejected(&desk.fixture, "b.xmp");
+        let mut window = desk.window(4);
+        window.filter_by(&[(Section::Sharpness, Value::Sharpness(Sharpness::Blurred))]);
+        window.until("the blurred ones", |app| app.selection.visible().len() == 2);
+        window.harness.run_steps(5);
+        assert_eq!(window.shown(), ["b", "c"]);
+        choose(&mut window, "c", "Move 2 rejects to Trash…");
+        until_button(&mut window, "Move to Trash");
+        assert_has(&window, "Move 2 rejects to the Trash?");
+        assert_has(&window, "1 of them is not shown now");
+        let mut expected = vec!["a.jpg", "a.xmp", "b.jpg", "b.xmp"];
+        if leaves_out {
+            click_button(&mut window, "Leave it out");
+            until_button(&mut window, "Move to Trash");
+            assert_has(&window, "Move 1 reject to the Trash?");
+            expected.drain(..2);
+        }
+        click_button(&mut window, "Move to Trash");
+        until_done(&mut window);
+        assert_eq!(names(&desk.trash), expected);
+        window.until("the rest", |app| app.selection.visible().len() == 1);
+        assert_eq!(window.shown(), ["c"]);
+    }
 }
 
 #[test]

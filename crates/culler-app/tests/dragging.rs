@@ -11,6 +11,7 @@ use culler_app::app::drag::{DragDone, DragResult, DragSystem};
 use culler_app::app::{Config, Mode};
 use culler_app::files::How;
 use culler_app::tree::{Root, Tab};
+use culler_core::{Section, Sharpness, Value};
 use eframe::App as _;
 use eframe::egui::accesskit::Role;
 use eframe::egui::{
@@ -1179,4 +1180,169 @@ fn the_end_of_the_drag_reaches_egui() {
     let mut raw = RawInput::default();
     window.app().raw_input_hook(&ctx, &mut raw);
     assert_eq!(desk.system.ends.get(), 1);
+}
+
+#[test]
+fn with_nothing_selected_only_the_photo_under_the_pointer_goes() {
+    let desk = Desk::new();
+    let mut window = desk.window();
+    window.press_with(CMD, Key::A);
+    window.press_with(CMD, Key::D);
+    assert_eq!(window.selected(), [""; 0]);
+    let to = tile(&window, "Out");
+    drag(&mut window, "b", to);
+    assert_plate(&window, "Move 1 photo");
+    // Cmd is held for a move, and D is no key then.
+    window.press_with(CMD, Key::D);
+    window.press_with(CMD, Key::A);
+    assert_eq!(window.selected(), [""; 0]);
+    drop_photos(&mut window, to);
+    until_done(&mut window);
+    assert_eq!(names(&desk.path("Out")), ["b.jpg"]);
+    assert_eq!(window.selected(), [""; 0]);
+    // No key is for a photo that nobody has selected.
+    window.press(Key::Num3);
+    window.press(Key::X);
+    for name in ["a", "c", "d", "e", "f"] {
+        let expected = (name == "a").then_some(Rating::Stars(4));
+        assert_eq!(window.rating(name), expected, "{name}");
+    }
+}
+
+/// `c` and `e` are blurred, `d` does not say where its focus was.
+fn measured_desk() -> Desk {
+    let desk = Desk::new();
+    for name in ["a.cr3", "a.xmp"] {
+        fs::remove_file(desk.path(name)).unwrap();
+    }
+    for (name, blur) in [("a", 0.3), ("b", 0.3), ("c", 3.0), ("e", 3.0), ("f", 0.3)] {
+        let photo = sharp::discs(blur);
+        desk.fixture.write(&format!("{name}.jpg"), photo);
+    }
+    desk.fixture.write("d.jpg", sharp::without_focus(0.3));
+    desk
+}
+
+const fn sharpness(sharpness: Sharpness) -> (Section, Value) {
+    (Section::Sharpness, Value::Sharpness(sharpness))
+}
+
+#[test]
+fn photos_that_are_found_blurred_during_a_drag_do_not_go_along() {
+    let desk = measured_desk();
+    let gate = Gate::for_sharpness();
+    let mut config = desk.config();
+    config.library.decoder = gate.decoder();
+    let mut window = desk.window_with(config);
+    window.filter_by(&[sharpness(Sharpness::Blurred), sharpness(Sharpness::NotSure)]);
+    window.until("the first", |app| app.selection.visible().len() == 1);
+    assert_eq!(window.shown(), ["d"]);
+    let to = tile(&window, "Out");
+    drag(&mut window, "d", to);
+    assert_plate(&window, "Move 1 photo");
+    // Now others come, before and after it.
+    gate.open();
+    window.until("the others", |app| app.selection.visible().len() == 3);
+    window.harness.run_steps(4);
+    assert_eq!(window.shown(), ["c", "d", "e"]);
+    assert_plate(&window, "Move 1 photo");
+    drop_photos(&mut window, to);
+    until_done(&mut window);
+    assert_eq!(names(&desk.path("Out")), ["d.jpg"]);
+    assert_eq!(window.shown(), ["c", "e"]);
+}
+
+#[test]
+fn a_photo_that_the_filter_hides_during_its_drag_still_goes_where_it_is_let_go() {
+    let desk = measured_desk();
+    let mut window = desk.window();
+    window.filter_by(&[sharpness(Sharpness::Blurred)]);
+    window.until("the blurred ones", |app| app.selection.visible().len() == 2);
+    select(&mut window, &["c"]);
+    let to = tile(&window, "Out");
+    drag(&mut window, "e", to);
+    assert_plate(&window, "Move 1 photo");
+    desk.fixture.write("e.jpg", sharp::discs(0.3));
+    window.until("the new answer", |app| app.selection.visible().len() == 1);
+    window.harness.run_steps(4);
+    assert_eq!(window.shown(), ["c"]);
+    assert_plate(&window, "Move 1 photo");
+    drop_photos(&mut window, to);
+    until_done(&mut window);
+    assert_eq!(names(&desk.path("Out")), ["e.jpg"]);
+    assert_eq!(window.selected(), ["c"]);
+}
+
+#[test]
+fn what_is_typed_during_a_drag_goes_neither_into_a_field_nor_to_a_photo() {
+    let desk = Desk::new();
+    let mut window = desk.window();
+    select(&mut window, &["b", "c"]);
+    window.press_with(CMD, Key::F);
+    window.harness.event(Event::Text("jpg".into()));
+    window.harness.run_steps(3);
+    assert!(window.harness.ctx.text_edit_focused());
+    let to = tile(&window, "Out");
+    drag(&mut window, "b", to);
+    assert_plate(&window, "Move 2 photos");
+    for (key, text) in [(Key::Num5, "5"), (Key::X, "x")] {
+        window.press(key);
+        window.harness.event(Event::Text(text.into()));
+        window.harness.run_steps(2);
+    }
+    let field = |window: &Window| {
+        let mut fields = window.harness.query_all_by_role(Role::TextInput);
+        fields.next().and_then(|node| node.accesskit_node().value())
+    };
+    assert_eq!(field(&window).as_deref(), Some("jpg"));
+    // That ends the drag, and not the search.
+    window.press(Key::Escape);
+    assert!(!has_plate(&window));
+    button(&mut window, to, false);
+    window.harness.run_steps(2);
+    assert_eq!(field(&window).as_deref(), Some("jpg"));
+    assert_eq!(names(&desk.path("Out")), [""; 0]);
+    let ratings = ["b", "c"].map(|name| window.rating(name));
+    assert_eq!(ratings, [None, None]);
+    assert_eq!(window.selected(), ["b", "c"]);
+}
+
+#[test]
+fn a_drag_ends_the_name_of_a_new_folder_and_both_are_done() {
+    let desk = Desk::new();
+    let mut window = desk.window();
+    let to = tile(&window, "Out");
+    let empty = pos2(700.0, 660.0);
+    move_to(&mut window, empty);
+    for pressed in [true, false] {
+        window.harness.event(Event::PointerButton {
+            pos: empty,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        window.harness.step();
+    }
+    window.harness.run_steps(2);
+    window.click("New folder");
+    window.until_text("Name of the new folder");
+    window.harness.run_steps(2);
+    window.harness.event(Event::Text("Mine".into()));
+    window.harness.run_steps(2);
+    drag(&mut window, "b", to);
+    let at = tile(&window, "Out");
+    move_to(&mut window, at);
+    // Its tile stays where it is until the button is let go.
+    let mine = desk.path("Mine");
+    window.until("the name", |_| mine.is_dir());
+    window.press(Key::X);
+    assert_plate(&window, "Move 1 photo");
+    drop_photos(&mut window, at);
+    let moved = desk.path("Out/b.jpg");
+    window.until("the move", |app| moved.exists() && !app.is_naming_folder());
+    until_done(&mut window);
+    assert_eq!(names(&desk.path("Out")), ["b.jpg"]);
+    for name in ["c", "d", "e", "f"] {
+        assert_eq!(window.rating(name), None);
+    }
 }

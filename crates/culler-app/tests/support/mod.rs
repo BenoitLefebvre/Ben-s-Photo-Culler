@@ -108,14 +108,22 @@ impl Gate {
 
     /// Only photos in full size wait at this gate.
     pub fn for_full_size() -> Self {
+        Self::for_requests(1)
+    }
+
+    /// Only the sharpness waits.
+    pub fn for_sharpness() -> Self {
+        Self::for_requests(4)
+    }
+
+    fn for_requests(what: u8) -> Self {
         let folder = tempfile::tempdir().unwrap();
-        // A request is its length (u32), its number (u64) and then a 1 if the
-        // full size is wanted.
+        // A request is its length (u32), its number (u64) and then what is wanted.
         let script = format!(
             "#!/bin/sh\n\
              perl -e '$| = 1; while (read(STDIN, $size, 4) == 4) {{\n\
              read STDIN, $_, unpack(\"V\", $size);\n\
-             while (ord(substr $_, 8) == 1 && ! -e \"{0}/open\") {{\n\
+             while (ord(substr $_, 8) == {what} && ! -e \"{0}/open\") {{\n\
              exit unless -d \"{0}\"; select undef, undef, undef, 0.02 }}\n\
              print $size, $_ }}' | '{DECODER}'\n",
             folder.path().display()

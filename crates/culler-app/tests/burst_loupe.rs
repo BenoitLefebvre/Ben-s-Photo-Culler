@@ -6,7 +6,7 @@ mod support;
 mod window;
 
 use culler_app::app::{CullerApp, Mode};
-use culler_core::{Filter, Section, SortKey, Value};
+use culler_core::{Filter, Section, Sharpness, SortKey, Value};
 use eframe::egui::accesskit::Role;
 use eframe::egui::{Event, Key, Modifiers, OutputCommand, PointerButton, Rect, pos2, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -327,6 +327,42 @@ fn n_goes_to_a_hidden_photo_and_opens_nothing() {
         assert!(opened.is_none());
         window.press(Key::Escape);
         assert_eq!(window.shown(), ["a", "b", "e", "f"]);
+    }
+}
+
+#[test]
+fn only_blurred_photos_come_with_that_filter_also_within_a_burst() {
+    const SHARP: f32 = 0.3;
+    const BLUR: f32 = 3.0;
+    let fixture = Fixture::new();
+    for (name, millis, blur) in [
+        ("a", 0, SHARP),
+        ("b", 5_000, BLUR),
+        ("c", 5_200, SHARP),
+        ("d", 5_400, BLUR),
+        ("e", 9_000, BLUR),
+        ("f", 12_000, SHARP),
+        ("g", 12_300, BLUR),
+    ] {
+        fixture.write(&format!("{name}.jpg"), sharp::taken(millis, blur));
+    }
+    for key in BOTH {
+        let mut window = loaded(&fixture, 7);
+        window.filter_by(&[(Section::Sharpness, Value::Sharpness(Sharpness::Blurred))]);
+        window.until("the answers", |app| {
+            let mut photos = app.library.photos().iter();
+            photos.all(|photo| app.library.sharpness(photo.id).is_some())
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        window.harness.run_ok();
+        assert_eq!(window.shown(), ["b", "e", "g"]);
+        select(&mut window, "b");
+        window.press(key);
+        assert_eq!(seen(&mut window), "b 1 of 2");
+        let forth = walk(&mut window, Key::ArrowRight, 3);
+        assert_eq!(forth, ["d 2 of 2", "e", "g"]);
+        let back = walk(&mut window, Key::ArrowLeft, 3);
+        assert_eq!(back, ["e", "d 2 of 2", "b 1 of 2"]);
     }
 }
 

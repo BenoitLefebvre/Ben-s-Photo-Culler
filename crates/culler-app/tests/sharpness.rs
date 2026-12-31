@@ -4,6 +4,8 @@ mod support;
 #[path = "support/window.rs"]
 mod window;
 
+use culler_app::files::{How, Order, TrashCan};
+use culler_core::files::OnClash;
 use culler_core::{Section, Sharpness as Shown, Value, scan};
 use culler_image::Sharpness::{self, Blurred, NotSure, Sharp};
 use eframe::egui::{Key, accesskit::Role};
@@ -139,6 +141,104 @@ fn a_photo_renamed_by_the_app_keeps_its_answer() {
     assert_eq!(app.library.sharpness(id), Some(Blurred));
     wait(&mut app, 500);
     assert_eq!(recorder.requests("/b.jpg"), 0, "it was not read again");
+}
+
+/// Does this, as the window would have it done.
+#[track_caller]
+fn work(app: &mut App, ids: &[PhotoId], order: Order) {
+    (app.library.prepare_files(ids, order, OnClash::Skip)).unwrap();
+    let prepared = app.until("the plan", Library::take_prepared);
+    assert_eq!(prepared.problem, None);
+    app.library.run_files(prepared.plan);
+    let outcome = app.until("the end", Library::take_outcome);
+    assert_eq!(outcome.failed, []);
+}
+
+#[track_caller]
+fn undo(app: &mut App) {
+    app.library.undo();
+    app.until("the undo", |library| {
+        (!library.is_working_on_files()).then_some(())
+    });
+}
+
+#[test]
+fn file_work_of_the_app_leaves_each_photo_its_own_answer() {
+    let fixture = Fixture::new();
+    for (name, blur) in [("a", SHARP), ("b", BLUR), ("c", BLUR), ("d", SHARP)] {
+        fixture.write(&format!("{name}.jpg"), discs(blur));
+    }
+    let others = tempfile::tempdir().unwrap();
+    let trash = others.path().join("trash");
+    fs::create_dir(&trash).unwrap();
+    let recorder = Recorder::new();
+    let mut config = fixture.config();
+    config.decoder = recorder.decoder();
+    config.journal = Some(fixture.config.path().join("file-work.jsonl"));
+    config.trash = TrashCan::new(move |file| {
+        let place = trash.join(file.file_name().unwrap());
+        fs::rename(file, &place).unwrap();
+        Ok(place)
+    });
+    let mut app = fixture.open_with(config);
+    app.loaded(4);
+    app.library.measure_sharpness(true);
+    let expect = |app: &mut App, expected: &[(&str, Sharpness)]| {
+        let expected = expected.iter();
+        let expected: Vec<_> = expected.map(|it| (format!("{}.jpg", it.0), it.1)).collect();
+        let mut found = Vec::new();
+        app.until("the answers", |library| {
+            let photos = library.photos().iter();
+            let all = photos.map(|photo| {
+                let name = photo.primary.file_name()?.to_string_lossy().into_owned();
+                Some((name, library.sharpness(photo.id)?))
+            });
+            found = all.collect::<Option<Vec<_>>>()?;
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            (found.len() == expected.len()).then_some(())
+        });
+        assert_eq!(found, expected);
+    };
+    let all = [("a", Sharp), ("b", Blurred), ("c", Blurred), ("d", Sharp)];
+    expect(&mut app, &all);
+    let id = |app: &App, name: &str| {
+        let photos = app.library.photos();
+        let photo = photos.iter().find(|photo| photo.primary.ends_with(name));
+        photo.unwrap().id
+    };
+
+    // Two swap their names.
+    let asked = recorder.requests(".jpg");
+    let (a, b) = (id(&app, "a.jpg"), id(&app, "b.jpg"));
+    let names = [(a, "b".to_owned()), (b, "a".to_owned())];
+    work(&mut app, &[a, b], Order::Rename(names.to_vec()));
+    let swapped = [("a", Blurred), ("b", Sharp), all[2], all[3]];
+    expect(&mut app, &swapped);
+    assert_eq!(app.library.sharpness(a), Some(Sharp));
+    undo(&mut app);
+    expect(&mut app, &all);
+    wait(&mut app, 300);
+    assert_eq!(recorder.requests(".jpg"), asked, "nothing was read again");
+
+    // One goes to another folder and comes back, then another to the Trash.
+    let c = id(&app, "c.jpg");
+    let (to, how) = (others.path().to_owned(), How::Move);
+    work(&mut app, &[c], Order::Transfer { to, how });
+    expect(&mut app, &[all[0], all[1], all[3]]);
+    assert_eq!(app.library.sharpness(c), None);
+    // What has its name now is another photo.
+    fixture.write("c.jpg", discs(SHARP));
+    expect(&mut app, &[all[0], all[1], ("c", Sharp), all[3]]);
+    fs::remove_file(fixture.path("c.jpg")).unwrap();
+    app.listed(3);
+    undo(&mut app);
+    expect(&mut app, &all);
+    let d = id(&app, "d.jpg");
+    work(&mut app, &[d], Order::Trash);
+    expect(&mut app, &all[..3]);
+    assert_eq!(app.library.sharpness(d), None);
+    undo(&mut app);
+    expect(&mut app, &all);
 }
 
 #[test]

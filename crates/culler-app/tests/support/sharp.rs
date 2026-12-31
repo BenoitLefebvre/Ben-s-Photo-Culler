@@ -14,6 +14,13 @@ pub fn discs(blur: f32) -> Vec<u8> {
     jpeg(&picture(blur), Some(exif))
 }
 
+/// The same, taken so many milliseconds after the start of the minute.
+pub fn taken(millis: u32, blur: f32) -> Vec<u8> {
+    let size = (SIZE.0 as i16, SIZE.1 as i16);
+    let exif = exif::Exif::at(millis).focus(size, [size.0 / 9, size.1 / 9, 0, 0]);
+    jpeg(&picture(blur), Some(exif.bytes()))
+}
+
 /// The same with another blur around the focus point, which is at `place` of the
 /// picture as stored, and turned as `orientation` says.
 pub fn turned(orientation: u8, place: (f32, f32), at_focus: f32, elsewhere: f32) -> Vec<u8> {
