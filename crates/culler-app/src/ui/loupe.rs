@@ -385,6 +385,9 @@ fn mark(ui: &Ui, app: &mut CullerApp, rect: Rect, is_waiting: bool, shortcoming:
 
 /// The next and the previous photo.
 fn neighbours(app: &CullerApp, id: PhotoId) -> Vec<PhotoId> {
+    if app.is_comparing() {
+        return app.compared_beside(id);
+    }
     let shown = app.selection.visible();
     let Some(at) = shown.iter().position(|&other| other == id) else {
         return Vec::new();

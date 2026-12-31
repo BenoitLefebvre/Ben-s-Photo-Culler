@@ -138,6 +138,54 @@ fn parts(length: f32, weights: &[f32]) -> impl Iterator<Item = (f32, f32)> {
     })
 }
 
+/// How wide the parts of the line below a photo are, each with the space beside it.
+/// The zoom and the rating can be short.
+pub struct Widths {
+    pub name: f32,
+    pub zoom: [f32; 2],
+    pub rating: [f32; 2],
+    pub label: f32,
+}
+
+/// What there is room for in that line.
+#[derive(Debug, PartialEq)]
+pub struct Line {
+    /// How much there is for the name.
+    pub name: f32,
+    pub has_zoom: bool,
+    pub is_zoom_short: bool,
+    pub is_rating_short: bool,
+}
+
+/// Below this, the end of a name cannot be told from that of another.
+const LEAST_NAME: f32 = 90.0;
+
+/// Shortens the zoom, then the rating, until there is room for the whole name. If
+/// that is not enough, the name is shortened, and at last the zoom left out.
+pub fn fit_line(width: f32, widths: &Widths) -> Line {
+    let line = |has_zoom: bool, zoom: usize, rating: usize| {
+        let zoom_width = if has_zoom { widths.zoom[zoom] } else { 0.0 };
+        let name = width - widths.label - widths.rating[rating] - zoom_width;
+        Line {
+            name: name.max(0.0),
+            has_zoom,
+            is_zoom_short: zoom == 1,
+            is_rating_short: rating == 1,
+        }
+    };
+    let mut lines = [(0, 0), (1, 0), (1, 1)].map(|(zoom, rating)| line(true, zoom, rating));
+    let shortest = lines.len() - 1;
+    if let Some(whole) = lines.iter().position(|line| line.name >= widths.name) {
+        lines.swap(0, whole);
+    } else if lines[shortest].name >= LEAST_NAME.min(widths.name) {
+        lines.swap(0, shortest);
+    } else {
+        return line(false, 1, 1);
+    }
+    let [first, ..] = lines;
+    first
+}
+
 /// The zoom of all photos together. They may have different sizes, so it is
 /// relative to each of them.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -298,6 +346,35 @@ mod tests {
             }
         }
         assert!(arrange(area(100.0, 100.0), &[]).is_empty());
+    }
+
+    #[test]
+    fn a_long_name_goes_before_the_zoom_and_the_stars_but_no_part_overlaps() {
+        let widths = |name| Widths {
+            name,
+            zoom: [58.0, 40.0],
+            rating: [56.0, 28.0],
+            label: 26.0,
+        };
+        let shown = |line: Line| (line.has_zoom, line.is_zoom_short, line.is_rating_short);
+        for (width, name, expected) in [
+            (300.0, 100.0, (true, false, false)),
+            (230.0, 100.0, (true, true, false)),
+            (200.0, 100.0, (true, true, true)),
+            // There is no room for all of it in any way.
+            (190.0, 250.0, (true, true, true)),
+            (170.0, 250.0, (false, true, true)),
+            (170.0, 60.0, (true, true, true)),
+        ] {
+            let line = fit_line(width, &widths(name));
+            let zoom = [58.0, 40.0][usize::from(line.is_zoom_short)];
+            let rating = [56.0, 28.0][usize::from(line.is_rating_short)];
+            let others = 26.0 + rating + if line.has_zoom { zoom } else { 0.0 };
+            assert_eq!(line.name + others, width);
+            assert!(line.name >= LEAST_NAME.min(name), "{line:?}");
+            assert_eq!(shown(line), expected, "{width} {name}");
+        }
+        assert_eq!(fit_line(20.0, &widths(100.0)).name, 0.0);
     }
 
     /// Photos of other sizes and orientations in places of other shapes.

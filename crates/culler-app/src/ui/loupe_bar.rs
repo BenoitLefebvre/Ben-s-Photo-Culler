@@ -2,8 +2,8 @@
 
 use culler_develop::{Badge, badge};
 use eframe::egui::{
-    Align, Area, ComboBox, Frame, Id, Layout, Margin, Order, Popup, Rect, RichText, Role, Sense,
-    Stroke, Ui, WidgetInfo, vec2,
+    Align, Area, ComboBox, Frame, Id, Label, Layout, Margin, Order, Popup, Rect, RichText, Role,
+    Sense, Stroke, Ui, WidgetInfo, vec2,
 };
 
 use super::{marks, rating};
@@ -161,7 +161,8 @@ fn look(ui: &mut Ui, app: &mut CullerApp) {
         _ if app.look == Look::Original => "Edits not shown",
         badge => badge_text(badge),
     };
-    ui.label(RichText::new(text).color(theme::WEAK_TEXT));
+    // In one piece, also at the end of a row.
+    ui.add(Label::new(RichText::new(text).color(theme::WEAK_TEXT)).extend());
 }
 
 fn inspection(ui: &mut Ui, app: &mut CullerApp) {
@@ -216,7 +217,7 @@ fn full_screen(ui: &mut Ui, app: &mut CullerApp) {
     if button.clicked() {
         app.run(Command::ToggleFullScreen);
     }
-    if app.mode == Mode::Compare {
+    if app.is_comparing() {
         // That is about the loupe.
         return;
     }

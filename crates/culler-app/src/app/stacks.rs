@@ -384,7 +384,7 @@ impl CullerApp {
     }
 
     pub(super) fn toggle_focused_stack(&mut self) {
-        if self.mode == Mode::Compare {
+        if self.is_comparing() {
             // Closing it would take away most of what is compared.
             let text = "Return to the grid to open or close a stack.";
             return self.say(Said::Text(text.into()));

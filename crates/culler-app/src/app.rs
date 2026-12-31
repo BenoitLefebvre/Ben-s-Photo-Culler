@@ -425,7 +425,7 @@ impl CullerApp {
         match self.mode {
             Mode::Grid => self.move_in_grid(dx, dy, extend),
             // Here up and down are the previous and next photo too.
-            Mode::Loupe if !self.is_compared_alone() => {
+            Mode::Loupe if !self.is_comparing() => {
                 self.change_selection(|selection| selection.move_by(dx + dy, 0, 1, false));
             }
             Mode::Loupe | Mode::Compare => self.move_in_compare(dx + dy),
@@ -680,9 +680,7 @@ impl CullerApp {
     fn rate(&mut self, targets: &[PhotoId], rating: Rating) -> bool {
         // Before anything can move, and held so that it is still there after.
         let next = match targets {
-            [single] if self.settings.auto_advance && self.mode != Mode::Compare => {
-                self.after(*single)
-            }
+            [single] if self.settings.auto_advance && !self.is_comparing() => self.after(*single),
             _ => None,
         };
         self.hold(next.as_slice());
@@ -889,12 +887,13 @@ impl eframe::App for CullerApp {
                 if is_replaced && !is_search {
                     continue;
                 }
-                let before = (self.mode, self.selection.focused());
+                let of = |app: &Self| (app.is_comparing(), app.mode, app.selection.focused());
+                let before = of(self);
                 self.run(command);
-                let after = (self.mode, self.selection.focused());
+                let after = of(self);
                 // Which photos the keys are for changes with the compare view, and
                 // in it with the focus.
-                is_unseen |= before != after && [before.0, after.0].contains(&Mode::Compare);
+                is_unseen |= before != after && (before.0 || after.0);
                 if is_search {
                     // The keys after it are for the field.
                     break;
@@ -913,7 +912,8 @@ impl eframe::App for CullerApp {
         ui::show(ui, self);
         self.inspection.end_frame();
         self.textures.end_frame();
-        self.seen_focus = self.focused_cell();
+        // One that got the focus meanwhile may not be among the photos drawn.
+        self.seen_focus = self.focused_cell().filter(|_| self.is_focus_compared());
         self.was_typing = ui.ctx().text_edit_focused();
         if let Some(text) = self.copied.take() {
             ui.ctx().copy_text(text);

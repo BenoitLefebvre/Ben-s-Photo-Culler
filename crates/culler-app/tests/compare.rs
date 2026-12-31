@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use culler_app::app::Mode;
 use culler_app::library::{Look, Size};
 use culler_app::zoom::{DefaultZoom, View};
-use culler_core::{PhotoId, Sort};
+use culler_core::{PhotoId, Section, Sort, Value};
 use culler_xmp::Label;
 use eframe::egui::accesskit::Toggled;
 use eframe::egui::{
@@ -362,14 +362,19 @@ fn the_second_half_of_a_double_click_on_the_entry_does_nothing() {
     assert_eq!(marked(&window), ["b"]);
 }
 
-#[test]
-fn a_closed_stack_counts_as_its_top_photo_and_an_open_one_as_what_is_selected() {
+fn burst() -> Fixture {
     let fixture = Fixture::new();
     for (name, millis) in [("a", 0), ("b", 200), ("c", 400), ("d", 600), ("e", 20_000)] {
         let exif = support::exif::Exif::at(millis).model("Camera 7");
         let image = RgbImage::from_pixel(60, 40, Rgb(RED));
         fixture.write(&format!("{name}.jpg"), jpeg(&image, Some(exif.bytes())));
     }
+    fixture
+}
+
+#[test]
+fn a_closed_stack_counts_as_its_top_photo_and_an_open_one_as_what_is_selected() {
+    let fixture = burst();
     let mut config = fixture.window_config();
     config.settings.stacks = true;
     let mut window = fixture.window_with(config);
@@ -398,26 +403,27 @@ fn a_closed_stack_counts_as_its_top_photo_and_an_open_one_as_what_is_selected() 
 
 const STARS: fn(u8) -> Rating = Rating::Stars;
 
+fn delete(fixture: &Fixture, window: &mut Window, name: &str, left: usize) {
+    fs::remove_file(fixture.path(&format!("{name}.jpg"))).unwrap();
+    window.app().library.refocused();
+    window.until("the deletion", |app| app.library.photos().len() == left);
+    window.harness.run_steps(3);
+}
+
 #[test]
 fn a_deleted_photo_closes_its_place_and_the_last_one_is_in_the_loupe() {
     let fixture = five();
     let mut window = comparing(&fixture, 5, &["a", "b", "c", "d"]);
     let before = place(&window, "b");
-    let remove = |window: &mut Window, name: &str, left: usize| {
-        fs::remove_file(fixture.path(&format!("{name}.jpg"))).unwrap();
-        window.app().library.refocused();
-        window.until("the deletion", |app| app.library.photos().len() == left);
-        window.harness.run_steps(3);
-    };
-    remove(&mut window, "a", 4);
+    delete(&fixture, &mut window, "a", 4);
     assert_eq!(compared(&mut window), ["b", "c", "d"]);
     assert_ne!(place(&window, "b"), before);
     assert_eq!(marked(&window), ["d"]);
     // The focus goes to one of the others, not to another photo of the grid.
-    remove(&mut window, "d", 3);
+    delete(&fixture, &mut window, "d", 3);
     assert_eq!(compared(&mut window), ["b", "c"]);
     assert_eq!(marked(&window), ["c"]);
-    remove(&mut window, "b", 2);
+    delete(&fixture, &mut window, "b", 2);
     assert_eq!(window.app().mode, Mode::Loupe);
     assert_eq!(focused(&mut window), "c");
     window.press(Key::Num2);
@@ -723,6 +729,196 @@ fn f_shows_the_focused_photo_alone_and_comes_back() {
     assert_ne!(window.app().selection.ids().len(), 3);
     window.press(Key::Escape);
     assert_eq!(window.app().mode, Mode::Grid);
+}
+
+/// A burst of four, and one photo much later. `b`, `c` and `d` are compared.
+fn comparing_a_burst(auto_advance: bool) -> (Fixture, Window) {
+    let fixture = burst();
+    let mut config = fixture.window_config();
+    config.settings.stacks = true;
+    config.settings.auto_advance = auto_advance;
+    let mut window = fixture.window_with(config);
+    window.until("the stack", |app| {
+        app.library.progress() == (5, 5) && app.selection.visible().len() == 2
+    });
+    window.press(Key::ArrowRight);
+    window.press(Key::G);
+    select(&mut window, &["b", "c", "d"]);
+    window.press(Key::C);
+    settled(&mut window);
+    window.press(Key::ArrowLeft);
+    (fixture, window)
+}
+
+#[test]
+fn full_screen_from_there_neither_advances_nor_closes_the_stack() {
+    let (_fixture, mut window) = comparing_a_burst(true);
+    for key in [Key::Num4, Key::X, Key::Num6, Key::G] {
+        window.press(Key::F);
+        window.press(key);
+        assert_eq!(focused(&mut window), "c", "{key:?}");
+        assert_eq!(window.selected(), ["b", "c", "d"], "{key:?}");
+        assert_eq!(window.shown(), ["a", "b", "c", "d", "e"], "{key:?}");
+        window.press(Key::F);
+        assert_eq!(window.app().mode, Mode::Compare, "{key:?}");
+        assert_eq!(compared(&mut window), ["b", "c", "d"], "{key:?}");
+        assert_eq!(marked(&window), ["c"]);
+    }
+    assert_eq!(rated(&mut window), [("c".into(), Rating::Rejected)]);
+    window.press(Key::F);
+    window.press_with(Modifiers::SHIFT, Key::X);
+    // As beside the others, no key counts for a photo not seen yet.
+    at_once(&mut window, &[Key::ArrowLeft, Key::Num5]);
+    window.harness.run_steps(3);
+    assert_eq!(focused(&mut window), "b");
+    assert_eq!(rated(&mut window).len(), 1);
+    window.press(Key::Escape);
+    window.press(Key::C);
+    assert_eq!(window.app().mode, Mode::Grid);
+    assert_eq!(window.selected(), ["b", "c", "d"]);
+}
+
+#[test]
+fn a_photo_deleted_while_another_is_alone_on_the_screen_is_passed_over() {
+    let fixture = five();
+    let mut window = comparing(&fixture, 5, &["b", "c", "d"]);
+    window.press(Key::ArrowLeft);
+    window.press(Key::ArrowLeft);
+    window.press(Key::F);
+    delete(&fixture, &mut window, "c", 4);
+    window.press(Key::ArrowRight);
+    assert_eq!(focused(&mut window), "d");
+    delete(&fixture, &mut window, "d", 3);
+    assert_eq!(focused(&mut window), "b");
+    window.press(Key::Escape);
+    assert_eq!(window.app().mode, Mode::Loupe);
+    assert_eq!(window.selected(), ["b"]);
+}
+
+#[test]
+fn all_stacks_stay_as_they_are_while_photos_are_compared() {
+    let (_fixture, mut window) = comparing_a_burst(false);
+    let button = window.harness.get_by_label("Close all stacks");
+    assert!(button.accesskit_node().is_disabled());
+    button.click();
+    window.harness.run_steps(4);
+    assert_eq!(compared(&mut window), ["b", "c", "d"]);
+    window.press(Key::C);
+    window.click("Close all stacks");
+    assert_eq!(window.shown().len(), 2);
+}
+
+#[test]
+fn scrolling_that_goes_on_from_the_grid_does_not_zoom() {
+    let fixture = mixed();
+    let mut window = comparing(&fixture, 4, &["a", "b"]);
+    let at = view(&mut window, "a").rect().center();
+    window.press(Key::C);
+    window.harness.hover_at(at);
+    window.harness.run_steps(8);
+    let glide = |window: &mut Window, phase, source| {
+        window.harness.event(Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, 40.0),
+            phase,
+            source,
+            modifiers: NONE,
+        });
+        let now = window.harness.ctx.input(|input| input.time) + 0.02;
+        window.harness.input_mut().time = Some(now);
+        window.harness.step();
+        window.harness.input_mut().time = None;
+    };
+    let fingers = MouseWheelSource::Trackpad;
+    glide(&mut window, TouchPhase::Start, fingers);
+    window.harness.event(Event::Key {
+        key: Key::C,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: NONE,
+    });
+    for _ in 0..30 {
+        glide(&mut window, TouchPhase::Move, fingers);
+    }
+    assert_eq!(window.app().mode, Mode::Compare);
+    assert!(views(&mut window).iter().all(View::is_fit));
+    // A new movement counts.
+    glide(&mut window, TouchPhase::Start, fingers);
+    for _ in 0..20 {
+        glide(&mut window, TouchPhase::Move, fingers);
+    }
+    assert!(!views(&mut window).iter().all(View::is_fit));
+}
+
+#[test]
+fn a_zoom_asked_for_while_loading_is_not_for_the_next_photo() {
+    let fixture = five();
+    fixture.write("b.jpg", b"no photo");
+    let mut window = fixture.loaded_window(5);
+    window.app().settings.default_zoom = DefaultZoom::Quadruple;
+    select(&mut window, &["a", "b"]);
+    window.press(Key::C);
+    window.press(Key::Z);
+    window.press(Key::ArrowLeft);
+    window.harness.run_steps(4);
+    assert!(view(&mut window, "a").is_fit());
+    window.press(Key::Z);
+    assert!(!view(&mut window, "a").is_fit());
+}
+
+#[test]
+fn a_key_is_never_for_a_photo_that_was_not_beside_the_others() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    select(&mut window, &["a", "b", "e"]);
+    window.press(Key::Num4);
+    window.filter_by(&[(Section::Ratings, Value::Stars(4))]);
+    select(&mut window, &["a", "b"]);
+    window.press(Key::C);
+    // They stay in sight although they do not pass any more.
+    for _ in 0..2 {
+        window.press(Key::Num1);
+        window.press(Key::ArrowLeft);
+    }
+    assert_eq!(compared(&mut window), ["a", "b"]);
+    window.harness.run_steps(10);
+    let order = "Ascending order. Click for descending.";
+    let at = window.harness.get_by_label(order).rect().center();
+    window.harness.hover_at(at);
+    window.harness.step();
+    button(&window, at, true);
+    window.harness.step();
+    button(&window, at, false);
+    window.harness.step();
+    assert_eq!(focused(&mut window), "e");
+    at_once(&mut window, &[Key::Num5]);
+    window.harness.run_steps(3);
+    assert_eq!(window.app().mode, Mode::Grid);
+    assert_eq!(window.rating("e"), Some(STARS(4)));
+}
+
+#[test]
+fn a_name_without_room_is_whole_under_the_pointer() {
+    let name = "20260101_120000-0500_AB1C0452.jpg";
+    let fixture = Fixture::new();
+    for name in ["1.jpg", "2.jpg", "3.jpg", name] {
+        fixture.photo(name, RED);
+    }
+    let mut window = Window::new(fixture.window_config(), vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| app.library.progress() == (4, 4));
+    select(&mut window, &["1", "2", "3", "2026"]);
+    window.press(Key::C);
+    settled(&mut window);
+    let count = |window: &Window| window.harness.query_all_by_label(name).count();
+    let before = count(&window);
+    let line = format!("{name}: ");
+    let line = window.harness.get_by_label_contains(&line);
+    let at = line.rect().left_center() + vec2(20.0, 0.0);
+    window.harness.hover_at(at);
+    window.harness.run_steps(10);
+    assert_eq!(count(&window), before + 1);
 }
 
 // What is drawn

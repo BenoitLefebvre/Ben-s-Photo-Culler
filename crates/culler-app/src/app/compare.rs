@@ -42,7 +42,7 @@ impl CullerApp {
     }
 
     pub(super) fn toggle_compare(&mut self) {
-        if self.mode == Mode::Compare || self.is_compared_alone() {
+        if self.is_comparing() {
             self.step_back();
         } else {
             self.open_compare(&self.selection.ids());
@@ -78,8 +78,21 @@ impl CullerApp {
         self.mode = Mode::Compare;
     }
 
+    /// Whether photos are compared, also while the focused one of them is alone on
+    /// the screen. What is special for them holds there too.
+    pub(crate) fn is_comparing(&self) -> bool {
+        self.mode == Mode::Compare || self.is_compared_alone()
+    }
+
+    /// Whether what has the focus is one of the compared photos, or none are.
+    pub(super) fn is_focus_compared(&self) -> bool {
+        let focused = self.selection.focused();
+        let mut panes = self.compare.panes.iter();
+        !self.is_comparing() || panes.any(|pane| Some(pane.id) == focused)
+    }
+
     /// Whether the focused one of the compared photos is alone on the screen.
-    pub(super) fn is_compared_alone(&self) -> bool {
+    fn is_compared_alone(&self) -> bool {
         self.loupe.full_screen == Some(Mode::Compare)
     }
 
@@ -119,26 +132,30 @@ impl CullerApp {
         }
     }
 
+    /// The next and the previous of the compared photos.
+    pub(crate) fn compared_beside(&self, id: PhotoId) -> Vec<PhotoId> {
+        let ids: Vec<_> = self.compare.panes.iter().map(|pane| pane.id).collect();
+        let at = ids.iter().position(|&other| other == id);
+        let beside = |at: usize| [at.checked_add(1), at.checked_sub(1)];
+        let places = at.into_iter().flat_map(beside).flatten();
+        places.filter_map(|at| ids.get(at).copied()).collect()
+    }
+
     /// Closes the places of photos that are gone. To be called in each frame before
     /// drawing.
     pub(super) fn update_compare(&mut self) {
-        if self.mode == Mode::Compare {
+        if self.is_comparing() {
             let mut panes = std::mem::take(&mut self.compare.panes);
             panes.retain(|pane| self.selection.contains(pane.id) && self.photo(pane.id).is_some());
             self.compare.panes = panes;
             match self.compare.panes.len() {
-                0 => self.step_back(),
-                1 => self.mode = Mode::Loupe,
+                0 => self.leave_compare(),
+                1 if self.mode == Mode::Compare => self.mode = Mode::Loupe,
                 _ => {}
             }
             // The keys must never be for a photo that is not here.
-            let focused = self.selection.focused();
             if let Some(first) = self.compare.panes.first().map(|pane| pane.id)
-                && self
-                    .compare
-                    .panes
-                    .iter()
-                    .all(|pane| Some(pane.id) != focused)
+                && !self.is_focus_compared()
             {
                 self.focus_compared(first);
             }

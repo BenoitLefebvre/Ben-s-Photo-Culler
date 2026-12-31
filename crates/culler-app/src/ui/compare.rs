@@ -10,7 +10,7 @@ use eframe::egui::{
 use super::loupe::{self, Images};
 use super::{inspect, loupe_bar, marks, status};
 use crate::app::{Around, CullerApp, Pane};
-use crate::compare::{COUNTS, FRAME, arrange, image_area};
+use crate::compare::{COUNTS, FRAME, Widths, arrange, fit_line, image_area};
 use crate::library::Size;
 use crate::theme;
 use crate::zoom::View;
@@ -92,11 +92,20 @@ fn show_panes(ui: &mut Ui, app: &mut CullerApp, area: Rect, panes: &mut [Pane]) 
     }
     let focused = app.selection.focused();
     if app.loupe.photo != focused {
-        if app.loupe.photo.is_none() {
-            app.loupe.since = ui.input(|input| input.time);
+        match focused {
+            // As the loupe does for a photo: scrolling that began in the grid is
+            // not for these.
+            Some(id) if app.loupe.photo.is_none() => {
+                let now = ui.input(|input| input.time);
+                app.loupe.change(id, false, now);
+            }
+            _ => {
+                app.loupe.photo = focused;
+                // Both were for the one before.
+                app.loupe.toggle = None;
+                app.loupe.grabbed = None;
+            }
         }
-        app.loupe.photo = focused;
-        app.loupe.grabbed = None;
         // The details were drawn before this.
         ui.ctx().request_repaint();
     }
@@ -273,19 +282,46 @@ fn frame(ui: &Ui, app: &CullerApp, pane: &Pane, shown: &Shown, is_focused: bool)
 
     let row = line.shrink2(vec2(FRAME + 6.0, 0.0));
     let middle = row.center().y - FRAME / 2.0;
+    let font = theme::small();
+    let width = |text: &str| {
+        let text = painter.layout_no_wrap(text.to_owned(), font.clone(), theme::TEXT);
+        text.size().x
+    };
     let zoom = pane
         .view
         .as_ref()
-        .map_or(String::new(), loupe_bar::zoom_text);
-    let place = painter.text(
-        pos2(row.right(), middle),
-        Align2::RIGHT_CENTER,
-        &zoom,
-        theme::small(),
-        theme::TEXT,
-    );
-    let mut right = place.left() - 8.0;
-    let mut said = vec![zoom];
+        .map_or(String::new(), |view| loupe_bar::zoom_text(view));
+    let percent = pane
+        .view
+        .map_or(String::new(), |view| loupe_bar::percent(view.factor()));
+    let (count, is_rejected) = match photo.xmp.rating {
+        Some(Rating::Stars(stars)) => (stars, false),
+        Some(Rating::Rejected) => (0, true),
+        None => (0, false),
+    };
+    let number = count.to_string();
+    let rating = match (count, is_rejected) {
+        (_, true) => [STAR + 4.0; 2],
+        (0, _) => [0.0; 2],
+        (1, _) => [STAR + 4.0; 2],
+        (stars, _) => [f32::from(stars) * STAR + 4.0, width(&number) + STAR + 5.0],
+    };
+    let widths = Widths {
+        name: width(&name),
+        zoom: [width(&zoom) + 8.0, width(&percent) + 8.0],
+        rating,
+        label: if photo.xmp.label.is_some() { 26.0 } else { 0.0 },
+    };
+    let fitted = fit_line(row.width(), &widths);
+
+    let mut said = vec![zoom.clone()];
+    let mut right = row.right();
+    if fitted.has_zoom {
+        let text = if fitted.is_zoom_short { percent } else { zoom };
+        let at = pos2(right, middle);
+        let place = painter.text(at, Align2::RIGHT_CENTER, text, font.clone(), theme::TEXT);
+        right = place.left() - 8.0;
+    }
     if let Some(label) = &photo.xmp.label {
         let swatch = Rect::from_center_size(pos2(right - 10.0, middle), vec2(20.0, 10.0));
         marks::label(painter, swatch, label);
@@ -295,35 +331,36 @@ fn frame(ui: &Ui, app: &CullerApp, pane: &Pane, shown: &Shown, is_focused: bool)
             label => format!("{} label", theme::label_name(label)),
         });
     }
-    match photo.xmp.rating {
-        Some(Rating::Rejected) => {
-            let stroke = Stroke::new(1.8, theme::TEXT);
-            marks::cross(painter, pos2(right - STAR / 2.0, middle), 5.5, stroke);
-            right -= STAR + 4.0;
-            said.push("rejected".into());
+    if is_rejected {
+        let stroke = Stroke::new(1.8, theme::TEXT);
+        marks::cross(painter, pos2(right - STAR / 2.0, middle), 5.5, stroke);
+        said.push("rejected".into());
+    } else if count > 0 {
+        let drawn = if fitted.is_rating_short { 1 } else { count };
+        for star in 0..drawn {
+            let x = right - (f32::from(star) + 0.5) * STAR;
+            marks::star(painter, pos2(x, middle), 5.5, theme::TEXT);
         }
-        Some(Rating::Stars(stars @ 1..)) => {
-            right -= f32::from(stars) * STAR;
-            for star in 0..stars {
-                let x = right + (f32::from(star) + 0.5) * STAR;
-                marks::star(painter, pos2(x, middle), 5.5, theme::TEXT);
-            }
-            right -= 4.0;
-            said.push(status::plural(stars.into(), "star"));
+        if drawn < count {
+            let at = pos2(right - STAR - 1.0, middle);
+            painter.text(at, Align2::RIGHT_CENTER, number, font.clone(), theme::TEXT);
         }
-        _ => {}
+        said.push(status::plural(count.into(), "star"));
     }
-    let room = (right - row.left()).max(0.0);
-    let shortened = marks::shorten(ui, &name, &theme::small(), room);
+    let shortened = marks::shorten(ui, &name, &font, fitted.name);
+    let is_whole = shortened == name;
     painter.text(
-        pos2(row.left(), middle),
+        row.left_center() - vec2(0.0, FRAME / 2.0),
         Align2::LEFT_CENTER,
         shortened,
-        theme::small(),
+        font,
         theme::TEXT,
     );
     let id = shown.response.id.with("line");
     let said = format!("{name}: {}", said.join(", "));
     let response = ui.interact(line, id, Sense::hover());
     response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &said));
+    if !is_whole {
+        response.on_hover_text(name);
+    }
 }

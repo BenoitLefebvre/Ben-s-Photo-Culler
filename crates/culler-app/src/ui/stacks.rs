@@ -159,7 +159,7 @@ pub fn controls(ui: &mut Ui, app: &mut CullerApp) {
         ui.set_width(250.0);
         if !has_two {
             let all = All::of(app);
-            let button = ui.add_enabled(all.has_any, Button::new(all.name()));
+            let button = ui.add_enabled(all.can_change, Button::new(all.name()));
             if button.clicked() {
                 app.open_all_stacks(all.has_closed);
             }
@@ -172,7 +172,7 @@ pub fn controls(ui: &mut Ui, app: &mut CullerApp) {
         return;
     }
     let all = All::of(app);
-    ui.add_enabled_ui(all.has_any, |ui| {
+    ui.add_enabled_ui(all.can_change, |ui| {
         let is_open = all.has_any && !all.has_closed;
         let button = marks::button(ui, vec2(26.0, 22.0), all.name(), is_open, draw);
         if button.clicked() {
@@ -190,13 +190,17 @@ pub fn controls(ui: &mut Ui, app: &mut CullerApp) {
 struct All {
     has_any: bool,
     has_closed: bool,
+    can_change: bool,
 }
 
 impl All {
     fn of(app: &CullerApp) -> Self {
+        let has_any = app.stacks.stack_count() > 0;
         Self {
-            has_any: app.stacks.stack_count() > 0,
+            has_any,
             has_closed: app.stacks.has_closed(),
+            // Else most of what is compared would be gone.
+            can_change: has_any && !app.is_comparing(),
         }
     }
 
@@ -209,7 +213,9 @@ impl All {
 }
 
 fn why_none(app: &CullerApp) -> &'static str {
-    if !app.settings.stacks {
+    if app.is_comparing() {
+        "Return to the grid to open or close stacks"
+    } else if !app.settings.stacks {
         "Stacks are turned off"
     } else if app.sort.key != culler_core::SortKey::Captured {
         "Stacks need the order by capture time"
