@@ -148,6 +148,11 @@ impl StackState {
         pile.front
     }
 
+    /// The photo of the grid that `id` is, or that stands for it.
+    pub fn shown_for(&self, id: PhotoId) -> PhotoId {
+        self.front(id).unwrap_or(id)
+    }
+
     /// Opens the closed stacks of which several photos are selected. They would show
     /// only one of them, and the others would be deselected. Returns how many.
     pub fn open_selected(&mut self, selection: &Selection) -> usize {
@@ -263,7 +268,7 @@ impl CullerApp {
             self.stacks.put_in_front(id);
         }
         let stacks = &self.stacks;
-        let heir = survivor.map(|id| stacks.front(id).unwrap_or(id));
+        let heir = survivor.map(|id| stacks.shown_for(id));
         self.grid.stand_in(|id| stacks.front(id));
         self.stacks.heir = heir;
         self.stacks.cells()

@@ -882,13 +882,19 @@ impl CullerApp {
         let passes =
             |photo: &Photo| self.passing.contains(&photo.id) && self.search.shows(photo.id);
         let shown = visible(self.library.photos(), passes, self.sort, &self.held);
-        for (part, raw) in self.library.take_heirs() {
-            if shown.contains(&raw) {
+        let mut heirs = self.library.take_heirs();
+        heirs.retain(|(_, raw)| shown.contains(raw));
+        for &(part, raw) in &heirs {
+            if self.selection.contains(part) {
                 self.selection.replace(part, raw);
             }
         }
         self.search.count_hidden(&shown);
         let shown = self.cells_of(shown);
+        // Where the arrows go on from, if nothing is selected.
+        for (part, raw) in heirs {
+            self.selection.replace(part, self.stacks.shown_for(raw));
+        }
         if shown != self.selection.visible() {
             self.selection.set_visible(shown);
             self.focus_heir();
