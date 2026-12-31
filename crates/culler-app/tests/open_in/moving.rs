@@ -301,6 +301,32 @@ fn the_app_can_quit_anyway_with_photos_on_their_way() {
     assert_eq!(window.app().quit, Quit::Now);
 }
 
+/// As when a repair hangs on a drive that does not answer.
+#[test]
+fn the_app_can_quit_anyway_with_only_photos_on_their_way() {
+    let mac = five();
+    let mut window = window(&mac, 5);
+    let _held = window.app().library.freeze(&[mac.fixture.path("a.jpg")]);
+    open_list(&mut window, "a");
+    window.click("Studio");
+    ask_to_close(&mut window);
+    assert!(sent(&window, &ViewportCommand::CancelClose));
+    window.harness.run_steps(2);
+    assert_asks(&window, "Opening photos…");
+    assert!(!has(&window, "Quit anyway"), "it has only begun to wait");
+    match &mut window.app().quit {
+        Quit::Saving { until, .. } => *until = Instant::now(),
+        other => panic!("{other:?}"),
+    }
+    window.harness.run_steps(2);
+    assert_asks(&window, "Opening photos…");
+    window.harness.get_by_label("Do not quit");
+    window.click("Quit anyway");
+    window.harness.run_steps(2);
+    assert_eq!(window.app().quit, Quit::Now);
+    assert_eq!(mac.opened(), []);
+}
+
 // From the menu to the end
 
 /// In the window for new names.

@@ -43,8 +43,8 @@ impl eframe::App for WithText {
 fn no_apps() -> OtherApps {
     OtherApps {
         apps_for: Arc::new(|_| Vec::new()),
-        open: Arc::new(|_, _, _| panic!("nobody asked to open photos")),
-        show: Arc::new(|_| panic!("nobody asked to show photos")),
+        open: Arc::new(|_, _, _, _| panic!("nobody asked to open photos")),
+        show: Arc::new(|_, _| panic!("nobody asked to show photos")),
         choose: Arc::new(|_| panic!("nobody asked for an app")),
         is_gone: Arc::new(is_gone),
     }

@@ -598,7 +598,11 @@ impl Library {
                 left,
                 is_over,
                 can_repair,
+                moved,
             } => {
+                // Before they are released, as what waits for them goes on then.
+                let places = moved.into_iter().map(|(from, to)| (from, Some(to)));
+                self.places.push(places.collect());
                 self.files.repair = Repair::Over;
                 self.files.is_repair_asked = false;
                 self.files.is_repairable = can_repair;

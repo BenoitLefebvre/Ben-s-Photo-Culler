@@ -404,7 +404,7 @@ fn files_left(files: &FileProgress) -> String {
     )
 }
 
-fn quit_buttons(ui: &mut Ui, app: &mut CullerApp) {
+pub(super) fn quit_buttons(ui: &mut Ui, app: &mut CullerApp) {
     if ui.button("Do not quit").clicked() {
         app.quit = Quit::No;
     }

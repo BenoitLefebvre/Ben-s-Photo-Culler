@@ -259,6 +259,7 @@ impl Thread {
         let (folders, photos) = caught(look).unwrap_or_default();
         (self.events)(FileEvent::Repairing { folders, photos });
         let mut taken_back = Vec::new();
+        let is_told = self.held.is_some();
         let work = |taken_back: &mut Vec<Step>| match leftover(&self.journal) {
             None => (Vec::new(), Vec::new(), true),
             Some(Leftover {
@@ -297,6 +298,11 @@ impl Thread {
             left,
             is_over,
             can_repair: !is_over && caught(|| is_readable(&self.journal)).unwrap_or(false),
+            moved: if is_told {
+                Vec::new()
+            } else {
+                ends(&taken_back)
+            },
         });
     }
 
@@ -387,20 +393,26 @@ impl Thread {
 /// The photos that a repair has taken back to where they were before a run, by
 /// where their main files were in between.
 fn returned(photos: &HashMap<PhotoId, Photo>, steps: &[Step]) -> Vec<(PathBuf, Option<Photo>)> {
-    let mut ends: Vec<(&Path, &Path)> = Vec::new();
+    let ends = ends(steps).into_iter();
+    ends.filter_map(|(from, to)| {
+        let photo = photos.values().find(|photo| photo.primary == to)?;
+        Some((from, Some(photo.clone())))
+    })
+    .collect()
+}
+
+/// Where the files that `steps` move were before all of them, and are after.
+fn ends(steps: &[Step]) -> Vec<(PathBuf, PathBuf)> {
+    let mut ends: Vec<(PathBuf, PathBuf)> = Vec::new();
     for step in steps {
         let Some(to) = &step.to else { continue };
         match ends.iter_mut().find(|(_, now)| *now == step.from) {
-            Some((_, now)) => *now = to,
-            None => ends.push((&step.from, to)),
+            Some((_, now)) => now.clone_from(to),
+            None => ends.push((step.from.clone(), to.clone())),
         }
     }
-    let ends = ends.into_iter().filter(|(from, to)| from != to);
-    ends.filter_map(|(from, to)| {
-        let photo = photos.values().find(|photo| photo.primary == to)?;
-        Some((from.to_owned(), Some(photo.clone())))
-    })
-    .collect()
+    ends.retain(|(from, to)| from != to);
+    ends
 }
 
 /// `None` after a panic.

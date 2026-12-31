@@ -160,7 +160,7 @@ pub(super) fn repair_with(path: &Path, tools: &Tools) -> Repaired {
 }
 
 /// The same. `taken_back` gets each move of a photo's file, in order, also if
-/// this panics.
+/// this panics. That includes a move to another drive that ends here.
 pub(super) fn repair_noting(path: &Path, tools: &Tools, taken_back: &mut Vec<Step>) -> Repaired {
     let over = |lines| Repaired {
         lines,
@@ -943,7 +943,10 @@ fn carry_out(
         Repair::InBothPlaces { to_compare } => {
             check_sidecars(begun, false, known)?;
             finish_move(&photo, to_compare, tools)
-                .map_err(|line| format!("{line} {}", whereabouts(started, None, known)))
+                .map_err(|line| format!("{line} {}", whereabouts(started, None, known)))?;
+            let photos = begun.unit.steps.iter();
+            taken_back.extend(photos.filter(|step| step.role == Role::Photo).cloned());
+            Ok(())
         }
     }
 }

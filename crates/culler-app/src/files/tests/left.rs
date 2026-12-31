@@ -1232,3 +1232,21 @@ fn a_copy_of_a_sidecar_that_could_not_be_deleted_is_deleted_the_next_time() {
     assert_eq!(names(&desk.output()), Vec::<String>::new());
     assert_eq!(files(&desk.input())["a.xmp"], "a rating, much longer");
 }
+
+/// The app was cut off before the original was removed.
+#[test]
+fn a_repair_that_ends_a_move_tells_where_the_photo_is() {
+    let desk = Desk::new(&["a"]);
+    crash(&desk, &desk.plan_across(), Moment::BeforeRemove, "in/a.cr3");
+    let (send, events) = std::sync::mpsc::channel();
+    let send = Box::new(move |event| drop(send.send(event)));
+    let worker = FileWorker::with_tools(desk.journal(), send, plain());
+    worker.repair();
+    let told = events.iter().find_map(|event| match event {
+        FileEvent::Repaired { is_over, moved, .. } => Some((is_over, moved)),
+        _ => None,
+    });
+    let place = (desk.input().join("a.cr3"), desk.output().join("a.cr3"));
+    assert!(!place.0.exists() && place.1.exists());
+    assert_eq!(told, Some((true, vec![place])));
+}

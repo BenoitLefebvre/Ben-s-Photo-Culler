@@ -3,7 +3,6 @@
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::thread;
 
 use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
@@ -63,9 +62,15 @@ fn apps_for_one(file: &Path) -> Vec<PathBuf> {
 }
 
 /// Opens all of `files` in `app`, as one request. Returns once macOS was asked.
+/// If `may_ask` says no at the last moment, nothing happens, also to `done`.
 /// `done` gets what went wrong, if anything did, on any thread. Not for the
 /// window's thread, as this reads the disk.
-pub fn open_in(app: &Path, files: &[PathBuf], done: Box<dyn Fn(Option<String>) + Send>) {
+pub fn open_in(
+    app: &Path,
+    files: &[PathBuf],
+    may_ask: &dyn Fn() -> bool,
+    done: Box<dyn Fn(Option<String>) + Send>,
+) {
     // Otherwise, macOS could open some of them, or show a message itself.
     let mut all = std::iter::once(app).chain(files.iter().map(PathBuf::as_path));
     if let Some(problem) = all.find_map(problem_of) {
@@ -82,6 +87,9 @@ pub fn open_in(app: &Path, files: &[PathBuf], done: Box<dyn Fn(Option<String>) +
             return done(Some(text));
         }
     };
+    if !may_ask() {
+        return;
+    }
     let done = RcBlock::new(move |_: *mut NSRunningApplication, error: *mut NSError| {
         // SAFETY: the error is none, or valid until this returns.
         let error = unsafe { error.as_ref() };
@@ -98,20 +106,18 @@ pub fn open_in(app: &Path, files: &[PathBuf], done: Box<dyn Fn(Option<String>) +
     });
 }
 
-/// Shows `files` selected in the Finder. Returns at once. Those that are gone
-/// are left out.
-pub fn show_in_finder(files: &[PathBuf]) {
-    let files = files.to_vec();
-    thread::spawn(move || {
-        let files = files.iter().filter(|file| !is_gone(file));
-        let files: Vec<_> = files.filter_map(NSURL::from_file_path).collect();
-        if !files.is_empty() {
-            let files = NSArray::from_retained_slice(&files);
-            autoreleasepool(|_| {
-                NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&files);
-            });
-        }
-    });
+/// Shows `files` selected in the Finder. Those that are gone are left out. If
+/// `may_ask` says no at the last moment, nothing happens. Not for the window's
+/// thread, as this reads the disk.
+pub fn show_in_finder(files: &[PathBuf], may_ask: &dyn Fn() -> bool) {
+    let files = files.iter().filter(|file| !is_gone(file));
+    let files: Vec<_> = files.filter_map(NSURL::from_file_path).collect();
+    if !files.is_empty() && may_ask() {
+        let files = NSArray::from_retained_slice(&files);
+        autoreleasepool(|_| {
+            NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&files);
+        });
+    }
 }
 
 /// Those of all of `files`, or else the first one that has none.
@@ -209,6 +215,7 @@ mod tests {
         open_in(
             app,
             files,
+            &|| true,
             Box::new(move |problem| sender.send(problem).unwrap()),
         );
         answers.recv_timeout(Duration::from_secs(20)).unwrap()
@@ -224,6 +231,18 @@ mod tests {
         let said = problem(&app, &[photo, folder.path().join("b.png")]);
         assert_eq!(said.unwrap(), "“b.png” is no longer there.");
         assert_eq!(problem(&app, &[]), None);
+    }
+
+    #[test]
+    fn nothing_is_opened_if_it_is_too_late() {
+        let (folder, [photo]) = files(["a.png"]);
+        let app = folder.path().join("There.app");
+        fs::create_dir(&app).unwrap();
+        let (sender, answers) = mpsc::channel();
+        let done = move |problem| sender.send(problem).unwrap();
+        open_in(&app, &[photo], &|| false, Box::new(done));
+        // macOS would have kept it, and would have said that this is no app.
+        assert_eq!(answers.recv(), Err(mpsc::RecvError));
     }
 
     #[test]

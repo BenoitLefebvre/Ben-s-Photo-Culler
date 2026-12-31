@@ -120,6 +120,9 @@ pub enum FileEvent {
         is_over: bool,
         /// If not over, trying again can help.
         can_repair: bool,
+        /// The files of photos that are elsewhere now, before and after, all at
+        /// once. Empty if the `Mover` of the run before has told where they are.
+        moved: Vec<(PathBuf, PathBuf)>,
     },
 }
 

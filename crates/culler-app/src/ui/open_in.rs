@@ -90,10 +90,19 @@ pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {
     modal.show(ui.ctx(), |ui| {
         ui.set_width(380.0);
         ui.heading("Opening photos…");
-        let text = "The app closes when the other app has them.";
+        let is_late = matches!(app.quit, Quit::AskUnsaved { .. });
+        let text = match is_late {
+            false => "The app closes when the other app has them.",
+            true => {
+                "This takes long. Maybe a drive does not answer. If you quit now, these photos are \
+                 not opened."
+            }
+        };
         ui.add(Label::new(RichText::new(text).color(theme::WEAK_TEXT)).wrap());
         ui.add_space(8.0);
-        if ui.button("Do not quit").clicked() {
+        if is_late {
+            ui.horizontal(|ui| status::quit_buttons(ui, app));
+        } else if ui.button("Do not quit").clicked() {
             app.quit = Quit::No;
         }
     });
