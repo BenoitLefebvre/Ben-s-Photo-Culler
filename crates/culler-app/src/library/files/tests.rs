@@ -1000,3 +1000,63 @@ fn large_numbers_are_written_as_everywhere() {
     assert_eq!(photos(1_500), "1,500 photos");
     assert_eq!(photos(1), "1 photo");
 }
+
+#[test]
+fn a_folder_and_photos_can_be_asked_about_at_once() {
+    let mut desk = Desk::new(&["a.nef"]);
+    let ids = desk.listed(1);
+    let rename = Order::Rename(vec![(ids[0], "b".into())]);
+    let new = Order::NewFolder {
+        parent: desk.path("in"),
+    };
+    desk.library
+        .prepare_files(&ids, rename, OnClash::Skip)
+        .unwrap();
+    desk.library.prepare_folder(new).unwrap();
+    let folder = desk.until(Library::take_prepared_folder);
+    let photos = desk.until(Library::take_prepared);
+    desk.library.run_files(folder.plan);
+    desk.until(|library| library.take_outcome());
+    let made = desk.path("in/New folder");
+    let changes = desk.library.take_folder_changes();
+    assert_eq!(changes, [FolderChange::Made(made.clone())]);
+    // The photos asked about are still known.
+    desk.library.run_files(photos.plan);
+    let outcome = desk.until(|library| library.take_outcome());
+    assert_eq!(outcome.done.len(), 1, "{:?}", outcome.failed);
+    assert!(desk.path("in/b.nef").exists() && made.is_dir());
+    assert_eq!(desk.library.photos()[0].id, ids[0]);
+}
+
+#[test]
+fn a_name_that_was_taken_meanwhile_leaves_the_folder_as_it_is() {
+    let hook = |moment, to: &Path| match moment {
+        Moment::BeforeName => fs::create_dir(to),
+        _ => Ok(()),
+    };
+    let mut desk = Desk::with(&[], Box::new(hook));
+    let folder = desk.path("in/New folder");
+    let new = Order::NewFolder {
+        parent: desk.path("in"),
+    };
+    let named = Order::NameFolder {
+        folder: folder.clone(),
+        name: "Web".into(),
+    };
+    for order in [new, named] {
+        desk.library.prepare_folder(order).unwrap();
+        let prepared = desk.until(Library::take_prepared_folder);
+        desk.library.run_files(prepared.plan);
+        desk.until(|library| library.take_outcome());
+    }
+    let line = "“New folder” was not named: the name is taken.";
+    assert_eq!(desk.library.errors(), [line]);
+    let changes = desk.library.take_folder_changes();
+    assert_eq!(changes, [FolderChange::Made(folder.clone())]);
+    // It can still be taken back.
+    desk.library.undo();
+    desk.until(|library| (!library.is_working_on_files()).then_some(()));
+    assert!(!folder.exists() && desk.path("in/Web").is_dir());
+    let changes = desk.library.take_folder_changes();
+    assert_eq!(changes, [FolderChange::Removed(folder)]);
+}

@@ -35,7 +35,7 @@ impl CullerApp {
 
     /// Shows `folder` in the left panel: in the tab in use if it is there, or
     /// else in one that has it.
-    fn follow(&mut self, folder: &Path) {
+    pub(super) fn follow(&mut self, folder: &Path) {
         let current = self.settings.tab;
         let favorites = &self.settings.favorites;
         let has_it = |tab: &Tab| self.tree.root_of(*tab, favorites, folder).is_some();

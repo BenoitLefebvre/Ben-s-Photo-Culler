@@ -5,8 +5,9 @@ use std::path::Path;
 use eframe::egui::{Align2, Id, Rect, Role, Sense, Ui, WidgetInfo};
 
 use super::grid::{self, Action};
-use super::{folders, icon, marks};
+use super::{folders, icon, marks, new_folder};
 use crate::app::CullerApp;
+use crate::app::new_folder::Place;
 use crate::theme;
 
 /// The sides that an icon can have, in physical pixels. Between them, an icon
@@ -28,7 +29,8 @@ pub fn show(
     rect: Rect,
     action: &mut Option<Action>,
 ) {
-    let name = crate::tree::name(folder);
+    let coming = app.new_folder.name_of(folder).map(str::to_owned);
+    let name = coming.unwrap_or_else(|| crate::tree::name(folder));
     let is_focused = app.focused_folder() == Some(folder);
     let is_hovered = ui.rect_contains_pointer(rect);
     // Not reached with Tab, like the photos.
@@ -43,6 +45,9 @@ pub fn show(
         let scale = ui.pixels_per_point();
         let side = side(image.width().min(image.height()) * scale) / scale;
         icon::show(ui, app, folder, image.center(), side, false);
+        if app.new_folder.is_field_at(&Place::Tile, folder) {
+            return new_folder::field(ui, app, name_row, theme::small());
+        }
         let font = theme::small();
         let shown = marks::shorten(ui, &name, &font, name_row.width());
         if is_hovered && shown != name {

@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use culler_core::files::{Done, FilePlan, OnClash, Role, Skipped, Step, Work};
 use culler_core::{Entry, Photo, PhotoId, composed_path};
 
-use super::Library;
+use super::{FolderChange, Library};
 use crate::files::{FileEvent, FileWorker, Order, Outcome, Prepared, STOPPED, follow_steps, name};
 use crate::moved::{Moved, Mover};
 use crate::numbers::{count as count_of, plural};
@@ -71,12 +71,15 @@ pub enum UndoHint {
 
 pub(super) struct FileWork {
     /// `None` if the library was made without a journal, and after `shutdown`.
-    worker: Option<FileWorker>,
+    pub(super) worker: Option<FileWorker>,
     /// Who asked for each plan that is still being made, the oldest first.
-    asked: VecDeque<Asked>,
+    pub(super) asked: VecDeque<Asked>,
     /// What the user asked for last.
     photos: Vec<Photo>,
     prepared: Option<Prepared>,
+    /// The same for `prepare_folder`.
+    pub(super) prepared_folder: Option<Prepared>,
+    pub(super) folder_changes: Vec<FolderChange>,
     job: Option<Job>,
     outcome: Option<Outcome>,
     /// What undo has to be about to take back the last work of the user. `None`
@@ -101,8 +104,10 @@ pub(super) struct FileWork {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Asked {
+pub(super) enum Asked {
     User,
+    /// For a new folder.
+    Folder,
     /// To undo or redo.
     History,
 }
@@ -194,6 +199,8 @@ impl FileWork {
             asked: VecDeque::new(),
             photos: Vec::new(),
             prepared: None,
+            prepared_folder: None,
+            folder_changes: Vec::new(),
             job: None,
             outcome: None,
             last_done: None,
@@ -249,7 +256,7 @@ impl Library {
     }
 
     /// Fails with a sentence for the user if no file work can start now.
-    fn check_files(&self) -> Result<(), String> {
+    pub(super) fn check_files(&self) -> Result<(), String> {
         if self.files.job.is_some() {
             return Err(STILL_MOVING.to_owned());
         }
@@ -278,7 +285,11 @@ impl Library {
             self.notice = Some(reason);
             return;
         }
-        let photos = std::mem::take(&mut self.files.photos);
+        let photos = match plan.work {
+            // Those may be for an order that is still being decided.
+            Work::NewFolder | Work::RemoveFolder => Vec::new(),
+            _ => std::mem::take(&mut self.files.photos),
+        };
         let photos = photos.into_iter().map(|photo| (photo.id, photo)).collect();
         // Naming a folder that was just made belongs to that, as one step.
         let renamed = self.new_folder_of(&plan);
@@ -385,12 +396,15 @@ impl Library {
         };
         Some(UndoHint::Files {
             text: past.label.text(past.count()),
-            is_elsewhere: !past.folders.iter().any(|folder| self.shows(folder)),
+            // No photo moves for a folder, and only an empty one is removed.
+            is_elsewhere: past.work != Work::NewFolder
+                && past.work != Work::RemoveFolder
+                && !past.folders.iter().any(|folder| self.shows(folder)),
         })
     }
 
     /// Whether photos in this folder are in the list.
-    fn shows(&self, folder: &Path) -> bool {
+    pub(super) fn shows(&self, folder: &Path) -> bool {
         let (folder, root) = (path_key(folder), path_key(&self.root));
         folder == root || self.is_recursive && folder.starts_with(root)
     }
@@ -553,6 +567,8 @@ impl Library {
         match event {
             FileEvent::Prepared(prepared) => match self.files.asked.pop_front() {
                 Some(Asked::History) => self.go_back(prepared),
+                Some(Asked::Folder) if self.files.asked.contains(&Asked::Folder) => return false,
+                Some(Asked::Folder) => self.files.prepared_folder = Some(prepared),
                 // Only the last question counts.
                 _ if self.files.asked.contains(&Asked::User) => return false,
                 _ => self.files.prepared = Some(prepared),
@@ -718,6 +734,7 @@ impl Library {
         // What it still holds is released.
         job.waiting = None;
         self.tell_outcome(&job, &outcome);
+        self.note_folders(&outcome);
         let last_done = self.remember(&mut job, &mut outcome);
         if outcome.needs_repair {
             self.repair_files();
@@ -795,7 +812,8 @@ impl Library {
         // The user has just said so.
         let is_told = |failed: &&Skipped| !(outcome.is_stopped && failed.reason == STOPPED);
         let failed = outcome.failed.iter().filter(is_told);
-        let verb = job.verb();
+        let is_named = job.purpose == Purpose::Do && self.files.past.contains_key(&job.number);
+        let verb = if is_named { "named" } else { job.verb() };
         let failed: Vec<&Skipped> = job.skipped.iter().chain(failed).collect();
         self.errors.extend(failures(&failed, verb));
         let done: usize = outcome.done.iter().map(count).sum();

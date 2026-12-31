@@ -16,8 +16,8 @@ use culler_app::tree::{ListVolumes, Root, Tab};
 use culler_app::zoom::DefaultZoom;
 use culler_core::{Aperture, Name, Section, Shutter, SortKey, Value};
 use eframe::egui::{
-    Event, HoveredFile, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase,
-    accesskit::Role, pos2, vec2,
+    Event, HoveredFile, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton,
+    TouchPhase, accesskit::Role, pos2, vec2,
 };
 use egui_kittest::kittest::Queryable;
 use support::exif::Exif;
@@ -1058,5 +1058,91 @@ fn the_search_by_name() {
         window.cell(&photo).click_secondary();
         window.harness.run_ok();
         save(&mut window, &format!("search-{name}-7-menu"));
+    }
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn new_folders() {
+    for (size, scale) in [
+        ((900.0, 600.0), 1.0),
+        ((900.0, 600.0), 2.0),
+        ((1440.0, 900.0), 1.0),
+        ((1440.0, 900.0), 2.0),
+    ] {
+        let fixture = drive();
+        let mut config = fixture.window_config();
+        config.library.workers = 6;
+        config.library.journal = Some(fixture.config.path().join("file-work.jsonl"));
+        config.icons = icons::system();
+        config.settings.thumbnail_size = 130.0;
+        config.settings.favorites = vec![fixture.path("2025"), "/Volumes/Old Drive/Shoots".into()];
+        let mut window = Window::new(config, vec2(size.0, size.1), scale);
+        window.app().open(fixture.folder.path().to_owned());
+        window.until("everything", all_loaded);
+        window.click("Open the folder Photos");
+        let tag = |name: &str| format!("80-{name}-{}-{scale}x", size.0);
+        let field = "Name of the new folder";
+        let wait = |window: &mut Window| {
+            let start = Instant::now();
+            while window.harness.query_by_label(field).is_none() {
+                assert!(start.elapsed() < LIMIT);
+                window.harness.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        window.right_click("2025");
+        save(&mut window, &tag("row-menu"));
+        window.click("New folder");
+        wait(&mut window);
+        save(&mut window, &tag("row"));
+        window.harness.event(Event::Text("SELECTS".into()));
+        window.harness.run_steps(2);
+        window.press(Key::Enter);
+        window.until("the answer", |app| !app.library.is_working_on_files());
+        save(&mut window, &tag("row-taken"));
+        window.press(Key::Escape);
+
+        window.harness.hover_at(pos2(size.0 * 0.5, size.1 - 45.0));
+        window.right_click("Favorites");
+        save(&mut window, &tag("tab-menu"));
+        window.press(Key::Escape);
+        window.app().settings.tab = Tab::Favorites;
+        window.harness.run_ok();
+        window.right_click("Shoots: This drive is not connected.");
+        window.harness.run_steps(4);
+        let entries = window.harness.get_all_by_label("New folder");
+        let entry = entries.map(|entry| entry.rect()).last().unwrap();
+        window.harness.hover_at(entry.center());
+        window.harness.run_steps(8);
+        save(&mut window, &tag("not-connected"));
+        window.press(Key::Escape);
+
+        window.app().settings.tab = Tab::Places;
+        window.harness.run_ok();
+        let area = window.harness.get_by_label("Archive, folder").rect();
+        let gap = pos2(area.right() + 3.0, area.center().y);
+        window.harness.hover_at(gap);
+        window.harness.step();
+        for pressed in [true, false] {
+            window.harness.event(Event::PointerButton {
+                pos: gap,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            window.harness.step();
+        }
+        save(&mut window, &tag("grid-menu"));
+        let entries = window.harness.get_all_by_label("New folder");
+        entries.last().unwrap().click();
+        window.harness.run();
+        wait(&mut window);
+        save(&mut window, &tag("tile"));
+        window.harness.event(Event::Text("a/b".into()));
+        window.harness.run_steps(2);
+        window.press(Key::Enter);
+        save(&mut window, &tag("tile-problem"));
     }
 }

@@ -11,9 +11,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
-use culler_core::{file_name_key, subfolders};
+use culler_core::{file_name_key, sort_folders, subfolders};
 use serde::{Deserialize, Serialize};
 
+use crate::library::FolderChange;
 use crate::platform;
 use crate::presence::{Answer, Presence};
 
@@ -427,6 +428,38 @@ impl Tree {
         node.listing = Some(Ok(folders.to_vec()));
     }
 
+    /// Takes over that a folder was made, named or removed, and looks again at
+    /// what it is in.
+    pub fn follow_folder(&mut self, change: &FolderChange) {
+        let (from, to) = change.ends();
+        if let Some(from) = from {
+            let inside = self.nodes.keys().filter(|path| path.starts_with(from));
+            for path in inside.cloned().collect::<Vec<_>>() {
+                let node = self.nodes.remove(&path);
+                let is_open = node.is_some_and(|node| node.is_open);
+                if let (true, Some(to), Ok(below)) = (is_open, to, path.strip_prefix(from)) {
+                    // Without the slash that an empty rest would add.
+                    let now: PathBuf = to.components().chain(below.components()).collect();
+                    self.set_open(&now, true);
+                }
+            }
+        }
+        let Some(parent) = to.or(from).and_then(|folder| folder.parent()) else {
+            return;
+        };
+        let Some(node) = self.nodes.get_mut(parent) else {
+            return;
+        };
+        if let Some(Ok(folders)) = &mut node.listing {
+            change_list(folders, parent, change);
+        }
+        // One that is on its way may be from before.
+        node.awaited = None;
+        if node.is_open {
+            self.list(parent);
+        }
+    }
+
     fn list(&mut self, path: &Path) {
         let node = self.nodes.entry(path.to_owned()).or_default();
         if node.awaited.is_some() {
@@ -582,6 +615,16 @@ impl Tree {
                 depth,
             }),
         }
+    }
+}
+
+/// Takes over a change in `folders`, those in `parent`.
+pub(crate) fn change_list(folders: &mut Vec<PathBuf>, parent: &Path, change: &FolderChange) {
+    let (from, to) = change.ends();
+    folders.retain(|folder| Some(folder) != from);
+    if let Some(to) = to.filter(|to| to.parent() == Some(parent) && !folders.contains(to)) {
+        folders.push(to.clone());
+        sort_folders(folders);
     }
 }
 

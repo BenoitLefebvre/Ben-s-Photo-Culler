@@ -1,0 +1,694 @@
+//! Making a folder and giving it its name, from the left panel and the grid.
+
+mod support;
+#[path = "support/window.rs"]
+mod window;
+
+use std::os::unix::fs::PermissionsExt;
+
+use culler_app::app::{Config, Mode};
+use culler_app::library::UndoHint;
+use culler_app::quit::Quit;
+use culler_app::tree::{Root, Tab};
+use culler_core::{CameraKey, Correction};
+use eframe::egui::accesskit::Role;
+use eframe::egui::{
+    Event, Key, Modifiers, PointerButton, Pos2, Rect, ViewportEvent, ViewportId, vec2,
+};
+use egui_kittest::kittest::{NodeT, Queryable};
+use support::*;
+use window::{CMD, Window};
+
+const FIELD: &str = "Name of the new folder";
+
+/// Three photos and two folders.
+fn shoot() -> Fixture {
+    let fixture = Fixture::with(&["a.jpg", "b.jpg", "c.jpg"]);
+    fs::create_dir_all(fixture.path("Selects/Best")).unwrap();
+    fs::create_dir(fixture.path("Web")).unwrap();
+    fixture
+}
+
+fn working(fixture: &Fixture) -> Config {
+    let mut config = fixture.window_config();
+    config.library.journal = Some(fixture.config.path().join("file-work.jsonl"));
+    config
+}
+
+#[track_caller]
+fn loaded_with(fixture: &Fixture, config: Config) -> Window {
+    let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| {
+        app.library.progress().0 == app.library.photos().len() && app.library.is_listed()
+    });
+    window.harness.run_ok();
+    let arrow = "Open the folder Photos";
+    if window.harness.query_by_label(arrow).is_some() {
+        window.click(arrow);
+        until(&mut window, "the rows", |window| {
+            find_row(window, "Loading…").is_none()
+        });
+    }
+    window
+}
+
+#[track_caller]
+fn loaded(fixture: &Fixture) -> Window {
+    loaded_with(fixture, working(fixture))
+}
+
+fn has(window: &Window, text: &str) -> bool {
+    window.harness.query_all_by_label_contains(text).count() > 0
+}
+
+fn field(window: &Window) -> Option<Rect> {
+    let mut fields = window.harness.query_all_by_label(FIELD);
+    fields.next().map(|field| field.rect())
+}
+
+fn typed(window: &Window) -> Option<String> {
+    let mut fields = window.harness.query_all_by_label(FIELD);
+    fields.next()?.accesskit_node().value()
+}
+
+#[track_caller]
+fn until_field(window: &mut Window) {
+    until(window, "the field", |window| field(window).is_some());
+    window.harness.run_steps(2);
+}
+
+#[track_caller]
+fn until(window: &mut Window, what: &str, is_done: impl Fn(&Window) -> bool) {
+    let start = Instant::now();
+    while !is_done(window) {
+        assert!(start.elapsed() < LIMIT, "waited too long for {what}");
+        window.harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Until the name is given, or it is told why not.
+#[track_caller]
+fn until_named(window: &mut Window, folder: &Path) {
+    until(window, "the name", |_| folder.is_dir());
+    until(window, "the end", |window| field(window).is_none());
+    window.until("the end", |app| {
+        !app.library.is_working_on_files() && !app.is_naming_folder()
+    });
+    window.harness.run_steps(4);
+}
+
+/// The row in the panel.
+#[track_caller]
+fn row(window: &Window, name: &str) -> Rect {
+    find_row(window, name).unwrap_or_else(|| panic!("there is no row {name}"))
+}
+
+fn find_row(window: &Window, name: &str) -> Option<Rect> {
+    let rows = window
+        .harness
+        .query_all_by_role_and_label(Role::ListBoxOption, name);
+    let mut rows = rows.map(|row| row.rect());
+    rows.find(|row| row.left() < 10.0)
+}
+
+fn click(window: &mut Window, at: Pos2, button: PointerButton) {
+    window.harness.run_steps(30);
+    window.harness.event(Event::PointerMoved(at));
+    window.harness.step();
+    for pressed in [true, false] {
+        window.harness.event(Event::PointerButton {
+            pos: at,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        window.harness.step();
+    }
+    window.harness.run_steps(4);
+}
+
+/// Chooses "New folder" in the menu at this place.
+#[track_caller]
+fn make_at(window: &mut Window, at: Pos2) {
+    click(window, at, PointerButton::Secondary);
+    window.click("New folder");
+}
+
+#[track_caller]
+fn make_in_row(window: &mut Window, name: &str) {
+    make_at(window, row(window, name).center());
+    until_field(window);
+}
+
+/// In the grid, below everything.
+const EMPTY: Pos2 = Pos2::new(600.0, 555.0);
+
+/// With so few photos that there is room.
+#[track_caller]
+fn make_in_grid(window: &mut Window) {
+    make_at(window, EMPTY);
+    until_field(window);
+}
+
+fn small_cells(fixture: &Fixture) -> Config {
+    let mut config = working(fixture);
+    config.settings.thumbnail_size = *culler_app::settings::THUMBNAIL_SIZES.start();
+    config.settings.shows_details = false;
+    config
+}
+
+fn type_name(window: &mut Window, text: &str) {
+    window.harness.event(Event::Text(text.into()));
+    window.harness.run_steps(2);
+}
+
+#[track_caller]
+fn assert_unrated(window: &mut Window) {
+    for name in ["a", "b", "c"] {
+        assert!(matches!(window.rating(name), None | Some(Rating::Stars(0))));
+    }
+}
+
+#[test]
+fn a_folder_is_made_in_a_row_and_named() {
+    let fixture = shoot();
+    let mut window = loaded(&fixture);
+    make_in_row(&mut window, "Selects");
+    assert!(fixture.path("Selects/New folder").is_dir());
+    assert_eq!(typed(&window).as_deref(), Some("New folder"));
+    // In its place, inside the row above.
+    let field_at = field(&window).unwrap();
+    assert!(field_at.top() > row(&window, "Selects").top());
+    assert!(field_at.left() > 40.0 && field_at.right() < 221.0);
+    // All of it is selected, so typing replaces it.
+    type_name(&mut window, "Portraits");
+    window.press(Key::Enter);
+    until_named(&mut window, &fixture.path("Selects/Portraits"));
+    assert!(!fixture.path("Selects/New folder").exists());
+    assert!(find_row(&window, "New folder").is_none());
+    // Among the others, by name.
+    assert!(row(&window, "Best").top() < row(&window, "Portraits").top());
+    // The open folder stays open.
+    let open = window.app().settings.last_folder.clone();
+    assert_eq!(open.as_deref(), Some(fixture.folder.path()));
+    assert_eq!(window.app().library.errors().len(), 0);
+}
+
+#[test]
+fn a_taken_name_is_numbered_and_escape_keeps_it() {
+    let fixture = shoot();
+    fs::create_dir(fixture.path("Web/new folder")).unwrap();
+    let mut window = loaded(&fixture);
+    let id = window.id("a");
+    window.app().selection.click(id);
+    make_in_row(&mut window, "Web");
+    assert_eq!(typed(&window).as_deref(), Some("New folder 2"));
+    type_name(&mut window, "Other");
+    window.press(Key::Escape);
+    assert_eq!(field(&window), None);
+    window.harness.run_steps(8);
+    assert!(fixture.path("Web/New folder 2").is_dir());
+    assert!(!fixture.path("Web/Other").exists());
+    row(&window, "New folder 2");
+    // The key was only for the field.
+    assert_eq!(window.selected(), ["a"]);
+    window.press(Key::Num3);
+    assert_eq!(window.rating("a"), Some(Rating::Stars(3)));
+}
+
+#[test]
+fn a_folder_is_made_from_the_empty_part_of_the_grid() {
+    let fixture = shoot();
+    let mut window = loaded_with(&fixture, small_cells(&fixture));
+    window.click_cell("b.jpg", Modifiers::NONE);
+    make_in_grid(&mut window);
+    assert!(fixture.path("New folder").is_dir());
+    assert_eq!(window.tiles(), ["New folder", "Selects", "Web"]);
+    // On its tile, and only there.
+    assert_eq!(window.harness.query_all_by_label(FIELD).count(), 1);
+    let tile = window.harness.get_by_label("New folder, folder").rect();
+    assert!(tile.contains_rect(field(&window).unwrap()));
+    type_name(&mut window, "Zoo");
+    window.press(Key::Enter);
+    until_named(&mut window, &fixture.path("Zoo"));
+    assert_eq!(window.tiles(), ["Selects", "Web", "Zoo"]);
+    row(&window, "Zoo");
+    // What is selected is for the photos, and can be moved there next.
+    assert_eq!(window.selected(), ["b"]);
+}
+
+#[test]
+fn an_empty_folder_takes_one_too() {
+    let fixture = Fixture::new();
+    let mut window = loaded(&fixture);
+    assert!(has(&window, "No photos here"));
+    make_in_grid(&mut window);
+    window.press(Key::Enter);
+    until_named(&mut window, &fixture.path("New folder"));
+    assert_eq!(window.tiles(), ["New folder"]);
+}
+
+#[test]
+fn a_cell_keeps_its_own_menu() {
+    let fixture = shoot();
+    let mut window = loaded_with(&fixture, small_cells(&fixture));
+    window.right_click("Web, folder");
+    assert!(!has(&window, "New folder"));
+    window.press(Key::Escape);
+    let photo = window.cell("a.jpg").rect().center();
+    click(&mut window, photo, PointerButton::Secondary);
+    assert!(!has(&window, "New folder"));
+}
+
+#[test]
+fn with_subfolders_included_the_name_is_typed_in_the_panel() {
+    let fixture = shoot();
+    let mut config = small_cells(&fixture);
+    config.settings.include_subfolders = true;
+    config.settings.shows_folders = false;
+    let mut window = loaded_with(&fixture, config);
+    make_in_grid(&mut window);
+    assert!(window.app().settings.shows_folders);
+    assert!(field(&window).unwrap().right() < 221.0);
+    type_name(&mut window, "Panel");
+    window.press(Key::Enter);
+    until_named(&mut window, &fixture.path("Panel"));
+}
+
+#[test]
+fn a_tab_makes_one_in_the_open_folder() {
+    let fixture = shoot();
+    let mut window = loaded(&fixture);
+    let open = fixture.path("Selects");
+    window.app().go_to(open.clone());
+    window.until("the folder", |app| app.library.is_listed());
+    let tab = window.harness.get_by_role_and_label(Role::Tab, "Places");
+    let at = tab.rect().center();
+    click(&mut window, at, PointerButton::Secondary);
+    window.click("New folder in “Selects”");
+    until_field(&mut window);
+    assert!(open.join("New folder").is_dir());
+    assert!(field(&window).unwrap().right() < 221.0);
+    window.press(Key::Escape);
+    // A tab that does not have the open folder leaves it to one that has.
+    let tab = window.harness.get_by_role_and_label(Role::Tab, "Favorites");
+    let at = tab.rect().center();
+    click(&mut window, at, PointerButton::Secondary);
+    window.click("New folder in “Selects”");
+    until_field(&mut window);
+    assert_eq!(window.app().settings.tab, Tab::Places);
+    assert!(open.join("New folder 2").is_dir());
+}
+
+#[test]
+fn a_favorite_takes_one_and_it_is_no_favorite() {
+    let fixture = shoot();
+    let mut config = working(&fixture);
+    // The second one is in the first one too.
+    config.settings.favorites = vec![fixture.path("Selects"), fixture.path("Selects/Best")];
+    config.settings.tab = Tab::Favorites;
+    let mut window = loaded_with(&fixture, config);
+    make_in_row(&mut window, "Selects");
+    type_name(&mut window, "Mine");
+    window.press(Key::Enter);
+    until_named(&mut window, &fixture.path("Selects/Mine"));
+    row(&window, "Mine");
+    make_in_row(&mut window, "Mine");
+    assert_eq!(window.harness.query_all_by_label(FIELD).count(), 1);
+    window.press(Key::Escape);
+    let favorites = &window.app().settings.favorites;
+    assert_eq!(
+        *favorites,
+        [fixture.path("Selects"), fixture.path("Selects/Best")]
+    );
+}
+
+#[test]
+fn one_undo_removes_it_and_a_redo_brings_it_back() {
+    let fixture = shoot();
+    let mut window = loaded(&fixture);
+    make_in_row(&mut window, "Selects");
+    type_name(&mut window, "Mine");
+    window.press(Key::Enter);
+    let folder = fixture.path("Selects/Mine");
+    until_named(&mut window, &folder);
+    // It was made elsewhere, but where the user could see it.
+    window.press_with(CMD, Key::Z);
+    until(&mut window, "the undo", |_| !folder.exists());
+    until(&mut window, "the row", |window| {
+        find_row(window, "Mine").is_none()
+    });
+    assert!(window.app().library.next_undo().is_none());
+    window.press_with(CMD | Modifiers::SHIFT, Key::Z);
+    until(&mut window, "the redo", |_| folder.is_dir());
+    until(&mut window, "the row", |window| {
+        find_row(window, "Mine").is_some()
+    });
+    window.until("the end", |app| !app.library.is_working_on_files());
+    fs::write(folder.join("x"), "").unwrap();
+    window.press_with(CMD, Key::Z);
+    until(&mut window, "the reason", |window| {
+        has(window, "it is not empty")
+    });
+    assert!(folder.join("x").exists());
+    row(&window, "Mine");
+}
+
+#[test]
+fn undo_takes_the_tile_away_and_leaves_a_folder_that_is_gone() {
+    let fixture = shoot();
+    let mut window = loaded_with(&fixture, small_cells(&fixture));
+    make_in_grid(&mut window);
+    window.press(Key::Escape);
+    let folder = fixture.path("New folder");
+    window.app().go_to(folder.clone());
+    window.until("the folder", |app| app.library.is_listed());
+    window.press_with(CMD, Key::Z);
+    until(&mut window, "the undo", |_| !folder.exists());
+    window.until("the parent", |app| app.library.folders().len() == 2);
+    let open = window.app().settings.last_folder.clone();
+    assert_eq!(open.as_deref(), Some(fixture.folder.path()));
+    assert_eq!(window.tiles(), ["Selects", "Web"]);
+}
+
+#[test]
+fn a_name_that_cannot_be_is_explained_in_place() {
+    let fixture = shoot();
+    fs::write(fixture.path("Selects/notes"), "").unwrap();
+    let mut window = loaded(&fixture);
+    make_in_row(&mut window, "Selects");
+    for (name, problem) in [
+        ("a/b", "“/” and “:” cannot be in a name."),
+        ("a:b", "“/” and “:” cannot be in a name."),
+        (".a", "A folder whose name begins with a dot is hidden."),
+        (&"é".repeat(130), "This name is too long."),
+        ("  ", "Type a name."),
+        ("BEST", "There is already something named “BEST”."),
+        ("Notes", "There is already something named “Notes”."),
+    ] {
+        window.press_with(CMD, Key::A);
+        type_name(&mut window, name);
+        window.press(Key::Enter);
+        until(&mut window, problem, |window| has(window, problem));
+        window.harness.run_steps(2);
+        assert_eq!(typed(&window).as_deref(), Some(name));
+        let text = window.harness.get_by_label_contains(problem).rect();
+        assert!(!text.intersects(field(&window).unwrap()), "{name}");
+        assert!(fixture.path("Selects/New folder").is_dir());
+    }
+    // It goes with the next letter, which arrives without another click.
+    type_name(&mut window, "x");
+    assert!(!has(&window, "There is already"));
+    window.press(Key::Enter);
+    until_named(&mut window, &fixture.path("Selects/Notesx"));
+    assert_eq!(window.app().library.errors().len(), 0);
+}
+
+#[test]
+fn another_letter_case_is_another_name() {
+    let fixture = shoot();
+    let mut window = loaded(&fixture);
+    make_in_row(&mut window, "Web");
+    type_name(&mut window, "NEW Folder");
+    window.press(Key::Enter);
+    until(&mut window, "the row", |window| {
+        find_row(window, "NEW Folder").is_some()
+    });
+    let found = fs::read_dir(fixture.path("Web")).unwrap();
+    let names: Vec<_> = found.map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(names, ["NEW Folder"]);
+}
+
+#[test]
+fn a_click_elsewhere_keeps_the_name_typed_so_far() {
+    let fixture = shoot();
+    let mut window = loaded_with(&fixture, small_cells(&fixture));
+    make_in_row(&mut window, "Web");
+    type_name(&mut window, "Kept");
+    window.click_cell("b.jpg", Modifiers::NONE);
+    // From now on the keys are for the photo.
+    window.press(Key::Num4);
+    assert_eq!(window.rating("b"), Some(Rating::Stars(4)));
+    assert_eq!(window.selected(), ["b"]);
+    until_named(&mut window, &fixture.path("Web/Kept"));
+
+    // One that cannot be is not kept, and that is told.
+    make_in_row(&mut window, "Web");
+    type_name(&mut window, "kept");
+    window.click_cell("c.jpg", Modifiers::NONE);
+    until(&mut window, "the reason", |window| {
+        has(window, "There is already something named “kept”.")
+            && has(window, "The new folder is called “New folder”.")
+    });
+    assert!(fixture.path("Web/New folder").is_dir());
+    window.until("the end", |app| !app.is_naming_folder());
+}
+
+#[test]
+fn a_name_is_kept_when_its_field_goes_away() {
+    let fixture = shoot();
+    let mut window = loaded(&fixture);
+    make_in_row(&mut window, "Web");
+    type_name(&mut window, "Kept");
+    window.app().settings.shows_folders = false;
+    until_named(&mut window, &fixture.path("Web/Kept"));
+}
+
+#[test]
+fn a_double_click_on_a_row_while_typing_reaches_no_other_one() {
+    let fixture = shoot();
+    let mut window = loaded(&fixture);
+    make_in_row(&mut window, "Photos");
+    // The row goes to the end, and those below it move up.
+    type_name(&mut window, "Zoo");
+    let at = row(&window, "Selects").center();
+    window.harness.run_steps(30);
+    window.harness.event(Event::PointerMoved(at));
+    window.harness.step();
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            window
+                .harness
+                .input_mut()
+                .events
+                .push(Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+        }
+        // Longer than the work takes, but no time for the window.
+        std::thread::sleep(Duration::from_millis(100));
+        window.harness.step();
+    }
+    until_named(&mut window, &fixture.path("Zoo"));
+    let open = window.app().settings.last_folder.clone();
+    assert_eq!(open, Some(fixture.path("Selects")));
+    row(&window, "Best");
+}
+
+#[test]
+fn no_key_reaches_a_photo_while_a_name_is_typed() {
+    let fixture = shoot();
+    let mut window = loaded_with(&fixture, small_cells(&fixture));
+    window.press_with(CMD, Key::A);
+    let sort = window.app().sort;
+    let at = row(&window, "Web").center();
+    click(&mut window, at, PointerButton::Secondary);
+    window.harness.run_steps(30);
+    window.harness.get_by_label("New folder").click();
+    // Also before the field is there.
+    let keys = [
+        Key::Num5,
+        Key::X,
+        Key::R,
+        Key::C,
+        Key::F,
+        Key::Space,
+        Key::ArrowRight,
+        Key::Questionmark,
+    ];
+    let press = |window: &mut Window, key: Key| {
+        for pressed in [true, false] {
+            window.harness.input_mut().events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        window.harness.step();
+    };
+    for key in keys {
+        press(&mut window, key);
+    }
+    window.harness.event(Event::Text("?".into()));
+    until_field(&mut window);
+    for key in keys {
+        press(&mut window, key);
+    }
+    for key in [Key::F, Key::Z] {
+        window.press_with(CMD, key);
+    }
+    window.press_with(CMD | Modifiers::SHIFT, Key::R);
+    window.harness.event(Event::Text("?".into()));
+    window.harness.run_steps(2);
+    assert!(field(&window).is_some());
+    assert!(typed(&window).unwrap().contains('?'));
+    window.press(Key::Escape);
+    window.harness.run_steps(4);
+    assert_unrated(&mut window);
+    assert_eq!(window.app().mode, Mode::Grid);
+    assert_eq!(window.app().sort, sort);
+    assert_eq!(window.selected(), ["a", "b", "c"]);
+    assert!(!window.app().is_renaming());
+    let sheet = window.harness.query_by_label("Keyboard shortcuts");
+    assert!(sheet.is_none());
+    assert!(fixture.path("Web/New folder").is_dir());
+}
+
+#[test]
+fn a_place_that_takes_none_says_why() {
+    let fixture = shoot();
+    let mut config = working(&fixture);
+    let gone = fixture.path("Gone");
+    config.settings.favorites = vec![gone, fixture.path("Web")];
+    config.settings.tab = Tab::Favorites;
+    let locked = fs::Permissions::from_mode(0o500);
+    fs::set_permissions(fixture.path("Web"), locked).unwrap();
+    let mut window = loaded_with(&fixture, config);
+    let missing = "Gone: This folder was not found.";
+    until(&mut window, "the answer", |window| {
+        find_row(window, missing).is_some()
+    });
+    for (name, reason) in [
+        (missing, "This folder was not found."),
+        ("Web", "This folder is read-only or locked."),
+    ] {
+        let at = row(&window, name).center();
+        click(&mut window, at, PointerButton::Secondary);
+        let is_disabled = |window: &Window| {
+            let entry = window.harness.get_by_label("New folder");
+            entry.accesskit_node().is_disabled()
+        };
+        until(&mut window, "the answer", is_disabled);
+        let entry = window.harness.get_by_label("New folder").rect();
+        window.harness.hover_at(entry.center());
+        until(&mut window, reason, |window| {
+            let texts = window.harness.query_all_by_label(reason);
+            texts.count() > 0
+        });
+        window.press(Key::Escape);
+    }
+    let open = fs::Permissions::from_mode(0o700);
+    fs::set_permissions(fixture.path("Web"), open).unwrap();
+}
+
+#[test]
+fn a_folder_that_became_locked_says_so_after_the_click() {
+    let fixture = shoot();
+    let mut window = loaded(&fixture);
+    let at = row(&window, "Web").center();
+    click(&mut window, at, PointerButton::Secondary);
+    let mode = |mode| fs::set_permissions(fixture.path("Web"), fs::Permissions::from_mode(mode));
+    mode(0o500).unwrap();
+    window.click("New folder");
+    until(&mut window, "the reason", |window| {
+        has(window, "read-only or locked")
+    });
+    window.until("the end", |app| !app.is_naming_folder());
+    mode(0o700).unwrap();
+}
+
+#[test]
+fn the_open_folder_and_a_new_favorite_follow_the_name() {
+    let fixture = shoot();
+    let mut window = loaded(&fixture);
+    make_in_row(&mut window, "Web");
+    type_name(&mut window, "Mine");
+    // As by a click on its own row, beside the field, and on its star.
+    let folder = fixture.path("Web/New folder");
+    window.app().settings.favorites.push(folder.clone());
+    window.app().open(folder);
+    let elsewhere = window.harness.get_by_label("Auto-advance").rect().center();
+    click(&mut window, elsewhere, PointerButton::Primary);
+    let named = fixture.path("Web/Mine");
+    until_named(&mut window, &named);
+    window.until("the folder", |app| app.library.is_listed());
+    window.harness.run_steps(4);
+    assert_eq!(window.app().settings.last_folder, Some(named.clone()));
+    assert_eq!(window.app().settings.favorites, [named]);
+    // The path bar shows it too.
+    assert!(window.harness.query_all_by_label("Mine").count() >= 2);
+    assert!(!has(&window, "cannot be shown"));
+}
+
+#[test]
+fn other_volumes_show_it_in_their_tab() {
+    let fixture = shoot();
+    let mut config = working(&fixture);
+    let root = Root {
+        path: fixture.folder.path().to_owned(),
+        name: "Drive".into(),
+    };
+    config.places = Vec::new();
+    config.volumes = Arc::new(move || vec![root.clone()]);
+    config.settings.tab = Tab::Volumes;
+    let mut window = loaded_with(&fixture, config);
+    until(&mut window, "the volume", |window| {
+        find_row(window, "Drive").is_some()
+    });
+    make_in_row(&mut window, "Drive");
+    type_name(&mut window, "Mine");
+    window.press(Key::Enter);
+    until_named(&mut window, &fixture.path("Mine"));
+    row(&window, "Mine");
+    let hint = window.app().library.next_undo();
+    assert!(
+        matches!(&hint, Some(UndoHint::Files { text, .. }) if text.contains("“Mine”")),
+        "{hint:?}"
+    );
+}
+
+#[test]
+fn the_clock_corrections_follow_the_name() {
+    let fixture = shoot();
+    let mut config = working(&fixture);
+    let camera = CameraKey::new("X", None);
+    let hour = Correction::from_seconds(3600).unwrap();
+    let before = fixture.path("Web/New folder");
+    config.settings.clocks.put(&before, &camera, Some(hour));
+    let mut window = loaded_with(&fixture, config);
+    make_in_row(&mut window, "Web");
+    type_name(&mut window, "Mine");
+    window.press(Key::Enter);
+    let named = fixture.path("Web/Mine");
+    until_named(&mut window, &named);
+    let app = window.app();
+    let expected = [(named.as_path(), &camera, hour)];
+    assert_eq!(app.library.clocks().all(), expected);
+    assert_eq!(app.settings.clocks.all(), expected);
+}
+
+#[test]
+fn quitting_keeps_the_name_typed_so_far() {
+    let fixture = shoot();
+    let mut window = loaded(&fixture);
+    make_in_row(&mut window, "Web");
+    type_name(&mut window, "Mine");
+    let root = |window: &mut Window, event: Option<ViewportEvent>| {
+        let viewports = &mut window.harness.input_mut().viewports;
+        let events = &mut viewports.get_mut(&ViewportId::ROOT).unwrap().events;
+        events.clear();
+        events.extend(event);
+    };
+    root(&mut window, Some(ViewportEvent::Close));
+    window.harness.step();
+    root(&mut window, None);
+    window.until("the end", |app| app.quit == Quit::Now);
+    assert!(fixture.path("Web/Mine").is_dir());
+}

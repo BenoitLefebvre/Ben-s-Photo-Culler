@@ -29,6 +29,18 @@ pub use worker::FileWorker;
 pub(crate) use disk::{Moment, remove};
 pub(crate) use run::follow_steps;
 
+/// Why no folder can be made in `folder`, as a sentence. Reads the disk.
+pub(crate) fn why_not_writable(folder: &Path) -> Option<&'static str> {
+    use disk::Problem;
+    let problem = disk::check_writable(folder).err()?;
+    Some(match problem {
+        Problem::Locked => "This folder is read-only or locked.",
+        Problem::ReadOnly => "This drive is read-only.",
+        Problem::Gone => "This folder was not found.",
+        _ => "This drive reported an error, or was disconnected.",
+    })
+}
+
 /// What the user wants.
 #[derive(Debug, Clone)]
 pub enum Order {

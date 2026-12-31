@@ -223,6 +223,22 @@ impl Clocks {
         }
     }
 
+    /// Makes what counts in the folder `from`, and in those inside it, count in
+    /// `to`. For when it has got another name.
+    pub fn rename_folder(&mut self, from: &Path, to: &Path) {
+        for folders in self.by_camera.values_mut() {
+            let inside = folders.keys().filter(|folder| folder.starts_with(from));
+            for folder in inside.cloned().collect::<Vec<_>>() {
+                let below = folder.strip_prefix(from).unwrap_or(Path::new(""));
+                // Joining an empty path would add a slash.
+                let now = to.components().chain(below.components()).collect();
+                if let Some(correction) = folders.remove(&folder) {
+                    folders.insert(now, correction);
+                }
+            }
+        }
+    }
+
     /// Every correction with its folder and camera, always in the same order.
     pub fn all(&self) -> Vec<(&Path, &CameraKey, Correction)> {
         let all = self.by_camera.iter().flat_map(|(camera, folders)| {
@@ -238,6 +254,20 @@ impl Clocks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_correction_goes_with_the_folder() {
+        let camera = CameraKey::new("X", None);
+        let hour = Correction::from_seconds(3600).unwrap();
+        let mut clocks = Clocks::default();
+        for folder in ["/a/new", "/a/new/x", "/a/new 2"] {
+            clocks.put(Path::new(folder), &camera, Some(hour));
+        }
+        clocks.rename_folder(Path::new("/a/new"), Path::new("/a/b"));
+        let folders: Vec<_> = clocks.all().iter().map(|(folder, ..)| *folder).collect();
+        assert_eq!(folders, ["/a/b", "/a/b/x", "/a/new 2"].map(Path::new));
+        assert_eq!(clocks.correction(Path::new("/a/b"), &camera), hour);
+    }
     use crate::{PhotoId, RenamePattern, RenamePhoto, RenameValues, plan_names};
 
     fn fujifilm() -> CameraKey {
