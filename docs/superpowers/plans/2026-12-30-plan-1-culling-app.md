@@ -315,6 +315,15 @@ Requirements: the three rows in the spec's table under "Filter bar", and the poi
 - [ ] **Step 1:** Write failing tests: order and names of the options (F0.95, F2.8, F11; 1/8000, 1/200, 0.8 s, 2.5 s, 30 s, bulb; 23.5 mm counts as 24 mm); nearly equal values are one option; each range's limits, only ranges that occur, and a range together with a single length; zero, missing and not a number are unknown; combined with camera and ISO; the choice of columns is saved and loaded, and older settings load.
 - [ ] **Step 2:** Implement. Tests pass. Look at frames with the three columns at 1440 and 900 points. Commit.
 
+### Task 10i: Stars and labels in the toolbar
+
+**Files:** modify `crates/culler-app/src/ui/{toolbar,filter_bar}.rs`, `crates/culler-app/src/ui/filter_bar/{button,choices,columns}.rs`, `crates/culler-app/src/settings.rs` as needed; tests in `crates/culler-app/tests/{filter_bar,targets}.rs`.
+
+Requirements: "Filtering" in the spec.
+
+- [ ] **Step 1:** Write failing tests: stars, rejected and labels are in the toolbar with the bar hidden and shown, and gone from the bar; each works with one click, several together; "More filters" shows and hides the bar and counts only its own checks; the X clears both; Edits is a column, also for settings saved before; at 900 points every button is there and none overlaps the sort menu or the panel buttons; none of them in the loupe; rating keys, arrows and Space reach the photos after a click; no button moves while a folder is read.
+- [ ] **Step 2:** Implement. Tests pass. Look at frames at 900, 1440 and 2560 points, bar hidden and shown. Commit.
+
 ### Task 11: Details and loupe
 
 **Files:** `crates/culler-app/src/ui/{details,loupe}.rs`, `src/{app,command,settings}.rs`, a zoom module without egui drawing in it; extend `tests/ui.rs`.
