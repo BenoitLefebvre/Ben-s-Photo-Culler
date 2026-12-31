@@ -7,6 +7,7 @@ mod window;
 use std::os::unix::fs::PermissionsExt;
 
 use culler_app::app::{Config, Mode};
+use culler_app::command::Command;
 use culler_app::library::UndoHint;
 use culler_app::quit::Quit;
 use culler_app::tree::{Root, Tab};
@@ -454,6 +455,170 @@ fn a_name_is_kept_when_its_field_goes_away() {
     type_name(&mut window, "Kept");
     window.app().settings.shows_folders = false;
     until_named(&mut window, &fixture.path("Web/Kept"));
+}
+
+/// One frame with the button going down or up.
+fn button(window: &mut Window, at: Pos2, pressed: bool) {
+    window.harness.event(Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    });
+    window.harness.step();
+}
+
+#[test]
+fn opening_another_folder_does_not_hide_why_a_name_was_refused() {
+    for (name, problem) in [
+        ("best", "There is already something named “best”."),
+        ("a/b", "“/” and “:” cannot be in a name."),
+    ] {
+        let fixture = shoot();
+        let mut window = loaded(&fixture);
+        make_in_row(&mut window, "Selects");
+        type_name(&mut window, name);
+        window.harness.run_steps(30);
+        let at = row(&window, "Web").center();
+        window.harness.event(Event::PointerMoved(at));
+        window.harness.step();
+        // The worker answers before the button goes up, and it is still a click.
+        let now = window.harness.ctx.input(|input| input.time);
+        window.harness.input_mut().time = Some(now);
+        button(&mut window, at, true);
+        until(&mut window, problem, |window| has(window, problem));
+        window.harness.input_mut().time = Some(now + 0.1);
+        button(&mut window, at, false);
+        window.harness.input_mut().time = None;
+        window.harness.run_steps(8);
+        let open = window.app().settings.last_folder.clone();
+        assert_eq!(open, Some(fixture.path("Web")));
+        let text = format!("{problem} The new folder is called “New folder”.");
+        assert_eq!(window.app().library.notice(), Some(&*text));
+        assert!(has(&window, &text));
+        assert!(fixture.path("Selects/New folder").is_dir());
+        // Later it goes like any other.
+        window.app().go_to(fixture.path("Selects"));
+        assert_eq!(window.app().library.notice(), None);
+    }
+}
+
+#[test]
+fn a_pause_does_not_count_as_out_of_sight() {
+    let fixture = shoot();
+    let mut window = loaded(&fixture);
+    make_in_row(&mut window, "Web");
+    type_name(&mut window, "Kept");
+    // Nothing was drawn for so long.
+    let now = window.harness.ctx.input(|input| input.time) + 60.0;
+    window.harness.input_mut().time = Some(now);
+    window.app().settings.shows_folders = false;
+    window.harness.step();
+    window.harness.input_mut().time = None;
+    assert_eq!(field(&window), None);
+    window.app().settings.shows_folders = true;
+    window.harness.run_steps(4);
+    assert_eq!(typed(&window).as_deref(), Some("Kept"));
+    // The time begins again with each look at it.
+    window.app().settings.shows_folders = false;
+    window.harness.step();
+    window.app().settings.shows_folders = true;
+    window.harness.run_steps(4);
+    assert_eq!(typed(&window).as_deref(), Some("Kept"));
+    assert!(!fixture.path("Web/Kept").exists());
+}
+
+#[test]
+fn a_folder_that_goes_away_while_its_name_is_typed_is_told() {
+    let fixture = shoot();
+    let mut window = loaded_with(&fixture, small_cells(&fixture));
+    make_in_row(&mut window, "Web");
+    type_name(&mut window, "Mine");
+    fs::remove_dir(fixture.path("Web/New folder")).unwrap();
+    window.press(Key::Enter);
+    window.until("the end", |app| {
+        !app.library.is_working_on_files() && !app.is_naming_folder()
+    });
+    window.harness.run_steps(4);
+    let errors = window.app().library.errors().to_vec();
+    assert!(
+        matches!(&errors[..], [error] if error.contains("New folder")),
+        "{errors:?}"
+    );
+    assert!(has(&window, &errors[0]));
+    assert!(!fixture.path("Web/Mine").exists());
+    window.click_cell("b.jpg", Modifiers::NONE);
+    window.press(Key::Num4);
+    assert_eq!(window.rating("b"), Some(Rating::Stars(4)));
+}
+
+#[test]
+fn a_drive_that_goes_away_while_a_name_is_typed_is_told() {
+    let fixture = shoot();
+    let drive = tempfile::tempdir().unwrap();
+    let path = drive.path().join("Card");
+    fs::create_dir(&path).unwrap();
+    let mut config = working(&fixture);
+    let root = Root {
+        path: path.clone(),
+        name: "Card".into(),
+    };
+    config.volumes = Arc::new(move || {
+        let there = root.path.is_dir().then(|| root.clone());
+        there.into_iter().collect()
+    });
+    config.settings.tab = Tab::Volumes;
+    let mut window = loaded_with(&fixture, config);
+    window.app().settings.tab = Tab::Volumes;
+    until(&mut window, "the volume", |window| {
+        find_row(window, "Card").is_some()
+    });
+    make_in_row(&mut window, "Card");
+    type_name(&mut window, "Mine");
+    fs::remove_dir_all(&path).unwrap();
+    until(&mut window, "the volume to go", |window| {
+        find_row(window, "Card").is_none()
+    });
+    window.until("the end", |app| {
+        !app.library.is_working_on_files() && !app.is_naming_folder()
+    });
+    window.harness.run_steps(4);
+    assert_eq!(field(&window), None);
+    let errors = window.app().library.errors().to_vec();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(has(&window, &errors[0]));
+    assert!(!path.exists());
+}
+
+#[test]
+fn an_undo_while_a_name_is_checked_removes_the_folder() {
+    let fixture = shoot();
+    let mut window = loaded(&fixture);
+    make_in_row(&mut window, "Web");
+    type_name(&mut window, "Mine");
+    let at = window.harness.get_by_label("Auto-advance").rect().center();
+    window.harness.run_steps(30);
+    window.harness.event(Event::PointerMoved(at));
+    window.harness.step();
+    button(&mut window, at, true);
+    // Before the next frame takes the answer of the worker.
+    assert!(window.app().is_naming_folder());
+    assert!(!window.app().library.is_working_on_files());
+    window.app().run(Command::Undo);
+    assert!(window.app().library.is_working_on_files());
+    button(&mut window, at, false);
+    window.until("the end", |app| {
+        !app.library.is_working_on_files() && !app.is_naming_folder()
+    });
+    window.harness.run_steps(8);
+    let left = fs::read_dir(fixture.path("Web")).unwrap().count();
+    assert_eq!(left, 0);
+    assert!(find_row(&window, "New folder").is_none());
+    assert!(find_row(&window, "Mine").is_none());
+    assert_eq!(window.app().library.errors().len(), 0);
+    assert!(window.app().library.next_undo().is_none());
+    assert!(window.app().library.next_redo().is_some());
+    make_in_row(&mut window, "Web");
 }
 
 #[test]
