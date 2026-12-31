@@ -42,6 +42,8 @@ pub(crate) struct Cameras {
 pub(crate) struct Draft {
     pub parts: [i64; 4],
     pub is_earlier: bool,
+    /// More was typed than a clock can be corrected by.
+    is_limited: bool,
 }
 
 impl Draft {
@@ -49,17 +51,32 @@ impl Draft {
         Self {
             parts: correction.parts(),
             is_earlier: correction.seconds() < 0,
+            is_limited: false,
         }
     }
 
+    fn typed(self) -> Option<Correction> {
+        Correction::from_parts(self.parts, self.is_earlier)
+    }
+
     pub fn correction(self) -> Correction {
-        let correction = Correction::from_parts(self.parts, self.is_earlier);
-        // The fields do not take more than that.
-        correction.unwrap_or_default()
+        self.typed()
+            .unwrap_or_else(|| Correction::most(self.is_earlier))
+    }
+
+    /// Whether less counts than what was typed.
+    pub fn is_limited(self) -> bool {
+        self.is_limited || self.typed().is_none()
+    }
+
+    /// Another number was typed.
+    pub fn changed(&mut self) {
+        self.is_limited = false;
     }
 
     /// Makes 80 seconds 1 minute and 20 seconds.
     pub fn tidy(&mut self) {
+        self.is_limited = self.is_limited();
         self.parts = self.correction().parts();
     }
 }
@@ -70,15 +87,32 @@ pub(crate) struct Moment {
     /// Which of them has the right time, once the user has said so.
     pub right: Option<usize>,
     pub outcome: Option<Outcome>,
+    /// How many photos are still to be read.
+    pub unread: usize,
+    /// Those of all cameras here, since finding them out takes all photos.
+    names: HashMap<CameraKey, String>,
     counted: usize,
+}
+
+impl Moment {
+    /// The name of the camera of a photo.
+    pub fn camera_name<'a>(&'a self, library: &'a Library, id: PhotoId) -> &'a str {
+        let camera = library.reading(id).map(|reading| &reading.camera);
+        camera.map_or("", |camera| {
+            let name = self.names.get(camera);
+            name.map_or_else(|| camera.model(), String::as_str)
+        })
+    }
 }
 
 /// What follows from the answer.
 pub(crate) struct Outcome {
     /// Where the correction is made.
-    folder: PathBuf,
+    pub folder: PathBuf,
     camera: CameraKey,
     pub correction: Correction,
+    /// The one that counts for the photo until then.
+    pub before: Correction,
     pub forecast: Forecast,
 }
 
@@ -102,8 +136,7 @@ impl CullerApp {
                 .or_insert_with(|| Draft::new(self.correction_here(camera)));
         }
         let photos = self.library.photos();
-        let unread = photos.iter().filter(|it| !self.library.is_read(it.id));
-        let unread = unread.count();
+        let unread = self.unread();
         let listed = |known: &CameraPhotos| {
             known.count + known.elsewhere.values().map(|(_, n)| n).sum::<usize>()
         };
@@ -116,6 +149,11 @@ impl CullerApp {
             unknown: photos.len().saturating_sub(listed + unread),
             counted: self.summary.number,
         }
+    }
+
+    fn unread(&self) -> usize {
+        let photos = self.library.photos().iter();
+        photos.filter(|it| !self.library.is_read(it.id)).count()
     }
 
     /// The name of a camera, which tells it apart from the others of the folder.
@@ -131,12 +169,16 @@ impl CullerApp {
         let refusal = match *photos {
             [a, b] => match self.compare(a, b) {
                 Ok(_) => {
-                    self.clocks = ClockWindow::Moment(Moment {
+                    let mut moment = Moment {
                         photos: [a, b],
                         right: None,
                         outcome: None,
-                        counted: self.summary.number,
-                    });
+                        unread: 0,
+                        names: HashMap::new(),
+                        counted: 0,
+                    };
+                    self.renew_moment(&mut moment);
+                    self.clocks = ClockWindow::Moment(moment);
                     return;
                 }
                 Err(refusal) => refusal,
@@ -189,14 +231,24 @@ impl CullerApp {
         })
     }
 
+    fn renew_moment(&self, moment: &mut Moment) {
+        let cameras = self.library.cameras().into_iter();
+        moment.names = cameras.map(|known| (known.camera, known.name)).collect();
+        moment.unread = self.unread();
+        moment.counted = self.summary.number;
+        if let Some(right) = moment.right {
+            self.answer(moment, right);
+        }
+    }
+
     /// Says which of the two photos has the right time.
     pub(crate) fn answer(&self, moment: &mut Moment, right: usize) {
         moment.right = Some(right);
-        moment.counted = self.summary.number;
         let (right, other) = (moment.photos[right], moment.photos[1 - right]);
-        let camera = self.library.reading(other).map(|it| it.camera.clone());
+        let reading = self.library.reading(other);
         let correction = self.compare(right, other).ok();
-        moment.outcome = camera.zip(correction).map(|(camera, correction)| {
+        moment.outcome = reading.zip(correction).map(|(reading, correction)| {
+            let camera = reading.camera.clone();
             let folder = self.library.clock_folder(other);
             let mut clocks = self.library.clocks().clone();
             clocks.set(&folder, &camera, correction);
@@ -205,6 +257,7 @@ impl CullerApp {
                 folder,
                 camera,
                 correction,
+                before: reading.correction,
                 forecast: self.library.forecast(&clocks, pair, AROUND),
             }
         });
@@ -226,10 +279,8 @@ impl CullerApp {
                 if moment.photos.iter().any(|&id| self.photo(id).is_none()) {
                     return false;
                 }
-                if let Some(right) = moment.right
-                    && moment.counted != self.summary.number
-                {
-                    self.answer(moment, right);
+                if moment.counted != self.summary.number {
+                    self.renew_moment(moment);
                 }
             }
         }
@@ -304,16 +355,20 @@ impl CullerApp {
         self.clocks_changed();
         let now = self.library.clocks();
         let all = before.all().into_iter().chain(now.all());
-        let mut cameras: Vec<_> = all
-            .filter(|(folder, camera, _)| {
-                before.correction(folder, camera) != now.correction(folder, camera)
-            })
-            .map(|(folder, camera, _)| (camera, now.correction(folder, camera)))
-            .collect();
-        cameras.dedup();
-        let what = match cameras[..] {
-            [(camera, correction)] => self.clock_text(camera, correction),
-            _ => "The clocks of the cameras are as they were".into(),
+        let mut cameras: HashMap<&CameraKey, Correction> = HashMap::new();
+        for (folder, camera, _) in all {
+            let correction = now.correction(folder, camera);
+            if before.correction(folder, camera) != correction {
+                cameras.insert(camera, correction);
+            }
+        }
+        let number = plural(cameras.len(), "camera");
+        let what = match cameras.iter().next() {
+            Some((camera, correction)) if cameras.len() == 1 => {
+                self.clock_text(camera, *correction)
+            }
+            _ if verb == "Redone" => format!("The clocks of {number} are changed again"),
+            _ => format!("The clocks of {number} are as they were before"),
         };
         self.say(Said::Text(format!(
             "{verb}: {}{}.",

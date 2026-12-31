@@ -119,6 +119,8 @@ fn type_part(window: &mut Window, camera: usize, suffix: &str, text: &str) {
     let field = fields.filter(is_it).nth(camera).unwrap();
     field.click();
     window.harness.run();
+    let is_typing = window.harness.ctx.text_edit_focused();
+    assert!(is_typing, "the click has reached the field");
     window.harness.event(Event::Text(text.into()));
     window.harness.run();
 }
@@ -227,6 +229,220 @@ fn a_second_match_replaces_the_first_correction() {
     assert_eq!(window.shown(), RIGHT);
 }
 
+/// Asks about two photos, and says that the camera called `right` is right.
+#[track_caller]
+fn compare(window: &mut Window, pair: [&str; 2], right: &str) {
+    select(window, &pair);
+    choose(window, SAME);
+    window.click(&format!("The {right} is right"));
+}
+
+#[test]
+fn the_question_says_in_which_direction_the_photos_move() {
+    let fixture = event();
+    // Matched with f1, these give +1 min 19 s, and no correction.
+    photo(&fixture, "c0", RED, &canon(99));
+    photo(&fixture, "c9", RED, &canon(20));
+    let mut window = loaded(&fixture, 8);
+    compare(&mut window, ["f1", "c1"], CANON);
+    window.click("Correct the X-T5");
+    // A better pair: still behind, but by less than the app thought.
+    compare(&mut window, ["f1", "c0"], CANON);
+    let says = "The clock of the X-T5 was 1 min 19 s behind, not 1 min 20 s behind. \
+                3 photos get an earlier time.";
+    assert!(has(&window, says));
+    window.click("Cancel");
+    compare(&mut window, ["f1", "c9"], CANON);
+    let says = "The clock of the X-T5 was right, not 1 min 20 s behind. \
+                3 photos get an earlier time.";
+    assert!(has(&window, says));
+    window.click("Cancel");
+    compare(&mut window, ["f1", "c1"], CANON);
+    assert!(has(&window, "Both clocks agree already. Nothing changes."));
+    window.click("Cancel");
+    window.press_with(CMD, Key::Z);
+    // The same for a clock that is ahead.
+    compare(&mut window, ["f1", "c1"], FUJIFILM);
+    window.click("Correct the Canon EOS R5");
+    compare(&mut window, ["f1", "c0"], FUJIFILM);
+    let says = "The clock of the Canon EOS R5 was 1 min 19 s ahead, not 1 min 20 s ahead. \
+                5 photos get a later time.";
+    assert!(has(&window, says));
+    window.click("Correct the Canon EOS R5");
+    assert_eq!(time(&mut window, "c0"), 20);
+}
+
+#[test]
+fn a_correction_of_more_than_a_century_is_limited_and_says_so() {
+    let fixture = event();
+    let mut window = loaded(&fixture, 6);
+    let reason = "A clock can be corrected by at most 100 years, so that is what counts.";
+    choose(&mut window, CLOCKS);
+    type_part(&mut window, 1, "s", "100000");
+    assert!(!has(&window, reason));
+    window.click("Apply");
+    assert_eq!(time(&mut window, "f1"), 100_020, "all of it counts");
+    for (suffix, text) in [("d", "40000"), ("h", "99999999")] {
+        choose(&mut window, CLOCKS);
+        type_part(&mut window, 1, suffix, text);
+        assert!(has(&window, reason), "{text} {suffix}");
+        // Once the field is left, it shows what counts, and still says why.
+        window.click("Make the photos of the X-T5 earlier");
+        assert!(has(&window, reason));
+        window.click("Apply");
+        assert_eq!(time(&mut window, "f1"), 20 - 36_525 * DAY);
+        window.press_with(CMD, Key::Z);
+    }
+    choose(&mut window, CLOCKS);
+    type_part(&mut window, 1, "d", "40000");
+    window.press(Key::Enter);
+    assert!(has(&window, reason));
+    type_part(&mut window, 1, "d", "3");
+    assert!(!has(&window, reason));
+    window.press(Key::Enter);
+    window.click("Apply");
+    assert_eq!(time(&mut window, "f1"), 20 + 3 * DAY);
+}
+
+#[test]
+fn redo_of_several_cameras_says_what_it_did() {
+    let fixture = event();
+    let mut window = loaded(&fixture, 6);
+    choose(&mut window, CLOCKS);
+    type_part(&mut window, 0, "s", "5");
+    type_part(&mut window, 1, "s", "85");
+    window.click("Apply");
+    assert_eq!(window.shown(), RIGHT);
+    window.press_with(CMD, Key::Z);
+    assert_eq!(window.shown(), WRONG);
+    assert!(has(
+        &window,
+        "Undone: the clocks of 2 cameras are as they were before."
+    ));
+    window.press_with(CMD | Modifiers::SHIFT, Key::Z);
+    assert_eq!(window.shown(), RIGHT);
+    assert_eq!(
+        (time(&mut window, "c1"), time(&mut window, "f1")),
+        (105, 105)
+    );
+    assert!(has(
+        &window,
+        "Redone: the clocks of 2 cameras are changed again."
+    ));
+}
+
+#[test]
+fn photos_of_one_time_are_foreseen_in_the_order_they_get() {
+    let fixture = Fixture::new();
+    photo(&fixture, "IMG_9", BLUE, &fujifilm(20));
+    photo(&fixture, "IMG_10", RED, &canon(100));
+    let mut window = loaded(&fixture, 2);
+    compare(&mut window, ["IMG_9", "IMG_10"], CANON);
+    let mut names = Vec::new();
+    for name in [CANON, FUJIFILM] {
+        let label = window.harness.get_by_role_and_label(Role::Label, name);
+        names.push((label.rect().left(), name));
+    }
+    names.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let names: Vec<_> = names.iter().map(|(_, name)| *name).collect();
+    window.click("Correct the X-T5");
+    assert_eq!(window.shown(), ["IMG_9", "IMG_10"]);
+    assert_eq!(names, [FUJIFILM, CANON]);
+}
+
+#[test]
+fn a_photo_with_a_camera_but_no_time_stays_as_it_is() {
+    let fixture = event();
+    photo(&fixture, "f0", BLUE, &fujifilm(0).without_time());
+    let mut window = loaded(&fixture, 7);
+    compare_refused(
+        &mut window,
+        ["f0", "c1"],
+        "“f0.jpg” does not say when it was taken.",
+    );
+    choose(&mut window, CLOCKS);
+    window
+        .harness
+        .get_by_label_contains("1 photo without a time or a camera");
+    type_part(&mut window, 1, "s", "80");
+    window.click("Apply");
+    let id = window.id("f0");
+    assert_eq!(window.app().photo(id).unwrap().captured, None);
+    let mut expected = RIGHT.to_vec();
+    expected.push("f0");
+    assert_eq!(window.shown(), expected);
+}
+
+#[track_caller]
+fn compare_refused(window: &mut Window, pair: [&str; 2], reason: &str) {
+    select(window, &pair);
+    choose(window, SAME);
+    assert!(has(window, reason), "{reason}");
+    assert!(!has(window, QUESTION));
+}
+
+/// A decoder that gets no request about the photo `name` until `folder` has a
+/// file "open".
+fn stuck_at(name: &str, folder: &Path) -> PathBuf {
+    let folder_name = folder.display();
+    // A test that failed takes the folder along.
+    let script = format!(
+        "#!/bin/sh\n\
+         perl -e '$| = 1; while (sysread STDIN, $_, 65536) {{\n\
+         if (/\\Q{name}\\E/) {{ select undef, undef, undef, 0.02\n\
+         while -d \"{folder_name}\" && ! -e \"{folder_name}/open\"; }}\n\
+         print; }}' | '{DECODER}'\n"
+    );
+    let path = folder.join("decoder");
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[test]
+fn a_photo_still_being_read_gets_a_correction_made_meanwhile() {
+    let fixture = Fixture::new();
+    for number in 0..6 {
+        photo(
+            &fixture,
+            &format!("f{number}"),
+            BLUE,
+            &fujifilm(20 + number),
+        );
+    }
+    photo(&fixture, "z", RED, &canon(105));
+    let decoder = tempfile::tempdir().unwrap();
+    let mut config = fixture.window_config();
+    config.library.decoder = stuck_at("f5.jpg", decoder.path());
+    let mut window = fixture.window_with(config);
+    let unread = |app: &CullerApp| {
+        let photos = app.library.photos().iter();
+        let unread = photos.filter(|photo| !app.library.is_read(photo.id));
+        unread.map(|photo| photo.id).collect::<Vec<_>>()
+    };
+    window.until("all but one", |app| {
+        app.library.photos().len() == 7 && unread(app).len() == 1
+    });
+    let last = window.id("f5");
+    assert_eq!(unread(window.app()), [last]);
+    select(&mut window, &["f4", "z"]);
+    choose(&mut window, SAME);
+    assert!(has(&window, "Still reading 1 photo."));
+    window.click("The Canon EOS R5 is right");
+    assert!(has(&window, "5 photos get a later time."));
+    assert!(has(&window, "Still reading 1 photo, which may change too."));
+    window.click("Correct the X-T5");
+    assert_eq!(unread(window.app()), [last]);
+    fs::write(decoder.path().join("open"), "").unwrap();
+    settle(&mut window, 7);
+    // f4 was taken 24 seconds after the hour, and gets the time of z.
+    for number in 0..6 {
+        let name = format!("f{number}");
+        assert_eq!(time(&mut window, &name), 101 + i64::from(number));
+    }
+    assert_eq!(time(&mut window, "z"), 105);
+}
+
 #[test]
 fn photos_that_tell_nothing_are_refused_with_the_reason() {
     let fixture = event();
@@ -333,6 +549,10 @@ fn the_nearest_folder_counts_when_subfolders_are_shown_too() {
     settle(&mut window, 3);
     choose(&mut window, SAME);
     window.click("The Canon EOS R5 is right");
+    assert!(has(
+        &window,
+        "This counts for “evening” and the folders in it."
+    ));
     window.click("Correct the X-T5");
     assert_eq!(time(&mut window, "f1"), 100);
     assert_eq!(time(&mut window, "f2"), 47);
@@ -583,6 +803,17 @@ fn the_order_by_name_stays_when_a_clock_is_corrected() {
     assert_eq!(window.shown(), RIGHT);
 }
 
+fn median_frame(window: &mut Window) -> Duration {
+    let times = (0..101).map(|_| {
+        let start = Instant::now();
+        window.harness.step();
+        start.elapsed()
+    });
+    let mut times: Vec<_> = times.collect();
+    times.sort();
+    times[50]
+}
+
 /// `cargo test --release -p culler-app --test clocks -- --ignored --nocapture`
 #[test]
 #[ignore = "a measurement"]
@@ -608,12 +839,25 @@ fn time_of_a_change_with_6000_photos() {
         window.harness.step();
         times.push(start.elapsed());
     }
+    println!("the frame of a change: {times:?}");
+    let usual = median_frame(&mut window);
+    // Both cameras have a correction now.
+    correct(&mut window, 0, "7");
+    let pair = [window.id("00000"), window.id("00001")];
+    window.app().selection.click(pair[0]);
+    window.app().selection.toggle(pair[1]);
+    choose(&mut window, SAME);
+    window.harness.run_steps(30);
+    window
+        .harness
+        .get_by_label("The Canon EOS R5 is right")
+        .click();
     let start = Instant::now();
     window.harness.step();
-    println!(
-        "the frame of a change: {times:?}, a usual frame: {:?}",
-        start.elapsed()
-    );
+    println!("the frame of an answer: {:?}", start.elapsed());
+    window.harness.run();
+    let open = median_frame(&mut window);
+    println!("a usual frame: {usual:?}, one of the question: {open:?}");
 }
 
 /// A stage with a singer: the Canon's pictures are warm and wide, those of the
@@ -711,6 +955,13 @@ fn frames() {
         save(&mut window, "4-corrected");
         window.app().selection.click(both[0]);
         save(&mut window, "7-details");
+        let other = window.id("DSCF0510");
+        window.app().selection.click(other);
+        window.app().selection.toggle(both[1]);
+        choose(&mut window, SAME);
+        window.click("The Canon EOS R5 is right");
+        save(&mut window, "8-again");
+        window.click("Cancel");
         let other = Exif::at(290_000).model(CANON).serial("0816");
         fixture.write("IMG_9001.jpg", jpeg(&scene(3, false), Some(other.bytes())));
         let phone = Exif::at(310_000).model("Phone 12");
@@ -720,7 +971,13 @@ fn frames() {
         choose(&mut window, CLOCKS);
         save(&mut window, "5-cameras");
         let count = window.harness.get_all_by_role(Role::SpinButton).count();
+        let fields = window.harness.get_all_by_role(Role::SpinButton);
+        // In a small window the last camera is further down in the list.
+        fields.last().unwrap().scroll_to_me();
         type_part(&mut window, count / 4 - 1, "min", "90");
+        assert!(has(&window, "instead of"));
         save(&mut window, "6-typed");
+        type_part(&mut window, count / 4 - 1, "h", "99999999");
+        save(&mut window, "9-limited");
     }
 }

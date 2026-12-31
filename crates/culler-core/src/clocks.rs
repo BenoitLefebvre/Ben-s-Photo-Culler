@@ -30,6 +30,10 @@ impl Correction {
             .then_some(Self(seconds))
     }
 
+    pub fn most(is_back: bool) -> Self {
+        Self(if is_back { -Self::MOST } else { Self::MOST })
+    }
+
     pub fn seconds(self) -> i64 {
         self.0
     }
@@ -426,16 +430,25 @@ mod tests {
         let mut clocks = Clocks::default();
         let unknown = CameraKey::default();
         assert_eq!(clocks.set(Path::new("/p"), &unknown, plus(80)), None);
-        assert_eq!(
-            clocks.correction(Path::new("/p"), &unknown),
-            Correction::NONE
-        );
+        assert_eq!(clocks, Clocks::default());
+        // Nor does it get the correction of a camera that is known.
+        clocks.set(Path::new("/p"), &fujifilm(), plus(80));
+        assert_eq!(clocks.set(Path::new("/p/a"), &unknown, plus(80)), None);
+        assert_eq!(clocks.all(), [(Path::new("/p"), &fujifilm(), plus(80))]);
+        for folder in ["/p", "/p/a"] {
+            let correction = clocks.correction(Path::new(folder), &unknown);
+            assert_eq!(correction, Correction::NONE);
+        }
+        // A camera is no time, however its clock is corrected.
         let timeless = Reading {
             camera: fujifilm(),
-            correction: plus(80),
+            correction: clocks.correction(Path::new("/p"), &fujifilm()),
             ..Reading::default()
         };
+        assert_eq!(timeless.correction, plus(80));
         assert_eq!(timeless.time(), None);
+        let good = reading(canon(), 0);
+        assert_eq!(match_clock(&good, &timeless), Err(Mismatch::NoTime(false)));
     }
 
     #[test]

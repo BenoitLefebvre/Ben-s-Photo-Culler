@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use culler_core::{CameraKey, ClockStep, Clocks, Correction, Edit, Photo, PhotoId, Reading};
+use culler_core::{CameraKey, ClockStep, Clocks, Correction, Edit, Photo, PhotoId, Reading, Taken};
 
 use super::Library;
 
@@ -171,12 +171,13 @@ impl Library {
             let correction = correction_of(photo, reading, clocks);
             if let Some(own) = reading.own {
                 changed += usize::from(correction != reading.correction);
-                all.push((correction.apply(own), reading.nanos, photo.id));
+                let time = correction.apply(own);
+                let taken = Taken::new(photo, Some(time), reading.nanos);
+                all.push((taken, photo.id, time));
             }
         }
-        // Those of one moment stay in the order of their paths.
-        all.sort_by_key(|&(time, nanos, _)| (time, nanos));
-        let at = pair.map(|id| all.iter().position(|(.., other)| *other == id));
+        all.sort_unstable_by(|(a, ..), (b, ..)| a.order(b));
+        let at = pair.map(|id| all.iter().position(|(_, other, _)| *other == id));
         let middle = match at {
             [Some(a), Some(b)] if a.abs_diff(b) < count => (a + b).div_ceil(2),
             [a, b] => b.or(a).unwrap_or(0),
@@ -185,7 +186,7 @@ impl Library {
         let start = middle.saturating_sub(count / 2).min(last);
         let around = all.iter().skip(start).take(count);
         Forecast {
-            around: around.map(|&(time, _, id)| (id, time)).collect(),
+            around: around.map(|&(_, id, time)| (id, time)).collect(),
             changed,
         }
     }

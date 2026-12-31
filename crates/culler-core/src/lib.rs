@@ -34,4 +34,4 @@ pub use search::{NameIndex, NameMatches, copied_names};
 pub use selection::{Selection, step};
 pub use stack::{CameraKey, Shot, Stack, StackId, Stacks};
 pub use undo::{Edit, Item, Step, UndoStack, Values};
-pub use view::{Sort, SortKey, visible};
+pub use view::{Sort, SortKey, Taken, visible};

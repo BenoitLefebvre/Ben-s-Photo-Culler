@@ -8,6 +8,7 @@ const LONG: u16 = 4;
 #[derive(Clone)]
 pub struct Exif {
     millis: u32,
+    has_time: bool,
     has_fraction: bool,
     model: String,
     serial: Option<String>,
@@ -18,10 +19,16 @@ impl Exif {
     pub fn at(millis: u32) -> Self {
         Self {
             millis,
+            has_time: true,
             has_fraction: true,
             model: "Test Camera".into(),
             serial: None,
         }
+    }
+
+    pub fn without_time(mut self) -> Self {
+        self.has_time = false;
+        self.without_fraction()
     }
 
     pub fn without_fraction(mut self) -> Self {
@@ -42,7 +49,10 @@ impl Exif {
     pub fn bytes(&self) -> Vec<u8> {
         let seconds = self.millis / 1000;
         let time = format!("2024:02:03 04:{:02}:{:02}", seconds / 60, seconds % 60);
-        let mut exif = vec![(0x9003, time)];
+        let mut exif = Vec::new();
+        if self.has_time {
+            exif.push((0x9003, time));
+        }
         if self.has_fraction {
             exif.push((0x9291, format!("{:03}", self.millis % 1000)));
         }

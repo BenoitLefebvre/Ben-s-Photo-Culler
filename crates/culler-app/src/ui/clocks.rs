@@ -26,7 +26,7 @@ const CARD: Vec2 = vec2(355.0, 256.0);
 const CARD_PICTURE: f32 = 172.0;
 const SMALL_PICTURE: f32 = 64.0;
 /// The space for what follows from the answer, which is kept free before.
-const OUTCOME: f32 = 158.0;
+const OUTCOME: f32 = 178.0;
 
 /// What the user has decided.
 enum Decision {
@@ -239,19 +239,24 @@ fn numbers(ui: &mut Ui, known: &CameraPhotos, draft: &mut Draft) {
             }
         }
         ui.label("by");
-        // More than usual, so that 90 minutes can be typed as such.
         let units = [
-            ("days", " d", 36_500),
-            ("hours", " h", 999),
-            ("minutes", " min", 9_999),
-            ("seconds", " s", 99_999),
+            ("days", " d"),
+            ("hours", " h"),
+            ("minutes", " min"),
+            ("seconds", " s"),
         ];
-        let mut is_in_use = false;
-        for ((unit, suffix, most), part) in units.into_iter().zip(&mut draft.parts) {
-            let field = DragValue::new(part).range(0..=most).suffix(suffix);
-            let field = ui.add(field.speed(0.1).max_decimals(0));
+        let (mut is_in_use, mut has_changed) = (false, false);
+        for ((unit, suffix), part) in units.into_iter().zip(&mut draft.parts) {
+            // Each takes more than usual, so that 90 minutes can be typed as
+            // such, and more than can count, which the draft then says.
+            let field = DragValue::new(part).range(0..=2 * Correction::MOST);
+            let field = ui.add(field.suffix(suffix).speed(0.1).max_decimals(0));
             is_in_use |= field.has_focus() || field.dragged();
+            has_changed |= field.changed();
             field.on_hover_text(format!("Click to type the {unit}, or drag"));
+        }
+        if has_changed {
+            draft.changed();
         }
         if !is_in_use {
             draft.tidy();
@@ -261,6 +266,9 @@ fn numbers(ui: &mut Ui, known: &CameraPhotos, draft: &mut Draft) {
             *draft = Draft::new(Correction::NONE);
         }
     });
+    if draft.is_limited() {
+        ui.label("A clock can be corrected by at most 100 years, so that is what counts.");
+    }
 }
 
 /// What the correction does to the first photo.
@@ -367,7 +375,7 @@ fn question(ui: &mut Ui, app: &mut CullerApp, moment: &mut Moment) -> Option<Dec
     let Some(right) = moment.right else {
         return buttons(ui, "Correct the other camera", false);
     };
-    let name = name_of(app, moment.photos[1 - right]);
+    let name = moment.camera_name(&app.library, moment.photos[1 - right]);
     let is_new = moment
         .outcome
         .as_ref()
@@ -381,16 +389,11 @@ fn within(ui: &mut Ui, rect: Rect) -> Ui {
     ui.new_child(UiBuilder::new().max_rect(rect).layout(layout))
 }
 
-fn name_of(app: &CullerApp, id: PhotoId) -> String {
-    let reading = app.library.reading(id);
-    reading.map_or_else(String::new, |reading| app.camera_name(&reading.camera))
-}
-
 /// One of the two photos. True if the user says that it has the right time.
 fn card(ui: &mut Ui, app: &mut CullerApp, moment: &Moment, at: usize) -> bool {
     let id = moment.photos[at];
     let is_chosen = moment.right == Some(at);
-    let name = name_of(app, id);
+    let name = moment.camera_name(&app.library, id);
     let (rect, response) = ui.allocate_exact_size(CARD, Sense::click());
     let says = format!("The {name} is right");
     response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, is_chosen, &says));
@@ -455,26 +458,49 @@ fn outcome(ui: &mut Ui, app: &mut CullerApp, moment: &Moment) {
             "Click the photo whose time is right. You then see what changes before \
              anything does.",
         );
+        if moment.unread > 0 {
+            let unread = plural(moment.unread, "photo");
+            weak(ui, format!("Still reading {unread}."));
+        }
         return;
     };
-    let name = name_of(app, moment.photos[1 - right]);
+    let name = moment.camera_name(&app.library, moment.photos[1 - right]);
     let changed = outcome.forecast.changed;
-    let correction = outcome.correction;
-    let size = correction.size();
+    let was = |correction: Correction| match correction.seconds() {
+        0 => "right".to_owned(),
+        1.. => format!("{} behind", correction.size()),
+        _ => format!("{} ahead", correction.size()),
+    };
+    let (now, before) = (outcome.correction, outcome.before);
+    let was = match before {
+        Correction::NONE => was(now),
+        _ => format!("{}, not {}", was(now), was(before)),
+    };
+    // Which may be the other way than the whole correction.
+    let direction = match now.seconds() > before.seconds() {
+        true => "a later",
+        false => "an earlier",
+    };
     let photos = match changed {
         1 => "1 photo gets".to_owned(),
         many => format!("{} photos get", count(many)),
     };
-    let text = match correction.seconds() {
-        _ if changed == 0 => "Both clocks agree already. There is nothing to correct.".to_owned(),
-        0 => format!("The clock of the {name} was right. Its correction is taken back."),
-        1.. => format!("The clock of the {name} was {size} behind. {photos} a later time."),
-        _ => format!("The clock of the {name} was {size} ahead. {photos} an earlier time."),
+    let text = match changed {
+        0 => "Both clocks agree already. Nothing changes.".to_owned(),
+        _ => format!("The clock of the {name} was {was}. {photos} {direction} time."),
     };
     ui.add(Label::new(RichText::new(text).strong()).wrap());
     if changed == 0 {
         return;
     }
+    let folder = crate::tree::name(&outcome.folder);
+    let folder = marks::shorten(ui, &folder, &theme::body(), 200.0);
+    let mut about = format!("This counts for “{folder}” and the folders in it.");
+    if moment.unread > 0 {
+        let unread = plural(moment.unread, "photo");
+        about += &format!(" Still reading {unread}, which may change too.");
+    }
+    weak(ui, about);
     weak(ui, "The photos around it in their new order:");
     let around = outcome.forecast.around.clone();
     ui.horizontal_top(|ui| {
@@ -482,20 +508,26 @@ fn outcome(ui: &mut Ui, app: &mut CullerApp, moment: &Moment) {
         ui.spacing_mut().item_spacing.x = gap;
         let width = (QUESTION_WIDTH - gap * (AROUND - 1) as f32) / AROUND as f32;
         for (id, time) in around {
-            small(ui, app, id, time, width, moment.photos.contains(&id));
+            small(ui, app, moment, (id, time), width);
         }
     });
 }
 
 /// A photo in the new order.
-fn small(ui: &mut Ui, app: &mut CullerApp, id: PhotoId, time: i64, width: f32, is_asked: bool) {
+fn small(
+    ui: &mut Ui,
+    app: &mut CullerApp,
+    moment: &Moment,
+    (id, time): (PhotoId, i64),
+    width: f32,
+) {
     ui.vertical(|ui| {
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 1.0;
         let (area, _) = ui.allocate_exact_size(vec2(width, SMALL_PICTURE), Sense::hover());
         ui.painter().rect_filled(area, 2.0, theme::GRID);
         picture(ui, app, id, area.shrink(3.0));
-        if is_asked {
+        if moment.photos.contains(&id) {
             let line = Stroke::new(2.0, theme::ACCENT);
             let radius = CornerRadius::same(2);
             ui.painter()
@@ -505,7 +537,7 @@ fn small(ui: &mut Ui, app: &mut CullerApp, id: PhotoId, time: i64, width: f32, i
         let time = taken(time);
         let clock = time.rsplit(' ').next().unwrap_or_default().to_owned();
         ui.label(clock);
-        let name = RichText::new(name_of(app, id)).font(theme::small());
+        let name = RichText::new(moment.camera_name(&app.library, id)).font(theme::small());
         ui.add(Label::new(name.color(theme::WEAK_TEXT)).truncate());
     });
 }
