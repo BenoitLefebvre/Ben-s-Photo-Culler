@@ -81,23 +81,25 @@ impl Past<'_> {
         if mains.iter().any(|p| base(p) != base(main)) {
             return Err(refused());
         }
-        if is_sidecar(path) && self.keeps_owner(kin, path, back) {
-            return Ok(None);
+        let mut known = None;
+        if is_sidecar(path) {
+            if self.keeps_owner(kin, path, back) {
+                return Ok(None);
+            }
+            known = self.known_owner(kin, path)?;
         }
         let is_owner = |p: &Moved| owners.iter().any(|o| std::ptr::eq(*o, p));
         let has_others = Kin::near(&kin.old, &main.from).iter().any(|p| !is_owner(p))
             || kin.claimed.contains(&place(&main.from));
-        if !has_others {
+        // One that was not read can be that of any of several photos.
+        let is_safe = || {
+            let is_read = !is_sidecar(path) || self.named.contains_key(&spelled(path));
+            is_read || mains.len() == 1 || self.are_alike(kin, path, back)
+        };
+        if !has_others && known.is_none() && is_safe() {
             return Ok(None);
         }
         // Named after its photo alone, it cannot become another one's.
-        let named = self.named.get(&spelled(path)).copied();
-        let claimants = self.claimants(kin, path, false);
-        let known = owner(&claimants, path, named).filter(|_| named.is_some());
-        let known = known.and_then(|c| {
-            let near = Kin::near(&kin.new, path);
-            near.iter().copied().find(|p| p.to() == c.now)
-        });
         let single = match mains[..] {
             [only] => Some(only),
             _ => None,
@@ -109,6 +111,32 @@ impl Past<'_> {
             }
             _ => Err(refused()),
         }
+    }
+
+    /// The photo of the family that the `NAME.xmp` at `path` belongs to, if it was
+    /// read and that is certain. Fails if it is that of a photo that never moved.
+    fn known_owner<'b>(&self, kin: &Kin<'b>, path: &Path) -> Result<Option<&'b Moved>, String> {
+        let Some(&named) = self.named.get(&spelled(path)) else {
+            return Ok(None);
+        };
+        let claimants = self.claimants(kin, path, false);
+        let Some(known) = owner(&claimants, path, Some(named)) else {
+            return Ok(None);
+        };
+        let mut near = Kin::near(&kin.new, path).iter().copied();
+        let found = near.find(|p| p.to() == known.now);
+        let stayed = || format!("{} belongs to another photo now", name_of(path));
+        found.map(Some).ok_or_else(stayed)
+    }
+
+    /// Whether the photos that share a name are spelled alike, at both places.
+    fn are_alike(&self, kin: &Kin, path: &Path, back: &Path) -> bool {
+        [(path, false), (back, true)].iter().all(|&(path, is_old)| {
+            let photos = self.claimants(kin, path, is_old);
+            let mut bases = photos.iter().map(|c| stem_of(name_of(c.path)));
+            let first = bases.next();
+            bases.all(|base| Some(base) == first)
+        })
     }
 
     /// The photos with a claim to the base name of `path`: those of the family,
@@ -149,11 +177,6 @@ impl Past<'_> {
         }
         // Whoever it is, it is one of the same photos, with the same extensions.
         let paths = |c: &[Claimant]| c.iter().map(|c| c.now.to_owned()).collect::<HashSet<_>>();
-        let is_alike = |photos: &[Claimant]| {
-            let mut bases = photos.iter().map(|c| stem_of(name_of(c.path)));
-            let first = bases.next();
-            bases.all(|base| Some(base) == first)
-        };
-        paths(&now) == paths(&then) && is_alike(&now) && is_alike(&then)
+        paths(&now) == paths(&then) && self.are_alike(kin, path, back)
     }
 }

@@ -1093,6 +1093,50 @@ fn the_spelling_says_whose_a_sidecar_is_after_a_rating() {
 }
 
 #[test]
+fn a_sidecar_does_not_go_back_to_a_name_that_is_another_photos() {
+    // B.xmp is spelled like the DNG, and A.xmp would be that of the CR3.
+    let names = ["A.CR3", "A.dng"];
+    let plan = renamed(&names, &[("A.CR3", "b"), ("A.dng", "B")]).unwrap();
+    let rated = format!("{UNCLAIMED}<!--1-->");
+    let undo = undone_after(&names, &plan, &[("B.xmp", Some(&rated))]);
+    let steps = all_steps(&undo).concat();
+    assert!(steps.contains(&"B.xmp > A.dng.xmp".to_owned()), "{undo:?}");
+    // Not read, it can be that of either.
+    let undo = undone_after(&names, &plan, &[("B.xmp", Some("rated"))]);
+    assert!(undo.units.is_empty(), "{undo:?}");
+    let reason = "it is not clear which photo B.xmp belongs to";
+    let reasons = reasons(&undo.skipped);
+    assert!(reasons.iter().any(|(_, r)| *r == reason), "{reasons:?}");
+}
+
+#[test]
+fn an_empty_file_type_in_a_sidecar_counts_as_none() {
+    // It came with the PSD, and is now the CR3's. The PNG stays.
+    let names = ["A.CR3", "A.png", "A.psd", "A.xmp"];
+    let files = files_for(&names, "psd");
+    let groups = groups(&scanned(&files), &entries(&files));
+    let mut groups: Vec<Group> = groups.into_iter().flatten().collect();
+    groups.retain(|g| !g.primary().ends_with("A.png"));
+    let to = Path::new("/p/t");
+    let plan = plan_transfer(&groups, to, &[], Work::Move, OnClash::Skip);
+    let rated = random::sidecar(2, "");
+    let undo = undone_after(&names, &plan, &[("t/A.xmp", Some(&rated))]);
+    let steps = all_steps(&undo).concat();
+    assert!(steps.contains(&"t/A.xmp > A.xmp".to_owned()), "{undo:?}");
+}
+
+#[test]
+fn a_sidecar_that_is_now_that_of_a_photo_that_never_moved_stays() {
+    let mut plan = renamed(&["A.dng", "A.xmp"], &[("A.dng", "a")]).unwrap();
+    plan.units[0].beside.push("/p/a.CR3".into());
+    let names = ["a.CR3", "A.dng", "A.xmp"];
+    let rated = format!("{UNCLAIMED}<!--1-->");
+    let undo = undone_after(&names, &plan, &[("a.xmp", Some(&rated))]);
+    let reason = "a.xmp belongs to another photo now";
+    assert_eq!(reasons(&undo.skipped), [("a.dng".into(), reason)]);
+}
+
+#[test]
 fn photos_that_swap_their_spelling_go_together() {
     // Between the two, A.xmp would be that of the HEIF.
     let names = ["A.heic", "a.jpg", "a.psd", "a.xmp"];

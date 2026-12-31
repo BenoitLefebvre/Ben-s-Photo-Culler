@@ -57,9 +57,11 @@ pub struct Folder {
     pub path: PathBuf,
     pub files: Vec<Entry>,
     /// The file type that each sidecar names (`XmpData::sidecar_for_extension`),
-    /// `None` for one that names none. Leave out those that were not read: undo
-    /// can then give one a longer name, which not every program finds. Only a
-    /// `NAME.xmp` that was written since the work has to be read.
+    /// `None` for one that names none. Always fill it in, but leave out those that
+    /// cannot be read. Undo can give such a one a longer name, which not every
+    /// program finds, can give it to the photo it came with although it names
+    /// another one, or can leave its photo where it is. Only a `NAME.xmp` that was
+    /// written since the work has to be read.
     pub named: HashMap<PathBuf, Option<String>>,
 }
 
@@ -252,7 +254,10 @@ impl<'a> Past<'a> {
             near,
             ends: files.iter().flatten().map(|f| spelled(f.to())).collect(),
             origins: files.iter().flatten().map(|f| key(&f.from)).collect(),
-            named: named.map(|(p, n)| (spelled(p), n.as_deref())).collect(),
+            // An empty file type is none, as in a scan.
+            named: named
+                .map(|(p, n)| (spelled(p), n.as_deref().filter(|n| !n.is_empty())))
+                .collect(),
             files,
         }
     }
