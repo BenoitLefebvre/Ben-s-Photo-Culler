@@ -169,7 +169,7 @@ pub fn drop_until_search(events: &mut Vec<Event>) {
     });
 }
 
-fn command_of(event: &Event) -> Option<Command> {
+pub(crate) fn command_of(event: &Event) -> Option<Command> {
     let &Event::Key {
         key,
         physical_key,
@@ -180,6 +180,10 @@ fn command_of(event: &Event) -> Option<Command> {
     else {
         return None;
     };
+    // It is typed with a digit on some keyboards, such as Canadian French ones.
+    if key == Key::Questionmark {
+        return None;
+    }
     let digit = physical_key.filter(|key| (Key::Num0..=Key::Num9).contains(key));
     let command = command_for(digit.unwrap_or(key), modifiers)?;
     // Holding a key down must not switch a label on and off.
@@ -291,6 +295,9 @@ mod tests {
         assert_eq!(command_of(&quote), Some(Command::Rate(3)));
         let shifted = press(Key::Num3, Some(Key::Num3), Modifiers::SHIFT, false);
         assert_eq!(command_of(&shifted), Some(Command::Rate(3)));
+        // A Canadian French keyboard has the question mark on 6.
+        let question = press(Key::Questionmark, Some(Key::Num6), Modifiers::SHIFT, false);
+        assert_eq!(command_of(&question), None);
         // Letters go by what is printed on the key.
         let z = press(Key::Z, Some(Key::W), Modifiers::NONE, false);
         assert_eq!(command_of(&z), Some(Command::ToggleZoom));

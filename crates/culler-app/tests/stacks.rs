@@ -917,7 +917,7 @@ fn toolbar(window: &Window) -> Vec<egui::Rect> {
     let nodes = roles.flat_map(|role| window.harness.query_all_by_role(role));
     let mut places: Vec<_> = nodes.map(|node| node.rect()).collect();
     // The toolbar is below the name bar, which is 44 points high.
-    places.retain(|rect| rect.top() < 64.0);
+    places.retain(|rect| (44.0..64.0).contains(&rect.top()));
     places.sort_by(|a, b| a.left().total_cmp(&b.left()));
     places
 }

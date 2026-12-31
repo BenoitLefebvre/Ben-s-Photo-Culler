@@ -10,6 +10,7 @@ mod inspect;
 mod loupe;
 mod progress;
 mod search;
+mod shortcuts;
 mod stacks;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -42,6 +43,7 @@ pub(crate) use inspect::why_no_focus;
 use loupe::LoupeState;
 pub(crate) use loupe::{Around, Message, Said};
 pub(crate) use search::NameSearch;
+use shortcuts::Shortcuts;
 pub(crate) use stacks::InStack;
 use stacks::StackState;
 
@@ -216,6 +218,7 @@ pub struct CullerApp {
     /// The keyboard was in a text field when the last frame was done, so what is
     /// typed is for that.
     was_typing: bool,
+    pub(crate) shortcuts: Shortcuts,
     /// Text for the clipboard.
     copied: Option<String>,
     /// Where each photo was in the library when last looked up.
@@ -281,6 +284,7 @@ impl CullerApp {
             is_reveal_due: false,
             seen_focus: None,
             was_typing: false,
+            shortcuts: Shortcuts::default(),
             copied: None,
             index: HashMap::new(),
             is_stale: false,
@@ -819,6 +823,7 @@ impl eframe::App for CullerApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         platform::tag_display_p3(frame);
+        self.update_shortcuts(ui.ctx());
         self.notice_click(ui.ctx());
         self.settle(ui.ctx());
         self.update_stacks();
