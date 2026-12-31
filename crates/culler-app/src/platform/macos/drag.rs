@@ -51,7 +51,9 @@ define_class!(
     // SAFETY: the methods have the signatures of the protocol.
     unsafe impl NSDraggingSource for Source {
         /// The same for other apps and for our own window, whose answer is
-        /// always "copy": it would refuse everything else.
+        /// always "copy": it would refuse everything else. Finder and the Trash
+        /// in the Dock go by this. But every app gets the real paths, and could
+        /// still change the files, as with "Open in": this is no protection.
         #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
         fn mask(&self, _: &NSDraggingSession, _: NSDraggingContext) -> NSDragOperation {
             NSDragOperation::Copy
@@ -65,13 +67,7 @@ define_class!(
 
         #[unsafe(method(draggingSession:endedAtPoint:operation:))]
         fn ended(&self, _: &NSDraggingSession, _: NSPoint, operation: NSDragOperation) {
-            IS_DRAGGING.set(false);
-            IS_RELEASE_DUE.set(true);
-            if let Some(done) = self.ivars().take() {
-                done(DragResult {
-                    was_dropped: operation != NSDragOperation::None,
-                });
-            }
+            self.finish(operation != NSDragOperation::None);
         }
     }
 );
@@ -81,6 +77,15 @@ impl Source {
         let this = Self::alloc(mtm).set_ivars(Cell::new(Some(done)));
         // SAFETY: the signature of `init` of NSObject.
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// The first call counts. A later one could be about another drag.
+    fn finish(&self, was_dropped: bool) {
+        if let Some(done) = self.ivars().take() {
+            IS_DRAGGING.set(false);
+            IS_RELEASE_DUE.set(true);
+            done(DragResult { was_dropped });
+        }
     }
 }
 
@@ -106,17 +111,35 @@ pub fn start_drag(frame: &eframe::Frame, files: &[PathBuf], label: &str, done: D
         let Some(items) = items(files, label, at) else {
             return false;
         };
-        let source = Source::new(mtm, done);
-        // Before the call, in case that ends the drag at once.
-        IS_DRAGGING.set(true);
-        SOURCE.replace(Some(source.clone()));
-        let source = ProtocolObject::from_ref(&*source);
         let items = NSArray::from_retained_slice(&items);
-        let session = view.beginDraggingSessionWithItems_event_source(&items, &event, source);
-        // The other items have no picture that could be piled up.
-        session.setDraggingFormation(NSDraggingFormation::None);
-        true
+        begin(&view, &items, &event, Source::new(mtm, done))
     })
+}
+
+/// `view` is an `NSView`. False if macOS refuses.
+fn begin(
+    view: &AnyObject,
+    items: &NSArray<NSDraggingItem>,
+    event: &NSEvent,
+    source: Retained<Source>,
+) -> bool {
+    // Before the call, in case that ends the drag at once.
+    IS_DRAGGING.set(true);
+    SOURCE.replace(Some(source.clone()));
+    let source: &ProtocolObject<dyn NSDraggingSource> = ProtocolObject::from_ref(&*source);
+    // SAFETY: the signature of the method, which is not promised to return a
+    // session although its binding says so.
+    let session: Option<Retained<NSDraggingSession>> = unsafe {
+        msg_send![view, beginDraggingSessionWithItems: items, event: event, source: source]
+    };
+    let Some(session) = session else {
+        IS_DRAGGING.set(false);
+        SOURCE.take();
+        return false;
+    };
+    // The other items have no picture that could be piled up.
+    session.setDraggingFormation(NSDraggingFormation::None);
+    true
 }
 
 /// Whether macOS still follows a drag of `start_drag`.
@@ -143,7 +166,25 @@ fn modifiers_of(flags: NSEventModifierFlags) -> Modifiers {
 
 /// Tells egui that the button is up, once after each drag. macOS keeps that to
 /// itself. For `eframe::App::raw_input_hook`.
+///
+/// macOS keeps presses to itself too, as long as it follows a drag. So with one,
+/// a drag whose end was never told is over.
 pub fn end_drag_input(raw: &mut RawInput) {
+    let is_press = |event: &Event| {
+        matches!(
+            event,
+            Event::PointerButton {
+                button: PointerButton::Primary,
+                pressed: true,
+                ..
+            }
+        )
+    };
+    if is_dragging_out() && raw.events.iter().any(is_press) {
+        let source = SOURCE.with_borrow(Clone::clone);
+        source.inspect(|source| source.finish(false));
+        IS_DRAGGING.set(false);
+    }
     if !IS_RELEASE_DUE.take() {
         return;
     }
@@ -407,6 +448,95 @@ mod tests {
                 Event::PointerMoved(_),
             ]
         ));
+    }
+
+    #[test]
+    fn a_press_proves_that_the_drag_is_over() {
+        let told = Rc::new(RefCell::new(Vec::new()));
+        let results = Rc::clone(&told);
+        let lost = source(Box::new(move |result| {
+            results.borrow_mut().push(result.was_dropped);
+        }));
+        IS_DRAGGING.set(true);
+        SOURCE.replace(Some(lost.clone()));
+        let button = |button, pressed| Event::PointerButton {
+            pos: pos2(5.0, 5.0),
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let hook = |events: Vec<Event>| {
+            let mut raw = RawInput {
+                events,
+                ..RawInput::default()
+            };
+            end_drag_input(&mut raw);
+            raw.events
+        };
+        for others in [
+            vec![Event::PointerMoved(pos2(5.0, 5.0))],
+            vec![button(PointerButton::Secondary, true)],
+            vec![button(PointerButton::Primary, false)],
+        ] {
+            assert_eq!(hook(others.clone()), others);
+            assert!(is_dragging_out() && told.borrow().is_empty());
+        }
+
+        let press = button(PointerButton::Primary, true);
+        let events = hook(vec![press.clone()]);
+        assert!(!is_dragging_out());
+        assert_eq!(told.take(), [false]);
+        let [release, Event::PointerGone, last] = &events[..] else {
+            panic!("{events:?}");
+        };
+        let is_release = matches!(release, Event::PointerButton { pressed: false, .. });
+        assert!(is_release && *last == press);
+
+        // The end that comes after all is not for the drag that runs by then.
+        IS_DRAGGING.set(true);
+        end(&lost, NSDragOperation::Copy);
+        assert!(is_dragging_out() && told.borrow().is_empty());
+        IS_DRAGGING.set(false);
+        assert_eq!(hook(vec![press.clone()]), [press]);
+    }
+
+    define_class!(
+        // SAFETY: NSObject asks nothing of its subclasses, and this has no `Drop`.
+        #[unsafe(super(NSObject))]
+        struct Refusing;
+
+        impl Refusing {
+            #[unsafe(method(beginDraggingSessionWithItems:event:source:))]
+            fn begin(&self, _: &AnyObject, _: &NSEvent, _: &AnyObject) -> *mut NSDraggingSession {
+                std::ptr::null_mut()
+            }
+        }
+    );
+
+    #[test]
+    fn a_drag_that_macos_refuses_is_none() {
+        // SAFETY: the signature of `init` of NSObject.
+        let view: Retained<Refusing> = unsafe { msg_send![Refusing::alloc(), init] };
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            NSEventType::LeftMouseDragged,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            0.0,
+            0,
+            None,
+            0,
+            1,
+            1.0,
+        );
+        let items = items(&["/a/1.jpg".into()], "1 photo", NSPoint::new(0.0, 0.0)).unwrap();
+        let items = NSArray::from_retained_slice(&items);
+        let source = source(Box::new(|_| panic!("no drag has ended")));
+        assert!(!begin(&view, &items, &event.unwrap(), source));
+        assert!(!is_dragging_out());
+        assert!(SOURCE.with_borrow(Option::is_none));
+        let mut raw = RawInput::default();
+        end_drag_input(&mut raw);
+        assert!(raw.events.is_empty());
     }
 
     #[test]
