@@ -170,7 +170,7 @@ fn fold(name: &str) -> String {
     file_name_key(Path::new(name))
 }
 
-fn is_same_spelling(a: &str, b: &str) -> bool {
+pub(crate) fn is_same_spelling(a: &str, b: &str) -> bool {
     a == b || a.nfc().eq(b.nfc())
 }
 

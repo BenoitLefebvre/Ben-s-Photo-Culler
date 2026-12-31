@@ -6,7 +6,7 @@ mod window;
 
 use std::collections::BTreeMap;
 
-use culler_app::app::{Config, CullerApp};
+use culler_app::app::{Config, CullerApp, Mode};
 use culler_core::{PhotoId, Section, SortKey, Value};
 use eframe::egui::accesskit::Role;
 use eframe::egui::{Event, Id, Key, Modifiers, Shape, vec2};
@@ -1031,6 +1031,48 @@ fn a_photo_alone_on_the_screen_can_be_renamed() {
 }
 
 #[test]
+fn compared_photos_stay_compared_when_they_are_renamed() {
+    let fixture = four();
+    let before = files(fixture.folder.path());
+    let mut window = loaded(&fixture, 4);
+    window.click_cell("a.jpg", Modifiers::NONE);
+    window.click_cell("b.jpg", CMD);
+    window.click_cell("c.jpg", CMD);
+    window.press(Key::C);
+    window.press(Key::ArrowLeft);
+    let compared = |window: &mut Window| {
+        let app = window.app();
+        let panes: Vec<_> = app.compared().into_iter().map(|(id, _)| id).collect();
+        (panes, app.selection.focused(), app.selection.ids())
+    };
+    let photos = compared(&mut window);
+    assert_eq!(photos.0.len(), 3);
+    for is_alone in [false, true] {
+        if is_alone {
+            window.press(Key::F);
+            assert!(window.app().is_full_screen());
+        }
+        open(&mut window);
+        let done = rename(&mut window);
+        assert_eq!(done.len(), 3);
+        assert_eq!(done[1], ("b.jpg".into(), "20240203_040001_b".into()));
+        assert_eq!(window.app().mode, Mode::Compare);
+        assert_eq!(compared(&mut window), photos);
+        assert!(has(&window, "3 photos renamed."));
+        assert!(has(&window, "Photo 20240203_040001_b.jpg"));
+        window.click("Undo");
+        until_done(&mut window);
+        assert_eq!(files(fixture.folder.path()), before);
+        assert_eq!(window.app().mode, Mode::Compare);
+        assert_eq!(compared(&mut window), photos);
+        assert!(has(&window, "Photo b.jpg"));
+    }
+    window.press(Key::Num2);
+    window.until("the rating", |app| app.library.pending_saves() == 0);
+    assert_eq!(rating_in(&fixture.path("b.xmp")), Some(Rating::Stars(2)));
+}
+
+#[test]
 fn photos_that_go_are_left_out() {
     let fixture = four();
     let mut window = loaded(&fixture, 4);
@@ -1228,7 +1270,7 @@ fn a_name_taken_meanwhile_is_told_before_anything_is_renamed() {
     refuse(&mut window);
     assert!(has(&window, "Nothing was renamed: 1 photo has a problem."));
     let row = "b.jpg becomes 20240203_040001_b.jpg: \
-               The name 20240203_040001_b.jpg is taken.";
+               The file 20240203_040001_b.xmp is in the way.";
     assert_eq!(rows(&window)[1], row);
     assert!(rows(&window)[0].ends_with("_a.jpg"));
     assert_eq!(files(fixture.folder.path()), before);
@@ -1324,6 +1366,46 @@ fn it_waits_for_ratings_that_are_not_saved_yet() {
     std::thread::sleep(Duration::from_millis(500));
     window.harness.run_ok();
     assert!(fixture.path("b.jpg").exists());
+}
+
+#[test]
+fn names_that_change_while_ratings_are_saved_are_shown_again() {
+    let fixture = four();
+    fs::create_dir(fixture.path("a.xmp")).unwrap();
+    let mut config = working(&fixture);
+    config.library.sidecar_retry = Duration::from_secs(5);
+    let mut window = fixture.window_with(config);
+    settle(&mut window, 4);
+    window.press_with(CMD, Key::A);
+    window.press(Key::Num4);
+    open(&mut window);
+    type_valid(&mut window, "{name}-{rating}");
+    window.click("Rename");
+    assert!(has(&window, "Saving the ratings first…"));
+    // Undone while the window waits. The one that cannot be saved is given up.
+    window.app().library.undo();
+    window.until_text("Nothing was renamed");
+    assert!(has(&window, "some names have changed"));
+    assert!(is_open(&window));
+    assert_eq!(names(&window)[0], "a-0.jpg");
+    assert!(fixture.path("a.jpg").exists());
+    fs::remove_dir(fixture.path("a.xmp")).unwrap();
+    assert_eq!(rename(&mut window).len(), 4);
+    assert!(fixture.path("a-0.jpg").exists());
+}
+
+#[test]
+fn a_file_that_goes_along_in_other_letters_does_not_stop_the_others() {
+    let fixture = Fixture::new();
+    photo(&fixture, "20240203_040000_IMG_0001.CR3", &Exif::at(0));
+    fixture.write("20240203_040000_img_0001.acr", "masks");
+    photo(&fixture, "IMG_0002.jpg", &Exif::at(0));
+    let mut window = loaded(&fixture, 2);
+    open_for_all(&mut window);
+    type_valid(&mut window, "{date}_{time}_{original}");
+    assert!(has(&window, "1 photo gets a new name, 1 stays as it is."));
+    let expected = pairs(&[("IMG_0002.jpg", "20240203_040000_IMG_0002")]);
+    assert_eq!(rename(&mut window), expected);
 }
 
 #[test]

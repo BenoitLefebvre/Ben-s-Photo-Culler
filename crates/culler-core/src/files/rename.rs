@@ -244,21 +244,37 @@ pub(super) fn taken(name: &str) -> String {
 }
 
 fn check_targets(changes: &[Change], staying: &[&Entry], wrong: &mut Vec<Skipped>) {
-    let sidecars: HashSet<String> = staying
+    let sidecars: HashMap<String, &Path> = staying
         .iter()
         .filter(|e| has_extension(name_of(&e.path), &["xmp"]))
-        .map(|e| Spellings::key(&folder_key(&e.path), stem_of(name_of(&e.path))))
+        .map(|e| {
+            let key = Spellings::key(&folder_key(&e.path), stem_of(name_of(&e.path)));
+            (key, e.path.as_path())
+        })
         .collect();
-    let staying: HashSet<String> = staying.iter().flat_map(|e| occupied_by(&e.path)).collect();
+    let mut holders: HashMap<String, Vec<&Path>> = HashMap::new();
+    for entry in staying {
+        for key in occupied_by(&entry.path) {
+            holders.entry(key).or_default().push(&entry.path);
+        }
+    }
+    let mut in_the_way: Vec<Option<&Path>> = vec![None; changes.len()];
     let mut placed: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut is_wrong = vec![false; changes.len()];
     for (index, change) in changes.iter().enumerate() {
-        if change.needed().any(|key| staying.contains(key)) {
+        let mut holders = change.needed().filter_map(|key| holders.get(key)).flatten();
+        if let Some(first) = holders.next() {
             is_wrong[index] = true;
+            let is_target = |path: &&&Path| {
+                let mut to = change.to.iter();
+                to.any(|to| is_same_spelling(name_of(to), name_of(path)))
+            };
+            in_the_way[index] = Some(holders.find(is_target).unwrap_or(first));
         }
         // Spelled like the sidecar of a photo beside it, it would take that over.
-        if sidecars.contains(&change.spelling()) {
+        if let Some(sidecar) = sidecars.get(&change.spelling()) {
             is_wrong[index] = true;
+            in_the_way[index].get_or_insert(sidecar);
         }
         for key in change.new.keys() {
             let others = placed.entry(key).or_default();
@@ -274,8 +290,14 @@ fn check_targets(changes: &[Change], staying: &[&Entry], wrong: &mut Vec<Skipped
             others.push(index);
         }
     }
-    for (change, _) in changes.iter().zip(is_wrong).filter(|(_, wrong)| *wrong) {
-        let reason = taken(change.name());
+    let results = changes.iter().zip(is_wrong).zip(in_the_way);
+    for ((change, _), file) in results.filter(|((_, wrong), _)| *wrong) {
+        let reason = match file.map(name_of) {
+            Some(file) if !is_same_spelling(file, change.name()) => {
+                format!("the file {file} is in the way")
+            }
+            _ => taken(change.name()),
+        };
         wrong.extend(change.group.skipped(reason));
     }
 }

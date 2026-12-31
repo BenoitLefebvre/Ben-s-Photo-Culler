@@ -30,6 +30,7 @@ use culler_core::{Entry, Photo, PhotoId, composed_path};
 use super::Library;
 use crate::files::{FileEvent, FileWorker, Order, Outcome, Prepared, STOPPED, follow_steps, name};
 use crate::moved::{Moved, Mover};
+use crate::ui::status::{count as count_of, plural};
 
 /// While work runs, for everything that has to wait for it.
 pub const STILL_MOVING: &str = "Files are still being moved.";
@@ -78,6 +79,9 @@ pub(super) struct FileWork {
     prepared: Option<Prepared>,
     job: Option<Job>,
     outcome: Option<Outcome>,
+    /// What undo has to be about to take back the last work of the user. `None`
+    /// if that did nothing.
+    last_done: Option<u64>,
     /// All file work in the history.
     past: HashMap<u64, Past>,
     last_work: u64,
@@ -192,6 +196,7 @@ impl FileWork {
             prepared: None,
             job: None,
             outcome: None,
+            last_done: None,
             past: HashMap::new(),
             last_work: 0,
             leftover: None,
@@ -345,6 +350,17 @@ impl Library {
     /// `notice` say all about these.
     pub fn take_outcome(&mut self) -> Option<Outcome> {
         self.files.outcome.take()
+    }
+
+    /// The number of the last work that was not an undo or redo, unless nothing
+    /// came of it. See `is_next_undo`.
+    pub fn last_done(&self) -> Option<u64> {
+        self.files.last_done
+    }
+
+    /// Whether `undo` would take back just this work.
+    pub fn is_next_undo(&self, number: u64) -> bool {
+        self.undo.next_undo() == Some(&Entry::Files(number))
     }
 
     pub fn next_undo(&self) -> Option<UndoHint> {
@@ -692,19 +708,21 @@ impl Library {
         // What it still holds is released.
         job.waiting = None;
         self.tell_outcome(&job, &outcome);
-        self.remember(&mut job, &mut outcome);
+        let last_done = self.remember(&mut job, &mut outcome);
         if outcome.needs_repair {
             self.repair_files();
         }
         if job.purpose == Purpose::Do {
+            self.files.last_done = last_done;
             self.files.outcome = Some(outcome);
         }
         let undo = &self.undo;
         self.files.past.retain(|number, _| undo.has_files(*number));
     }
 
-    /// Puts what was done into the history.
-    fn remember(&mut self, job: &mut Job, outcome: &mut Outcome) {
+    /// Puts what was done into the history. Returns the number of what is to be
+    /// taken back first, if anything was done.
+    fn remember(&mut self, job: &mut Job, outcome: &mut Outcome) -> Option<u64> {
         let number = job.number;
         let done = outcome.done.clone();
         let copied = outcome.copied.clone();
@@ -744,9 +762,11 @@ impl Library {
                 }
             }
         }
+        let mut last = (!is_nothing).then_some(number);
         // They are at both places now. To take that back is to undo a copy.
         if !copied.is_empty() {
             let copy = self.files.new_number();
+            last = Some(copy);
             let label = Label {
                 work: Work::Copy,
                 ..label
@@ -758,6 +778,7 @@ impl Library {
                 false => self.undo.offer_undo(copy),
             }
         }
+        last
     }
 
     fn tell_outcome(&mut self, job: &Job, outcome: &Outcome) {
@@ -771,7 +792,11 @@ impl Library {
         let all = job.past.as_ref().map_or(job.progress.1, Past::count);
         self.notice = match job.purpose {
             Purpose::Do if !outcome.is_stopped => return,
-            Purpose::Do => Some(format!("Stopped. {} of {} {verb}.", done, photos(all))),
+            Purpose::Do => Some(format!(
+                "Stopped. {} of {} {verb}.",
+                count_of(done),
+                photos(all)
+            )),
             purpose => {
                 let label = job.past.as_ref().map(|past| past.label.text(all));
                 let text = label.map(|label| lower(&label)).unwrap_or_default();
@@ -782,7 +807,7 @@ impl Library {
                 Some(match done {
                     0 => format!("Nothing was {stem}: {text}."),
                     _ if done == all => format!("{whole}: {text}."),
-                    _ => format!("{whole} for {done} of {all} photos: {text}."),
+                    _ => format!("{whole} for {} of {}: {text}.", count_of(done), photos(all)),
                 })
             }
         };
@@ -1014,7 +1039,7 @@ impl Label {
 fn photos(count: usize) -> String {
     match count {
         1 => "1 photo".to_owned(),
-        count => format!("{count} photos"),
+        many => plural(many, "photo"),
     }
 }
 
@@ -1045,9 +1070,9 @@ fn failures(failed: &[&Skipped], verb: &str) -> Vec<String> {
         }
         let mut names: Vec<String> = photos.iter().take(NAMES).map(|p| name(p)).collect();
         if photos.len() > NAMES {
-            names.push(format!("and {} more", photos.len() - NAMES));
+            names.push(format!("and {} more", count_of(photos.len() - NAMES)));
         }
-        let count = photos.len();
+        let count = count_of(photos.len());
         format!(
             "{count} photos were not {verb}: {reason} ({}).",
             names.join(", ")

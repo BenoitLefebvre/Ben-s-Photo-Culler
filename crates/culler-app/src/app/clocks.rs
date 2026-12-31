@@ -374,6 +374,10 @@ impl CullerApp {
         step: impl FnOnce(&mut Library) -> Vec<PhotoId>,
     ) {
         let changed = step(&mut self.library);
+        if self.library.is_working_on_files() {
+            // It may be over before the next look at it.
+            self.file_work.close();
+        }
         if *self.library.clocks() == self.settings.clocks {
             self.refresh();
             self.tell_what_changed(verb, &changed);

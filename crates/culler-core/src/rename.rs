@@ -269,10 +269,14 @@ pub fn plan_names(
                 let old: Vec<String> = files.iter().map(|(file, _)| (*file).to_owned()).collect();
                 let mut new = None;
                 if let Some(name) = rendered.name {
-                    let names: Vec<String> = files
-                        .iter()
-                        .map(|(_, end)| format!("{name}{end}"))
-                        .collect();
+                    // A photo that keeps its name is left alone, also if that of
+                    // a file that goes along is in other letters.
+                    let names: Vec<String> = match crate::files::is_same_spelling(&name, stem) {
+                        true => old.clone(),
+                        false => (files.iter())
+                            .map(|(_, end)| format!("{name}{end}"))
+                            .collect(),
+                    };
                     check_name(&name, &names, &mut result.problems);
                     result.files = files_of(photo)
                         .zip(&names)
@@ -1101,6 +1105,11 @@ mod tests {
         let renamed = plan("{name}", &one, &[]).remove(0);
         assert_eq!(renamed.notices, [RenameNotice::Unchanged]);
         assert_eq!(renamed.problems, []);
+        // Nor is it renamed for the sake of a file that goes along.
+        let mixed = [photo(1, &["A.CR3", "a.acr"])];
+        let renamed = plan("A", &mixed, &[]).remove(0);
+        assert_eq!(renamed.notices, [RenameNotice::Unchanged]);
+        assert_eq!(renamed.files[1].to, "a.acr");
         // On a drive that tells case apart, both can be there.
         assert_eq!(
             problems("IMG_1", &one, &["IMG_1.jpg"]),

@@ -944,3 +944,9 @@ fn the_steps_alone_say_where_all_files_of_a_photo_are() {
     assert_eq!(photo.sidecar.path, there("a.xmp"));
     assert!(photo.sidecar.exists);
 }
+
+#[test]
+fn large_numbers_are_written_as_everywhere() {
+    assert_eq!(photos(1_500), "1,500 photos");
+    assert_eq!(photos(1), "1 photo");
+}

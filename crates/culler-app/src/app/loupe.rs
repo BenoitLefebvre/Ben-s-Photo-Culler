@@ -62,6 +62,8 @@ pub(crate) struct LoupeState {
     window: WindowState,
     /// How many errors there were when it began.
     pub known_errors: usize,
+    /// There was a message about cut off work when it began.
+    pub knew_leftover: bool,
 }
 
 /// What the window was told about full screen.
@@ -211,7 +213,8 @@ impl CullerApp {
 
     fn enter_full_screen(&mut self) {
         self.loupe.full_screen = Some(self.mode);
-        self.loupe.known_errors = self.library.errors().len();
+        self.loupe.known_errors = self.other_errors().count();
+        self.loupe.knew_leftover = self.library.leftover().is_some();
     }
 
     /// Brings the window in line with what the commands have changed. To be

@@ -82,7 +82,8 @@ fn ended(ui: &mut Ui, app: &mut CullerApp, text: &str) {
             ui.ctx().request_repaint_after_secs(left as f32);
         }
         let button = ui.add_enabled(left <= 0.0, Button::new("Undo").small());
-        if button.on_hover_text("Take this back (Cmd+Z)").clicked() {
+        // The second click of a double-click is no answer to a question.
+        if status::is_clicked(&button.on_hover_text("Take this back (Cmd+Z)")) {
             app.undo_file_work();
         }
     }

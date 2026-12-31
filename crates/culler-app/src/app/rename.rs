@@ -76,7 +76,21 @@ pub(crate) struct Refusal {
 }
 
 impl Refusal {
-    fn new(prepared: Prepared) -> Self {
+    fn of_all(problem: impl Into<String>) -> Self {
+        Self {
+            problem: Some(problem.into()),
+            ..Self::default()
+        }
+    }
+
+    /// The plan if it is for all photos.
+    fn check(prepared: Prepared) -> Result<FilePlan, Box<Self>> {
+        if prepared.problem.is_none() && prepared.plan.skipped.is_empty() {
+            return match prepared.plan.units.is_empty() {
+                true => Err(Self::of_all("no photo needs a new name.").into()),
+                false => Ok(prepared.plan),
+            };
+        }
         let sentence = |reason: &str| {
             let mut letters = reason.chars();
             let first = letters.next().map(|it| it.to_uppercase().to_string());
@@ -87,12 +101,12 @@ impl Refusal {
             .map(|it| (it.photo.clone(), sentence(&it.reason)))
             .collect();
         let is_possible = prepared.problem.is_none() && !prepared.plan.units.is_empty();
-        Self {
+        Err(Box::new(Self {
             // It says no more than the reasons do.
             problem: prepared.problem.filter(|_| reasons.is_empty()),
             rest: is_possible.then_some(prepared.plan),
             reasons,
-        }
+        }))
     }
 
     pub fn reason(&self, photo: &RenamePhoto) -> Option<&str> {
@@ -377,28 +391,28 @@ impl CullerApp {
         {
             let names = names.clone();
             if window.ready_names().map(new_names).as_ref() != Some(&names) {
-                // The photos have changed meanwhile, and the list shows how.
-                window.stage = Stage::Editing;
+                let text = "some names have changed while the ratings were saved. \
+                            Look at them again.";
+                window.stage = Stage::Refused(Refusal::of_all(text));
                 return false;
             }
             let ids: Vec<PhotoId> = names.iter().map(|(id, _)| *id).collect();
             let order = Order::Rename(names);
             window.stage = match self.library.prepare_files(&ids, order, OnClash::Skip) {
                 Ok(()) => Stage::Checking,
-                Err(problem) => Stage::Refused(Refusal {
-                    problem: Some(problem),
-                    ..Refusal::default()
-                }),
+                Err(problem) => Stage::Refused(Refusal::of_all(problem)),
             };
         }
         if let Stage::Checking = window.stage
             && let Some(prepared) = self.library.take_prepared()
         {
-            if prepared.problem.is_none() && prepared.plan.skipped.is_empty() {
-                self.start_rename(window, prepared.plan);
-                return true;
+            match Refusal::check(prepared) {
+                Ok(plan) => {
+                    self.start_rename(window, plan);
+                    return true;
+                }
+                Err(refusal) => window.stage = Stage::Refused(*refusal),
             }
-            window.stage = Stage::Refused(Refusal::new(prepared));
         }
         false
     }
@@ -435,5 +449,33 @@ impl CullerApp {
     #[doc(hidden)]
     pub fn has_names(&self) -> bool {
         self.rename.as_ref().is_some_and(RenameWindow::is_current)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use culler_core::files::Work;
+
+    use super::*;
+
+    #[test]
+    fn a_plan_without_photos_is_no_success() {
+        let plan = FilePlan {
+            work: Work::Rename,
+            units: Vec::new(),
+            skipped: Vec::new(),
+            left: Vec::new(),
+        };
+        let prepared = Prepared {
+            plan,
+            clashes: 0,
+            bytes: 0,
+            free: None,
+            problem: None,
+        };
+        let refusal = Refusal::check(prepared).unwrap_err();
+        let problem = refusal.problem.as_deref();
+        assert_eq!(problem, Some("no photo needs a new name."));
+        assert_eq!((refusal.count(), refusal.rest()), (0, 0));
     }
 }

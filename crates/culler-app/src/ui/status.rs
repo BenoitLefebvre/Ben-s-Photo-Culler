@@ -125,12 +125,10 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     let notice = app.library.notice();
     let errors = app.library.errors();
     let leftover = app.library.leftover();
-    // What it says is among the errors as well.
     let others: Vec<String>;
     let errors = match leftover {
-        Some(leftover) => {
-            let others_of = errors.iter().filter(|line| !leftover.contains(line));
-            others = others_of.cloned().collect();
+        Some(_) => {
+            others = app.other_errors().cloned().collect();
             &others[..]
         }
         None => errors,

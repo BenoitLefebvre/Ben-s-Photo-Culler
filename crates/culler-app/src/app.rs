@@ -1033,7 +1033,7 @@ pub fn run(config: Config) -> eframe::Result {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
 
     use culler_core::files::OnClash;
@@ -1056,7 +1056,7 @@ mod tests {
         assert_eq!(icon.as_deref(), Some(&egui::IconData::default()));
     }
 
-    fn config_in(folder: &Path) -> Config {
+    pub(crate) fn config_in(folder: &Path) -> Config {
         let path = |name: &str| folder.join(name);
         let (settings, settings_file) = SettingsFile::open(path("settings.json"));
         Config {

@@ -163,12 +163,14 @@ fn rating_marks(ui: &mut Ui, rating: Option<Rating>) {
 /// In full screen the list of problems is hidden, but not that there is one.
 pub fn errors(ui: &Ui, app: &mut CullerApp, rect: Rect) {
     let new = app
-        .library
-        .errors()
-        .len()
+        .other_errors()
+        .count()
         .checked_sub(app.loupe.known_errors);
     let mut lines = Vec::from_iter(app.problem.clone());
     lines.extend(app.settings_problem().map(str::to_owned));
+    if app.library.leftover().is_some() && !app.loupe.knew_leftover {
+        lines.push("Work on files was cut off. Esc shows what to do.".to_owned());
+    }
     if let Some(count @ 1..) = new {
         let is_lost = app.library.unsaved().iter().any(|it| it.reason.is_some());
         lines.push(if is_lost {

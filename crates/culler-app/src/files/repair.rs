@@ -365,7 +365,7 @@ impl Record {
 fn photos(count: usize) -> String {
     match count {
         1 => "1 photo".to_owned(),
-        count => format!("{count} photos"),
+        many => crate::ui::status::plural(many, "photo"),
     }
 }
 

@@ -3,8 +3,8 @@
 use culler_core::files::Work;
 
 use super::{CullerApp, Said};
+use crate::command::Command;
 use crate::files::{Outcome, STOPPED};
-use crate::library::{Library, UndoHint};
 use crate::ui::status::{count, plural};
 
 #[derive(Default)]
@@ -12,6 +12,8 @@ pub(crate) struct FileWorkState {
     /// How the last work ended, until that is closed, undone or followed by
     /// other work.
     ended: Option<String>,
+    /// That work in the history, if it has done anything.
+    number: Option<u64>,
     /// When that was first shown, by the clock of the window.
     pub shown_at: Option<f64>,
     /// Of the photos being renamed, how many have been in Lightroom.
@@ -52,6 +54,7 @@ impl CullerApp {
         };
         let from_lightroom = std::mem::take(&mut self.file_work.from_lightroom);
         self.file_work.ended = ended(&outcome);
+        self.file_work.number = self.library.last_done();
         self.file_work.shown_at = None;
         if self.is_full_screen()
             && let Some(text) = &self.file_work.ended
@@ -82,15 +85,23 @@ impl CullerApp {
         self.file_work.is_repairing = true;
     }
 
+    /// The errors without what `leftover` says too.
+    pub(crate) fn other_errors(&self) -> impl Iterator<Item = &String> {
+        let leftover = self.library.leftover().unwrap_or_default();
+        let errors = self.library.errors().iter();
+        errors.filter(|line| !leftover.contains(line))
+    }
+
     /// Whether undo takes back the work whose end is shown, and not something
-    /// that the user has done since.
+    /// from before it or that the user has done since.
     pub(crate) fn can_undo_file_work(&self) -> bool {
-        matches!(self.library.next_undo(), Some(UndoHint::Files { .. }))
+        let number = self.file_work.number;
+        number.is_some_and(|number| self.library.is_next_undo(number))
     }
 
     pub(crate) fn undo_file_work(&mut self) {
         if self.can_undo_file_work() {
-            self.step_history("Undone", Library::undo);
+            self.run(Command::Undo);
         }
     }
 }
@@ -116,10 +127,100 @@ fn ended(outcome: &Outcome) -> Option<String> {
                 plural(all, "photo")
             )
         }
+        false if done + failed.len() == 0 => format!("Nothing had to be {verb}"),
         false => format!("{} {verb}", plural(done, "photo")),
     };
     if !failed.is_empty() {
         text += &format!(", {} not", count(failed.len()));
     }
     Some(text + ".")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use culler_core::files::OnClash;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    use super::*;
+    use crate::app::tests::config_in;
+    use crate::files::{Moment, Order, Tools};
+
+    #[test]
+    fn a_ring_of_names_says_that_it_stops_after_the_last() {
+        let folder = tempfile::tempdir().unwrap();
+        let inside = folder.path().join("in");
+        std::fs::create_dir(&inside).unwrap();
+        // Only a long one says how far it is.
+        const COUNT: usize = 100;
+        let name = |n: usize| format!("p{:02}", n % COUNT);
+        for n in 0..COUNT {
+            std::fs::write(inside.join(name(n) + ".jpg"), name(n)).unwrap();
+        }
+        let config = config_in(folder.path());
+        let mut harness = Harness::builder()
+            .with_size([1200.0, 800.0])
+            .build_eframe(|cc| CullerApp::new(&cc.egui_ctx, config));
+        // Holds on before the first step until the button was clicked.
+        let goes_on = Arc::<AtomicBool>::default();
+        let waits_for = Arc::clone(&goes_on);
+        let start = Instant::now();
+        let is_late = move || start.elapsed() > Duration::from_secs(60);
+        let hook = move |moment, _: &Path| {
+            while moment == Moment::Step && !waits_for.load(Ordering::SeqCst) && !is_late() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        };
+        let tools = Tools {
+            hook: Box::new(hook),
+            ..Tools::default()
+        };
+        let journal = folder.path().join("journal");
+        harness.state_mut().library.work_with(journal, tools);
+        harness.state_mut().open(inside.clone());
+        let until = |harness: &mut Harness<'_, CullerApp>,
+                     what: &mut dyn FnMut(&mut CullerApp) -> bool| {
+            while !what(harness.state_mut()) {
+                assert!(!is_late());
+                harness.step();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            harness.step();
+        };
+        until(&mut harness, &mut |app| app.library.photos().len() == COUNT);
+        let library = &mut harness.state_mut().library;
+        let mut photos = library.photos().to_vec();
+        photos.sort_by(|a, b| a.primary.cmp(&b.primary));
+        let ids: Vec<_> = photos.iter().map(|photo| photo.id).collect();
+        let names = ids.iter().zip(1..);
+        let ring = names.map(|(id, next)| (*id, name(next))).collect();
+        let order = Order::Rename(ring);
+        library.prepare_files(&ids, order, OnClash::Skip).unwrap();
+        until(&mut harness, &mut |app| {
+            let prepared = app.library.take_prepared();
+            let is_ready = prepared.is_some();
+            if let Some(prepared) = prepared {
+                app.library.run_files(prepared.plan);
+            }
+            is_ready
+        });
+        until(&mut harness, &mut |app| {
+            let progress = app.library.file_progress();
+            progress.is_some_and(|progress| !progress.can_stop)
+        });
+        harness.get_by_label("Stop").click();
+        harness.step();
+        harness.step();
+        harness.get_by_label("Stops after the last…");
+        goes_on.store(true, Ordering::SeqCst);
+        until(&mut harness, &mut |app| !app.library.is_working_on_files());
+        harness.get_by_label("100 photos renamed.");
+        assert_eq!(std::fs::read(inside.join("p01.jpg")).unwrap(), b"p00");
+    }
 }

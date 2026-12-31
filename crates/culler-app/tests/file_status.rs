@@ -5,10 +5,10 @@ mod support;
 #[path = "support/window.rs"]
 mod window;
 
-use culler_app::app::Config;
+use culler_app::app::{Config, Mode};
 use culler_app::files::{How, Order};
 use culler_core::PhotoId;
-use culler_core::files::OnClash;
+use culler_core::files::{FilePlan, OnClash};
 use eframe::egui::{Key, Modifiers, Rect, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
@@ -51,6 +51,12 @@ fn loaded(fixture: &Fixture, count: usize) -> Window {
 
 #[track_caller]
 fn start(window: &mut Window, ids: &[PhotoId], order: Order) {
+    let plan = plan(window, ids, order);
+    window.app().library.run_files(plan);
+}
+
+#[track_caller]
+fn plan(window: &mut Window, ids: &[PhotoId], order: Order) -> FilePlan {
     let library = &mut window.app().library;
     library.prepare_files(ids, order, OnClash::Skip).unwrap();
     let start = Instant::now();
@@ -64,7 +70,8 @@ fn start(window: &mut Window, ids: &[PhotoId], order: Order) {
         std::thread::sleep(Duration::from_millis(1));
     };
     assert_eq!(prepared.problem, None);
-    window.app().library.run_files(prepared.plan);
+    assert!(prepared.plan.skipped.is_empty());
+    prepared.plan
 }
 
 fn renaming(ids: &[PhotoId]) -> Order {
@@ -134,6 +141,98 @@ fn renaming_shows_how_far_it_is_and_can_be_stopped_and_undone() {
     assert!(!has(&window, "Stopped."));
 }
 
+fn has_undo(window: &Window) -> bool {
+    window.harness.query_by_label("Undo").is_some()
+}
+
+/// Other names than those of `renaming`.
+fn renaming_to_r(all: &[PhotoId]) -> Order {
+    let names = all.iter().zip(0..);
+    Order::Rename(names.map(|(id, n)| (*id, format!("r{n:04}"))).collect())
+}
+
+#[test]
+fn work_that_was_stopped_before_its_first_photo_offers_no_undo() {
+    let fixture = many(3);
+    let mut window = loaded(&fixture, 3);
+    let all = ids(&mut window);
+    start(&mut window, &all, renaming(&all));
+    until_done(&mut window);
+    assert!(has_undo(&window));
+    start(&mut window, &all, renaming_to_r(&all));
+    // It waits for an answer of the library before it touches anything.
+    window.app().library.stop_files();
+    until_done(&mut window);
+    assert!(has(&window, "Stopped. 0 of 3 photos renamed."));
+    assert!(!has_undo(&window), "that would take back the work before");
+    assert_eq!(names(&fixture, "q"), 3);
+}
+
+#[test]
+fn work_in_which_all_failed_offers_no_undo() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = many(3);
+    let mut window = loaded(&fixture, 3);
+    let all = ids(&mut window);
+    start(&mut window, &all, renaming(&all));
+    until_done(&mut window);
+    let folder = fixture.folder.path();
+    let plan = plan(&mut window, &all, renaming_to_r(&all));
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o555)).unwrap();
+    window.app().library.run_files(plan);
+    until_done(&mut window);
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(has(&window, "0 photos renamed, 3 not."));
+    assert!(!has_undo(&window));
+    assert_eq!(names(&fixture, "q"), 3);
+}
+
+#[test]
+fn an_outcome_goes_when_it_was_taken_back_or_there_is_a_newer_one() {
+    let fixture = many(3);
+    let mut window = loaded(&fixture, 3);
+    let all = ids(&mut window);
+    start(&mut window, &all[..2], renaming(&all[..2]));
+    until_done(&mut window);
+    assert!(has(&window, "2 photos renamed."));
+    start(&mut window, &all, renaming_to_r(&all));
+    until_done(&mut window);
+    assert!(has(&window, "3 photos renamed.") && !has(&window, "2 photos renamed."));
+    window.click("Undo");
+    until_done(&mut window);
+    assert_eq!(names(&fixture, "q"), 2, "only the last work");
+    assert!(!has_undo(&window) && !has(&window, "photos renamed."));
+    window.press_with(CMD, Key::Z);
+    until_done(&mut window);
+    assert_eq!(names(&fixture, "p"), 3);
+
+    start(&mut window, &all, renaming(&all));
+    until_done(&mut window);
+    window.press_with(CMD, Key::Z);
+    until_done(&mut window);
+    assert_eq!(names(&fixture, "p"), 3);
+    assert!(!has_undo(&window) && !has(&window, "photos renamed."));
+}
+
+#[test]
+fn undo_asks_when_the_photos_are_in_another_folder() {
+    let fixture = many(3);
+    let other = many(1);
+    let mut window = loaded(&fixture, 3);
+    let all = ids(&mut window);
+    start(&mut window, &all, renaming(&all));
+    until_done(&mut window);
+    window.app().open(other.folder.path().to_owned());
+    window.until("the other folder", |app| app.selection.visible().len() == 1);
+    window.click("Undo");
+    until_done(&mut window);
+    assert!(has(&window, "This was in another folder"));
+    assert_eq!(names(&fixture, "q"), 3);
+    window.click("Undo");
+    until_done(&mut window);
+    assert_eq!(names(&fixture, "p"), 3);
+}
+
 #[test]
 fn undo_waits_a_moment_so_that_a_second_click_on_stop_does_nothing() {
     let fixture = many(3);
@@ -162,35 +261,6 @@ fn the_end_is_told_in_full_screen_too() {
     window.harness.step();
     assert!(window.app().is_full_screen());
     assert!(has(&window, "3 photos renamed."));
-}
-
-#[test]
-fn a_ring_of_names_says_that_it_stops_after_the_last() {
-    const COUNT: usize = 1500;
-    let fixture = many(COUNT);
-    let mut window = loaded(&fixture, COUNT);
-    let all = ids(&mut window);
-    let next = |n: usize| format!("p{:04}", (n + 1) % COUNT);
-    let ring = all.iter().zip(0..).map(|(id, n)| (*id, next(n)));
-    start(&mut window, &all, Order::Rename(ring.collect()));
-    window.until("the ring", |app| {
-        let progress = app.library.file_progress();
-        progress.expect("still going on").photos.0 == 0
-            && app.library.file_progress().is_some_and(|it| !it.can_stop)
-    });
-    window.harness.step();
-    window.harness.get_by_label("Stop").hover();
-    window.harness.step();
-    window.harness.get_by_label("Stop").click();
-    window.harness.step();
-    window.harness.step();
-    assert!(has(&window, "Stops after the last…"));
-    until_done(&mut window);
-    assert_eq!(names(&fixture, "p"), COUNT);
-    assert!(
-        has(&window, "1,500 photos renamed."),
-        "all, for it was too late"
-    );
 }
 
 #[test]
@@ -389,6 +459,68 @@ fn what_the_repair_could_not_solve_is_told_until_it_is_dismissed() {
     assert_eq!(fs::read(fixture.path("a.jpg")).unwrap(), before);
     assert!(other.path().join("n.xmp").exists());
     rename_again(&mut window, &fixture);
+}
+
+#[test]
+fn work_can_be_stopped_while_photos_are_compared() {
+    const COUNT: usize = 700;
+    let fixture = many(COUNT);
+    let mut window = loaded(&fixture, COUNT);
+    let all = ids(&mut window);
+    for &id in &all[..2] {
+        window.app().selection.toggle(id);
+    }
+    window.press(Key::C);
+    assert_eq!(window.app().mode, Mode::Compare);
+    start(&mut window, &all, renaming(&all));
+    window.until("the first photos", |app| {
+        let progress = app.library.file_progress();
+        progress.is_none_or(|progress| progress.photos.0 > 0)
+    });
+    window.until_text("Renaming 700 photos in");
+    window.harness.get_by_label("Stop").click();
+    until_done(&mut window);
+    assert!(has(&window, "Stopped."));
+    assert!(names(&fixture, "p") > 0);
+    let compared = window.app().compared();
+    let compared: Vec<_> = compared.into_iter().map(|(id, _)| id).collect();
+    assert_eq!(compared, all[..2]);
+    window.click("Undo");
+    until_done(&mut window);
+    assert_eq!(names(&fixture, "q"), 0);
+    assert_eq!(window.app().mode, Mode::Compare);
+}
+
+/// The text over a photo that is alone on the screen.
+const CUT_OFF: &str = "Work on files was cut off. Esc shows what to do.";
+
+#[test]
+fn cut_off_work_is_told_in_full_screen() {
+    let fixture = Fixture::with(&["a.jpg", "b.jpg"]);
+    let mut window = loaded(&fixture, 2);
+    for id in ids(&mut window) {
+        window.app().selection.toggle(id);
+    }
+    window.press(Key::C);
+    window.press(Key::F);
+    assert!(window.app().is_full_screen());
+    assert!(!has(&window, CUT_OFF));
+    let other = tempfile::tempdir().unwrap();
+    leave_unsolved(&fixture, other.path());
+    window.app().library.repair_files();
+    window.until_text(CUT_OFF);
+    assert!(!has(&window, "problem"), "it is told once");
+    window.press(Key::Escape);
+    assert_eq!(window.app().mode, Mode::Compare);
+    assert!(has(&window, "must be looked at by hand"));
+    // The user has seen it, and it would cover the photo all the time.
+    window.press(Key::F);
+    assert!(!has(&window, CUT_OFF));
+    window.press(Key::Escape);
+    window.click("Dismiss");
+    window.until("the end", |app| app.library.leftover().is_none());
+    window.harness.run_ok();
+    assert!(!has(&window, "by hand"));
 }
 
 /// `CULLER_FRAMES=<new folder> cargo test -p culler-app --test file_status frames -- --ignored`
