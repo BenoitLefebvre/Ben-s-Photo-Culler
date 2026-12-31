@@ -88,7 +88,7 @@ fn watch() {
 
 /// Whether this process should not take another photo, because of the memory it
 /// has. The image about to be sent counts, and so does what C libraries have freed
-/// in large blocks: the system may not get that back until the process ends.
+/// if their allocator keeps it, which it should not: see `Helper::start`.
 fn is_spent() -> bool {
     /// No photo starts with more than this.
     const MAX_AT_START: u64 = 500_000_000;
@@ -162,16 +162,15 @@ fn answer(request: &Request) -> Reply {
     }
 }
 
-/// Takes memory for a time, from where C libraries get theirs.
-fn take_as_c_does(bytes: usize, time: Duration) {
+/// Takes memory for good, as a C library may.
+fn leak(bytes: usize) {
     // SAFETY: the block is written to only if there is one, and within its size.
     unsafe {
         let block = libc::malloc(bytes);
         if !block.is_null() {
             libc::memset(block, 1, bytes);
         }
-        std::thread::sleep(time);
-        libc::free(std::hint::black_box(block));
+        std::hint::black_box(block);
     }
 }
 
@@ -188,10 +187,13 @@ fn run_test_command(request: &Request) {
         std::thread::sleep(Duration::from_secs(3600));
     }
     if path.ends_with("fill.test-command") {
-        take_as_c_does(1_500_000_000, Duration::from_secs(1));
+        leak(1_500_000_000);
+        std::thread::sleep(Duration::from_secs(1));
     }
     if path.ends_with("slow.test-command") {
-        take_as_c_does(400_000_000, Duration::from_millis(500));
+        let memory = vec![1_u8; 400_000_000];
+        std::thread::sleep(Duration::from_millis(500));
+        drop(std::hint::black_box(memory));
     }
     if path.ends_with("print.test-command") {
         println!("something that a library might print");

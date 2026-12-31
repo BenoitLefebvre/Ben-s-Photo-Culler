@@ -1,8 +1,6 @@
 #include "libraw_shim.h"
 
 #include <libraw.h>
-#include <sys/mman.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -146,21 +144,6 @@ void fill_info(const Reader &lib, shim_info &info) {
   fill_frame(lib, info);
 }
 
-// To be called just before a large block is freed. The allocator of macOS keeps
-// such blocks, and the system goes on charging the process for their content,
-// which can be a gigabyte.
-void discard(void *block, size_t size) {
-#ifdef MADV_FREE_REUSABLE
-  const uintptr_t page = getpagesize();
-  const uintptr_t start = (reinterpret_cast<uintptr_t>(block) + page - 1) / page * page;
-  const uintptr_t end = (reinterpret_cast<uintptr_t>(block) + size) / page * page;
-  if (block && end > start)
-    madvise(reinterpret_cast<void *>(start), end - start, MADV_FREE_REUSABLE);
-#else
-  (void)block, (void)size;
-#endif
-}
-
 int unpack(shim_raw *raw) {
   if (raw->unpacked)
     return 0;
@@ -292,9 +275,6 @@ int shim_open(const char *path, shim_raw **out, shim_info *info) {
 
 void shim_close(shim_raw *raw) {
   guarded([&] {
-    const auto &data = raw->lib.imgdata.rawdata;
-    if (data.raw_image)
-      discard(data.raw_image, size_t(data.sizes.raw_pitch) * data.sizes.raw_height);
     delete raw;
     return 0;
   });
@@ -379,11 +359,7 @@ int shim_decode_rows(shim_raw *raw, uint32_t top, uint32_t rows, uint16_t *dst) 
   });
 }
 
-void shim_decode_free(shim_raw *raw) {
-  const auto &data = raw->lib.imgdata;
-  discard(data.image, size_t(data.sizes.width) * data.sizes.height * sizeof(*data.image));
-  raw->lib.free_image();
-}
+void shim_decode_free(shim_raw *raw) { raw->lib.free_image(); }
 
 int shim_sensor(shim_raw *raw, int by, uint32_t *width, uint32_t *height) {
   return guarded([&]() -> int {

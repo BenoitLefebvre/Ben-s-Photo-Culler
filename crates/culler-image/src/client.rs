@@ -331,6 +331,10 @@ impl Helper {
             command.env(PLUG_INS, "/var/empty");
         }
         let mut child = command
+            // LibRaw takes and frees more than a gigabyte for a large photo.
+            // macOS's allocator would keep that. Nothing depends on this: a
+            // helper that keeps too much is replaced.
+            .env("MallocLargeCache", "0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
