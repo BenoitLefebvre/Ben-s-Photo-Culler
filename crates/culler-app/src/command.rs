@@ -1,6 +1,7 @@
 //! What the keys do.
 
 use culler_xmp::Label;
+use eframe::egui::text_edit::TextEditState;
 use eframe::egui::{self, Event, Key, Modifiers, Popup};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,9 +135,10 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
 
 /// The commands of the keys pressed since the last frame. None while a menu or
 /// dialog is open. While a text field is in use, or was in the last frame, only
-/// the one to search. While another control has the focus, the keys that would
-/// operate it are left to it.
-pub fn pressed(ctx: &egui::Context, was_typing: bool) -> Vec<Command> {
+/// the one to search. The same from the event at `typed_from` on, which gives a field
+/// the keyboard: see `click_into_text`. While another control has the focus, the keys
+/// that would operate it are left to it.
+pub fn pressed(ctx: &egui::Context, was_typing: bool, typed_from: Option<usize>) -> Vec<Command> {
     let has_dialog = ctx.memory(|memory| memory.top_modal_layer().is_some());
     if Popup::is_any_open(ctx) || has_dialog {
         return Vec::new();
@@ -144,9 +146,10 @@ pub fn pressed(ctx: &egui::Context, was_typing: bool) -> Vec<Command> {
     let is_typing = was_typing || ctx.text_edit_focused();
     let has_control = ctx.memory(|memory| memory.focused().is_some());
     ctx.input(|input| {
-        let commands = input.events.iter().filter_map(command_of);
-        commands
-            .filter(|command| {
+        let events = input.events.iter().enumerate();
+        events
+            .filter_map(|(at, event)| Some((at, command_of(event)?)))
+            .filter(|(at, command)| {
                 let is_for_control = matches!(
                     command,
                     Command::Move { .. }
@@ -154,13 +157,37 @@ pub fn pressed(ctx: &egui::Context, was_typing: bool) -> Vec<Command> {
                         | Command::OpenFolder
                         | Command::Back
                 );
-                match is_typing {
+                match is_typing || typed_from.is_some_and(|from| *at > from) {
                     true => *command == Command::Search,
                     false => !(has_control && is_for_control),
                 }
             })
+            .map(|(_, command)| command)
             .collect()
     })
+}
+
+/// Where in the events of this frame a click gives the keyboard to a text field, or
+/// is on `opener`, which opens one. The field only gets it when it is drawn.
+pub fn click_into_text(ctx: &egui::Context, opener: Option<egui::Id>) -> Option<usize> {
+    let is_button = |event: &Event| matches!(event, Event::PointerButton { .. });
+    let at = ctx.input(|input| input.events.iter().position(is_button))?;
+    let under = ctx.viewport(|viewport| {
+        let hit = viewport.hits.click.as_ref().map(|widget| widget.id);
+        [viewport.interact_widgets.clicked, hit]
+    });
+    let is_it = |id| Some(id) == opener || TextEditState::load(ctx, id).is_some();
+    under.into_iter().flatten().any(is_it).then_some(at)
+}
+
+/// While something is typed, the arrows are for that alone. In the first two frames
+/// of a text field with the keyboard, egui does not leave them to it yet: they would
+/// give the keyboard to something else, and what is typed next would be keys for the
+/// photos. To be called after the field was drawn, before anything follows them.
+pub fn leave_arrows_to_text(ctx: &egui::Context) {
+    if ctx.text_edit_focused() {
+        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    }
 }
 
 /// Takes out what was typed until the keys for the search, and these. All of it

@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use culler_core::{NameIndex, NameMatches, Photo, PhotoId, copied_names};
+use eframe::egui::Id;
 
 use super::{CullerApp, Mode, Said};
 use crate::ui::search::Line;
@@ -15,6 +16,10 @@ pub(crate) struct NameSearch {
     pub is_open: bool,
     /// The keyboard is to go to the field.
     pub wants_keyboard: bool,
+    /// The last frame in which it was there.
+    pub typed_in: Option<u64>,
+    /// The button that opens the field, while it does.
+    pub opener: Option<Id>,
     pub text: String,
     /// `text` as the field shows it.
     pub line: Line,

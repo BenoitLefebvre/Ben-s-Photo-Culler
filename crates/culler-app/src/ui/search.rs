@@ -31,6 +31,7 @@ pub fn button(ui: &mut Ui, app: &mut CullerApp) {
     };
     let is_on = app.search.is_open;
     let button = marks::button(ui, vec2(26.0, 22.0), name, is_on, magnifier);
+    app.search.opener = (!is_shown).then_some(button.id);
     if button.clicked() && !app.is_dismissing {
         match is_shown {
             true => app.end_search(),
@@ -86,6 +87,16 @@ fn field(ui: &mut Ui, app: &mut CullerApp, width: f32) {
         ui.memory_mut(|memory| memory.request_focus(id));
         select_all(ui.ctx(), id, &app.search.text);
     }
+    let frame = ui.ctx().cumulative_frame_nr();
+    let is_pressed = |ui: &Ui, key| ui.input(|input| input.key_pressed(key));
+    if app.search.typed_in.is_some_and(|last| last + 1 == frame)
+        && is_pressed(ui, Key::Escape)
+        && ui.memory(|memory| memory.focused().is_none())
+    {
+        // In the first frame after the field got the keyboard, egui takes it away at
+        // Escape by itself. The key is for the field all the same.
+        ui.memory_mut(|memory| memory.request_focus(id));
+    }
     let has_keyboard = ui.memory(|memory| memory.has_focus(id));
     if has_keyboard {
         ui.input_mut(|input| input.events.iter_mut().for_each(keep_lines));
@@ -117,17 +128,20 @@ fn field(ui: &mut Ui, app: &mut CullerApp, width: f32) {
     if response.changed() {
         app.search_changed();
     }
+    // It may have come with a click.
+    let has_it_now = ui.memory(|memory| memory.has_focus(id));
+    app.search.typed_in = has_it_now.then_some(frame);
     if !has_keyboard {
         return;
     }
     ui.output_mut(|output| output.commands.iter_mut().for_each(give_lines));
-    let is_pressed = |key| ui.input(|input| input.key_pressed(key));
-    if is_pressed(Key::Escape) {
+    if is_pressed(ui, Key::Escape) {
         response.surrender_focus();
+        app.search.typed_in = None;
         if app.search.text.is_empty() {
             app.end_search();
         }
-    } else if is_pressed(Key::Enter) {
+    } else if is_pressed(ui, Key::Enter) {
         app.go_to_found();
     }
 }

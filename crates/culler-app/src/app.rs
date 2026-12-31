@@ -983,9 +983,10 @@ impl eframe::App for CullerApp {
             let is_dragging = !self.is_full_screen() && self.panel.takes_escape(ui.ctx());
             // The field opened by a click has the keyboard from this frame on.
             let is_typing = self.was_typing || self.search.wants_keyboard;
+            let typed_from = command::click_into_text(ui.ctx(), self.search.opener);
             let mut is_unseen = false;
             let mut is_too_early = false;
-            for command in command::pressed(ui.ctx(), is_typing) {
+            for command in command::pressed(ui.ctx(), is_typing, typed_from) {
                 if command == Command::Back && is_dragging {
                     continue;
                 }
@@ -1056,13 +1057,7 @@ impl eframe::App for CullerApp {
         }
         self.end_folder_name(ui.ctx());
         self.was_typing = ui.ctx().text_edit_focused();
-        if self.was_typing {
-            // In its first two frames with the keyboard, egui does not leave the arrows
-            // to a text field yet. They would give the keyboard to something else, and
-            // what is typed next would be keys for the photos.
-            let stay = |memory: &mut egui::Memory| memory.move_focus(egui::FocusDirection::None);
-            ui.ctx().memory_mut(stay);
-        }
+        command::leave_arrows_to_text(ui.ctx());
         if let Some(text) = self.copied.take() {
             ui.ctx().copy_text(text);
         }

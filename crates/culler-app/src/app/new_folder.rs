@@ -11,7 +11,7 @@ use eframe::egui::{self, Event, FocusDirection, Id, Key, Memory, Popup, Rect};
 use super::shortcuts::is_typing;
 use super::{Cell, CullerApp, Mode};
 use crate::command::{self, Command};
-use crate::files::{Order, why_not_writable};
+use crate::files::{Order, Prepared, why_not_writable};
 use crate::library::FolderChange;
 use crate::tree::{self, Tab};
 
@@ -21,6 +21,8 @@ const LONGEST: usize = 255;
 /// and how long it may take to come up, in seconds.
 const OUT_OF_SIGHT: f64 = 0.5;
 const LATEST: f64 = 5.0;
+/// How long nothing is typed once the user has seen that the field is gone.
+const QUIET: f64 = 1.0;
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
 /// Where the name is typed.
@@ -87,6 +89,9 @@ pub(crate) struct NewFolders {
     /// still open another folder, which clears the notice.
     refusal: Option<String>,
     check: Option<WriteCheck>,
+    /// The field has gone by itself, and the user may still be typing: when the last
+    /// key came.
+    typed_on: Option<f64>,
 }
 
 /// Whether the folder that a menu is open for can take a new one.
@@ -304,9 +309,12 @@ impl CullerApp {
     }
 
     fn take_prepared_folder(&mut self) {
-        let Some(prepared) = self.library.take_prepared_folder() else {
-            return;
-        };
+        if let Some(prepared) = self.library.take_prepared_folder() {
+            self.use_prepared_folder(prepared);
+        }
+    }
+
+    fn use_prepared_folder(&mut self, prepared: Prepared) {
         let Some(naming) = &mut self.new_folder.naming else {
             return;
         };
@@ -317,7 +325,13 @@ impl CullerApp {
                     true => Step::Making,
                     false => Step::Renaming,
                 };
-                self.library.run_files(prepared.plan);
+                // Undo was faster, and takes the folder away. Should it fail, the
+                // folder keeps the name that it has.
+                let progress = self.library.file_progress();
+                let is_undone = progress.is_some_and(|progress| is_for_folder(progress.work));
+                if is_making || !is_undone {
+                    self.library.run_files(prepared.plan);
+                }
             }
             Some(problem) if is_making => {
                 self.new_folder.naming = None;
@@ -368,8 +382,9 @@ impl CullerApp {
     pub(super) fn guard_folder_name(&mut self, ctx: &egui::Context) {
         let naming = self.new_folder.naming.as_ref();
         let Some(naming) = naming.filter(|naming| !naming.is_leaving) else {
-            return;
+            return self.guard_after_name(ctx);
         };
+        self.new_folder.typed_on = None;
         let is_for_field =
             naming.can_type() && ctx.memory_mut(|memory| keep_keyboard(memory, naming));
         ctx.input_mut(|input| {
@@ -379,6 +394,31 @@ impl CullerApp {
                 !is_typing(event) || is_for_field && !is_other
             });
         });
+    }
+
+    /// What is typed on after the field has gone by itself is for nothing, until a
+    /// click, or until nothing was typed for a moment.
+    fn guard_after_name(&mut self, ctx: &egui::Context) {
+        let Some(last) = self.new_folder.typed_on else {
+            return;
+        };
+        let is_click = |event: &Event| matches!(event, Event::PointerButton { pressed: true, .. });
+        let (now, click, is_typed_on) = ctx.input_mut(|input| {
+            let click = input.events.iter().position(is_click);
+            let (all, mut at) = (input.events.len(), 0);
+            input.events.retain(|event| {
+                at += 1;
+                click.is_some_and(|click| at > click) || !is_typing(event)
+            });
+            (input.time, click, input.events.len() < all)
+        });
+        // After a long frame, a key may have waited. So only one without any ends it.
+        let last = if is_typed_on { now } else { last };
+        let rest = QUIET - (now - last);
+        self.new_folder.typed_on = (click.is_none() && rest > 0.0).then_some(last);
+        if self.new_folder.typed_on.is_some() {
+            ctx.request_repaint_after(Duration::from_secs_f64(rest));
+        }
     }
 
     /// Notes a click beside the field. To be called after `notice_click`.
@@ -418,7 +458,9 @@ impl CullerApp {
             (None, Some(since)) => now - since > LATEST,
             (None, None) => false,
         };
-        if std::mem::take(&mut naming.is_leaving_due) || is_lost {
+        let is_left = std::mem::take(&mut naming.is_leaving_due);
+        if is_left || is_lost {
+            self.new_folder.typed_on = (!is_left).then_some(now);
             self.take_folder_name(true);
             ctx.memory_mut(|memory| memory.surrender_focus(field_id()));
             ctx.request_repaint();
@@ -565,9 +607,10 @@ impl CullerApp {
     }
 }
 
-/// Whether the field has the keyboard. Only a click takes it away: egui gives it to
-/// something else at Tab, Escape or an arrow in the frame after the field got it,
-/// and to nobody if the field was not drawn for a moment.
+/// Whether the field has the keyboard. While the name is typed, only a click takes it
+/// away: egui would give it to something else at Tab, Escape or an arrow in the frame
+/// after the field got it, and to nobody if the field was not drawn for a moment. When
+/// that lasts, `end_folder_name` ends the typing.
 fn keep_keyboard(memory: &mut Memory, naming: &Naming) -> bool {
     let id = field_id();
     // Before that, `wants_focus` is still to be followed.
@@ -593,7 +636,58 @@ fn is_at_rest(ctx: &egui::Context) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
+    use crate::app::tests::config_in;
+
+    /// The answer about the name comes while the undo is still going on.
+    #[test]
+    fn an_undo_that_overtakes_the_look_at_a_name_is_not_told_about() {
+        let folder = tempfile::tempdir().unwrap();
+        let inside = folder.path().join("in");
+        std::fs::create_dir(&inside).unwrap();
+        let mut config = config_in(folder.path());
+        config.library.journal = Some(folder.path().join("journal"));
+        let ctx = egui::Context::default();
+        let mut app = CullerApp::new(&ctx, config);
+        app.open(inside.clone());
+        let start = Instant::now();
+        let until = |app: &mut CullerApp, what: &mut dyn FnMut(&mut CullerApp) -> bool| {
+            while !what(app) {
+                assert!(start.elapsed() < Duration::from_secs(60));
+                thread::sleep(Duration::from_millis(1));
+                app.library.poll();
+            }
+        };
+        until(&mut app, &mut |app| app.library.is_listed());
+        let root = inside.clone();
+        app.new_folder_in_row(root, inside.clone());
+        until(&mut app, &mut |app| {
+            app.update_new_folder(&ctx);
+            let naming = app.new_folder.naming.as_ref();
+            naming.is_some_and(|naming| naming.can_type())
+        });
+        app.new_folder.naming.as_mut().unwrap().name = "Mine".to_owned();
+        app.take_folder_name(false);
+        let mut prepared = None;
+        until(&mut app, &mut |app| {
+            prepared = app.library.take_prepared_folder();
+            prepared.is_some()
+        });
+        app.library.undo();
+        assert!(app.library.is_working_on_files());
+        app.library.dismiss_notice();
+        app.use_prepared_folder(prepared.unwrap());
+        assert_eq!(app.library.notice(), None);
+        until(&mut app, &mut |app| {
+            app.update_new_folder(&ctx);
+            !app.is_naming_folder() && !app.library.is_working_on_files()
+        });
+        assert_eq!(app.library.errors(), [""; 0]);
+        assert!(app.library.next_redo().is_some());
+        assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 0);
+    }
 
     #[test]
     fn a_name_is_judged_by_its_letters() {

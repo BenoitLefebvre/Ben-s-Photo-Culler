@@ -457,6 +457,38 @@ fn a_name_is_kept_when_its_field_goes_away() {
     until_named(&mut window, &fixture.path("Web/Kept"));
 }
 
+/// The user may not have seen yet that it has gone.
+#[test]
+fn what_is_typed_on_after_the_field_has_gone_is_not_for_the_photos() {
+    for ends_with_click in [false, true] {
+        let fixture = shoot();
+        let mut window = loaded_with(&fixture, small_cells(&fixture));
+        window.press_with(CMD, Key::A);
+        make_in_row(&mut window, "Web");
+        type_name(&mut window, "Kept");
+        window.app().settings.shows_folders = false;
+        // The frames are a quarter of a second apart.
+        let start = Instant::now();
+        let mut after = 0;
+        while after < 6 {
+            assert!(start.elapsed() < LIMIT);
+            in_one_frame(&mut window, Key::X, Some("x"));
+            in_one_frame(&mut window, Key::Num5, Some("5"));
+            window.harness.run_steps(2);
+            assert_unrated(&mut window);
+            after += usize::from(!window.app().is_naming_folder());
+        }
+        assert!(fixture.path("Web/Kept").is_dir());
+        if ends_with_click {
+            window.click_cell("b.jpg", Modifiers::NONE);
+        } else {
+            window.harness.run_steps(5);
+        }
+        in_one_frame(&mut window, Key::Num5, Some("5"));
+        assert_eq!(window.rating("b"), Some(Rating::Stars(5)));
+    }
+}
+
 /// One frame with the button going down or up.
 fn button(window: &mut Window, at: Pos2, pressed: bool) {
     window.harness.event(Event::PointerButton {

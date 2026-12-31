@@ -60,7 +60,10 @@ impl CullerApp {
     /// To be called in each frame before anything reads the keys. While the sheet
     /// is open, and in the frames where it opens or closes, it takes them out.
     pub(super) fn update_shortcuts(&mut self, ctx: &egui::Context) {
-        let is_for_field = self.was_typing || self.search.wants_keyboard || ctx.text_edit_focused();
+        let is_for_field = self.was_typing
+            || self.search.wants_keyboard
+            || ctx.text_edit_focused()
+            || command::click_into_text(ctx, self.search.opener).is_some();
         let typed_at = ctx.input_mut(|input| {
             let shortcuts = &mut self.shortcuts;
             shortcuts.question_mark(&mut input.events, is_for_field)
