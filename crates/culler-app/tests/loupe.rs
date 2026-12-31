@@ -1771,7 +1771,8 @@ fn check_rectangle(window: &mut Window) -> (Rect, Rect) {
     window.harness.run_steps(2);
     let view = view(window);
     let (rect, preview) = rectangle(window).expect("the rectangle");
-    let photo = window.harness.get_by_label_contains("Photo ").rect();
+    let name = format!("Photo {}.jpg", window.selected()[0]);
+    let photo = window.harness.get_by_label(&name).rect();
     let seen = view.rect().intersect(photo);
     let part = |at: Pos2| (at - view.rect().min) / view.rect().size();
     let expected = Rect::from_min_max(
