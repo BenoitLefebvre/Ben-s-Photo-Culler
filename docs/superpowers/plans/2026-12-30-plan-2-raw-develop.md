@@ -232,6 +232,17 @@ pub fn sensor_edge(full: (u32, u32), g: &Geometry, edge: u32) -> u32;
 - [ ] **Step 6: Gate for strong crops.** `reduced` 2 gives a CR3 crop of 3,000 sensor pixels only 1,500 of the 2,560 wanted. Compare such crops with stage 1 at the loupe's size. If fine detail is visibly less, build Task 8's full reading here, for crops below 5,120 sensor pixels only, and report its time. Decide by looking, and put the pictures in front of the user.
 - [ ] **Step 7:** Report processor time and peak memory of `develop_raw` at 512 and 2,560 pixels (study, unoptimized: about 0.15 s and 1.3 s). Commit.
 
+### Task 5b: Sharpening
+
+**Files:** create `crates/culler-develop/src/raw/sharpen.rs`; modify `crates/culler-develop/src/raw.rs`, `crates/culler-xmp/src/` where develop settings are read (`Sharpness`, `SharpenRadius`, `SharpenDetail`, `SharpenEdgeMasking`), and the list of edits not shown in `crates/culler-app/src/ui/facts.rs`; tests beside them and in `crates/culler-develop/tests/exports.rs`.
+
+Requirements: "Sharpening" in the spec. The user prefers their exports because they are sharper; all 16 sample sidecars say amount 40, radius 1.0, detail 25, masking 0, with luminance noise reduction 0.
+
+- [ ] **Step 1: A measure.** The scores average 15 x 15 pixels and cannot see sharpness. Add one that can: the strength of fine detail, by size of detail (for example 1 to 2, 2 to 4 and 4 to 8 pixels), in edges and in flat areas apart, export against ours, aligned, at 100% and at 2,560 pixels. Report today's, the new and the export's values for all 16 photos.
+- [ ] **Step 2: Write failing tests:** amount 0 changes nothing; flat areas keep their level; an edge gets steeper without a line brighter or darker than a set limit; radius and detail act in the right direction; masking 100 leaves flat areas alone; no color fringes, since only brightness is sharpened; strips give the same as the whole.
+- [ ] **Step 3: Implement** on brightness, after the tone, in sensor pixels: at `reduced` 2 or a smaller output the radius shrinks with the picture, as if the full picture had been sharpened and then made smaller. Choose the strength for amount 40 from the measure on half of the photos, and check it on the other half.
+- [ ] **Step 4: Look** at real-crop-C6, C3 and one Fujifilm crop at 100%, export, new, today, and whole photos at 2,560 pixels. Grain and color noise must not stand out more than in the export. The color scores stay within their limits. Report time and memory. Commit.
+
 ### Task 6: Third look: queue and rendering
 
 **Files:** Modify `crates/culler-app/src/jobs.rs`, `src/jobs/{queue,render}.rs`, `src/cache.rs`; tests beside them.

@@ -236,8 +236,10 @@ Decided: crop is applied whenever edits are applied to a preview, in the grid, d
 
 Exposure, contrast, highlights, shadows, whites, blacks (the `2012` fields); temperature and tint; vibrance and saturation; crop and crop angle; parametric and point tone curves; per-color hue, saturation and luminance. The first two groups, with vibrance, saturation and crop, are what the user's files use and must be tuned first. Process versions older than 2012 get crop and rotation only and say so.
 
+**Sharpening** (decided with the user, who compared both with their exports and prefers the export "because it's sharper"): RAW photos rendered by this app are sharpened as their sidecar asks, with amount, radius, detail and masking; without a sidecar, with Adobe's usual values for RAW (40, 1.0, 25, 0). The measure is the export at 100%: the same crispness to the eye, without bright or dark outlines that the export does not have. Pictures from the camera's own JPEG are already sharpened and stay as they are.
+
 ### Edits not applied
-Masks, healing, lens corrections, perspective, texture, clarity, dehaze, grain, vignette, color grading, noise reduction, sharpening, creative looks and AI edits. Details lists the active ones by name. Lens corrections are on in every edited file in the reference shoot, so they appear in Details only and do not change the badge.
+Masks, healing, lens corrections, perspective, texture, clarity, dehaze, grain, vignette, color grading, luminance noise reduction, creative looks and AI edits. Details lists the active ones by name. Lens corrections are on in every edited file in the reference shoot, so they appear in Details only and do not change the badge.
 
 ### Badge
 Any photo shown with develop edits has an "Edited (approx.)" badge. If masks, healing, a creative look or AI edits are active, it reads "Edited (partial)". Adobe's default profiles, such as the "Adobe Color" look in the reference sidecars, do not count as a creative look: the baseline rendering is tuned to resemble Adobe Color.
