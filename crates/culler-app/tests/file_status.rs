@@ -9,7 +9,9 @@ use culler_app::app::{Config, Mode};
 use culler_app::files::{How, Order};
 use culler_core::PhotoId;
 use culler_core::files::{FilePlan, OnClash};
-use eframe::egui::{Key, Modifiers, Rect, vec2};
+use eframe::egui::{
+    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Rect, TouchPhase, vec2,
+};
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
 use window::{CMD, Window};
@@ -347,9 +349,14 @@ fn rename_again(window: &mut Window, fixture: &Fixture) {
 
 /// As a crash leaves it: `a.xmp` is in `to` already, and `a.jpg` is not.
 fn cut_off(fixture: &Fixture, to: &Path) {
+    cut_off_all(fixture, to, &[("a", "n")]);
+}
+
+/// The same for several photos, each with its old and its new name.
+fn cut_off_all(fixture: &Fixture, to: &Path, names: &[(&str, &str)]) {
     let from = fixture.folder.path();
-    let step = |old: &str, new: &str, role: &str| {
-        let size = fs::metadata(from.join(old)).unwrap().len();
+    let step = |old: String, new: String, role: &str| {
+        let size = fs::metadata(from.join(&old)).unwrap().len();
         let (from, to) = (from.join(old), to.join(new));
         format!(
             r#"{{"from":"{}","to":"{}","role":"{role}","size":{size}}}"#,
@@ -357,14 +364,24 @@ fn cut_off(fixture: &Fixture, to: &Path) {
             to.display()
         )
     };
+    let units = names.iter().enumerate().map(|(n, (old, new))| {
+        format!(
+            r#"{{"index":{n},"photos":[{n}],"steps":[{},{}]}}"#,
+            step(format!("{old}.xmp"), format!("{new}.xmp"), "sidecar"),
+            step(format!("{old}.jpg"), format!("{new}.jpg"), "photo"),
+        )
+    });
+    let units: Vec<String> = units.collect();
     let text = format!(
-        "{{\"work\":{{\"version\":1,\"work\":\"move\",\"photos\":1}}}}\n\
-         {{\"lot\":[{{\"index\":0,\"photos\":[0],\"steps\":[{},{}]}}]}}\n",
-        step("a.xmp", "n.xmp", "sidecar"),
-        step("a.jpg", "n.jpg", "photo"),
+        "{{\"work\":{{\"version\":1,\"work\":\"move\",\"photos\":{}}}}}\n{{\"lot\":[{}]}}\n",
+        names.len(),
+        units.join(",")
     );
     fs::write(journal(fixture), text).unwrap();
-    fs::rename(from.join("a.xmp"), to.join("n.xmp")).unwrap();
+    for (old, new) in names {
+        let (old, new) = (format!("{old}.xmp"), format!("{new}.xmp"));
+        fs::rename(from.join(old), to.join(new)).unwrap();
+    }
 }
 
 /// Work that was cut off, with the drive of it away.
@@ -459,6 +476,67 @@ fn what_the_repair_could_not_solve_is_told_until_it_is_dismissed() {
     assert_eq!(fs::read(fixture.path("a.jpg")).unwrap(), before);
     assert!(other.path().join("n.xmp").exists());
     rename_again(&mut window, &fixture);
+}
+
+/// Many photos of work that was cut off, all changed since.
+fn leave_many_unsolved(count: usize, to: &Path) -> Fixture {
+    let fixture = many(count);
+    let names: Vec<_> = (0..count).map(|n| format!("p{n:04}")).collect();
+    for name in &names {
+        fixture.write(&format!("{name}.xmp"), sidecar(r#"xmp:Rating="4""#));
+    }
+    let same: Vec<_> = names.iter().map(|it| (it.as_str(), it.as_str())).collect();
+    cut_off_all(&fixture, to, &same);
+    for name in &names {
+        let photo = fixture.path(&format!("{name}.jpg"));
+        let mut bytes = fs::read(&photo).unwrap();
+        bytes.extend([0; 99]);
+        fs::write(photo, bytes).unwrap();
+    }
+    fixture
+}
+
+#[test]
+fn many_unsolved_photos_leave_room_and_can_all_be_read() {
+    for count in [3, 256] {
+        let other = tempfile::tempdir().unwrap();
+        let fixture = leave_many_unsolved(count, other.path());
+        let mut window = loaded(&fixture, count);
+        window.until("the message", |app| app.library.leftover().is_some());
+        window.harness.run_ok();
+        let rect = |window: &Window, text: &str| {
+            let mut all = window.harness.query_all_by_label_contains(text);
+            all.next_back().expect(text).rect()
+        };
+        for button in ["Dismiss", "Repair", "Copy list"] {
+            let rect = window.harness.get_by_label(button).rect();
+            assert!(
+                rect.top() > 300.0 && rect.bottom() < 600.0,
+                "{count}: {rect}"
+            );
+        }
+        let end = rect(&window, "Dismissing this changes no file.");
+        assert!(end.bottom() < 600.0, "{count}: {end}");
+        // The end of the last text, too, by scrolling down only.
+        let start = window.harness.get_by_label("Dismiss").rect();
+        let list = start.left_center() - vec2(200.0, 0.0);
+        window.harness.hover_at(list);
+        window.harness.run_ok();
+        for _ in 0..40 {
+            window.harness.event(Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0.0, -2000.0),
+                phase: TouchPhase::Move,
+                source: MouseWheelSource::Trackpad,
+                modifiers: Modifiers::NONE,
+            });
+            window.harness.run_ok();
+        }
+        let last = rect(&window, "must be looked at by hand");
+        assert!(last.bottom() <= end.top() + 1.0, "{count}: {last} {end}");
+        assert!(last.bottom() > start.top(), "{count}: {last}");
+        assert!(last.right() < start.left(), "{count}: {last}");
+    }
 }
 
 #[test]
@@ -587,6 +665,15 @@ fn frames() {
         window.until("the photo", |app| app.selection.visible().len() == 1);
         window.harness.run_ok();
         save(&mut window, "19-unsolved");
+
+        let other = tempfile::tempdir().unwrap();
+        let fixture = leave_many_unsolved(256, other.path());
+        let mut window = Window::new(working(&fixture), size, scale);
+        window.app().open(fixture.folder.path().to_owned());
+        window.until("the message", |app| app.library.leftover().is_some());
+        window.until("the photos", |app| app.library.progress() == (256, 256));
+        window.harness.run_ok();
+        save(&mut window, "20-many-unsolved");
 
         let fixture = many(1);
         fs::write(journal(&fixture), "nonsense\n").unwrap();
