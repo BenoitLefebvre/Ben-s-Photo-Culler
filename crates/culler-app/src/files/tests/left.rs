@@ -1,0 +1,532 @@
+//! What is left when a drive goes away, the journal cannot be written, or a
+//! photo is only half done, and what the repair makes of it.
+
+use super::*;
+
+/// The drive of `out` is pulled out at `moment` for a file with this name.
+fn pull_out(desk: &Desk, moment: Moment, name: &'static str) -> Tools {
+    let (from, to) = (desk.output(), desk.path().join("unplugged"));
+    tools(move |now, path| {
+        let is_it = path.file_name().unwrap().to_str().unwrap().contains(name);
+        if now == moment && is_it && from.exists() {
+            fs::rename(&from, &to).unwrap();
+        }
+        Ok(())
+    })
+}
+
+fn plug_in(desk: &Desk) {
+    fs::rename(desk.path().join("unplugged"), desk.output()).unwrap();
+}
+
+fn names(folder: &Path) -> Vec<String> {
+    files(folder).into_keys().collect()
+}
+
+#[test]
+fn what_is_left_on_a_drive_that_went_away_is_put_right_when_it_is_back() {
+    let cases = [
+        ("copy", Moment::Copied, ".a.cr3."),
+        ("copy", Moment::BeforeName, "a.cr3"),
+        ("copy", Moment::BeforeName, "a.cr3.dop"),
+        ("across", Moment::Verified, ".a.xmp."),
+        ("across", Moment::BeforeName, "a.cr3"),
+        ("move", Moment::BeforeName, "a.cr3"),
+        ("move", Moment::BeforeName, "a.cr3.dop"),
+    ];
+    for (work, moment, file) in cases {
+        let at = format!("{work}, {moment:?} {file}");
+        let desk = Desk::new(&["a", "b", "c"]);
+        let before = desk.files();
+        let plan = match work {
+            "copy" => desk.plan(&desk.transfer(How::Copy)),
+            "across" => desk.plan_across(),
+            _ => desk.plan(&desk.transfer(How::Move)),
+        };
+        let last = Order::Rename(vec![(PhotoId(2), "z".to_owned())]);
+        let other = prepare(&desk.photos[2..], &last, OnClash::Skip).plan;
+        let (outcome, _) = desk.carry_out(&plan, &pull_out(&desk, moment, file));
+        assert_eq!(outcome.done.len(), 0, "{at}");
+        assert!(outcome.needs_repair, "{at}");
+        assert!(outcome.copied.is_empty(), "{at}");
+        let gone = "its folder is missing, or the drive was disconnected";
+        assert!(outcome.failed[0].reason.starts_with(gone), "{at}");
+        for rest in &outcome.failed[1..] {
+            assert_eq!(rest.reason, super::super::run::AWAY, "{at}");
+        }
+        let left = leftover(&desk.journal()).expect(&at);
+        assert!(!left.can_repair, "{at}");
+        let text = left.lines.join(" ");
+        assert!(text.contains(&*desk.output().to_string_lossy()), "{text}");
+        assert!(text.contains("a.cr3"), "{text}");
+        // Nothing else starts meanwhile, also not somewhere else.
+        let (refused, _) = desk.carry_out(&other, &plain());
+        assert_eq!(refused.done.len(), 0, "{at}");
+
+        plug_in(&desk);
+        let repaired = repair_with(&desk.journal(), &plain());
+        assert!(repaired.is_over, "{at}: {repaired:?}");
+        assert_eq!(repaired.lines, Vec::<String>::new(), "{at}");
+        assert_eq!(files(&desk.input()), files_in(&before, "in/"), "{at}");
+        assert_eq!(names(&desk.output()), Vec::<String>::new(), "{at}");
+        assert!(!desk.journal().exists(), "{at}");
+    }
+}
+
+fn files_in(all: &BTreeMap<String, String>, folder: &str) -> BTreeMap<String, String> {
+    let inside = all
+        .iter()
+        .filter_map(|(path, content)| Some((path.strip_prefix(folder)?.to_owned(), content)));
+    inside
+        .map(|(path, content)| (path, content.clone()))
+        .collect()
+}
+
+/// As on exFAT, where a name is claimed with an empty file first.
+#[test]
+fn an_empty_file_on_a_drive_that_went_away_is_removed_when_it_is_back() {
+    let desk = Desk::new(&["a", "b"]);
+    let before = desk.files();
+    let plan = desk.plan(&desk.transfer(How::Move));
+    let (out, away) = (desk.output(), desk.path().join("unplugged"));
+    let tools = tools(move |moment, path| {
+        if moment == Moment::BeforeName && path.ends_with("a.xmp") {
+            fs::write(path, "").unwrap();
+            fs::rename(&out, &away).unwrap();
+        }
+        Ok(())
+    });
+    let (outcome, _) = desk.carry_out(&plan, &tools);
+    assert!(outcome.needs_repair);
+    plug_in(&desk);
+    let repaired = repair_with(&desk.journal(), &plain());
+    assert_eq!(repaired.lines, Vec::<String>::new());
+    assert_eq!(desk.files(), before);
+}
+
+/// Both are complete, so the move ends as it was meant to.
+#[test]
+fn a_move_is_finished_when_the_drive_is_back() {
+    let desk = Desk::new(&["a", "b"]);
+    let before = desk.files();
+    let plan = desk.plan_across();
+    let tools = pull_out(&desk, Moment::BeforeRemove, "a.cr3.dop");
+    let (outcome, _) = desk.carry_out(&plan, &tools);
+    assert!(outcome.needs_repair);
+    // To undo that as a copy would be wrong once it is finished.
+    assert!(outcome.copied.is_empty());
+    plug_in(&desk);
+    let repaired = repair_with(&desk.journal(), &plain());
+    assert_eq!(repaired.lines, Vec::<String>::new());
+    assert_eq!(names(&desk.input()), ["b.cr3", "b.cr3.dop", "b.xmp"]);
+    let photo: Vec<_> = before
+        .iter()
+        .filter(|(path, _)| path.starts_with("in/a."))
+        .map(|(path, content)| (path.replacen("in", "out", 1), content.clone()))
+        .collect();
+    for (path, content) in photo {
+        assert_eq!(desk.files()[&path], content);
+    }
+}
+
+/// The user stopped it, and the drive refuses to delete what was begun.
+#[test]
+fn a_temporary_file_that_stays_keeps_the_journal() {
+    let desk = Desk::new(&["a"]);
+    let plan = desk.plan(&desk.transfer(How::Copy));
+    let out = desk.output();
+    let tools = tools(move |moment, _| {
+        if moment == Moment::Copied {
+            fs::set_permissions(&out, fs::Permissions::from_mode(0o555)).unwrap();
+            return Err(io::Error::other("failed"));
+        }
+        Ok(())
+    });
+    let (outcome, _) = desk.carry_out(&plan, &tools);
+    fs::set_permissions(desk.output(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(names(&desk.output()).len(), 1);
+    assert!(outcome.needs_repair);
+    let repaired = repair_with(&desk.journal(), &plain());
+    assert!(
+        repaired.is_over && repaired.lines.is_empty(),
+        "{repaired:?}"
+    );
+    assert_eq!(names(&desk.output()).len(), 0);
+}
+
+/// Leaves the work across drives as a crash does at `moment` for `name`: with
+/// the journal and the files of that moment.
+fn crash(desk: &Desk, plan: &FilePlan, moment: Moment, name: &'static str) {
+    let (journal, kept) = (desk.journal(), desk.path().join("support/kept"));
+    let folders = [desk.input(), desk.output()];
+    let saved = desk.path().join("support/saved");
+    let (to, copy) = (saved.clone(), kept.clone());
+    let tools = tools(move |now, path| {
+        if now == moment && path.ends_with(name) && !copy.exists() {
+            fs::copy(&journal, &copy).unwrap();
+            for folder in &folders {
+                let to = to.join(folder.file_name().unwrap());
+                fs::create_dir_all(&to).unwrap();
+                for file in fs::read_dir(folder).unwrap() {
+                    let file = file.unwrap();
+                    fs::hard_link(file.path(), to.join(file.file_name())).unwrap();
+                }
+            }
+        }
+        if copy.exists() {
+            return Err(io::Error::other("crashed"));
+        }
+        Ok(())
+    });
+    desk.carry_out(plan, &tools);
+    fs::rename(kept, desk.journal()).unwrap();
+    for folder in ["in", "out"] {
+        fs::remove_dir_all(desk.path().join(folder)).unwrap();
+        fs::rename(saved.join(folder), desk.path().join(folder)).unwrap();
+    }
+}
+
+#[test]
+fn a_verified_copy_is_not_deleted_for_another_file_of_the_same_size() {
+    let desk = Desk::new(&["a"]);
+    crash(&desk, &desk.plan_across(), Moment::BeforeName, "a.xmp");
+    // After a power cut the originals can be gone and the new names, too. Then
+    // another card is there, with a photo of the same name and size.
+    fs::write(desk.input().join("a.cr3"), "phOto a").unwrap();
+    let repaired = repair_with(&desk.journal(), &plain());
+    let copies = files(&desk.output());
+    assert!(copies.values().any(|copy| copy == "photo a"), "{copies:?}");
+    assert_eq!(repaired.lines.len(), 1, "{repaired:?}");
+    assert!(repaired.lines[0].contains("a.cr3"), "{repaired:?}");
+    assert!(repaired.lines[0].contains(".culler-tmp"), "{repaired:?}");
+    assert_eq!(files(&desk.input())["a.cr3"], "phOto a");
+}
+
+#[test]
+fn a_sidecar_made_before_the_repair_stays_with_a_photo() {
+    // All copied, and the original was about to go.
+    let desk = Desk::new(&["a"]);
+    crash(
+        &desk,
+        &desk.plan_across(),
+        Moment::BeforeRemove,
+        "a.cr3.dop",
+    );
+    fs::write(desk.input().join("a.cr3.xmp"), "rating").unwrap();
+    let repaired = repair_with(&desk.journal(), &plain());
+    assert_eq!(files(&desk.input()).len(), 4);
+    assert_eq!(files(&desk.output()).len(), 3);
+    assert!(repaired.is_over);
+    assert!(repaired.lines[0].contains("a.cr3.xmp"), "{repaired:?}");
+
+    // At the new place, where the photo already is, but not all of its files.
+    let desk = Desk::new(&["a"]);
+    let plan = desk.plan(&desk.transfer(How::Move));
+    crash(&desk, &plan, Moment::BeforeName, "a.cr3.dop");
+    fs::write(desk.output().join("a.cr3.xmp"), "rating").unwrap();
+    let before = desk.files();
+    let repaired = repair_with(&desk.journal(), &plain());
+    assert_eq!(desk.files(), before);
+    assert!(repaired.is_over);
+    assert!(repaired.lines[0].contains("a.cr3.xmp"), "{repaired:?}");
+    assert!(repaired.lines[0].contains("a.cr3.dop"), "{repaired:?}");
+}
+
+/// The names in a ring are all in use, so a sidecar there is mostly that of
+/// another photo.
+#[test]
+fn the_sidecar_of_another_photo_is_not_taken_for_a_new_one() {
+    let desk = Desk::new(&["a", "b", "c"]);
+    let before = desk.files();
+    let plan = desk.plan(&desk.rename(&["b", "c", "a"]));
+    cut_off(&desk, &plan, "in/c.cr3");
+    let repaired = repair_with(&desk.journal(), &plain());
+    assert_eq!(repaired.lines, Vec::<String>::new());
+    assert_eq!(desk.files(), before);
+}
+
+#[test]
+fn originals_that_went_in_part_are_named_and_the_repair_ends_the_move() {
+    let desk = Desk::new(&["a", "b"]);
+    let before = files(&desk.input());
+    let plan = desk.plan_across();
+    let sidecar = desk.input().join("a.xmp");
+    let tools = failing(Moment::BeforeRemove, "in/a.xmp", ErrorKind::Other);
+    let (outcome, moves) = desk.carry_out(&plan, &tools);
+    assert_eq!(
+        names(&desk.input()),
+        ["a.xmp", "b.cr3", "b.cr3.dop", "b.xmp"]
+    );
+    // The photo is at the new place, and the ratings go there.
+    assert_eq!(
+        moves[0].1.as_ref().unwrap().primary,
+        desk.output().join("a.cr3")
+    );
+    assert!(outcome.needs_repair);
+    assert!(outcome.copied.is_empty());
+    let reason = &outcome.failed[0].reason;
+    assert!(reason.contains("a.xmp"), "{reason}");
+    assert!(
+        reason.contains(&*desk.input().to_string_lossy()),
+        "{reason}"
+    );
+    let repaired = repair_with(&desk.journal(), &plain());
+    assert_eq!(repaired.lines, Vec::<String>::new());
+    assert!(!sidecar.exists());
+    for (name, content) in before.iter().filter(|(name, _)| name.starts_with("a.")) {
+        assert_eq!(files(&desk.output())[name], *content);
+    }
+}
+
+#[test]
+fn work_cut_off_between_two_photos_is_told() {
+    let desk = Desk::new(&["a", "b", "c"]);
+    let plan = desk.plan(&desk.transfer(How::Copy));
+    crash(&desk, &plan, Moment::Noted, "work.journal");
+    let started = leftover(&desk.journal()).unwrap();
+    assert!(started.is_whole);
+    assert!(started.lines[0].contains("before the first"), "{started:?}");
+    forget_leftover(&desk.journal());
+
+    let desk = Desk::new(&["a", "b", "c"]);
+    let (journal, kept) = (desk.journal(), desk.path().join("support/kept"));
+    let copy = kept.clone();
+    let tools = tools(move |moment, path| {
+        if moment == Moment::Step && path.ends_with("b.xmp") && !copy.exists() {
+            let text = fs::read_to_string(&journal).unwrap();
+            // Without the line about the second photo.
+            let lines: Vec<&str> = text.lines().collect();
+            let text = lines[..lines.len() - 1].join("\n") + "\n";
+            fs::write(&copy, text).unwrap();
+        }
+        Ok(())
+    });
+    desk.carry_out(&plan_of(&desk), &tools);
+    fs::rename(&kept, desk.journal()).unwrap();
+    let left = leftover(&desk.journal()).unwrap();
+    assert!(left.is_whole && !left.can_repair, "{left:?}");
+    assert_eq!(left.lines.len(), 1);
+    assert!(left.lines[0].contains("1 of 3 photos"), "{left:?}");
+    // It is in nobody's way.
+    let (outcome, _) = desk.carry_out(&desk.plan(&desk.rename(&["x", "y", "z"])), &plain());
+    assert_eq!(outcome.failed, []);
+    assert_eq!(leftover(&desk.journal()), None);
+}
+
+fn plan_of(desk: &Desk) -> FilePlan {
+    desk.plan(&desk.transfer(How::Copy))
+}
+
+#[test]
+fn a_journal_that_cannot_be_read_is_put_aside() {
+    let desk = Desk::new(&["a"]);
+    let folder = desk.journal().parent().unwrap().to_owned();
+    fs::create_dir_all(&folder).unwrap();
+    for text in ["nonsense 1\n", "nonsense 2\n"] {
+        fs::write(desk.journal(), text).unwrap();
+        assert!(leftover(&desk.journal()).is_some());
+        forget_leftover(&desk.journal());
+        assert!(!desk.journal().exists());
+    }
+    let kept = fs::read_dir(&folder).unwrap();
+    let mut kept: Vec<String> = kept
+        .map(|file| fs::read_to_string(file.unwrap().path()).unwrap())
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["nonsense 1\n", "nonsense 2\n"]);
+}
+
+/// Every write and every flush of the journal in turn.
+#[test]
+fn a_journal_that_cannot_be_written_ends_the_work_with_all_photos_whole() {
+    for work in ["rename", "chain", "copy", "across", "trash"] {
+        for failing in 0.. {
+            let at = format!("{work}, {failing}");
+            let desk = Desk::new(&["a", "b", "c"]);
+            let plan = match work {
+                "rename" => desk.plan(&desk.rename(&["x", "y", "z"])),
+                "chain" => desk.plan(&desk.rename(&["b", "c", "d"])),
+                "copy" => plan_of(&desk),
+                "across" => desk.plan_across(),
+                _ => desk.plan(&Order::Trash),
+            };
+            let journal = desk.journal();
+            let count = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&count);
+            let tools = tools(move |moment, path| {
+                let is_journal = path == journal || path == journal.parent().unwrap();
+                let is_note = matches!(moment, Moment::Noting | Moment::Flush) && is_journal;
+                if is_note && counted.fetch_add(1, Ordering::Relaxed) == failing {
+                    return Err(ErrorKind::StorageFull.into());
+                }
+                Ok(())
+            });
+            let (outcome, _) = desk.carry_out(&plan, &tools);
+            assert_eq!(outcome.done.len() + outcome.failed.len(), 3, "{at}");
+            assert!(!outcome.needs_repair, "{at}");
+            assert!(!desk.journal().exists(), "{at}");
+            for failed in &outcome.failed {
+                assert_eq!(failed.reason, super::super::run::NO_JOURNAL, "{at}");
+            }
+            let now = desk.files();
+            for name in ["a", "b", "c"] {
+                let bases = now.iter().filter(|(_, c)| **c == format!("photo {name}"));
+                let bases: Vec<&str> = bases.filter_map(|(p, _)| p.strip_suffix(".cr3")).collect();
+                assert!(!bases.is_empty(), "{at}");
+                for base in bases {
+                    assert_eq!(now[&format!("{base}.xmp")], format!("sidecar of {name}"));
+                    assert_eq!(now[&format!("{base}.cr3.dop")], format!("dop {name}"));
+                }
+            }
+            assert!(!now.keys().any(|path| path.contains(".culler-tmp")), "{at}");
+            if count.load(Ordering::Relaxed) <= failing {
+                assert_eq!(outcome.done.len(), 3, "{at}");
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_journal_is_readable_after_a_write_that_failed() {
+    let desk = Desk::new(&["a", "b", "c", "d"]);
+    let plan = desk.plan(&desk.rename(&["b", "c", "d", "e"]));
+    let count = AtomicUsize::new(0);
+    // The third line, after the kind of work and the lot, is that a unit was
+    // passed over.
+    let journal = desk.journal();
+    let kept = desk.path().join("support/kept");
+    let copy = kept.clone();
+    let tools = tools(move |moment, path| {
+        if moment == Moment::Noting && count.fetch_add(1, Ordering::Relaxed) == 2 {
+            return Err(ErrorKind::StorageFull.into());
+        }
+        if moment == Moment::Noted && count.load(Ordering::Relaxed) > 3 {
+            fs::copy(&journal, &copy).unwrap();
+        }
+        if moment == Moment::BeforeName && path.ends_with("in/e.cr3") {
+            return Err(io::Error::other("failed"));
+        }
+        Ok(())
+    });
+    desk.carry_out(&plan, &tools);
+    let text = fs::read_to_string(&kept).unwrap();
+    assert!(!text.contains('\0'), "{text:?}");
+    fs::rename(&kept, desk.journal()).unwrap();
+    let left = leftover(&desk.journal());
+    assert!(left.is_none_or(|left| left.is_whole));
+}
+
+#[test]
+fn the_journal_is_flushed_before_the_first_step_and_before_a_copy_gets_its_name() {
+    let desk = Desk::new(&["a"]);
+    for plan in [plan_of(&desk), desk.plan(&desk.rename(&["n"]))] {
+        let is_copy = plan.work == Work::Copy;
+        let journal = desk.journal();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let moments = Arc::clone(&seen);
+        let tools = tools(move |moment, path| {
+            let is_note = moment == Moment::Flush && path == journal;
+            if is_note || matches!(moment, Moment::Step | Moment::BeforeName) {
+                moments.lock().unwrap().push(moment);
+            }
+            Ok(())
+        });
+        let (outcome, _) = desk.carry_out(&plan, &tools);
+        assert_eq!(outcome.failed, []);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0], Moment::Flush);
+        let name = seen.iter().position(|m| *m == Moment::BeforeName).unwrap();
+        let flushes = seen[..name].iter().filter(|m| **m == Moment::Flush);
+        assert_eq!(flushes.count(), if is_copy { 2 } else { 1 });
+    }
+}
+
+/// Photos that take over each other's names, the last that of the first.
+fn ring(desk: &Desk, count: u32) -> (Vec<Photo>, Order) {
+    let name = |id: u32| format!("photo-{id}");
+    let photos = (0..count).map(|id| make(&desk.input(), id, &name(id)));
+    let photos: Vec<Photo> = photos.collect();
+    let names = (0..count).map(|id| (PhotoId(id), name((id + 1) % count)));
+    (photos, Order::Rename(names.collect()))
+}
+
+#[test]
+fn a_long_ring_reports_how_far_it_is() {
+    let desk = Desk::new(&[]);
+    let (photos, order) = ring(&desk, 100);
+    let plan = prepare(&photos, &order, OnClash::Skip).plan;
+    assert_eq!(plan.units.len(), 1);
+    let steps = plan.units[0].steps.len();
+    let (mover, _) = mover();
+    let stop = AtomicBool::new(false);
+    let tools = plain();
+    let told = std::cell::RefCell::new(Vec::new());
+    let tell = |event| {
+        if let FileEvent::Together { done, all } = event {
+            told.borrow_mut().push((done, all));
+        }
+    };
+    let mut settle = |mover| Some((Vec::new(), mover));
+    let mut runner = Runner::new(plan.work, &tools, &stop, &mut settle, &tell);
+    runner.mover = Some(mover);
+    runner.photos = photos.iter().map(|p| (p.id, p.clone())).collect();
+    runner.carry_out(&plan, &desk.journal());
+    assert_eq!(runner.outcome.failed, []);
+    let told = told.into_inner();
+    assert_eq!(told[0], (0, steps));
+    assert!(told.len() > 3 && told.is_sorted(), "{told:?}");
+}
+
+/// Prints how long it takes to carry out a ring, beside separate renames.
+#[test]
+#[ignore = "only measures"]
+fn rings_take() {
+    for count in [750, 1_500, 3_000, 6_000] {
+        let desk = Desk::new(&[]);
+        let (photos, order) = ring(&desk, count);
+        let start = SystemTime::now();
+        let plan = prepare(&photos, &order, OnClash::Skip).plan;
+        let planned = start.elapsed().unwrap();
+        let start = SystemTime::now();
+        let (outcome, _) = carry_out(&plan, &photos, &desk.journal(), &plain());
+        println!(
+            "ring of {count}: plan {planned:?}, renamed {:?}",
+            start.elapsed().unwrap()
+        );
+        assert_eq!(outcome.failed, []);
+
+        let desk = Desk::new(&[]);
+        let (photos, _) = ring(&desk, count);
+        let names = (0..count).map(|id| (PhotoId(id), format!("new-{id}")));
+        let order = Order::Rename(names.collect());
+        let plan = prepare(&photos, &order, OnClash::Skip).plan;
+        let start = SystemTime::now();
+        carry_out(&plan, &photos, &desk.journal(), &plain());
+        println!("{count} separate: renamed {:?}", start.elapsed().unwrap());
+    }
+}
+
+/// The drive goes away only while the needless copies are put in the Trash.
+#[test]
+fn copies_that_nobody_can_look_for_keep_the_journal() {
+    let desk = Desk::new(&["a"]);
+    let (out, away) = (desk.output(), desk.path().join("unplugged"));
+    let tools = Tools {
+        trash: Box::new(move |_| {
+            fs::rename(&out, &away).unwrap();
+            Err("It is gone.".to_owned())
+        }),
+        ..failing(Moment::BeforeName, "out/a.cr3", ErrorKind::Other)
+    };
+    let (outcome, _) = desk.carry_out(&plan_of(&desk), &tools);
+    assert!(outcome.needs_repair);
+    plug_in(&desk);
+    let repaired = repair_with(&desk.journal(), &plain());
+    assert!(
+        repaired.is_over && repaired.lines.is_empty(),
+        "{repaired:?}"
+    );
+    assert_eq!(names(&desk.output()), Vec::<String>::new());
+    assert_eq!(names(&desk.input()).len(), 3);
+}

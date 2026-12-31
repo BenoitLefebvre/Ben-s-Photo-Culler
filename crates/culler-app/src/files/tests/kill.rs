@@ -215,8 +215,8 @@ fn kill_everywhere(work: &str, folder: &dyn Fn(usize) -> PathBuf) {
             assert!(moment > 10, "{work} has only {moment} moments");
             assert!(repairs > 0, "nothing had to be repaired");
             // Only when it was killed after a file went to the Trash and before
-            // its place there was noted, so once for each file.
-            let expected = if work == "trash" { 3 * NAMES.len() } else { 0 };
+            // its whole place there was noted, so twice for each file.
+            let expected = if work == "trash" { 6 * NAMES.len() } else { 0 };
             assert!(told <= expected, "{work}: {told} times left to the user");
             return;
         }

@@ -116,13 +116,15 @@ pub(super) fn has_new_sidecar(unit: &Unit) -> bool {
     // Files in the Trash can be named alike by chance.
     let mut photos = photos.filter(|step| !is_in_trash(&step.from));
     photos.any(|step| {
-        let long = step
-            .from
-            .with_file_name(format!("{}.xmp", name(&step.from)));
-        let mut names = [step.from.with_extension("xmp"), long].into_iter();
-        names
-            .any(|path: PathBuf| !known.contains(&key(&path)) && fs::symlink_metadata(path).is_ok())
+        let mut names = sidecar_names(&step.from).into_iter();
+        names.any(|path| !known.contains(&key(&path)) && fs::symlink_metadata(path).is_ok())
     })
+}
+
+/// Where a sidecar of this photo can be.
+pub(super) fn sidecar_names(photo: &Path) -> [PathBuf; 2] {
+    let long = photo.with_file_name(format!("{}.xmp", name(photo)));
+    [photo.with_extension("xmp"), long]
 }
 
 /// Every file in the folders of the photos, or why a folder cannot be read.
@@ -417,7 +419,7 @@ fn undo(work: Work, done: &[Done]) -> Result<Prepared, String> {
     Ok(found)
 }
 
-fn is_in_trash(path: &Path) -> bool {
+pub(super) fn is_in_trash(path: &Path) -> bool {
     let mut parts = path.components();
     parts.any(|part| part.as_os_str() == ".Trash" || part.as_os_str() == ".Trashes")
 }
@@ -473,13 +475,12 @@ fn without(plan: FilePlan, mut check: impl FnMut(&Unit) -> Result<(), String>) -
 /// The steps of a unit whose files are there before it. Those that come from a
 /// parking name are not: an earlier step puts the file there.
 fn starts(unit: &Unit) -> impl Iterator<Item = &Step> {
-    let steps = &unit.steps;
-    let steps_before = steps.iter().enumerate();
-    let starts = steps_before.filter(|(index, step)| {
-        let mut earlier = steps[..*index].iter();
-        earlier.all(|earlier| earlier.to.as_deref() != Some(&step.from))
-    });
-    starts.map(|(_, step)| step)
+    let mut ends = HashSet::new();
+    unit.steps.iter().filter(move |step| {
+        let is_start = !ends.contains(step.from.as_path());
+        ends.extend(step.to.as_deref());
+        is_start
+    })
 }
 
 /// The photo files of a unit where they are before it, or the folder.
@@ -494,13 +495,17 @@ pub(super) fn photos_in(unit: &Unit) -> Vec<PathBuf> {
 /// each step.
 pub(super) fn before(unit: &Unit) -> Result<Vec<Stamp>, (String, bool)> {
     let mut stamps: Vec<Stamp> = Vec::new();
+    // What the steps so far have put at a path.
+    let mut there: HashMap<&Path, Stamp> = HashMap::new();
     for (index, step) in unit.steps.iter().enumerate() {
-        let earlier = &unit.steps[..index];
-        let parked = earlier
-            .iter()
-            .rposition(|s| s.to.as_deref() == Some(&step.from));
-        if let Some(parked) = parked {
-            stamps.push(stamps[parked]);
+        if let Some((to, stamp)) = index
+            .checked_sub(1)
+            .and_then(|last| Some((unit.steps[last].to.as_deref()?, stamps[last])))
+        {
+            there.insert(to, stamp);
+        }
+        if let Some(stamp) = there.get(step.from.as_path()) {
+            stamps.push(*stamp);
             continue;
         }
         match disk::stamp(&step.from) {

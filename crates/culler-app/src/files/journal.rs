@@ -6,7 +6,7 @@
 //! that all of them have ended. Only the last lot can need a repair.
 
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -14,7 +14,7 @@ use culler_core::PhotoId;
 use culler_core::files::{Begun, Role, Step, Unit, Work};
 use serde::{Deserialize, Serialize};
 
-use super::disk::{Hook, Moment, flush, folder};
+use super::disk::{Hook, Moment, flush, flush_with, folder};
 
 const VERSION: u32 = 1;
 
@@ -55,6 +55,8 @@ struct UnitLine {
     /// The hidden file that each step of a copy is written to first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     temporary: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    beside: Vec<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,6 +94,8 @@ pub(super) struct Journal<'a> {
     /// one that was cut off.
     file: File,
     length: u64,
+    /// Half a line is in it that could not be taken out again.
+    is_damaged: bool,
     hook: Hook<'a>,
 }
 
@@ -107,14 +111,20 @@ impl<'a> Journal<'a> {
             path: path.to_owned(),
             file,
             length: 0,
+            is_damaged: false,
             hook,
         };
         let version = VERSION;
-        journal.write(&Line::Work {
+        let line = Line::Work {
             version,
             work,
             photos,
-        })?;
+        };
+        if let Err(error) = journal.write(&line) {
+            // It says nothing, and would be in the way.
+            let _ = journal.remove();
+            return Err(error);
+        }
         Ok(journal)
     }
 
@@ -131,6 +141,7 @@ impl<'a> Journal<'a> {
             steps: unit.steps.iter().map(StepLine::from).collect(),
             needs: unit.needs.clone(),
             temporary: temporary.to_vec(),
+            beside: unit.beside.clone(),
         });
         self.write(&Line::Lot(units.collect()))?;
         self.flush()
@@ -165,17 +176,33 @@ impl<'a> Journal<'a> {
     fn write(&mut self, line: &Line) -> io::Result<()> {
         let mut text = serde_json::to_vec(line)?;
         text.push(b'\n');
-        if let Err(error) = self.file.write_all(&text) {
+        if self.is_damaged {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let (first, last) = text.split_at(text.len() / 2);
+        let written = self
+            .file
+            .write_all(first)
+            .and_then(|()| (self.hook)(Moment::Noting, &self.path))
+            .and_then(|()| self.file.write_all(last));
+        if let Err(error) = written {
             // Half a line would make the next one unreadable.
-            let _ = self.file.set_len(self.length);
+            self.is_damaged = self.take_back().is_err();
             return Err(error);
         }
         self.length += text.len() as u64;
         (self.hook)(Moment::Noted, &self.path)
     }
 
+    /// Back to the end of the last whole line.
+    fn take_back(&mut self) -> io::Result<()> {
+        self.file.set_len(self.length)?;
+        self.file.seek(SeekFrom::Start(self.length))?;
+        Ok(())
+    }
+
     fn flush(&self) -> io::Result<()> {
-        flush(&self.file)?;
+        flush_with(&self.file, &|| (self.hook)(Moment::Flush, &self.path))?;
         // Its name, too. Some drives do not offer this.
         let _ = File::open(folder(&self.path)).and_then(|folder| flush(&folder));
         (self.hook)(Moment::Noted, &self.path)
@@ -334,7 +361,7 @@ impl From<UnitLine> for Started {
                     bytes: steps.iter().map(|step| step.size).sum(),
                     steps,
                     needs: line.needs,
-                    beside: Vec::new(),
+                    beside: line.beside,
                 },
             },
             temporary: line.temporary,

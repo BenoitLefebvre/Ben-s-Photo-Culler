@@ -4,6 +4,7 @@
 #[path = "../../tests/support/drive.rs"]
 pub(super) mod drive;
 mod kill;
+mod left;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -487,9 +488,25 @@ fn a_drive_that_goes_away_ends_the_rest() {
     let (outcome, _) = desk.carry_out(&plan, &tools);
     assert_eq!(outcome.done.len(), 1);
     let gone = "its folder is missing, or the drive was disconnected";
-    let expected = ["b.cr3", "c.cr3"].map(|name| (name.to_owned(), gone));
+    let expected = [("b.cr3", gone), ("c.cr3", super::run::AWAY)];
+    let expected = expected.map(|(name, reason)| (name.to_owned(), reason));
     assert_eq!(reasons(&outcome), expected);
     assert_eq!(files(&desk.input()).len(), 9);
+    // The first photo, and what nobody could delete of the second: its sidecar
+    // was copied by then.
+    let away = files(&desk.path().join("unplugged"));
+    assert_eq!(away.len(), 4, "{away:?}");
+    assert!(outcome.needs_repair);
+    let repaired = {
+        fs::rename(desk.path().join("unplugged"), desk.output()).unwrap();
+        repair_with(&desk.journal(), &plain())
+    };
+    assert!(
+        repaired.is_over && repaired.lines.is_empty(),
+        "{repaired:?}"
+    );
+    let names: Vec<String> = files(&desk.output()).into_keys().collect();
+    assert_eq!(names, ["a.cr3", "a.cr3.dop", "a.xmp"]);
 }
 
 #[test]

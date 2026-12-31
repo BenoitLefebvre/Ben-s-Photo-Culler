@@ -22,11 +22,16 @@ use super::{
 /// have a lot of its own.
 const LOT: usize = 256;
 
-const NO_JOURNAL: &str =
+pub(super) const NO_JOURNAL: &str =
     "the note that is needed to repair file work after a crash cannot be written";
 const UNREPAIRED: &str = "earlier file work is not finished or must be repaired first";
 const NOT_REMOVED: &str = "it was copied, but the original is still there";
-const BROKEN: &str = "the files of another photo could not be put back";
+pub(super) const AWAY: &str =
+    "a drive was disconnected, and what was begun there must be put right first";
+const UNFINISHED: &str = "the files of another photo must be put right first";
+/// Units with more steps than this report how far they are, each time that so
+/// many are done.
+const MANY_STEPS: usize = 64;
 
 pub(super) struct Runner<'a> {
     pub tools: &'a Tools,
@@ -51,15 +56,21 @@ pub(super) type Settle<'a> = &'a mut dyn FnMut(Mover) -> Option<(Vec<Photo>, Mov
 struct Failure {
     reason: String,
     ends_all: bool,
-    /// Its files are in two places.
-    is_broken: bool,
+    /// Something of it is not where it should be, or nobody can tell. Only the
+    /// journal knows what.
+    is_unfinished: bool,
+    /// A folder went away in the middle of it.
+    is_away: bool,
     /// If all of it was copied.
     copied: Option<Box<Done>>,
 }
 
 impl From<Problem> for Failure {
     fn from(problem: Problem) -> Self {
-        Self::new(problem.reason(), problem.ends_all())
+        Self {
+            is_away: matches!(problem, Problem::Gone),
+            ..Self::new(problem.reason(), problem.ends_all())
+        }
     }
 }
 
@@ -68,7 +79,8 @@ impl Failure {
         Self {
             reason: reason.into(),
             ends_all,
-            is_broken: false,
+            is_unfinished: false,
+            is_away: false,
             copied: None,
         }
     }
@@ -165,8 +177,10 @@ impl<'a> Runner<'a> {
         let photos = plan.units.iter().map(|unit| unit.photos.len()).sum();
         let begin = || Journal::begin(path, plan.work, photos, &*self.tools.hook);
         let begun = begin().or_else(|error| {
-            // One that has nothing to repair is removed by looking at it.
-            if error.kind() == ErrorKind::AlreadyExists && repair::leftover(path).is_none() {
+            // One that has nothing to repair is in nobody's way.
+            let is_free = || repair::leftover(path).is_none_or(|left| left.is_whole);
+            if error.kind() == ErrorKind::AlreadyExists && is_free() {
+                repair::forget_leftover(path);
                 begin()
             } else {
                 Err(error)
@@ -232,12 +246,17 @@ impl<'a> Runner<'a> {
             Err(failure) => failure,
         };
         self.failed(index, unit, &failure.reason);
-        self.outcome.copied.extend(failure.copied.map(|done| *done));
-        self.outcome.needs_repair |= failure.is_broken;
-        if failure.is_broken {
-            self.end = Some(BROKEN.to_owned());
-        } else if failure.reason == STOPPED {
+        let needs_repair = failure.is_unfinished || failure.is_away;
+        self.outcome.needs_repair |= needs_repair;
+        if !needs_repair {
+            self.outcome.copied.extend(failure.copied.map(|done| *done));
+        }
+        if failure.reason == STOPPED {
             self.stopped();
+        } else if failure.is_away {
+            self.end = Some(AWAY.to_owned());
+        } else if failure.is_unfinished {
+            self.end = Some(UNFINISHED.to_owned());
         } else if failure.ends_all {
             self.end = Some(failure.reason);
         }
@@ -295,20 +314,20 @@ impl<'a> Runner<'a> {
                 }
                 // What is not carried out, a repair must not expect anything of.
                 if self.end.is_some() {
-                    let _ = journal.passed(index);
+                    self.pass(journal, index);
                     continue;
                 }
                 if !self.can_start(unit, &(0..0)) {
-                    let _ = journal.passed(index);
+                    self.pass(journal, index);
                     self.report(index, unit, Err(Failure::new(NEEDED, false)));
                     continue;
                 }
                 let Some(stamps) = stamps.take().or_else(|| self.look(index, unit)) else {
-                    let _ = journal.passed(index);
+                    self.pass(journal, index);
                     continue;
                 };
                 if has_new_sidecar(unit) {
-                    let _ = journal.passed(index);
+                    self.pass(journal, index);
                     self.report(index, unit, Err(Failure::new(CHANGED, false)));
                     continue;
                 }
@@ -325,6 +344,12 @@ impl<'a> Runner<'a> {
         });
         let indices: Vec<usize> = begun.iter().map(|(index, _)| *index).collect();
         self.end_lot(journal, plan, &indices);
+    }
+
+    fn pass(&mut self, journal: &mut Journal, index: usize) {
+        if journal.passed(index).is_err() && self.end.is_none() {
+            self.end = Some(NO_JOURNAL.to_owned());
+        }
     }
 
     fn unit(&self, lot: &mut Lot, unit: &Unit, work: impl FnOnce() -> Moves) {
@@ -356,7 +381,11 @@ impl<'a> Runner<'a> {
         // Where each step has put its file.
         let mut ends: Vec<Option<PathBuf>> = Vec::new();
         let mut failed = None;
+        let all = unit.steps.len();
         for (number, step) in unit.steps.iter().enumerate() {
+            if all > MANY_STEPS && number.is_multiple_of(MANY_STEPS) {
+                (self.events)(FileEvent::Together { done: number, all });
+            }
             let end = match self.step(step, &stamps[number]) {
                 Ok(end) => end,
                 Err(failure) => {
@@ -378,7 +407,7 @@ impl<'a> Runner<'a> {
         self.put_back(&unit.steps, &mut ends);
         let places = places(&unit.steps, &ends);
         if !places.is_empty() {
-            failure.is_broken = true;
+            failure.is_unfinished = true;
             failure.reason = format!("{}. {}", failure.reason, in_two_places(&places));
         }
         (self.moves(unit, &places), Err(failure))
@@ -455,6 +484,13 @@ impl<'a> Runner<'a> {
                 });
             }),
         }
+        // The one that failed has a temporary file. So this also finds out that the
+        // copies before it could not be looked for.
+        if let Some(Err(failure)) = &mut result
+            && !temporary.iter().all(|path| is_surely_gone(path))
+        {
+            failure.is_unfinished = true;
+        }
         if let Some(result) = result {
             self.report(index, unit, result);
         }
@@ -523,11 +559,23 @@ impl<'a> Runner<'a> {
         } else {
             remove_sources(&sources, &placed, &mut removed)
         };
-        let result = result.map(|()| done.clone()).map_err(|problem| Failure {
-            reason: format!("{NOT_REMOVED}: {}", problem.reason()),
-            ends_all: problem.ends_all(),
-            is_broken: false,
-            copied: Some(Box::new(done)),
+        let result = result.map(|()| done.clone()).map_err(|problem| {
+            let mut failure = Failure::from(problem);
+            let reason = failure.reason;
+            if removed == 0 {
+                failure.reason = format!("{NOT_REMOVED}: {reason}");
+                failure.copied = Some(Box::new(done));
+                return failure;
+            }
+            let stayed = sources.iter().copied().filter(|source| !is_gone(source));
+            failure.reason = format!(
+                "it was copied, but not all of the original could be removed. Still in “{}”: \
+                 {}. The reason: {reason}",
+                folder(sources[0]).display(),
+                list(stayed)
+            );
+            failure.is_unfinished = true;
+            failure
         });
         // Once a file of it is gone from the old place, only the new one has all.
         let places = if removed > 0 {
@@ -547,8 +595,12 @@ impl<'a> Runner<'a> {
 
     /// What the library has to know.
     fn moves(&self, unit: &Unit, places: &[(PathBuf, Option<PathBuf>)]) -> Moves {
+        let places = places
+            .iter()
+            .map(|(from, now)| (from.as_path(), now.as_deref()));
+        let places: HashMap<&Path, Option<&Path>> = places.collect();
         let photos = unit.photos.iter().filter_map(|id| self.photos.get(id));
-        photos.filter_map(|photo| follow(photo, places)).collect()
+        photos.filter_map(|photo| follow(photo, &places)).collect()
     }
 
     /// Makes, names or removes folders. A crash leaves such a step done or not
@@ -566,7 +618,11 @@ impl<'a> Runner<'a> {
                 result.map_err(|error| match error.kind() {
                     ErrorKind::DirectoryNotEmpty => Failure::new("it is not empty", false),
                     ErrorKind::AlreadyExists => Failure::new("the name is taken", false),
-                    _ => Problem::new(error, &[&step.from]).into(),
+                    _ => {
+                        let problem = Problem::new(error, &[&step.from]);
+                        // Nothing can be left of it.
+                        Failure::new(problem.reason(), problem.ends_all())
+                    }
                 })
             });
             let result = result.map(|()| Done {
@@ -581,9 +637,10 @@ impl<'a> Runner<'a> {
 /// The main files of the photos of a unit.
 pub(super) fn mains(unit: &Unit, photos: &HashMap<PhotoId, Photo>) -> Vec<PathBuf> {
     let files = photos_in(unit);
+    let own: HashSet<&PathBuf> = files.iter().collect();
     let known = unit.photos.iter().filter_map(|id| photos.get(id));
     let known = known.map(|photo| photo.primary.clone());
-    let known: Vec<PathBuf> = known.filter(|main| files.contains(main)).collect();
+    let known: Vec<PathBuf> = known.filter(|main| own.contains(main)).collect();
     // Undo can bring back photos that the open folder does not know.
     if known.len() == unit.photos.len() && !known.is_empty() {
         known
@@ -626,6 +683,11 @@ pub(super) fn is_gone(path: &Path) -> bool {
     fs::symlink_metadata(path).is_err_and(is_missing)
 }
 
+/// Whether there is no such file. On a drive that is away, nobody knows.
+fn is_surely_gone(path: &Path) -> bool {
+    is_gone(path) && folder(path).is_dir()
+}
+
 /// Deletes the originals, none unless all can be. The sidecar goes last, so that
 /// no photo is left there without it. `removed` counts them.
 pub(super) fn remove_sources(
@@ -648,11 +710,16 @@ pub(super) fn remove_sources(
 /// Where each file that a step has moved was at first, and where it is now.
 fn places(steps: &[Step], ends: &[Option<PathBuf>]) -> Places {
     let mut places: Places = Vec::new();
+    // Which of them is at a path now.
+    let mut there: HashMap<&Path, usize> = HashMap::new();
     for (step, end) in steps.iter().zip(ends) {
-        let mut known = places.iter_mut();
-        match known.find(|(_, now)| now.as_ref() == Some(&step.from)) {
+        let index = there.remove(step.from.as_path()).unwrap_or(places.len());
+        match places.get_mut(index) {
             Some((_, now)) => now.clone_from(end),
             None => places.push((step.from.clone(), end.clone())),
+        }
+        if let Some(end) = end {
+            there.insert(end, index);
         }
     }
     places
@@ -682,20 +749,20 @@ fn done(unit: &Unit, ends: &[Option<PathBuf>], before: &[Stamp]) -> Done {
     for (step, end) in unit.steps.iter_mut().zip(ends) {
         step.to.clone_from(end);
     }
-    let steps = &unit.steps;
-    let stamps = steps.iter().enumerate().map(|(index, step)| {
-        // A parked file has two steps, and both count for its last place.
-        let mut end = step.to.as_ref();
-        for later in &steps[index + 1..] {
-            if Some(&later.from) == end {
-                end = later.to.as_ref();
-            }
-        }
+    // A parked file has two steps, and both count for its last place. So from
+    // the last step on: where a file at some path will end.
+    let mut last: HashMap<&Path, Option<&Path>> = HashMap::new();
+    let steps = unit.steps.iter().zip(before).rev();
+    let stamps = steps.map(|(step, before)| {
+        let to = step.to.as_deref();
+        let end = to.and_then(|to| last.get(to).copied().unwrap_or(Some(to)));
+        last.insert(&step.from, end);
         // If it cannot be read, undo will find that out, too.
         let now = end.and_then(|end| disk::stamp(end).ok());
-        now.unwrap_or(before[index])
+        now.unwrap_or(*before)
     });
-    let stamps: Vec<Stamp> = stamps.collect();
+    let mut stamps: Vec<Stamp> = stamps.collect();
+    stamps.reverse();
     if !is_simple(&unit) {
         return Done { unit, stamps };
     }
@@ -715,24 +782,23 @@ fn done(unit: &Unit, ends: &[Option<PathBuf>], before: &[Stamp]) -> Done {
 /// The photo with the new places of its files, if its main file has moved.
 fn follow(
     photo: &Photo,
-    places: &[(PathBuf, Option<PathBuf>)],
+    places: &HashMap<&Path, Option<&Path>>,
 ) -> Option<(PathBuf, Option<Photo>)> {
-    let find = |path: &Path| places.iter().find(|(from, _)| from == path);
-    let (_, main) = find(&photo.primary)?;
-    let Some(main) = main else {
+    let find = |path: &Path| places.get(path).copied();
+    let Some(main) = find(&photo.primary)? else {
         return Some((photo.primary.clone(), None));
     };
     let mut now = photo.clone();
-    now.primary.clone_from(main);
+    now.primary = main.to_owned();
     for path in &mut now.paired {
-        if let Some((_, Some(to))) = find(path) {
-            path.clone_from(to);
+        if let Some(Some(to)) = find(path) {
+            *path = to.to_owned();
         }
     }
     let sidecar = &mut now.sidecar.path;
-    if let Some((_, to)) = find(sidecar) {
+    if let Some(to) = find(sidecar) {
         if let Some(to) = to {
-            sidecar.clone_from(to);
+            *sidecar = to.to_owned();
         }
     } else if !photo.sidecar.exists {
         // Where a new one belongs.

@@ -7,11 +7,12 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use culler_core::files::{Begun, Found, Repair, Step, Work, repair};
+use culler_core::file_name_key;
+use culler_core::files::{Begun, Found, Repair, Role, Step, Work, repair};
 
 use super::disk::{self, Moment, Problem, folder};
 use super::journal::{Left, Record, Started};
-use super::prepare::photos_in;
+use super::prepare::{is_in_trash, photos_in, sidecar_names};
 use super::run::{flush_folders, is_gone, remove_sources, rename};
 use super::{Tools, is_copy, name};
 
@@ -22,6 +23,9 @@ pub struct Leftover {
     pub lines: Vec<String>,
     /// Whether `repair_leftover` can do anything now.
     pub can_repair: bool,
+    /// The files of each photo are together. Only the user does not know yet that
+    /// the work did not end.
+    pub is_whole: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +38,7 @@ pub struct Repaired {
 }
 
 /// What the journal at `path` says about earlier work. Removes a journal that
-/// has nothing to repair. `None` too if another instance of the app is at work.
+/// has nothing to tell. `None` too if another instance of the app is at work.
 /// Looks at files on other drives, so do not call it on the window's thread.
 pub fn leftover(path: &Path) -> Option<Leftover> {
     let left = match Left::open(path) {
@@ -47,28 +51,50 @@ pub fn leftover(path: &Path) -> Option<Leftover> {
                         .to_owned(),
                 ],
                 can_repair: false,
+                is_whole: false,
             });
         }
     };
-    let view = left.record.as_ref().map(View::new);
-    let Some(view) = view.filter(|view| !view.is_whole()) else {
+    let record = left.record.as_ref();
+    let Some(record) = record.filter(|record| !record.is_done()) else {
         let _ = left.remove();
         return None;
     };
+    let view = View::new(record);
+    let is_whole = view.is_whole();
     Some(Leftover {
         can_repair: view.can_repair(),
-        lines: view.lines(),
+        is_whole,
+        lines: if is_whole {
+            vec![record.end()]
+        } else {
+            view.lines()
+        },
     })
 }
 
 /// Drops the note about earlier work, with the files left as they are. For a
-/// user who does not want the repair or has done it by hand.
+/// user who does not want the repair or has done it by hand. A note that cannot
+/// be read is only put aside, under another name in the same folder: it is the
+/// one record of where the files are.
 pub fn forget_leftover(path: &Path) {
     // Not one that is in use.
     match Left::open(path) {
         Ok(Some(left)) => drop(left.remove()),
         Ok(None) => {}
-        Err(_) => drop(fs::remove_file(path)),
+        Err(_) => put_aside(path),
+    }
+}
+
+fn put_aside(path: &Path) {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ending = path.extension().unwrap_or_default().to_string_lossy();
+    for number in 1..1_000 {
+        let aside = path.with_file_name(format!("{stem} (unreadable {number}).{ending}"));
+        match disk::rename_with(path, &aside, &|_, _| Ok(())) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            _ => return,
+        }
     }
 }
 
@@ -120,8 +146,9 @@ pub(super) fn repair_with(path: &Path, tools: &Tools) -> Repaired {
     }
     let view = View::new(record);
     // The last unit first, as it can have the name of one before it.
+    let known = known(&record.lot);
     for (started, repair) in view.units.iter().rev() {
-        add(carry_out(&started.begun, repair, tools));
+        add(carry_out(&started.begun, repair, &known, tools));
     }
     flush_folders(
         record
@@ -136,6 +163,53 @@ pub(super) fn repair_with(path: &Path, tools: &Tools) -> Repaired {
         lines,
         is_over: !can_try_again,
     }
+}
+
+/// Every place that the work knows of.
+fn known(lot: &[Started]) -> HashSet<PathBuf> {
+    let units = lot.iter().map(|started| &started.begun.unit);
+    let paths = units.flat_map(|unit| {
+        let ends = unit.steps.iter();
+        let ends = ends.flat_map(|step| [Some(&step.from), step.to.as_ref()]);
+        ends.flatten().chain(&unit.beside)
+    });
+    paths.map(|path| key(path)).collect()
+}
+
+/// The same for all spellings of a name.
+fn key(path: &Path) -> PathBuf {
+    folder(path).join(file_name_key(path))
+}
+
+/// Fails if a photo of the unit has got a sidecar since the work was cut off, at
+/// the end of the steps or at their start: moving or removing the photo would
+/// part it from what was written there.
+fn check_sidecars(begun: &Begun, at_end: bool, known: &HashSet<PathBuf>) -> Result<(), Trouble> {
+    let photos = begun.unit.steps.iter().filter(|s| s.role == Role::Photo);
+    let places = photos.filter_map(|step| match at_end {
+        true => step.to.as_deref(),
+        false => Some(step.from.as_path()),
+    });
+    let is_there = |path: &Path| fs::symlink_metadata(path).is_ok();
+    let places = places.filter(|place| !is_in_trash(place) && is_there(place) || !at_end);
+    let mut sidecars = places.flat_map(sidecar_names);
+    let new = sidecars.find(|path| !known.contains(&key(path)) && is_there(path));
+    let Some(new) = new else {
+        return Ok(());
+    };
+    let steps = begun.unit.steps.iter();
+    let ends = steps.flat_map(|step| [Some(&step.from), step.to.as_ref()]);
+    let ends = ends.flatten().filter(|path| is_there(path));
+    let mut ends: Vec<String> = ends.map(|path| path.display().to_string()).collect();
+    ends.sort_unstable();
+    ends.dedup();
+    Err(Trouble::Unclear(format!(
+        "{} was written after the work was cut off, so nothing of {} was changed. Its files \
+         must be put together by hand: {}.",
+        new.display(),
+        photo_of(begun),
+        ends.join(", ")
+    )))
 }
 
 enum Trouble {
@@ -186,17 +260,7 @@ impl<'a> View<'a> {
     }
 
     fn lines(&self) -> Vec<String> {
-        let verb = match self.record.work {
-            Work::Move | Work::CopyThenRemove => "Moving",
-            Work::Copy => "Copying",
-            Work::Rename => "Renaming",
-            Work::Trash => "Moving to the Trash",
-            Work::NewFolder | Work::RemoveFolder => "Work on folders",
-        };
-        let photos = match self.record.photos {
-            1 => "1 photo".to_owned(),
-            count => format!("{count} photos"),
-        };
+        let (verb, photos) = (self.record.verb(), photos(self.record.photos));
         let mut lines = vec![format!("{verb} of {photos} was cut off.")];
         if let Some(away) = &self.away {
             let names = self
@@ -236,6 +300,46 @@ impl<'a> View<'a> {
             }
         }
         lines
+    }
+}
+
+impl Record {
+    fn is_done(&self) -> bool {
+        self.lot.is_empty() && self.done >= self.photos
+    }
+
+    fn verb(&self) -> &'static str {
+        match self.work {
+            Work::Move | Work::CopyThenRemove => "Moving",
+            Work::Copy => "Copying",
+            Work::Rename => "Renaming",
+            Work::Trash => "Moving to the Trash",
+            Work::NewFolder | Work::RemoveFolder => "Work on folders",
+        }
+    }
+
+    /// How far it got, for work that needs no repair.
+    fn end(&self) -> String {
+        let (verb, all) = (self.verb(), photos(self.photos));
+        match (self.done, self.lot.is_empty()) {
+            (0, true) => format!("{verb} was cut off before the first of {all}."),
+            (0, false) => format!(
+                "{verb} of {all} was cut off. The files of each photo are together, but maybe \
+                 not all photos were done."
+            ),
+            (done, is_exact) => format!(
+                "{verb} was cut off when {}{done} of {all} were done. The files of each photo \
+                 are together.",
+                if is_exact { "" } else { "at least " }
+            ),
+        }
+    }
+}
+
+fn photos(count: usize) -> String {
+    match count {
+        1 => "1 photo".to_owned(),
+        count => format!("{count} photos"),
     }
 }
 
@@ -308,7 +412,9 @@ fn temporaries(lot: &[Started]) -> impl Iterator<Item = (&Started, usize, &Path)
     all.filter(|(_, _, path)| fs::symlink_metadata(path).is_ok())
 }
 
-/// Deletes a temporary file, unless it is the only copy.
+/// Deletes a temporary file, unless it can be the only copy. One that was
+/// verified can be: after a power cut, the original can be gone and another photo
+/// have its name.
 fn settle_temporary(
     started: &Started,
     index: usize,
@@ -326,6 +432,19 @@ fn settle_temporary(
     };
     if found(&step.from).is_some_and(|source| source.size == step.size) {
         hook(temporary)?;
+        if started.is_verified {
+            match disk::compare(temporary, &step.from, &*tools.hook) {
+                Ok(_) => {}
+                Err(Problem::Different | Problem::Changed) => {
+                    return Err(Trouble::Unclear(format!(
+                        "{} is a complete copy of {photo}, but another file has that name now. \
+                         Both were left there.",
+                        temporary.display()
+                    )));
+                }
+                Err(problem) => return Err(failed(problem)),
+            }
+        }
         return match fs::remove_file(temporary) {
             Err(error) if error.kind() != ErrorKind::NotFound => {
                 Err(failed(Problem::new(error, &[temporary])))
@@ -353,7 +472,12 @@ fn settle_temporary(
     rename(temporary, to, &stamp, tools).map_err(failed)
 }
 
-fn carry_out(begun: &Begun, repair: &Repair, tools: &Tools) -> Result<(), Trouble> {
+fn carry_out(
+    begun: &Begun,
+    repair: &Repair,
+    known: &HashSet<PathBuf>,
+    tools: &Tools,
+) -> Result<(), Trouble> {
     let photo = photo_of(begun);
     let failed = |path: &Path, problem: Problem| {
         Trouble::Failed(format!(
@@ -366,6 +490,7 @@ fn carry_out(begun: &Begun, repair: &Repair, tools: &Tools) -> Result<(), Troubl
         Repair::Nothing => Ok(()),
         Repair::Unclear(places) => Err(Trouble::Unclear(unclear(&photo, places))),
         Repair::Back { claims, steps } => {
+            check_sidecars(begun, true, known)?;
             for claim in claims {
                 (tools.hook)(Moment::Step, claim)
                     .map_err(|e| failed(claim, Problem::new(e, &[claim])))?;
@@ -387,7 +512,10 @@ fn carry_out(begun: &Begun, repair: &Repair, tools: &Tools) -> Result<(), Troubl
             }
             Ok(())
         }
-        Repair::InBothPlaces { to_compare } => finish_move(&photo, to_compare, tools),
+        Repair::InBothPlaces { to_compare } => {
+            check_sidecars(begun, false, known)?;
+            finish_move(&photo, to_compare, tools)
+        }
     }
 }
 

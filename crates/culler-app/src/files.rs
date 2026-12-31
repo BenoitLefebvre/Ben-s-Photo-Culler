@@ -89,6 +89,13 @@ pub enum FileEvent {
     Settle(Mover),
     /// So many more bytes were copied. Reading them back takes as long again.
     Copied(u64),
+    /// Photos that take over each other's names are moved together, all or none,
+    /// so `stop` has to wait for the end. This many of all steps are done. Only
+    /// sent if there are so many that it takes long.
+    Together {
+        done: usize,
+        all: usize,
+    },
     UnitDone(Done),
     UnitFailed {
         photos: Vec<PathBuf>,
@@ -111,8 +118,9 @@ pub struct Outcome {
     pub failed: Vec<Skipped>,
     pub is_stopped: bool,
     /// The files of a photo are in two places and could not be put together
-    /// again. The journal is still there: offer `leftover`. No other work can
-    /// start before that.
+    /// again, or a drive went away in the middle of one, so that something may be
+    /// left there. The journal is still there: offer `leftover`. No other work
+    /// can start before that.
     pub needs_repair: bool,
 }
 

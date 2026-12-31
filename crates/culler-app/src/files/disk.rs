@@ -61,7 +61,10 @@ pub(crate) enum Moment {
     /// The worker is about to take the next step, or to take one back. The path
     /// is that of the file as it is now.
     Step,
-    /// The journal was written or flushed.
+    /// Half of a line is in the journal. An error here counts as one of the
+    /// drive.
+    Noting,
+    /// A line was written to the journal, or it was flushed.
     Noted,
     /// All is written to the temporary file, which is the path given.
     Copied,
@@ -73,8 +76,8 @@ pub(crate) enum Moment {
     /// The source, which is the path given, is about to be checked for the
     /// last time and deleted.
     BeforeRemove,
-    /// The drive is about to be told, before a source is deleted, to write
-    /// down the path given. An error here counts as the answer of the drive.
+    /// The drive is about to be told, before a source is deleted or for the
+    /// journal, to write down the path given. An error here counts as the answer of the drive.
     /// Comes again if it refuses the best way, for the second best.
     Flush,
 }
@@ -647,7 +650,7 @@ pub(crate) fn flush(file: &File) -> io::Result<bool> {
 }
 
 /// `ask` comes before each of the two ways, and can fail in its place.
-fn flush_with(file: &File, ask: &dyn Fn() -> io::Result<()>) -> io::Result<bool> {
+pub(crate) fn flush_with(file: &File, ask: &dyn Fn() -> io::Result<()>) -> io::Result<bool> {
     let ways: [&dyn Fn() -> io::Result<()>; 2] =
         [&|| file.sync_all(), &|| Ok(rustix::fs::fsync(file)?)];
     for way in ways {
