@@ -17,27 +17,27 @@ fn noise(x: u32, y: u32, color: u32) -> f32 {
 }
 
 /// A photo with every pixel, from its balanced colors, with grain.
-fn photo(grain: f32, color: impl Fn(u32, u32) -> [f32; 3]) -> Sensor {
+fn photo(full: (u32, u32), grain: f32, color: impl Fn(u32, u32) -> [f32; 3]) -> Sensor {
     let multipliers = [1935.0 / 1024.0, 1.0, 1572.0 / 1024.0];
-    let places = (0..FULL.1).flat_map(|y| (0..FULL.0).map(move |x| (x, y)));
+    let places = (0..full.1).flat_map(|y| (0..full.0).map(move |x| (x, y)));
     let rgb = places.flat_map(|(x, y)| {
         let color = color(x, y);
         [0, 1, 2].map(|c| {
             // Pixels resemble their neighbors where they are filled in.
-            let v = color[c] + grain * noise(x / 2, y / 2, c as u32) * color[c].sqrt();
-            (v / multipliers[c] * SENSOR_RANGE + SENSOR_BLACK).round() as u16
+            let v = color[c] + grain * noise(x / 2, y / 2, c as u32) * color[c].max(0.0).sqrt();
+            ((v / multipliers[c]).min(1.0) * SENSOR_RANGE + SENSOR_BLACK).round() as u16
         })
     });
     Sensor {
         pixels: SensorBuf {
-            width: FULL.0,
-            height: FULL.1,
+            width: full.0,
+            height: full.1,
             rgb: rgb.collect(),
         },
         origin: (0, 0),
         reduced: 1,
         neutral_for: None,
-        full_size: FULL,
+        full_size: full,
         orientation: 1,
         multipliers,
         cam_xyz: [
@@ -51,13 +51,15 @@ fn photo(grain: f32, color: impl Fn(u32, u32) -> [f32; 3]) -> Sensor {
     }
 }
 
-/// Bright and dark areas with fine lines and grain.
-fn busy() -> Sensor {
-    photo(0.03, |x, y| {
+/// Bright and dark areas with fine lines and grain, and a lamp that is clipped.
+fn busy(full: (u32, u32), grain: f32) -> Sensor {
+    photo(full, grain, |x, y| {
         let wave = |v: u32, by: f32| 0.5 + 0.45 * (v as f32 / by).sin();
         let light = 0.02 + 0.5 * wave(x + y / 2, 90.0) * wave(y, 70.0);
+        let far = (x as f32 - 260.0).hypot(y as f32 - 130.0);
+        let lamp = 4.0 / (1.0 + ((far - 14.0) * 0.4).exp());
         let line = if (x * 3 + y * 2) % 23 < 5 { 0.4 } else { 1.0 };
-        [wave(x, 9.0), wave(y, 13.0), wave(x + y, 31.0)].map(|v| light * line * (0.5 + v))
+        [wave(x, 9.0), wave(y, 13.0), wave(x + y, 31.0)].map(|v| light * line * (0.5 + v) + lamp)
     })
 }
 
@@ -70,7 +72,7 @@ fn read(s: &Sensor, part: Frame, by: u32) -> Sensor {
             let mut sum = 0;
             for (dy, dx) in (0..by).flat_map(|dy| (0..by).map(move |dx| (dy, dx))) {
                 let (x, y) = (part.left + x * by + dx, part.top + y * by + dy);
-                sum += u32::from(s.pixels.rgb[((y * FULL.0 + x) * 3 + c) as usize]);
+                sum += u32::from(s.pixels.rgb[((y * s.full_size.0 + x) * 3 + c) as usize]);
             }
             rgb.push(((sum + by * by / 2) / (by * by)) as u16);
         }
@@ -94,12 +96,20 @@ fn all(size: (u32, u32)) -> Frame {
 
 fn whole_of(s: &Sensor, g: &Geometry, p: &Params, by: u32, max_edge: u32) -> Whole {
     // A few are enough here.
-    let places: Vec<Frame> = noise_patches(FULL).into_iter().step_by(13).collect();
+    let places: Vec<Frame> = noise_patches(s.full_size).into_iter().step_by(13).collect();
     let patches: Vec<Sensor> = [1, 2]
         .into_iter()
         .flat_map(|by| places.iter().map(move |&place| read(s, place, by)))
         .collect();
-    whole(&read(s, all(FULL), by), &patches, g, p, max_edge, true).unwrap()
+    whole(
+        &read(s, all(s.full_size), by),
+        &patches,
+        g,
+        p,
+        max_edge,
+        true,
+    )
+    .unwrap()
 }
 
 /// Read and develop one piece.
@@ -142,16 +152,38 @@ fn crop(left: f32, top: f32, right: f32, bottom: f32, angle: f32) -> Option<Crop
 #[test]
 fn pieces_fit_together() {
     const SIDE: u32 = 130;
-    let s = busy();
+    const ODD: (u32, u32) = (521, 381);
+    // The second has so much noise that some of it is below black.
+    let photos = [busy(FULL, 0.03), busy(FULL, 0.3), busy(ODD, 0.03)];
+    let below = |s: &Sensor| {
+        s.pixels
+            .rgb
+            .iter()
+            .any(|&v| f32::from(v) < SENSOR_BLACK - 300.0)
+    };
+    assert!(below(&photos[1]) && !below(&photos[0]));
     let (mut count, mut off, mut off_at_edges) = (0_u32, 0_u32, 0_u32);
-    let mut look = |crop: Option<Crop>, orientation: u8, by: u32| {
+    let mut look = |s: &Sensor, crop: Option<Crop>, orientation: u8, by: u32| {
         let g = Geometry { orientation, crop };
-        let whole = whole_of(&s, &g, &strong(), 4, 130);
+        let whole = whole_of(s, &g, &strong(), 4, 130);
         let size = whole.size(by);
         if by == 1 {
-            assert_eq!(size, output_size(FULL, &g));
+            assert_eq!(size, output_size(s.full_size, &g));
         }
-        let expected = whole.develop(&read(&s, all(FULL), by), all(size)).unwrap();
+        // What does not fill a square of `by` is not read.
+        let full = Frame {
+            width: s.full_size.0 / by * by,
+            height: s.full_size.1 / by * by,
+            ..all(s.full_size)
+        };
+        let expected = whole.develop(&read(s, full, by), all(size)).unwrap();
+        // Nothing is left out at the end.
+        let last = expected
+            .rgb
+            .rchunks(expected.width as usize * 3)
+            .next()
+            .unwrap();
+        assert!(last.iter().any(|&v| v > 0), "{crop:?} {orientation} {by}");
         for top in (0..size.1).step_by(SIDE as usize) {
             for left in (0..size.0).step_by(SIDE as usize) {
                 let part = Frame {
@@ -160,7 +192,7 @@ fn pieces_fit_together() {
                     width: SIDE.min(size.0 - left),
                     height: SIDE.min(size.1 - top),
                 };
-                let found = piece(&s, &whole, part, by);
+                let found = piece(s, &whole, part, by);
                 for (i, pixel) in found.rgb.as_chunks::<3>().0.iter().enumerate() {
                     let (x, y) = (i as u32 % part.width, i as u32 / part.width);
                     let at = ((top + y) * size.0 + left + x) as usize;
@@ -190,12 +222,26 @@ fn pieces_fit_together() {
     ];
     for crop in crops {
         for by in [1, 2] {
-            look(crop, 1, by);
+            look(&photos[0], crop, 1, by);
         }
     }
+    for by in [1, 2] {
+        look(&photos[1], None, 1, by);
+        look(&photos[1], crops[3], 6, by);
+    }
     for orientation in 2..=8 {
-        look(crops[2], orientation, 1);
-        look(crops[3], orientation, 2);
+        look(&photos[0], crops[2], orientation, 1);
+        look(&photos[0], crops[3], orientation, 2);
+    }
+    for orientation in 1..=8 {
+        look(&photos[2], None, orientation, 2);
+        look(&photos[2], crops[2], orientation, 2);
+        look(
+            &photos[2],
+            crops[3],
+            orientation,
+            1 + u32::from(orientation) % 2,
+        );
     }
     println!("{off} of {count} pixels are a level off, {off_at_edges} at edges");
     assert!(off * 10_000 <= count, "{off} of {count}");
@@ -206,7 +252,7 @@ fn pieces_fit_together() {
 #[test]
 fn pieces_show_what_the_photo_shows() {
     // Soft, as turned crops are up to a pixel smaller when developed at once.
-    let s = photo(0.0, |x, y| {
+    let s = photo(FULL, 0.0, |x, y| {
         let wave = |v: u32, by: f32| 0.5 + 0.45 * (v as f32 / by).sin();
         [wave(x, 60.0), wave(y, 45.0), wave(x + y, 80.0)].map(|v| 0.02 + 0.3 * v)
     });
@@ -247,7 +293,7 @@ fn pieces_show_what_the_photo_shows() {
 #[test]
 fn pieces_are_as_bright_as_the_smaller_picture() {
     // Without fine lines, which come out differently when they are averaged.
-    let s = photo(0.02, |x, y| {
+    let s = photo(FULL, 0.02, |x, y| {
         let wave = |v: u32, by: f32| 0.5 + 0.48 * (v as f32 / by).sin();
         let light = 0.01 + 0.7 * wave(x, 80.0) * wave(y, 60.0);
         [1.1, 1.0, 0.8].map(|v| light * v)
@@ -297,7 +343,7 @@ fn pieces_are_as_bright_as_the_smaller_picture() {
                 let apart: Vec<f64> = a.iter().zip(&b).map(|(a, b)| a - b).collect();
                 let mean = apart.iter().sum::<f64>() / apart.len() as f64;
                 assert!(mean.abs() < 0.5, "{crop:?} {by} {c}: {mean}");
-                // And in each area.
+                // And in strips of 20 rows.
                 for rows in apart.chunks(large.width as usize * 20) {
                     let mean = rows.iter().sum::<f64>() / rows.len() as f64;
                     assert!(mean.abs() < 1.0, "{crop:?} {by} {c}: {mean}");
@@ -307,9 +353,75 @@ fn pieces_are_as_bright_as_the_smaller_picture() {
     }
 }
 
+/// The one case where they are not: noise below black is cut off in each pixel,
+/// while the smaller picture averages it first. In deep blue, red gets brighter by
+/// that. It must not get worse.
+#[test]
+fn noise_brightens_dark_blue_a_little() {
+    // Grain in each color, and more of it that all three share.
+    let s = photo(FULL, 0.2, |x, y| {
+        let grain = 0.03 * noise(x / 2, y / 2, 3);
+        [0.002, 0.006, 0.015].map(|v| v + grain)
+    });
+    let g = Geometry {
+        orientation: 1,
+        crop: None,
+    };
+    let p = Params::default();
+    let large = develop_raw(&read(&s, all(FULL), 4), &g, &p, Some(130), true).unwrap();
+    let whole = whole_of(&s, &g, &p, 4, 130);
+    let mean = |image: &PixelBuf| {
+        let pixels = image.rgb.as_chunks::<3>().0;
+        let sum = |c: usize| pixels.iter().map(|p| f64::from(p[c])).sum::<f64>();
+        [0, 1, 2].map(|c| sum(c) / pixels.len() as f64)
+    };
+    let large = mean(&large);
+    for by in [1, 2] {
+        let found = mean(&piece(&s, &whole, all(whole.size(by)), by));
+        let apart = [0, 1, 2].map(|c| found[c] - large[c]);
+        println!("by {by}: {large:.1?} becomes {found:.1?}");
+        assert!((0.0..7.0).contains(&apart[0]), "{by}: {apart:?}");
+        assert!(by == 2 || apart[0] > 2.0, "not such a case: {apart:?}");
+        assert!(
+            apart[1].abs() < 1.5 && apart[2].abs() < 1.5,
+            "{by}: {apart:?}"
+        );
+    }
+}
+
+/// A turned crop can reach out of the photo, where its last pixels go on.
+#[test]
+fn a_piece_outside_the_photo_reads_the_edge_with_what_is_around_it() {
+    let s = busy(FULL, 0.03);
+    let g = Geometry {
+        orientation: 1,
+        crop: crop(0.0, 0.02, 0.6, 0.98, 20.0),
+    };
+    let whole = whole_of(&s, &g, &Params::default(), 4, 130);
+    let (width, height) = whole.size(1);
+    let mut is_outside = false;
+    for (left, top) in [
+        (0, 0),
+        (width - 8, 0),
+        (0, height - 8),
+        (width - 8, height - 8),
+    ] {
+        let part = Frame {
+            left,
+            top,
+            width: 8,
+            height: 8,
+        };
+        let place = whole.sensor_frame(part, 1).unwrap();
+        assert!(place.width >= 34 && place.height >= 34, "{place:?}");
+        is_outside |= place.width < 60 || place.height < 60;
+    }
+    assert!(is_outside);
+}
+
 #[test]
 fn what_does_not_belong_to_a_piece_is_refused() {
-    let s = busy();
+    let s = busy(FULL, 0.03);
     let upright = Geometry {
         orientation: 1,
         crop: None,

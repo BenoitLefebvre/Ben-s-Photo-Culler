@@ -135,8 +135,11 @@ impl Whole {
         let span = |(low, high): (f64, f64), full: u32| {
             // What does not fill a square of `by` is left out.
             let full = f64::from(full - full % by);
-            let low = (low - AROUND).clamp(0.0, full - 1.0) as u32 & !1;
-            let high = (high + AROUND).ceil().clamp(f64::from(low) + 1.0, full) as u32;
+            // Outside of the photo, its last pixels go on, which are smoothed like
+            // all others.
+            let low = (low.clamp(0.0, full) - AROUND).clamp(0.0, full - 1.0) as u32 & !1;
+            let high = (high.clamp(0.0, full) + AROUND).ceil();
+            let high = high.clamp(f64::from(low) + 1.0, full) as u32;
             (low, (high - low).next_multiple_of(by))
         };
         if self.full_size.0 < by || self.full_size.1 < by {
@@ -223,7 +226,16 @@ impl Whole {
 
     /// Before it is turned upright.
     fn stored_size(&self, by: u32) -> (u32, u32) {
-        self.frame.reduced(by).size(None)
+        let (width, height) = self.frame.reduced(by).size(None);
+        if self.frame.is_turned() {
+            return (width, height);
+        }
+        // Half a pixel at the end may have been rounded up, but is not read.
+        let most = |full: u32| (full / by).max(1);
+        (
+            width.min(most(self.full_size.0)),
+            height.min(most(self.full_size.1)),
+        )
     }
 
     /// A part of the upright picture with what counts for sharpening it, not

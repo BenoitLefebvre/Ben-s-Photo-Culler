@@ -2245,20 +2245,35 @@ fn a_piece_has_the_colors_of_the_whole_up_to_the_edges() {
 fn clipped_highlights_of_a_piece_have_the_colors_of_the_reduced_photo() {
     let f = Fixture::new();
     let mosaic = Mosaic::new(240, 160);
-    for multipliers in [
+    let whites = [
         [2.0_f32, 1.0, 1.5],
         [1.3, 1.0, 2.8],
         [2.8, 1.0, 1.2],
         [0.8, 1.0, 2.2],
-    ] {
-        // A white lamp on dark ground, and a sky that is blue until it is clipped.
+    ];
+    // White, orange and blue, and how much darker a single square may be: a lamp of
+    // one color loses it over two more pixels, so it depends on how far that color is
+    // above the level where clipped highlights end.
+    let lamps = [
+        ([1.0_f32; 3], false),
+        ([1.0, 0.5, 0.15], true),
+        ([0.2, 0.5, 1.0], true),
+    ];
+    for (multipliers, (color, has_color)) in
+        (whites.into_iter()).flat_map(|white| lamps.map(|lamp| (white, lamp)))
+    {
+        // A lamp on dark ground, and a sky that is blue until it is clipped.
         let level = |c: u8, x: u32, y: u32| {
             let far = (x as f32 - 60.0).hypot(y as f32 - 80.0);
             let lamp = 0.02 + 4.0 / (1.0 + ((far - 16.0) * 0.3).exp());
             // Blue goes from 0.8 of what the sensor can tell to 1.2.
             let blue = multipliers[2] * (0.4 + x as f32 / 300.0);
             let sky = blue * [0.6, 0.8, 1.0][usize::from(c)];
-            let light = if x < 120 { lamp } else { sky };
+            let light = if x < 120 {
+                lamp * color[usize::from(c)]
+            } else {
+                sky
+            };
             ((light / multipliers[usize::from(c)]).min(1.0) * 12_000.0) as i32
         };
         let path = f.write("a.dng", mosaic.dng(level));
@@ -2291,17 +2306,28 @@ fn clipped_highlights_of_a_piece_have_the_colors_of_the_reduced_photo() {
                 };
                 // Of the pixels that measured this color, as in the reduced photo.
                 let off = mean([|n| n == 0, |n| n == 1, |n| n == 2][c]);
-                // Next to full squares, a piece is a little closer to white.
-                let most = if left < 120 { 0.1 } else { 0.03 };
-                assert!(off.abs() < most, "{multipliers:?} {left} {top} {c}: {off}");
+                let excess = multipliers[c] - culler_image::clipped_level(multipliers);
+                let most_below = if has_color {
+                    0.05 + 0.55 * excess
+                } else {
+                    0.12
+                };
+                // Next to full squares, a piece is a little closer to white. That only
+                // takes light away, so no color comes in.
+                let is_near = match left < 120 {
+                    true => (-most_below..0.005).contains(&off),
+                    false => off.abs() < 0.03,
+                };
+                assert!(is_near, "{multipliers:?} {color:?} {left} {top} {c}: {off}");
                 if left < 120 {
                     lamp[c] += mean(|_| true) / (28.0 * 40.0);
                 }
             }
         }
         assert!(
-            lamp.iter().all(|off| off.abs() < 0.005),
-            "{multipliers:?}: {lamp:?}"
+            lamp.iter()
+                .all(|off| off.abs() < if has_color { 0.02 } else { 0.005 }),
+            "{multipliers:?} {color:?}: {lamp:?}"
         );
     }
 }
