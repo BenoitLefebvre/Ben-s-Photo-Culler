@@ -21,10 +21,13 @@
 //!   and reports differences.
 //! - The sidecar store has two threads. Another passes its events on, and one
 //!   more counts down to retries.
+//! - When the app moves photos, that thread and the scan take turns, see the
+//!   `moved` module of the crate.
 //!
 //! All of them report through one channel, which `poll` empties for a few
 //! milliseconds at most. The only locks shared with the window's thread are
-//! those of the queue and of the sidecar store, and neither is held during work.
+//! those of the queue, of the sidecar store and of the compressed images, and
+//! none is held during work.
 //!
 //! # Results that are out of date
 //!
@@ -48,6 +51,7 @@ mod apply;
 mod framing;
 mod marks;
 mod memory;
+mod moved;
 mod ratings;
 mod shown;
 mod track;
@@ -55,7 +59,7 @@ mod track;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -66,6 +70,7 @@ use culler_image::{DecoderPool, Metadata, PixelBuf};
 use crate::cache::Cache;
 use crate::jobs::{Finished, Outbox, Problem, Queue, Task, Tools, work};
 pub use crate::jobs::{Look, Size};
+use crate::moved::{Gate, SharedGate};
 use crate::sidecars::SidecarStore;
 use crate::watch::Watch;
 use apply::State;
@@ -128,6 +133,11 @@ pub struct Library {
     tools: Arc<Tools>,
     finished: Receiver<Finished>,
     watch: Option<Watch>,
+    /// That of the open folder, for the thread that moves photos.
+    gate: SharedGate,
+    /// Where the photos are that wait for being moved. They may be of a folder
+    /// that is no longer open.
+    frozen: HashMap<PhotoId, PathBuf>,
     /// How often a folder was opened.
     opened: u64,
     root: Arc<Path>,
@@ -200,6 +210,8 @@ impl Library {
             tools,
             finished,
             watch: None,
+            gate: SharedGate::default(),
+            frozen: HashMap::new(),
             opened: 0,
             root: Path::new("").into(),
             is_recursive: false,
@@ -257,7 +269,10 @@ impl Library {
         self.is_recursive = recursive;
         let (opened, outbox) = (self.opened, Arc::clone(&self.tools.outbox));
         let report = move |found| outbox.send(Finished::Folder { opened, found });
-        self.watch = Some(Watch::start(folder, recursive, Box::new(report)));
+        let gate = Arc::new(Gate::default());
+        // This lock is held only to read or replace what is in it.
+        *self.gate.lock().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&gate);
+        self.watch = Some(Watch::start(folder, recursive, gate, Box::new(report)));
     }
 
     /// Applies finished work, for a few milliseconds at most. If more is left,

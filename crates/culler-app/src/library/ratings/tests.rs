@@ -8,6 +8,7 @@ use culler_xmp::Rating;
 use tempfile::TempDir;
 
 use super::*;
+use crate::moved::Moved;
 
 const LIMIT: Duration = Duration::from_secs(60);
 
@@ -272,4 +273,251 @@ fn a_result_for_a_sidecar_no_longer_used_changes_nothing() {
     assert_eq!(fixture.shown(), Some(Rating::Stars(2)));
     assert_eq!(fixture.ratings.pending(), 1);
     assert!(fixture.ratings.take_news().errors.is_empty());
+}
+
+impl Fixture {
+    /// Renames the first photo with its sidecar, and tells the ratings.
+    fn move_to(&mut self, name: &str) {
+        let from = self.photos[0].clone();
+        let to = self.folder.path().join(name);
+        let sidecar = &self.ratings.get(&from).unwrap().path;
+        if sidecar.exists() {
+            fs::rename(sidecar, to.with_extension("xmp")).unwrap();
+        }
+        fs::rename(&from, &to).unwrap();
+        let mut photos = scan(self.folder.path(), false).unwrap().into_iter();
+        let photo = photos.find(|photo| photo.primary == to);
+        self.ratings.relocate(&[Moved { from, to: photo }]);
+        self.photos[0] = to;
+    }
+
+    fn freeze(&mut self) {
+        self.ratings.freeze(&self.photos[0]);
+    }
+
+    fn thaw(&mut self) {
+        self.ratings.thaw(&self.photos[0]);
+        self.ratings.load_more();
+    }
+
+    fn is_settled(&self) -> bool {
+        self.ratings.is_settled(&self.photos[0])
+    }
+
+    /// Handles events until the photo can be moved.
+    fn until_settled(&mut self) {
+        self.ratings.load_more();
+        while !self.is_settled() {
+            let event = self.next();
+            self.ratings.handle(event);
+            self.ratings.load_more();
+        }
+    }
+}
+
+#[test]
+fn a_rating_given_while_a_photo_moves_arrives_at_the_new_place() {
+    let mut fixture = listed(1);
+    fixture.settle();
+    fixture.freeze();
+    fixture.rate(4);
+    assert_eq!(fixture.shown(), Some(Rating::Stars(4)));
+    assert!(fixture.is_settled());
+    assert!(fixture.ratings.store().flush(Duration::ZERO), "a save");
+    fixture.move_to("new.jpg");
+    assert_eq!(fixture.shown(), Some(Rating::Stars(4)));
+    assert_eq!(fixture.on_disk("new.xmp"), None);
+    fixture.thaw();
+    fixture.settle();
+    assert_eq!(fixture.on_disk("new.xmp"), Some(Rating::Stars(4)));
+    assert_eq!(fixture.on_disk("000.xmp"), None);
+    assert_eq!(fixture.shown(), Some(Rating::Stars(4)));
+}
+
+#[test]
+fn a_rating_given_just_before_is_saved_before_the_photo_moves() {
+    let mut fixture = listed(1);
+    fixture.settle();
+    fixture.rate(3);
+    fixture.freeze();
+    fixture.rate(5);
+    assert!(!fixture.is_settled());
+    fixture.until_settled();
+    assert_eq!(fixture.on_disk("000.xmp"), Some(Rating::Stars(3)));
+    assert_eq!(fixture.shown(), Some(Rating::Stars(5)));
+    fixture.move_to("new.jpg");
+    fixture.thaw();
+    fixture.settle();
+    assert_eq!(fixture.on_disk("new.xmp"), Some(Rating::Stars(5)));
+    assert_eq!(fixture.on_disk("000.xmp"), None);
+}
+
+#[test]
+fn a_rating_that_waits_for_the_metadata_is_saved_before_the_photo_moves() {
+    let mut fixture = listed(1);
+    fixture.ratings.await_embedded(&fixture.photos[0]);
+    fixture.settle();
+    fixture.rate(3);
+    assert!(fixture.ratings.get(&fixture.photos[0]).unwrap().is_held());
+    fixture.freeze();
+    fixture.until_settled();
+    assert_eq!(fixture.on_disk("000.xmp"), Some(Rating::Stars(3)));
+}
+
+#[test]
+fn a_photo_does_not_move_while_its_sidecar_is_read() {
+    let mut fixture = listed(1);
+    fixture.ratings.load_more();
+    fixture.freeze();
+    assert!(!fixture.is_settled());
+    fixture.until_settled();
+    // Nor is it read from then on, also if the folder scan finds it changed.
+    fixture.ratings.reload(&fixture.photos[0]);
+    fixture.ratings.load_more();
+    assert!(fixture.is_settled());
+    fixture.thaw();
+    assert!(!fixture.is_settled(), "it should be read again");
+}
+
+#[test]
+fn a_photo_that_was_not_moved_is_saved_where_it_is() {
+    let mut fixture = listed(1);
+    fixture.settle();
+    fixture.freeze();
+    fixture.rate(4);
+    fixture.thaw();
+    fixture.settle();
+    assert_eq!(fixture.on_disk("000.xmp"), Some(Rating::Stars(4)));
+}
+
+#[test]
+fn the_last_of_many_changes_during_a_move_counts() {
+    let mut fixture = listed(1);
+    fixture.settle();
+    fixture.freeze();
+    for n in 0..50 {
+        fixture.rate(n % 5 + 1);
+    }
+    fixture.rate(2);
+    fixture.move_to("new.jpg");
+    fixture.rate(3);
+    fixture.thaw();
+    fixture.settle();
+    assert_eq!(fixture.on_disk("new.xmp"), Some(Rating::Stars(3)));
+}
+
+#[test]
+fn a_change_during_a_move_is_pending_when_the_app_ends() {
+    let mut fixture = listed(1);
+    fixture.settle();
+    fixture.freeze();
+    fixture.rate(4);
+    fixture.ratings.close();
+    assert_eq!(fixture.ratings.pending(), 1);
+    assert_eq!(fixture.ratings.unsaved().len(), 1);
+    assert!(fixture.ratings.store().flush(Duration::ZERO), "a save");
+    fixture.move_to("new.jpg");
+    fixture.thaw();
+    fixture.settle();
+    assert_eq!(fixture.on_disk("new.xmp"), Some(Rating::Stars(4)));
+}
+
+#[test]
+fn a_photo_whose_rating_could_not_be_saved_can_move() {
+    let mut fixture = listed(1);
+    fixture.settle();
+    let folder = fixture.folder.path().to_owned();
+    let allow = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o555);
+    fixture.rate(4);
+    fixture.freeze();
+    fixture.until_settled();
+    allow(0o755);
+    let before = fixture.ratings.unsaved();
+    assert_eq!(before.len(), 1);
+    fixture.move_to("new.jpg");
+    fixture.thaw();
+    let after = fixture.ratings.unsaved();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].photo, fixture.photos[0]);
+    assert!(after[0].reason.is_some());
+    assert_eq!(after[0].reason, before[0].reason);
+    assert_eq!(after[0].change, before[0].change);
+}
+
+#[test]
+fn photos_that_swap_their_names_keep_their_ratings() {
+    let mut fixture = listed(2);
+    fixture.settle();
+    let [a, b] = [fixture.photos[0].clone(), fixture.photos[1].clone()];
+    let stars = |stars| Change {
+        rating: Some(Rating::Stars(stars)),
+        label: None,
+    };
+    for (photo, rating) in [(&a, 1), (&b, 2)] {
+        fixture.ratings.change(photo, &stars(rating));
+    }
+    fixture.settle();
+    for photo in [&a, &b] {
+        fixture.ratings.freeze(photo);
+    }
+    fixture.ratings.change(&a, &stars(5));
+    let aside = fixture.folder.path().join("aside");
+    for extension in ["jpg", "xmp"] {
+        let [a, b] = [&a, &b].map(|path| path.with_extension(extension));
+        fs::rename(&a, &aside).unwrap();
+        fs::rename(&b, &a).unwrap();
+        fs::rename(&aside, &b).unwrap();
+    }
+    let photos = scan(fixture.folder.path(), false).unwrap();
+    let moved = |from: &PathBuf, to: &PathBuf| Moved {
+        from: from.clone(),
+        to: photos.iter().find(|photo| photo.primary == *to).cloned(),
+    };
+    fixture.ratings.relocate(&[moved(&a, &b), moved(&b, &a)]);
+    for photo in [&a, &b] {
+        fixture.ratings.thaw(photo);
+    }
+    fixture.settle();
+    assert_eq!(fixture.on_disk("001.xmp"), Some(Rating::Stars(5)));
+    assert_eq!(fixture.on_disk("000.xmp"), Some(Rating::Stars(2)));
+    for (photo, rating) in [(&a, 2), (&b, 5)] {
+        let shown = fixture.ratings.get(photo).unwrap().shown.rating;
+        assert_eq!(shown, Some(Rating::Stars(rating)));
+    }
+}
+
+#[test]
+fn a_rating_of_a_photo_nobody_can_find_is_reported() {
+    let mut fixture = listed(1);
+    fixture.settle();
+    fixture.freeze();
+    fixture.rate(4);
+    let from = fixture.photos[0].clone();
+    fixture.ratings.relocate(&[Moved { from, to: None }]);
+    assert_eq!(fixture.ratings.pending(), 0);
+    let unsaved = fixture.ratings.unsaved();
+    assert_eq!(unsaved.len(), 1);
+    assert!(unsaved[0].reason.is_some());
+    assert_eq!(fixture.ratings.take_news().errors.len(), 1);
+}
+
+#[test]
+fn the_sidecar_in_use_stays_known_while_a_photo_waits_to_move() {
+    let mut fixture = pair(false);
+    // It turns out that `A.xmp` is not this photo's.
+    fixture.settle();
+    let own = fixture.folder.path().join("A.CR3.xmp");
+    let photo = fixture.photos[0].clone();
+    assert_eq!(fixture.ratings.get(&photo).unwrap().path, own);
+    fixture.freeze();
+    fixture.ratings.reload(&photo);
+    fixture.ratings.load_more();
+    assert!(fixture.is_settled());
+    assert_eq!(fixture.ratings.get(&photo).unwrap().path, own);
+    fixture.rate(3);
+    fixture.thaw();
+    fixture.settle();
+    assert_eq!(fixture.on_disk("A.CR3.xmp"), Some(Rating::Stars(3)));
+    assert_eq!(fixture.on_disk("A.xmp"), Some(Rating::Stars(5)));
 }

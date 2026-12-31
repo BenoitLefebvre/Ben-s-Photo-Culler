@@ -9,11 +9,14 @@
 //! and if the sidecar does not say, the metadata of the photo must have been
 //! read. Until then the change can be taken back without a trace. Only then is
 //! it `sent` to the store. While the app ends, and for photos no longer listed,
-//! nothing can be taken back, so the metadata does not matter.
+//! nothing can be taken back, so the metadata does not matter. Nor does it before
+//! a photo is moved, see `moved`.
 //!
 //! If the metadata cannot be read now, the change is sent all the same, and what
 //! was there before stays unknown. Undo then leaves the change, since anything
 //! else would be a rating that nobody gave, until the photo can be read.
+
+mod moved;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -105,12 +108,7 @@ impl Ratings {
     /// Adds a photo of the folder scan, or updates it.
     pub fn list(&mut self, id: PhotoId, photo: &Photo) {
         let primary = &photo.primary;
-        let extension = |path: &PathBuf| {
-            let extension = path.extension().unwrap_or_default();
-            extension.to_string_lossy().into_owned()
-        };
-        let extensions = std::iter::once(primary).chain(&photo.paired);
-        let extensions: Vec<_> = extensions.map(extension).collect();
+        let (extension, extensions) = extensions(photo);
         let scanned = photo.sidecar.path.clone();
         if let Some(track) = self.by_photo.get_mut(primary) {
             track.id = id;
@@ -127,7 +125,7 @@ impl Ratings {
             }
             return;
         }
-        let track = Track::new(id, extension(primary), extensions, scanned.clone());
+        let track = Track::new(id, extension, extensions, scanned.clone());
         self.by_photo.insert(primary.clone(), track);
         self.use_sidecar(primary, scanned);
         if let Some(track) = self.by_photo.get_mut(primary) {
@@ -202,12 +200,15 @@ impl Ratings {
             return;
         }
         let is_held = track.is_held();
-        if !track.is_listed && !is_held {
+        if !track.is_listed && !is_held && !track.is_frozen {
             let path = track.path.clone();
             self.by_photo.remove(primary);
             if self.by_sidecar.get(&path).is_some_and(|p| p == primary) {
                 self.by_sidecar.remove(&path);
             }
+        } else if track.is_frozen {
+            // The sidecar in use must stay known to whoever moves it. `thaw`
+            // comes back here.
         } else if std::mem::take(&mut track.is_stale) {
             track.load = Load::Queued;
             track.retry = Retry::Unused;
@@ -284,8 +285,12 @@ impl Ratings {
             if let Some(track) = self.by_photo.get_mut(&primary)
                 && track.load == Load::Queued
             {
-                track.load = Load::Asked;
                 track.is_urgent = false;
+                if track.is_frozen && !track.is_held() {
+                    // `thaw` asks again.
+                    continue;
+                }
+                track.load = Load::Asked;
                 self.loading += 1;
                 self.store.load(track.id, track.path.clone());
             }
@@ -304,8 +309,21 @@ impl Ratings {
         if change.label.is_some() && before.label.is_none() {
             track.label_before = Source::Sidecar;
         }
+        if track.is_frozen {
+            add(&mut track.later, change);
+            track.update_shown();
+            return;
+        }
         add(&mut track.held, change);
         track.update_shown();
+        self.save_soon(primary);
+    }
+
+    /// Saves the held changes, or loads the sidecar for that.
+    fn save_soon(&mut self, primary: &Path) {
+        let Some(track) = self.by_photo.get_mut(primary) else {
+            return;
+        };
         if track.load == Load::Loaded {
             self.send(primary);
             return;
@@ -330,9 +348,11 @@ impl Ratings {
         let keeps_label = label && track.label_before != Source::Sidecar;
         if rating && !keeps_rating {
             track.held.rating = None;
+            track.later.rating = None;
         }
         if label && !keeps_label {
             track.held.label = None;
+            track.later.label = None;
         }
         track.update_shown();
         self.tidy(primary);
@@ -362,7 +382,10 @@ impl Ratings {
         track.update_shown();
         let is_known = (track.held.rating.is_none() || on_disk.rating.is_some())
             && (track.held.label.is_none() || on_disk.label.is_some());
-        let can_wait = track.is_listed && !self.is_closing && track.reading != Embedded::Unreadable;
+        let can_wait = track.is_listed
+            && !track.is_frozen
+            && !self.is_closing
+            && track.reading != Embedded::Unreadable;
         if track.is_held() && (is_known || !can_wait) {
             track.note_sending();
             let change = std::mem::take(&mut track.held);
@@ -541,6 +564,7 @@ impl Ratings {
             let (change, _) = all.entry(photo).or_default();
             add(change, &track.sent);
             add(change, &track.held);
+            add(change, &track.later);
         }
         let all = all.into_iter();
         all.map(|(photo, (change, reason))| UnsavedChange {
@@ -573,6 +597,16 @@ impl Ratings {
     pub fn store(&mut self) -> &mut SidecarStore {
         &mut self.store
     }
+}
+
+/// Of the main file of a photo, and of all its files.
+fn extensions(photo: &Photo) -> (String, Vec<String>) {
+    let extension = |path: &PathBuf| {
+        let extension = path.extension().unwrap_or_default();
+        extension.to_string_lossy().into_owned()
+    };
+    let all = std::iter::once(&photo.primary).chain(&photo.paired);
+    (extension(&photo.primary), all.map(extension).collect())
 }
 
 /// `message` names only the sidecar, which may be in any folder, also one that

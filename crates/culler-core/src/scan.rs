@@ -97,6 +97,15 @@ pub fn file_name_key(path: &Path) -> String {
     key(&path.file_name().unwrap_or_default().to_string_lossy())
 }
 
+/// `path` with every accent in one form. Unlike in [`file_name_key`], letter case
+/// still counts.
+pub fn composed_path(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(path) => path.nfc().collect::<String>().into(),
+        None => path.to_owned(),
+    }
+}
+
 /// The key of the name without its last extension.
 fn stem_key(path: &Path) -> String {
     key(&path.file_stem().unwrap_or_default().to_string_lossy())

@@ -27,7 +27,7 @@ pub use rename::{
     RenameProblem, RenameValues, RenamedFile, RenamedPhoto, TIME_FORMATS, Variable, camera_part,
     plan_names,
 };
-pub use scan::{file_name_key, resolve_sidecar, scan, subfolders};
+pub use scan::{composed_path, file_name_key, resolve_sidecar, scan, subfolders};
 pub use search::{NameIndex, NameMatches, copied_names};
 pub use selection::{Selection, step};
 pub use stack::{CameraKey, Shot, Stack, StackId, Stacks};

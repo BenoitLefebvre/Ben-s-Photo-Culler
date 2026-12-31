@@ -6,6 +6,8 @@ use culler_xmp::{Change, Rating, XmpData, parse};
 use tempfile::TempDir;
 
 use super::*;
+use crate::jobs::{Job, Made};
+use crate::moved::Moved;
 use crate::sidecars::SidecarEvent;
 use crate::watch::Changes;
 
@@ -327,4 +329,81 @@ fn undo_writes_no_rating_that_nobody_gave() {
         assert_eq!(by_hand.on_disk("0000.jpg"), five, "{problem:?}");
         assert_eq!(by_hand.library.photos[0].xmp.rating, five);
     }
+}
+
+/// The first two photos swap their names. No file does.
+fn swap(by_hand: &mut ByHand) {
+    let [a, b] = [0, 1].map(|n| by_hand.library.photos[n].clone());
+    let moved = |from: &Photo, to: &Photo| Moved {
+        from: from.primary.clone(),
+        to: Some(Photo {
+            sidecar: to.sidecar.clone(),
+            primary: to.primary.clone(),
+            ..from.clone()
+        }),
+    };
+    let lot = vec![moved(&a, &b), moved(&b, &a)];
+    by_hand.library.apply(Finished::Moved(lot));
+}
+
+#[test]
+fn results_from_where_a_photo_was_do_not_count() {
+    let mut by_hand = ByHand::new(2);
+    let ids = by_hand.ids();
+    let results = by_hand.metadata(&Ok((Arc::default(), None)));
+    let image = |id| {
+        let state = &by_hand.library.states[&id];
+        Finished::Image {
+            job: Job {
+                photo: id,
+                task: Task::Image(Size::Grid, Look::Edited),
+                revision: state.image_revision,
+                fill: true,
+                source: Arc::clone(&state.source),
+                recipe: Arc::clone(&state.recipe),
+                dimensions: None,
+            },
+            result: Ok(Made::Unseen),
+            decoded: true,
+        }
+    };
+    let images = ids.iter().map(|id| image(*id)).collect::<Vec<_>>();
+    swap(&mut by_hand);
+    for result in results.into_iter().chain(images) {
+        by_hand.library.apply(result);
+    }
+    for id in &ids {
+        assert!(!by_hand.library.is_read(*id));
+        assert!(!by_hand.library.states[id].is_filled);
+    }
+    // Asked for again, at the new place.
+    by_hand.until_kept(2);
+    for kept in &by_hand.kept {
+        let Finished::Metadata { job, .. } = kept else {
+            continue;
+        };
+        let index = by_hand.library.index[&job.photo];
+        assert_eq!(job.source.path, by_hand.library.photos[index].primary);
+    }
+    for result in by_hand.metadata(&Ok((Arc::default(), None))) {
+        by_hand.library.apply(result);
+    }
+    assert!(ids.iter().all(|id| by_hand.library.is_read(*id)));
+}
+
+#[test]
+fn a_photo_that_was_not_moved_after_all_is_read_again_if_in_doubt() {
+    let mut by_hand = ByHand::new(2);
+    let ids = by_hand.ids();
+    by_hand.library.freeze(&ids);
+    for result in by_hand.metadata(&Ok((Arc::default(), None))) {
+        by_hand.library.apply(result);
+    }
+    by_hand.library.tools.queue.doubt(ids[0]);
+    by_hand.library.thaw(&ids);
+    // Until then, the earlier metadata stays.
+    let is_current = ids
+        .iter()
+        .map(|id| by_hand.library.states[id].read.is_some());
+    assert_eq!(is_current.collect::<Vec<_>>(), [false, true]);
 }

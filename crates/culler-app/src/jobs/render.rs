@@ -27,10 +27,11 @@ pub(crate) struct Tools {
 pub(crate) fn work(tools: &Tools) {
     while let Some((job, place)) = tools.queue.next() {
         let finished = match job.task {
-            Task::Metadata => Finished::Metadata {
-                result: guarded(|| tools.metadata(&job.source)),
-                job,
-            },
+            Task::Metadata => {
+                let result = guarded(|| tools.metadata(&job.source));
+                tools.check(&job);
+                Finished::Metadata { result, job }
+            }
             Task::Image(size, look) => {
                 let mut decoded = false;
                 let image = guarded(|| tools.make(&job, size, look, place, &mut decoded));
@@ -38,6 +39,9 @@ pub(crate) fn work(tools: &Tools) {
                     tools.queue.put_back(job, place);
                     continue;
                 };
+                if decoded || image.is_err() {
+                    tools.check(&job);
+                }
                 let is_wanted = tools.queue.is_wanted(&job);
                 Finished::Image {
                     result: image.map(|made| match made {
@@ -62,6 +66,15 @@ fn guarded<T>(work: impl FnOnce() -> Result<T, Problem>) -> Result<T, Problem> {
 }
 
 impl Tools {
+    /// Notes it if the file just read was perhaps not the photo. That matters if
+    /// it turns out that the app has moved the photo. In all other cases, the
+    /// folder watch reports what happened.
+    fn check(&self, job: &Job) {
+        if !is_current(&job.source) {
+            self.queue.doubt(job.photo);
+        }
+    }
+
     fn metadata(&self, source: &Source) -> Result<(Arc<Metadata>, Option<XmpData>), Problem> {
         let metadata = self.decoder.metadata(&source.path);
         let metadata = metadata.map_err(|error| problem(source, &error))?;

@@ -92,12 +92,16 @@ pub(super) struct Track {
     pub embedded: Option<XmpData>,
     /// Whether `embedded` is that of the current file.
     pub reading: Embedded,
-    /// What the sidecar holds once everything is saved: `confirmed` with `sent`
-    /// and `held`.
+    /// What the sidecar holds once everything is saved: `confirmed` with `sent`,
+    /// `held` and `later`.
     pub shown: XmpData,
     /// Changes the store does not have yet, because the photo's own rating or
     /// label is not known.
     pub held: Change,
+    /// The files of the photo are about to be moved, or on their way.
+    pub is_frozen: bool,
+    /// Changes since then, which wait for the end of that. Newer than `held`.
+    pub later: Change,
     /// Changes the store has, but has neither saved nor given up.
     pub sent: Change,
     /// The number of the last change handed to the store for `path`.
@@ -130,6 +134,8 @@ impl Track {
             reading: Embedded::Awaited,
             shown: XmpData::default(),
             held: Change::default(),
+            is_frozen: false,
+            later: Change::default(),
             sent: Change::default(),
             newest: 0,
             rating_before: Source::Nobody,
@@ -149,7 +155,7 @@ impl Track {
 
     /// Whether a change is neither saved nor given up.
     pub fn is_pending(&self) -> bool {
-        self.is_held() || self.is_sent()
+        self.is_held() || self.is_sent() || self.later != Change::default()
     }
 
     /// For whom the sidecar in use is saved. One with the full name of the
@@ -226,10 +232,13 @@ impl Track {
                 on_disk.label = on_disk.label.or(Some(confirmed.label.clone()));
             }
         }
-        let label = self.held.label.as_ref().or(self.sent.label.as_ref());
+        let changes = [&self.later, &self.held, &self.sent];
         Values {
-            rating: self.held.rating.or(self.sent.rating).or(on_disk.rating),
-            label: label.cloned().or(on_disk.label),
+            rating: changes.iter().find_map(|c| c.rating).or(on_disk.rating),
+            label: changes
+                .iter()
+                .find_map(|c| c.label.clone())
+                .or(on_disk.label),
         }
     }
 
@@ -237,6 +246,7 @@ impl Track {
         self.shown = self.confirmed.clone().unwrap_or_default();
         apply(&mut self.shown, &self.sent);
         apply(&mut self.shown, &self.held);
+        apply(&mut self.shown, &self.later);
     }
 
     /// Takes back what the store was given for a sidecar that is no longer the

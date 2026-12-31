@@ -71,6 +71,13 @@ pub(crate) fn key(source: &Source, recipe: &Recipe, size: Size, look: Look) -> H
     hasher.finalize()
 }
 
+/// Another name for an image, because the photo was moved.
+pub(crate) struct Rename {
+    pub from: Hash,
+    pub to: Hash,
+    pub source: Arc<Source>,
+}
+
 /// Images up to a number of bytes, of which the least recently used go first.
 pub(crate) struct Cache {
     limit: usize,
@@ -210,6 +217,23 @@ impl Cache {
         }
     }
 
+    /// Keeps images under other names. They are as old as before. All moves of a
+    /// lot have to come at once, since photos may have swapped their names.
+    pub fn rename(&self, renames: &[Rename]) {
+        let mut state = self.lock();
+        let taken: Vec<_> = renames
+            .iter()
+            .map(|rename| state.images.remove(&rename.from))
+            .collect();
+        for (Rename { to, source, .. }, entry) in renames.iter().zip(taken) {
+            let Some(entry) = entry else { continue };
+            state.remove(to);
+            state.by_age.insert(entry.last_used, *to);
+            let source = Arc::clone(source);
+            state.images.insert(*to, Entry { source, ..entry });
+        }
+    }
+
     /// Whether there is no more room for images that nobody is waiting for,
     /// while the folder at `root` is open. `root` is that of a [`Source`].
     pub fn is_full(&self, root: &Arc<Path>) -> bool {
@@ -285,6 +309,28 @@ mod tests {
         assert!(found.rgb.iter().all(|v| v.abs_diff(90) <= 2));
         assert_eq!(cache.load(&number(2)), None);
         assert_eq!(cache.usage().0, 1);
+    }
+
+    #[test]
+    fn images_follow_photos_that_swap_their_names() {
+        let cache = Cache::new(PLENTY);
+        let source = photo_in(&folder("/p"));
+        for (n, level) in [(1, 10), (2, 90), (3, 200)] {
+            cache.store(number(n), &image(level), &source, true);
+        }
+        let before = cache.usage();
+        let rename = |from, to| Rename {
+            from: number(from),
+            to: number(to),
+            source: Arc::clone(&source),
+        };
+        cache.rename(&[rename(1, 2), rename(2, 1), rename(3, 4), rename(5, 6)]);
+        assert_eq!(cache.usage(), before);
+        for (n, level) in [(1, 90), (2, 10), (4, 200)] {
+            let found = cache.load(&number(n)).unwrap();
+            assert!(found.rgb[0].abs_diff(level) <= 2, "{n}");
+        }
+        assert!(!cache.touch(&number(3)) && !cache.touch(&number(6)));
     }
 
     #[test]
