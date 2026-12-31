@@ -51,6 +51,17 @@ pub enum Look {
     Original,
 }
 
+/// What the pixels of an image were made from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The photo is no RAW file.
+    File,
+    /// The JPEG that the camera put inside a RAW file. The RAW data can have
+    /// detail where this has none.
+    CameraJpeg,
+    RawData,
+}
+
 /// The photo file as the folder scan found it.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Source {
@@ -155,7 +166,7 @@ pub(crate) enum Problem {
 /// them.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Made {
-    Pixels(Arc<PixelBuf>),
+    Pixels(Arc<PixelBuf>, Origin),
     /// The image can be made, and was.
     Unseen,
     /// There was no room to keep it, so it was not made.

@@ -12,7 +12,9 @@ use culler_develop::{
 use culler_image::{Decoded, DecoderPool, ImageError, Metadata, Want};
 use culler_xmp::XmpData;
 
-use super::{Finished, Job, Look, Made, Outbox, Place, Problem, Queue, Recipe, Size, Source, Task};
+use super::{
+    Finished, Job, Look, Made, Origin, Outbox, Place, Problem, Queue, Recipe, Size, Source, Task,
+};
 use crate::cache::{self, Cache};
 
 /// What the workers share.
@@ -41,7 +43,7 @@ pub(crate) fn work(tools: &Tools) {
                 let is_wanted = tools.queue.is_wanted(&job);
                 Finished::Image {
                     result: image.map(|made| match made {
-                        Made::Pixels(_) if !is_wanted => Made::Unseen,
+                        Made::Pixels(..) if !is_wanted => Made::Unseen,
                         made => made,
                     }),
                     job,
@@ -92,8 +94,8 @@ impl Tools {
                 if self.cache.is_full(&source.root) {
                     return Ok(Some(Made::Skipped));
                 }
-            } else if let Some(image) = self.cache.load(key) {
-                return Ok(Some(Made::Pixels(Arc::new(image))));
+            } else if let Some((image, origin)) = self.cache.load(key) {
+                return Ok(Some(Made::Pixels(Arc::new(image), origin)));
             }
         }
         let decoded = self.decode(job, size, place);
@@ -101,6 +103,11 @@ impl Tools {
             return Ok(None);
         };
         *used_decoder = true;
+        let origin = match kind_of(&source.path) {
+            _ if decoded.from_preview => Origin::CameraJpeg,
+            Some(FileKind::Raw) => Origin::RawData,
+            _ => Origin::File,
+        };
         if size == Size::Full {
             self.give_camera_tones(source, &mut decoded);
         }
@@ -120,9 +127,9 @@ impl Tools {
             && is_current(source)
         {
             let is_wanted = self.queue.is_waited_for(job);
-            self.cache.store(key, &image, source, is_wanted);
+            self.cache.store(key, &image, origin, source, is_wanted);
         }
-        Ok(Some(Made::Pixels(Arc::new(image))))
+        Ok(Some(Made::Pixels(Arc::new(image), origin)))
     }
 
     /// A photo developed from the RAW is darker and paler than the camera's own

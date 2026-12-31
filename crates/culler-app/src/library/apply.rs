@@ -227,9 +227,9 @@ impl Library {
             Ok(made) => {
                 state.is_shown = true;
                 photo.problem = None;
-                if let Made::Pixels(image) = made {
+                if let Made::Pixels(image, origin) = made {
                     self.memory
-                        .insert((job.photo, size, look), image, job.revision);
+                        .insert((job.photo, size, look), image, origin, job.revision);
                 }
                 if decoded {
                     self.decoder_works();

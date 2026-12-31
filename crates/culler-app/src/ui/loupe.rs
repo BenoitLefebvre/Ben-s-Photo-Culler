@@ -7,9 +7,9 @@ use eframe::egui::{
     Role, Sense, Ui, WidgetInfo, pos2, vec2,
 };
 
-use super::{loupe_bar, message};
+use super::{inspect, loupe_bar, message};
 use crate::app::{Around, CullerApp, Said};
-use crate::library::{ImageState, Size};
+use crate::library::{Focus, ImageState, Size};
 use crate::theme;
 use crate::zoom::{View, Zoom, full_size};
 
@@ -60,7 +60,8 @@ fn photo(ui: &mut Ui, app: &mut CullerApp) {
         app.loupe.change(id, app.settings.keeps_zoom, now);
     }
     if let Some(photo) = app.photo(id) {
-        let name = format!("Photo {}", crate::tree::name(&photo.primary));
+        let name = crate::tree::name(&photo.primary);
+        let name = format!("Photo {name}{}", inspect::suffix(app, id));
         response.widget_info(|| WidgetInfo::labeled(Role::Image, true, &name));
     }
     let near = neighbours(app, id);
@@ -104,7 +105,37 @@ fn photo(ui: &mut Ui, app: &mut CullerApp) {
         }
     }
     app.loupe.view = Some(view);
+    let was_full = app.loupe.shows_full;
     paint(ui, app, id, &images, &view, rect, &near);
+    if app.loupe.shows_full != was_full {
+        // The histogram is drawn before this.
+        ui.ctx().request_repaint();
+    }
+    let drawn = match app.loupe.shows_full {
+        true => Size::Full,
+        false => best,
+    };
+    if images.is_current {
+        let painter = ui.painter().with_clip_rect(rect);
+        let sizes = [drawn, Size::Large, Size::Grid];
+        inspect::marks(ui, app, &painter, id, &sizes, view.rect());
+        inspect::legend(ui, app, id, drawn, rect);
+    }
+    look_ahead(app, &near);
+}
+
+/// The next photo is looked at too, so that its marks and its histogram are there
+/// at once.
+fn look_ahead(app: &mut CullerApp, near: &[PhotoId]) {
+    let has_histogram = app.settings.shows_details && !app.is_full_screen();
+    if !app.inspection.shows_warnings && !has_histogram {
+        return;
+    }
+    for &id in near {
+        if let Some(image) = app.library.current_image(id, Size::Large, app.look) {
+            app.inspection.exposures.get(&image);
+        }
+    }
 }
 
 /// The size that the photo has with every pixel, and whether that is certain.
@@ -166,6 +197,14 @@ fn toggle(ui: &Ui, app: &mut CullerApp, response: &Response, view: &View) -> Opt
     }
     let at = match app.loupe.toggle.take()? {
         Around::Click(at) => at,
+        Around::Focus => {
+            let focus = app.library.focus(app.loupe.photo?);
+            if focus == Focus::Unread {
+                app.loupe.toggle = Some(Around::Focus);
+                return None;
+            }
+            return view.centered(app.settings.default_zoom, &focus);
+        }
         Around::Pointer => {
             let pointer = ui.ctx().pointer_hover_pos();
             let pointer = pointer.filter(|_| response.contains_pointer());
@@ -287,6 +326,7 @@ fn paint(
             }
         }
     }
+    app.loupe.shows_full = app.loupe.full.is_shown();
     mark(ui, app, rect, is_waiting, shortcoming.as_deref());
 }
 

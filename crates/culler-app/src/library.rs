@@ -65,10 +65,11 @@ use culler_image::{DecoderPool, Metadata, PixelBuf};
 
 use crate::cache::Cache;
 use crate::jobs::{Finished, Outbox, Problem, Queue, Task, Tools, work};
-pub use crate::jobs::{Look, Size};
+pub use crate::jobs::{Look, Origin, Size};
 use crate::sidecars::SidecarStore;
 use crate::watch::Watch;
 use apply::State;
+pub use framing::Focus;
 use memory::Memory;
 pub use ratings::UnsavedChange;
 use ratings::{DueRetry, Ratings};

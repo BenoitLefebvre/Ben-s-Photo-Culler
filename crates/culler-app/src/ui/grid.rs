@@ -12,7 +12,7 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
-use super::{marks, tile};
+use super::{inspect, marks, tile};
 use crate::app::{Cell, CullerApp};
 use crate::library::Size;
 use crate::settings::THUMBNAIL_SIZES;
@@ -358,10 +358,12 @@ fn show_cell(
     let painter = ui.painter();
     paint_plate(painter, rect, is_selected, is_focused, is_hovered);
     let (image_area, name_row) = image_and_name(rect);
+    let mut shown_at = None;
     if let Some(texture) = &texture {
         let image = fit(texture.resolution_vec2(), image_area);
         let light = if is_rejected { 80 } else { 255 };
         paint_image(painter, texture, image, Color32::from_gray(light));
+        shown_at = Some(image);
     } else {
         let shape = fit(vec2(3.0, 2.0), image_area);
         painter.rect_filled(shape, CornerRadius::ZERO, theme::PLACEHOLDER);
@@ -382,6 +384,13 @@ fn show_cell(
     let mark_row = Rect::from_min_size(name_row.left_bottom(), vec2(name_row.width(), MARK_ROW));
     show_name(ui, photo, &name, name_row, id, is_hovered);
     let clicked = show_marks(ui, app, photo, mark_row, is_hovered);
+
+    if let Some(image) = shown_at {
+        let painter = ui
+            .painter()
+            .with_clip_rect(ui.clip_rect().intersect(image_area));
+        inspect::marks(ui, app, &painter, id, &[Size::Grid], image);
+    }
 
     if let Some(rating) = clicked {
         *action = Some(Action::Rate(id, rating));

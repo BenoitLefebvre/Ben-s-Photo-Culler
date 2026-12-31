@@ -14,6 +14,8 @@ use eframe::egui::emath::GuiRounding;
 use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
 use serde::{Deserialize, Serialize};
 
+use crate::library::Focus;
+
 /// The largest zoom, in physical pixels for each pixel of the photo.
 pub const GREATEST: f32 = 8.0;
 /// Zooms this close to each other look the same.
@@ -222,16 +224,35 @@ impl View {
         if !self.is_fit() {
             return Some(Zoom::FIT);
         }
+        let factor = self.factor_of(default);
+        Some(self.zoomed(factor, at)).filter(|zoom| *zoom != Zoom::FIT)
+    }
+
+    /// The default zoom with the focus in the middle: of several areas, the one
+    /// nearest to the middle of them all. `None` if there is none, or if that is
+    /// no larger than the whole photo.
+    pub fn centered(&self, default: DefaultZoom, focus: &Focus) -> Option<Zoom> {
+        let Focus::At(areas) = focus else {
+            return None;
+        };
+        let centers = || areas.iter().map(|area| vec2(area.x, area.y));
+        let middle = centers().fold(Vec2::ZERO, |sum, center| sum + center) / areas.len() as f32;
+        let distance = |center: &Vec2| (*center - middle).length();
+        let center = centers().min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
+        let factor = Some(self.factor_of(default));
+        Some(self.with(Zoom { factor, center })).filter(|zoom| *zoom != Zoom::FIT)
+    }
+
+    fn factor_of(&self, default: DefaultZoom) -> f32 {
         let room = self.area.size() * self.pixels_per_point;
-        let factor = match default {
+        match default {
             DefaultZoom::Half => 0.5,
             DefaultZoom::Actual => 1.0,
             DefaultZoom::Double => 2.0,
             DefaultZoom::Triple => 3.0,
             DefaultZoom::Quadruple => 4.0,
             DefaultZoom::Fill => (room / self.size).max_elem(),
-        };
-        Some(self.zoomed(factor, at)).filter(|zoom| *zoom != Zoom::FIT)
+        }
     }
 }
 
@@ -657,5 +678,30 @@ mod tests {
         // Made before a crop that is new.
         assert_eq!(size((500, 500)), vec2(6000.0, 6000.0));
         assert_eq!(full_size(None, (60, 40), true), vec2(60.0, 40.0));
+    }
+
+    #[test]
+    fn the_focus_is_put_in_the_middle() {
+        let area = |x: f32, y: f32| culler_image::FocusArea {
+            x,
+            y,
+            width: 0.1,
+            height: 0.1,
+        };
+        let centered = |size: Vec2, focus: Focus| {
+            let zoom = fit(size).centered(DefaultZoom::Actual, &focus)?;
+            let view = view(size, zoom);
+            Some(view.rect().min + vec2(0.3, 0.6) * view.rect().size())
+        };
+        let one = Focus::At(vec![area(0.3, 0.6)]);
+        let near = |at: Pos2| (at - AREA.center()).length() < 1.0;
+        assert!(near(centered(LANDSCAPE, one.clone()).unwrap()));
+        // Of several, one of them and not the empty space between.
+        let several = Focus::At(vec![area(0.1, 0.6), area(0.3, 0.6), area(0.7, 0.6)]);
+        assert!(near(centered(LANDSCAPE, several).unwrap()));
+        assert_eq!(centered(vec2(300.0, 200.0), one), None);
+        for none in [Focus::Unread, Focus::NotRecorded, Focus::CroppedAway] {
+            assert_eq!(centered(LANDSCAPE, none), None);
+        }
     }
 }

@@ -6,6 +6,7 @@
 
 mod filter;
 mod folders;
+mod inspect;
 mod loupe;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -19,6 +20,7 @@ use culler_xmp::{Change, Rating};
 use eframe::egui::{self, ViewportCommand};
 
 use crate::command::{self, Command};
+use crate::exposure::Exposures;
 use crate::icons::{IconSource, Icons, system};
 use crate::library::{Library, LibraryConfig, Look};
 use crate::platform;
@@ -32,6 +34,8 @@ use crate::ui::filter_bar::BarState;
 use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
+use inspect::Inspection;
+pub(crate) use inspect::why_no_focus;
 use loupe::LoupeState;
 pub(crate) use loupe::{Around, Message, Said};
 
@@ -153,6 +157,7 @@ pub struct CullerApp {
     pub(crate) panel: PanelState,
     pub(crate) filter_bar: BarState,
     pub(crate) loupe: LoupeState,
+    pub(crate) inspection: Inspection,
     pub(crate) message: Message,
     pub(crate) icons: Icons,
     pub(crate) choose_folder: ChooseFolder,
@@ -218,6 +223,8 @@ impl CullerApp {
         let wake = Arc::new(move || waker.request_repaint_after(WAKE_DELAY));
         let library = Library::new(config.library, wake.clone());
         let tree = Tree::new(config.places, config.volumes, wake.clone());
+        let waker = ctx.clone();
+        let exposures = Exposures::new(move || waker.request_repaint());
         let icons = Icons::new(config.icons, wake.clone());
         config.settings_file.when_it_fails(wake);
         let mut app = Self {
@@ -233,6 +240,7 @@ impl CullerApp {
             panel: PanelState::default(),
             filter_bar: BarState::default(),
             loupe: LoupeState::default(),
+            inspection: Inspection::new(exposures),
             message: Message::default(),
             icons,
             choose_folder: config.choose_folder,
@@ -357,6 +365,10 @@ impl CullerApp {
                     };
                     self.say(Said::Text(text.into()));
                 }
+            }
+            Command::ToggleFocus => self.toggle_focus(),
+            Command::ToggleWarnings => {
+                self.inspection.shows_warnings = !self.inspection.shows_warnings;
             }
             Command::Undo => {
                 let changed = self.library.undo();
@@ -788,7 +800,9 @@ impl eframe::App for CullerApp {
         self.note_drag(ui.ctx(), frame);
         self.icons.begin_frame(ui.ctx());
         self.textures.begin_frame(self.grid.image_pixels());
+        self.inspection.exposures.begin_frame();
         ui::show(ui, self);
+        self.inspection.exposures.end_frame();
         self.textures.end_frame();
         self.seen_focus = self.focused_cell();
         self.note_unsaved();

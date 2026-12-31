@@ -7,6 +7,7 @@ pub mod filter_bar;
 pub mod folders;
 pub mod grid;
 mod icon;
+mod inspect;
 mod loupe;
 mod loupe_bar;
 mod marks;
@@ -214,6 +215,9 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
         )
     {
         app.run(Command::ToggleLook);
+    }
+    if app.inspection.shows_warnings && app.mode == Mode::Grid {
+        inspect::note(ui, app);
     }
     match app.mode {
         Mode::Grid => grid::show(ui, app),
