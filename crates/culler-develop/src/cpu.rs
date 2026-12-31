@@ -316,7 +316,7 @@ fn white_balance(p: &Params, as_shot: WhitePoint) -> [f32; 3] {
 
 /// The color of the light that a temperature and tint describe, in linear
 /// Display P3.
-fn light(kelvin: f32, tint: f32) -> [f32; 3] {
+pub(crate) fn light(kelvin: f32, tint: f32) -> [f32; 3] {
     // Krystek's approximation of black body light in CIE 1960 (u, v).
     let black_body = |t: f32| {
         let u = (0.860_117_76 + 1.541_182_5e-4 * t + 1.286_412e-7 * t * t)
