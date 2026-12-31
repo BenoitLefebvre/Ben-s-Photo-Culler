@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, bounded};
 use culler_core::files::Work;
-use eframe::egui::{self, Event, Id, Key, Popup, Rect};
+use eframe::egui::{self, Event, FocusDirection, Id, Key, Memory, Popup, Rect};
 
 use super::shortcuts::is_typing;
 use super::{Cell, CullerApp, Mode};
@@ -266,6 +266,13 @@ impl CullerApp {
             FolderChange::Made(folder) => Some(folder.clone()),
             _ => None,
         });
+        if let Some(naming) = &mut self.new_folder.naming
+            && changes.contains(&FolderChange::Removed(naming.folder.clone()))
+        {
+            // Undo was faster than the look at the name, which may be free: there is
+            // nothing left to have it.
+            naming.step = Step::Done;
+        }
         self.new_folder.changes.extend(changes);
         let step = self.new_folder.naming.as_ref().map(|naming| naming.step);
         match step {
@@ -363,7 +370,8 @@ impl CullerApp {
         let Some(naming) = naming.filter(|naming| !naming.is_leaving) else {
             return;
         };
-        let is_for_field = naming.can_type() && ctx.memory(|memory| memory.has_focus(field_id()));
+        let is_for_field =
+            naming.can_type() && ctx.memory_mut(|memory| keep_keyboard(memory, naming));
         ctx.input_mut(|input| {
             input.events.retain(|event| {
                 let is_other = matches!(event, Event::Key { key: Key::Tab, .. })
@@ -553,6 +561,22 @@ impl CullerApp {
     pub(crate) fn can_make_tile(&self) -> bool {
         self.mode == Mode::Grid && self.settings.last_folder.is_some()
     }
+}
+
+/// Whether the field has the keyboard. Only a click takes it away: egui gives it to
+/// something else at Tab, Escape or an arrow in the frame after the field got it,
+/// and to nobody if the field was not drawn for a moment.
+fn keep_keyboard(memory: &mut Memory, naming: &Naming) -> bool {
+    let id = field_id();
+    // Before that, `wants_focus` is still to be followed.
+    let had_it = naming.field.is_some() && !naming.wants_focus;
+    if had_it && memory.top_modal_layer().is_none() {
+        memory.move_focus(FocusDirection::None);
+        if !memory.has_focus(id) {
+            memory.request_focus(id);
+        }
+    }
+    memory.has_focus(id)
 }
 
 /// Whether nobody is about to click on something that is on screen now.

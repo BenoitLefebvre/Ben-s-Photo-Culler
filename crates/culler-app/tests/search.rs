@@ -197,6 +197,74 @@ fn keys_typed_in_the_field_change_no_photo() {
     assert_eq!(window.shown(), ["IMG_0415"]);
 }
 
+/// In the first frame after the field has got the keyboard, egui would still give it
+/// to something else for these keys, and the next ones would be for the photos.
+#[test]
+fn a_key_right_after_the_search_opens_does_not_send_the_next_ones_to_the_photos() {
+    let arrows = [
+        Key::ArrowRight,
+        Key::ArrowLeft,
+        Key::ArrowUp,
+        Key::ArrowDown,
+    ];
+    let cases = arrows.map(|first| [(first, false), (first, true)]);
+    for (first, is_together) in cases.into_iter().flatten() {
+        let fixture = numbered(1..4);
+        let mut window = by_name(&fixture, 3);
+        window.press_with(CMD, Key::A);
+        let (open, first_key) = (key(Key::F, CMD), key(first, Modifiers::NONE));
+        if is_together {
+            send(&mut window, [open, first_key]);
+        } else {
+            send(&mut window, [open]);
+            assert!(has_field(&window));
+            send(&mut window, [first_key]);
+        }
+        send(&mut window, digit(5));
+        send(&mut window, [key(Key::X, Modifiers::NONE)]);
+        window.harness.run_steps(3);
+        let names = ["IMG_0001", "IMG_0002", "IMG_0003"];
+        assert_eq!(ratings(&mut window, &names), [None; 3], "{first:?}");
+        assert_eq!(window.shown(), [""; 0], "{first:?}: no name has a 5");
+    }
+}
+
+#[test]
+fn an_arrow_right_after_a_click_in_the_field_leaves_the_keyboard_there() {
+    for is_together in [false, true] {
+        let fixture = numbered(1..4);
+        let mut window = by_name(&fixture, 3);
+        window.press_with(CMD, Key::F);
+        window.click_cell("IMG_0002.jpg", Modifiers::NONE);
+        window.harness.run_steps(30);
+        let field = window
+            .harness
+            .get_by_role_and_label(Role::TextInput, FIELD)
+            .rect();
+        let pos = field.center();
+        window.harness.event(Event::PointerMoved(pos));
+        window.harness.step();
+        let click = [true, false].map(|pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        let arrow = key(Key::ArrowDown, Modifiers::NONE);
+        if is_together {
+            send(&mut window, click.into_iter().chain([arrow]));
+        } else {
+            send(&mut window, click);
+            send(&mut window, [arrow]);
+        }
+        send(&mut window, digit(5));
+        send(&mut window, [key(Key::X, Modifiers::NONE)]);
+        window.harness.run_steps(3);
+        assert_eq!(window.rating("IMG_0002"), None, "{is_together}");
+        assert_eq!(window.shown(), [""; 0], "{is_together}: no name has a 5");
+    }
+}
+
 #[test]
 fn a_key_before_the_search_counts_and_is_not_typed() {
     let fixture = numbered(410..413);

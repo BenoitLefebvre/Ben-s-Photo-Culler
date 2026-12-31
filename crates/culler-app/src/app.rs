@@ -1048,6 +1048,13 @@ impl eframe::App for CullerApp {
         }
         self.end_folder_name(ui.ctx());
         self.was_typing = ui.ctx().text_edit_focused();
+        if self.was_typing {
+            // In its first two frames with the keyboard, egui does not leave the arrows
+            // to a text field yet. They would give the keyboard to something else, and
+            // what is typed next would be keys for the photos.
+            let stay = |memory: &mut egui::Memory| memory.move_focus(egui::FocusDirection::None);
+            ui.ctx().memory_mut(stay);
+        }
         if let Some(text) = self.copied.take() {
             ui.ctx().copy_text(text);
         }

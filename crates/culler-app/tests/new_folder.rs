@@ -621,6 +621,36 @@ fn an_undo_while_a_name_is_checked_removes_the_folder() {
     make_in_row(&mut window, "Web");
 }
 
+/// The undo can be over before the window is drawn again. The name was found to be
+/// free before that, but nothing is left to have it.
+#[test]
+fn a_name_that_is_free_is_not_given_to_a_folder_that_undo_has_removed() {
+    let fixture = shoot();
+    let mut window = loaded(&fixture);
+    make_in_row(&mut window, "Web");
+    type_name(&mut window, "Mine");
+    in_one_frame(&mut window, Key::Enter, None);
+    assert!(window.app().is_naming_folder());
+    assert!(!window.app().library.is_working_on_files());
+    window.app().run(Command::Undo);
+    let start = Instant::now();
+    while window.app().library.is_working_on_files() {
+        assert!(start.elapsed() < LIMIT);
+        window.app().library.poll();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!fixture.path("Web/New folder").exists());
+    assert!(window.app().is_naming_folder(), "no frame was drawn");
+    window.until("the end", |app| {
+        !app.library.is_working_on_files() && !app.is_naming_folder()
+    });
+    window.harness.run_steps(8);
+    assert_eq!(window.app().library.errors(), [""; 0]);
+    assert!(find_row(&window, "New folder").is_none());
+    assert!(window.app().library.next_undo().is_none());
+    assert!(window.app().library.next_redo().is_some());
+}
+
 #[test]
 fn a_double_click_on_a_row_while_typing_reaches_no_other_one() {
     let fixture = shoot();
@@ -723,6 +753,66 @@ fn no_key_reaches_a_photo_while_a_name_is_typed() {
     assert!(!window.app().is_renaming());
     let sheet = window.harness.query_by_label("Keyboard shortcuts");
     assert!(sheet.is_none());
+    assert!(fixture.path("Web/New folder").is_dir());
+}
+
+/// The harness would give each event its own frame.
+fn in_one_frame(window: &mut Window, key: Key, text: Option<&str>) {
+    let press = |pressed| Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let text = text.map(|text| Event::Text(text.into()));
+    let events = [Some(press(true)), text, Some(press(false))];
+    let input = window.harness.input_mut();
+    input.events.extend(events.into_iter().flatten());
+    window.harness.step();
+}
+
+/// Until the first frame with the field, and not one more.
+#[track_caller]
+fn until_first_field(window: &mut Window) {
+    let at = row(window, "Web").center();
+    click(window, at, PointerButton::Secondary);
+    window.harness.run_steps(30);
+    window.harness.get_by_label("New folder").click();
+    until(window, "the field", |window| field(window).is_some());
+}
+
+/// In the first frame after the field has got the keyboard, egui would still give it
+/// to something else for these keys.
+#[test]
+fn a_key_right_after_the_field_appears_does_not_take_the_keyboard_from_it() {
+    for key in [Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Tab] {
+        let fixture = shoot();
+        let mut window = loaded_with(&fixture, small_cells(&fixture));
+        window.press_with(CMD, Key::A);
+        until_first_field(&mut window);
+        in_one_frame(&mut window, key, Some("Mi"));
+        in_one_frame(&mut window, Key::N, Some("n"));
+        in_one_frame(&mut window, Key::Num5, Some("5"));
+        window.harness.run_steps(2);
+        let name = typed(&window).unwrap();
+        // The arrows go through the name as well.
+        assert!(name.contains("Min5"), "{key:?}: {name}");
+        assert_unrated(&mut window);
+        window.press(Key::Enter);
+        until_named(&mut window, &fixture.path("Web").join(name));
+    }
+}
+
+#[test]
+fn escape_right_after_the_field_appears_keeps_the_name() {
+    let fixture = shoot();
+    let mut window = loaded(&fixture);
+    until_first_field(&mut window);
+    in_one_frame(&mut window, Key::Escape, None);
+    window.harness.run_steps(3);
+    assert_eq!(field(&window), None);
+    assert!(!window.app().is_naming_folder());
     assert!(fixture.path("Web/New folder").is_dir());
 }
 
