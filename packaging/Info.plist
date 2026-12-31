@@ -21,20 +21,26 @@
 	<string>APPL</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.photography</string>
+	<!-- libheif would otherwise load plug-ins from the package manager's folder. -->
+	<key>LSEnvironment</key>
+	<dict>
+		<key>LIBHEIF_PLUGIN_PATH</key>
+		<string>/var/empty</string>
+	</dict>
 	<!-- Two copies at once would overwrite each other's settings. -->
 	<key>LSMultipleInstancesProhibited</key>
 	<true/>
 	<key>NSDesktopFolderUsageDescription</key>
-	<string>To show and rate the photos on your Desktop.</string>
+	<string>To show, rate and organize the photos on your Desktop.</string>
 	<key>NSDocumentsFolderUsageDescription</key>
-	<string>To show and rate the photos in your Documents folder.</string>
+	<string>To show, rate and organize the photos in your Documents folder.</string>
 	<key>NSDownloadsFolderUsageDescription</key>
-	<string>To show and rate the photos in your Downloads folder.</string>
+	<string>To show, rate and organize the photos in your Downloads folder.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSNetworkVolumesUsageDescription</key>
-	<string>To show and rate the photos on network drives.</string>
+	<string>To show, rate and organize the photos on network drives.</string>
 	<key>NSRemovableVolumesUsageDescription</key>
-	<string>To show and rate the photos on external drives and memory cards.</string>
+	<string>To show, rate and organize the photos on external drives and memory cards.</string>
 </dict>
 </plist>

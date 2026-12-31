@@ -27,6 +27,9 @@ for tool in cargo rsvg-convert iconutil install_name_tool codesign vtool; do
 done
 
 cd "$root"
+# Messages of the programs name source files; without this, by their place in
+# the home folder.
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~"
 cargo build --release --locked -p culler-app --bins
 
 mkdir -p "$target/bundle"
@@ -94,6 +97,9 @@ collect() {
             [ "$(cat "$work/sources/$leaf")" = "$source" ] || fail "there are two different $leaf"
             continue
         fi
+        # Two copies of one library would each have their own state.
+        ! grep -qxF -- "$source" "$work"/sources/* 2>/dev/null ||
+            fail "$source is needed under two names, one of them $leaf"
         cp "$source" "$frameworks/$leaf"
         chmod 644 "$frameworks/$leaf"
         printf '%s\n' "$source" >"$work/sources/$leaf"
@@ -143,15 +149,33 @@ for source in "$work"/sources/*; do
         }' "$package/sbom.spdx.json") || fail "$title does not say which license it has"
     printf '%s: %s %s\n' "$(basename "$source")" "$title" "$terms"
 done >"$licenses/Libraries.txt"
+if [ -d "$licenses/jpeg-turbo" ]; then
+    printf '\n%s\n' "This software is based in part on the work of the Independent JPEG Group." \
+        >>"$licenses/Libraries.txt"
+fi
 chmod -R u+w "$licenses"
 
 # --- Icon and description ---
 
+# The drawing goes on the background, 862 of 1024 wide: its ring then keeps a
+# margin inside the square.
+{
+    sed '/bundle.sh puts icon.svg here/,$d' packaging/icon-background.svg
+    sed '1s/<svg /<svg x="81" y="81" width="862" height="862" /' icon.svg
+    echo '</svg>'
+} >"$work/icon.svg"
+# No images of 16 and 32 pixels for ordinary screens: macOS 27 puts those on a
+# gray plate, whatever their shape, but makes good ones from the others.
 iconset=$work/AppIcon.iconset
 mkdir "$iconset"
-for size in 16 32 128 256 512; do
-    rsvg-convert -w $size -h $size icon.svg -o "$iconset/icon_${size}x$size.png"
-    rsvg-convert -w $((size * 2)) -h $((size * 2)) icon.svg -o "$iconset/icon_${size}x$size@2x.png"
+draw() {
+    rsvg-convert -w "$2" -h "$2" "$1" -o "$iconset/icon_$3.png"
+}
+draw packaging/icon-small.svg 32 16x16@2x
+draw "$work/icon.svg" 64 32x32@2x
+for size in 128 256 512; do
+    draw "$work/icon.svg" $size ${size}x$size
+    draw "$work/icon.svg" $((size * 2)) ${size}x$size@2x
 done
 iconutil -c icns -o "$contents/Resources/AppIcon.icns" "$iconset"
 
