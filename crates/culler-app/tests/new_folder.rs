@@ -622,6 +622,55 @@ fn a_drive_that_goes_away_while_a_name_is_typed_is_told() {
     assert!(!path.exists());
 }
 
+/// Else the rating would be for a photo that is not at that place any more.
+#[test]
+fn a_folder_gets_its_name_after_the_rating_of_a_photo_in_it_is_saved() {
+    let fixture = shoot();
+    let slow = Gate::new();
+    let mut config = working(&fixture);
+    config.settings.include_subfolders = true;
+    config.library.decoder = slow.decoder();
+    let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the list", |app| app.library.photos().len() == 3);
+    window.harness.run_steps(8);
+    let arrow = "Open the folder Photos";
+    if window.harness.query_by_label(arrow).is_some() {
+        window.click(arrow);
+    }
+    until(&mut window, "the rows", |window| {
+        find_row(window, "Web").is_some()
+    });
+    make_in_row(&mut window, "Web");
+    let made = fixture.path("Web/New folder");
+    fs::copy(fixture.path("a.jpg"), made.join("z.jpg")).unwrap();
+    window.app().library.refocused();
+    window.until("the photo", |app| app.library.photos().len() == 4);
+    let id = window.id("z");
+    let stars = culler_xmp::Change {
+        rating: Some(Rating::Stars(4)),
+        label: None,
+    };
+    window.app().library.mark(&[id], stars);
+    // What was there before is not known yet.
+    assert_eq!(window.app().library.pending_saves(), 1);
+    type_name(&mut window, "Mine");
+    window.press(Key::Enter);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) {
+        window.harness.step();
+        assert!(made.is_dir(), "it did not wait");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    slow.open();
+    let named = fixture.path("Web/Mine");
+    until_named(&mut window, &named);
+    let saved = fs::read(named.join("z.xmp")).unwrap();
+    let saved = culler_xmp::parse(&saved).unwrap();
+    assert_eq!(saved.rating, Some(Rating::Stars(4)));
+    assert_eq!(window.app().library.errors(), [""; 0]);
+}
+
 #[test]
 fn an_undo_while_a_name_is_checked_removes_the_folder() {
     let fixture = shoot();

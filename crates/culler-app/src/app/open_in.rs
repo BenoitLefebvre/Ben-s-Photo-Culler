@@ -740,15 +740,24 @@ impl CullerApp {
         // The window has to say that it can close.
         let now = Instant::now();
         self.open_in.flights.retain(|_, flight| flight.counts(now));
-        let flights = self.open_in.flights.values();
-        let in_place = flights.clone().map(|flight| Arc::clone(&flight.files));
         let dragged = self.drag.handed_over();
-        self.library
-            .keep_in_place(in_place.chain(dragged).collect());
-        let ends = flights.map(|flight| flight.until - now);
+        self.keep_in_place(dragged);
+        let ends = self
+            .open_in
+            .flights
+            .values()
+            .map(|flight| flight.until - now);
         if let Some(next) = ends.chain(next).min() {
             ctx.request_repaint_after(next);
         }
+    }
+
+    /// No file work begins with photos that other apps are getting. `dragged` are those
+    /// of the drag that has left the window.
+    pub(super) fn keep_in_place(&mut self, dragged: Option<Arc<[PathBuf]>>) {
+        let flights = self.open_in.flights.values();
+        let files = flights.map(|flight| Arc::clone(&flight.files));
+        self.library.keep_in_place(files.chain(dragged).collect());
     }
 
     /// To be called in each frame before anything reads the keys. When a question

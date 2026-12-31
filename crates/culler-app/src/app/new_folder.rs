@@ -281,7 +281,16 @@ impl CullerApp {
         self.new_folder.changes.extend(changes);
         let step = self.new_folder.naming.as_ref().map(|naming| naming.step);
         match step {
-            Some(Step::Preparing | Step::Checking) => self.take_prepared_folder(),
+            Some(Step::Preparing) => self.take_prepared_folder(),
+            Some(Step::Checking) => {
+                // Else a rating that is just being saved in it would miss its photo.
+                // There is hardly ever a photo in it yet, so this takes no time.
+                let naming = self.new_folder.naming.as_ref();
+                match naming.is_some_and(|naming| self.library.is_saving_in(&naming.folder)) {
+                    true => ctx.request_repaint_after(LOOK_AGAIN),
+                    false => self.take_prepared_folder(),
+                }
+            }
             // If it failed, that is among the errors.
             Some(Step::Making) if !self.library.is_working_on_files() => match made {
                 Some(folder) => self.name_new_folder(folder, ctx.input(|input| input.time)),

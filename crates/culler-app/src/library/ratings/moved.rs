@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use culler_core::{FileKind, Photo, kind_of};
 use culler_xmp::Change;
 
+use super::super::held::Held;
 use super::super::track::Reason;
 use super::{Before, Load, Ratings, Retry, Track, add, error_line, extensions, lose};
 use crate::moved::Moved;
@@ -53,6 +54,7 @@ impl Ratings {
             // A retry may have come and gone.
             self.load_again(primary);
         }
+        self.use_left(primary);
         self.tidy(primary);
     }
 
@@ -133,6 +135,11 @@ impl Ratings {
         if self.by_sidecar.get(&track.path).is_some_and(|p| p == part) {
             self.by_sidecar.remove(&track.path);
         }
+        if let Some(left) = track.left.take() {
+            let reason = "This was given before the app was cut off, and the file belongs to a \
+                          RAW now.";
+            self.refuse(part, &left.change(), reason);
+        }
         track.note_before(part);
         for before in &mut track.before {
             before.follow(part, now);
@@ -148,10 +155,7 @@ impl Ratings {
             self.reload(raw);
             return;
         }
-        let mut change = Change::default();
-        for part in [&track.sent, &track.held, &track.later] {
-            add(&mut change, part);
-        }
+        let change = track.pending();
         if change != Change::default() {
             known.taken_over = Some((now.to_owned(), change.clone()));
             if known.load == Load::Loaded {
@@ -168,6 +172,12 @@ impl Ratings {
         // Nothing should be on its way. If it is, its result will name the old
         // place, so it is sent again.
         track.hold_all(&to.sidecar.path);
+        if let Some(noted) = &mut track.noted {
+            noted.file = (to.size, to.modified);
+        }
+        if let Some(left) = &mut track.left {
+            left.follow(to);
+        }
         if let Some(known) = self.by_photo.get_mut(primary) {
             // The folder scan was faster. What was changed there is newer.
             known.is_frozen |= track.is_frozen;
@@ -179,6 +189,8 @@ impl Ratings {
             }
             add(&mut known.held, &older);
             known.add_before(track.before);
+            known.noted = known.noted.take().or(track.noted);
+            known.left = known.left.take().or(track.left);
             known.update_shown();
             return;
         }
@@ -232,10 +244,8 @@ impl Ratings {
 
     /// Nobody knows where the photo is.
     fn give_up(&mut self, primary: &Path, track: &Track) {
-        let mut change = Change::default();
-        for part in [&track.sent, &track.held, &track.later] {
-            add(&mut change, part);
-        }
+        let mut change = track.left.as_ref().map(Held::change).unwrap_or_default();
+        add(&mut change, &track.pending());
         if change != Change::default() {
             let reason = "The change was not saved, because the photo is not where it was.";
             lose(&mut self.lost, primary, &change, reason);

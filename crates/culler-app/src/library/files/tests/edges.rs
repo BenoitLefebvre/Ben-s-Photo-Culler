@@ -39,6 +39,15 @@ fn fails_from(count: usize) -> (Box<Hook>, Arc<AtomicBool>, Stop) {
 impl Desk {
     /// The app has another store, which waits at `step`.
     fn stop_store(&mut self, step: SaveStep) -> Stop {
+        self.stop_store_at(step, |_| true)
+    }
+
+    /// The same, but only for sidecars that `is_it` is true for.
+    fn stop_store_at(
+        &mut self,
+        step: SaveStep,
+        is_it: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    ) -> Stop {
         // The answers of the old one would be lost.
         self.until(|library| {
             let mut photos = library.photos.iter();
@@ -55,8 +64,8 @@ impl Desk {
             }
         });
         let stop = saving.clone();
-        let pause = move |now, _: &Path| {
-            if now == step {
+        let pause = move |now, path: &Path| {
+            if now == step && is_it(path) {
                 stop.wait();
             }
         };
@@ -665,8 +674,13 @@ impl Desk {
                 return false;
             };
             let name = place.split('”').next().unwrap();
-            let paths = [self.path("in").join(name), self.path("out").join(name)];
-            let is_there = paths.iter().any(|path| rating_in(path) == rate(4).rating);
+            let mut folders = vec!["in", "out"];
+            if self.library.photos().is_empty() {
+                // It has gone there with its photo.
+                folders.push(".Trash");
+            }
+            let mut paths = folders.iter().map(|folder| self.path(folder).join(name));
+            let is_there = paths.any(|path| rating_in(&path) == rate(4).rating);
             marks.starts_with("4 stars") && is_there
         })
     }
@@ -961,6 +975,33 @@ fn a_rating_left_behind_is_told_also_when_the_app_closes() {
     names_all(&told[0], &LEFT_BEHIND);
 }
 
+/// The other comparison waits for a drive that never answers.
+#[test]
+fn a_rating_left_behind_is_told_at_the_end_although_another_is_not_compared() {
+    let mut desk = Desk::new(&["a.cr3", "a.jpg", "b.cr3", "b.jpg"]);
+    for name in ["in/a.xmp", "in/b.xmp"] {
+        fs::write(desk.path(name), sidecar(4, "JPG")).unwrap();
+    }
+    desk.library.refocused();
+    desk.quiet();
+    let stop = desk.stop_store_at(SaveStep::AfterLoad, |path| path.ends_with("a.cr3.xmp"));
+    for name in ["in/a.jpg", "in/b.jpg"] {
+        fs::remove_file(desk.path(name)).unwrap();
+    }
+    desk.library.refocused();
+    // The one that comes later in the list is read first.
+    desk.until(|_| stop.is_reached().then_some(()));
+    let b = desk.path("in/b.cr3");
+    desk.until(|library| library.ratings.is_settled(&b).then_some(()));
+    assert_eq!(desk.library.errors(), [""; 0]);
+    let limits = (Duration::from_millis(500), Duration::from_millis(500));
+    desk.library.shutdown_limits = limits;
+    desk.library.shutdown();
+    let told = desk.library.told_at_end().to_vec();
+    assert_eq!(told.len(), 1, "{told:?}");
+    names_all(&told[0], &["“b.cr3”", "no stars", "4 stars", "“b.xmp”"]);
+}
+
 /// The user has changed the rating, so a message would tell nothing new.
 #[test]
 fn a_rating_given_before_the_other_sidecar_is_read_gives_no_message() {
@@ -1033,18 +1074,23 @@ impl Steps {
 }
 
 impl Desk {
-    /// Where the 4 stars are is not certain while files are in two places. But then
-    /// they are at a photo in the list, or beside one in the Trash, or told.
+    /// The file that must hold the 4 stars is the sidecar of the photo in the list, or
+    /// if there is none, of the photo in the Trash. With its files in two places, it can
+    /// also be the sidecar that the message about them names. Else a message says where
+    /// they are, or that they are not saved.
     fn check_four(&mut self, case: &str) {
         self.quiet();
-        // With files in two places, the sidecar can be the only one that is back.
-        let is_half = self.library.leftover().is_some();
-        let folders = [".Trash", "in"].iter().take(1 + usize::from(is_half));
-        let mut files = folders.flat_map(|folder| {
-            let names = self.names(folder).into_iter();
-            names.map(|name| self.path(folder).join(name))
+        let is_listed = self.has(rate(4).rating);
+        let photos = culler_core::scan(&self.path(".Trash"), false).unwrap_or_default();
+        let is_in_trash = self.library.photos().is_empty()
+            && (photos.iter()).any(|photo| rating_after_start(photo) == rate(4).rating);
+        // With its files in two places, it is the sidecar that the message names.
+        let left = self.library.leftover().unwrap_or_default().join(" ");
+        let is_named = ["in/a.xmp", ".Trash/a.xmp"].iter().any(|name| {
+            let path = self.path(name);
+            left.contains(&format!("a.xmp is at {}", path.display()))
+                && rating_in(&path) == rate(4).rating
         });
-        let is_there = files.any(|file| rating_in(&file) == rate(4).rating);
         let library = &self.library;
         let is_unsaved = library.unsaved().iter().any(|lost| lost.change == rate(4));
         let is_told = library
@@ -1052,7 +1098,7 @@ impl Desk {
             .iter()
             .any(|line| self.finds_four_stars(line));
         assert!(
-            self.has(rate(4).rating) || is_there || is_unsaved || is_told,
+            is_listed || is_in_trash || is_named || is_unsaved || is_told,
             "{case}: {:?}, {:?}, {:?}, {:?}",
             self.names("in"),
             self.names(".Trash"),
@@ -1278,6 +1324,118 @@ fn a_repair_waits_for_photos_that_are_dragged_out() {
     repairing.open();
     desk.until(|library| library.leftover().is_none().then_some(()));
     desk.listed(1);
+}
+
+/// Nobody says any more when the other app is done with them.
+#[test]
+fn the_app_ends_at_once_while_a_repair_waits_for_another_app() {
+    let (hook, is_failing, repairing) = fails_from(1);
+    let mut desk = Desk::with(&["a.cr3", "a.jpg"], hook);
+    desk.stops.push(repairing.clone());
+    let ids = desk.listed(1);
+    desk.start(&ids, Order::Rename([(ids[0], "b".into())].into()), false);
+    desk.until(|library| library.leftover().map(|_| ()));
+    desk.library.refocused();
+    desk.listed(2);
+    desk.quiet();
+    is_failing.store(false, Ordering::SeqCst);
+    let before = desk.names("in");
+    let file = desk.library.photos()[0].primary.clone();
+    desk.library.keep_in_place(vec![[file].into()]);
+    desk.library.repair_files();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(300) {
+        desk.library.poll();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    desk.library.shutdown_limits = (Duration::from_secs(20), Duration::from_secs(20));
+    let start = Instant::now();
+    desk.library.shutdown();
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert!(!repairing.is_reached());
+    assert_eq!(desk.names("in"), before);
+    assert!(desk.path("journal").exists());
+}
+
+/// A JPEG goes to where the RAW of the same name is. Each keeps its own rating.
+#[test]
+fn a_jpeg_moved_beside_its_raw_and_back_keeps_its_rating() {
+    for on_clash in [OnClash::Skip, OnClash::Suffix] {
+        let mut desk = Desk::new(&[]);
+        fs::write(desk.path("in/a.jpg"), "photo a.jpg").unwrap();
+        fs::write(desk.path("in/a.xmp"), sidecar(4, "JPG")).unwrap();
+        fs::write(desk.path("out/a.cr3"), "photo a.cr3").unwrap();
+        fs::write(desk.path("out/a.xmp"), sidecar(2, "CR3")).unwrap();
+        desk.library.refocused();
+        let ids = desk.listed(1);
+        desk.quiet();
+        let order = desk.to_out(How::Move);
+        desk.library.prepare_files(&ids, order, on_clash).unwrap();
+        let prepared = desk.until(Library::take_prepared);
+        let is_moved = !prepared.plan.units.is_empty();
+        assert_eq!(is_moved, on_clash == OnClash::Suffix, "{prepared:?}");
+        if is_moved {
+            desk.library.run_files(prepared.plan);
+            desk.until(Library::take_outcome);
+            assert_eq!(desk.names("in"), [""; 0]);
+            let photos = culler_core::scan(&desk.path("out"), false).unwrap();
+            assert_eq!(photos.len(), 2, "{photos:?}");
+            for photo in photos {
+                let is_raw = fs::read_to_string(&photo.primary).unwrap() == "photo a.cr3";
+                let stars = if is_raw { 2 } else { 4 };
+                assert_eq!(rating_after_start(&photo), rate(stars).rating);
+            }
+            desk.undo();
+        }
+        desk.library.refocused();
+        desk.listed(1);
+        desk.quiet();
+        assert_eq!(desk.names("in"), ["a.jpg", "a.xmp"]);
+        assert_eq!(desk.names("out"), ["a.cr3", "a.xmp"]);
+        assert_eq!(desk.rating_of("in/a.jpg"), rate(4).rating);
+        assert_eq!(desk.rating_of("out/a.cr3"), rate(2).rating);
+        assert_eq!(desk.library.photos()[0].xmp.rating, rate(4).rating);
+        assert_eq!(desk.library.errors(), [""; 0]);
+    }
+}
+
+/// The list still has the photo at its old place.
+#[test]
+fn a_rating_right_after_its_folder_got_its_name_is_kept_or_told() {
+    for follows in [false, true] {
+        let mut desk = Desk::new(&[]);
+        let folder = desk.path("in/New folder");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a.cr3"), "photo").unwrap();
+        desk.library.open(desk.path("in"), true);
+        let ids = desk.listed(1);
+        desk.quiet();
+        let named = Order::NameFolder {
+            folder: folder.clone(),
+            name: "Web".into(),
+        };
+        desk.library.prepare_folder(named).unwrap();
+        let prepared = desk.until(Library::take_prepared_folder);
+        desk.library.run_files(prepared.plan);
+        // Without a look at the folder in between.
+        desk.until(|library| (!library.is_working_on_files()).then_some(()));
+        if follows {
+            for change in desk.library.take_folder_changes() {
+                desk.library.follow_folder(&change);
+            }
+        }
+        desk.library.mark(&ids, rate(4));
+        desk.library.refocused();
+        desk.is_listed(&["in/Web/a.cr3"]);
+        desk.quiet();
+        let rating = desk.rating_of("in/Web/a.cr3");
+        let is_told = desk.library.unsaved().iter().any(|it| it.change == rate(4))
+            && !desk.library.errors().is_empty();
+        println!("{follows}: {rating:?}, {:?}", desk.library.errors());
+        assert!(rating == rate(4).rating || is_told, "{follows}");
+        assert_eq!(desk.library.photos()[0].xmp.rating, rating, "{follows}");
+        assert!(!folder.exists(), "{follows}");
+    }
 }
 
 /// A folder that was just made gets its name while a rating of a photo that was put

@@ -155,6 +155,9 @@ impl Library {
         let primary = &self.photos[index].primary;
         if *change != Change::default() {
             self.ratings.change(primary, change);
+            let photo = &self.photos[index];
+            let file = (photo.size, photo.modified);
+            self.ratings.note_waiting(primary, file);
         }
         // It may be waiting for the XMP in the photo.
         let is_held = self.ratings.get(primary).is_some_and(Track::is_held);
@@ -169,6 +172,7 @@ impl Library {
         self.apply_sidecar_news();
         self.update_history();
         self.ratings.load_more();
+        self.note_held();
     }
 }
 

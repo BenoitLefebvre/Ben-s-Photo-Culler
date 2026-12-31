@@ -182,6 +182,10 @@ impl Library {
                 self.ratings.retry(&primary, number);
                 false
             }
+            Finished::Held(event) => {
+                self.apply_held(event);
+                true
+            }
         }
     }
 
@@ -466,6 +470,7 @@ impl Library {
             self.fill(id);
         }
         if changes.returned {
+            self.look_for_held();
             self.ratings.reload_failed();
             self.retry_failed(false);
         }

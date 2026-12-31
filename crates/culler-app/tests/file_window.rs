@@ -666,7 +666,8 @@ fn a_click_right_when_the_question_appears_trashes_nothing() {
     window.harness.hover_at(at);
     window.harness.key_press_modifiers(CMD, Key::Backspace);
     let start = Instant::now();
-    while !has(&window, "“b.jpg” from") {
+    // Until the plan is there, a click does nothing anyway.
+    while !has(&window, "“b.jpg” from") || has(&window, "Looking at the files…") {
         assert!(start.elapsed() < LIMIT);
         window.harness.step();
     }

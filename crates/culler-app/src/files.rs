@@ -29,7 +29,7 @@ pub(crate) use crate::moved::{Lot, Mover};
 pub use repair::{Leftover, Repaired, forget_leftover, leftover, repair_leftover};
 pub use worker::FileWorker;
 
-pub(crate) use disk::{Moment, remove};
+pub(crate) use disk::{Moment, is_same_time, remove, stamp};
 pub(crate) use run::follow_steps;
 
 /// Why no folder can be made in `folder`, as a sentence. Reads the disk.
@@ -112,7 +112,8 @@ pub struct Prepared {
 pub enum FileEvent {
     Prepared(Prepared),
     /// The work begins. Freeze the photos with these main files, all at once,
-    /// and answer with `FileWorker::settled` as soon as they are settled.
+    /// and answer with `FileWorker::settled` as soon as they are settled. If they are
+    /// only copied, they can be saved again right after that.
     Freeze(Vec<PathBuf>),
     /// The next lot begins. Answer as before, also to give a scan that waits its
     /// turn.

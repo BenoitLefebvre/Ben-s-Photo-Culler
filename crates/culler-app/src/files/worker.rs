@@ -453,6 +453,9 @@ impl Thread {
             let again = again(plan, &photos, &last.order, last.on_clash);
             runner.photos = photos;
             runner.mover = Some(settled.mover);
+            if plan.work == Work::Copy {
+                runner.order = Some((last.order.clone(), last.on_clash));
+            }
             if let Order::TrashRejects = last.order {
                 runner.rejected = Some(settled.rejected);
                 runner.spared = Arc::clone(&self.spared);

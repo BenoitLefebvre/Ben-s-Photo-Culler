@@ -19,6 +19,7 @@
 //!   and keep the images compressed in memory, where they look first.
 //! - One thread per open folder scans and watches it. It keeps the last listing
 //!   and reports differences.
+//! - Another writes the note about ratings that wait for file work, see `held`.
 //! - The sidecar store has two threads. Another passes its events on, and one
 //!   more counts down to retries.
 //! - Another moves, copies, renames and trashes files, see `files`. That thread
@@ -52,6 +53,7 @@ mod clocks;
 mod files;
 mod folders;
 mod framing;
+mod held;
 mod marks;
 mod memory;
 mod moved;
@@ -88,6 +90,7 @@ use files::FileWork;
 pub use files::{FileProgress, PUT_RIGHT_FIRST, STILL_MOVING, UndoHint};
 pub use folders::FolderChange;
 pub use framing::Focus;
+pub(crate) use held::HeldEvent;
 use memory::Memory;
 pub(crate) use moved::Places;
 pub use ratings::UnsavedChange;
@@ -267,6 +270,7 @@ impl Library {
             }
         });
 
+        let files = FileWork::new(worker, note, &tools.outbox);
         Self {
             tools,
             finished,
@@ -293,7 +297,7 @@ impl Library {
             ratings: Ratings::new(store, retries),
             undo: UndoStack::default(),
             clocks: Clocks::default(),
-            files: FileWork::new(worker, note),
+            files,
             learned: HashMap::new(),
             refused: HashSet::new(),
             focused: None,
@@ -344,6 +348,8 @@ impl Library {
         if !self.is_being_repaired() {
             self.start_watch();
         }
+        // Perhaps their drive is back.
+        self.look_for_held();
     }
 
     /// Scans the open folder, for the first time.
@@ -378,6 +384,7 @@ impl Library {
             self.tools.outbox.wake();
         }
         self.ratings.load_more();
+        self.note_held();
         if let Some(text) = self.ratings.take_differences() {
             self.errors.push(text);
             has_changed = true;
@@ -554,6 +561,7 @@ impl Library {
         self.ratings.reload_failed();
         self.ratings.load_more();
         self.retry_failed(true);
+        self.look_for_held();
     }
 
     /// On how many photos the last changes are not on disk yet, including those
@@ -566,6 +574,11 @@ impl Library {
     pub(crate) fn is_saving(&self, primary: &Path) -> bool {
         let track = self.ratings.get(primary);
         track.is_some_and(|track| track.is_pending())
+    }
+
+    /// The same for any photo in `folder` or below it.
+    pub(crate) fn is_saving_in(&self, folder: &Path) -> bool {
+        self.ratings.is_pending_in(folder)
     }
 
     /// How many images are kept compressed, and their bytes. For tests and
@@ -603,6 +616,8 @@ impl Library {
     fn save_all(&mut self) -> bool {
         self.is_closed = true;
         self.close_files();
+        // It may wait for another app, which is not heard of any more.
+        self.settle_repair();
         self.watch = None;
         self.tools.queue.close();
         let count = u32::try_from(self.ratings.pending()).unwrap_or(u32::MAX);
@@ -622,6 +637,7 @@ impl Library {
                 all_saved &= self.apply_last(finished);
             }
             self.ratings.load_more();
+            self.note_held();
             let is_saving = self.ratings.pending() > 0;
             if !is_saving && !is_working && !self.ratings.is_comparing() {
                 break;
@@ -639,7 +655,8 @@ impl Library {
         }
         self.leave_files();
         all_saved &= self.ratings.pending() == 0;
-        if let Some(text) = self.ratings.take_differences() {
+        self.close_held();
+        if let Some(text) = self.ratings.take_differences_so_far() {
             self.errors.push(text.clone());
             self.told_at_end.push(text);
         }

@@ -370,6 +370,8 @@ impl CullerApp {
         };
         let label = plural(files.len(), "photo");
         if (self.drag.system.start)(frame, &files, &label, Box::new(done)) {
+            // At once: a repair can begin in this very frame.
+            self.keep_in_place(Some(Arc::clone(&files)));
             held.stage = Stage::Out {
                 files,
                 result,
