@@ -224,7 +224,7 @@ mod tests {
         let canon = working_bytes(&info(8480, 5650, 8192, 5464), 2);
         assert!(modest.check(canon).is_ok());
         let fujifilm = working_bytes(&info(11808, 8754, 11648, 8736), 2);
-        assert!(matches!(modest.check(fujifilm), Err(Stop::Large)));
+        assert!(matches!(modest.check(fujifilm), Err(Stop::Large(_))));
         let largest = info(65535, 65535, 65535, 65535);
         let result = Budget {
             allow_large: true,

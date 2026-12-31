@@ -183,6 +183,8 @@ pub(crate) struct Job {
     pub recipe: Arc<Recipe>,
     /// Of the whole photo, if known.
     pub dimensions: Option<(u32, u32)>,
+    /// How many bytes decoding takes, if the decoder has said so. Else 0.
+    pub needs: u64,
 }
 
 /// Why a job gave no result.

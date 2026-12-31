@@ -398,6 +398,7 @@ fn room_for_developing_is_not_made_on_screen() {
                 source: Arc::new(source),
                 recipe: Arc::default(),
                 dimensions: None,
+                needs: 0,
             };
             library.tools.queue.put(job, true);
             let (job, place) = library.tools.next().unwrap();
@@ -448,6 +449,7 @@ fn an_image_that_has_arrived_is_no_longer_on_its_way() {
             }),
             recipe: Arc::default(),
             dimensions: None,
+            needs: 0,
         },
         result: Ok(Made::Pixels {
             image,
@@ -561,6 +563,7 @@ fn results_from_where_a_photo_was_do_not_count() {
                 source: Arc::clone(&state.source),
                 recipe: Arc::clone(&state.recipe),
                 dimensions: None,
+                needs: 0,
             },
             result: Ok(Made::Unseen),
             decoded: true,

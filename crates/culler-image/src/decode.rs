@@ -34,7 +34,7 @@ pub(crate) fn check_size(width: u32, height: u32) -> Result<(), ImageError> {
 
 /// Above this many bytes, an image counts as large, and only two of those are
 /// decoded at once.
-pub(crate) const LARGE: u64 = 300_000_000;
+pub const LARGE: u64 = 300_000_000;
 /// Above this many bytes, an image is not decoded at all.
 pub(crate) const TOO_LARGE: u64 = 3_000_000_000;
 
@@ -42,8 +42,9 @@ pub(crate) const TOO_LARGE: u64 = 3_000_000_000;
 #[derive(Debug)]
 pub(crate) enum Stop {
     Failed(ImageError),
-    /// It needs the permission that large images need.
-    Large,
+    /// It would take about so many bytes, which is more than allowed. Beyond
+    /// `LARGE`, it needs the permission that large images need.
+    Large(u64),
 }
 
 impl From<ImageError> for Stop {
@@ -79,7 +80,8 @@ impl Budget {
         if self.allow_large {
             ImageError::Unsupported("the image needs too much memory to decode".into()).into()
         } else {
-            Stop::Large
+            // More than that, but not how much.
+            Stop::Large(LARGE + 1)
         }
     }
 
@@ -91,7 +93,7 @@ impl Budget {
             return Err(ImageError::Unsupported(text).into());
         }
         if bytes > self.limit() {
-            return Err(Stop::Large);
+            return Err(Stop::Large(bytes));
         }
         Ok(())
     }
@@ -235,6 +237,14 @@ pub(crate) fn image(path: &Path, want: Want, budget: &Budget) -> Result<Decoded,
         as_shot_tint: None,
         from_preview,
     })
+}
+
+/// The most bytes that decoding takes for an ordinary photo of this size, with 8
+/// bits for each color, that is neither a JPEG nor a RAW file. `min_edge` is that
+/// of `Want::Preview`.
+pub fn usual_bytes(size: (u32, u32), min_edge: Option<u32>) -> u64 {
+    // HEIC with transparency takes the most: see `HeifFile::decode`.
+    area(size) * 7 + result_bytes(size, reduction(size, min_edge)) * 2
 }
 
 /// Bytes of the result, `by` times smaller than the image.
@@ -695,7 +705,7 @@ fn decode_first(
         let Some(bytes) = bytes else { continue };
         match jpeg(&bytes, min_edge, is_adobe_rgb, budget) {
             Ok((pixels, _)) => return Ok(Some(pixels)),
-            Err(Stop::Large) => return Err(Stop::Large),
+            Err(Stop::Large(bytes)) => return Err(Stop::Large(bytes)),
             Err(Stop::Failed(_)) => {}
         }
     }
@@ -738,11 +748,14 @@ fn raw(mut raw: RawFile, min_edge: Option<u32>, budget: &Budget) -> Result<Decod
     // second counts as more, so that beyond the largest sensors, with 151
     // megapixels, photos are refused: they would leave no room for the app.
     let bytes_per_pixel = if is_half { 7 } else { 19 };
-    let developed = match budget.check(area((info.width, info.height)) * bytes_per_pixel) {
+    let bytes = area((info.width, info.height)) * bytes_per_pixel;
+    let developed = match budget.check(bytes) {
         // Half-size decoding is slow and uses every core, whatever its size.
-        Ok(()) if !budget.allow_large => return Err(Stop::Large),
+        Ok(()) | Err(Stop::Large(_)) if !budget.allow_large => {
+            return Err(Stop::Large(bytes.max(LARGE + 1)));
+        }
         Ok(()) => raw.decode_p3(is_half, |size| frame_in(size, &info, is_half)),
-        Err(Stop::Large) => return Err(Stop::Large),
+        Err(Stop::Large(bytes)) => return Err(Stop::Large(bytes)),
         Err(Stop::Failed(err)) => Err(err),
     };
     match developed {
@@ -873,12 +886,15 @@ mod tests {
         assert!(ask_for(20_000_000, false, 20_000_000).is_ok());
         assert!(matches!(
             ask_for(20_000_000, false, 20_000_001),
-            Err(Stop::Large)
+            Err(Stop::Large(20_000_001))
         ));
         assert!(ask_for(20_000_000, true, 20_000_001).is_ok());
         let ask = |allow_large, bytes| ask_for(u64::MAX, allow_large, bytes);
         assert!(ask(false, 300_000_000).is_ok());
-        assert!(matches!(ask(false, 300_000_001), Err(Stop::Large)));
+        assert!(matches!(
+            ask(false, 300_000_001),
+            Err(Stop::Large(300_000_001))
+        ));
         assert!(ask(true, 3_000_000_000).is_ok());
         for allow_large in [false, true] {
             let result = ask(allow_large, 3_000_000_001);

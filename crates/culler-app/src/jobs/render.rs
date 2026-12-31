@@ -11,7 +11,9 @@ use culler_develop::{
     Geometry, Params, WhitePoint, apply_geometry, develop_preview, develop_raw, into_geometry,
     match_tones, output_size, sensor_edge, sensor_part, uses_lens_profile, white_balance,
 };
-use culler_image::{Decoded, DecoderPool, Frame, ImageError, Metadata, PixelBuf, Sensor, Want};
+use culler_image::{
+    Decoded, DecoderPool, Frame, ImageError, Metadata, Modest, PixelBuf, Sensor, Want,
+};
 use culler_xmp::XmpData;
 
 use super::{
@@ -26,12 +28,7 @@ use crate::library::memory::Memory;
 pub(crate) trait Decoder: Send + Sync {
     fn metadata(&self, path: &Path) -> Result<Metadata, ImageError>;
     fn image(&self, path: &Path, want: Want) -> Result<Decoded, ImageError>;
-    fn modest_image(
-        &self,
-        path: &Path,
-        want: Want,
-        most: u64,
-    ) -> Result<Option<Decoded>, ImageError>;
+    fn modest_image(&self, path: &Path, want: Want, most: u64) -> Result<Modest, ImageError>;
     fn sensor_colors(&self, path: &Path) -> Result<Sensor, ImageError>;
     fn sensor_for(
         &self,
@@ -51,12 +48,7 @@ impl Decoder for DecoderPool {
         self.image(path, want)
     }
 
-    fn modest_image(
-        &self,
-        path: &Path,
-        want: Want,
-        most: u64,
-    ) -> Result<Option<Decoded>, ImageError> {
+    fn modest_image(&self, path: &Path, want: Want, most: u64) -> Result<Modest, ImageError> {
         self.modest_image(path, want, most)
     }
 
@@ -91,7 +83,7 @@ pub(crate) struct Tools {
 
 /// Does jobs until the queue is closed.
 pub(crate) fn work(tools: &Tools) {
-    while let Some((job, place)) = tools.next() {
+    while let Some((mut job, place)) = tools.next() {
         let finished = match job.task {
             Task::Metadata => {
                 let result = guarded(|| tools.metadata(&job.source));
@@ -100,8 +92,11 @@ pub(crate) fn work(tools: &Tools) {
             }
             Task::Image(size, look) => {
                 let mut decoded = false;
-                let image = guarded(|| tools.make(&job, size, look, place, &mut decoded));
+                let mut needs = job.needs;
+                let image =
+                    guarded(|| tools.make(&job, size, look, place, &mut decoded, &mut needs));
                 let Some(image) = image.transpose() else {
+                    job.needs = needs;
                     tools.queue.put_back(job, place);
                     tools.fit_images();
                     continue;
@@ -208,7 +203,7 @@ impl Tools {
         Ok((Arc::new(metadata), embedded))
     }
 
-    /// `None` if this takes more memory than its `place` allows, or if it gives
+    /// `None` if this takes more memory than planned, which `needs` then says, or if it gives
     /// way to the photo being viewed.
     fn make(
         &self,
@@ -217,6 +212,7 @@ impl Tools {
         look: Look,
         place: Place,
         used_decoder: &mut bool,
+        needs: &mut u64,
     ) -> Result<Option<Made>, Problem> {
         let source = &job.source;
         let key_of = |look| cache::key(source, &job.recipe, size, look);
@@ -248,8 +244,12 @@ impl Tools {
             return self.develop(job, size, used_decoder);
         }
         let decoded = self.decode(job, size, place);
-        let Some(mut decoded) = decoded.map_err(|error| problem(source, &error))? else {
-            return Ok(None);
+        let mut decoded = match decoded.map_err(|error| problem(source, &error))? {
+            Modest::Image(decoded) => decoded,
+            Modest::Needs(bytes) => {
+                *needs = bytes;
+                return Ok(None);
+            }
         };
         *used_decoder = true;
         let origin = match kind_of(&source.path) {
@@ -377,7 +377,8 @@ impl Tools {
         }
         let want = Want::Preview { min_edge: EDGE };
         // Without it, the photo is still good for judging sharpness.
-        if let Ok(Some(preview)) = self.decoder.modest_image(&source.path, want, EDGE_BYTES)
+        if let Ok(Modest::Image(preview)) =
+            self.decoder.modest_image(&source.path, want, EDGE_BYTES)
             && preview.from_preview
         {
             match_tones(&mut decoded.pixels, &preview.pixels);
@@ -385,15 +386,15 @@ impl Tools {
     }
 
     /// Decodes the photo large enough for an image of this `size`.
-    fn decode(&self, job: &Job, size: Size, place: Place) -> Result<Option<Decoded>, ImageError> {
+    fn decode(&self, job: &Job, size: Size, place: Place) -> Result<Modest, ImageError> {
         let path = &job.source.path;
         let decode = |want| match place {
             // If it takes more than was planned for, it is put back.
             Place::Now | Place::Ahead => {
-                let most = estimate::bytes(job, false) as u64;
+                let most = estimate::bytes(job) as u64;
                 self.decoder.modest_image(path, want, most)
             }
-            _ => self.decoder.image(path, want).map(Some),
+            _ => self.decoder.image(path, want).map(Modest::Image),
         };
         let Some(edge) = size.max_edge() else {
             return decode(Want::Full);
@@ -402,15 +403,16 @@ impl Tools {
         // which is guessed if it is not known yet.
         let dimensions = job.dimensions.unwrap_or((3, 2));
         let asked = source_edge(dimensions, &job.recipe, edge);
-        let Some(decoded) = decode(Want::Preview { min_edge: asked })? else {
-            return Ok(None);
+        let decoded = match decode(Want::Preview { min_edge: asked })? {
+            Modest::Image(decoded) => decoded,
+            needs @ Modest::Needs(_) => return Ok(needs),
         };
         let needed = source_edge(decoded.full_size, &job.recipe, edge);
         let has = decoded.pixels.width.max(decoded.pixels.height);
         if has < needed && asked < needed {
             return decode(Want::Preview { min_edge: needed });
         }
-        Ok(Some(decoded))
+        Ok(Modest::Image(decoded))
     }
 }
 
@@ -618,17 +620,12 @@ mod tests {
             })
         }
 
-        fn modest_image(
-            &self,
-            path: &Path,
-            want: Want,
-            most: u64,
-        ) -> Result<Option<Decoded>, ImageError> {
+        fn modest_image(&self, path: &Path, want: Want, most: u64) -> Result<Modest, ImageError> {
             if most < self.takes {
                 self.refused.fetch_add(1, Ordering::Relaxed);
-                return Ok(None);
+                return Ok(Modest::Needs(self.takes));
             }
-            self.image(path, want).map(Some)
+            self.image(path, want).map(Modest::Image)
         }
 
         fn sensor_colors(&self, _: &Path) -> Result<Sensor, ImageError> {
@@ -703,6 +700,7 @@ mod tests {
                 }),
                 recipe: Arc::new(Recipe::new(None, Some(develop.clone()))),
                 dimensions: Some(SIZE),
+                needs: 0,
             }
         }
 
@@ -1031,8 +1029,7 @@ mod tests {
             ..StandIn::default()
         });
         let job = bench.job(1, Size::Grid, Look::Original, &bright());
-        assert!((estimate::bytes(&job, false) as u64) < 200_000_000);
-        assert!(estimate::bytes(&job, true) as u64 > 200_000_000);
+        assert!((estimate::bytes(&job) as u64) < 200_000_000);
         bench.tools.queue.put(job, true);
         assert!(matches!(bench.result(), Ok(Made::Pixels { .. })));
         assert_eq!(bench.decoder.refused.load(Ordering::Relaxed), 1);

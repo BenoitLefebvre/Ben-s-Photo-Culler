@@ -20,7 +20,8 @@ pub mod raw;
 mod sensor;
 mod tiff;
 
-pub use client::DecoderPool;
+pub use client::{DecoderPool, Modest};
+pub use decode::{LARGE as LARGE_IMAGE, usual_bytes};
 pub use helper::helper_main;
 pub use sensor::{
     MAX_SENSOR_PART, NEARLY_FULL, SENSOR_BLACK, SENSOR_RANGE, Sensor, SensorBuf, clipped_level,

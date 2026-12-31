@@ -1,4 +1,7 @@
-use culler_image::{Decoded, DecoderPool, Frame, ImageError, PixelBuf, Sensor, Want};
+use culler_image::{
+    Decoded, DecoderPool, Frame, ImageError, LARGE_IMAGE, Modest, PixelBuf, Sensor, Want,
+    usual_bytes,
+};
 use image::{ExtendedColorType, ImageEncoder, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -1687,19 +1690,80 @@ fn a_modest_request_leaves_large_photos_alone() {
     let jpeg = encoded(&red_blue(64, 40), ImageFormat::Jpeg);
     let want = Want::Preview { min_edge: 32 };
     let small = f.write("small.jpg", &jpeg);
-    assert!(
-        f.pool
-            .modest_image(&small, want, u64::MAX)
-            .unwrap()
-            .is_some()
-    );
+    let image = f.pool.modest_image(&small, want, u64::MAX).unwrap();
+    assert!(matches!(image, Modest::Image(_)));
     // The length of the file counts too.
     let large = sparse(&f, "large.jpg", &jpeg, 310_000_000);
-    assert_eq!(f.pool.modest_image(&large, want, u64::MAX).unwrap(), None);
+    let answer = f.pool.modest_image(&large, want, u64::MAX).unwrap();
+    assert_eq!(answer, Modest::Needs(310_000_000));
     assert_eq!(f.pool.image(&large, want).unwrap().full_size, (64, 40));
     // The caller can ask for less.
     let bytes = jpeg.len() as u64;
-    assert_eq!(f.pool.modest_image(&small, want, bytes).unwrap(), None);
+    let answer = f.pool.modest_image(&small, want, bytes).unwrap();
+    let Modest::Needs(needs) = answer else {
+        panic!("expected it to be refused");
+    };
+    assert!(needs > bytes);
+    let image = f.pool.modest_image(&small, want, needs).unwrap();
+    assert!(matches!(image, Modest::Image(_)));
+}
+
+fn heic(image: &RgbImage) -> Vec<u8> {
+    use libheif_rs::{
+        Channel, ColorSpace, CompressionFormat, EncoderQuality, HeifContext, LibHeif, RgbChroma,
+    };
+    let (width, height) = image.dimensions();
+    let mut pixels =
+        libheif_rs::Image::new(width, height, ColorSpace::Rgb(RgbChroma::Rgb)).unwrap();
+    pixels
+        .create_plane(Channel::Interleaved, width, height, 8)
+        .unwrap();
+    let plane = pixels.planes_mut().interleaved.unwrap();
+    let rows = image.as_raw().chunks(width as usize * 3);
+    for (row, from) in plane.data.chunks_mut(plane.stride).zip(rows) {
+        row[..from.len()].copy_from_slice(from);
+    }
+    let mut context = HeifContext::new().unwrap();
+    let library = LibHeif::new();
+    let mut encoder = library.encoder_for_format(CompressionFormat::Hevc).unwrap();
+    encoder.set_quality(EncoderQuality::Lossy(50)).unwrap();
+    let mut handle = context.encode_image(&pixels, &mut encoder, None).unwrap();
+    context.set_primary_image(&mut handle).unwrap();
+    context.write_to_bytes().unwrap()
+}
+
+#[test]
+fn ordinary_photos_take_no_more_than_usual() {
+    let f = Fixture::new();
+    let size = (6000, 4000);
+    let image = red_blue(size.0, size.1);
+    let deep = image::DynamicImage::ImageRgb8(image.clone()).into_rgb16();
+    let mut tiff_16 = Cursor::new(Vec::new());
+    deep.write_to(&mut tiff_16, ImageFormat::Tiff).unwrap();
+    let edge = 512;
+    let want = Want::Preview { min_edge: edge };
+    let usual = usual_bytes(size, Some(edge));
+    let ask = |name: &str, bytes: Vec<u8>, most| {
+        let path = f.write(name, bytes);
+        f.pool.modest_image(&path, want, most).unwrap()
+    };
+    for (name, bytes) in [
+        ("a.heic", heic(&image)),
+        ("a.tif", encoded(&image, ImageFormat::Tiff)),
+        ("a.png", encoded(&image, ImageFormat::Png)),
+        ("a.bmp", encoded(&image, ImageFormat::Bmp)),
+        ("a.webp", encoded(&image, ImageFormat::WebP)),
+    ] {
+        let answer = ask(name, bytes, usual);
+        assert!(matches!(answer, Modest::Image(_)), "{name}");
+    }
+    // One with more bits says what it needs, and that is enough.
+    let bytes = tiff_16.into_inner();
+    let Modest::Needs(needs) = ask("deep.tif", bytes.clone(), usual) else {
+        panic!("expected it to be refused");
+    };
+    assert!((usual..LARGE_IMAGE).contains(&needs), "{needs}");
+    assert!(matches!(ask("deep.tif", bytes, needs), Modest::Image(_)));
 }
 
 /// A DNG file with a mosaic, whose colors and levels are all known. It names a

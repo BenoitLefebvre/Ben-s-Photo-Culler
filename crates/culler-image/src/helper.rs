@@ -140,7 +140,7 @@ fn answer(request: &Request) -> Reply {
             match decode::image(path, *want, &budget) {
                 Ok(image) => Reply::Image(image),
                 Err(Stop::Failed(err)) => Reply::Failed(err),
-                Err(Stop::Large) => Reply::Large,
+                Err(Stop::Large(bytes)) => Reply::Large(bytes),
             }
         }
         Request::Metadata(path) => {
@@ -158,7 +158,7 @@ fn answer(request: &Request) -> Reply {
             match sensor::sensor(path, *extent, &budget) {
                 Ok(sensor) => Reply::Sensor(Box::new(sensor)),
                 Err(Stop::Failed(err)) => Reply::Failed(err),
-                Err(Stop::Large) => Reply::Large,
+                Err(Stop::Large(bytes)) => Reply::Large(bytes),
             }
         }
         Request::Ping => Reply::Pong,

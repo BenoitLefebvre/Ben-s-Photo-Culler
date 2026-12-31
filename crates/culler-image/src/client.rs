@@ -34,6 +34,15 @@ pub struct DecoderPool {
     large_permits: Shared<usize>,
 }
 
+/// What [`DecoderPool::modest_image`] gives.
+#[derive(Debug, PartialEq)]
+pub enum Modest {
+    Image(Decoded),
+    /// Decoding takes about so many bytes. Beyond `LARGE_IMAGE`, only `image` does
+    /// it.
+    Needs(u64),
+}
+
 impl DecoderPool {
     /// `helper` is the `culler-decoder` program.
     pub fn new(helper: PathBuf, workers: usize) -> Self {
@@ -62,35 +71,31 @@ impl DecoderPool {
     /// Decodes a photo. Blocks, so call it from worker threads.
     pub fn image(&self, path: &Path, want: Want) -> Result<Decoded, ImageError> {
         if want != Want::Full
-            && let Some(image) = self.modest_image(path, want, u64::MAX)?
+            && let Modest::Image(image) = self.modest_image(path, want, u64::MAX)?
         {
             return Ok(image);
         }
         // No worker is held while waiting here, so others can go on.
         let _permit = self.large_permit();
-        let image = self.try_image(path, want, true, u64::MAX)?;
-        image.ok_or_else(wrong_reply)
+        match self.try_image(path, want, true, u64::MAX)? {
+            Modest::Image(image) => Ok(image),
+            Modest::Needs(_) => Err(wrong_reply()),
+        }
     }
 
-    /// Like `image`, but gives `None` instead of decoding if that would take more
-    /// than `most` bytes, or so much that it could have to wait for others.
-    pub fn modest_image(
-        &self,
-        path: &Path,
-        want: Want,
-        most: u64,
-    ) -> Result<Option<Decoded>, ImageError> {
+    /// Like `image`, but does not decode if that would take more than `most` bytes,
+    /// or so much that it could have to wait for others.
+    pub fn modest_image(&self, path: &Path, want: Want, most: u64) -> Result<Modest, ImageError> {
         self.try_image(path, want, false, most)
     }
 
-    /// `None` if it needs the permission for large images.
     fn try_image(
         &self,
         path: &Path,
         want: Want,
         allow_large: bool,
         modest: u64,
-    ) -> Result<Option<Decoded>, ImageError> {
+    ) -> Result<Modest, ImageError> {
         let request = Request::Image {
             path: path.into(),
             want,
@@ -98,8 +103,8 @@ impl DecoderPool {
             modest,
         };
         match self.ask(&request)? {
-            Reply::Image(image) => Ok(Some(image)),
-            Reply::Large => Ok(None),
+            Reply::Image(image) => Ok(Modest::Image(image)),
+            Reply::Large(bytes) => Ok(Modest::Needs(bytes)),
             Reply::Failed(err) => Err(err),
             _ => Err(wrong_reply()),
         }
@@ -185,7 +190,7 @@ impl DecoderPool {
         };
         match self.ask(&request)? {
             Reply::Sensor(sensor) => Ok(Some(*sensor)),
-            Reply::Large => Ok(None),
+            Reply::Large(_) => Ok(None),
             Reply::Failed(err) => Err(err),
             _ => Err(wrong_reply()),
         }

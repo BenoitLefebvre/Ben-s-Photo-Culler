@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use culler_core::PhotoId;
+use culler_image::LARGE_IMAGE;
 
 use super::{Job, Look, Size, Source, TASKS, Task, estimate};
 
@@ -92,8 +93,6 @@ struct Taken {
 struct Waiting {
     job: Job,
     wanted: bool,
-    /// It is known to take much memory.
-    large: bool,
     /// What it takes, by estimate.
     bytes: usize,
 }
@@ -149,7 +148,7 @@ impl Waiting {
             },
             Task::Image(Size::Full, _) if is_ahead => Place::LargeAhead,
             Task::Image(Size::Full, _) => Place::LargeNow,
-            _ => match (self.large, is_ahead) {
+            _ => match (self.job.needs > LARGE_IMAGE, is_ahead) {
                 (true, true) => Place::LargeAhead,
                 (true, false) => Place::LargeNow,
                 (false, true) => Place::Ahead,
@@ -238,7 +237,7 @@ impl State {
     }
 
     fn insert(&mut self, mut new: Waiting) {
-        new.bytes = estimate::bytes(&new.job, new.large);
+        new.bytes = estimate::bytes(&new.job);
         let Waiting { job, wanted, .. } = &new;
         let wanted = *wanted;
         let (rank, position) = match self.ranks.get(&job.photo) {
@@ -276,7 +275,7 @@ impl Queue {
     /// Adds a job, unless it is waiting or being done already. `wanted` says
     /// whether somebody waits for the result; if not, it may come without the
     /// pixels. A job for another revision of the photo is replaced.
-    pub fn put(&self, job: Job, wanted: bool) {
+    pub fn put(&self, mut job: Job, wanted: bool) {
         let mut state = self.lock();
         let key = (job.photo, job.task);
         if let Some(is_wanted) = state.started.get_mut(&(key, job.revision)) {
@@ -293,10 +292,11 @@ impl Queue {
             return;
         }
         let old = state.remove(&key);
+        let same = old.as_ref().filter(|old| old.job.revision == job.revision);
+        job.needs = same.map_or(job.needs, |old| old.job.needs);
         state.insert(Waiting {
             job,
             wanted: wanted || old.as_ref().is_some_and(|old| old.wanted),
-            large: old.is_some_and(|old| old.large),
             bytes: 0,
         });
         drop(state);
@@ -429,7 +429,7 @@ impl Queue {
     }
 
     /// Returns a job that was not finished: one given as `Place::Now` or
-    /// `Place::Ahead` that turned out to take much memory, or one that develops
+    /// `Place::Ahead` that turned out to take more memory, or one that develops
     /// a RAW and `is_in_the_way`. It is given again when its turn comes and there
     /// is room, unless the user has gone on to other photos. The photo being
     /// viewed always goes before it, so it cannot come back without need.
@@ -449,7 +449,6 @@ impl Queue {
             state.insert(Waiting {
                 job,
                 wanted,
-                large: true,
                 bytes: 0,
             });
         }
@@ -607,6 +606,15 @@ mod tests {
             }),
             recipe: Arc::default(),
             dimensions: None,
+            needs: 0,
+        }
+    }
+
+    /// The job once the decoder has said that it takes much.
+    fn refused(job: Job) -> Job {
+        Job {
+            needs: LARGE_IMAGE + 1,
+            ..job
         }
     }
 
@@ -768,7 +776,7 @@ mod tests {
         for _ in 1..4 {
             let (large, place) = queue.next().unwrap();
             assert_eq!(place, Place::Ahead);
-            queue.put_back(large, Place::Ahead);
+            queue.put_back(refused(large), Place::Ahead);
         }
         assert_eq!(queue.next().unwrap().0.photo, PhotoId(4), "the small one");
         let (first, place) = queue.next().unwrap();
@@ -812,7 +820,7 @@ mod tests {
             queue.prioritize(Some(PhotoId(photo)), &[], &[]);
             queue.put(job(photo, LARGE), true);
             let (large, place) = queue.next().unwrap();
-            queue.put_back(large, place);
+            queue.put_back(refused(large), place);
         }
         let (last, place) = queue.next().unwrap();
         assert_eq!((last.photo, place), (PhotoId(3), Place::LargeNow));
@@ -823,8 +831,8 @@ mod tests {
         queue.put(job(4, LARGE), true);
         let (other, other_place) = queue.next().unwrap();
         queue.prioritize(Some(PhotoId(5)), &[], &[]);
-        queue.put_back(other, other_place);
-        queue.put_back(grid, place);
+        queue.put_back(refused(other), other_place);
+        queue.put_back(refused(grid), place);
         // Every photo gets a thumbnail in the end.
         assert_eq!(order(&queue), [(3, GRID)]);
     }
@@ -835,7 +843,7 @@ mod tests {
         queue.put(job(1, GRID), false);
         let (large, _) = queue.next().unwrap();
         queue.put(job(1, GRID), true);
-        queue.put_back(large, Place::Ahead);
+        queue.put_back(refused(large), Place::Ahead);
         let (large, place) = queue.next().unwrap();
         assert!(queue.is_wanted(&large));
         end(&queue, place);
@@ -849,14 +857,14 @@ mod tests {
             },
             false,
         );
-        queue.put_back(old, Place::Ahead);
+        queue.put_back(refused(old), Place::Ahead);
         assert_eq!(start(&queue).revision, 2);
         assert_eq!(order(&queue), []);
 
         queue.put(job(3, GRID), false);
         let (old, _) = queue.next().unwrap();
         queue.clear();
-        queue.put_back(old, Place::Ahead);
+        queue.put_back(refused(old), Place::Ahead);
         assert_eq!(order(&queue), []);
         assert_eq!(queue.lock().ahead, 0);
     }
@@ -1054,14 +1062,14 @@ mod tests {
         queue.put(job(1, RAW_LARGE), true);
         let (started, place) = queue.next().unwrap();
         queue.put(job(2, FULL), true);
-        queue.put_back(started, place);
+        queue.put_back(refused(started), place);
         assert_eq!(order(&queue), [(2, FULL), (1, RAW_LARGE)]);
 
         // Left just before it is put back.
         queue.put(job(3, RAW_LARGE), true);
         let (left, place) = queue.next().unwrap();
         queue.prioritize(Some(PhotoId(4)), &[], &[]);
-        queue.put_back(left, place);
+        queue.put_back(refused(left), place);
         assert_eq!(order(&queue), []);
         queue.prioritize(Some(PhotoId(3)), &[], &[]);
         queue.put(job(3, RAW_LARGE), true);
@@ -1224,6 +1232,33 @@ mod tests {
         queue.put(sized(1, FULL, 102), false);
         take_all(&queue);
         assert_eq!(queue.lock().work(), 102_000_000 * 14);
+    }
+
+    #[test]
+    fn a_folder_of_heic_files_is_made_several_at_a_time() {
+        let queue = Queue::new(8);
+        for photo in 0..9 {
+            let mut job = job(photo, GRID);
+            Arc::get_mut(&mut job.source).unwrap().path = "a.heic".into();
+            job.dimensions = Some((6000, 4000));
+            if photo == 0 {
+                // As for one with 10 bits for each color.
+                queue.put(job, false);
+                let (mut job, place) = queue.next().unwrap();
+                job.needs = 220_000_000;
+                queue.put_back(job, place);
+                // Asked for again, that is not forgotten.
+                let again = queue.lock().waiting.values().next().unwrap().job.clone();
+                queue.put(Job { needs: 0, ..again }, true);
+            } else {
+                queue.put(job, false);
+            }
+        }
+        // One worker stays free, except for what somebody waits for.
+        let all = take_all(&queue);
+        assert_eq!(all.len(), 8);
+        assert!(all.iter().all(|(_, place)| place.share() == 0));
+        assert_eq!(all[0].0.needs, 220_000_000);
     }
 
     /// The first is of no use to the one who asks later, so there are two.

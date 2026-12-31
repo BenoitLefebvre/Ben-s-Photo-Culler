@@ -592,6 +592,7 @@ impl Library {
             },
             source: Arc::clone(&state.source),
             recipe: Arc::clone(&state.recipe),
+            needs: 0,
             dimensions: state
                 .metadata
                 .as_ref()

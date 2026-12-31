@@ -1,19 +1,18 @@
 //! How much memory a job takes, in the app and its helper together.
 
 use culler_core::{FileKind, kind_of};
+use culler_image::usual_bytes;
 
 use super::render::source_edge;
 use super::{Job, Look, Size, Task};
 
 /// For photos whose size is not known yet, unless the file is larger.
 const USUAL_SIZE: (u32, u32) = (8200, 5500);
-/// Beyond this, the decoder does not start without being told that it may.
-const MODEST: usize = 300_000_000;
 
-/// The most bytes that `job` takes at one time, for the usual files. `is_large`
-/// if the decoder has said that it takes much. The numbers for RAW files were
-/// measured with 45 and 102 megapixels.
-pub(super) fn bytes(job: &Job, is_large: bool) -> usize {
+/// The most bytes that `job` takes at one time, for the usual files if the decoder
+/// has not said it yet. The numbers for RAW files were measured with 45 and 102
+/// megapixels.
+pub(super) fn bytes(job: &Job) -> usize {
     let (width, height) = dimensions(job);
     let pixels = width as usize * height as usize;
     let kind = kind_of(&job.source.path);
@@ -26,19 +25,28 @@ pub(super) fn bytes(job: &Job, is_large: bool) -> usize {
         }
         // Without a JPEG of this size in the file, all of it is developed.
         Task::Image(Size::Full, _) if kind == Some(FileKind::Raw) => pixels * 14,
-        Task::Image(Size::Full, _) => pixels * 10,
-        Task::Image(..) if is_large => (pixels * 10).max(MODEST),
+        Task::Image(Size::Full, _) if kind == Some(FileKind::Jpeg) => pixels * 10,
+        Task::Image(Size::Full, _) => usual_bytes((width, height), None) as usize,
         Task::Image(size, _) => {
-            let result = if size == Size::Grid { 20 } else { 50 };
-            let whole = match kind {
-                // These are decoded at a smaller size.
-                Some(FileKind::Raw) | None => 0,
-                // All of the file is read.
-                Some(FileKind::Jpeg) => job.source.size as usize,
-                Some(_) => (pixels * 5).min(MODEST),
-            };
+            let result = if size == Size::Grid { 20 } else { 50 } * 1_000_000;
+            if job.needs > 0 {
+                return job.needs as usize + result;
+            }
             // In the helper, and in the app as well once it is sent.
-            whole + result * 1_000_000 + jpeg_pixels(job, size) * 3 * 2
+            result
+                + match kind {
+                    // These are decoded at a smaller size.
+                    Some(FileKind::Raw) | None => jpeg_pixels(job, size) * 3 * 2,
+                    // All of the file is read.
+                    Some(FileKind::Jpeg) => {
+                        job.source.size as usize + jpeg_pixels(job, size) * 3 * 2
+                    }
+                    Some(_) => {
+                        let edge = size.max_edge().unwrap_or(u32::MAX);
+                        let edge = source_edge((width, height), &job.recipe, edge);
+                        usual_bytes((width, height), Some(edge)) as usize
+                    }
+                }
         }
     }
 }
@@ -50,7 +58,9 @@ fn dimensions(job: &Job) -> (u32, u32) {
     job.dimensions.unwrap_or_else(|| {
         let usual = u64::from(width) * u64::from(height);
         let is_raw = kind_of(&job.source.path) == Some(FileKind::Raw);
-        // A RAW file has one byte or more for each pixel.
+        // A RAW file has about one byte or more for each pixel. With lossy
+        // compression it can be half of that, and the photo is larger than this
+        // says until its metadata is read.
         let pixels = if is_raw { job.source.size } else { 0 };
         let scale = (pixels.clamp(usual, MOST) as f64 / usual as f64).sqrt();
         let scaled = |length: u32| (f64::from(length) * scale) as u32;
@@ -95,6 +105,7 @@ mod tests {
             task: Task::Image(Size::Large, Look::Edited),
             revision: 0,
             dimensions: Some((8192, 5464)),
+            needs: 0,
             source: Arc::new(Source {
                 path: "a.cr3".into(),
                 root: Path::new("").into(),
@@ -118,20 +129,20 @@ mod tests {
             bottom: 0.7,
             angle: 0.0,
         };
-        assert!(bytes(&large(None), false) < 150_000_000);
-        assert!(bytes(&large(Some(half)), false) > 8192 * 5464 * 3 * 2);
+        assert!(bytes(&large(None)) < 150_000_000);
+        assert!(bytes(&large(Some(half))) > 8192 * 5464 * 3 * 2);
     }
 
     #[test]
     fn a_large_file_is_a_large_photo_until_its_size_is_known() {
         let mut job = large(None);
         job.task = Task::Image(Size::Full, Look::Edited);
-        let known = bytes(&job, false);
+        let known = bytes(&job);
         job.dimensions = None;
-        let usual = bytes(&job, false);
+        let usual = bytes(&job);
         assert!(usual.abs_diff(known) < known / 50);
         Arc::get_mut(&mut job.source).unwrap().size = 120_000_000;
-        let large = bytes(&job, false);
+        let large = bytes(&job);
         assert!(large.abs_diff(120_000_000 * 14) < large / 50);
     }
 }

@@ -53,8 +53,8 @@ pub(crate) enum Reply {
     Sensor(Box<Sensor>),
     Failed(ImageError),
     Pong,
-    /// The image is large, and the request did not allow that.
-    Large,
+    /// Decoding would take about so many bytes, and the request did not allow that.
+    Large(u64),
 }
 
 fn malformed(what: &str) -> io::Error {
@@ -202,7 +202,10 @@ pub(crate) fn write_reply(to: &mut impl Write, id: u64, reply: &Reply) -> io::Re
             put_error(&mut body, err);
         }
         Reply::Pong => body.push(3),
-        Reply::Large => body.push(4),
+        Reply::Large(bytes) => {
+            body.push(4);
+            body.extend(bytes.to_le_bytes());
+        }
         Reply::Sensor(sensor) => {
             let rgb = &sensor.pixels.rgb;
             if sensor_samples(sensor) != Some(rgb.len()) {
@@ -260,13 +263,14 @@ pub(crate) fn read_reply(from: &mut impl Read) -> io::Result<(u64, Reply)> {
             f.end()?;
             Reply::Failed(err)
         }
-        3 | 4 => {
+        3 => {
             f.end()?;
-            if body[8] == 3 {
-                Reply::Pong
-            } else {
-                Reply::Large
-            }
+            Reply::Pong
+        }
+        4 => {
+            let bytes = f.u64()?;
+            f.end()?;
+            Reply::Large(bytes)
         }
         5 => {
             let mut sensor = f.sensor()?;
@@ -833,8 +837,8 @@ mod tests {
             Ok((7, Reply::Pong))
         ));
         assert!(matches!(
-            read_reply(&mut &sent(&Reply::Large)[..]),
-            Ok((7, Reply::Large))
+            read_reply(&mut &sent(&Reply::Large(9))[..]),
+            Ok((7, Reply::Large(9)))
         ));
     }
 
