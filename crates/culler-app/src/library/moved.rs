@@ -1,6 +1,6 @@
 //! Following photos that the app moves.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,7 +11,42 @@ use crate::cache;
 use crate::jobs::{Look, Size};
 use crate::moved::{Gate, Moved, Mover, lock};
 
+/// The main files of photos before and after one lot of moves, in which they may
+/// have swapped their names. `None` for those that are gone.
+pub(crate) type Places = HashMap<PathBuf, Option<PathBuf>>;
+
 impl Library {
+    /// Where photos have gone since the last call, the first lot first. Also those
+    /// of a folder that is no longer open.
+    pub(crate) fn take_places(&mut self) -> Vec<Places> {
+        std::mem::take(&mut self.places)
+    }
+
+    /// Whether this photo is still to be moved, so that its path is about to be
+    /// wrong, or is already.
+    pub(crate) fn is_to_move(&self, primary: &Path) -> bool {
+        self.frozen.contains_key(primary) || self.is_planned(primary)
+    }
+
+    /// No work on files begins with these main files until this is called without
+    /// them.
+    pub(crate) fn keep_in_place(&mut self, files: Vec<Arc<[PathBuf]>>) {
+        let is_less = files.len() < self.in_use.len();
+        self.in_use = files;
+        if is_less {
+            self.settle_files();
+        }
+    }
+
+    /// Whether photos of this mover are to stay in place for now.
+    pub(super) fn is_in_use(&self, mover: &Mover) -> bool {
+        let mut files = self.in_use.iter().flat_map(|files| files.iter());
+        files.any(|file| {
+            let movers = self.frozen.get(file);
+            movers.is_some_and(|movers| movers.contains(&mover.number()))
+        })
+    }
+
     /// Gets the photos with these main files ready to be moved: from now on,
     /// ratings and labels are shown but not saved, until each was moved or the
     /// mover is dropped. That also holds for photos of a folder that is not open,
@@ -139,6 +174,11 @@ impl Library {
     /// Follows photos to where they are now. They keep their ids, revisions and
     /// images. One that left the open folder is dropped.
     pub(super) fn relocate(&mut self, moved: &[Moved]) {
+        let places = moved.iter().map(|Moved { from, to }| {
+            let to = to.as_ref().map(|to| to.primary.clone());
+            (from.clone(), to)
+        });
+        self.places.push(places.collect());
         // This goes by the old paths.
         self.apply_sidecar_news();
         self.ratings.relocate(moved);

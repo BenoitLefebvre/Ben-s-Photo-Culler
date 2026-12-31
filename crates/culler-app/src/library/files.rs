@@ -627,7 +627,8 @@ impl Library {
     /// Tells the thread as soon as its photos can be moved.
     pub(super) fn settle_files(&mut self) {
         let Some(job) = &self.files.job else { return };
-        let is_settled = |waiting: &Waiting| self.settled(&waiting.mover);
+        let is_settled =
+            |waiting: &Waiting| self.settled(&waiting.mover) && !self.is_in_use(&waiting.mover);
         if !job.waiting.as_ref().is_some_and(is_settled) {
             return;
         }
@@ -646,6 +647,15 @@ impl Library {
         if let (Some(waiting), Some(worker)) = (waiting, &files.worker) {
             worker.settled(now, waiting.mover);
         }
+    }
+
+    /// Whether the work going on has still to move this photo.
+    pub(super) fn is_planned(&self, primary: &Path) -> bool {
+        let Some(job) = self.files.job.as_ref() else {
+            return false;
+        };
+        let id = job.ids.get(primary).filter(|id| job.planned.contains(id));
+        job.work != Work::Copy && id.is_some_and(|id| !job.moved.contains_key(id))
     }
 
     /// Remembers where the photos of the work going on are now.

@@ -19,7 +19,7 @@ use eframe::egui;
 use super::shortcuts::is_typing;
 use super::{CullerApp, Mode, Said};
 use crate::command::Command;
-use crate::library::Library;
+use crate::library::{Library, Places};
 use crate::platform;
 pub use crate::platform::App;
 use crate::quit::Quit;
@@ -88,8 +88,8 @@ enum News {
         app: PathBuf,
         is_gone: bool,
     },
-    /// The user has chosen an app for these files.
-    Chosen(PathBuf, Vec<PathBuf>),
+    /// The user has chosen an app, or none, for the files with this number.
+    Chosen(usize, Option<PathBuf>),
     Problem(String),
     /// The system was asked to open these photos.
     Asked(Flight),
@@ -100,9 +100,9 @@ enum News {
 /// Photos that are being handed over, told apart by a number.
 type Flight = usize;
 
-/// Files on their way to an app.
+/// Files on their way to an app, or to the Finder if there is none.
 struct HandOver {
-    app: PathBuf,
+    app: Option<PathBuf>,
     files: Vec<PathBuf>,
     since: Instant,
 }
@@ -153,9 +153,13 @@ pub(crate) struct OpenIn {
     /// What went wrong, until the user has closed it: it often comes while the
     /// other app is in front.
     pub problems: Vec<String>,
-    /// When the app no longer waits for each of these to quit.
-    flights: HashMap<Flight, Instant>,
-    last_flight: Flight,
+    /// The files for which the user is choosing an app.
+    choosing: HashMap<usize, Vec<PathBuf>>,
+    /// When the app no longer waits for each of these to quit, or to move their
+    /// files.
+    flights: HashMap<Flight, (Instant, Arc<[PathBuf]>)>,
+    /// The last number of a flight or a choice.
+    last_number: usize,
     /// The app quits because the user logs out or shuts the Mac down.
     is_logout: bool,
     /// Apps of which it is not known yet whether they are gone.
@@ -176,8 +180,9 @@ impl OpenIn {
             waiting: Vec::new(),
             question: None,
             problems: Vec::new(),
+            choosing: HashMap::new(),
             flights: HashMap::new(),
-            last_flight: 0,
+            last_number: 0,
             is_logout: false,
             checking: HashSet::new(),
             sender,
@@ -259,14 +264,51 @@ impl OpenIn {
         })
     }
 
-    /// Hands the files over once their ratings are on disk, so that the other app
-    /// reads those too. Returns how long to wait for the next look, and whether
-    /// some went before their ratings. While the app quits, none do.
+    /// Follows photos that were moved, so that nothing goes by an old path: that can
+    /// be the one of another photo by now. Returns what there is to say.
+    fn follow(&mut self, lots: &[Places]) -> Vec<String> {
+        if lots.is_empty() {
+            return Vec::new();
+        }
+        let question = self.question.iter_mut().map(|question| &mut question.files);
+        let waiting = self.waiting.iter_mut().map(|order| &mut order.files);
+        let all = question.chain(waiting).chain(self.choosing.values_mut());
+        let mut problems = Vec::new();
+        for files in all {
+            let count = files.len();
+            for places in lots {
+                files.retain_mut(|file| match places.get(file) {
+                    Some(Some(to)) => {
+                        file.clone_from(to);
+                        true
+                    }
+                    Some(None) => false,
+                    None => true,
+                });
+            }
+            problems.extend(left_out(count - files.len(), files.len()));
+        }
+        self.waiting.retain(|order| !order.files.is_empty());
+        self.question.take_if(|question| question.files.is_empty());
+        problems
+    }
+
+    /// Hands the files over once they are where they are to stay and their ratings
+    /// are on disk, so that the other app reads those too. Returns how long to wait
+    /// for the next look, and whether some went before their ratings. While the app
+    /// quits, none do.
     fn hand_over(&mut self, library: &Library, is_quitting: bool) -> (Option<Duration>, bool) {
         let mut next: Option<Duration> = None;
         let mut is_late = false;
-        for order in std::mem::take(&mut self.waiting) {
-            let is_saving = order.files.iter().any(|file| library.is_saving(file));
+        for mut order in std::mem::take(&mut self.waiting) {
+            if order.files.iter().any(|file| library.is_to_move(file)) {
+                // Their ratings are not saved before that either.
+                order.since = Instant::now();
+                self.waiting.push(order);
+                continue;
+            }
+            let is_saving =
+                order.app.is_some() && order.files.iter().any(|file| library.is_saving(file));
             let left = PATIENCE.checked_sub(order.since.elapsed());
             match left.filter(|_| is_saving) {
                 Some(left) => {
@@ -276,24 +318,37 @@ impl OpenIn {
                 None if is_saving && is_quitting => self.waiting.push(order),
                 None => {
                     is_late |= is_saving;
-                    self.open(order);
+                    self.send(order);
                 }
             }
         }
         (next, is_late)
     }
 
-    fn open(&mut self, order: HandOver) {
-        self.last_flight += 1;
-        let flight = self.last_flight;
-        self.flights.insert(flight, Instant::now() + LIMITS.0);
+    fn new_number(&mut self) -> usize {
+        self.last_number += 1;
+        self.last_number
+    }
+
+    fn send(&mut self, order: HandOver) {
+        let flight = self.new_number();
+        let HandOver { app, files, .. } = order;
+        let until = Instant::now() + LIMITS.0;
+        let in_place = files.as_slice().into();
+        self.flights.insert(flight, (until, in_place));
+        match app {
+            Some(app) => self.open(app, files, flight),
+            None => self.show(files, flight),
+        }
+    }
+
+    fn open(&self, app: PathBuf, files: Vec<PathBuf>, flight: Flight) {
         let (open, is_gone) = (
             Arc::clone(&self.system.open),
             Arc::clone(&self.system.is_gone),
         );
         let tell = self.teller();
         thread::spawn(move || {
-            let HandOver { app, files, .. } = order;
             let Some(files) = remaining(files, &*is_gone, &tell) else {
                 return tell(News::Answered(flight));
             };
@@ -318,7 +373,7 @@ impl OpenIn {
         });
     }
 
-    fn show(&self, files: Vec<PathBuf>) {
+    fn show(&self, files: Vec<PathBuf>, flight: Flight) {
         let (show, is_gone) = (
             Arc::clone(&self.system.show),
             Arc::clone(&self.system.is_gone),
@@ -328,6 +383,7 @@ impl OpenIn {
             if let Some(files) = remaining(files, &*is_gone, &tell) {
                 show(&files);
             }
+            tell(News::Answered(flight));
         });
     }
 
@@ -349,22 +405,26 @@ impl OpenIn {
 fn remaining(files: Vec<PathBuf>, is_gone: &AskFile, tell: impl Fn(News)) -> Option<Vec<PathBuf>> {
     let count = files.len();
     let files: Vec<_> = files.into_iter().filter(|file| !is_gone(file)).collect();
-    let text = match (files.is_empty(), count - files.len()) {
-        (_, 0) => None,
-        (true, 1) => Some("The photo is no longer there.".to_owned()),
-        (true, _) => Some("The photos are no longer there.".to_owned()),
-        (false, 1) => Some("1 photo was left out because it is no longer there.".to_owned()),
-        (false, _) => {
-            let gone = plural(count - files.len(), "photo");
+    if let Some(text) = left_out(count - files.len(), files.len()) {
+        tell(News::Problem(text));
+    }
+    (!files.is_empty()).then_some(files)
+}
+
+/// What to say when so many photos are gone, and so many are not.
+fn left_out(gone: usize, left: usize) -> Option<String> {
+    match (gone, left) {
+        (0, _) => None,
+        (1, 0) => Some("The photo is no longer there.".to_owned()),
+        (_, 0) => Some("The photos are no longer there.".to_owned()),
+        (1, _) => Some("1 photo was left out because it is no longer there.".to_owned()),
+        (_, _) => {
+            let gone = plural(gone, "photo");
             Some(format!(
                 "{gone} were left out because they are no longer there."
             ))
         }
-    };
-    if let Some(text) = text {
-        tell(News::Problem(text));
     }
-    (!files.is_empty()).then_some(files)
 }
 
 /// Reads the disk. A drive that does not answer does not make a file gone.
@@ -448,18 +508,17 @@ impl CullerApp {
         photos.map(|photo| photo.primary.clone()).collect()
     }
 
-    pub(crate) fn show_in_finder(&self) {
-        self.open_in.show(self.files_in_menu());
+    pub(crate) fn show_in_finder(&mut self) {
+        self.send(None, self.files_in_menu());
     }
 
     /// Lets the user choose the app to open the photos of the menu in.
-    pub(crate) fn choose_other_app(&self) {
-        let (files, tell) = (self.files_in_menu(), self.open_in.teller());
-        (self.open_in.system.choose)(Box::new(move |app| {
-            if let Some(app) = app {
-                tell(News::Chosen(app, files));
-            }
-        }));
+    pub(crate) fn choose_other_app(&mut self) {
+        let files = self.files_in_menu();
+        let number = self.open_in.new_number();
+        self.open_in.choosing.insert(number, files);
+        let tell = self.open_in.teller();
+        (self.open_in.system.choose)(Box::new(move |app| tell(News::Chosen(number, app))));
     }
 
     /// Opens the photos of the menu in `app`.
@@ -489,6 +548,19 @@ impl CullerApp {
         recent.retain(|other| *other != app);
         recent.insert(0, app.clone());
         recent.truncate(RECENT);
+        self.send(Some(app), files);
+    }
+
+    /// To an app, or to the Finder if there is none.
+    fn send(&mut self, app: Option<PathBuf>, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        if files.iter().any(|file| self.library.is_to_move(file)) {
+            // That can take long.
+            let text = "This waits until the photos have been moved.";
+            self.say(Said::Text(text.into()));
+        }
         self.open_in.waiting.push(HandOver {
             app,
             files,
@@ -503,6 +575,7 @@ impl CullerApp {
             let was_logout = self.quit.is_open() && self.open_in.is_logout;
             self.open_in.is_logout = is_logout || was_logout;
         }
+        let mut problems = self.open_in.follow(&self.library.take_places());
         while let Ok(news) = self.open_in.news.try_recv() {
             match news {
                 News::Apps(kind, apps) => {
@@ -518,21 +591,27 @@ impl CullerApp {
                         self.settings.recent_apps.retain(|other| *other != app);
                     }
                 }
-                News::Chosen(app, files) => self.open_files_in(app, files),
-                News::Problem(text) => {
-                    self.open_in.add_problem(text);
-                    // Else nobody would ever see it. A logout goes on all the same.
-                    if self.quit.is_open() && !self.open_in.is_logout {
-                        self.quit = Quit::No;
+                News::Chosen(number, app) => {
+                    let files = self.open_in.choosing.remove(&number);
+                    if let (Some(app), Some(files)) = (app, files) {
+                        self.open_files_in(app, files);
                     }
                 }
+                News::Problem(text) => problems.push(text),
                 News::Asked(flight) => {
                     // Unless it has answered already.
-                    if let Some(until) = self.open_in.flights.get_mut(&flight) {
+                    if let Some((until, _)) = self.open_in.flights.get_mut(&flight) {
                         *until = Instant::now() + LIMITS.1;
                     }
                 }
                 News::Answered(flight) => drop(self.open_in.flights.remove(&flight)),
+            }
+        }
+        for text in problems {
+            self.open_in.add_problem(text);
+            // Else nobody would ever see it. A logout goes on all the same.
+            if self.quit.is_open() && !self.open_in.is_logout {
+                self.quit = Quit::No;
             }
         }
         let is_quitting = self.quit != Quit::No;
@@ -543,8 +622,11 @@ impl CullerApp {
         }
         // The window has to say that it can close.
         let now = Instant::now();
-        self.open_in.flights.retain(|_, until| *until > now);
-        let ends = self.open_in.flights.values().map(|until| *until - now);
+        self.open_in.flights.retain(|_, (until, _)| *until > now);
+        let flights = self.open_in.flights.values();
+        let in_place = flights.clone().map(|(_, files)| Arc::clone(files));
+        self.library.keep_in_place(in_place.collect());
+        let ends = flights.map(|(until, _)| *until - now);
         if let Some(next) = ends.chain(next).min() {
             ctx.request_repaint_after(next);
         }
@@ -560,3 +642,6 @@ impl CullerApp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

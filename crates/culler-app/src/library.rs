@@ -82,6 +82,7 @@ use files::FileWork;
 pub use files::{FileProgress, STILL_MOVING, UndoHint};
 pub use framing::Focus;
 use memory::Memory;
+pub(crate) use moved::Places;
 pub use ratings::UnsavedChange;
 use ratings::{DueRetry, Ratings};
 
@@ -158,6 +159,10 @@ pub struct Library {
     /// Frozen photos that a scan has found under another path since, by the path
     /// that their mover knows.
     respelled: HashMap<PathBuf, PathBuf>,
+    /// Where photos have gone since that was last asked for.
+    places: Vec<Places>,
+    /// Main files that other apps are getting now. They stay where they are.
+    in_use: Vec<Arc<[PathBuf]>>,
     last_mover: u64,
     /// The list has to be put in order, see `finish_list`.
     is_unsorted: bool,
@@ -248,6 +253,8 @@ impl Library {
             shared: Shared::default(),
             frozen: HashMap::new(),
             respelled: HashMap::new(),
+            places: Vec::new(),
+            in_use: Vec::new(),
             last_mover: 0,
             is_unsorted: false,
             opened: 0,

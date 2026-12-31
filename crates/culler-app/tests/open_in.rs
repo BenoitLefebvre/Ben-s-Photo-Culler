@@ -1,6 +1,8 @@
 //! The menu of a photo, and handing photos to other apps. No real app is started:
 //! what the system would do is written down here instead.
 
+#[path = "open_in/moving.rs"]
+mod moving;
 mod support;
 #[path = "support/window.rs"]
 mod window;
