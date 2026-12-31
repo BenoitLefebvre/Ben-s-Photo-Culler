@@ -1237,6 +1237,26 @@ fn a_read_only_drive_says_so() {
     );
 }
 
+/// Whoever has named them, and however the path was found out.
+#[test]
+#[ignore = "attaches a disk image"]
+fn photos_with_accents_leave_an_exfat_drive() {
+    let drive = Drive::new("ExFAT", 16);
+    let mac = tempfile::tempdir().unwrap();
+    let forms = ["\u{e9}t\u{e9}", "e\u{301}te\u{301}"];
+    for (n, (made, asked)) in forms.iter().zip(forms.iter().rev()).enumerate() {
+        for (m, asked) in [made, asked].into_iter().enumerate() {
+            let name = |form| format!("{form}{n}{m}.cr3");
+            old_file(&drive.path().join(name(made)), "photo");
+            let from = drive.path().join(name(asked));
+            let to = mac.path().join(name(asked));
+            placed(&from, &to).remove_source().unwrap();
+            assert!(!from.exists());
+            assert_eq!(read(&to), "photo");
+        }
+    }
+}
+
 /// The drive goes away in the middle, once the target and once the source.
 #[test]
 #[ignore = "attaches a disk image"]

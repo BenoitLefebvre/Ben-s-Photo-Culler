@@ -25,8 +25,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use blake3::{Hash, Hasher};
-use culler_core::file_name_key;
 use culler_core::files::{self, Entry};
+use culler_core::{composed_path, decomposed_path, file_name_key};
 use rustix::fs::{Access, CWD, RenameFlags, renameat_with};
 use rustix::io::Errno;
 use tempfile::TempPath;
@@ -500,7 +500,7 @@ impl Placed<'_> {
         let from_failed = |error| Problem::new(error, &[from]);
         (self.hook)(Moment::BeforeRemove, from).map_err(from_failed)?;
         self.can_remove_source()?;
-        fs::remove_file(from).map_err(from_failed)
+        remove(from).map_err(from_failed)
     }
 
     /// Makes every check of `remove_source` and deletes nothing, so that all
@@ -545,6 +545,27 @@ impl Placed<'_> {
         }
         Ok(())
     }
+}
+
+/// Removes the file. On exFAT, macOS finds it for this only by the form of
+/// accents in which it was named, which nobody can tell: the drive lists the
+/// other one. For everything else either form will do.
+fn remove(path: &Path) -> io::Result<()> {
+    let Err(error) = fs::remove_file(path) else {
+        return Ok(());
+    };
+    let (Some(name), ErrorKind::NotFound) = (path.file_name(), error.kind()) else {
+        return Err(error);
+    };
+    let own = fs::symlink_metadata(path)?;
+    for form in [composed_path, decomposed_path] {
+        let other = path.with_file_name(form(Path::new(name)));
+        let is_it = fs::symlink_metadata(&other).is_ok_and(|other| is_same(&own, &other));
+        if is_it && fs::remove_file(&other).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(error)
 }
 
 /// Takes the file `to` for a copy of `from` if both have the same content, after

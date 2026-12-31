@@ -106,6 +106,14 @@ pub fn composed_path(path: &Path) -> PathBuf {
     }
 }
 
+/// The same with every accent in the other form.
+pub fn decomposed_path(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(path) => path.nfd().collect::<String>().into(),
+        None => path.to_owned(),
+    }
+}
+
 /// The key of the name without its last extension.
 fn stem_key(path: &Path) -> String {
     key(&path.file_stem().unwrap_or_default().to_string_lossy())
