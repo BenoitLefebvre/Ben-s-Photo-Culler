@@ -34,9 +34,9 @@ use crate::{PhotoId, kind_of};
 /// 3. For a number: the photo with that frame number, with or without its zeros.
 ///    That is the last number of three or more digits in the name, so `12` finds
 ///    `2026-12-30_IMG_0012` and no other photo of December. If no photo has it,
-///    the last number of any length (`party 12`), then, given at least three
-///    digits, any number in the name (`IMG_0412_20260115`), and given at least
-///    four, the end of a number of seven or more (`P1010412`).
+///    the last number of any length (`party 12`), then any number written with
+///    three or more digits (`IMG_0412_20260115`), and given at least four digits,
+///    the end of a number of seven or more (`P1010412`).
 ///
 /// Words separated by a space are one entry if a name contains them so, or if
 /// they are a camera's name for a photo: `img 0412`. The latter is one entry
@@ -284,7 +284,7 @@ impl NameIndex {
         let value = value(&digits);
         let files = self.frames.get(value);
         let files = files.or_else(|| self.last_numbers.get(value));
-        let any = || self.numbers.get(value).filter(|_| digits.len() >= 3);
+        let any = || self.numbers.get(value);
         if let Some(files) = files.or_else(any) {
             return files.clone();
         }
@@ -570,6 +570,13 @@ mod tests {
             shown(&names, "0412 12"),
             ["IMG_0412_20261230.CR3", "party 12.jpg"]
         );
+    }
+
+    #[test]
+    fn a_short_number_finds_its_frame_before_an_added_date() {
+        let names = ["IMG_0012_20261230.CR3", "IMG_0412_20261230.CR3"];
+        assert_eq!(shown(&names, "12 412"), names);
+        assert_eq!(search(&names, "30 412").1, ["30"]);
     }
 
     #[test]

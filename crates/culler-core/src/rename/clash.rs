@@ -116,7 +116,7 @@ impl<'a> Folder<'a> {
 
         let joined = |other: usize| {
             let other_group = &self.groups[other];
-            (other != index && changes(other) && !are_tied(&group.old, &other_group.old))
+            (other != index && !are_tied(&group.old, &other_group.old))
                 .then(|| other_group.old.files[0].clone())
         };
         let by_stem = names.stem.iter().flat_map(|stem| uses(stem));

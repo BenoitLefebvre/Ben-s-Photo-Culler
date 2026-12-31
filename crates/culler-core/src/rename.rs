@@ -798,6 +798,12 @@ mod tests {
             [in_folder("IMG_1.jpg")]
         );
         assert_eq!(problems("{name}", &one, &["IMG_1.jpg"]), [[]]);
+        // The listing may write accents in another form than the scan did.
+        let accented = [photo(1, &["\u{e9}.jpg"])];
+        let listed = HashMap::from([(PathBuf::from("shoot"), vec!["e\u{301}.jpg".to_owned()])]);
+        let pattern = RenamePattern::parse("\u{c9}").unwrap();
+        let batch = plan_names(&pattern, &accented, &listed, None);
+        assert_eq!(batch.photos[0].problems, []);
         let paired = [photo(1, &["a.CR3", "a.jpg", "a.JPG"])];
         assert_eq!(problems("x", &paired, &[]), [same("a.JPG")]);
     }
