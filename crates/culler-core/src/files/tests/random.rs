@@ -337,6 +337,9 @@ fn check_repair(
         one
     };
     let is_right = |disk: &MadeUpDisk, found: &Repair| {
+        if matches!(found, Repair::Unclear(_)) && has_doubtful_file(disk, &lot[at], work) {
+            return;
+        }
         let targets = unit.steps.iter().all(|step| {
             let source = start.content(&step.from);
             let to = step.to.as_deref().map(|to| disk.key(to));
@@ -388,6 +391,24 @@ fn check_repair(
             break;
         }
     }
+}
+
+/// Whether an empty file of the unit can be taken for a claim, or for the file of
+/// somebody else.
+fn has_doubtful_file(disk: &MadeUpDisk, begun: &Begun, work: Work) -> bool {
+    let is_copy = matches!(work, Work::Copy | Work::CopyThenRemove);
+    let steps = begun.unit.steps.iter().enumerate();
+    steps.filter(|(_, step)| step.size == 0).any(|(i, step)| {
+        let is_empty = |f: &Found| f.size == 0;
+        let to = step.to.as_deref().and_then(|to| disk.find(to));
+        to.filter(is_empty).is_some_and(|to| {
+            if is_copy {
+                begun.placed[i].is_some_and(|number| number != to.file.1)
+            } else {
+                disk.find(&step.from).is_some_and(|from| is_empty(&from))
+            }
+        })
+    })
 }
 
 fn is_claim_only(repair: &Repair) -> bool {

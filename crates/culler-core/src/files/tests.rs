@@ -1123,6 +1123,30 @@ fn a_companion_goes_back_with_the_photo_that_it_left_with() {
 }
 
 #[test]
+fn an_empty_file_goes_back_whatever_its_number() {
+    // The photo was cut short, too.
+    let names = ["A.CR3", "A.xmp"];
+    let plan = renamed(&names, &[("A.CR3", "B")]).unwrap();
+    let (mut done, disk) = done(&names, &plan);
+    let mut listing = entries(&disk);
+    for (number, entry) in (50..).zip(&mut listing) {
+        entry.size = 0;
+        entry.file.1 = number;
+    }
+    for stamp in &mut done[0].stamps {
+        stamp.size = 0;
+    }
+    let undo = plan_undo(Work::Rename, &done, &folders(&done, listing.clone()));
+    assert_eq!(all_steps(&undo), [["B.xmp > A.xmp", "B.CR3 > A.CR3"]]);
+    // An empty photo of another time is not known to be the same.
+    for entry in &mut listing {
+        entry.modified += std::time::Duration::from_secs(9);
+    }
+    let undo = plan_undo(Work::Rename, &done, &folders(&done, listing));
+    assert!(undo.units.is_empty(), "{undo:?}");
+}
+
+#[test]
 fn a_changed_copy_stays() {
     let names = ["A.CR3", "A.xmp", "B.CR3"];
     let plan = transferred(&names, Work::Copy);
@@ -1497,6 +1521,84 @@ fn an_empty_file_that_claims_a_name_is_not_the_photo() {
     for work in [Work::Copy, Work::CopyThenRemove] {
         assert_eq!(repaired(&on_the_way(), work, &disk), Repair::Nothing);
     }
+}
+
+/// A photo with an empty sidecar.
+fn with_empty_sidecar() -> Unit {
+    Unit {
+        steps: vec![
+            step("/p/A.xmp", Some("/p/B.xmp"), 0),
+            step("/p/A.CR3", Some("/p/B.CR3"), 100),
+        ],
+        ..on_the_way()
+    }
+}
+
+#[test]
+fn a_rename_of_an_empty_sidecar_is_repaired_without_its_number() {
+    let unit = with_empty_sidecar();
+    // Each time that it is looked at, it has another number.
+    for number in [1, 8] {
+        let disk = [("B.xmp", 0, number), ("A.CR3", 100, 2)];
+        let back = Repair::Back {
+            claims: vec![],
+            steps: vec![step("/p/B.xmp", Some("/p/A.xmp"), 0)],
+        };
+        assert_eq!(repaired(&unit, Work::Rename, &disk), back);
+    }
+    // One is the sidecar, the other claims a name, or is somebody else's.
+    let disk = [("A.xmp", 0, 1), ("B.xmp", 0, 8), ("A.CR3", 100, 2)];
+    let places = vec!["/p/A.xmp".into(), "/p/B.xmp".into()];
+    let unclear = Repair::Unclear(places);
+    assert_eq!(repaired(&unit, Work::Rename, &disk), unclear);
+    // Also if that is the whole unit.
+    let alone = Unit {
+        steps: unit.steps[..1].to_vec(),
+        ..unit
+    };
+    assert_eq!(repaired(&alone, Work::Rename, &disk[..2]), unclear);
+}
+
+#[test]
+fn an_empty_copy_with_another_number_is_not_removed() {
+    let unit = with_empty_sidecar();
+    let disk = [("A.xmp", 0, 1), ("A.CR3", 100, 2), ("B.xmp", 0, 8)];
+    let judged = |work: Work, placed: [Option<u64>; 2], disk: &[(&str, u64, u64)]| {
+        let disk = on_disk(disk);
+        let placed = placed.to_vec();
+        let begun = Begun {
+            placed,
+            ..begun(&unit)
+        };
+        repair(&[begun], work, |path| disk.get(path).cloned()).remove(0)
+    };
+    let claim = Repair::Back {
+        claims: vec!["/p/B.xmp".into()],
+        steps: vec![],
+    };
+    let places = vec!["/p/A.xmp".into(), "/p/B.xmp".into()];
+    for work in [Work::Copy, Work::CopyThenRemove] {
+        assert_eq!(
+            judged(work, [Some(7), None], &disk),
+            Repair::Unclear(places.clone())
+        );
+        assert_eq!(judged(work, [Some(8), None], &disk), claim);
+        // Without a number it is no copy yet.
+        assert_eq!(judged(work, [None, None], &disk), claim);
+    }
+    // Nothing has to be removed if the copy is complete.
+    let mut disk = disk.to_vec();
+    disk.push(("B.CR3", 100, 9));
+    assert_eq!(
+        judged(Work::Copy, [Some(7), Some(9)], &disk),
+        Repair::Nothing
+    );
+    assert_eq!(
+        judged(Work::CopyThenRemove, [Some(7), Some(9)], &disk),
+        Repair::InBothPlaces {
+            to_compare: unit.steps.clone()
+        }
+    );
 }
 
 #[test]

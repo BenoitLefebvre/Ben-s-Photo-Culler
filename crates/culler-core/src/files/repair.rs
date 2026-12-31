@@ -50,7 +50,8 @@ pub enum Repair {
     /// and name both places.
     InBothPlaces { to_compare: Vec<Step> },
     /// Nothing may be touched. These are the places where files are missing or
-    /// are not what was expected.
+    /// are not what was expected, or where an empty file may be a sidecar, a
+    /// claimed name or a file of somebody else.
     Unclear(Vec<PathBuf>),
 }
 
@@ -485,12 +486,9 @@ impl Judged<'_> {
             return Repair::Unclear(disk.unexpected(self));
         };
         // Photos of the same size that swap names look the same before and after.
-        // A step of an empty file looks half done whether it is the name or the
-        // file that is still to go.
-        let is_certain = fitting.iter().all(|(d, _)| is_whole(*d))
-            || fitting
-                .windows(2)
-                .all(|pair| pair[1].0 - pair[0].0 == 1 && steps[pair[0].0].size == 0);
+        // Of two empty files, nobody can tell which one only claims a name.
+        let is_certain =
+            fitting.len() == 1 || fitting.iter().all(|(d, c)| is_whole(*d) && c == claims);
         if !is_certain {
             return Repair::Unclear(disk.unexpected(self));
         }
@@ -595,6 +593,7 @@ fn repair_copy(begun: &Begun, work: Work, find: impl Fn(&Path) -> Option<Found>)
     let mut to_compare = Vec::new();
     let mut copies = Vec::new();
     let mut claims = Vec::new();
+    let mut doubtful = Vec::new();
     let mut is_next_claimed = true;
     let mut copied = 0;
     for (step, placed) in steps.iter().zip(&begun.placed) {
@@ -607,8 +606,15 @@ fn repair_copy(begun: &Begun, work: Work, find: impl Fn(&Path) -> Option<Found>)
                 .is_none_or(|source| source.file != copy.file)
         });
         let is_empty = copy.as_ref().is_some_and(|c| c.size == 0);
-        // The number of an empty file does not last on exFAT.
-        let is_ours = |c: &Found| c.size == step.size && (c.size == 0 || *placed == Some(c.file.1));
+        let has_number = |c: &Found| *placed == Some(c.file.1);
+        // On FAT and exFAT, an empty file gets another number with its name. So
+        // that proves nothing, but without any number it is no copy yet.
+        let is_doubtful =
+            |c: &Found| step.size == 0 && c.size == 0 && placed.is_some() && !has_number(c);
+        if copy.as_ref().is_some_and(is_doubtful) {
+            doubtful.extend(ends(step));
+        }
+        let is_ours = |c: &Found| c.size == step.size && (has_number(c) || is_doubtful(c));
         let is_copied = copy.as_ref().is_some_and(is_ours);
         // A file that is not the copy may be the only one of someone else.
         let is_known = copy.is_none() || is_copied || is_empty;
@@ -647,6 +653,8 @@ fn repair_copy(begun: &Begun, work: Work, find: impl Fn(&Path) -> Option<Found>)
             Repair::InBothPlaces { to_compare }
         };
     }
+    // Only a complete copy leaves everything where it is.
+    gone.extend(doubtful);
     if !gone.is_empty() {
         return Repair::Unclear(gone);
     }
