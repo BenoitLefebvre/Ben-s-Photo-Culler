@@ -14,10 +14,14 @@ pub struct Folders {
 mod macos;
 
 #[cfg(target_os = "macos")]
+pub use macos::{child_processes, memory_of};
+#[cfg(target_os = "macos")]
 pub use macos::{
     folders, icon, is_left_out, is_package, name_app, pointer, prepare_window, tag_display_p3,
     volumes,
 };
+#[cfg(not(target_os = "macos"))]
+pub use other::{child_processes, memory_of};
 
 #[cfg(not(target_os = "macos"))]
 pub use other::{
@@ -69,6 +73,14 @@ mod other {
     }
 
     pub fn pointer(_: &eframe::Frame) -> Option<Pos2> {
+        None
+    }
+
+    pub fn child_processes() -> Vec<u32> {
+        Vec::new()
+    }
+
+    pub fn memory_of(_: u32) -> Option<u64> {
         None
     }
 }

@@ -3,12 +3,14 @@
 #![deny(unsafe_code)]
 
 pub mod app;
+pub mod bench;
 mod cache;
 pub mod command;
 pub mod icons;
 mod jobs;
 pub mod library;
 mod platform;
+mod presence;
 pub mod quit;
 pub mod settings;
 pub mod sidecars;

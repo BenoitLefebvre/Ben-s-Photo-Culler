@@ -6,7 +6,7 @@ use crate::heif::HeifFile;
 use crate::psd::PsdFile;
 use crate::raw::RawFile;
 use crate::tiff::{self, Contents};
-use crate::{Decoded, Frame, ImageError, LinearBuf, PixelBuf, RawInfo, Want, meta};
+use crate::{ColorMode, Decoded, Frame, ImageError, LinearBuf, PixelBuf, RawInfo, Want, meta};
 use image::codecs::png::PngDecoder;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use std::fs::File;
@@ -98,7 +98,8 @@ pub(crate) enum Kind {
     Heif(HeifFile),
     Psd(PsdFile),
     Raster(ImageFormat),
-    Raw(Box<RawFile>),
+    /// With the directories of the file, if it is built like TIFF.
+    Raw(Box<RawFile>, Contents),
     /// Built like TIFF and surely RAW, but LibRaw does not accept it.
     RejectedRaw(ImageError, Contents),
 }
@@ -135,7 +136,7 @@ pub(crate) fn identify(path: &Path) -> Result<Kind, ImageError> {
             Kind::Heif(HeifFile::open(file)?)
         }
         [b'I', b'I', 42, 0, ..] | [b'M', b'M', 0, 42, ..] => tiff_kind(path, &file),
-        _ => Kind::Raw(Box::new(RawFile::open(path)?)),
+        _ => Kind::Raw(Box::new(RawFile::open(path)?), Contents::default()),
     })
 }
 
@@ -157,7 +158,7 @@ fn tiff_kind(path: &Path, file: &File) -> Kind {
         Ok(raw)
             if is_surely_raw || (!is_named(&["tif", "tiff"]) && !raw.info().make.is_empty()) =>
         {
-            Kind::Raw(Box::new(raw))
+            Kind::Raw(Box::new(raw), contents)
         }
         Err(err) if is_surely_raw => Kind::RejectedRaw(err, contents),
         _ => Kind::Raster(ImageFormat::Tiff),
@@ -170,7 +171,7 @@ pub(crate) fn image(path: &Path, want: Want, budget: &Budget) -> Result<Decoded,
         Want::Full => None,
     };
     let kind = identify(path)?;
-    if let Kind::Raw(raw) = kind {
+    if let Kind::Raw(raw, _) = kind {
         return self::raw(*raw, min_edge, budget);
     }
     let exif = meta::read_exif(path, Some(&kind));
@@ -219,7 +220,7 @@ pub(crate) fn image(path: &Path, want: Want, budget: &Budget) -> Result<Decoded,
                 None => return Err(err.into()),
             }
         }
-        Kind::Raw(_) => unreachable!("handled above"),
+        Kind::Raw(..) => unreachable!("handled above"),
     };
     Ok(Decoded {
         pixels,
@@ -290,6 +291,31 @@ pub(crate) fn raster_decoder(
         embedded.icc.take_if(|icc| icc.len() > embedded::MAX_BLOCK);
     }
     Ok((Box::new(decoder), embedded))
+}
+
+/// How an image that the `image` crate handles stores its colors.
+pub(crate) fn raster_color_mode(format: ImageFormat, file: &File, tiff: &Contents) -> ColorMode {
+    match format {
+        ImageFormat::Gif => ColorMode::Indexed,
+        ImageFormat::Png => {
+            let mut color_type = [2];
+            let _ = file.read_exact_at(&mut color_type, 25);
+            match color_type[0] {
+                0 | 4 => ColorMode::Grayscale,
+                3 => ColorMode::Indexed,
+                _ => ColorMode::Rgb,
+            }
+        }
+        ImageFormat::Tiff => match tiff.photometric {
+            Some(0 | 1) => ColorMode::Grayscale,
+            Some(2 | 6) => ColorMode::Rgb,
+            Some(3) => ColorMode::Indexed,
+            Some(5) => ColorMode::Cmyk,
+            Some(8..=10) => ColorMode::Lab,
+            _ => ColorMode::Other,
+        },
+        _ => ColorMode::Rgb,
+    }
 }
 
 pub(crate) fn raster_error(err: image::ImageError) -> ImageError {
@@ -439,13 +465,25 @@ fn read_jpeg_header<T: ZByteReaderTrait>(
 pub(crate) struct JpegHeader {
     pub size: Result<(u32, u32), ImageError>,
     pub xmp: Option<Vec<u8>>,
+    pub color_mode: Option<ColorMode>,
+    /// Photoshop's resources.
+    pub resources: Option<Vec<u8>>,
 }
 
 pub(crate) fn describe_jpeg<T: ZByteReaderTrait>(reader: T) -> JpegHeader {
     let mut decoder = JpegDecoder::new_with_options(reader, jpeg_options());
     let size = read_jpeg_header(&mut decoder);
-    let xmp = decoder.xmp().cloned();
-    JpegHeader { size, xmp }
+    JpegHeader {
+        size,
+        xmp: decoder.xmp().cloned(),
+        color_mode: decoder.input_colorspace().map(|colors| match colors {
+            ColorSpace::Luma => ColorMode::Grayscale,
+            ColorSpace::CMYK | ColorSpace::YCCK => ColorMode::Cmyk,
+            ColorSpace::RGB | ColorSpace::YCbCr => ColorMode::Rgb,
+            _ => ColorMode::Other,
+        }),
+        resources: decoder.iptc().cloned(),
+    }
 }
 
 /// Decodes a JPEG, at reduced size if it is more than twice `min_edge`. Also

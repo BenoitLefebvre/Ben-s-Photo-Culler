@@ -3,12 +3,15 @@
 
 use std::fmt;
 
+mod block;
 mod client;
 mod color;
 mod decode;
 mod embedded;
+mod focus;
 mod heif;
 mod helper;
+mod iptc;
 mod meta;
 mod protocol;
 mod psd;
@@ -77,6 +80,8 @@ pub struct RawInfo {
     pub adobe_rgb: bool,
     /// The part of the image that the camera calls the photo.
     pub frame: Frame,
+    /// The sensor has no color filters.
+    pub is_monochrome: bool,
 }
 
 /// A rectangle inside a decoded RAW image, in full-resolution pixels.
@@ -116,11 +121,40 @@ pub struct Decoded {
     pub from_preview: bool,
 }
 
+/// An area where the camera focused, as fractions of the whole photo before
+/// any crop and rotation, like [`Metadata::dimensions`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FocusArea {
+    /// The center, from the left and the top, 0 to 1.
+    pub x: f32,
+    pub y: f32,
+    /// 0 if the camera records only a point.
+    pub width: f32,
+    pub height: f32,
+}
+
+/// How the colors of a file are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ColorMode {
+    /// RAW files too, unless their sensor has no color filters.
+    Rgb,
+    Grayscale,
+    Cmyk,
+    Lab,
+    /// A palette, as in GIF files.
+    Indexed,
+    /// Bitmap, duotone, multichannel and anything unusual.
+    Other,
+}
+
 /// What a photo says about itself.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Metadata {
     /// The camera's clock reading in Unix seconds, as if the clock were in UTC.
     pub captured: Option<i64>,
+    /// How far into that second, in billionths. `None` if the file does not
+    /// say, which is not the same as 0.
+    pub captured_nanos: Option<u32>,
     pub camera: String,
     pub lens: String,
     pub iso: Option<f32>,
@@ -139,6 +173,25 @@ pub struct Metadata {
     /// Every named EXIF tag with its value as text.
     pub tags: Vec<(String, String)>,
     pub embedded_xmp: Option<Vec<u8>>,
+    /// `None` if the file is too damaged to tell.
+    pub color_mode: Option<ColorMode>,
+    /// The file's own, from its XMP or else its IPTC block. A sidecar's come
+    /// before these. Limited as [`culler_xmp::XmpData::keywords`].
+    pub keywords: Vec<String>,
+    /// The file's own, from its XMP or else its EXIF.
+    pub copyright: Option<String>,
+    /// Where the camera focused. Empty if the file does not record it, or if
+    /// its camera's way of doing so is not known.
+    pub focus: Vec<FocusArea>,
+}
+
+impl Metadata {
+    /// The camera body's own number, which tells two of one model apart.
+    pub fn serial_number(&self) -> Option<&str> {
+        let mut tags = self.tags.iter();
+        let (_, number) = tags.find(|(name, _)| name == "CameraSerialNumber")?;
+        Some(number)
+    }
 }
 
 #[derive(Debug)]

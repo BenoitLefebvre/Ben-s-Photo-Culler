@@ -259,6 +259,15 @@ Requirements: the spec's "Subfolders in the grid", except dropping photos on a t
 - [ ] **Step 2:** Implement. Icons come from macOS (`NSWorkspace`), are fetched without blocking the window even when a drive is asleep or gone, and are cached by path and refreshed when a volume returns. A neutral vector folder stands in until then and on other systems. Names in the panel stay aligned while icons load; test this with an injected icon source.
 - [ ] **Step 3:** Render frames of the three tabs, with several favorites and with none, of the path bar with a short and a very long path at 900x600 and larger, and frames with tiles beside landscape and portrait photos at small and large sizes, and look at them. Tests pass. Commit.
 
+### Task 10e: Mark favorites that are not available
+
+**Files:** `crates/culler-app/src/{tree,icons}.rs`, `src/ui/{folders,icon}.rs`; tests in `crates/culler-app/tests/folders.rs`.
+
+Requirements: the red X in the spec's "Folders".
+
+- [ ] **Step 1:** Write failing tests: the X for a favorite on a drive that is not connected and for a deleted folder, each with its own text; no X while the answer is not known yet, for a slow drive, or for a folder that is there but may not be read; it comes and goes without a click when the drive leaves or returns; a click on such a favorite leaves the open folder and the selection as they are; it can still be removed and moved.
+- [ ] **Step 2:** Implement; nothing asks the disk on the window's thread. **Step 3:** Render frames at 1x and 2x, at the narrowest panel too, and look at them. Tests pass. Commit.
+
 ### Task 10c: Filter menu
 
 **Files:** `crates/culler-core/src/view.rs`, `crates/culler-app/src/app.rs`, `src/settings.rs`, `src/ui/toolbar.rs`, a new `src/ui/filter.rs`; tests in `view.rs` and `crates/culler-app/tests/ui.rs`.

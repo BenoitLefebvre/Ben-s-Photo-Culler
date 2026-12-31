@@ -348,6 +348,42 @@ fn folders_and_paths() {
     folders_and_problems();
 }
 
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn favorites_that_are_not_there() {
+    let fixture = drive();
+    let path = |name: &str| fixture.path(name);
+    let long = "Un très long nom de dossier pour une séance de l'été au bord de la mer";
+    for (size, scale, width, name) in [
+        ((900.0, 600.0), 1.0, 160.0, "50-narrow-1x"),
+        ((900.0, 600.0), 1.0, 220.0, "51-usual-1x"),
+        ((1440.0, 900.0), 2.0, 160.0, "52-narrow-2x"),
+        ((1440.0, 900.0), 2.0, 220.0, "53-usual-2x"),
+    ] {
+        let mut window = on_drive(&fixture, size, scale);
+        window.app().go_to(path("Archive"));
+        window.app().settings.folders_width = width;
+        window.app().settings.tab = Tab::Favorites;
+        window.app().settings.favorites = vec![
+            path("2025/Selects"),
+            path("Archive"),
+            path("2027/Selects"),
+            path(long),
+            "/Volumes/Old Drive/Shoots".into(),
+            path(&format!("{long}, deuxième partie")),
+            fixture.folder.path().to_owned(),
+        ];
+        // The open one goes too, so that one of them is selected.
+        fs::rename(path("Archive"), path("Archived")).unwrap();
+        window.until_text("Archive: This folder was not found.");
+        window.until_text("Shoots: This drive is not connected.");
+        save(&mut window, name);
+        window.harness.get_by_label_contains("Shoots:").hover();
+        save(&mut window, &format!("{name}-pointed-at"));
+        fs::rename(path("Archived"), path("Archive")).unwrap();
+    }
+}
+
 /// Folders with an error, the list of the last run and a message about undo.
 fn folders_and_problems() {
     let fixture = mixed(14);

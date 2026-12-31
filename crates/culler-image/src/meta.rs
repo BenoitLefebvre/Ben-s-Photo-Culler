@@ -1,10 +1,11 @@
 //! What a photo says about itself: EXIF, camera details and embedded XMP.
 //! Runs in the helper process.
 
+use crate::block::{self, Part};
 use crate::decode::{self, Kind, LARGE, raster_decoder, raster_error};
 use crate::embedded::MAX_BLOCK;
-use crate::{ImageError, Metadata, RawInfo, tiff};
-use image::ImageDecoder;
+use crate::{ColorMode, ImageError, Metadata, RawInfo, embedded, focus, iptc, tiff};
+use image::{ImageDecoder, ImageFormat};
 use nom_exif::{EntryValue, Exif, ExifTag, IfdIndex, IfdKind, MediaParser, MediaSource};
 use std::fs::File;
 use std::io::BufReader;
@@ -25,15 +26,28 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
     };
     let exif = read_exif(path, kind.as_ref());
     let mut metadata = exif.as_ref().map(from_exif).unwrap_or_default();
+    let mut color_mode = None;
+    let mut iptc_block = None;
+    let raw_color = |is_monochrome| {
+        Some(if is_monochrome {
+            ColorMode::Grayscale
+        } else {
+            ColorMode::Rgb
+        })
+    };
     let (size, xmp) = match &mut kind {
         None => (None, None),
         Some(Kind::Jpeg) => {
             let reader = BufReader::new(File::open(path)?);
             let header = decode::describe_jpeg(reader);
+            color_mode = header.color_mode;
+            let resources = header.resources.as_deref();
+            iptc_block = resources.and_then(iptc::in_resources).map(<[u8]>::to_vec);
             let size = header.size.map_err(|err| problem = Some(err)).ok();
             (size, header.xmp)
         }
         Some(Kind::Heif(file)) => {
+            color_mode = raw_color(file.is_grayscale());
             let (width, height) = file.size();
             // The size is that of the upright image.
             let is_turned = exif.as_ref().is_some_and(|e| orientation(e) >= 5);
@@ -44,22 +58,39 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
             };
             (Some(size), file.xmp())
         }
-        Some(Kind::Psd(psd)) => (Some((psd.width, psd.height)), psd.xmp.take()),
-        Some(Kind::Raster(format)) => match raster_decoder(path, *format, LARGE) {
-            Ok((decoder, embedded)) => (Some(decoder.dimensions()), embedded.xmp),
-            Err(err) => {
-                problem = Some(raster_error(err));
-                (None, None)
+        Some(Kind::Psd(psd)) => {
+            color_mode = Some(psd.color_mode());
+            iptc_block = psd.iptc.take();
+            (Some((psd.width, psd.height)), psd.xmp.take())
+        }
+        Some(Kind::Raster(format)) => {
+            let file = File::open(path)?;
+            let tiff = match format {
+                ImageFormat::Tiff => tiff::scan(&file).unwrap_or_default(),
+                _ => tiff::Contents::default(),
+            };
+            color_mode = Some(decode::raster_color_mode(*format, &file, &tiff));
+            iptc_block = tiff_iptc(path, &tiff);
+            match raster_decoder(path, *format, LARGE) {
+                Ok((decoder, embedded)) => (Some(decoder.dimensions()), embedded.xmp),
+                Err(err) => {
+                    problem = Some(raster_error(err));
+                    (None, None)
+                }
             }
-        },
-        Some(Kind::Raw(raw)) => {
+        }
+        Some(Kind::Raw(raw, contents)) => {
+            iptc_block = tiff_iptc(path, contents);
             add_raw_info(&mut metadata, raw.info());
+            color_mode = raw_color(raw.info().is_monochrome);
             let frame = raw.info().frame;
             (Some((frame.width, frame.height)), raw.xmp().ok().flatten())
         }
         Some(Kind::RejectedRaw(err, contents)) => {
             let err = std::mem::replace(err, ImageError::NoPreview);
             problem = Some(err);
+            color_mode = raw_color(contents.is_monochrome);
+            iptc_block = tiff_iptc(path, contents);
             (decode::rejected_raw_size(path, contents), None)
         }
     };
@@ -69,12 +100,56 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
     metadata.embedded_xmp = xmp
         .map(trim_xmp)
         .filter(|x| !x.is_empty() && x.len() <= MAX_BLOCK);
+    let is_raw = matches!(kind, Some(Kind::Raw(..) | Kind::RejectedRaw(..)));
+    metadata.focus = focus::areas(
+        path,
+        kind.as_ref(),
+        &metadata.camera,
+        metadata.dimensions,
+        is_raw,
+    );
+    metadata.color_mode = color_mode;
+    // Others are left to the app, which reads every packet anyway.
+    const MAX_PARSED: usize = 4 << 20;
+    let xmp = metadata.embedded_xmp.as_ref();
+    let xmp = xmp
+        .filter(|xmp| xmp.len() <= MAX_PARSED)
+        .and_then(|xmp| culler_xmp::parse(xmp).ok())
+        .unwrap_or_default();
+    metadata.keywords = xmp.keywords;
+    if metadata.keywords.is_empty() {
+        metadata.keywords = iptc_block
+            .as_deref()
+            .map(iptc::keywords)
+            .unwrap_or_default();
+    }
+    let has_tag = |exif: &Exif| exif.get(ExifTag::Copyright).is_some();
+    if metadata.copyright.is_none() && exif.as_ref().is_some_and(has_tag) {
+        metadata.copyright = editors_copyright(path, kind.as_ref());
+    }
+    metadata.copyright = xmp.copyright.or(metadata.copyright);
     match problem {
         Some(err) if exif.is_none() && size.is_none() && metadata.embedded_xmp.is_none() => {
             Err(err)
         }
         _ => Ok(metadata),
     }
+}
+
+/// The IPTC block of a file built like TIFF.
+fn tiff_iptc(path: &Path, contents: &tiff::Contents) -> Option<Vec<u8>> {
+    let (at, len) = contents.iptc?;
+    embedded::read_block(&File::open(path).ok()?, at, len)
+}
+
+/// The copyright notice of the editor, which comes after a zero and a blank
+/// one of the photographer. The EXIF library stops at the zero.
+fn editors_copyright(path: &Path, kind: Option<&Kind>) -> Option<String> {
+    let block = block::find(path, kind, Part::Main)?;
+    let entry = block.find(block.directory, ExifTag::Copyright.code().into())?;
+    let value = block.value(&entry)?;
+    let editor = value.split(|&b| b == 0).nth(1)?;
+    culler_xmp::copyright_notice(&iptc::text(editor))
 }
 
 /// The size of the photo according to its EXIF.
@@ -152,10 +227,15 @@ fn from_exif(exif: &Exif) -> Metadata {
             .unwrap_or_default()
     };
     // The time zone is left out on purpose, see `Metadata::captured`.
-    let captured = [ExifTag::DateTimeOriginal, ExifTag::CreateDate]
+    let dates = [
+        (ExifTag::DateTimeOriginal, ExifTag::SubSecTimeOriginal),
+        (ExifTag::CreateDate, ExifTag::SubSecTimeDigitized),
+    ];
+    let captured = dates
         .into_iter()
-        .find_map(|tag| exif.get(tag)?.as_datetime())
-        .map(|time| time.into_naive().and_utc().timestamp());
+        .find_map(|(date, fraction)| Some((exif.get(date)?.as_datetime()?, fraction)))
+        .map(|(time, fraction)| (time.into_naive().and_utc().timestamp(), fraction));
+    let captured_nanos = captured.and_then(|(_, fraction)| nanos(&text(fraction)));
     let gps = exif
         .gps_info()
         .and_then(|gps| Some((gps.latitude_decimal()?, gps.longitude_decimal()?)));
@@ -175,7 +255,8 @@ fn from_exif(exif: &Exif) -> Metadata {
         .collect();
     tags.sort();
     Metadata {
-        captured,
+        captured: captured.map(|(seconds, _)| seconds),
+        captured_nanos,
         camera: camera_name(&text(ExifTag::Make), &text(ExifTag::Model)),
         lens: text(ExifTag::LensModel),
         iso: positive(ExifTag::ISOSpeedRatings),
@@ -190,7 +271,19 @@ fn from_exif(exif: &Exif) -> Metadata {
         dimensions: (0, 0),
         tags,
         embedded_xmp: None,
+        color_mode: None,
+        keywords: Vec::new(),
+        focus: Vec::new(),
+        copyright: culler_xmp::copyright_notice(&text(ExifTag::Copyright)),
     }
+}
+
+/// The digits after the decimal point of a second, as billionths.
+fn nanos(digits: &str) -> Option<u32> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    format!("{:0<9.9}", digits).parse().ok()
 }
 
 /// A tag's value for people to read.

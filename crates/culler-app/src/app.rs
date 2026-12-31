@@ -37,7 +37,7 @@ pub(crate) use loupe::{Around, Message, Said};
 const SORT_INTERVAL: Duration = Duration::from_millis(300);
 /// News from other threads within this time share a frame.
 const WAKE_DELAY: Duration = Duration::from_millis(20);
-const DECODER: &str = "culler-decoder";
+pub(crate) const DECODER: &str = "culler-decoder";
 
 /// Where things are. Tests give temporary folders.
 pub struct Config {
@@ -308,7 +308,10 @@ impl CullerApp {
                 }
             }
             Command::OpenParent => {
-                if let Some(parent) = self.parent() {
+                // In the loupe, up is the previous photo.
+                if self.mode == Mode::Grid
+                    && let Some(parent) = self.parent()
+                {
                     self.go_to(parent);
                 }
             }
@@ -613,7 +616,12 @@ impl CullerApp {
         self.held.retain(|id, held| {
             let photo = self.index.get(id).map(|&index| &photos[index]);
             // One that was not known yet is no place to keep.
-            held.captured = held.captured.or(photo.and_then(|photo| photo.captured));
+            if held.captured.is_none()
+                && let Some(photo) = photo
+            {
+                held.captured = photo.captured;
+                held.captured_nanos = photo.captured_nanos;
+            }
             photo.is_some()
         });
         let shown = visible(photos, &self.filter, self.sort, &self.held);

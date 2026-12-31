@@ -125,6 +125,7 @@ fn photo_carries_the_primary_files_details() {
             },
             xmp: Default::default(),
             captured: None,
+            captured_nanos: None,
             problem: None,
             sidecar_problem: None,
         }]

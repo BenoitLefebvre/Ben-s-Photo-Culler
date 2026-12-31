@@ -17,6 +17,12 @@ pub(crate) struct Contents {
     /// Place and length of the color profile and XMP of the first image.
     pub icc: Option<(u64, u64)>,
     pub xmp: Option<(u64, u64)>,
+    /// Place and length of the first IPTC block.
+    pub iptc: Option<(u64, u64)>,
+    /// How the first image that says so stores its colors.
+    pub photometric: Option<u32>,
+    /// The largest image made of sensor data has one color only.
+    pub is_monochrome: bool,
 }
 
 impl Contents {
@@ -120,15 +126,22 @@ fn scan_directory(
     let next = reader.bytes(at + 2 + count as u64 * 12, 4);
     waiting.extend(next.ok().map(|n| reader.number(&n)).filter(|&n| n != 0));
 
-    let (mut width, mut height, mut photometric) = (0, 0, 0);
+    let (mut width, mut height, mut photometric, mut samples) = (0, 0, 0, 0);
     // Either pair of tags can point to a JPEG.
     let (mut jpeg, mut strip) = ((None, None), (None, None));
     for entry in entries.as_chunks::<12>().0 {
         let tag = reader.number(&entry[..2]);
         contents.has_make |= tag == 271;
+        let kind = reader.number(&entry[2..4]);
         // Bytes of either type.
-        let is_block = matches!(reader.number(&entry[2..4]), 1 | 7);
+        let is_block = matches!(kind, 1 | 7);
         let len = reader.number(&entry[4..8]);
+        // Many programs call these bytes 32-bit numbers.
+        if tag == 33723 && (is_block || kind == 4) {
+            let size = if is_block { 1 } else { 4 };
+            let place = reader.number(&entry[8..12]).into();
+            contents.iptc.get_or_insert((place, u64::from(len) * size));
+        }
         if is_block && len > 4 {
             let place = (reader.number(&entry[8..12]).into(), len.into());
             match tag {
@@ -145,8 +158,12 @@ fn scan_directory(
         match tag {
             256 => width = first.unwrap_or(0),
             257 => height = first.unwrap_or(0),
-            262 => photometric = first.unwrap_or(0),
+            262 => {
+                photometric = first.unwrap_or(0);
+                contents.photometric.get_or_insert(photometric);
+            }
             273 => strip.0 = only,
+            277 => samples = first.unwrap_or(0),
             279 => strip.1 = only,
             330 => waiting.extend(values),
             513 => jpeg.0 = first,
@@ -160,6 +177,7 @@ fn scan_directory(
         let size = (width, height);
         if area(size) > contents.raw_size.map_or(0, area) {
             contents.raw_size = Some(size);
+            contents.is_monochrome = photometric == 34892 && samples == 1;
         }
         return Ok(());
     }

@@ -157,7 +157,7 @@ fn scan_folder(folder: &Path, photos: &mut Vec<Photo>) -> io::Result<Vec<PathBuf
 /// Pairs the files of one folder and gives each resulting photo a sidecar that
 /// no other one has. `read` is called only for a `NAME.xmp` that two photos
 /// could claim.
-fn arrange(
+pub(crate) fn arrange(
     mut files: Vec<Photo>,
     sidecars: Vec<PathBuf>,
     read: impl Fn(&Path) -> io::Result<Vec<u8>>,
@@ -282,6 +282,7 @@ fn unpaired(path: PathBuf, kind: FileKind, metadata: io::Result<fs::Metadata>) -
         modified,
         xmp: XmpData::default(),
         captured: None,
+        captured_nanos: None,
         problem,
         sidecar_problem: None,
     }

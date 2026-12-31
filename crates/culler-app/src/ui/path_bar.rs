@@ -10,7 +10,6 @@ use eframe::egui::{
 
 use super::{folders, icon, marks};
 use crate::app::CullerApp;
-use crate::command::Command;
 use crate::theme;
 use crate::tree::Root;
 
@@ -29,14 +28,14 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         ui.set_height(HEIGHT);
         ui.spacing_mut().item_spacing.x = 0.0;
         let parent = app.parent();
-        ui.add_enabled_ui(parent.is_some(), |ui| {
+        let clicked = ui.add_enabled_ui(parent.is_some(), |ui| {
             let name = "Go to the parent folder (Cmd+Up)";
             let size = vec2(26.0, HEIGHT);
-            let button = marks::button(ui, size, name, false, marks::up);
-            if button.clicked() {
-                app.run(Command::OpenParent);
-            }
+            marks::button(ui, size, name, false, marks::up).clicked()
         });
+        if let Some(parent) = parent.filter(|_| clicked.inner) {
+            app.go_to(parent);
+        }
         ui.add_space(6.0);
         if let Some(folder) = app.settings.last_folder.clone() {
             path(ui, app, app.tree.parts(&folder));
@@ -150,7 +149,7 @@ fn show_part(
     let mut left = rect.left() + PADDING;
     if is_volume {
         let center = pos2(left + icon::SMALL / 2.0, rect.center().y);
-        let is_gone = app.tree.is_gone(&part.path);
+        let is_gone = app.tree.absence(&part.path).is_some();
         icon::show(ui, app, &part.path, center, icon::SMALL, is_gone);
         left += ICON;
     }
