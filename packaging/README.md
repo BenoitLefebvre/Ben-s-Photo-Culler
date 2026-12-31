@@ -26,6 +26,15 @@ The app needs the macOS version that its libraries were built for, which is
 usually the one of this Mac. After an update of the libraries, build again: the
 app has its own copies.
 
+## The icon in the window
+
+The bar at the top of the window shows `crates/culler-app/assets/icon-128.png`,
+which is built into the app. After a change to `icon-small.svg`, make it again:
+
+```sh
+rsvg-convert -w 128 -h 128 packaging/icon-small.svg -o crates/culler-app/assets/icon-128.png
+```
+
 ## Not for passing on
 
 The app is for your own Mac. It is not notarized, so other Macs would refuse it.

@@ -974,7 +974,8 @@ fn the_height_can_be_dragged_within_limits() {
     window.harness.run();
     assert_eq!(window.app().settings.filter_height, height);
     let photos = 600.0 - 33.0 - grid_top(&window);
-    let bar = edge(&window).y - 33.0;
+    // Less the name bar and the toolbar above it.
+    let bar = edge(&window).y - 44.0 - 33.0;
     assert!(bar < photos + 3.0 && bar > 200.0, "{bar}, photos {photos}");
     let below = edge(&window);
     click_at(&mut window, below);

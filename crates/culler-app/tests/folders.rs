@@ -1017,7 +1017,7 @@ fn names_at(window: &mut Window) -> Vec<Option<u32>> {
 /// How many pixels have the color of the icons, in the panel and right of it.
 fn magenta(window: &mut Window) -> (usize, usize) {
     let image = window.harness.render().unwrap();
-    let below_bars = image.enumerate_pixels().filter(|(_, y, _)| *y > 64);
+    let below_bars = image.enumerate_pixels().filter(|(_, y, _)| *y > 108);
     let mut counts = (0, 0);
     for (x, _, pixel) in below_bars {
         if pixel[0] > 200 && pixel[1] < 60 && pixel[2] > 200 {
