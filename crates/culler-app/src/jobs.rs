@@ -15,6 +15,9 @@ use culler_develop::Params;
 use culler_image::{Metadata, PixelBuf};
 use culler_xmp::{Develop, XmpData};
 
+use crate::clipping::Marks;
+use crate::files::FileEvent;
+use crate::moved::{Gate, Moved};
 use crate::sidecars::SidecarEvent;
 use crate::watch::Changes;
 
@@ -53,6 +56,33 @@ pub enum Look {
     /// Developed from the RAW, with the develop settings. Only the library asks
     /// for it: it shows this in place of `Edited` once it is there.
     Developed,
+}
+
+/// What the pixels of an image were made from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The photo is no RAW file.
+    File,
+    /// The JPEG that the camera put inside a RAW file. The RAW data can have
+    /// detail where this has none.
+    CameraJpeg,
+    RawData,
+}
+
+/// What is known of the pixels of an image.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Facts {
+    pub origin: Origin,
+    /// Of the picture before edits. Not for `Size::Full`, for which those of the
+    /// smaller images are good enough.
+    pub marks: Option<Arc<Marks>>,
+}
+
+impl Facts {
+    /// How much memory an image takes with its marks.
+    pub fn bytes_with(&self, image: &PixelBuf) -> usize {
+        image.rgb.len() + self.marks.as_ref().map_or(0, |marks| marks.bytes())
+    }
 }
 
 /// The photo file as the folder scan found it.
@@ -175,6 +205,7 @@ pub(crate) enum Problem {
 pub(crate) enum Made {
     Pixels {
         image: Arc<PixelBuf>,
+        facts: Facts,
         /// `Developed` also for a job that asked for `Edited`, if that was there
         /// already.
         look: Look,
@@ -207,6 +238,19 @@ pub(crate) enum Finished {
         opened: u64,
         found: Result<Changes, String>,
     },
+    /// Photos that the app has moved. Sent while the gate is held.
+    Moved {
+        mover: u64,
+        gate: Arc<Gate>,
+        moved: Vec<Moved>,
+        /// The main files, where they are now, of photos that this mover will
+        /// maybe take back. They stay frozen.
+        kept: Vec<PathBuf>,
+    },
+    /// This mover will move no more.
+    Thaw(u64),
+    /// From the thread that works on files.
+    Files(FileEvent),
     Sidecar(SidecarEvent),
     /// It is time to load the sidecar of the photo at this path once more. With
     /// the number of this retry.

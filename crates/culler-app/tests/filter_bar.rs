@@ -177,13 +177,13 @@ fn the_button_of_the_bar_counts_and_names_only_what_is_checked_there() {
     window.click("More filters, 1 checked");
 }
 
-/// The buttons at the top, but not those of the path bar.
+/// The buttons at the top, but not those of the name bar and the path bar.
 fn toolbar(window: &Window) -> Vec<(String, Rect)> {
-    let bottom = quick(window, "rejected").bottom();
+    let row = quick(window, "rejected").y_range();
     let nodes = [Role::CheckBox, Role::Button, Role::ComboBox]
         .into_iter()
         .flat_map(|role| window.harness.query_all_by_role(role));
-    let nodes = nodes.filter(|node| node.rect().top() < bottom);
+    let nodes = nodes.filter(|node| node.rect().y_range().intersects(row));
     let mut nodes: Vec<_> = nodes
         .map(|node| {
             let label = node.accesskit_node().label().unwrap_or_default();
@@ -213,10 +213,11 @@ fn the_smallest_window_has_room_for_every_button_in_the_toolbar() {
             (Section::Ratings, Value::Stars(5)),
         ]);
         let after = toolbar(&window);
-        // Two panels, 13 ratings and labels, the bar, the order and its menu,
-        // and the X that has just come.
-        assert_eq!(before.len(), 18 + others, "{before:?}");
-        assert_eq!(after.len(), 19 + others, "{after:?}");
+        // Two panels, 13 ratings and labels, the bar, the search, the stacks, the
+        // order and its menu, and the X that has just come.
+        let stacks = if width < 1000.0 { 1 } else { 2 };
+        assert_eq!(before.len(), 19 + stacks + others, "{before:?}");
+        assert_eq!(after.len(), 20 + stacks + others, "{after:?}");
         for buttons in [&before, &after] {
             for pair in buttons.windows(2) {
                 let is_apart = pair[0].1.right() <= pair[1].1.left() + 0.1;
@@ -973,7 +974,8 @@ fn the_height_can_be_dragged_within_limits() {
     window.harness.run();
     assert_eq!(window.app().settings.filter_height, height);
     let photos = 600.0 - 33.0 - grid_top(&window);
-    let bar = edge(&window).y - 33.0;
+    // Less the name bar and the toolbar above it.
+    let bar = edge(&window).y - 44.0 - 33.0;
     assert!(bar < photos + 3.0 && bar > 200.0, "{bar}, photos {photos}");
     let below = edge(&window);
     click_at(&mut window, below);

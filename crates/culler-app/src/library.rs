@@ -21,10 +21,13 @@
 //!   and reports differences.
 //! - The sidecar store has two threads. Another passes its events on, and one
 //!   more counts down to retries.
+//! - Another moves, copies, renames and trashes files, see `files`. That thread
+//!   and the scan take turns, see the `moved` module of the crate.
 //!
 //! All of them report through one channel, which `poll` empties for a few
 //! milliseconds at most. The only locks shared with the window's thread are
-//! those of the queue and of the sidecar store, and neither is held during work.
+//! those of the queue, of the sidecar store and of the compressed images, and
+//! none is held during work.
 //!
 //! # Results that are out of date
 //!
@@ -45,9 +48,12 @@
 //! others wait for the metadata too, unless the sidecar has edits.
 
 mod apply;
+mod clocks;
+mod files;
 mod framing;
 mod marks;
 pub(crate) mod memory;
+mod moved;
 mod ratings;
 mod shown;
 mod track;
@@ -59,17 +65,24 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, unbounded};
-use culler_core::{Photo, PhotoId, UndoStack, Values};
+use crossbeam_channel::{Receiver, RecvTimeoutError, unbounded};
+use culler_core::{Clocks, Photo, PhotoId, UndoStack, Values};
 use culler_image::{DecoderPool, Metadata, PixelBuf};
 
 use crate::cache::Cache;
+use crate::files::FileWorker;
 use crate::jobs::{Finished, Outbox, Problem, Queue, Task, Tools, work};
-pub use crate::jobs::{Look, Size};
+pub use crate::jobs::{Look, Origin, Size};
+use crate::moved::{Shared, lock};
 use crate::sidecars::SidecarStore;
 use crate::watch::Watch;
 use apply::State;
+pub use clocks::{CameraPhotos, Forecast};
+use files::FileWork;
+pub use files::{FileProgress, STILL_MOVING, UndoHint};
+pub use framing::Focus;
 use memory::{ImageKey, Memory};
+pub(crate) use moved::Places;
 pub use ratings::UnsavedChange;
 use ratings::{DueRetry, Ratings};
 
@@ -79,6 +92,9 @@ const POLL_TIME: Duration = Duration::from_millis(4);
 
 /// How long `shutdown` waits for each save, within its limits.
 const SAVE_TIME: Duration = Duration::from_millis(50);
+
+/// How often `shutdown` looks whether the work on files has ended.
+const END_LOOK: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Clone)]
 pub struct LibraryConfig {
@@ -97,6 +113,10 @@ pub struct LibraryConfig {
     /// How long `shutdown` waits for saves, at least and at most. 5 and 60
     /// seconds by default.
     pub shutdown_limits: (Duration, Duration),
+    /// The file in which work on files is noted, so that it can be put right
+    /// after a crash: always the same one. `None` by default, and then no file is
+    /// ever moved.
+    pub journal: Option<PathBuf>,
 }
 
 impl LibraryConfig {
@@ -109,6 +129,7 @@ impl LibraryConfig {
             workers: processors.saturating_sub(2).max(2),
             sidecar_retry: Duration::from_secs(10),
             shutdown_limits: (Duration::from_secs(5), Duration::from_secs(60)),
+            journal: None,
         }
     }
 }
@@ -128,6 +149,23 @@ pub struct Library {
     tools: Arc<Tools>,
     finished: Receiver<Finished>,
     watch: Option<Watch>,
+    /// With the thread that moves photos.
+    shared: Shared,
+    /// The main files of photos that wait for being moved, and the numbers of the
+    /// movers, the one whose turn it is first. They may be of a folder that is no
+    /// longer open. When it is opened again, they get new ids, so this goes by
+    /// path.
+    frozen: HashMap<PathBuf, Vec<u64>>,
+    /// Frozen photos that a scan has found under another path since, by the path
+    /// that their mover knows.
+    respelled: HashMap<PathBuf, PathBuf>,
+    /// Where photos have gone since that was last asked for.
+    places: Vec<Places>,
+    /// Main files that other apps are getting now. They stay where they are.
+    in_use: Vec<Arc<[PathBuf]>>,
+    last_mover: u64,
+    /// The list has to be put in order, see `finish_list`.
+    is_unsorted: bool,
     /// How often a folder was opened.
     opened: u64,
     root: Arc<Path>,
@@ -142,6 +180,9 @@ pub struct Library {
     last_revision: u64,
     ratings: Ratings,
     undo: UndoStack,
+    /// Corrections for cameras, of all folders.
+    clocks: Clocks,
+    files: FileWork,
     /// What undo is still to be told, see `update_history`.
     learned: HashMap<PhotoId, Values>,
     refused: HashSet<PhotoId>,
@@ -160,6 +201,8 @@ pub struct Library {
     is_closed: bool,
     #[cfg(test)]
     history_updates: usize,
+    #[cfg(test)]
+    sorts: usize,
 }
 
 impl Library {
@@ -178,6 +221,13 @@ impl Library {
             let tools = Arc::clone(&tools);
             thread::spawn(move || work(&tools));
         }
+
+        let to = Arc::clone(&outbox);
+        let note = cfg.journal.clone();
+        let worker = cfg.journal.map(|journal| {
+            let events = move |event| to.send(Finished::Files(event));
+            FileWorker::new(journal, Box::new(events))
+        });
 
         let (sender, events) = unbounded();
         let store = SidecarStore::new(sender);
@@ -200,6 +250,13 @@ impl Library {
             tools,
             finished,
             watch: None,
+            shared: Shared::default(),
+            frozen: HashMap::new(),
+            respelled: HashMap::new(),
+            places: Vec::new(),
+            in_use: Vec::new(),
+            last_mover: 0,
+            is_unsorted: false,
             opened: 0,
             root: Path::new("").into(),
             is_recursive: false,
@@ -211,6 +268,8 @@ impl Library {
             last_revision: 0,
             ratings: Ratings::new(store, retries),
             undo: UndoStack::default(),
+            clocks: Clocks::default(),
+            files: FileWork::new(worker, note),
             learned: HashMap::new(),
             refused: HashSet::new(),
             focused: None,
@@ -226,6 +285,8 @@ impl Library {
             is_closed: false,
             #[cfg(test)]
             history_updates: 0,
+            #[cfg(test)]
+            sorts: 0,
         }
     }
 
@@ -239,7 +300,7 @@ impl Library {
         self.states.clear();
         self.ids.clear();
         self.tools.change_images(|images| images.retain(|_| false));
-        self.undo = UndoStack::default();
+        self.undo.forget_marks();
         self.ratings.take_news();
         self.learned.clear();
         self.refused.clear();
@@ -254,9 +315,20 @@ impl Library {
         self.opened += 1;
         self.root = folder.as_path().into();
         self.is_recursive = recursive;
+        self.watch = None;
+        if !self.is_being_repaired() {
+            self.start_watch();
+        }
+    }
+
+    /// Scans the open folder, for the first time.
+    fn start_watch(&mut self) {
+        let folder = self.root.to_path_buf();
+        let recursive = self.is_recursive;
         let (opened, outbox) = (self.opened, Arc::clone(&self.tools.outbox));
         let report = move |found| outbox.send(Finished::Folder { opened, found });
-        self.watch = Some(Watch::start(folder, recursive, Box::new(report)));
+        let gate = lock(&self.shared).open(|mover| self.moves_in(mover, &folder));
+        self.watch = Some(Watch::start(folder, recursive, gate, Box::new(report)));
     }
 
     /// Applies finished work, for a few milliseconds at most. If more is left,
@@ -274,6 +346,8 @@ impl Library {
                 break;
             }
         }
+        self.settle_files();
+        self.finish_list();
         self.update_history();
         if !self.finished.is_empty() {
             self.tools.outbox.wake();
@@ -393,8 +467,13 @@ impl Library {
         self.ratings.load_more();
     }
 
-    /// Ratings and labels that could not be saved, oldest first. They stay
-    /// until `dismiss_errors`.
+    /// How many bytes of images are kept in memory.
+    pub fn memory_limit(&self) -> usize {
+        self.tools.images().most()
+    }
+
+    /// Ratings and labels that could not be saved, and photos that could not be
+    /// moved, oldest first. They stay until `dismiss_errors`.
     pub fn errors(&self) -> &[String] {
         &self.errors
     }
@@ -461,6 +540,9 @@ impl Library {
         if let Some(watch) = &self.watch {
             watch.rescan();
         }
+        if self.leftover().is_some() {
+            self.repair_files();
+        }
         self.ratings.reload_failed();
         self.ratings.load_more();
         self.retry_failed(true);
@@ -472,6 +554,12 @@ impl Library {
         self.ratings.pending()
     }
 
+    /// Whether the last changes of this photo are not on disk yet.
+    pub(crate) fn is_saving(&self, primary: &Path) -> bool {
+        let track = self.ratings.get(primary);
+        track.is_some_and(|track| track.is_pending())
+    }
+
     /// How many images are kept compressed, and their bytes. For tests and
     /// measurements.
     #[doc(hidden)]
@@ -479,9 +567,13 @@ impl Library {
         self.tools.cache.usage()
     }
 
-    /// Ends the work and waits until the changes are saved, for 5 to 60
-    /// seconds, depending on how many there are. Returns whether all of them
-    /// were. If not, `errors` says why, unless the time ran out.
+    /// Ends the work, that on files after the photo it is at, and waits for that
+    /// and until the changes are saved, for 5 to 60 seconds in all, depending on
+    /// how many changes there are. Returns whether all of them were saved. If
+    /// not, `errors` says why, unless the time ran out. Work on files that has
+    /// not ended by then, since a drive does not answer, is left as it is: its
+    /// journal says where the files are, and `unsaved` has the changes to these
+    /// photos.
     ///
     /// This is final: no more images are made, and the library is only good for
     /// `errors` and being dropped. It blocks, so the window should first go on
@@ -496,6 +588,7 @@ impl Library {
 
     fn save_all(&mut self) -> bool {
         self.is_closed = true;
+        self.close_files();
         self.watch = None;
         self.tools.queue.close();
         let count = u32::try_from(self.ratings.pending()).unwrap_or(u32::MAX);
@@ -505,19 +598,32 @@ impl Library {
         let mut all_saved = true;
         self.ratings.close();
         loop {
+            // Asked before the events are taken, as none comes after its end.
+            let is_working = self.is_ending_files();
+            if !is_working {
+                self.leave_files();
+            }
             // First what is there already, so that `pending` is up to date.
             for finished in self.finished.try_iter().collect::<Vec<_>>() {
                 all_saved &= self.apply_last(finished);
             }
             self.ratings.load_more();
-            if self.ratings.pending() == 0 {
+            if self.ratings.pending() == 0 && !is_working {
                 break;
             }
-            match self.finished.recv_deadline(deadline) {
+            // The end of the work itself does not wake this.
+            let next = match is_working {
+                true => deadline.min(Instant::now() + END_LOOK),
+                false => deadline,
+            };
+            match self.finished.recv_deadline(next) {
                 Ok(finished) => all_saved &= self.apply_last(finished),
-                Err(_) => return false,
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                Err(_) => break,
             }
         }
+        self.leave_files();
+        all_saved &= self.ratings.pending() == 0;
         let left = deadline.saturating_duration_since(Instant::now());
         self.ratings.store().flush(left) && all_saved
     }

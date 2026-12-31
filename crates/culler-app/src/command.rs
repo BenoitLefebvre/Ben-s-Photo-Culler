@@ -14,9 +14,15 @@ pub enum Command {
     /// 0 clears the rating or the rejection.
     Rate(u8),
     ToggleReject,
+    /// Rejects the photos of an open stack that are not selected.
+    KeepSelected,
+    /// Opens or closes the stack of the focused photo.
+    ToggleStack,
     ToggleLabel(Label),
     /// Opens the focused photo, or returns to the grid.
     ToggleLoupe,
+    /// Shows the selected photos side by side, or returns from there.
+    ToggleCompare,
     /// Opens the focused folder.
     OpenFolder,
     /// Opens the folder that the open one is in.
@@ -31,8 +37,32 @@ pub enum Command {
     Back,
     /// Switches between the camera's original and the edited look.
     ToggleLook,
+    /// Marks where the camera focused.
+    ToggleFocus,
+    /// Switches between the place where the camera focused, at the default zoom,
+    /// and the whole photo.
+    ZoomToFocus,
+    /// Marks what is pure white or pure black.
+    ToggleWarnings,
     Undo,
     Redo,
+    /// Opens the field to search by name.
+    Search,
+    /// Goes to the next photo that is not rated, labeled or rejected.
+    NextUnreviewed,
+    CopyNames,
+    /// Opens the window to rename the selected photos.
+    Rename,
+}
+
+impl Command {
+    /// Whether it changes the rating or label of photos.
+    pub fn is_mark(&self) -> bool {
+        matches!(
+            self,
+            Self::Rate(_) | Self::ToggleReject | Self::ToggleLabel(_) | Self::KeepSelected
+        )
+    }
 }
 
 /// The command of a key, where `Cmd` is `mods.command`.
@@ -47,6 +77,9 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
             Key::Z => Some(Command::Undo),
             Key::ArrowUp if !mods.shift => Some(Command::OpenParent),
             Key::A if !mods.shift => Some(Command::SelectAll),
+            Key::F if !mods.shift => Some(Command::Search),
+            Key::C if mods.shift => Some(Command::CopyNames),
+            Key::R if mods.shift => Some(Command::Rename),
             _ => None,
         };
     }
@@ -74,26 +107,35 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
         Key::Num7 => label(Label::Yellow),
         Key::Num8 => label(Label::Green),
         Key::Num9 => label(Label::Blue),
+        Key::A if mods.shift => Command::ZoomToFocus,
+        Key::X if mods.shift => Command::KeepSelected,
         _ if mods.shift => return None,
+        Key::G => Command::ToggleStack,
         Key::X => Command::ToggleReject,
         Key::Space => Command::ToggleLoupe,
         Key::Enter => Command::OpenFolder,
         Key::Z => Command::ToggleZoom,
+        Key::C => Command::ToggleCompare,
         Key::F => Command::ToggleFullScreen,
         Key::O => Command::ToggleLook,
+        Key::N => Command::NextUnreviewed,
+        Key::A => Command::ToggleFocus,
+        Key::W => Command::ToggleWarnings,
         Key::Escape => Command::Back,
         _ => return None,
     })
 }
 
-/// The commands of the keys pressed since the last frame. None while a text
-/// field is in use or a menu or dialog is open. While another control has the
-/// focus, the keys that would operate it are left to it.
-pub fn pressed(ctx: &egui::Context) -> Vec<Command> {
+/// The commands of the keys pressed since the last frame. None while a menu or
+/// dialog is open. While a text field is in use, or was in the last frame, only
+/// the one to search. While another control has the focus, the keys that would
+/// operate it are left to it.
+pub fn pressed(ctx: &egui::Context, was_typing: bool) -> Vec<Command> {
     let has_dialog = ctx.memory(|memory| memory.top_modal_layer().is_some());
-    if ctx.text_edit_focused() || Popup::is_any_open(ctx) || has_dialog {
+    if Popup::is_any_open(ctx) || has_dialog {
         return Vec::new();
     }
+    let is_typing = was_typing || ctx.text_edit_focused();
     let has_control = ctx.memory(|memory| memory.focused().is_some());
     ctx.input(|input| {
         let commands = input.events.iter().filter_map(command_of);
@@ -106,13 +148,34 @@ pub fn pressed(ctx: &egui::Context) -> Vec<Command> {
                         | Command::OpenFolder
                         | Command::Back
                 );
-                !(has_control && is_for_control)
+                match is_typing {
+                    true => *command == Command::Search,
+                    false => !(has_control && is_for_control),
+                }
             })
             .collect()
     })
 }
 
-fn command_of(event: &Event) -> Option<Command> {
+/// Takes out what was typed until the keys for the search, and these. All of it
+/// was for the photos.
+pub fn drop_until_search(events: &mut Vec<Event>) {
+    let is_search = |event: &Event| command_of(event) == Some(Command::Search);
+    let Some(last) = events.iter().rposition(is_search) else {
+        return;
+    };
+    let mut at = 0;
+    events.retain(|event| {
+        at += 1;
+        at > last + 1
+            || !matches!(
+                event,
+                Event::Key { .. } | Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Copy
+            )
+    });
+}
+
+pub(crate) fn command_of(event: &Event) -> Option<Command> {
     let &Event::Key {
         key,
         physical_key,
@@ -123,6 +186,10 @@ fn command_of(event: &Event) -> Option<Command> {
     else {
         return None;
     };
+    // It is typed with a digit on some keyboards, such as Canadian French ones.
+    if key == Key::Questionmark {
+        return None;
+    }
     let digit = physical_key.filter(|key| (Key::Num0..=Key::Num9).contains(key));
     let command = command_for(digit.unwrap_or(key), modifiers)?;
     // Holding a key down must not switch a label on and off.
@@ -172,16 +239,26 @@ mod tests {
         }
         for (key, mods, command) in [
             (Key::X, none, Command::ToggleReject),
+            (Key::X, shift, Command::KeepSelected),
+            (Key::G, none, Command::ToggleStack),
             (Key::Space, none, Command::ToggleLoupe),
             (Key::Z, none, Command::ToggleZoom),
+            (Key::C, none, Command::ToggleCompare),
             (Key::F, none, Command::ToggleFullScreen),
             (Key::Escape, none, Command::Back),
             (Key::O, none, Command::ToggleLook),
+            (Key::A, none, Command::ToggleFocus),
+            (Key::A, Modifiers::SHIFT, Command::ZoomToFocus),
+            (Key::W, none, Command::ToggleWarnings),
             (Key::Enter, none, Command::OpenFolder),
             (Key::ArrowUp, CMD, Command::OpenParent),
             (Key::A, CMD, Command::SelectAll),
             (Key::Z, CMD, Command::Undo),
             (Key::Z, CMD | shift, Command::Redo),
+            (Key::F, CMD, Command::Search),
+            (Key::C, CMD | shift, Command::CopyNames),
+            (Key::N, none, Command::NextUnreviewed),
+            (Key::R, CMD | shift, Command::Rename),
         ] {
             assert_eq!(command_for(key, mods), Some(command));
         }
@@ -190,14 +267,21 @@ mod tests {
     #[test]
     fn other_combinations_do_nothing() {
         for (key, mods) in [
-            (Key::C, Modifiers::NONE),
-            (Key::A, Modifiers::NONE),
-            (Key::F, CMD),
+            (Key::C, Modifiers::SHIFT),
+            (Key::A, CMD.plus(Modifiers::SHIFT)),
+            (Key::W, CMD),
+            (Key::F, CMD | Modifiers::SHIFT),
+            (Key::C, CMD),
+            (Key::R, CMD),
+            (Key::R, Modifiers::SHIFT),
+            (Key::N, CMD),
+            (Key::N, Modifiers::SHIFT),
             (Key::X, CMD),
             (Key::Num3, CMD),
             (Key::Num3, Modifiers::ALT),
             (Key::Z, Modifiers::CTRL),
-            (Key::X, Modifiers::SHIFT),
+            (Key::G, Modifiers::SHIFT),
+            (Key::X, CMD | Modifiers::SHIFT),
             (Key::Enter, Modifiers::SHIFT),
             (Key::ArrowUp, CMD | Modifiers::SHIFT),
             (Key::A, CMD | Modifiers::SHIFT),
@@ -221,6 +305,9 @@ mod tests {
         assert_eq!(command_of(&quote), Some(Command::Rate(3)));
         let shifted = press(Key::Num3, Some(Key::Num3), Modifiers::SHIFT, false);
         assert_eq!(command_of(&shifted), Some(Command::Rate(3)));
+        // A Canadian French keyboard has the question mark on 6.
+        let question = press(Key::Questionmark, Some(Key::Num6), Modifiers::SHIFT, false);
+        assert_eq!(command_of(&question), None);
         // Letters go by what is printed on the key.
         let z = press(Key::Z, Some(Key::W), Modifiers::NONE, false);
         assert_eq!(command_of(&z), Some(Command::ToggleZoom));

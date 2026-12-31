@@ -66,6 +66,8 @@ impl Fixture {
 
     fn save(&self, path: &Path, change: Change) -> u64 {
         let owner = Owner {
+            // Any file that is there. The folders of the tests stay easy to count.
+            photo: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into(),
             extension: "cr3".to_owned(),
             accepted: vec!["cr3".to_owned()],
         };
@@ -260,6 +262,32 @@ fn reports_a_missing_folder_without_creating_it() {
     assert!(message.contains("folder is missing"), "{message}");
     assert_eq!(data, None);
     assert!(!folder.exists());
+}
+
+#[test]
+fn saves_nothing_for_a_photo_that_is_gone() {
+    let f = Fixture::new();
+    for existing in [None, Some(EXISTING)] {
+        let path = f.path("A.xmp");
+        if let Some(content) = existing {
+            f.existing(content);
+        }
+        let before = f.names();
+        let owner = Owner {
+            photo: f.path("A.CR3"),
+            extension: "cr3".to_owned(),
+            accepted: vec!["cr3".to_owned()],
+        };
+        f.store.save(ID, path.clone(), owner, rate(5));
+        let (message, data) = f.failed();
+        assert_eq!(
+            message,
+            "The change to “A.xmp” was not saved: the photo was moved, renamed or deleted."
+        );
+        assert_eq!(data.unwrap().rating, existing.map(|_| Rating::Stars(2)));
+        assert_eq!(f.names(), before);
+        assert_eq!(fs::read_to_string(&path).ok().as_deref(), existing);
+    }
 }
 
 #[test]

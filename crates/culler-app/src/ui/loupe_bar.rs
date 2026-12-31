@@ -2,12 +2,12 @@
 
 use culler_develop::{Badge, badge};
 use eframe::egui::{
-    Align, Area, ComboBox, Frame, Id, Layout, Margin, Order, Popup, Rect, RichText, Role, Sense,
-    Stroke, Ui, WidgetInfo, vec2,
+    Align, Area, ComboBox, Frame, Id, Label, Layout, Margin, Order, Popup, Rect, RichText, Role,
+    Sense, Stroke, Ui, WidgetInfo, vec2,
 };
 
-use super::{marks, rating};
-use crate::app::CullerApp;
+use super::{marks, photo_menu, rating};
+use crate::app::{CullerApp, Mode};
 use crate::command::Command;
 use crate::library::Look;
 use crate::theme;
@@ -91,7 +91,10 @@ fn controls(ui: &mut Ui, app: &mut CullerApp) {
     ui.separator();
     look(ui, app);
     ui.separator();
+    inspection(ui, app);
+    ui.separator();
     full_screen(ui, app);
+    photo_menu::button(ui, app);
 }
 
 /// Keeps what belongs together, about this wide, in one row.
@@ -130,6 +133,10 @@ fn zoom(ui: &mut Ui, app: &mut CullerApp) {
                 "How far a click on the photo or the key Z zooms in. Scroll for any zoom.",
             );
     });
+    if app.mode == Mode::Compare {
+        // There is no next photo.
+        return;
+    }
     ui.checkbox(&mut app.settings.keeps_zoom, "Keep zoom")
         .on_hover_text("Show the same part of the next photo, just as large");
 }
@@ -155,7 +162,33 @@ fn look(ui: &mut Ui, app: &mut CullerApp) {
         _ if app.look == Look::Original => "Edits not shown",
         badge => badge_text(badge),
     };
-    ui.label(RichText::new(text).color(theme::WEAK_TEXT));
+    // In one piece, also at the end of a row.
+    ui.add(Label::new(RichText::new(text).color(theme::WEAK_TEXT)).extend());
+}
+
+fn inspection(ui: &mut Ui, app: &mut CullerApp) {
+    group(ui, 130.0, |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (is_on, text, tip, command) in [
+            (
+                app.inspection.shows_focus,
+                "Focus",
+                "Mark where the camera focused (A). Shift+A zooms there.",
+                Command::ToggleFocus,
+            ),
+            (
+                app.inspection.shows_warnings,
+                "Warnings",
+                "Mark what is pure white or pure black (W)",
+                Command::ToggleWarnings,
+            ),
+        ] {
+            let button = ui.selectable_label(is_on, text).on_hover_text(tip);
+            if button.clicked() {
+                app.run(command);
+            }
+        }
+    });
 }
 
 /// What the mark of an edited photo says.
@@ -184,6 +217,10 @@ fn full_screen(ui: &mut Ui, app: &mut CullerApp) {
     );
     if button.clicked() {
         app.run(Command::ToggleFullScreen);
+    }
+    if app.is_comparing() {
+        // That is about the loupe.
+        return;
     }
     ui.checkbox(&mut app.settings.opens_full_screen, "Open in full screen")
         .on_hover_text("Space shows a photo in full screen at once");

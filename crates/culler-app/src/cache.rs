@@ -15,7 +15,8 @@ use culler_image::PixelBuf;
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageFormat};
 
-use crate::jobs::{Look, Recipe, Size, Source};
+use crate::clipping::Packed;
+use crate::jobs::{Facts, Look, Origin, Recipe, Size, Source};
 
 /// Part of every key. Raise it when the same photo and edits give other pixels
 /// than before.
@@ -71,6 +72,13 @@ pub(crate) fn key(source: &Source, recipe: &Recipe, size: Size, look: Look) -> H
     hasher.finalize()
 }
 
+/// Another name for an image, because the photo was moved.
+pub(crate) struct Rename {
+    pub from: Hash,
+    pub to: Hash,
+    pub source: Arc<Source>,
+}
+
 /// Images up to a number of bytes, of which the least recently used go first.
 pub(crate) struct Cache {
     limit: usize,
@@ -89,36 +97,50 @@ struct State {
 }
 
 struct Entry {
-    jpeg: Arc<[u8]>,
+    stored: Stored,
     source: Arc<Source>,
     last_used: u64,
 }
 
+/// An image and what is known of it.
+#[derive(Clone)]
+struct Stored {
+    jpeg: Arc<[u8]>,
+    origin: Origin,
+    marks: Option<Arc<Packed>>,
+}
+
+impl Stored {
+    fn bytes(&self) -> usize {
+        self.jpeg.len() + self.marks.as_ref().map_or(0, |marks| marks.bytes())
+    }
+}
+
 impl State {
     /// The image stored under `key`, which then counts as just used.
-    fn get(&mut self, key: &Hash) -> Option<Arc<[u8]>> {
+    fn get(&mut self, key: &Hash) -> Option<Stored> {
         let entry = self.images.get_mut(key)?;
         self.clock += 1;
         self.by_age.remove(&entry.last_used);
         self.by_age.insert(self.clock, *key);
         entry.last_used = self.clock;
-        Some(Arc::clone(&entry.jpeg))
+        Some(entry.stored.clone())
     }
 
     fn remove(&mut self, key: &Hash) {
         if let Some(entry) = self.images.remove(key) {
-            self.used -= entry.jpeg.len();
+            self.used -= entry.stored.bytes();
             self.by_age.remove(&entry.last_used);
         }
     }
 
-    fn insert(&mut self, key: Hash, jpeg: Arc<[u8]>, source: Arc<Source>) {
+    fn insert(&mut self, key: Hash, stored: Stored, source: Arc<Source>) {
         self.clock += 1;
-        self.used += jpeg.len();
+        self.used += stored.bytes();
         self.by_age.insert(self.clock, key);
         let last_used = self.clock;
         let entry = Entry {
-            jpeg,
+            stored,
             source,
             last_used,
         };
@@ -137,7 +159,7 @@ impl State {
             }
             let entry = &self.images[key];
             if kept.is_none_or(|kept| !kept.is_with(&entry.source.path)) {
-                left -= entry.jpeg.len();
+                left -= entry.stored.bytes();
                 removed.push(*key);
             }
         }
@@ -164,15 +186,20 @@ impl Cache {
     }
 
     /// The image stored under `key`, which then counts as just used.
-    pub fn load(&self, key: &Hash) -> Option<PixelBuf> {
-        let jpeg = self.lock().get(key)?;
-        let image = image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg);
+    pub fn load(&self, key: &Hash) -> Option<(PixelBuf, Facts)> {
+        let stored = self.lock().get(key)?;
+        let image = image::load_from_memory_with_format(&stored.jpeg, ImageFormat::Jpeg);
         let image = image.ok()?.into_rgb8();
-        Some(PixelBuf {
+        let image = PixelBuf {
             width: image.width(),
             height: image.height(),
             rgb: image.into_raw(),
-        })
+        };
+        let facts = Facts {
+            origin: stored.origin,
+            marks: stored.marks.map(|marks| Arc::new(marks.unpack())),
+        };
+        Some((image, facts))
     }
 
     /// Whether there is an image under `key`. If so, it counts as just used.
@@ -184,7 +211,14 @@ impl Cache {
     /// there is no room. If nobody is waiting for it, that is, unless it
     /// `is_wanted`, it takes the place only of images of other folders. Else
     /// filling a folder that is too large would go round in circles.
-    pub fn store(&self, key: Hash, image: &PixelBuf, source: &Arc<Source>, is_wanted: bool) {
+    pub fn store(
+        &self,
+        key: Hash,
+        image: &PixelBuf,
+        facts: &Facts,
+        source: &Arc<Source>,
+        is_wanted: bool,
+    ) {
         let mut jpeg = Vec::new();
         let encoded = JpegEncoder::new_with_quality(&mut jpeg, QUALITY).encode(
             &image.rgb,
@@ -193,20 +227,41 @@ impl Cache {
             ExtendedColorType::Rgb8,
         );
         // Without its image, the photo is only decoded more often.
-        let Some(room) = self.limit.checked_sub(jpeg.len()) else {
-            return;
-        };
         if encoded.is_err() {
             return;
         }
-        let jpeg: Arc<[u8]> = jpeg.into();
+        let stored = Stored {
+            jpeg: jpeg.into(),
+            origin: facts.origin,
+            marks: facts.marks.as_ref().map(|marks| Arc::new(marks.pack())),
+        };
+        let Some(room) = self.limit.checked_sub(stored.bytes()) else {
+            return;
+        };
         let mut state = self.lock();
         state.remove(&key);
         let kept = (!is_wanted).then_some(&**source);
         if state.shrink(room, kept) {
-            state.insert(key, jpeg, Arc::clone(source));
+            state.insert(key, stored, Arc::clone(source));
         } else {
             state.full_for = Some(Arc::clone(&source.root));
+        }
+    }
+
+    /// Keeps images under other names. They are as old as before. All moves of a
+    /// lot have to come at once, since photos may have swapped their names.
+    pub fn rename(&self, renames: &[Rename]) {
+        let mut state = self.lock();
+        let taken: Vec<_> = renames
+            .iter()
+            .map(|rename| state.images.remove(&rename.from))
+            .collect();
+        for (Rename { to, source, .. }, entry) in renames.iter().zip(taken) {
+            let Some(entry) = entry else { continue };
+            state.remove(to);
+            state.by_age.insert(entry.last_used, *to);
+            let source = Arc::clone(source);
+            state.images.insert(*to, Entry { source, ..entry });
         }
     }
 
@@ -231,8 +286,12 @@ impl Cache {
         });
         for n in 0..self.limit / EACH {
             let key = blake3::hash(&n.to_le_bytes());
-            let jpeg = vec![1; EACH].into();
-            self.lock().insert(key, jpeg, Arc::clone(&source));
+            let stored = Stored {
+                jpeg: vec![1; EACH].into(),
+                origin: Origin::File,
+                marks: None,
+            };
+            self.lock().insert(key, stored, Arc::clone(&source));
         }
     }
 
@@ -252,8 +311,13 @@ mod tests {
     use culler_xmp::{Crop, Develop};
 
     use super::*;
+    use crate::clipping::Marks;
 
     const PLENTY: usize = 1 << 30;
+    const FACTS: Facts = Facts {
+        origin: Origin::CameraJpeg,
+        marks: None,
+    };
 
     fn image(level: u8) -> PixelBuf {
         PixelBuf {
@@ -285,7 +349,7 @@ mod tests {
     fn one() -> usize {
         let cache = Cache::new(PLENTY);
         let source = photo_in(&folder("/p"));
-        cache.store(number(0), &image(0), &source, true);
+        cache.store(number(0), &image(0), &FACTS, &source, true);
         cache.usage().1
     }
 
@@ -296,13 +360,36 @@ mod tests {
         assert_eq!(cache.load(&number(1)), None);
         assert!(!cache.touch(&number(1)));
         for level in [10, 90] {
-            cache.store(number(1), &image(level), &source, true);
+            cache.store(number(1), &image(level), &FACTS, &source, true);
         }
-        let found = cache.load(&number(1)).unwrap();
+        let (found, facts) = cache.load(&number(1)).unwrap();
+        assert_eq!(facts.origin, FACTS.origin);
         assert_eq!((found.width, found.height), (30, 20));
         assert!(found.rgb.iter().all(|v| v.abs_diff(90) <= 2));
         assert_eq!(cache.load(&number(2)), None);
         assert_eq!(cache.usage().0, 1);
+    }
+
+    #[test]
+    fn images_follow_photos_that_swap_their_names() {
+        let cache = Cache::new(PLENTY);
+        let source = photo_in(&folder("/p"));
+        for (n, level) in [(1, 10), (2, 90), (3, 200)] {
+            cache.store(number(n), &image(level), &FACTS, &source, true);
+        }
+        let before = cache.usage();
+        let rename = |from, to| Rename {
+            from: number(from),
+            to: number(to),
+            source: Arc::clone(&source),
+        };
+        cache.rename(&[rename(1, 2), rename(2, 1), rename(3, 4), rename(5, 6)]);
+        assert_eq!(cache.usage(), before);
+        for (n, level) in [(1, 90), (2, 10), (4, 200)] {
+            let (found, _) = cache.load(&number(n)).unwrap();
+            assert!(found.rgb[0].abs_diff(level) <= 2, "{n}");
+        }
+        assert!(!cache.touch(&number(3)) && !cache.touch(&number(6)));
     }
 
     #[test]
@@ -312,7 +399,7 @@ mod tests {
         let cache = Cache::new(size * 1000 + size / 2);
         let source = photo_in(&folder("/p"));
         for n in 0..COUNT {
-            cache.store(number(n), &image(0), &source, true);
+            cache.store(number(n), &image(0), &FACTS, &source, true);
             assert!(cache.usage().1 <= cache.limit);
             // Used all the time, in one way or the other.
             assert!(cache.load(&number(0)).is_some(), "{n}");
@@ -330,7 +417,7 @@ mod tests {
         let (first, second) = (folder("/p/first"), folder("/p/second"));
         let fill = |root: &Arc<Path>, numbers: std::ops::Range<u32>| {
             for n in numbers {
-                cache.store(number(n), &image(0), &photo_in(root), false);
+                cache.store(number(n), &image(0), &FACTS, &photo_in(root), false);
             }
         };
         let kept = |numbers: std::ops::Range<u32>| -> Vec<u32> {
@@ -346,7 +433,7 @@ mod tests {
         assert_eq!(kept(0..6), [0, 1, 2, 3]);
         // What somebody waits for has its place all the same.
         let source = photo_in(&first);
-        cache.store(number(6), &image(0), &source, true);
+        cache.store(number(6), &image(0), &FACTS, &source, true);
         assert_eq!(kept(0..7), [1, 2, 3, 6]);
         assert!(cache.is_full(&first));
 
@@ -369,7 +456,7 @@ mod tests {
         for (is_recursive, expected) in [(true, [0, 1]), (false, [10, 11])] {
             let cache = Cache::new(size * 2);
             for n in 0..2 {
-                cache.store(number(n), &image(0), &photo_in(&inside), false);
+                cache.store(number(n), &image(0), &FACTS, &photo_in(&inside), false);
             }
             for n in 10..13 {
                 let source = Source {
@@ -379,7 +466,7 @@ mod tests {
                     size: 0,
                     modified: SystemTime::UNIX_EPOCH,
                 };
-                cache.store(number(n), &image(0), &Arc::new(source), false);
+                cache.store(number(n), &image(0), &FACTS, &Arc::new(source), false);
             }
             assert!(cache.is_full(&parent));
             let state = cache.lock();
@@ -394,7 +481,7 @@ mod tests {
         let cache = Cache::new(size * 3);
         let (first, second) = (folder("/p/first"), folder("/p/second"));
         let store = |n, image: &PixelBuf, root, is_wanted| {
-            cache.store(number(n), image, &photo_in(root), is_wanted);
+            cache.store(number(n), image, &FACTS, &photo_in(root), is_wanted);
         };
         store(0, &image(0), &first, true);
         store(1, &image(0), &second, true);
@@ -424,7 +511,7 @@ mod tests {
                         if cache.load(&number(n)).is_none() {
                             let source = photo_in(root);
                             let is_wanted = n % 3 > 0;
-                            cache.store(number(n), &image(0), &source, is_wanted);
+                            cache.store(number(n), &image(0), &FACTS, &source, is_wanted);
                         }
                         assert!(cache.usage().1 <= cache.limit);
                     }
@@ -539,5 +626,29 @@ mod tests {
             let key = |recipe| key(&photo, recipe, Size::Grid, look);
             assert_eq!(key(&one), key(&five));
         }
+    }
+
+    #[test]
+    fn marks_are_kept_and_count_as_memory() {
+        // Every other pixel, so that they take some.
+        let mut picture = image(100);
+        for pixel in picture.rgb.as_chunks_mut::<3>().0.iter_mut().step_by(2) {
+            *pixel = [255; 3];
+        }
+        let facts = Facts {
+            origin: Origin::RawData,
+            marks: Some(Arc::new(Marks::of(&picture))),
+        };
+        let cache = Cache::new(PLENTY);
+        let source = photo_in(&folder("a"));
+        cache.store(number(0), &image(0), &FACTS, &source, true);
+        let (_, without) = cache.usage();
+        cache.store(number(0), &image(0), &facts, &source, true);
+        assert!(cache.usage().1 > without);
+        let (_, found) = cache.load(&number(0)).unwrap();
+        assert_eq!(found.origin, Origin::RawData);
+        assert_eq!(found.marks.unwrap().white, 0.5);
+        cache.store(number(0), &image(0), &FACTS, &source, true);
+        assert_eq!(cache.usage(), (1, without));
     }
 }

@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 
 use super::facts::{self, Row};
-use super::{display, grid, loupe_bar, marks, rating, status};
+use super::{display, grid, inspect, loupe_bar, marks, part, rating, status};
 use crate::app::{CullerApp, Mode};
 use crate::library::{Look, Size};
 use crate::theme;
@@ -29,7 +29,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             ui.set_width(width - margin.sum().x);
             let selected = match app.mode {
                 Mode::Grid => app.selection.ids(),
-                Mode::Loupe => Vec::new(),
+                Mode::Loupe | Mode::Compare => Vec::new(),
             };
             match app.selection.focused() {
                 Some(id) if app.photo(id).is_some() => contents(ui, app, id, &selected),
@@ -75,12 +75,18 @@ fn contents(ui: &mut Ui, app: &mut CullerApp, id: PhotoId, selected: &[PhotoId])
     ui.add_space(4.0);
     display::show(ui, shown, selected.len() > 1);
     ui.add_space(2.0);
+    inspect::histogram(ui, app, id);
     let Some(photo) = app.photo(id) else {
         return;
     };
     section(ui, "File", &facts::about_file(photo, framing.as_ref()));
     match &metadata {
-        Some(metadata) => section(ui, "Photo", &facts::about_photo(metadata)),
+        Some(metadata) => {
+            let reading = app.library.reading(id);
+            let correction = reading.map(|reading| reading.correction);
+            let rows = facts::about_photo(metadata, correction.unwrap_or_default());
+            section(ui, "Photo", &rows);
+        }
         None if !is_read => {
             ui.label(RichText::new("Reading the photo…").color(theme::WEAK_TEXT));
         }
@@ -143,6 +149,11 @@ fn preview(ui: &mut Ui, app: &mut CullerApp, id: PhotoId) {
         false => grid::fit(size, area),
     };
     grid::paint_image(ui.painter(), &texture, place, eframe::egui::Color32::WHITE);
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(area));
+    inspect::warnings(ui, app, &painter, id, &[Size::Grid], place);
+    part::show(ui, app, &painter, id, place);
+    // Last, as the rectangle may be hardly larger and would cover it.
+    inspect::focus(app, &painter, id, &[Size::Grid], place);
     let develop = app.photo(id).and_then(|photo| photo.xmp.develop.as_ref());
     let badge = badge(develop);
     if badge != Badge::None && look == Look::Edited {

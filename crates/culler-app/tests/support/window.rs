@@ -1,6 +1,7 @@
 //! The whole window, drawn off screen.
 #![allow(dead_code)]
 
+use culler_app::app::open_in::{OtherApps, is_gone};
 use culler_app::app::{Config, CullerApp};
 use culler_app::settings::SettingsFile;
 use culler_app::tree::Root;
@@ -38,6 +39,17 @@ impl eframe::App for WithText {
     }
 }
 
+/// Tests hand nothing to a real app.
+fn no_apps() -> OtherApps {
+    OtherApps {
+        apps_for: Arc::new(|_| Vec::new()),
+        open: Arc::new(|_, _, _| panic!("nobody asked to open photos")),
+        show: Arc::new(|_| panic!("nobody asked to show photos")),
+        choose: Arc::new(|_| panic!("nobody asked for an app")),
+        is_gone: Arc::new(is_gone),
+    }
+}
+
 pub struct Window {
     pub harness: Harness<'static, WithText>,
 }
@@ -60,6 +72,7 @@ impl Fixture {
             volumes: Arc::new(Vec::new),
             icons: Arc::new(|_, _| None),
             choose_folder: Arc::new(|_, _| panic!("nobody asked for a folder")),
+            other_apps: no_apps(),
             problem: None,
             unsaved: Unsaved::open(self.config.path().join("unsaved.txt")),
         }

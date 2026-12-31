@@ -3,7 +3,7 @@
 use culler_core::SortKey;
 use eframe::egui::{Align, ComboBox, Layout, Ui, vec2};
 
-use super::{filter_bar, marks};
+use super::{clocks, filter_bar, marks, search, stacks};
 use crate::app::CullerApp;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
@@ -17,6 +17,10 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             panel_button(ui, "details", false, &mut app.settings.shows_details);
             gap(ui);
             order(ui, app);
+            gap(ui);
+            stacks::controls(ui, app);
+            gap(ui);
+            search::button(ui, app);
             gap(ui);
             let rest = Layout::left_to_right(Align::Center);
             ui.with_layout(rest, |ui| filter_bar::active(ui, app));
@@ -52,15 +56,19 @@ fn choice<T: PartialEq + Copy>(
     width: f32,
     value: &mut T,
     options: &[(T, &str)],
+    more: impl FnOnce(&mut Ui),
 ) -> eframe::egui::Response {
     let current = options.iter().find(|(option, _)| option == value);
     ComboBox::from_id_salt(id)
         .width(width)
+        // So that the menu needs no scroll bar.
+        .height(300.0)
         .selected_text(current.map_or("", |(_, text)| text))
         .show_ui(ui, |ui| {
             for (option, text) in options {
                 ui.selectable_value(value, *option, *text);
             }
+            more(ui);
         })
         .response
 }
@@ -91,5 +99,8 @@ fn order(ui: &mut Ui, app: &mut CullerApp) {
         (SortKey::Size, "File size"),
         (SortKey::Modified, "Date modified"),
     ];
-    choice(ui, "sort", 104.0, &mut app.sort.key, &options).on_hover_text("Sort by");
+    let mut key = app.sort.key;
+    let more = |ui: &mut Ui| clocks::menu(ui, app);
+    choice(ui, "sort", 104.0, &mut key, &options, more).on_hover_text("Sort by");
+    app.sort.key = key;
 }

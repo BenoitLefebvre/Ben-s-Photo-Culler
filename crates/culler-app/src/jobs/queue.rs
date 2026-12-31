@@ -1,11 +1,11 @@
 //! The order in which jobs are done.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use culler_core::PhotoId;
 
-use super::{Job, Look, Size, TASKS, Task, estimate};
+use super::{Job, Look, Size, Source, TASKS, Task, estimate};
 
 /// Lower is sooner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,6 +61,8 @@ struct State {
     /// Jobs started whose result the library does not have yet, by key and
     /// revision, and whether somebody waits for them.
     started: HashMap<(JobKey, u64), bool>,
+    /// Photos of which something was read when their file was not the one listed.
+    doubtful: HashSet<PhotoId>,
     arrivals: u64,
     /// Jobs being done that nobody was waiting for, and whether one of them
     /// takes much memory.
@@ -509,12 +511,39 @@ impl Queue {
         self.lock().started.remove(&key);
     }
 
+    /// The waiting jobs of a photo that was moved will read it where it is now.
+    pub fn relocate(&self, photo: PhotoId, source: &Arc<Source>) {
+        let mut state = self.lock();
+        for task in TASKS {
+            let order = state.orders.get(&(photo, task)).copied();
+            if let Some(waiting) = order.and_then(|order| state.waiting.get_mut(&order)) {
+                waiting.job.source = Arc::clone(source);
+            }
+        }
+    }
+
+    /// The result of a job may be that of another file, or of none. To be called
+    /// before the library gets it.
+    pub fn doubt(&self, photo: PhotoId) {
+        self.lock().doubtful.insert(photo);
+    }
+
+    pub fn is_doubtful(&self, photo: PhotoId) -> bool {
+        self.lock().doubtful.contains(&photo)
+    }
+
+    /// Whether there was a `doubt` since the last time.
+    pub fn take_doubt(&self, photo: PhotoId) -> bool {
+        self.lock().doubtful.remove(&photo)
+    }
+
     /// Drops the waiting jobs of one photo.
     pub fn forget(&self, photo: PhotoId) {
         let mut state = self.lock();
         for task in TASKS {
             state.remove(&(photo, task));
         }
+        state.doubtful.remove(&photo);
         drop(state);
         // Others may have waited for these to go first.
         self.changed.notify_all();

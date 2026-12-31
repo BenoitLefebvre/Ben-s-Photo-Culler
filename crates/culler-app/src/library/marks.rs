@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use culler_core::{Edit, Item, PhotoId, Step};
+use culler_core::{Edit, Entry, Item, PhotoId, Step};
 use culler_xmp::{Change, Label, Rating};
 
 use super::Library;
@@ -41,17 +41,32 @@ impl Library {
         self.finish_marks();
     }
 
-    /// Takes back the last `mark`, on every photo it changed. If that is not
-    /// possible for some, `notice` says so. Returns the photos that are different
-    /// now.
+    /// Takes back what the user did last: a `mark`, on every photo it changed, or
+    /// work on files, which only begins here; see `file_progress`. If that is not
+    /// possible, or not for some, `notice` says so. Returns the photos that have
+    /// another rating or label now.
     pub fn undo(&mut self) -> Vec<PhotoId> {
+        let is_files = matches!(self.undo.next_undo(), Some(Entry::Files(_)));
+        if self.is_history_busy() || is_files && self.is_file_undo_refused() {
+            return Vec::new();
+        }
+        self.notice = None;
+        let edit = match self.undo.undo() {
+            Some(Entry::Marks(edit)) => edit,
+            Some(Entry::Files(number)) => {
+                self.undo_files(number);
+                return Vec::new();
+            }
+            None => return Vec::new(),
+        };
         let mut kept = Kept::default();
         let mut changed = Vec::new();
+        self.step_clocks(&edit.clocks, true);
         for Item {
             photo,
             rating,
             label,
-        } in self.undo.undo().unwrap_or_default().items
+        } in edit.items
         {
             let Some(&index) = self.index.get(&photo) else {
                 continue;
@@ -80,12 +95,25 @@ impl Library {
         changed
     }
 
-    /// Does again what was undone last. Returns the photos that are different
-    /// now.
+    /// Does again what was undone last. Returns the photos that have another
+    /// rating or label now.
     pub fn redo(&mut self) -> Vec<PhotoId> {
+        let is_files = matches!(self.undo.next_redo(), Some(Entry::Files(_)));
+        if self.is_history_busy() || is_files && self.is_file_undo_refused() {
+            return Vec::new();
+        }
         self.notice = None;
+        let edit = match self.undo.redo() {
+            Some(Entry::Marks(edit)) => edit,
+            Some(Entry::Files(number)) => {
+                self.redo_files(number);
+                return Vec::new();
+            }
+            None => return Vec::new(),
+        };
         let mut changed = Vec::new();
-        for item in self.undo.redo().unwrap_or_default().items {
+        self.step_clocks(&edit.clocks, false);
+        for item in edit.items {
             if let Some(&index) = self.index.get(&item.photo) {
                 let after = Change {
                     rating: item.rating.map(|step| step.after),

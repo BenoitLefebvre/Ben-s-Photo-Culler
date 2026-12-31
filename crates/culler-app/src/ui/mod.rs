@@ -1,19 +1,31 @@
 //! What the window shows. Each part draws from [`CullerApp`] and changes it.
 
+mod clocks;
+mod compare;
 pub mod details;
 mod display;
 mod facts;
+mod file_work;
 pub mod filter_bar;
 pub mod folders;
 pub mod grid;
 mod icon;
+mod inspect;
 mod loupe;
 mod loupe_bar;
 mod marks;
 mod message;
+mod name_bar;
+mod open_in;
+mod part;
 mod path_bar;
+mod photo_menu;
 mod rating;
-mod status;
+mod rename;
+pub(crate) mod search;
+mod shortcuts;
+mod stacks;
+pub(crate) mod status;
 mod tile;
 mod toolbar;
 
@@ -24,7 +36,7 @@ use eframe::egui::{self, CentralPanel, Frame, IdSalt, Margin, Panel, RichText, U
 
 use crate::app::{CullerApp, Mode};
 use crate::command::Command;
-use crate::library::Look;
+use crate::library::{Look, STILL_MOVING};
 use crate::settings::{DETAILS_WIDTHS, FOLDERS_WIDTHS};
 use crate::theme;
 
@@ -32,16 +44,21 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     if app.is_full_screen() {
         let rect = ui.max_rect();
         loupe::show_full_screen(ui, app);
+        open_in::problems_over(ui, app, rect);
         message::show(ui, app, rect);
-        status::quit_dialog(ui, app);
+        photo_menu::question(ui, app);
+        shortcuts::show(ui, app);
+        open_in::quit_dialog(ui, app);
         return;
     }
+    name_bar::show(ui, app);
     let bar = Frame::new()
         .fill(theme::PANEL)
         .inner_margin(Margin::symmetric(8, 5));
     Panel::top("toolbar")
         .frame(bar)
         .show(ui, |ui| toolbar::show(ui, app));
+    search::show(ui, app);
     filter_bar::show(ui, app);
     Panel::top("path")
         .frame(bar.inner_margin(Margin::symmetric(8, 3)))
@@ -50,6 +67,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         .frame(bar)
         .show(ui, |ui| status::show(ui, app));
     status::problems(ui, app, bar);
+    open_in::problems(ui, app, bar);
 
     side_panels(ui, app);
 
@@ -58,7 +76,12 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         .frame(photos)
         .show(ui, |ui| photos_or_message(ui, app));
     message::show(ui, app, shown.response.rect);
-    status::quit_dialog(ui, app);
+    // Before the clocks, which can be opened from there: Escape is for them.
+    rename::show(ui, app);
+    clocks::show(ui, app);
+    photo_menu::question(ui, app);
+    shortcuts::show(ui, app);
+    open_in::quit_dialog(ui, app);
 }
 
 /// The folders and the details, no wider than leaves room for the photos. If
@@ -156,6 +179,10 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
             let text = status::with_hint(&fault);
             return message(ui, "This folder cannot be shown", &text);
         }
+        if app.library.waits_for_files() {
+            let text = format!("The photos in “{folder}” appear when that is done.");
+            return message(ui, STILL_MOVING, &text);
+        }
         if !app.library.is_listed() {
             return message(
                 ui,
@@ -171,12 +198,19 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
         return message(ui, "No photos here", &text);
     }
     let has_match = app.library.photos().is_empty() || !app.selection.visible().is_empty();
+    let is_not_found = search::finds_nothing(app);
     let no_match = match app.undecided() {
+        _ if is_not_found => "No photo has this in its name".to_owned(),
+        0 if app.search.is_on() => "The filter hides what was found".to_owned(),
         0 => "No photos match the filter".to_owned(),
         left => format!(
             "No matches yet, {} left to read",
             status::plural(left, "photo")
         ),
+    };
+    let clear = match is_not_found {
+        true => "Clear search",
+        false => "Clear filter",
     };
     if !has_match && app.tiles.is_empty() {
         let count = status::plural(app.library.photos().len(), "photo");
@@ -184,24 +218,14 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
         message(ui, &no_match, &text);
         ui.vertical_centered(|ui| {
             ui.add_space(8.0);
-            if ui.button("Clear filter").clicked() {
-                app.filter = Default::default();
-                app.view_changed();
+            if ui.button(clear).clicked() {
+                show_again(app, is_not_found);
             }
         });
         return;
     }
-    if !has_match
-        && note(
-            ui,
-            "filtered",
-            &no_match,
-            "Clear filter",
-            "Show all photos again",
-        )
-    {
-        app.filter = Default::default();
-        app.view_changed();
+    if !has_match && note(ui, "filtered", &no_match, clear, "Show all photos again") {
+        show_again(app, is_not_found);
     }
     let has_note = app.look == Look::Original;
     if has_note
@@ -215,9 +239,23 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
     {
         app.run(Command::ToggleLook);
     }
+    if app.inspection.shows_warnings && app.mode != Mode::Loupe {
+        inspect::note(ui, app);
+    }
     match app.mode {
         Mode::Grid => grid::show(ui, app),
         Mode::Loupe => loupe::show(ui, app),
+        Mode::Compare => compare::show(ui, app),
+    }
+}
+
+/// Ends the search or else the filter, whichever hides all photos.
+fn show_again(app: &mut CullerApp, is_not_found: bool) {
+    if is_not_found {
+        app.end_search();
+    } else {
+        app.filter = Default::default();
+        app.view_changed();
     }
 }
 

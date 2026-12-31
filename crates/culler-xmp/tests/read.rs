@@ -41,6 +41,7 @@ fn reads_the_attribute_form() {
             sidecar_for_extension: Some("CR3".into()),
             keywords: Vec::new(),
             copyright: None,
+            is_from_lightroom: false,
         }
     );
 }
@@ -522,4 +523,45 @@ fn sample_sidecars_use_neither_point_color_nor_ai() {
         blocks += 1;
     }
     assert_eq!(blocks, 11);
+}
+
+const HISTORY: &str = r#"<xmpMM:History xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/"
+    xmlns:stEvt="http://ns.adobe.com/xap/1.0/sType/ResourceEvent#"><rdf:Seq>"#;
+
+#[test]
+fn knows_the_photos_that_have_been_in_lightroom() {
+    let is_from = |attributes: &str, body: &str| read(attributes, body).is_from_lightroom;
+    let history = |items: &str| format!("{HISTORY}{items}</rdf:Seq></xmpMM:History>");
+    let lightroom = "Adobe Photoshop Lightroom Classic 16.0.1 (Macintosh)";
+    let other = "Adobe Photoshop Camera Raw 17.0 (Macintosh)";
+    for (agent, expected) in [(lightroom, true), (other, false)] {
+        let attribute = format!(
+            r#"<rdf:li stEvt:action="derived"/><rdf:li stEvt:action="saved" stEvt:softwareAgent="{agent}"/>"#
+        );
+        let element = format!(
+            r#"<rdf:li rdf:parseType="Resource"><stEvt:softwareAgent>{agent}</stEvt:softwareAgent></rdf:li>"#
+        );
+        assert_eq!(is_from("", &history(&attribute)), expected, "{agent}");
+        assert_eq!(is_from("", &history(&element)), expected, "{agent}");
+        let tool = format!(r#"xmp:CreatorTool="{agent}""#);
+        assert_eq!(is_from(&tool, ""), expected, "{agent}");
+        let tool = format!("<xmp:CreatorTool>{agent}</xmp:CreatorTool>");
+        assert_eq!(is_from("", &tool), expected, "{agent}");
+    }
+    let keyword = "<dc:subject xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><rdf:Bag>\
+                   <rdf:li>Lightroom</rdf:li></rdf:Bag></dc:subject>";
+    assert!(!is_from("", keyword), "a word elsewhere says nothing");
+}
+
+#[test]
+fn a_photo_that_lightroom_exported_need_not_be_in_its_catalog() {
+    let from_lightroom = || XmpData {
+        is_from_lightroom: true,
+        ..XmpData::default()
+    };
+    let is_from = |sidecar, embedded| merge(sidecar, embedded).is_from_lightroom;
+    assert!(is_from(Some(from_lightroom()), None));
+    assert!(is_from(Some(from_lightroom()), Some(XmpData::default())));
+    assert!(!is_from(None, Some(from_lightroom())));
+    assert!(!is_from(Some(XmpData::default()), Some(from_lightroom())));
 }

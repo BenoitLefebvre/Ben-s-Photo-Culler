@@ -24,7 +24,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::bench::{self, sample};
-use crate::jobs::Made;
+use crate::jobs::{Facts, Made};
 
 /// What the textures of photos and of folder icons may take, which are not there
 /// without a window.
@@ -81,8 +81,12 @@ impl Library {
             let id = PhotoId(1_000_000 + photo);
             let before = self.tools.images().used();
             let key = (id, Size::Large, Look::Edited);
+            let facts = Facts {
+                origin: Origin::File,
+                marks: None,
+            };
             self.tools
-                .change_images(|images| images.insert(key, Arc::new(image), 0));
+                .change_images(|images| images.insert(key, Arc::new(image), facts, 0));
             if self.tools.images().used() == before {
                 break;
             }
@@ -275,9 +279,9 @@ fn hidden(full: &mut Full) {
     let mut bytes = 0;
     for finished in full.library.finished.try_iter() {
         if let Finished::Image { job, result, .. } = finished
-            && let Ok(Made::Pixels { image, .. }) = result
+            && let Ok(Made::Pixels { image, facts, .. }) = result
         {
-            bytes += image.rgb.len();
+            bytes += facts.bytes_with(&image);
             wanted.remove(&(job.photo, job.task));
         }
     }

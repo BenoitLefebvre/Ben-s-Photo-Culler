@@ -4,9 +4,19 @@
 //! draws. Nothing here reads a file or waits. A new frame is asked for by
 //! `Library` and `Tree` when they have news, and by egui for input.
 
+mod clocks;
+mod compare;
+mod file_work;
 mod filter;
 mod folders;
+mod inspect;
 mod loupe;
+pub mod open_in;
+mod progress;
+mod rename;
+mod search;
+mod shortcuts;
+mod stacks;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,10 +29,11 @@ use culler_xmp::{Change, Rating};
 use eframe::egui::{self, ViewportCommand};
 
 use crate::command::{self, Command};
+use crate::exposure::Exposures;
 use crate::icons::{IconSource, Icons, system};
-use crate::library::{Library, LibraryConfig, Look};
+use crate::library::{Library, LibraryConfig, Look, UndoHint};
 use crate::platform;
-use crate::quit::Quit;
+use crate::quit::{self, Quit};
 use crate::settings::{Settings, SettingsFile};
 use crate::textures::Textures;
 use crate::theme;
@@ -32,8 +43,20 @@ use crate::ui::filter_bar::{BarState, Choices};
 use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
+pub(crate) use clocks::{AROUND, Cameras, ClockWindow, Draft, Moment};
+use compare::CompareState;
+pub(crate) use compare::Pane;
+use file_work::FileWorkState;
+use inspect::Inspection;
+pub(crate) use inspect::why_no_focus;
 use loupe::LoupeState;
 pub(crate) use loupe::{Around, Message, Said};
+use open_in::{OpenIn, OtherApps};
+pub(crate) use rename::{About, Names, Refusal, RenameWindow, Stage};
+pub(crate) use search::NameSearch;
+use shortcuts::Shortcuts;
+pub(crate) use stacks::InStack;
+use stacks::StackState;
 
 /// How often the grid is sorted again while metadata arrives.
 const SORT_INTERVAL: Duration = Duration::from_millis(300);
@@ -51,6 +74,7 @@ pub struct Config {
     pub volumes: ListVolumes,
     pub icons: IconSource,
     pub choose_folder: ChooseFolder,
+    pub other_apps: OtherApps,
     /// What is wrong with the app as installed.
     pub problem: Option<String>,
     pub unsaved: Unsaved,
@@ -86,7 +110,10 @@ impl Config {
         Self {
             unsaved: Unsaved::open(config_folder.join("unsaved.txt")),
             problem: missing_decoder(&decoder),
-            library: LibraryConfig::new(decoder),
+            library: LibraryConfig {
+                journal: Some(config_folder.join("file-work.jsonl")),
+                ..LibraryConfig::new(decoder)
+            },
             settings,
             settings_file,
             places,
@@ -96,6 +123,7 @@ impl Config {
                 platform::choose_folder(&start, message, chosen);
             }),
             icons: system(),
+            other_apps: open_in::system(),
         }
     }
 }
@@ -117,6 +145,8 @@ pub enum Mode {
     Grid,
     /// The focused photo fills the space of the grid.
     Loupe,
+    /// Two to four selected photos share it.
+    Compare,
 }
 
 /// What the grid shows in one place.
@@ -131,15 +161,10 @@ pub(crate) enum Cell {
 pub(crate) struct Summary {
     /// How often the photos have been counted.
     pub number: usize,
-    pub rated: usize,
+    /// How many are rated, labeled or rejected.
+    pub reviewed: usize,
     /// What the filter bar lists.
     pub options: BTreeMap<Section, Options>,
-}
-
-impl Summary {
-    fn count_rated(&mut self, photo: &Photo) {
-        self.rated += usize::from(matches!(photo.xmp.rating, Some(Rating::Stars(1..))));
-    }
 }
 
 pub struct CullerApp {
@@ -155,8 +180,16 @@ pub struct CullerApp {
     pub(crate) grid: GridState,
     pub(crate) panel: PanelState,
     pub(crate) filter_bar: BarState,
+    pub(crate) search: NameSearch,
     pub(crate) filter_choices: Choices,
     pub(crate) loupe: LoupeState,
+    pub(crate) compare: CompareState,
+    pub(crate) stacks: StackState,
+    pub(crate) clocks: ClockWindow,
+    pub(crate) rename: Option<RenameWindow>,
+    pub(crate) open_in: OpenIn,
+    pub(crate) file_work: FileWorkState,
+    pub(crate) inspection: Inspection,
     pub(crate) message: Message,
     pub(crate) icons: Icons,
     pub(crate) choose_folder: ChooseFolder,
@@ -174,7 +207,14 @@ pub struct CullerApp {
     settings_file: SettingsFile,
     pub(crate) unsaved: Unsaved,
     /// Something is not saved yet, for those who may end the app.
+    /// Also while files are being moved.
     pub(crate) is_unsaved: Arc<AtomicBool>,
+    /// The same for photos on their way to other apps, see `quit::calls_off`.
+    pub(crate) is_handing_over: Arc<AtomicBool>,
+    /// Set by the system before it asks the window to close for a logout, a restart
+    /// or a shutdown.
+    #[doc(hidden)]
+    pub is_logout: Arc<AtomicBool>,
     /// Photos that keep their place in the grid whatever changes about them, as
     /// they were when they got it: the focused and the selected ones, and until
     /// the focus moves, those that were before. So what was just rated stays
@@ -196,6 +236,11 @@ pub struct CullerApp {
     /// does nothing to photos or folders. Whatever a click outside of menus does to
     /// them must check this first: `response.clicked() && !app.is_dismissing`.
     pub(crate) is_dismissing: bool,
+    /// When and where a click closed a window. Its second half, if it becomes a
+    /// double click, does nothing to what was behind.
+    closed_by_click: Option<(f64, egui::Pos2)>,
+    /// The photos are in another order than when they were last drawn.
+    is_reordered: bool,
     /// The pointer was used, and another click may follow. Until then nothing
     /// that a click causes may move the cells: see `settle`.
     is_settling: bool,
@@ -205,6 +250,12 @@ pub struct CullerApp {
     is_reveal_due: bool,
     /// The focus that was highlighted when the last frame was done.
     seen_focus: Option<Cell>,
+    /// The keyboard was in a text field when the last frame was done, so what is
+    /// typed is for that.
+    was_typing: bool,
+    pub(crate) shortcuts: Shortcuts,
+    /// Text for the clipboard.
+    copied: Option<String>,
     /// Where each photo was in the library when last looked up.
     index: HashMap<PhotoId, usize>,
     /// The photos have changed since the grid was last sorted.
@@ -220,9 +271,13 @@ impl CullerApp {
         theme::apply(ctx);
         let waker = ctx.clone();
         let wake = Arc::new(move || waker.request_repaint_after(WAKE_DELAY));
-        let library = Library::new(config.library, wake.clone());
+        let mut library = Library::new(config.library, wake.clone());
+        library.set_clocks(config.settings.clocks.clone());
         let tree = Tree::new(config.places, config.volumes, wake.clone());
+        let waker = ctx.clone();
+        let exposures = Exposures::new(move || waker.request_repaint());
         let icons = Icons::new(config.icons, wake.clone());
+        let open_in = OpenIn::new(config.other_apps, wake.clone());
         config.settings_file.when_it_fails(wake);
         let mut app = Self {
             library,
@@ -236,8 +291,16 @@ impl CullerApp {
             grid: GridState::default(),
             panel: PanelState::default(),
             filter_bar: BarState::default(),
+            search: NameSearch::default(),
             filter_choices: Choices::default(),
             loupe: LoupeState::default(),
+            compare: CompareState::default(),
+            stacks: StackState::default(),
+            clocks: ClockWindow::default(),
+            rename: None,
+            open_in,
+            file_work: FileWorkState::default(),
+            inspection: Inspection::new(exposures),
             message: Message::default(),
             icons,
             choose_folder: config.choose_folder,
@@ -251,6 +314,8 @@ impl CullerApp {
             settings_file: config.settings_file,
             unsaved: config.unsaved,
             is_unsaved: Arc::default(),
+            is_handing_over: Arc::default(),
+            is_logout: Arc::default(),
             held: HashMap::new(),
             passing: HashSet::new(),
             counted_for: Filter::default(),
@@ -258,10 +323,15 @@ impl CullerApp {
             last_click: None,
             first_click: None,
             is_dismissing: false,
+            closed_by_click: None,
+            is_reordered: false,
             is_settling: false,
             is_release_due: false,
             is_reveal_due: false,
             seen_focus: None,
+            was_typing: false,
+            shortcuts: Shortcuts::default(),
+            copied: None,
             index: HashMap::new(),
             is_stale: false,
             had_fault: false,
@@ -279,6 +349,7 @@ impl CullerApp {
     pub fn open(&mut self, folder: PathBuf) {
         self.leave(&folder);
         self.leave_filter(&folder);
+        self.leave_search(&folder);
         self.library
             .open(folder.clone(), self.settings.include_subfolders);
         self.tiles = Arc::clone(self.library.folders());
@@ -290,6 +361,10 @@ impl CullerApp {
         self.grid.start_over(false);
         self.textures.clear();
         self.held.clear();
+        self.stacks = StackState::default();
+        self.clocks = ClockWindow::default();
+        self.rename = None;
+        self.open_in.question = None;
         self.clicked = None;
         self.last_click = None;
         self.first_click = None;
@@ -314,6 +389,8 @@ impl CullerApp {
                 self.rate_by_key(rating);
                 self.show_marks_of(focused);
             }
+            Command::KeepSelected => self.keep_selected(),
+            Command::ToggleStack => self.toggle_focused_stack(),
             Command::ToggleLabel(label) => {
                 let targets = self.targets();
                 let has_label = |photo: &Photo| photo.xmp.label.as_ref() == Some(&label);
@@ -329,6 +406,7 @@ impl CullerApp {
             }
             Command::ToggleLoupe if self.mode == Mode::Grid => self.open_loupe(),
             Command::ToggleLoupe | Command::Back => self.step_back(),
+            Command::ToggleCompare => self.toggle_compare(),
             Command::ToggleFullScreen => self.toggle_full_screen(),
             Command::OpenFolder => {
                 if let Some(folder) = self.tile.clone() {
@@ -348,6 +426,10 @@ impl CullerApp {
                     self.change_selection(Selection::select_all);
                 }
             }
+            Command::Search => self.open_search(),
+            Command::NextUnreviewed => self.go_to_unreviewed(),
+            Command::CopyNames => self.copy_names_by_key(),
+            Command::Rename => self.open_rename(self.compared_or_targets()),
             Command::ToggleZoom => self.loupe.toggle = Some(Around::Pointer),
             Command::ToggleLook => {
                 self.look = match self.look {
@@ -363,26 +445,53 @@ impl CullerApp {
                     self.say(Said::Text(text.into()));
                 }
             }
+            Command::ToggleFocus => self.toggle_focus(),
+            Command::ZoomToFocus => self.loupe.toggle = Some(Around::Focus),
+            Command::ToggleWarnings => {
+                self.inspection.shows_warnings = !self.inspection.shows_warnings;
+            }
             Command::Undo => {
-                let changed = self.library.undo();
-                self.refresh();
-                self.tell_what_changed("Undone", &changed);
+                let hint = self.library.next_undo();
+                if self.may_change_files(hint, "undo it", "Cmd+Z") {
+                    self.step_history("Undone", Library::undo);
+                }
             }
             Command::Redo => {
-                let changed = self.library.redo();
-                self.refresh();
-                self.tell_what_changed("Redone", &changed);
+                let hint = self.library.next_redo();
+                if self.may_change_files(hint, "do it again", "Shift+Cmd+Z") {
+                    self.step_history("Redone", Library::redo);
+                }
             }
         }
+    }
+
+    /// Nobody would see files move that are not in the open folder. So the first
+    /// `keys` only tell what would happen. They count again once that message is
+    /// gone.
+    fn may_change_files(&mut self, hint: Option<UndoHint>, what: &str, keys: &str) -> bool {
+        let Some(UndoHint::Files {
+            text,
+            is_elsewhere: true,
+        }) = hint
+        else {
+            return true;
+        };
+        let question = format!("This was in another folder: {text}. Press {keys} again to {what}.");
+        if self.library.notice() == Some(&question) {
+            return true;
+        }
+        self.library.notify(question);
+        false
     }
 
     fn move_focus(&mut self, dx: isize, dy: isize, extend: bool) {
         match self.mode {
             Mode::Grid => self.move_in_grid(dx, dy, extend),
             // Here up and down are the previous and next photo too.
-            Mode::Loupe => {
+            Mode::Loupe if !self.is_comparing() => {
                 self.change_selection(|selection| selection.move_by(dx + dy, 0, 1, false));
             }
+            Mode::Loupe | Mode::Compare => self.move_in_compare(dx + dy),
         }
         self.release();
         self.grid.reveal_focus();
@@ -425,7 +534,8 @@ impl CullerApp {
         if let Some(at) = pressed {
             let layer = ctx.layer_id_at(at);
             let is_beside = layer.is_none_or(|layer| layer.order < egui::Order::Foreground);
-            self.is_dismissing = is_beside && egui::Popup::is_any_open(ctx);
+            self.is_dismissing =
+                (is_beside && egui::Popup::is_any_open(ctx)) || self.is_second_half(ctx, at);
         }
         let (is_click, count) = ctx.input(|input| {
             let is_release = |event: &&egui::Event| {
@@ -438,7 +548,32 @@ impl CullerApp {
             let last = self.last_click.take();
             // With both halves in one frame, nothing moved in between.
             self.first_click = last.filter(|_| count == 1);
+            self.stacks.notice_click();
         }
+    }
+
+    /// To be called when a window has closed. If that was by a click, a second one
+    /// right after it was meant for the window.
+    pub(crate) fn note_closed(&mut self, ctx: &egui::Context) {
+        self.closed_by_click = ctx.input(|input| {
+            let at = input.pointer.interact_pos();
+            at.filter(|_| input.pointer.any_click())
+                .map(|at| (input.time, at))
+        });
+    }
+
+    fn is_second_half(&mut self, ctx: &egui::Context, at: egui::Pos2) -> bool {
+        let now = ctx.input(|input| input.time);
+        // The sheet closes before this, maybe by a click that is all in this frame.
+        let earlier = self.closed_by_click.take_if(|(time, _)| *time < now);
+        let Some((time, first)) = earlier else {
+            return false;
+        };
+        ctx.options(|options| {
+            let options = &options.input_options;
+            now - time <= options.max_double_click_delay
+                && first.distance(at) <= options.max_click_dist
+        })
     }
 
     /// Opens what the first of the two clicks was on. `seen` is what is there
@@ -494,7 +629,7 @@ impl CullerApp {
         let (selection, clicked) = (&self.selection, self.clicked);
         self.held
             .retain(|&id, _| selection.contains(id) || clicked == Some(id));
-        if self.held.len() != count {
+        if self.renew_stacks() || self.held.len() != count {
             self.arrange();
         }
     }
@@ -559,7 +694,7 @@ impl CullerApp {
     pub(crate) fn targets(&self) -> Vec<PhotoId> {
         match self.mode {
             Mode::Grid => self.selection.ids(),
-            Mode::Loupe => self.selection.focused().into_iter().collect(),
+            Mode::Loupe | Mode::Compare => self.selection.focused().into_iter().collect(),
         }
     }
 
@@ -610,7 +745,7 @@ impl CullerApp {
     fn rate(&mut self, targets: &[PhotoId], rating: Rating) -> bool {
         // Before anything can move, and held so that it is still there after.
         let next = match targets {
-            [single] if self.settings.auto_advance => self.after(*single),
+            [single] if self.settings.auto_advance && !self.is_comparing() => self.after(*single),
             _ => None,
         };
         self.hold(next.as_slice());
@@ -669,17 +804,23 @@ impl CullerApp {
             }
             photo.is_some()
         });
+        self.search.follow(self.library.photos());
         self.arrange();
         self.is_stale = false;
         self.sorted_at = Instant::now();
     }
 
-    /// Shows the photos that passed when last counted, and those that are held.
+    /// Shows the photos that passed when last counted and that the search finds,
+    /// and those that are held.
     fn arrange(&mut self) {
-        let passes = |photo: &Photo| self.passing.contains(&photo.id);
+        let passes =
+            |photo: &Photo| self.passing.contains(&photo.id) && self.search.shows(photo.id);
         let shown = visible(self.library.photos(), passes, self.sort, &self.held);
+        self.search.count_hidden(&shown);
+        let shown = self.cells_of(shown);
         if shown != self.selection.visible() {
             self.selection.set_visible(shown);
+            self.focus_heir();
             self.grid.list_changed();
         }
         self.hold(&self.selection.ids());
@@ -688,7 +829,8 @@ impl CullerApp {
         }
     }
 
-    /// To be called when the user has changed the filter or the order.
+    /// To be called when the user has changed the filter, the search or
+    /// the order.
     pub(crate) fn view_changed(&mut self) {
         self.held.clear();
         self.settings.sort = self.sort;
@@ -704,6 +846,7 @@ impl CullerApp {
         self.tree.poll();
         self.take_tree_news();
         self.is_stale |= self.library.poll();
+        self.update_file_work();
         // Its drive may have been away for so short a time that nobody noticed.
         let has_fault = self.library.folder_fault().is_some();
         // And the panel is to say the same as the middle of the window.
@@ -731,11 +874,16 @@ impl CullerApp {
     }
 
     fn update_quit(&mut self, ctx: &egui::Context) {
-        let pending = self.library.pending_saves();
-        let errors = self.library.errors().len();
+        let files = self.library.file_progress();
+        let left = quit::Left {
+            is_moving_files: files.is_some(),
+            is_stopping: files.is_some_and(|files| files.is_stopping),
+            pending: self.library.pending_saves() + self.open_in.on_their_way(),
+            errors: self.library.errors().len(),
+        };
         let now = Instant::now();
         if ctx.input(|input| input.viewport().close_requested()) && self.quit != Quit::Now {
-            self.quit.request(pending, errors, now);
+            self.quit.request(left, now);
             if self.quit != Quit::Now {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 // The message has to be seen.
@@ -743,7 +891,10 @@ impl CullerApp {
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
             }
         } else if self.quit.is_open() {
-            self.quit.update(pending, errors, now);
+            self.quit.update(left, now);
+            if self.quit == Quit::Now && self.open_in.has_unread() {
+                self.quit = Quit::No;
+            }
             if self.quit == Quit::Now {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
@@ -754,8 +905,16 @@ impl CullerApp {
     }
 
     fn note_unsaved(&self) {
-        let is_unsaved = self.library.pending_saves() > 0;
-        self.is_unsaved.store(is_unsaved, Ordering::SeqCst);
+        let is_unsaved = self.library.pending_saves() > 0 || self.library.is_working_on_files();
+        let is_handing_over = self.open_in.on_their_way() > 0;
+        // Else a drive that never answers would call off every logout.
+        let is_late = self.quit.is_late(Instant::now());
+        for (flag, is_so) in [
+            (&self.is_unsaved, is_unsaved),
+            (&self.is_handing_over, is_handing_over),
+        ] {
+            flag.store(is_so && !is_late, Ordering::SeqCst);
+        }
     }
 
     fn notice_focus(&mut self, ctx: &egui::Context) {
@@ -772,6 +931,7 @@ impl eframe::App for CullerApp {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.notice_focus(ctx);
         self.poll(ctx);
+        self.update_open_in(ctx);
         self.update_quit(ctx);
         self.note_unsaved();
         self.settings_file.save(&self.settings);
@@ -779,23 +939,75 @@ impl eframe::App for CullerApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         platform::tag_display_p3(frame);
+        self.drop_keys_before_question(ui.ctx());
+        self.update_shortcuts(ui.ctx());
         self.notice_click(ui.ctx());
         self.settle(ui.ctx());
+        self.update_stacks();
         // A photo that has just taken the place of a deleted one was not
         // highlighted yet when the key was pressed.
         let is_replaced = self.focused_cell() != self.seen_focus;
-        if !self.quit.is_open() && !is_replaced {
-            for command in command::pressed(ui.ctx()) {
+        if !self.quit.is_open() {
+            let is_dragging = !self.is_full_screen() && self.panel.takes_escape(ui.ctx());
+            // The field opened by a click has the keyboard from this frame on.
+            let is_typing = self.was_typing || self.search.wants_keyboard;
+            let mut is_unseen = false;
+            for command in command::pressed(ui.ctx(), is_typing) {
+                if command == Command::Back && is_dragging {
+                    continue;
+                }
+                // Where N leads to has not been seen yet, nor where an arrow does
+                // in a new order.
+                if is_unseen && command.is_mark() {
+                    continue;
+                }
+                is_unseen |= match command {
+                    Command::NextUnreviewed => true,
+                    Command::Move { .. } => self.is_reordered,
+                    _ => false,
+                };
+                let is_search = command == Command::Search;
+                // The search changes no photo. Without it, the name typed next
+                // would be keys for the photos.
+                if is_replaced && !is_search {
+                    continue;
+                }
+                let of = |app: &Self| (app.is_comparing(), app.mode, app.selection.focused());
+                let before = of(self);
                 self.run(command);
+                let after = of(self);
+                // Which photos the keys are for changes with the compare view, and
+                // in it with the focus.
+                is_unseen |= before != after && (before.0 || after.0);
+                if is_search {
+                    // The keys after it are for the field.
+                    break;
+                }
+                if self.rename.is_some() {
+                    // From here on, no key is for the photos.
+                    break;
+                }
             }
         }
         self.update_loupe(ui.ctx());
+        self.update_compare();
         self.note_drag(ui.ctx(), frame);
         self.icons.begin_frame(ui.ctx());
         self.textures.begin_frame(self.grid.image_pixels());
+        self.show_stacks();
+        self.inspection.begin_frame();
+        // A window drawn over the photos may still change it for the next frame.
+        self.is_reordered = false;
         ui::show(ui, self);
-        self.textures.end_frame(self.loupe.texture_bytes());
-        self.seen_focus = self.focused_cell();
+        self.inspection.end_frame();
+        let tiles = self.loupe.texture_bytes() + self.compare.texture_bytes();
+        self.textures.end_frame(tiles);
+        // One that got the focus meanwhile may not be among the photos drawn.
+        self.seen_focus = self.focused_cell().filter(|_| self.is_focus_compared());
+        self.was_typing = ui.ctx().text_edit_focused();
+        if let Some(text) = self.copied.take() {
+            ui.ctx().copy_text(text);
+        }
         self.note_unsaved();
     }
 
@@ -842,15 +1054,28 @@ pub fn run(config: Config) -> eframe::Result {
         window_options(),
         Box::new(|cc| {
             let app = CullerApp::new(&cc.egui_ctx, config);
-            platform::prepare_window(cc, Arc::clone(&app.is_unsaved));
+            platform::prepare_window(
+                cc,
+                Arc::clone(&app.is_unsaved),
+                Arc::clone(&app.is_handing_over),
+                Arc::clone(&app.is_logout),
+            );
             Ok(Box::new(app))
         }),
     )
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::fs;
+
+    use culler_core::files::OnClash;
+    use culler_xmp::{Change, Rating};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
     use super::*;
+    use crate::files::{How, Moment, Order, Tools};
 
     #[test]
     fn the_window_has_the_name_of_the_app() {
@@ -862,5 +1087,178 @@ mod tests {
     fn the_icon_of_the_bundle_stays_in_the_dock() {
         let icon = window_options().viewport.icon;
         assert_eq!(icon.as_deref(), Some(&egui::IconData::default()));
+    }
+
+    pub(crate) fn config_in(folder: &Path) -> Config {
+        let path = |name: &str| folder.join(name);
+        let (settings, settings_file) = SettingsFile::open(path("settings.json"));
+        Config {
+            library: LibraryConfig {
+                journal: Some(path("journal")),
+                ..LibraryConfig::new("/does/not/exist".into())
+            },
+            settings,
+            settings_file,
+            places: Vec::new(),
+            volumes: Arc::new(Vec::new),
+            icons: Arc::new(|_, _| None),
+            choose_folder: Arc::new(|_, _| ()),
+            other_apps: open_in::system(),
+            problem: None,
+            unsaved: Unsaved::open(path("unsaved.txt")),
+        }
+    }
+
+    /// A logout is called off by that.
+    #[test]
+    fn files_that_are_being_moved_count_as_not_saved() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        fs::create_dir(path("in")).unwrap();
+        fs::create_dir(path("out")).unwrap();
+        fs::write(path("in/a.jpg"), "a").unwrap();
+        let mut app = CullerApp::new(&egui::Context::default(), config_in(folder.path()));
+        app.library.open(path("in"), false);
+        let start = Instant::now();
+        let wait = |library: &mut Library| {
+            library.poll();
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        while app.library.photos().is_empty() {
+            wait(&mut app.library);
+        }
+        let ids = [app.library.photos()[0].id];
+        let order = Order::Transfer {
+            to: path("out"),
+            how: How::Move,
+        };
+        app.library
+            .prepare_files(&ids, order, OnClash::Skip)
+            .unwrap();
+        let plan = loop {
+            wait(&mut app.library);
+            if let Some(prepared) = app.library.take_prepared() {
+                break prepared.plan;
+            }
+        };
+        app.note_unsaved();
+        assert!(!app.is_unsaved.load(Ordering::SeqCst));
+        app.library.run_files(plan);
+        app.note_unsaved();
+        assert!(app.is_unsaved.load(Ordering::SeqCst));
+        while app.library.is_working_on_files() {
+            wait(&mut app.library);
+        }
+        app.note_unsaved();
+        assert!(!app.is_unsaved.load(Ordering::SeqCst));
+        assert!(path("out/a.jpg").exists());
+    }
+
+    /// The drive answers only when the test is over.
+    #[test]
+    fn a_drive_that_never_answers_stops_neither_the_app_nor_a_logout() {
+        struct Open(Arc<AtomicBool>);
+        impl Drop for Open {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        fs::create_dir(path("in")).unwrap();
+        fs::create_dir(path("out")).unwrap();
+        fs::write(path("in/a.jpg"), "a").unwrap();
+        let mut config = config_in(folder.path());
+        let limit = Duration::from_millis(300);
+        config.library.shutdown_limits = (limit, limit);
+        let mut harness = Harness::builder()
+            .with_size([1200.0, 800.0])
+            .build_eframe(|cc| CullerApp::new(&cc.egui_ctx, config));
+        let answers = Open(Arc::default());
+        let is_asked = Arc::<AtomicBool>::default();
+        let (answered, asked) = (Arc::clone(&answers.0), Arc::clone(&is_asked));
+        let hook = move |moment, _: &Path| {
+            while moment == Moment::BeforeName && !answered.load(Ordering::SeqCst) {
+                asked.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        };
+        let tools = Tools {
+            hook: Box::new(hook),
+            ..Tools::default()
+        };
+        harness
+            .state_mut()
+            .library
+            .work_with(path("journal"), tools);
+        harness.state_mut().open(path("in"));
+        let start = Instant::now();
+        let until = |harness: &mut Harness<'_, CullerApp>,
+                     what: &dyn Fn(&mut CullerApp) -> bool| {
+            while !what(harness.state_mut()) {
+                assert!(start.elapsed() < Duration::from_secs(60));
+                harness.step();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        until(&mut harness, &|app| !app.library.photos().is_empty());
+        let ids = [harness.state().library.photos()[0].id];
+        let order = Order::Transfer {
+            to: path("out"),
+            how: How::Move,
+        };
+        let library = &mut harness.state_mut().library;
+        library.prepare_files(&ids, order, OnClash::Skip).unwrap();
+        let plan = std::cell::RefCell::new(None);
+        until(&mut harness, &|app| {
+            *plan.borrow_mut() = app.library.take_prepared();
+            plan.borrow().is_some()
+        });
+        let library = &mut harness.state_mut().library;
+        library.run_files(plan.into_inner().unwrap().plan);
+        until(&mut harness, &|_| is_asked.load(Ordering::SeqCst));
+        let three = Change {
+            rating: Some(Rating::Stars(3)),
+            label: None,
+        };
+        harness.state_mut().library.mark(&ids, three);
+
+        let close = |harness: &mut Harness<'_, CullerApp>| {
+            let id = egui::ViewportId::ROOT;
+            let root = |harness: &mut Harness<'_, CullerApp>, events| {
+                harness.input_mut().viewports.get_mut(&id).unwrap().events = events;
+            };
+            root(harness, vec![egui::ViewportEvent::Close]);
+            harness.step();
+            root(harness, Vec::new());
+            let output = &harness.output().viewport_output[&id];
+            output.commands.contains(&ViewportCommand::CancelClose)
+        };
+        assert!(close(&mut harness));
+        harness.step();
+        assert!(harness.query_by_label("Quit anyway").is_none());
+        harness.get_by_label("Stop after this photo").click();
+        harness.step();
+        harness.step();
+        assert!(harness.state().is_unsaved.load(Ordering::SeqCst));
+        assert!(close(&mut harness), "not before the time is up");
+        match &mut harness.state_mut().quit {
+            Quit::Files { until, .. } => *until = Some(Instant::now()),
+            other => panic!("{other:?}"),
+        }
+        harness.step();
+        harness.get_by_label("Quit anyway");
+        harness.get_by_label_contains("puts it right at the next start");
+        // What a logout looks at, and then it asks the window to close.
+        assert!(!harness.state().is_unsaved.load(Ordering::SeqCst));
+        assert!(!close(&mut harness));
+        assert_eq!(harness.state().quit, Quit::Now);
+        eframe::App::on_exit(harness.state_mut());
+        let note = fs::read_to_string(path("unsaved.txt")).unwrap();
+        assert!(note.contains("a.jpg: 3 stars"), "{note}");
+        assert!(path("journal").exists());
+        assert!(path("in/a.jpg").exists());
     }
 }

@@ -13,7 +13,7 @@ use culler_xmp::XmpData;
 
 use super::{RenameNotice, RenamePattern, RenamePhoto, RenameValues, plan_names};
 use crate::scan::arrange;
-use crate::{Photo, PhotoId, SidecarPath, kind_of};
+use crate::{Photo, PhotoId, SharedSidecar, SidecarPath, kind_of};
 
 const ROUNDS: usize = 2_000;
 const BASES: [&str; 5] = ["IMG_0001", "img_0001", "IMG_0001.CR3", "IMG_0001.jpg", "b"];
@@ -61,6 +61,7 @@ fn scanned(files: &BTreeMap<String, String>) -> Vec<Photo> {
             path: PathBuf::new(),
             exists: false,
         },
+        shared_sidecar: SharedSidecar::None,
         xmp: XmpData::default(),
         captured: None,
         captured_nanos: None,

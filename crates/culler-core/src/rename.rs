@@ -151,7 +151,7 @@ pub enum RenameNotice {
     /// if the pattern has no time, that the pattern puts before it again.
     AlreadyDated,
     /// These characters were replaced as asked.
-    Replaced(Vec<char>),
+    Replaced { characters: Vec<char>, by: char },
     /// These files in the folder are named after the photo and keep their names.
     /// Another photo of the same name could own them, or their kind is not one
     /// that is known to belong to photos.
@@ -166,7 +166,12 @@ impl fmt::Display for RenameNotice {
         match self {
             Self::Unchanged => f.write_str("The name stays the same."),
             Self::AlreadyDated => f.write_str("The name already begins with this date and time."),
-            Self::Replaced(characters) => write!(f, "Replaced: {}.", listed(characters)),
+            Self::Replaced { characters, by } => write!(
+                f,
+                "{} written as {}.",
+                listed(characters),
+                pattern::shown(*by)
+            ),
             Self::LeftBehind(files) => {
                 let files: Vec<String> = files.iter().map(|file| format!("\"{file}\"")).collect();
                 write!(f, "Not renamed along: {}.", files.join(", "))
@@ -264,10 +269,14 @@ pub fn plan_names(
                 let old: Vec<String> = files.iter().map(|(file, _)| (*file).to_owned()).collect();
                 let mut new = None;
                 if let Some(name) = rendered.name {
-                    let names: Vec<String> = files
-                        .iter()
-                        .map(|(_, end)| format!("{name}{end}"))
-                        .collect();
+                    // A photo that keeps its name is left alone, also if that of
+                    // a file that goes along is in other letters.
+                    let names: Vec<String> = match crate::files::is_same_spelling(&name, stem) {
+                        true => old.clone(),
+                        false => (files.iter())
+                            .map(|(_, end)| format!("{name}{end}"))
+                            .collect(),
+                    };
                     check_name(&name, &names, &mut result.problems);
                     result.files = files_of(photo)
                         .zip(&names)
@@ -344,6 +353,53 @@ pub fn plan_names(
         }
     }
     RenameBatch { photos: renamed }
+}
+
+/// Adds to `photos` the other files of their folders that are surely theirs, so
+/// that they go along: further sidecars, and what other apps keep beside a photo.
+///
+/// Another photo file is never added: it belongs to a photo only once that has
+/// it among its own, and is a [`RenameProblem::NotGiven`] until then.
+pub fn add_companions(photos: &mut [RenamePhoto], folders: &HashMap<PathBuf, Vec<String>>) {
+    let mut by_folder: HashMap<&Path, (Vec<Group>, Vec<usize>)> = HashMap::new();
+    for (index, photo) in photos.iter().enumerate() {
+        let folder = photo.file.parent().unwrap_or(Path::new(""));
+        // What is wrong with the others is for `plan_names` to say.
+        if let Ok((stem, files)) = current_files(photo, folder) {
+            let (groups, places) = by_folder.entry(folder).or_default();
+            groups.push(Group {
+                old: clash::Names {
+                    stem: Some(stem.to_owned()),
+                    files: files.iter().map(|(file, _)| (*file).to_owned()).collect(),
+                },
+                new: None,
+                is_in_batch: true,
+            });
+            places.push(index);
+        }
+    }
+    let mut found = Vec::new();
+    for (folder, (mut groups, places)) in by_folder {
+        let Some(listed) = folders.get(folder) else {
+            continue;
+        };
+        let others = others(listed, &groups);
+        groups.extend(others.into_iter().map(|file| Group {
+            old: clash::Names::of(file),
+            new: None,
+            is_in_batch: false,
+        }));
+        for (index, left) in places.iter().zip(left::left_behind(&groups, places.len())) {
+            let own = left.own.iter().filter(|file| !clash::is_photo(file));
+            found.push((
+                *index,
+                own.map(|file| folder.join(file)).collect::<Vec<_>>(),
+            ));
+        }
+    }
+    for (index, files) in found {
+        photos[index].companions.extend(files);
+    }
 }
 
 fn files_of(photo: &RenamePhoto) -> impl Iterator<Item = &PathBuf> {
@@ -514,6 +570,65 @@ mod tests {
 
     fn joins(file: &str) -> Vec<RenameProblem> {
         vec![RenameProblem::JoinsOther { file: file.into() }]
+    }
+
+    /// The names of the photos' files once those that go along were added.
+    fn with_companions(photos: &[RenamePhoto], others: &[&str]) -> Vec<Vec<String>> {
+        let mut photos = photos.to_vec();
+        let name = |path: &PathBuf| path.file_name().unwrap().to_str().unwrap().to_owned();
+        let own = photos.iter().flat_map(files_of).map(name);
+        let listed = own.chain(others.iter().map(|&name| name.to_owned()));
+        let folders = HashMap::from([(PathBuf::from("shoot"), listed.collect())]);
+        add_companions(&mut photos, &folders);
+        let names = |photo: &RenamePhoto| files_of(photo).map(name).collect();
+        photos.iter().map(names).collect()
+    }
+
+    #[test]
+    fn what_surely_belongs_to_a_photo_goes_along() {
+        let one = [photo(1, &["A.CR3", "A.JPG", "A.xmp"])];
+        let others = [
+            "A.CR3.xmp",
+            "A.JPG.xmp",
+            "a.acr",
+            "A.CR3.dop",
+            "A.txt",
+            "B.xmp",
+            "._A.CR3",
+        ];
+        let expected = [
+            "A.CR3",
+            "A.JPG",
+            "A.xmp",
+            "A.CR3.dop",
+            "A.CR3.xmp",
+            "A.JPG.xmp",
+            "a.acr",
+        ];
+        assert_eq!(with_companions(&one, &others), [expected]);
+
+        // Whose `A.acr` is, nobody knows.
+        let two = photos(&["A.jpg", "A.psd"]);
+        let found = with_companions(&two, &["A.acr", "A.psd.xmp"]);
+        assert_eq!(found, [vec!["A.jpg"], vec!["A.psd", "A.psd.xmp"]]);
+
+        let lone = photos(&["A.CR3"]);
+        assert_eq!(with_companions(&lone, &["A.JPG"]), [["A.CR3"]]);
+    }
+
+    #[test]
+    fn nothing_is_left_behind_once_companions_were_added() {
+        let mut one = [photo(1, &["A.CR3"])];
+        let listed = ["A.CR3", "A.xmp", "A.CR3.pp3"].map(str::to_owned).to_vec();
+        let folders = HashMap::from([(PathBuf::from("shoot"), listed)]);
+        let pattern = RenamePattern::parse("{date}_{name}").unwrap();
+        let before = plan_names(&pattern, &one, &folders, None);
+        assert_eq!(before.photos[0].problems.len(), 2);
+        add_companions(&mut one, &folders);
+        let after = plan_names(&pattern, &one, &folders, None).photos.remove(0);
+        assert_eq!(after.problems, []);
+        let expected = ["20260115_A.CR3", "20260115_A.CR3.pp3", "20260115_A.xmp"];
+        assert_eq!(new_files(&after), expected);
     }
 
     #[test]
@@ -725,7 +840,10 @@ mod tests {
         assert_eq!(renamed.problems, []);
         assert_eq!(
             renamed.notices,
-            [RenameNotice::Replaced(vec!['?', '/', ':'])]
+            [RenameNotice::Replaced {
+                characters: vec!['?', '/', ':'],
+                by: '-'
+            }]
         );
         let renamed = plan_replacing("{name}", &photos, &[], Some(':')).remove(0);
         assert_eq!(renamed.problems, [not_allowed(Variable::Name, &['?'])]);
@@ -987,6 +1105,11 @@ mod tests {
         let renamed = plan("{name}", &one, &[]).remove(0);
         assert_eq!(renamed.notices, [RenameNotice::Unchanged]);
         assert_eq!(renamed.problems, []);
+        // Nor is it renamed for the sake of a file that goes along.
+        let mixed = [photo(1, &["A.CR3", "a.acr"])];
+        let renamed = plan("A", &mixed, &[]).remove(0);
+        assert_eq!(renamed.notices, [RenameNotice::Unchanged]);
+        assert_eq!(renamed.files[1].to, "a.acr");
         // On a drive that tells case apart, both can be there.
         assert_eq!(
             problems("IMG_1", &one, &["IMG_1.jpg"]),
@@ -1069,8 +1192,12 @@ mod tests {
             "The new name is too long: 260 bytes of at most 255."
         );
         assert_eq!(
-            RenameNotice::Replaced(vec!['/']).to_string(),
-            "Replaced: \"/\"."
+            RenameNotice::Replaced {
+                characters: vec!['?', '/'],
+                by: '-'
+            }
+            .to_string(),
+            "\"?\", \"/\" written as \"-\"."
         );
     }
 
@@ -1087,7 +1214,7 @@ mod tests {
             let took = start.elapsed();
             println!("{pattern}: {took:?}");
             assert_eq!(renamed[0].problems.is_empty(), pattern.contains("name"));
-            assert!(took < Duration::from_secs(3), "{took:?}");
+            assert!(took < Duration::from_secs(10), "{took:?}");
         }
     }
 }

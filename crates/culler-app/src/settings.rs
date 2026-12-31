@@ -1,5 +1,7 @@
 //! What the app remembers between runs.
 
+mod clocks;
+
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -7,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use culler_core::{Section, Sort, SortKey};
+use culler_core::{Clocks, Section, Sort, SortKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -18,6 +20,11 @@ pub const THUMBNAIL_SIZES: std::ops::RangeInclusive<f32> = 130.0..=420.0;
 pub const FOLDERS_WIDTHS: std::ops::RangeInclusive<f32> = 160.0..=420.0;
 pub const DETAILS_WIDTHS: std::ops::RangeInclusive<f32> = 200.0..=520.0;
 pub const FILTER_HEIGHTS: std::ops::RangeInclusive<f32> = 170.0..=900.0;
+/// In seconds.
+pub const STACK_GAPS: std::ops::RangeInclusive<f32> = 0.2..=2.0;
+
+/// The pattern for new names to begin with.
+const PATTERN: &str = "{date}_{time}_{name}";
 
 /// While something is being dragged, it is saved this long after the end.
 const QUIET: Duration = Duration::from_millis(300);
@@ -56,6 +63,21 @@ pub struct Settings {
     pub keeps_zoom: bool,
     /// Space opens a photo in full screen at once.
     pub opens_full_screen: bool,
+    /// Show photos taken in quick succession as one.
+    pub stacks: bool,
+    /// How long after the one before a photo still belongs to a stack.
+    pub stack_gap: f32,
+    /// Corrections for cameras whose clock was wrong.
+    #[serde(with = "clocks")]
+    pub clocks: Clocks,
+    /// Copy the names of photos with their extensions.
+    pub copies_extensions: bool,
+    /// The patterns for new names that the user has saved.
+    pub rename_patterns: Vec<String>,
+    /// The one that was used last.
+    pub last_pattern: String,
+    /// The apps that photos were opened in last, the newest first.
+    pub recent_apps: Vec<PathBuf>,
 }
 
 impl Default for Settings {
@@ -88,6 +110,13 @@ impl Default for Settings {
             default_zoom: DefaultZoom::default(),
             keeps_zoom: false,
             opens_full_screen: false,
+            stacks: true,
+            stack_gap: 0.5,
+            clocks: Clocks::default(),
+            copies_extensions: true,
+            rename_patterns: vec![PATTERN.to_owned()],
+            last_pattern: PATTERN.to_owned(),
+            recent_apps: Vec::new(),
         }
     }
 }
@@ -128,6 +157,7 @@ impl Settings {
             (&mut settings.details_width, DETAILS_WIDTHS),
             (&mut settings.thumbnail_size, THUMBNAIL_SIZES),
             (&mut settings.filter_height, FILTER_HEIGHTS),
+            (&mut settings.stack_gap, STACK_GAPS),
         ] {
             *value = value.clamp(*range.start(), *range.end());
         }
@@ -259,6 +289,8 @@ fn write_changes(file: &Path, changes: &Receiver<Settings>, report: impl Fn(Opti
 
 #[cfg(test)]
 mod tests {
+    use culler_core::{CameraKey, Correction};
+
     use super::*;
 
     #[test]
@@ -291,6 +323,25 @@ mod tests {
             default_zoom: DefaultZoom::Fill,
             keeps_zoom: true,
             opens_full_screen: true,
+            stacks: false,
+            stack_gap: 1.5,
+            clocks: {
+                let mut clocks = Clocks::default();
+                for (folder, serial, seconds) in [
+                    ("/photos", Some("4711"), 80),
+                    ("/photos/b", Some("4711"), 0),
+                    ("/photos", None, -86_400),
+                ] {
+                    let camera = CameraKey::new("X-T5", serial);
+                    let correction = Correction::from_seconds(seconds);
+                    clocks.put(Path::new(folder), &camera, correction);
+                }
+                clocks
+            },
+            copies_extensions: false,
+            rename_patterns: vec!["{name}".into(), "{counter:01}".into()],
+            last_pattern: "{counter:01}".into(),
+            recent_apps: vec!["/Applications/B.app".into(), "/Applications/A.app".into()],
         };
         file.save(&Settings::default());
         file.save(&changed);
@@ -314,8 +365,10 @@ mod tests {
             assert_eq!(Settings::read(&path), Settings::default());
         }
         // From another version, and out of range.
-        std::fs::write(&path, r#"{"thumbnail_size": 1e30, "new": 1}"#).unwrap();
+        let text = r#"{"thumbnail_size": 1e30, "new": 1, "stack_gap": 60}"#;
+        std::fs::write(&path, text).unwrap();
         let settings = Settings::read(&path);
+        assert_eq!(settings.stack_gap, *STACK_GAPS.end());
         assert_eq!(settings.thumbnail_size, *THUMBNAIL_SIZES.end());
         assert_eq!(settings.folders_width, Settings::default().folders_width);
     }
@@ -335,6 +388,25 @@ mod tests {
         assert_eq!(SettingsFile::open(path.clone()).0, expected);
         let files = std::fs::read_dir(folder.path()).unwrap();
         assert_eq!(files.count(), 1, "the file is not set aside for that");
+    }
+
+    #[test]
+    fn a_damaged_correction_loses_only_itself() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        let text = r#"{"auto_advance": true, "clocks": [
+            {"folder": "/a", "model": "X-T5", "serial": "4711", "seconds": 80},
+            {"folder": "/b", "model": "X-T5", "seconds": "x"},
+            {"folder": "/c", "model": "X-T5", "seconds": 9999999999999},
+            {"folder": "/d", "model": "", "seconds": 80},
+            7]}"#;
+        std::fs::write(&path, text).unwrap();
+        let settings = Settings::read(&path);
+        assert!(settings.auto_advance);
+        let camera = CameraKey::new("X-T5", Some("4711"));
+        let correction = Correction::from_seconds(80).unwrap();
+        let expected = [(Path::new("/a"), &camera, correction)];
+        assert_eq!(settings.clocks.all(), expected);
     }
 
     #[test]
@@ -364,6 +436,11 @@ mod tests {
         );
         assert_eq!(settings.default_zoom, DefaultZoom::Actual);
         assert!(!settings.keeps_zoom && !settings.opens_full_screen);
+        assert!(settings.stacks);
+        assert_eq!(settings.stack_gap, 0.5);
+        assert_eq!(settings.clocks, Clocks::default());
+        assert_eq!(settings.last_pattern, "{date}_{time}_{name}");
+        assert_eq!(settings.rename_patterns, ["{date}_{time}_{name}"]);
         // A tab of a later version loses only itself.
         std::fs::write(&path, r#"{"tab": "Recent", "favorites": ["/a"]}"#).unwrap();
         let settings = Settings::read(&path);

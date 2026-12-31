@@ -6,15 +6,15 @@ use eframe::egui::{
     Stroke, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
-use super::super::{marks, status};
+use super::super::{marks, stacks, status};
 use super::{choices, is_clicked, names};
 use crate::app::{CullerApp, Mode};
 use crate::theme;
 
 const TITLE: &str = "More filters";
 const CLEAR: f32 = 22.0;
-/// Room for the right end of the toolbar, until it is known.
-const RIGHT: f32 = 220.0;
+/// Room for the right end of the toolbar without the stacks, until it is known.
+const RIGHT: f32 = 228.0;
 /// Less room than this is not worth a text.
 const SHORTEST: f32 = 60.0;
 
@@ -23,7 +23,9 @@ const SHORTEST: f32 = 60.0;
 pub fn button(ui: &mut Ui, app: &mut CullerApp) {
     let start = ui.cursor().min;
     let is_grid = app.mode == Mode::Grid;
-    let end = ui.ctx().content_rect().right() - app.filter_choices.right.unwrap_or(RIGHT);
+    let right = app.filter_choices.right;
+    let right = right.unwrap_or_else(|| RIGHT + stacks::room(ui.ctx()));
+    let end = ui.ctx().content_rect().right() - right;
     // In the loupe, a star is always the rating of the photo.
     if is_grid {
         let after = size_of(ui, 2).x + CLEAR + 3.0 * ui.spacing().item_spacing.x;
@@ -80,7 +82,7 @@ pub fn active(ui: &mut Ui, app: &mut CullerApp) {
     app.filter_choices.right = Some(ui.ctx().content_rect().right() - ui.max_rect().right());
     let filter = match app.mode {
         Mode::Grid => in_bar(&app.filter),
-        Mode::Loupe => app.filter.clone(),
+        Mode::Loupe | Mode::Compare => app.filter.clone(),
     };
     if filter.is_on() && !app.shows_filter_bar() && ui.available_width() >= SHORTEST {
         let text = RichText::new(names::summary(&filter)).color(theme::TEXT);

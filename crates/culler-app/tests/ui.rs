@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use culler_app::app::{Mode, missing_decoder};
+use culler_app::files::{How, Order};
 use culler_app::library::Look;
 use culler_app::quit::Quit;
+use culler_core::files::OnClash;
 use culler_core::{Section, SortKey, Value};
 use eframe::App as _;
 use eframe::egui::accesskit::Role;
@@ -18,6 +20,7 @@ use eframe::egui::{
     TextureId, TouchPhase, Vec2, pos2, vec2,
 };
 use egui_kittest::kittest::{NodeT, Queryable};
+use std::cell::RefCell;
 use support::*;
 use window::{CMD, Window};
 
@@ -370,7 +373,7 @@ fn the_order_changes_the_grid() {
         window.harness.run();
     };
     // Counted again a moment after the last sidecar.
-    window.until_text("5 photos  ·  2 rated");
+    window.until_text("5 photos  ·  3 of 5 reviewed");
     window.app().sort.key = SortKey::Name;
     click(&mut window, "Ascending order. Click for descending.");
     assert_eq!(window.shown(), ["e", "d", "c", "b", "a"]);
@@ -957,11 +960,29 @@ fn folders_stay_in_view_and_focused_while_problems_come_and_go() {
     let mut problems = Problems::new(SIZES[0], 2, 40);
     // Two columns, so that the cell above both photos is a folder.
     problems.window.app().settings.thumbnail_size = 130.0;
+    problems.window.harness.run();
+    let focused = |window: &mut Window| {
+        let id = window.app().selection.focused().unwrap();
+        let photo = window.app().photo(id).unwrap();
+        let name = photo.primary.file_name().unwrap().to_string_lossy();
+        let name = name.into_owned();
+        let cells = window.harness.query_all_by_role(Role::ListBoxOption);
+        let is_it = |cell: &egui_kittest::Node| {
+            let label = cell.accesskit_node().label();
+            label.is_some_and(|label| label.starts_with(&name))
+        };
+        cells.into_iter().find(is_it).map(|cell| cell.rect().top())
+    };
+    let before = focused(&mut problems.window).unwrap();
     for number in 0..40 {
         let name = format!("Shoot {number}/In");
         fs::create_dir_all(problems.fixture.path(&name)).unwrap();
     }
-    problems.window.until_text("Shoot 0, folder");
+    // The last one: the focused photo stays in view, below all folders.
+    problems.window.until_text("Shoot 39, folder");
+    problems.window.harness.run();
+    let after = focused(&mut problems.window).expect("the photo is in view");
+    assert!((after - before).abs() < 1.0, "{before} {after}");
     problems.undo();
     problems.window.press(Key::ArrowUp);
     assert_folder_in_view(&mut problems.window);
@@ -1001,4 +1022,77 @@ fn a_long_line_is_shown_whole_under_the_pointer() {
     std::thread::sleep(Duration::from_millis(10));
     harness.run();
     assert_eq!(harness.query_all_by_label(&line).count(), 2);
+}
+
+const MOVING: &str = "Files are still being moved.";
+
+#[test]
+fn a_folder_that_waits_for_moved_photos_is_not_called_empty() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let mut window = fixture.loaded_window(1);
+    let mover = window.app().library.freeze(&[fixture.path("a.jpg")]);
+    let (begun, has_begun) = std::sync::mpsc::channel();
+    let (end, may_end) = std::sync::mpsc::channel::<()>();
+    let photos = std::thread::spawn(move || {
+        let _ = mover.run(|_| {
+            begun.send(()).unwrap();
+            let _ = may_end.recv();
+        });
+    });
+    has_begun.recv().unwrap();
+    let folder = fixture.folder.path().to_owned();
+    window.app().open(folder);
+    for _ in 0..5 {
+        window.harness.step();
+        assert!(window.app().library.waits_for_files());
+        window.harness.get_by_label(MOVING);
+    }
+    end.send(()).unwrap();
+    photos.join().unwrap();
+    window.until("the photo", |app| app.library.photos().len() == 1);
+    assert!(window.harness.query_by_label(MOVING).is_none());
+}
+
+#[test]
+fn undo_of_a_move_in_another_folder_asks_first() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let (other, third) = (tempfile::tempdir().unwrap(), Fixture::with(&["c.jpg"]));
+    let mut config = fixture.window_config();
+    config.library.journal = Some(fixture.config.path().join("file-work.jsonl"));
+    let mut window = fixture.window_with(config);
+    window.until("the photo", |app| app.library.photos().len() == 1);
+    let library = &mut window.app().library;
+    let id = library.photos()[0].id;
+    let order = Order::Transfer {
+        to: other.path().to_owned(),
+        how: How::Move,
+    };
+    library.prepare_files(&[id], order, OnClash::Skip).unwrap();
+    let plan = RefCell::new(None);
+    window.until("the plan", |app| {
+        *plan.borrow_mut() = app.library.take_prepared();
+        plan.borrow().is_some()
+    });
+    let plan = plan.into_inner().unwrap().plan;
+    window.app().library.run_files(plan);
+    window.until("the move", |app| app.library.file_progress().is_none());
+    window.app().open(third.folder.path().to_owned());
+    window.until("the other photo", |app| app.library.photos().len() == 1);
+
+    window.press_with(CMD, Key::Z);
+    assert!(other.path().join("a.jpg").exists());
+    let notice = window.app().library.notice().unwrap().to_owned();
+    let to = other.path().file_name().unwrap().to_str().unwrap();
+    assert!(
+        notice.contains(to) && notice.contains("Moving 1 photo"),
+        "{notice}"
+    );
+    // Once it is dismissed, the question comes again.
+    window.app().library.dismiss_notice();
+    window.press_with(CMD, Key::Z);
+    assert_eq!(window.app().library.notice(), Some(&*notice));
+    assert!(window.app().library.file_progress().is_none());
+    window.press_with(CMD, Key::Z);
+    window.until("the undo", |app| app.library.file_progress().is_none());
+    assert!(fixture.path("a.jpg").exists());
 }

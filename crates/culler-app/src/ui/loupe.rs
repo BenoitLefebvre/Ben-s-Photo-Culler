@@ -7,9 +7,9 @@ use eframe::egui::{
     Role, Sense, Ui, WidgetInfo, pos2, vec2,
 };
 
-use super::{loupe_bar, message};
-use crate::app::{Around, CullerApp, Said};
-use crate::library::{ImageState, Size};
+use super::{inspect, loupe_bar, message, photo_menu};
+use crate::app::{Around, CullerApp, Said, why_no_focus};
+use crate::library::{Focus, ImageState, Size};
 use crate::theme;
 use crate::zoom::{View, Zoom, full_size};
 
@@ -24,13 +24,17 @@ const PATIENCE: f64 = 0.15;
 const AHEAD: f32 = 350e6;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
+    bar(ui, app);
+    photo(ui, app);
+}
+
+pub fn bar(ui: &mut Ui, app: &mut CullerApp) {
     let bar = Frame::new()
         .fill(theme::PANEL)
         .inner_margin(Margin::symmetric(8, 4));
     Panel::top("loupe bar")
         .frame(bar)
         .show(ui, |ui| loupe_bar::show(ui, app));
-    photo(ui, app);
 }
 
 /// The photo alone. The bar appears over it when the pointer is near the top.
@@ -43,32 +47,16 @@ pub fn show_full_screen(ui: &mut Ui, app: &mut CullerApp) {
 }
 
 /// What there is to draw, from the least to the most detailed.
-struct Images {
+pub struct Images {
     large: ImageState,
     thumbnail: Option<eframe::egui::TextureHandle>,
     /// The better one shows the photo as it is now, not before a new crop.
-    is_current: bool,
+    pub is_current: bool,
+    /// There is memory for the one with every pixel.
+    pub has_room: bool,
 }
 
-fn photo(ui: &mut Ui, app: &mut CullerApp) {
-    let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-    let Some(id) = app.selection.focused() else {
-        return;
-    };
-    let now = ui.input(|input| input.time);
-    if app.loupe.photo != Some(id) {
-        app.loupe.change(id, app.settings.keeps_zoom, now);
-    }
-    if let Some(photo) = app.photo(id) {
-        let name = format!("Photo {}", crate::tree::name(&photo.primary));
-        response.widget_info(|| WidgetInfo::labeled(Role::Image, true, &name));
-    }
-    let near = neighbours(app, id);
-    app.library.set_priority(Some(id), &[], &near);
-    for &neighbour in &near {
-        app.library.image(neighbour, Size::Large, app.look);
-    }
-
+pub fn images(ui: &Ui, app: &mut CullerApp, id: PhotoId) -> Images {
     let large = app.library.image(id, Size::Large, app.look);
     // The thumbnail stands in until the large image is there.
     let thumbnail = match large {
@@ -81,14 +69,41 @@ fn photo(ui: &mut Ui, app: &mut CullerApp) {
         ImageState::Ready(_) => Size::Large,
         _ => Size::Grid,
     };
-    let images = Images {
+    Images {
         large,
         thumbnail,
         is_current: app.library.current_image(id, best, app.look).is_some(),
+        has_room: true,
+    }
+}
+
+fn photo(ui: &mut Ui, app: &mut CullerApp) {
+    let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    let Some(id) = app.selection.focused() else {
+        return;
     };
+    let now = ui.input(|input| input.time);
+    // As the histogram knew it, which is drawn before this.
+    let was_full = app.loupe.shows_full;
+    if app.loupe.photo != Some(id) {
+        app.loupe.change(id, app.settings.keeps_zoom, now);
+    }
+    if let Some(photo) = app.photo(id) {
+        let name = crate::tree::name(&photo.primary);
+        let name = format!("Photo {name}{}", inspect::suffix(app, id));
+        response.widget_info(|| WidgetInfo::labeled(Role::Image, true, &name));
+    }
+    photo_menu::on_right_click(&response, app, |_| vec![id]);
+    let near = neighbours(app, id);
+    app.library.set_priority(Some(id), &[], &near);
+    for &neighbour in &near {
+        app.library.image(neighbour, Size::Large, app.look);
+    }
+
+    let images = images(ui, app, id);
     let Some((size, is_known)) = size_of(app, id, &images) else {
         app.loupe.view = None;
-        nothing_to_show(ui, rect, images.large);
+        nothing_to_show(ui, rect, &images);
         return;
     };
 
@@ -103,13 +118,41 @@ fn photo(ui: &mut Ui, app: &mut CullerApp) {
             app.loupe.zoom_raised = 0.0;
         }
     }
-    app.loupe.view = Some(view);
+    // The preview was drawn before this.
+    if app.loupe.view.replace(view) != Some(view) {
+        ui.ctx().request_repaint();
+    }
     paint(ui, app, id, &images, &view, rect, &near);
+    if app.loupe.shows_full != was_full {
+        ui.ctx().request_repaint();
+    }
+    if images.is_current {
+        let painter = ui.painter().with_clip_rect(rect);
+        inspect::marks(ui, app, &painter, id, inspect::IN_LOUPE, view.rect());
+        inspect::legend(ui, app, id, rect);
+    }
+    look_ahead(app, &near);
+}
+
+/// The next photo is looked at too, so that its histogram is there at once.
+fn look_ahead(app: &mut CullerApp, near: &[PhotoId]) {
+    if !app.settings.shows_details || app.is_full_screen() {
+        return;
+    }
+    for &id in near {
+        if let Some(image) = app.library.current_image(id, Size::Large, app.look) {
+            app.inspection.exposures.get(&image);
+        }
+    }
 }
 
 /// The size that the photo has with every pixel, and whether that is certain.
 /// `None` if there is no image yet.
-fn size_of(app: &CullerApp, id: PhotoId, images: &Images) -> Option<(eframe::egui::Vec2, bool)> {
+pub fn size_of(
+    app: &CullerApp,
+    id: PhotoId,
+    images: &Images,
+) -> Option<(eframe::egui::Vec2, bool)> {
     let (shape, most) = match (&images.large, &images.thumbnail) {
         (ImageState::Ready(image), _) => ((image.width, image.height), Size::Large),
         (_, Some(texture)) => {
@@ -130,8 +173,8 @@ fn size_of(app: &CullerApp, id: PhotoId, images: &Images) -> Option<(eframe::egu
     }
 }
 
-fn nothing_to_show(ui: &Ui, rect: Rect, large: ImageState) {
-    let text = match large {
+pub fn nothing_to_show(ui: &Ui, rect: Rect, images: &Images) {
+    let text = match &images.large {
         ImageState::Failed(reason) => format!("This photo cannot be shown: {reason}"),
         ImageState::Missing => "This photo cannot be shown".into(),
         _ => "Loading…".into(),
@@ -140,7 +183,7 @@ fn nothing_to_show(ui: &Ui, rect: Rect, large: ImageState) {
 }
 
 /// What the pointer and the keys do to the zoom.
-fn interact(ui: &Ui, app: &mut CullerApp, response: &Response, view: &View) -> Option<Zoom> {
+pub fn interact(ui: &Ui, app: &mut CullerApp, response: &Response, view: &View) -> Option<Zoom> {
     if response.contains_pointer() && view.rect().contains(ui.ctx().pointer_hover_pos()?) {
         let icon = match (response.dragged(), view.is_fit()) {
             (true, false) => CursorIcon::Grabbing,
@@ -166,6 +209,25 @@ fn toggle(ui: &Ui, app: &mut CullerApp, response: &Response, view: &View) -> Opt
     }
     let at = match app.loupe.toggle.take()? {
         Around::Click(at) => at,
+        // The pointer that holds the rectangle would undo it at once.
+        Around::Focus if app.loupe.grabbed.is_some() => return None,
+        Around::Focus => {
+            let focus = app.library.focus(app.loupe.photo?);
+            if focus == Focus::Unread {
+                app.loupe.toggle = Some(Around::Focus);
+                return None;
+            }
+            if let Some(reason) = why_no_focus(&focus) {
+                app.say(Said::Text(reason.into()));
+                return None;
+            }
+            let there = view.centered(app.settings.default_zoom, &focus);
+            if let Some(zoom) = there.filter(|&zoom| !view.is_at(zoom)) {
+                return Some(zoom);
+            }
+            // Only the whole photo is left, unless it is shown already.
+            response.rect.center()
+        }
         Around::Pointer => {
             let pointer = ui.ctx().pointer_hover_pos();
             let pointer = pointer.filter(|_| response.contains_pointer());
@@ -182,7 +244,7 @@ fn toggle(ui: &Ui, app: &mut CullerApp, response: &Response, view: &View) -> Opt
     zoom
 }
 
-fn drag(ui: &Ui, response: &Response, view: &View) -> Option<Zoom> {
+pub fn drag(ui: &Ui, response: &Response, view: &View) -> Option<Zoom> {
     if view.is_fit() || !response.dragged_by(PointerButton::Primary) {
         return None;
     }
@@ -200,7 +262,7 @@ fn drag(ui: &Ui, response: &Response, view: &View) -> Option<Zoom> {
 }
 
 /// The wheel zooms in steps, a pinch smoothly with the fingers.
-fn scroll(ui: &Ui, steps: i32, response: &Response, view: &View) -> Option<Zoom> {
+pub fn scroll(ui: &Ui, steps: i32, response: &Response, view: &View) -> Option<Zoom> {
     if !response.contains_pointer() {
         return None;
     }
@@ -220,7 +282,7 @@ fn scroll(ui: &Ui, steps: i32, response: &Response, view: &View) -> Option<Zoom>
     (steps != 0).then(|| view.stepped(steps, at))
 }
 
-fn paint(
+pub fn paint(
     ui: &Ui,
     app: &mut CullerApp,
     id: PhotoId,
@@ -231,9 +293,7 @@ fn paint(
 ) {
     let now = ui.input(|input| input.time);
     let painter = ui.painter().with_clip_rect(rect);
-    let on_screen = view.rect().intersect(rect);
-    let part = |at: Pos2| ((at - view.rect().min) / view.rect().size()).to_pos2();
-    let visible = Rect::from_min_max(part(on_screen.min), part(on_screen.max));
+    let visible = view.visible();
     // How many physical pixels there are for each of an image this wide.
     let factor = |image: &PixelBuf| view.size().x * view.factor() / image.width as f32;
 
@@ -264,6 +324,9 @@ fn paint(
     let full = full.filter(|_| images.is_current || images.thumbnail.is_none());
     if !wants_full || images.large == ImageState::Loading {
         app.loupe.full.clear();
+    } else if !images.has_room {
+        app.loupe.full.clear();
+        shortcoming = Some("not enough memory for all photos at once".into());
     } else if let Some(image) = full {
         let tiles = &mut app.loupe.full;
         is_waiting |= !tiles.update(ui.ctx(), &image, factor(&image), visible, false);
@@ -287,6 +350,7 @@ fn paint(
             }
         }
     }
+    app.loupe.shows_full = app.loupe.full.is_shown();
     mark(ui, app, rect, is_waiting, shortcoming.as_deref());
 }
 
@@ -322,6 +386,9 @@ fn mark(ui: &Ui, app: &mut CullerApp, rect: Rect, is_waiting: bool, shortcoming:
 
 /// The next and the previous photo.
 fn neighbours(app: &CullerApp, id: PhotoId) -> Vec<PhotoId> {
+    if app.is_comparing() {
+        return app.compared_beside(id);
+    }
     let shown = app.selection.visible();
     let Some(at) = shown.iter().position(|&other| other == id) else {
         return Vec::new();

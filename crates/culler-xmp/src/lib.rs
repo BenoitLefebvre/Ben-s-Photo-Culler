@@ -80,6 +80,10 @@ pub struct XmpData {
     pub keywords: Vec<String>,
     /// `dc:rights` in its default language, at most 1000 characters of it.
     pub copyright: Option<String>,
+    /// Lightroom has worked on the photo, according to the history or the tool
+    /// that is named. After [`merge`] only the sidecar counts: a photo that
+    /// Lightroom exported says the same, but need not be in its catalog.
+    pub is_from_lightroom: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

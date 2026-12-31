@@ -15,9 +15,11 @@ use culler_image::{Decoded, DecoderPool, Frame, ImageError, Metadata, PixelBuf, 
 use culler_xmp::XmpData;
 
 use super::{
-    Finished, Job, Look, Made, Outbox, Place, Problem, Queue, Recipe, Size, Source, Task, estimate,
+    Facts, Finished, Job, Look, Made, Origin, Outbox, Place, Problem, Queue, Recipe, Size, Source,
+    Task, estimate,
 };
 use crate::cache::{self, Cache};
+use crate::clipping::Marks;
 use crate::library::memory::Memory;
 
 /// Reads photo files. See [`DecoderPool`], which tests replace.
@@ -91,10 +93,11 @@ pub(crate) struct Tools {
 pub(crate) fn work(tools: &Tools) {
     while let Some((job, place)) = tools.next() {
         let finished = match job.task {
-            Task::Metadata => Finished::Metadata {
-                result: guarded(|| tools.metadata(&job.source)),
-                job,
-            },
+            Task::Metadata => {
+                let result = guarded(|| tools.metadata(&job.source));
+                tools.check(&job);
+                Finished::Metadata { result, job }
+            }
             Task::Image(size, look) => {
                 let mut decoded = false;
                 let image = guarded(|| tools.make(&job, size, look, place, &mut decoded));
@@ -103,6 +106,9 @@ pub(crate) fn work(tools: &Tools) {
                     tools.fit_images();
                     continue;
                 };
+                if decoded || image.is_err() {
+                    tools.check(&job);
+                }
                 let image = match image {
                     // Whatever is wrong, the photo is still shown as `Edited`.
                     Err(Problem::Photo(_)) if look == Look::Developed => Ok(Made::NotDevelopable),
@@ -146,9 +152,9 @@ impl Tools {
         };
         self.change_images(|images| {
             if let Finished::Image { result, .. } = finished
-                && let Ok(Made::Pixels { image, .. }) = result
+                && let Ok(Made::Pixels { image, facts, .. }) = result
             {
-                images.expect(image.rgb.len());
+                images.expect(facts.bytes_with(image));
             }
             // First, or others could take the room in between.
             self.queue.set_held(images.held());
@@ -181,6 +187,15 @@ impl Tools {
         drop(images);
         // Freeing hundreds of megabytes takes time.
         drop(dropped);
+    }
+
+    /// Notes it if the file just read was perhaps not the photo. That matters if
+    /// it turns out that the app has moved the photo. In all other cases, the
+    /// folder watch reports what happened.
+    fn check(&self, job: &Job) {
+        if !is_current(&job.source) {
+            self.queue.doubt(job.photo);
+        }
     }
 
     fn metadata(&self, source: &Source) -> Result<(Arc<Metadata>, Option<XmpData>), Problem> {
@@ -222,9 +237,9 @@ impl Tools {
                 }
             } else {
                 for (key, look) in found {
-                    if let Some(image) = self.cache.load(&key) {
+                    if let Some((image, facts)) = self.cache.load(&key) {
                         let image = Arc::new(image);
-                        return Ok(Some(Made::Pixels { image, look }));
+                        return Ok(Some(Made::Pixels { image, facts, look }));
                     }
                 }
             }
@@ -237,31 +252,26 @@ impl Tools {
             return Ok(None);
         };
         *used_decoder = true;
+        let origin = match kind_of(&source.path) {
+            _ if decoded.from_preview => Origin::CameraJpeg,
+            Some(FileKind::Raw) => Origin::RawData,
+            _ => Origin::File,
+        };
         if size == Size::Full {
             self.give_camera_tones(source, &mut decoded);
         }
-        let as_shot = as_shot(&decoded);
-        // This ends the pixels as they were, which can be far more.
-        let mut image = into_geometry(
-            decoded.pixels,
-            &geometry(&job.recipe, decoded.orientation),
-            size.max_edge(),
-        );
-        if look == Look::Edited
-            && let Some(params) = &job.recipe.params
-        {
-            image = develop_preview(image, params, as_shot);
-        }
+        let (image, marks) = render(decoded, &job.recipe, size, look);
+        let facts = Facts { origin, marks };
         // A file that changed meanwhile is not the one the key names. The
         // folder watch reports it, and then it is decoded again.
         if let Some(key) = key
             && is_current(source)
         {
             let is_wanted = self.queue.is_waited_for(job);
-            self.cache.store(key, &image, source, is_wanted);
+            self.cache.store(key, &image, &facts, source, is_wanted);
         }
         let image = Arc::new(image);
-        Ok(Some(Made::Pixels { image, look }))
+        Ok(Some(Made::Pixels { image, facts, look }))
     }
 
     /// Develops the photo from its RAW. `None` if it gives way to another.
@@ -301,20 +311,23 @@ impl Tools {
         let Some(image) = image else {
             return Ok(Some(Made::NotDevelopable));
         };
+        let facts = developed_facts(&image);
         if is_current(source) {
-            self.keep_developed(job, size, &image);
+            self.keep_developed(job, size, &image, &facts);
         }
         Ok(Some(Made::Pixels {
             image: Arc::new(image),
+            facts,
             look: Look::Developed,
         }))
     }
 
     /// Stores a developed image, and the thumbnail that comes with a large one.
-    fn keep_developed(&self, job: &Job, size: Size, image: &PixelBuf) {
+    fn keep_developed(&self, job: &Job, size: Size, image: &PixelBuf, facts: &Facts) {
         let key = |size| cache::key(&job.source, &job.recipe, size, Look::Developed);
         let is_wanted = self.queue.is_waited_for(job);
-        self.cache.store(key(size), image, &job.source, is_wanted);
+        self.cache
+            .store(key(size), image, facts, &job.source, is_wanted);
         let grid = key(Size::Grid);
         if size == Size::Large && !self.cache.touch(&grid) {
             let as_it_is = Geometry {
@@ -322,7 +335,8 @@ impl Tools {
                 crop: None,
             };
             let small = apply_geometry(image, &as_it_is, Size::Grid.max_edge());
-            self.cache.store(grid, &small, &job.source, false);
+            let facts = developed_facts(&small);
+            self.cache.store(grid, &small, &facts, &job.source, false);
         }
     }
 
@@ -400,6 +414,34 @@ impl Tools {
     }
 }
 
+/// The image, and the marks on it unless it has all pixels. Those are found
+/// before the edits, which can turn pure white gray and other light white.
+fn render(
+    decoded: Decoded,
+    recipe: &Recipe,
+    size: Size,
+    look: Look,
+) -> (PixelBuf, Option<Arc<Marks>>) {
+    let as_shot = as_shot(&decoded);
+    let geometry = geometry(recipe, decoded.orientation);
+    // This ends the pixels as they were, which can be far more.
+    let picture = into_geometry(decoded.pixels, &geometry, size.max_edge());
+    let marks = (size != Size::Full).then(|| Arc::new(Marks::of(&picture)));
+    let image = match &recipe.params {
+        Some(params) if look == Look::Edited => develop_preview(picture, params, as_shot),
+        _ => picture,
+    };
+    (image, marks)
+}
+
+/// The marks on a photo developed from the RAW are those of the result.
+fn developed_facts(image: &PixelBuf) -> Facts {
+    Facts {
+        origin: Origin::RawData,
+        marks: Some(Arc::new(Marks::of(image))),
+    }
+}
+
 fn geometry(recipe: &Recipe, orientation: u8) -> Geometry {
     Geometry {
         orientation: recipe.orientation.unwrap_or(orientation),
@@ -458,6 +500,11 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use super::*;
+
+    const FACTS: Facts = Facts {
+        origin: Origin::CameraJpeg,
+        marks: None,
+    };
 
     /// Of the photo that `StandIn` reads.
     const SIZE: (u32, u32) = (1200, 800);
@@ -679,7 +726,7 @@ mod tests {
 
         fn pixels(&self, size: Size, look: Look, develop: &Develop) -> (Arc<PixelBuf>, Look) {
             match self.make(size, look, develop) {
-                Ok(Made::Pixels { image, look }) => (image, look),
+                Ok(Made::Pixels { image, look, .. }) => (image, look),
                 other => panic!("{other:?}"),
             }
         }
@@ -761,7 +808,10 @@ mod tests {
             height: 6,
             rgb: vec![0; 9 * 6 * 3],
         };
-        bench.tools.cache.store(key, &there, &job.source, true);
+        bench
+            .tools
+            .cache
+            .store(key, &there, &FACTS, &job.source, true);
         bench.pixels(Size::Large, Look::Developed, &bright());
         let (grid, _) = bench.pixels(Size::Grid, Look::Developed, &bright());
         assert_eq!(grid.width, 9);
@@ -1000,8 +1050,8 @@ mod tests {
             ..PixelBuf::default()
         };
         let half = Arc::new(half);
-        tools.change_images(|images| images.insert(other(8), Arc::clone(&half), 1));
-        tools.change_images(|images| images.insert(other(9), half, 1));
+        tools.change_images(|images| images.insert(other(8), Arc::clone(&half), FACTS, 1));
+        tools.change_images(|images| images.insert(other(9), half, FACTS, 1));
         tools
             .queue
             .put(bench.job(1, Size::Full, Look::Original, &bright()), true);
@@ -1038,7 +1088,7 @@ mod tests {
                 images.ask(full(photo));
             }
             for photo in 1..3 {
-                images.insert(full(photo), Arc::clone(&image), 1);
+                images.insert(full(photo), Arc::clone(&image), FACTS, 1);
             }
         });
         let job = Job {
@@ -1048,7 +1098,8 @@ mod tests {
         tools.queue.put(job, true);
         let (job, place) = tools.next().unwrap();
         let look = Look::Original;
-        let result = Ok(Made::Pixels { image, look });
+        let facts = FACTS;
+        let result = Ok(Made::Pixels { image, facts, look });
         let decoded = true;
         let finished = Finished::Image {
             job,
@@ -1139,5 +1190,44 @@ mod tests {
         assert_eq!(as_shot(&decoded), Some(expected));
         decoded.as_shot_kelvin = None;
         assert_eq!(as_shot(&decoded), None);
+    }
+
+    #[test]
+    fn marks_are_found_before_edits() {
+        // Pure white, light gray and pure black.
+        let decoded = Decoded {
+            pixels: PixelBuf {
+                width: 4,
+                height: 1,
+                rgb: [[255; 3], [254; 3], [240; 3], [0; 3]].concat(),
+            },
+            full_size: (4, 1),
+            orientation: 1,
+            as_shot_kelvin: Some(5200.0),
+            as_shot_tint: Some(7.0),
+            from_preview: true,
+        };
+        for (name, value) in [
+            ("Exposure2012", "-1.00"),
+            ("Exposure2012", "+2.80"),
+            ("Temperature", "3000"),
+        ] {
+            let fields = [(name.to_owned(), value.to_owned())];
+            let develop = Develop {
+                fields: fields.into_iter().collect(),
+                ..Develop::default()
+            };
+            let recipe = Recipe::new(None, Some(develop));
+            let (image, marks) = render(decoded.clone(), &recipe, Size::Large, Look::Edited);
+            assert_ne!(image, decoded.pixels, "{name} {value}");
+            let marks = marks.unwrap();
+            assert_eq!((marks.white, marks.black), (0.5, 0.25), "{name} {value}");
+            let (image, same) = render(decoded.clone(), &recipe, Size::Large, Look::Original);
+            assert_eq!((image, same.unwrap()), (decoded.pixels.clone(), marks));
+            assert_eq!(
+                render(decoded.clone(), &recipe, Size::Full, Look::Edited).1,
+                None
+            );
+        }
     }
 }

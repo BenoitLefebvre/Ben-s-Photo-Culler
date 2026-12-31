@@ -3,7 +3,7 @@
 
 use culler_core::PhotoId;
 use culler_xmp::{Label, Rating};
-use eframe::egui::{self, MouseWheelSource, Pos2, TouchPhase, ViewportCommand};
+use eframe::egui::{self, MouseWheelSource, Pos2, TouchPhase, Vec2, ViewportCommand};
 
 use super::{CullerApp, Mode};
 use crate::theme;
@@ -20,6 +20,8 @@ const COASTING: f64 = 0.15;
 pub(crate) enum Around {
     Click(Pos2),
     Pointer,
+    /// Where the camera focused.
+    Focus,
 }
 
 #[derive(Default)]
@@ -39,6 +41,9 @@ pub(crate) struct LoupeState {
     /// To zoom in or out, as soon as the size of the photo is known.
     pub toggle: Option<Around>,
     pub view: Option<View>,
+    /// While the rectangle in the preview is dragged: from the pointer to where
+    /// the middle of the loupe is in the preview.
+    pub grabbed: Option<Vec2>,
     /// When the zoom last changed, while that is shown, and how much of the
     /// space below that is taken. See `Message::raised`.
     pub zoomed: Option<f64>,
@@ -46,15 +51,19 @@ pub(crate) struct LoupeState {
     /// The large image and the one with every pixel.
     pub large: Tiles,
     pub full: Tiles,
+    /// The latter is drawn.
+    pub shows_full: bool,
     /// Since when a sharper image is awaited.
     pub waiting: Option<f64>,
     /// The loupe was opened by a click, and the next one may belong to it.
     pub is_opened_by_click: bool,
     /// Where full screen was opened from, while it is on.
-    full_screen: Option<Mode>,
+    pub(super) full_screen: Option<Mode>,
     window: WindowState,
     /// How many errors there were when it began.
     pub known_errors: usize,
+    /// There was a message about cut off work when it began.
+    pub knew_leftover: bool,
 }
 
 /// What the window was told about full screen.
@@ -109,7 +118,7 @@ impl LoupeState {
     }
 
     /// Frees what belongs to the photo.
-    fn leave(&mut self, keeps_zoom: bool) {
+    pub(super) fn leave(&mut self, keeps_zoom: bool) {
         if !keeps_zoom {
             self.zoom = Zoom::FIT;
         }
@@ -117,10 +126,12 @@ impl LoupeState {
             self.toggle = None;
         }
         self.view = None;
+        self.grabbed = None;
         self.zoomed = None;
         self.waiting = None;
         self.large.clear();
         self.full.clear();
+        self.shows_full = false;
     }
 }
 
@@ -182,10 +193,14 @@ impl CullerApp {
         self.mode = Mode::Loupe;
     }
 
-    /// One step back: from full screen to where it was opened from, or from the
-    /// loupe to the grid.
+    /// One step back: from full screen or the compare view to where it was opened
+    /// from, or from the loupe to the grid.
     pub(super) fn step_back(&mut self) {
-        self.mode = self.loupe.full_screen.take().unwrap_or(Mode::Grid);
+        self.mode = match self.loupe.full_screen.take() {
+            Some(before) => before,
+            None if self.mode == Mode::Compare => self.before_compare(),
+            None => Mode::Grid,
+        };
         if self.mode == Mode::Grid {
             self.grid.reveal_focus();
         }
@@ -202,7 +217,8 @@ impl CullerApp {
 
     fn enter_full_screen(&mut self) {
         self.loupe.full_screen = Some(self.mode);
-        self.loupe.known_errors = self.library.errors().len();
+        self.loupe.known_errors = self.other_errors().count();
+        self.loupe.knew_leftover = self.library.leftover().is_some();
     }
 
     /// Brings the window in line with what the commands have changed. To be
@@ -210,6 +226,8 @@ impl CullerApp {
     pub(super) fn update_loupe(&mut self, ctx: &egui::Context) {
         let state = &mut self.loupe;
         ctx.input(|input| state.turn_wheel(&input.events, input.time));
+        // What comes after that is news.
+        self.loupe.knew_leftover &= self.library.leftover().is_some();
         // What it says is about a part of the window that is hidden.
         if self.is_full_screen() && self.quit.is_open() {
             self.step_back();
@@ -288,6 +306,7 @@ impl CullerApp {
         let is_shown = |id: PhotoId| match self.mode {
             Mode::Grid => self.grid.shows(id),
             Mode::Loupe => self.selection.focused() == Some(id),
+            Mode::Compare => self.compare.panes.iter().any(|pane| pane.id == id),
         };
         let mut hidden = changed.iter().filter(|&&id| !is_shown(id));
         let Some(photo) = hidden.next().and_then(|&id| self.photo(id)) else {

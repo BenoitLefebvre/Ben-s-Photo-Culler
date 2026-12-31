@@ -11,7 +11,7 @@ use crate::library::{ImageState, Library, Look, Size};
 
 /// How many bytes to send to the graphics chip in one frame, so that scrolling
 /// stays smooth. At least one image is always sent.
-const UPLOAD_LIMIT: usize = 6_000_000;
+pub(crate) const UPLOAD_LIMIT: usize = 6_000_000;
 /// Beyond this, what was not drawn for longest is freed. Enough for a screen
 /// full of small cells and a few more to scroll back to.
 const MEMORY_LIMIT: usize = 400_000_000;

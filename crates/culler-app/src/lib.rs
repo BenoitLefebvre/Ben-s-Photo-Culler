@@ -5,11 +5,17 @@
 pub mod app;
 pub mod bench;
 mod cache;
+mod clipping;
 pub mod command;
+pub mod compare;
 mod day;
+mod exposure;
+pub mod files;
 pub mod icons;
 mod jobs;
 pub mod library;
+pub mod moved;
+mod numbers;
 mod platform;
 mod presence;
 pub mod quit;
