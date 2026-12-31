@@ -87,7 +87,7 @@ impl Ratings {
         let primary = &to.primary;
         // Nothing should be on its way. If it is, its result will name the old
         // place, so it is sent again.
-        track.hold_all();
+        track.hold_all(&to.sidecar.path);
         if let Some(known) = self.by_photo.get_mut(primary) {
             // The folder scan was faster. What was changed there is newer.
             known.is_frozen |= track.is_frozen;

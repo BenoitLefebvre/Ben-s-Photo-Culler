@@ -118,9 +118,9 @@ impl Ratings {
             }
             // Either can decide whose sidecar it is. Changes move along.
             if track.scanned != scanned || track.extensions != extensions {
+                track.hold_all(&scanned);
                 track.scanned = scanned;
                 track.extensions = extensions;
-                track.hold_all();
                 self.reload(primary);
             }
             return;
@@ -231,6 +231,7 @@ impl Ratings {
         let Some(track) = self.by_photo.get_mut(primary) else {
             return;
         };
+        track.hold_all(&path);
         let old = std::mem::replace(&mut track.path, path.clone());
         track.load = Load::Queued;
         track.retry = Retry::Unused;
@@ -238,7 +239,6 @@ impl Ratings {
         track.exists = false;
         track.is_unreadable = false;
         track.confirmed = None;
-        track.hold_all();
         if self.by_sidecar.get(&old).is_some_and(|p| p == primary) {
             self.by_sidecar.remove(&old);
         }

@@ -180,6 +180,20 @@ impl SidecarStore {
         Self::with_hook(events, LIMITS, |_, _| {})
     }
 
+    /// Calls `pause` whenever a save has read the file (false) or is about to
+    /// replace it (true).
+    #[cfg(test)]
+    pub(crate) fn with_pause(
+        events: Sender<SidecarEvent>,
+        pause: impl Fn(bool, &Path) + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_hook(events, LIMITS, move |step, path| match step {
+            Step::BeforeApply => pause(false, path),
+            Step::BeforeCommit => pause(true, path),
+            Step::AfterLoad => {}
+        })
+    }
+
     fn with_hook(
         events: Sender<SidecarEvent>,
         limits: Limits,

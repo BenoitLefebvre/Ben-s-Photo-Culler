@@ -234,6 +234,27 @@ fn a_sent_change_moves_along_when_a_pair_file_arrives() {
     assert!(fixture.ratings.take_news().errors.is_empty());
 }
 
+/// The sidecar has the new rating by then. That is not what was there before, or
+/// undo would find that nothing was changed.
+#[test]
+fn a_saved_change_is_not_taken_for_the_rating_before_when_a_pair_file_arrives() {
+    let mut fixture = pair(false);
+    fs::remove_file(fixture.folder.path().join("A.xmp")).unwrap();
+    fixture.list_again();
+    fixture.settle();
+    let primary = fixture.photos[0].clone();
+    fixture.ratings.embedded_is_unreadable(&primary);
+    fixture.rate(2);
+    assert!(fixture.ratings.get(&primary).unwrap().is_sent());
+    fs::write(fixture.folder.path().join("A.jpg"), "").unwrap();
+    fixture.list_again();
+    fixture.settle();
+    assert_eq!(fixture.on_disk("A.xmp"), Some(Rating::Stars(2)));
+    assert_eq!(fixture.ratings.take_news().learned, []);
+    let keeps = fixture.ratings.cancel(&primary, true, false);
+    assert_eq!(keeps, (true, false), "it was saved");
+}
+
 #[test]
 fn a_held_change_moves_along_when_a_pair_file_leaves() {
     let mut fixture = pair(true);

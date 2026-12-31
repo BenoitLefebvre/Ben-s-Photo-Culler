@@ -257,13 +257,17 @@ impl Track {
     }
 
     /// Takes back what the store was given for a sidecar that is no longer the
-    /// right one, so that it can be sent again.
-    pub fn hold_all(&mut self) {
-        if self.sent.rating.is_some() && self.rating_before == Source::Photo {
-            self.rating_before = Source::Sidecar;
-        }
-        if self.sent.label.is_some() && self.label_before == Source::Photo {
-            self.label_before = Source::Sidecar;
+    /// right one, so that it can be sent again. `next` is the one it goes to.
+    pub fn hold_all(&mut self, next: &Path) {
+        // The same sidecar can have it by now, or get it any moment. What it then
+        // says is not what was there before.
+        if self.path != next {
+            if self.sent.rating.is_some() && self.rating_before == Source::Photo {
+                self.rating_before = Source::Sidecar;
+            }
+            if self.sent.label.is_some() && self.label_before == Source::Photo {
+                self.label_before = Source::Sidecar;
+            }
         }
         let held = std::mem::take(&mut self.held);
         self.held = std::mem::take(&mut self.sent);

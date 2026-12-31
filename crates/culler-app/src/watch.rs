@@ -30,8 +30,9 @@ const CHECK: Duration = Duration::from_secs(2);
 /// What is different from the last time. The photos have no ids yet.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Changes {
-    /// Photos whose path is listed in another form than the app gave it. They
-    /// come first: the rest names the paths as listed.
+    /// Photos whose path is listed in another form than the app gave it, or whose
+    /// main file is the RAW that has come beside them. They come first: the rest
+    /// names the paths as listed.
     pub moved: Vec<Moved>,
     pub added: Vec<Photo>,
     pub changed: Vec<Photo>,
@@ -345,8 +346,9 @@ impl FolderWatcher {
                 ..photo
             };
             let mut before = old.remove(&photo.primary);
+            let other = other_forms.get(&photo.primary).cloned();
             if before.is_none()
-                && let Some(other) = other_forms.get(&photo.primary)
+                && let Some(other) = &other.or_else(|| now_paired(&old, &photo))
             {
                 before = old.remove(other);
                 changes.moved.push(Moved {
@@ -380,6 +382,15 @@ impl FolderWatcher {
             format!("The folder “{name}” is not available.")
         }
     }
+}
+
+/// The known photo that is part of this new one: when a RAW comes beside a JPEG, as
+/// while a card is being copied, it is still the same photo for the user. Several
+/// at once are not one photo. `known` is what is not listed any more, or not yet.
+fn now_paired(known: &HashMap<PathBuf, Photo>, new: &Photo) -> Option<PathBuf> {
+    let mut before = new.paired.iter().filter(|path| known.contains_key(*path));
+    let first = before.next()?;
+    before.next().is_none().then(|| first.clone())
 }
 
 /// For listed photos that are new, the path under which they are known. Some
