@@ -118,6 +118,28 @@ mod tests {
         }
     }
 
+    /// Else the decoder would refuse all of them. Its own tests show that this is
+    /// enough for files of these kinds.
+    #[test]
+    fn ordinary_photos_are_planned_with_what_the_decoder_takes() {
+        let size = (6000, 4000);
+        for name in ["a.heic", "a.tif", "a.png", "a.webp", "a.bmp", "a.avif"] {
+            for (asked, edge) in [(Size::Grid, 512), (Size::Large, 2560), (Size::Full, 6000)] {
+                let mut job = large(None);
+                job.task = Task::Image(asked, Look::Edited);
+                job.dimensions = Some(size);
+                Arc::get_mut(&mut job.source).unwrap().path = name.into();
+                let takes = usual_bytes(size, Some(edge)) as usize;
+                assert!(bytes(&job) >= takes, "{name} {asked:?}");
+                // What the decoder said counts instead.
+                job.needs = 250_000_000;
+                if asked != Size::Full {
+                    assert!((250_000_000..310_000_000).contains(&bytes(&job)));
+                }
+            }
+        }
+    }
+
     /// All of the camera's JPEG is decoded then, which is there twice while it
     /// is sent.
     #[test]
