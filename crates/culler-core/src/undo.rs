@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use culler_xmp::{Label, Rating};
 
-use crate::PhotoId;
+use crate::{ClockStep, PhotoId};
 
 /// A photo's rating and label. `None` where that is not known yet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -33,6 +33,14 @@ pub struct Item {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Edit {
     pub items: Vec<Item>,
+    /// Corrections of camera clocks.
+    pub clocks: Vec<ClockStep>,
+}
+
+impl Edit {
+    fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.clocks.is_empty()
+    }
 }
 
 /// The edits that can be undone and redone. It holds [`PhotoId`]s, so it lasts
@@ -45,9 +53,9 @@ pub struct UndoStack {
 
 impl UndoStack {
     /// Records an edit just made. What had been undone can no longer be redone.
-    /// An edit of no photos is ignored.
+    /// An edit of nothing is ignored.
     pub fn push(&mut self, edit: Edit) {
-        if edit.items.is_empty() {
+        if edit.is_empty() {
             return;
         }
         self.done.push(edit);
@@ -92,7 +100,7 @@ impl UndoStack {
         for edits in [&mut self.done, &mut self.undone] {
             edits.retain_mut(|edit| {
                 edit.items.retain_mut(&mut keep);
-                !edit.items.is_empty()
+                !edit.is_empty()
             });
         }
     }
@@ -126,6 +134,7 @@ mod tests {
         let items = photos.iter().map(|&photo| item(photo, Some(0), stars));
         Edit {
             items: items.collect(),
+            ..Edit::default()
         }
     }
 
@@ -180,6 +189,27 @@ mod tests {
     }
 
     #[test]
+    fn a_corrected_clock_is_an_edit_that_no_photo_takes_away() {
+        let clock = Edit {
+            clocks: vec![ClockStep {
+                folder: "/p".into(),
+                camera: crate::CameraKey::new("X-T5", None),
+                before: None,
+                after: crate::Correction::from_seconds(80),
+            }],
+            ..Edit::default()
+        };
+        let mut stack = UndoStack::default();
+        stack.push(edit(&[1], 1));
+        stack.push(clock.clone());
+        stack.push(edit(&[1], 2));
+        stack.forget(&HashSet::from([PhotoId(1)]));
+        assert_eq!(stack.undo(), Some(clock.clone()));
+        assert_eq!(stack.undo(), None);
+        assert_eq!(stack.redo(), Some(clock));
+    }
+
+    #[test]
     fn a_forgotten_photo_is_in_no_edit() {
         let mut stack = UndoStack::default();
         stack.push(edit(&[1, 2], 1));
@@ -201,9 +231,11 @@ mod tests {
         let mut stack = UndoStack::default();
         stack.push(Edit {
             items: vec![item(1, None, 5), item(2, None, 5)],
+            ..Edit::default()
         });
         stack.push(Edit {
             items: vec![item(1, Some(5), 4)],
+            ..Edit::default()
         });
         stack.learn(&known(1, None, Some(None)));
         stack.undo();
@@ -232,9 +264,11 @@ mod tests {
         stack.push(edit(&[2], 1));
         stack.push(Edit {
             items: vec![both.clone()],
+            ..Edit::default()
         });
         stack.push(Edit {
             items: vec![item(1, Some(3), 4)],
+            ..Edit::default()
         });
         stack.learn(&known(1, Some(Rating::Stars(3)), None));
         stack.undo();
