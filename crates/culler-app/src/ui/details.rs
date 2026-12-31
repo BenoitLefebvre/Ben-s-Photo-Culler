@@ -80,7 +80,12 @@ fn contents(ui: &mut Ui, app: &mut CullerApp, id: PhotoId, selected: &[PhotoId])
     };
     section(ui, "File", &facts::about_file(photo, framing.as_ref()));
     match &metadata {
-        Some(metadata) => section(ui, "Photo", &facts::about_photo(metadata)),
+        Some(metadata) => {
+            let reading = app.library.reading(id);
+            let correction = reading.map(|reading| reading.correction);
+            let rows = facts::about_photo(metadata, correction.unwrap_or_default());
+            section(ui, "Photo", &rows);
+        }
         None if !is_read => {
             ui.label(RichText::new("Reading the photo…").color(theme::WEAK_TEXT));
         }

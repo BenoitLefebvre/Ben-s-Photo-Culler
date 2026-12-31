@@ -4,11 +4,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use culler_core::{FileKind, Photo, PhotoId, Sidecar};
+use culler_core::{CameraKey, Correction, FileKind, Photo, PhotoId, Reading, Sidecar};
 use culler_image::Metadata;
 use culler_xmp::{XmpData, merge};
 
 use super::Library;
+use super::clocks::set_time;
 use crate::jobs::{Finished, Job, Look, Made, Problem, Recipe, Size, Source, Task};
 use crate::watch::Changes;
 
@@ -25,6 +26,8 @@ pub(super) struct State {
     pub sidecar: Sidecar,
     /// Of the current or, until it is read again, the previous file.
     pub metadata: Option<Arc<Metadata>>,
+    /// The camera and its own time, as last read.
+    pub reading: Reading,
     /// Whether the metadata of the current file has been read, or why not.
     pub read: Option<Result<(), Problem>>,
     /// Images of the current revision that could not be made.
@@ -184,8 +187,13 @@ impl Library {
                 return false;
             }
             Ok((metadata, _)) => {
-                photo.captured = metadata.captured;
-                photo.captured_nanos = metadata.captured_nanos;
+                // `refresh` corrects the time.
+                state.reading = Reading {
+                    camera: CameraKey::new(&metadata.camera, metadata.serial_number()),
+                    own: metadata.captured,
+                    nanos: metadata.captured_nanos,
+                    correction: Correction::NONE,
+                };
                 state.metadata = Some(metadata);
                 state.read = Some(Ok(()));
                 self.decoder_works();
@@ -303,6 +311,7 @@ impl Library {
                 is_answered: false,
                 sidecar: Sidecar::Awaited,
                 metadata: None,
+                reading: Reading::default(),
                 read: None,
                 failed: HashMap::new(),
                 retried: HashSet::new(),
@@ -393,6 +402,7 @@ impl Library {
             return;
         };
         let photo = &mut self.photos[index];
+        set_time(photo, &mut state.reading, &self.clocks);
         let Some(track) = self.ratings.get(&photo.primary) else {
             return;
         };

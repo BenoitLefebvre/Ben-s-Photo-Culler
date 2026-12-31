@@ -1,5 +1,6 @@
 //! What the window shows. Each part draws from [`CullerApp`] and changes it.
 
+mod clocks;
 pub mod details;
 mod display;
 mod facts;
@@ -59,6 +60,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         .frame(photos)
         .show(ui, |ui| photos_or_message(ui, app));
     message::show(ui, app, shown.response.rect);
+    clocks::show(ui, app);
     status::quit_dialog(ui, app);
 }
 

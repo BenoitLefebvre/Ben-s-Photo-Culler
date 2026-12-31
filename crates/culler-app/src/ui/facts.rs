@@ -3,7 +3,7 @@
 use std::time::SystemTime;
 
 use chrono::{DateTime, Local};
-use culler_core::Photo;
+use culler_core::{Correction, Photo};
 use culler_develop::{Params, not_shown};
 use culler_image::Metadata;
 use culler_xmp::Develop;
@@ -64,19 +64,31 @@ pub fn about_file(photo: &Photo, framing: Option<&Framing>) -> Vec<Row> {
     rows
 }
 
+/// A capture time, which has no time zone.
+pub fn taken(seconds: i64) -> String {
+    let time = DateTime::from_timestamp(seconds, 0);
+    time.map_or_else(String::new, |time| time.format(TIME).to_string())
+}
+
 /// All but the camera, the lens and the exposure, which are on the camera
-/// display.
-pub fn about_photo(metadata: &Metadata) -> Vec<Row> {
+/// display. The camera's clock may have a correction.
+pub fn about_photo(metadata: &Metadata, correction: Correction) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut add = |name, value: Option<String>| {
         let value = value.filter(|value| !value.trim().is_empty());
         rows.extend(value.map(|value| (name, value)));
     };
-    let captured = metadata
-        .captured
-        .and_then(|seconds| DateTime::from_timestamp(seconds, 0));
     // The camera's own clock, whatever time zone that was in.
-    add("Taken", captured.map(|time| time.format(TIME).to_string()));
+    let own = metadata.captured;
+    match correction {
+        Correction::NONE => add("Taken", own.map(taken)),
+        _ => {
+            let right = own.map(|own| taken(correction.apply(own)));
+            add("Taken", right.map(|it| format!("{it} (corrected)")));
+            add("Camera's clock", own.map(taken));
+            add("Correction", own.map(|_| correction.to_string()));
+        }
+    }
     add("Exposure comp.", metadata.exposure_bias.map(exposure));
     let flash = |fired| if fired { "Fired" } else { "Did not fire" };
     add("Flash", metadata.flash.map(|fired| flash(fired).to_owned()));
@@ -216,7 +228,7 @@ mod tests {
 
     #[test]
     fn what_is_not_known_has_no_row() {
-        assert_eq!(about_photo(&Metadata::default()), []);
+        assert_eq!(about_photo(&Metadata::default(), Correction::NONE), []);
         let metadata = Metadata {
             captured: Some(1_767_225_600),
             camera: "Canon EOS R5".into(),
@@ -225,10 +237,29 @@ mod tests {
             flash: Some(false),
             ..Metadata::default()
         };
-        let rows = about_photo(&metadata);
+        let rows = about_photo(&metadata, Correction::NONE);
         // The camera display has the others.
         let expected = [("Taken", "1 Jan 2026, 00:00:00"), ("Flash", "Did not fire")];
         assert_eq!(rows, expected.map(|(name, value)| (name, value.to_owned())));
+    }
+
+    #[test]
+    fn a_corrected_time_is_marked_and_beside_the_time_of_the_camera() {
+        let mut metadata = Metadata {
+            captured: Some(1_767_225_590),
+            ..Metadata::default()
+        };
+        // The camera was 80 seconds behind.
+        let correction = Correction::from_seconds(80).unwrap();
+        let expected = [
+            ("Taken", "1 Jan 2026, 00:01:10 (corrected)"),
+            ("Camera's clock", "31 Dec 2025, 23:59:50"),
+            ("Correction", "+1 min 20 s"),
+        ];
+        let rows = about_photo(&metadata, correction);
+        assert_eq!(rows, expected.map(|(name, value)| (name, value.to_owned())));
+        metadata.captured = None;
+        assert_eq!(about_photo(&metadata, correction), []);
     }
 
     #[test]
@@ -249,7 +280,7 @@ mod tests {
             listed,
             [&("Software".to_owned(), "Firmware 1.0".to_owned())]
         );
-        assert_eq!(about_photo(&metadata), []);
+        assert_eq!(about_photo(&metadata, Correction::NONE), []);
     }
 
     #[test]

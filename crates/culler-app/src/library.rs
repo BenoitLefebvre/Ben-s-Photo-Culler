@@ -45,6 +45,7 @@
 //! others wait for the metadata too, unless the sidecar has edits.
 
 mod apply;
+mod clocks;
 mod framing;
 mod marks;
 mod memory;
@@ -60,7 +61,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, unbounded};
-use culler_core::{Photo, PhotoId, UndoStack, Values};
+use culler_core::{Clocks, Photo, PhotoId, UndoStack, Values};
 use culler_image::{DecoderPool, Metadata, PixelBuf};
 
 use crate::cache::Cache;
@@ -69,6 +70,7 @@ pub use crate::jobs::{Look, Size};
 use crate::sidecars::SidecarStore;
 use crate::watch::Watch;
 use apply::State;
+pub use clocks::{CameraPhotos, Forecast};
 use memory::Memory;
 pub use ratings::UnsavedChange;
 use ratings::{DueRetry, Ratings};
@@ -143,6 +145,8 @@ pub struct Library {
     memory: Memory,
     ratings: Ratings,
     undo: UndoStack,
+    /// Corrections for cameras, of all folders.
+    clocks: Clocks,
     /// What undo is still to be told, see `update_history`.
     learned: HashMap<PhotoId, Values>,
     refused: HashSet<PhotoId>,
@@ -212,6 +216,7 @@ impl Library {
             memory: Memory::new(cfg.memory_limit),
             ratings: Ratings::new(store, retries),
             undo: UndoStack::default(),
+            clocks: Clocks::default(),
             learned: HashMap::new(),
             refused: HashSet::new(),
             focused: None,

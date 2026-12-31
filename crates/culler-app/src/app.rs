@@ -4,6 +4,7 @@
 //! draws. Nothing here reads a file or waits. A new frame is asked for by
 //! `Library` and `Tree` when they have news, and by egui for input.
 
+mod clocks;
 mod filter;
 mod folders;
 mod loupe;
@@ -33,6 +34,7 @@ use crate::ui::filter_bar::{BarState, Choices};
 use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
+pub(crate) use clocks::{AROUND, Cameras, ClockWindow, Draft, Moment};
 use loupe::LoupeState;
 pub(crate) use loupe::{Around, Message, Said};
 pub(crate) use stacks::InStack;
@@ -161,6 +163,7 @@ pub struct CullerApp {
     pub(crate) filter_choices: Choices,
     pub(crate) loupe: LoupeState,
     pub(crate) stacks: StackState,
+    pub(crate) clocks: ClockWindow,
     pub(crate) message: Message,
     pub(crate) icons: Icons,
     pub(crate) choose_folder: ChooseFolder,
@@ -224,7 +227,8 @@ impl CullerApp {
         theme::apply(ctx);
         let waker = ctx.clone();
         let wake = Arc::new(move || waker.request_repaint_after(WAKE_DELAY));
-        let library = Library::new(config.library, wake.clone());
+        let mut library = Library::new(config.library, wake.clone());
+        library.set_clocks(config.settings.clocks.clone());
         let tree = Tree::new(config.places, config.volumes, wake.clone());
         let icons = Icons::new(config.icons, wake.clone());
         config.settings_file.when_it_fails(wake);
@@ -243,6 +247,7 @@ impl CullerApp {
             filter_choices: Choices::default(),
             loupe: LoupeState::default(),
             stacks: StackState::default(),
+            clocks: ClockWindow::default(),
             message: Message::default(),
             icons,
             choose_folder: config.choose_folder,
@@ -296,6 +301,7 @@ impl CullerApp {
         self.textures.clear();
         self.held.clear();
         self.stacks = StackState::default();
+        self.clocks = ClockWindow::default();
         self.clicked = None;
         self.last_click = None;
         self.first_click = None;
@@ -371,16 +377,8 @@ impl CullerApp {
                     self.say(Said::Text(text.into()));
                 }
             }
-            Command::Undo => {
-                let changed = self.library.undo();
-                self.refresh();
-                self.tell_what_changed("Undone", &changed);
-            }
-            Command::Redo => {
-                let changed = self.library.redo();
-                self.refresh();
-                self.tell_what_changed("Redone", &changed);
-            }
+            Command::Undo => self.step_history("Undone", Library::undo),
+            Command::Redo => self.step_history("Redone", Library::redo),
         }
     }
 
