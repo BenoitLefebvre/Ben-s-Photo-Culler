@@ -29,7 +29,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             ui.set_width(width - margin.sum().x);
             let selected = match app.mode {
                 Mode::Grid => app.selection.ids(),
-                Mode::Loupe => Vec::new(),
+                Mode::Loupe | Mode::Compare => Vec::new(),
             };
             match app.selection.focused() {
                 Some(id) if app.photo(id).is_some() => contents(ui, app, id, &selected),

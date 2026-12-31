@@ -5,6 +5,7 @@
 //! `Library` and `Tree` when they have news, and by egui for input.
 
 mod clocks;
+mod compare;
 mod filter;
 mod folders;
 mod inspect;
@@ -39,6 +40,8 @@ use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
 pub(crate) use clocks::{AROUND, Cameras, ClockWindow, Draft, Moment};
+use compare::CompareState;
+pub(crate) use compare::Pane;
 use inspect::Inspection;
 pub(crate) use inspect::why_no_focus;
 use loupe::LoupeState;
@@ -129,6 +132,8 @@ pub enum Mode {
     Grid,
     /// The focused photo fills the space of the grid.
     Loupe,
+    /// Two to four selected photos share it.
+    Compare,
 }
 
 /// What the grid shows in one place.
@@ -165,6 +170,7 @@ pub struct CullerApp {
     pub(crate) search: NameSearch,
     pub(crate) filter_choices: Choices,
     pub(crate) loupe: LoupeState,
+    pub(crate) compare: CompareState,
     pub(crate) stacks: StackState,
     pub(crate) clocks: ClockWindow,
     pub(crate) inspection: Inspection,
@@ -263,6 +269,7 @@ impl CullerApp {
             search: NameSearch::default(),
             filter_choices: Choices::default(),
             loupe: LoupeState::default(),
+            compare: CompareState::default(),
             stacks: StackState::default(),
             clocks: ClockWindow::default(),
             inspection: Inspection::new(exposures),
@@ -366,6 +373,7 @@ impl CullerApp {
             }
             Command::ToggleLoupe if self.mode == Mode::Grid => self.open_loupe(),
             Command::ToggleLoupe | Command::Back => self.step_back(),
+            Command::ToggleCompare => self.toggle_compare(),
             Command::ToggleFullScreen => self.toggle_full_screen(),
             Command::OpenFolder => {
                 if let Some(folder) = self.tile.clone() {
@@ -417,9 +425,10 @@ impl CullerApp {
         match self.mode {
             Mode::Grid => self.move_in_grid(dx, dy, extend),
             // Here up and down are the previous and next photo too.
-            Mode::Loupe => {
+            Mode::Loupe if !self.is_compared_alone() => {
                 self.change_selection(|selection| selection.move_by(dx + dy, 0, 1, false));
             }
+            Mode::Loupe | Mode::Compare => self.move_in_compare(dx + dy),
         }
         self.release();
         self.grid.reveal_focus();
@@ -620,7 +629,7 @@ impl CullerApp {
     pub(crate) fn targets(&self) -> Vec<PhotoId> {
         match self.mode {
             Mode::Grid => self.selection.ids(),
-            Mode::Loupe => self.selection.focused().into_iter().collect(),
+            Mode::Loupe | Mode::Compare => self.selection.focused().into_iter().collect(),
         }
     }
 
@@ -671,7 +680,9 @@ impl CullerApp {
     fn rate(&mut self, targets: &[PhotoId], rating: Rating) -> bool {
         // Before anything can move, and held so that it is still there after.
         let next = match targets {
-            [single] if self.settings.auto_advance => self.after(*single),
+            [single] if self.settings.auto_advance && self.mode != Mode::Compare => {
+                self.after(*single)
+            }
             _ => None,
         };
         self.hold(next.as_slice());
@@ -878,7 +889,12 @@ impl eframe::App for CullerApp {
                 if is_replaced && !is_search {
                     continue;
                 }
+                let before = (self.mode, self.selection.focused());
                 self.run(command);
+                let after = (self.mode, self.selection.focused());
+                // Which photos the keys are for changes with the compare view, and
+                // in it with the focus.
+                is_unseen |= before != after && [before.0, after.0].contains(&Mode::Compare);
                 if is_search {
                     // The keys after it are for the field.
                     break;
@@ -886,6 +902,7 @@ impl eframe::App for CullerApp {
             }
         }
         self.update_loupe(ui.ctx());
+        self.update_compare();
         self.note_drag(ui.ctx(), frame);
         self.icons.begin_frame(ui.ctx());
         self.textures.begin_frame(self.grid.image_pixels());

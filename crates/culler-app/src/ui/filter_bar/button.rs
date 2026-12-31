@@ -82,7 +82,7 @@ pub fn active(ui: &mut Ui, app: &mut CullerApp) {
     app.filter_choices.right = Some(ui.ctx().content_rect().right() - ui.max_rect().right());
     let filter = match app.mode {
         Mode::Grid => in_bar(&app.filter),
-        Mode::Loupe => app.filter.clone(),
+        Mode::Loupe | Mode::Compare => app.filter.clone(),
     };
     if filter.is_on() && !app.shows_filter_bar() && ui.available_width() >= SHORTEST {
         let text = RichText::new(names::summary(&filter)).color(theme::TEXT);

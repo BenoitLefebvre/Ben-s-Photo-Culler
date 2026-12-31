@@ -1,6 +1,7 @@
 //! What the window shows. Each part draws from [`CullerApp`] and changes it.
 
 mod clocks;
+mod compare;
 pub mod details;
 mod display;
 mod facts;
@@ -221,12 +222,13 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
     {
         app.run(Command::ToggleLook);
     }
-    if app.inspection.shows_warnings && app.mode == Mode::Grid {
+    if app.inspection.shows_warnings && app.mode != Mode::Loupe {
         inspect::note(ui, app);
     }
     match app.mode {
         Mode::Grid => grid::show(ui, app),
         Mode::Loupe => loupe::show(ui, app),
+        Mode::Compare => compare::show(ui, app),
     }
 }
 

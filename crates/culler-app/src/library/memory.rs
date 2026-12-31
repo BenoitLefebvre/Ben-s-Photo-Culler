@@ -46,6 +46,10 @@ impl Memory {
         }
     }
 
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
     /// The image and its revision. It then counts as just used.
     pub fn get(&mut self, key: ImageKey) -> Option<(Arc<PixelBuf>, u64)> {
         let entry = self.images.get_mut(&key)?;

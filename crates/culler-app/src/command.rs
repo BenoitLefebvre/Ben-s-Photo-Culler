@@ -21,6 +21,8 @@ pub enum Command {
     ToggleLabel(Label),
     /// Opens the focused photo, or returns to the grid.
     ToggleLoupe,
+    /// Shows the selected photos side by side, or returns from there.
+    ToggleCompare,
     /// Opens the focused folder.
     OpenFolder,
     /// Opens the folder that the open one is in.
@@ -110,6 +112,7 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
         Key::Space => Command::ToggleLoupe,
         Key::Enter => Command::OpenFolder,
         Key::Z => Command::ToggleZoom,
+        Key::C => Command::ToggleCompare,
         Key::F => Command::ToggleFullScreen,
         Key::O => Command::ToggleLook,
         Key::N => Command::NextUnreviewed,
@@ -233,6 +236,7 @@ mod tests {
             (Key::G, none, Command::ToggleStack),
             (Key::Space, none, Command::ToggleLoupe),
             (Key::Z, none, Command::ToggleZoom),
+            (Key::C, none, Command::ToggleCompare),
             (Key::F, none, Command::ToggleFullScreen),
             (Key::Escape, none, Command::Back),
             (Key::O, none, Command::ToggleLook),
@@ -255,7 +259,7 @@ mod tests {
     #[test]
     fn other_combinations_do_nothing() {
         for (key, mods) in [
-            (Key::C, Modifiers::NONE),
+            (Key::C, Modifiers::SHIFT),
             (Key::A, CMD.plus(Modifiers::SHIFT)),
             (Key::W, CMD),
             (Key::F, CMD | Modifiers::SHIFT),

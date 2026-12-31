@@ -58,7 +58,7 @@ pub(crate) struct LoupeState {
     /// The loupe was opened by a click, and the next one may belong to it.
     pub is_opened_by_click: bool,
     /// Where full screen was opened from, while it is on.
-    full_screen: Option<Mode>,
+    pub(super) full_screen: Option<Mode>,
     window: WindowState,
     /// How many errors there were when it began.
     pub known_errors: usize,
@@ -112,7 +112,7 @@ impl LoupeState {
     }
 
     /// Frees what belongs to the photo.
-    fn leave(&mut self, keeps_zoom: bool) {
+    pub(super) fn leave(&mut self, keeps_zoom: bool) {
         if !keeps_zoom {
             self.zoom = Zoom::FIT;
         }
@@ -187,10 +187,14 @@ impl CullerApp {
         self.mode = Mode::Loupe;
     }
 
-    /// One step back: from full screen to where it was opened from, or from the
-    /// loupe to the grid.
+    /// One step back: from full screen or the compare view to where it was opened
+    /// from, or from the loupe to the grid.
     pub(super) fn step_back(&mut self) {
-        self.mode = self.loupe.full_screen.take().unwrap_or(Mode::Grid);
+        self.mode = match self.loupe.full_screen.take() {
+            Some(before) => before,
+            None if self.mode == Mode::Compare => self.before_compare(),
+            None => Mode::Grid,
+        };
         if self.mode == Mode::Grid {
             self.grid.reveal_focus();
         }
@@ -293,6 +297,7 @@ impl CullerApp {
         let is_shown = |id: PhotoId| match self.mode {
             Mode::Grid => self.grid.shows(id),
             Mode::Loupe => self.selection.focused() == Some(id),
+            Mode::Compare => self.compare.panes.iter().any(|pane| pane.id == id),
         };
         let mut hidden = changed.iter().filter(|&&id| !is_shown(id));
         let Some(photo) = hidden.next().and_then(|&id| self.photo(id)) else {

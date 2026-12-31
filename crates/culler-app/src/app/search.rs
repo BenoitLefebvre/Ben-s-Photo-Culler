@@ -71,7 +71,7 @@ impl NameSearch {
 impl CullerApp {
     /// Shows the field, with the keyboard in it.
     pub(crate) fn open_search(&mut self) {
-        while self.mode == Mode::Loupe {
+        while self.mode != Mode::Grid {
             self.step_back();
         }
         self.search.wants_keyboard = true;

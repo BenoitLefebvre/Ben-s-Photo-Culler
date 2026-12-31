@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 
 use super::{marks, rating};
-use crate::app::CullerApp;
+use crate::app::{CullerApp, Mode};
 use crate::command::Command;
 use crate::library::Look;
 use crate::theme;
@@ -132,6 +132,10 @@ fn zoom(ui: &mut Ui, app: &mut CullerApp) {
                 "How far a click on the photo or the key Z zooms in. Scroll for any zoom.",
             );
     });
+    if app.mode == Mode::Compare {
+        // There is no next photo.
+        return;
+    }
     ui.checkbox(&mut app.settings.keeps_zoom, "Keep zoom")
         .on_hover_text("Show the same part of the next photo, just as large");
 }
@@ -211,6 +215,10 @@ fn full_screen(ui: &mut Ui, app: &mut CullerApp) {
     );
     if button.clicked() {
         app.run(Command::ToggleFullScreen);
+    }
+    if app.mode == Mode::Compare {
+        // That is about the loupe.
+        return;
     }
     ui.checkbox(&mut app.settings.opens_full_screen, "Open in full screen")
         .on_hover_text("Space shows a photo in full screen at once");
