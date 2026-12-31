@@ -738,14 +738,14 @@ impl eframe::App for CullerApp {
 pub const TITLE: &str = "Ben's Photo Culler";
 
 fn window_options() -> eframe::NativeOptions {
-    let icon = include_bytes!("../assets/icon.png");
-    let icon = eframe::icon_data::from_png_bytes(icon).expect("the icon is a PNG");
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([900.0, 600.0])
-            .with_icon(icon),
+            // Empty, so that the Dock keeps the icon of the bundle. Without this,
+            // eframe would show its own.
+            .with_icon(egui::IconData::default()),
         ..Default::default()
     }
 }
@@ -772,5 +772,11 @@ mod tests {
     fn the_window_has_the_name_of_the_app() {
         let title = window_options().viewport.title;
         assert_eq!(title.as_deref(), Some("Ben's Photo Culler"));
+    }
+
+    #[test]
+    fn the_icon_of_the_bundle_stays_in_the_dock() {
+        let icon = window_options().viewport.icon;
+        assert_eq!(icon.as_deref(), Some(&egui::IconData::default()));
     }
 }
