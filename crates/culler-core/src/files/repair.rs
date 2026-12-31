@@ -253,6 +253,11 @@ impl<'a> Lot<'a> {
         units
             .map(|(index, unit)| {
                 let Some(states) = &possible[index] else {
+                    // Another unit could have left its sidecar there.
+                    let is_alone = self.near[index].is_empty();
+                    if let Some(claims) = unit.whole_but_changed(&self.disk).filter(|_| is_alone) {
+                        return back_or_nothing(claims, Vec::new());
+                    }
                     return Repair::Unclear(self.disk.unexpected(unit));
                 };
                 let fitting: Vec<(usize, Vec<PathBuf>)> = states
@@ -483,6 +488,52 @@ impl Judged<'_> {
         fitting
     }
 
+    /// Whether all files are at the start of the steps, or all at their end, but
+    /// for the size of a sidecar: any program can have written into it since. If
+    /// so, these are the empty files that only claim a name.
+    ///
+    /// Not if two files of the unit come to one name: that would have to be in use
+    /// and free at once. A sidecar there could be that of either.
+    fn whole_but_changed(&self, disk: &Disk) -> Option<Vec<PathBuf>> {
+        let is_file = |place: Option<usize>, step: &Step| {
+            let size = place.and_then(|place| disk.size(place));
+            size.is_some_and(|size| {
+                let is_changed = size > 0 && size != u64::MAX && step.role == Role::Sidecar;
+                size == step.size || is_changed
+            })
+        };
+        let claims = |is_end: bool| {
+            // The one place that can be claimed: see `fitting`.
+            let claimed = match is_end {
+                true => self.moves.last().map(|m| (m, Some(m.from))),
+                false => self.moves.first().map(|m| (m, m.to)),
+            };
+            let mut claims = Vec::new();
+            let mut files = self.steps.iter().zip(&self.moves);
+            let is_whole = files.all(|(step, moved)| {
+                let (here, there) = match is_end {
+                    true => (moved.to, Some(moved.from)),
+                    false => (Some(moved.from), moved.to),
+                };
+                let left = there.filter(|_| there != here);
+                let left = left.and_then(|place| Some((place, disk.size(place)?)));
+                is_file(here, step)
+                    && left.is_none_or(|(place, size)| {
+                        let is_claim = size == 0
+                            // Else it can be the file itself, and the other is new.
+                            && step.size > 0
+                            && claimed.is_some_and(|(m, at)| m.can_claim && at == Some(place));
+                        if is_claim {
+                            claims.push(disk.paths[place].to_owned());
+                        }
+                        is_claim
+                    })
+            });
+            is_whole.then_some(claims)
+        };
+        claims(false).or_else(|| claims(true))
+    }
+
     /// `fitting` has the numbers of steps that can have been finished, each with
     /// the names that are then only claimed.
     fn repair(&self, fitting: &[(usize, Vec<PathBuf>)], disk: &Disk) -> Repair {
@@ -607,6 +658,18 @@ fn repair_copy(begun: &Begun, work: Work, find: impl Fn(&Path) -> Option<Found>)
     };
     if begun.placed.len() != steps.len() || steps.iter().any(|s| s.to.is_none()) {
         return Repair::Unclear(steps.iter().flat_map(ends).collect());
+    }
+    // The move is over, and a sidecar has been written since.
+    let is_over = steps.iter().zip(&begun.placed).all(|(step, placed)| {
+        let copy = step.to.as_deref().and_then(&find);
+        find(&step.from).is_none()
+            && copy.is_some_and(|copy| match step.role {
+                Role::Sidecar => copy.size > 0 && copy.size != u64::MAX,
+                _ => copy.size == step.size && *placed == Some(copy.file.1),
+            })
+    });
+    if work == Work::CopyThenRemove && is_over {
+        return Repair::Nothing;
     }
     let mut unclear = Vec::new();
     let mut gone = Vec::new();

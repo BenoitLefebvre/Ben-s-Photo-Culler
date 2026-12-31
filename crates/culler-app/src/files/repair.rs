@@ -881,6 +881,10 @@ fn carry_out(
                 Err(line) if !was_alone => return Err(line),
                 Err(line) => new_sidecars(begun, claims, steps, known).ok_or(line)?,
             };
+            // Half of the way back would part the files once more.
+            if let Some(step) = blocked(claims, steps) {
+                return Err(failed(&step.from, Problem::Exists, steps.len()));
+            }
             for claim in claims {
                 (tools.hook)(Moment::Step, claim)
                     .map_err(|e| failed(claim, Problem::new(e, &[claim]), steps.len()))?;
@@ -925,6 +929,20 @@ fn carry_out(
                 .map_err(|line| format!("{line} {}", whereabouts(started, None, known)))
         }
     }
+}
+
+/// The first of `steps` that would find its name taken.
+fn blocked<'a>(claims: &[PathBuf], steps: &'a [Step]) -> Option<&'a Step> {
+    let mut free: HashSet<&PathBuf> = claims.iter().collect();
+    steps.iter().find(|step| {
+        let is_taken = step.to.as_ref().is_some_and(|to| {
+            // Not by itself, under another spelling.
+            let there = found(to).filter(|_| !free.contains(to));
+            there.is_some_and(|there| found(&step.from).is_none_or(|own| own.file != there.file))
+        });
+        free.insert(&step.from);
+        is_taken
+    })
 }
 
 /// The moves that take new sidecars along with the photos that `steps` take back,

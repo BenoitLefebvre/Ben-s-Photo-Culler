@@ -1655,7 +1655,10 @@ fn step(from: &str, to: Option<&str>, size: u64) -> Step {
     Step {
         from: from.into(),
         to: to.map(PathBuf::from),
-        role: Role::Photo,
+        role: match from.ends_with(".xmp") {
+            true => Role::Sidecar,
+            false => Role::Photo,
+        },
         size,
     }
 }
@@ -1736,6 +1739,115 @@ fn a_whole_unit_needs_no_repair() {
         assert_eq!(repaired(&unit, work, &start), Repair::Nothing);
         assert_eq!(repaired(&unit, work, &end), Repair::Nothing);
     }
+}
+
+/// Another program has written into the sidecar before the repair.
+#[test]
+fn a_whole_unit_with_a_changed_sidecar_needs_no_repair() {
+    let unit = on_the_way();
+    let start = [("A.xmp", 7, 9), ("A.CR3", 100, 2)];
+    let end = [("B.xmp", 7, 9), ("B.CR3", 100, 2)];
+    for work in [Work::Move, Work::Rename, Work::Trash, Work::CopyThenRemove] {
+        assert_eq!(repaired(&unit, work, &start), Repair::Nothing, "{work:?}");
+        assert_eq!(repaired(&unit, work, &end), Repair::Nothing, "{work:?}");
+    }
+
+    let is_unclear = |disk: &[(&str, u64, u64)]| {
+        let repair = repaired(&unit, Work::Move, disk);
+        assert!(matches!(repair, Repair::Unclear(_)), "{disk:?}: {repair:?}");
+    };
+    // Empty, no file, or something at the other end.
+    is_unclear(&[("A.xmp", 0, 9), ("A.CR3", 100, 2)]);
+    is_unclear(&[("A.xmp", u64::MAX, 9), ("A.CR3", 100, 2)]);
+    is_unclear(&[("A.xmp", 7, 9), ("A.CR3", 100, 2), ("B.xmp", 5, 1)]);
+    is_unclear(&[("A.xmp", 7, 9), ("A.CR3", 100, 2), ("B.CR3", 0, 1)]);
+    // Not together, or another photo.
+    is_unclear(&[("A.xmp", 7, 9), ("B.CR3", 100, 2)]);
+    is_unclear(&[("A.xmp", 7, 9), ("A.CR3", 101, 2)]);
+    is_unclear(&[("A.CR3", 100, 2)]);
+    // A copy that is another file than the one that was noted.
+    let begun = Begun {
+        placed: vec![Some(1), Some(3)],
+        ..begun(&unit)
+    };
+    let disk = on_disk(&end);
+    let find = |path: &Path| disk.get(path).cloned();
+    let judged = repair(&[begun], Work::CopyThenRemove, find);
+    assert!(matches!(judged[0], Repair::Unclear(_)), "{judged:?}");
+}
+
+/// As on exFAT, where the name of the first file is claimed before it moves.
+#[test]
+fn a_claim_is_removed_although_the_sidecar_has_changed() {
+    let claimed = |claim: &str| Repair::Back {
+        claims: vec![Path::new("/p").join(claim)],
+        steps: vec![],
+    };
+    let start = [("A.xmp", 7, 9), ("A.CR3", 100, 2), ("B.xmp", 0, 3)];
+    assert_eq!(
+        repaired(&on_the_way(), Work::Move, &start),
+        claimed("B.xmp")
+    );
+    let end = [("B.xmp", 7, 9), ("B.CR3", 100, 2), ("A.CR3", 0, 3)];
+    assert_eq!(repaired(&on_the_way(), Work::Move, &end), claimed("A.CR3"));
+    // It can be the sidecar itself, and the other one is new.
+    let disk = [("A.xmp", 7, 9), ("A.CR3", 100, 2), ("B.xmp", 0, 1)];
+    let repair = repaired(&with_empty_sidecar(), Work::Move, &disk);
+    assert!(matches!(repair, Repair::Unclear(_)), "{repair:?}");
+}
+
+/// The changed sidecar at a name that both use can be that of either.
+#[test]
+fn a_changed_sidecar_at_a_shared_name_is_unclear() {
+    let next = Unit {
+        photos: vec![PhotoId(1)],
+        steps: vec![
+            step("/p/B.xmp", Some("/p/C.xmp"), 6),
+            step("/p/B.CR3", Some("/p/C.CR3"), 200),
+        ],
+        ..on_the_way()
+    };
+    let first = Unit {
+        needs: vec![0],
+        ..on_the_way()
+    };
+    let lot = [
+        begun(&next),
+        Begun {
+            index: 1,
+            ..begun(&first)
+        },
+    ];
+    let disk = on_disk(&[
+        ("A.xmp", 5, 1),
+        ("A.CR3", 100, 2),
+        ("B.xmp", 7, 3),
+        ("B.CR3", 200, 4),
+    ]);
+    let find = |path: &Path| disk.get(path).cloned();
+    let judged = repair(&lot, Work::Rename, find);
+    assert!(matches!(judged[0], Repair::Unclear(_)), "{judged:?}");
+
+    // Two photos in one unit that swap their names, after their sidecars have.
+    let swap = Unit {
+        steps: vec![
+            step("/p/A.xmp", Some("/p/T.xmp"), 5),
+            step("/p/A.CR3", Some("/p/T.CR3"), 100),
+            step("/p/B.xmp", Some("/p/A.xmp"), 6),
+            step("/p/T.xmp", Some("/p/B.xmp"), 5),
+            step("/p/B.CR3", Some("/p/A.CR3"), 200),
+            step("/p/T.CR3", Some("/p/B.CR3"), 100),
+        ],
+        ..on_the_way()
+    };
+    let disk = [
+        ("A.xmp", 7, 1),
+        ("B.xmp", 5, 2),
+        ("A.CR3", 100, 3),
+        ("B.CR3", 200, 4),
+    ];
+    let repair = repaired(&swap, Work::Rename, &disk);
+    assert!(matches!(repair, Repair::Unclear(_)), "{repair:?}");
 }
 
 #[test]

@@ -1129,6 +1129,28 @@ fn a_file_that_can_be_at_two_places_is_said_to_be_at_one_of_them() {
     assert!(line.contains("b.cr3.dop was not found"), "{line}");
 }
 
+/// Both halves of a pair were rated, and the new sidecar at the old name is as long
+/// as that of the next photo. Half of the way back would part the other from its
+/// photo.
+#[test]
+fn a_photo_stays_if_one_of_its_files_cannot_go_back() {
+    let desk = Desk::new(&["a", "bb"]);
+    // `bb` goes first, then `a` takes its name.
+    let plan = desk.plan(&desk.rename(&["bb", "c"]));
+    cut_off(&desk, &plan, "in/c.cr3.dop");
+    fs::write(desk.input().join("a.cr3"), "something else").unwrap();
+    fs::write(desk.input().join("bb.xmp"), "sidecar of a").unwrap();
+    let before = desk.files();
+    let repaired = repair_with(&desk.journal(), &plain());
+    let line = repaired
+        .lines
+        .iter()
+        .find(|line| line.starts_with("bb.cr3"));
+    let line = line.unwrap_or_else(|| panic!("{repaired:?}"));
+    assert!(line.contains("already a file with this name"), "{line}");
+    assert_eq!(desk.files(), before);
+}
+
 /// Its photo has to go back over a name that was only parked.
 #[test]
 fn a_new_sidecar_is_never_left_at_a_parked_name() {

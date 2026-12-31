@@ -87,23 +87,44 @@ fn owners(set: &[(String, String)]) -> Vec<String> {
     names
 }
 
-/// Rates the listed photos whose bit is set in `which`, as the library does: next
-/// to the photo, under its name. Returns the ratings.
-fn rate(desk: &Desk, which: usize) -> Vec<(String, Vec<String>)> {
-    let mut ratings = Vec::new();
+/// A rating that was written, and the photos that it can be for.
+type Rating = (String, Vec<String>);
+
+/// Rates the listed photos whose bit is set in `which`, as the library and other
+/// programs do: next to the photo, under its name. Adds to `ratings`, without
+/// those that were there before.
+fn rate(desk: &Desk, which: usize, who: &str, ratings: &mut Vec<Rating>) {
     let sets = sets(desk);
     let photos = sets.iter().filter(|(_, set)| !owners(set).is_empty());
     for (number, (base, set)) in photos.enumerate() {
         if which & (1 << number) != 0 {
-            let rating = format!("a rating, which is longer, number {number}");
+            let rating = format!("a rating by {who}, number {number}");
             let path = desk.path().join(format!("{base}.xmp"));
+            let old = set.iter().find(|(kind, _)| kind == "xmp");
+            ratings.retain(|(rating, _)| old.is_none_or(|(_, old)| old != rating));
             // A file of its own, as after each save.
             let _ = fs::remove_file(&path);
             fs::write(path, &rating).unwrap();
             ratings.push((rating, owners(set)));
         }
     }
-    ratings
+}
+
+fn listed(desk: &Desk) -> usize {
+    let sets = sets(desk);
+    sets.values().filter(|set| !owners(set).is_empty()).count()
+}
+
+/// The photos of which no file is anywhere else than the others.
+fn together(case: Case, desk: &Desk) -> Vec<&'static str> {
+    let sets = sets(desk);
+    let is_together = |name: &&str| {
+        let of_it = format!(" {name}");
+        let has_it = |set: &&Vec<(String, String)>| set.iter().any(|(_, c)| c.ends_with(&of_it));
+        sets.values().filter(has_it).count() == 1
+    };
+    let names = case.names.iter().map(|(name, _)| *name);
+    names.filter(is_together).collect()
 }
 
 /// What is said of a photo names its rating, and no other sidecar as its own.
@@ -111,7 +132,7 @@ fn check_places(
     case: Case,
     desk: &Desk,
     repaired: &Repaired,
-    ratings: &[(String, Vec<String>)],
+    ratings: &[Rating],
     at: &dyn Fn() -> String,
 ) {
     let files = desk.files();
@@ -148,7 +169,7 @@ fn check(
     case: Case,
     desk: &Desk,
     repaired: &Repaired,
-    ratings: &[(String, Vec<String>)],
+    ratings: &[Rating],
     at: &str,
 ) -> Result<(), ()> {
     let sets = sets(desk);
@@ -266,8 +287,8 @@ fn put_back(desk: &Desk, from: &Path) {
 }
 
 /// Tries everything with `case`. Returns how many cases ended whole and how many
-/// with a message.
-fn probe(case: Case) -> [usize; 2] {
+/// with a message. With `is_quick`, not every choice of early ratings is tried.
+fn probe(case: Case, is_quick: bool) -> [usize; 2] {
     let mut ends = [0, 0];
     for step in 0.. {
         let (desk, plan) = desk(case);
@@ -283,13 +304,27 @@ fn probe(case: Case) -> [usize; 2] {
         let kept = tempfile::tempdir().unwrap();
         let [cut, repaired_at] = ["cut", "repaired"].map(|name| kept.path().join(name));
         keep(&desk, &cut);
-        for first in [
+        let together = together(case, &desk);
+        // By another program, before the app looks at anything: none, each, all.
+        let everyone = (1 << listed(&desk)) - 1;
+        let mut early: Vec<usize> = (0..listed(&desk)).map(|number| 1 << number).collect();
+        early.retain(|_| !is_quick);
+        early.extend([0, everyone]);
+        early.sort_unstable();
+        early.dedup();
+        let firsts = [
             First::Nothing,
             First::Repair,
             First::Fails(0),
             First::Fails(1),
-        ] {
+        ];
+        for (early, first) in early
+            .iter()
+            .flat_map(|early| firsts.map(|first| (*early, first)))
+        {
             put_back(&desk, &cut);
+            let mut early_ratings = Vec::new();
+            rate(&desk, early, "another program", &mut early_ratings);
             match first {
                 First::Nothing => {}
                 First::Repair => drop(repair_with(&desk.journal(), &plain())),
@@ -298,18 +333,21 @@ fn probe(case: Case) -> [usize; 2] {
             let _ = fs::remove_dir_all(&repaired_at);
             fs::create_dir(&repaired_at).unwrap();
             keep(&desk, &repaired_at);
-            let sets = sets(&desk);
-            let listed = sets.values().filter(|set| !owners(set).is_empty()).count();
+            let all = (1 << listed(&desk)) - 1;
             // Without a note there is no other repair.
-            let all = if desk.journal().exists() {
-                1 << listed
-            } else {
-                1
+            let late: Vec<usize> = match early {
+                _ if !desk.journal().exists() => vec![0],
+                0 => (0..=all).collect(),
+                _ if is_quick => vec![0],
+                _ => vec![0, all],
             };
-            for which in 0..all {
+            for which in late {
                 put_back(&desk, &repaired_at);
-                let at = format!("{case:?}, step {step}, {first:?}, rated {which:b}");
-                let ratings = rate(&desk, which);
+                let at = format!(
+                    "{case:?}, step {step}, rated before {early:b}, {first:?}, rated {which:b}"
+                );
+                let mut ratings = early_ratings.clone();
+                rate(&desk, which, "the app itself", &mut ratings);
                 let repaired = repair_with(&desk.journal(), &plain());
                 let end = check(case, &desk, &repaired, &ratings, &at);
                 ends[usize::from(end.is_err())] += 1;
@@ -320,6 +358,14 @@ fn probe(case: Case) -> [usize; 2] {
                     end.is_ok() || case.work != Work::Copy || is_copy_rated,
                     "{at}"
                 );
+                // Nothing is missing of these, whoever has rated them.
+                if case.work == Work::Move {
+                    for name in &together {
+                        let is_told = |line: &String| line.starts_with(&format!("{name}.cr3"));
+                        let is_told = repaired.lines.iter().any(is_told);
+                        assert!(!is_told, "{name}, {at}: {repaired:?}");
+                    }
+                }
                 // It is told once more, and nothing else is done.
                 if end.is_err() {
                     let before = desk.files();
@@ -334,16 +380,17 @@ fn probe(case: Case) -> [usize; 2] {
     ends
 }
 
-fn probe_all(works: &[(Work, Names)], pairs: &[bool], sidecars: &[bool]) {
+fn probe_all(works: &[(Work, Names)], pairs: &[bool], sidecars: &[bool], is_quick: bool) {
     for &(work, names) in works {
         for &is_pair in pairs {
             for &has_sidecar in sidecars {
-                let [whole, _] = probe(Case {
+                let case = Case {
                     work,
                     names,
                     is_pair,
                     has_sidecar,
-                });
+                };
+                let [whole, _] = probe(case, is_quick);
                 assert!(whole > 0);
             }
         }
@@ -352,17 +399,17 @@ fn probe_all(works: &[(Work, Names)], pairs: &[bool], sidecars: &[bool]) {
 
 #[test]
 fn a_move_that_is_rated_after_a_repair_ends_whole_or_with_a_message() {
-    probe_all(&[(Work::Move, PLAIN)], &[false], &[true, false]);
+    probe_all(&[(Work::Move, PLAIN)], &[false], &[true, false], true);
 }
 
 #[test]
 fn a_swap_that_is_rated_after_a_repair_ends_whole_or_with_a_message() {
-    probe_all(&[(Work::Rename, SWAP)], &[false, true], &[false]);
+    probe_all(&[(Work::Rename, SWAP)], &[false, true], &[false], true);
 }
 
 #[test]
 fn a_move_to_another_drive_that_is_rated_ends_whole_or_with_a_message() {
-    probe_all(&[(Work::CopyThenRemove, PLAIN)], &[false], &[true]);
+    probe_all(&[(Work::CopyThenRemove, PLAIN)], &[false], &[true], true);
 }
 
 #[test]
@@ -374,12 +421,12 @@ fn all_work_on_names_that_is_rated_ends_whole_or_with_a_message() {
         (Work::Rename, RING),
         (Work::Rename, CHAIN),
     ];
-    probe_all(&works, &[false, true], &[true, false]);
+    probe_all(&works, &[false, true], &[true, false], false);
 }
 
 #[test]
 #[ignore = "takes minutes"]
 fn all_copies_that_are_rated_end_whole_or_with_a_message() {
     let works = [(Work::Copy, PLAIN), (Work::CopyThenRemove, PLAIN)];
-    probe_all(&works, &[false, true], &[true, false]);
+    probe_all(&works, &[false, true], &[true, false], false);
 }
