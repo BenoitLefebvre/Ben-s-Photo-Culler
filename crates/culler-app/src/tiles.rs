@@ -159,6 +159,12 @@ impl Tiles {
         self.earlier = None;
     }
 
+    /// Whether something of it is drawn.
+    pub fn is_shown(&self) -> bool {
+        let mut sets = self.current.iter().chain(&self.earlier);
+        sets.any(|set| set.is_shown)
+    }
+
     /// How many textures it holds.
     pub fn count(&self) -> usize {
         let sets = self.current.iter().chain(&self.earlier);

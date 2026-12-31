@@ -91,6 +91,8 @@ fn controls(ui: &mut Ui, app: &mut CullerApp) {
     ui.separator();
     look(ui, app);
     ui.separator();
+    inspection(ui, app);
+    ui.separator();
     full_screen(ui, app);
 }
 
@@ -156,6 +158,31 @@ fn look(ui: &mut Ui, app: &mut CullerApp) {
         badge => badge_text(badge),
     };
     ui.label(RichText::new(text).color(theme::WEAK_TEXT));
+}
+
+fn inspection(ui: &mut Ui, app: &mut CullerApp) {
+    group(ui, 130.0, |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (is_on, text, tip, command) in [
+            (
+                app.inspection.shows_focus,
+                "Focus",
+                "Mark where the camera focused, and zoom there (A)",
+                Command::ToggleFocus,
+            ),
+            (
+                app.inspection.shows_warnings,
+                "Warnings",
+                "Mark what is pure white or pure black (W)",
+                Command::ToggleWarnings,
+            ),
+        ] {
+            let button = ui.selectable_label(is_on, text).on_hover_text(tip);
+            if button.clicked() {
+                app.run(command);
+            }
+        }
+    });
 }
 
 /// What the mark of an edited photo says.

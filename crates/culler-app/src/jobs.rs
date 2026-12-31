@@ -14,6 +14,7 @@ use culler_develop::Params;
 use culler_image::{Metadata, PixelBuf};
 use culler_xmp::{Develop, XmpData};
 
+use crate::clipping::Marks;
 use crate::sidecars::SidecarEvent;
 use crate::watch::Changes;
 
@@ -49,6 +50,26 @@ pub enum Look {
     Edited,
     /// The camera's picture.
     Original,
+}
+
+/// What the pixels of an image were made from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The photo is no RAW file.
+    File,
+    /// The JPEG that the camera put inside a RAW file. The RAW data can have
+    /// detail where this has none.
+    CameraJpeg,
+    RawData,
+}
+
+/// What is known of the pixels of an image.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Facts {
+    pub origin: Origin,
+    /// Of the picture before edits. Not for `Size::Full`, for which those of the
+    /// smaller images are good enough.
+    pub marks: Option<Arc<Marks>>,
 }
 
 /// The photo file as the folder scan found it.
@@ -155,7 +176,7 @@ pub(crate) enum Problem {
 /// them.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Made {
-    Pixels(Arc<PixelBuf>),
+    Pixels(Arc<PixelBuf>, Facts),
     /// The image can be made, and was.
     Unseen,
     /// There was no room to keep it, so it was not made.

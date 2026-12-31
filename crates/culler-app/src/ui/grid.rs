@@ -12,7 +12,7 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
-use super::{marks, search, stacks, tile};
+use super::{inspect, marks, search, stacks, tile};
 use crate::app::{Cell, CullerApp};
 use crate::library::Size;
 use crate::settings::THUMBNAIL_SIZES;
@@ -382,11 +382,13 @@ fn show_cell(
     stacks::paint_band(painter, rect, GAP, stack);
     paint_plate(painter, rect, is_selected, is_focused, is_hovered);
     let (image_area, name_row) = image_and_name(rect);
+    let mut shown_at = None;
     if let Some(texture) = &texture {
         let image = fit(texture.resolution_vec2(), image_area);
         stacks::paint_behind(painter, image, stack);
         let light = if is_rejected { 80 } else { 255 };
         paint_image(painter, texture, image, Color32::from_gray(light));
+        shown_at = Some(image);
     } else {
         let shape = fit(vec2(3.0, 2.0), image_area);
         stacks::paint_behind(painter, shape, stack);
@@ -409,6 +411,13 @@ fn show_cell(
     show_name(ui, photo, &name, name_row, id, is_hovered);
     let clicked = show_marks(ui, app, photo, mark_row, is_hovered);
 
+    if let Some(image) = shown_at {
+        let painter = ui
+            .painter()
+            .with_clip_rect(ui.clip_rect().intersect(image_area));
+        inspect::marks(ui, app, &painter, id, &[Size::Grid], image);
+    }
+    // Over the marks in the photo.
     let is_stack_clicked = stacks::number(ui, id, &name, image_area, stack);
 
     if let Some(stack) = stack.filter(|_| is_stack_clicked) {

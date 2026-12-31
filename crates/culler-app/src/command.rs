@@ -35,6 +35,10 @@ pub enum Command {
     Back,
     /// Switches between the camera's original and the edited look.
     ToggleLook,
+    /// Marks where the camera focused, and in the loupe zooms there.
+    ToggleFocus,
+    /// Marks what is pure white or pure black.
+    ToggleWarnings,
     Undo,
     Redo,
     /// Opens the field to search by name.
@@ -105,6 +109,8 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
         Key::F => Command::ToggleFullScreen,
         Key::O => Command::ToggleLook,
         Key::N => Command::NextUnreviewed,
+        Key::A => Command::ToggleFocus,
+        Key::W => Command::ToggleWarnings,
         Key::Escape => Command::Back,
         _ => return None,
     })
@@ -226,6 +232,8 @@ mod tests {
             (Key::F, none, Command::ToggleFullScreen),
             (Key::Escape, none, Command::Back),
             (Key::O, none, Command::ToggleLook),
+            (Key::A, none, Command::ToggleFocus),
+            (Key::W, none, Command::ToggleWarnings),
             (Key::Enter, none, Command::OpenFolder),
             (Key::ArrowUp, CMD, Command::OpenParent),
             (Key::A, CMD, Command::SelectAll),
@@ -243,7 +251,8 @@ mod tests {
     fn other_combinations_do_nothing() {
         for (key, mods) in [
             (Key::C, Modifiers::NONE),
-            (Key::A, Modifiers::NONE),
+            (Key::A, Modifiers::SHIFT),
+            (Key::W, CMD),
             (Key::F, CMD | Modifiers::SHIFT),
             (Key::C, CMD),
             (Key::N, CMD),
