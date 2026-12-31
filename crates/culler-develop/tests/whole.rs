@@ -1,8 +1,8 @@
 //! Developing made-up photos in pieces.
 
 use culler_develop::{
-    Geometry, Params, Sharpening, Whole, apply_geometry, develop_raw, noise_patches, output_size,
-    sensor_part, white_balance, whole,
+    Brightness, Geometry, Noise, Params, Sharpening, Whole, apply_geometry, develop_raw,
+    develop_raw_and_brightness, noise_patches, output_size, sensor_part, white_balance, whole,
 };
 use culler_image::{Frame, PixelBuf, SENSOR_BLACK, SENSOR_RANGE, Sensor, SensorBuf};
 use culler_xmp::Crop;
@@ -94,26 +94,56 @@ fn all(size: (u32, u32)) -> Frame {
     }
 }
 
-fn whole_of(s: &Sensor, g: &Geometry, p: &Params, by: u32, max_edge: u32) -> Whole {
+/// A photo to be developed in pieces, with what was measured for that.
+struct Measured {
+    whole: Whole,
+    brightness: Brightness,
+    noise: [Noise; 2],
+}
+
+impl Measured {
+    fn develop(&self, s: &Sensor, part: Frame) -> Option<PixelBuf> {
+        let noise = &self.noise[usize::from(s.reduced == 2)];
+        self.whole.develop(&self.brightness, noise, s, part)
+    }
+}
+
+impl std::ops::Deref for Measured {
+    type Target = Whole;
+
+    fn deref(&self) -> &Whole {
+        &self.whole
+    }
+}
+
+fn without_pixels(s: &Sensor) -> Sensor {
+    Sensor {
+        pixels: SensorBuf::default(),
+        reduced: 0,
+        ..s.clone()
+    }
+}
+
+/// Measured on the photo in averages of `by`.
+fn whole_of(s: &Sensor, g: &Geometry, p: &Params, by: u32, max_edge: u32) -> Measured {
+    let whole = whole(&without_pixels(s), g, p, true).unwrap();
     // A few are enough here.
     let places: Vec<Frame> = noise_patches(s.full_size).into_iter().step_by(13).collect();
-    let patches: Vec<Sensor> = [1, 2]
-        .into_iter()
-        .flat_map(|by| places.iter().map(move |&place| read(s, place, by)))
-        .collect();
-    whole(
-        &read(s, all(s.full_size), by),
-        &patches,
-        g,
-        p,
-        max_edge,
-        true,
-    )
-    .unwrap()
+    let noise = [1, 2].map(|by| {
+        let patches: Vec<Sensor> = places.iter().map(|&place| read(s, place, by)).collect();
+        whole.noise(&patches).unwrap()
+    });
+    let reduced = read(s, all(s.full_size), by);
+    let brightness = whole.brightness(&reduced, max_edge).unwrap();
+    Measured {
+        whole,
+        brightness,
+        noise,
+    }
 }
 
 /// Read and develop one piece.
-fn piece(s: &Sensor, whole: &Whole, part: Frame, by: u32) -> PixelBuf {
+fn piece(s: &Sensor, whole: &Measured, part: Frame, by: u32) -> PixelBuf {
     let place = whole.sensor_frame(part, by).unwrap();
     let image = whole.develop(&read(s, place, by), part).unwrap();
     assert_eq!((image.width, image.height), (part.width, part.height));
@@ -317,10 +347,26 @@ fn pieces_are_as_bright_as_the_smaller_picture() {
             None => read(&s, all(FULL), by),
         };
         assert_eq!(large.reduced, if crop.is_some() { 1 } else { 4 });
-        let large = develop_raw(&large, &g, &edits, Some(EDGE), true).unwrap();
-        let whole = whole_of(&s, &g, &edits, by, EDGE);
-        for by in [1, 2] {
-            let found = piece(&s, &whole, all(whole.size(by)), by);
+        let (large, brightness) =
+            develop_raw_and_brightness(&large, &g, &edits, Some(EDGE), true).unwrap();
+        let measured = whole_of(&s, &g, &edits, by, EDGE);
+        let with_large = Measured {
+            whole: whole(&s, &g, &edits, true).unwrap(),
+            brightness,
+            noise: measured.noise,
+        };
+        let part = all(measured.size(1));
+        let is_same = piece(&s, &measured, part, 1) == piece(&s, &with_large, part, 1);
+        // The same whether it comes with the picture or is measured again. For the
+        // second crop, that is from half as many pixels.
+        assert_eq!(is_same, crop.is_none());
+        for (whole, by) in [
+            (&measured, 1),
+            (&measured, 2),
+            (&with_large, 1),
+            (&with_large, 2),
+        ] {
+            let found = piece(&s, whole, all(whole.size(by)), by);
             let upright = Geometry {
                 orientation: 1,
                 crop: None,
@@ -468,19 +514,22 @@ fn what_does_not_belong_to_a_piece_is_refused() {
     let outside = Frame { left: 450, ..part };
     assert_eq!(photo.sensor_frame(outside, 1), None);
 
-    // Only with patches of the same kind.
-    let patches = noise_patches(FULL)
-        .into_iter()
-        .map(|place| read(&s, place, 2));
-    let patches: Vec<Sensor> = patches.collect();
-    let reduced = read(&s, all(FULL), 4);
-    let half = whole(&reduced, &patches, &upright, &p, 130, true).unwrap();
-    assert_eq!(half.develop(&good, part), None);
+    // The noise has to be that of the same averages.
+    let half = &photo.noise[1];
+    assert_eq!(
+        photo.whole.develop(&photo.brightness, half, &good, part),
+        None
+    );
+    let patches = [1, 2].map(|by| read(&s, noise_patches(FULL)[0], by));
+    assert_eq!(photo.noise(&patches), None);
+    assert_eq!(photo.noise(&[]), None);
+    assert!(photo.brightness(&without_pixels(&s), 130).is_none());
+    assert!(photo.brightness(&other, 130).is_none());
     let unknown = Sensor {
         model: "Another".into(),
-        ..reduced
+        ..s.clone()
     };
-    assert!(whole(&unknown, &patches, &upright, &p, 130, true).is_none());
+    assert!(whole(&unknown, &upright, &p, true).is_none());
 }
 
 #[test]

@@ -18,8 +18,8 @@ mod detail;
 
 use compare::{P3_TO_XYZ, ciede2000, to_lab};
 use culler_develop::{
-    Geometry, Params, develop_raw, noise_patches, sensor_edge, sensor_part, uses_lens_profile,
-    white_balance, whole,
+    Geometry, Params, develop_raw, develop_raw_and_brightness, noise_patches, sensor_edge,
+    sensor_part, uses_lens_profile, white_balance, whole,
 };
 use culler_image::raw::RawFile;
 use culler_image::{DecoderPool, Frame, PixelBuf, Sensor, SensorBuf};
@@ -194,19 +194,22 @@ fn whole_photo(photo: &Photo, about: &Sensor) {
             neutral_for: Some(white),
             ..about.clone()
         };
-        let edge = sensor_edge(full, &g, EDGE);
-        let long = full.0.max(full.1);
-        let by = [8, 6, 4].into_iter().find(|by| long / by >= edge);
-        let by = by.unwrap_or(2);
-        let reduced = sensor(file.sensor_for(by, white).unwrap(), (0, 0), by);
         let large = match sensor_part(full, &g, EDGE) {
             Some(part) => {
                 let pixels = file.sensor_part(part, white).unwrap();
                 sensor(pixels, (part.left, part.top), 1)
             }
-            None => reduced.clone(),
+            None => {
+                let edge = sensor_edge(full, &g, EDGE);
+                let long = full.0.max(full.1);
+                let by = [8, 6, 4].into_iter().find(|by| long / by >= edge);
+                let by = by.unwrap_or(2);
+                sensor(file.sensor_for(by, white).unwrap(), (0, 0), by)
+            }
         };
-        let large = develop_raw(&large, &g, &params, Some(EDGE), with_lens).unwrap();
+        let by = large.reduced;
+        let made = develop_raw_and_brightness(&large, &g, &params, Some(EDGE), with_lens);
+        let (large, brightness) = made.unwrap();
 
         let start = Instant::now();
         let mut patches = Vec::new();
@@ -216,7 +219,8 @@ fn whole_photo(photo: &Photo, about: &Sensor) {
         }
         let for_patches = start.elapsed().as_secs_f64();
         let start = Instant::now();
-        let whole = whole(&reduced, &patches, &g, &params, EDGE, with_lens).unwrap();
+        let whole = whole(about, &g, &params, with_lens).unwrap();
+        let noise = whole.noise(&patches).unwrap();
         let for_whole = start.elapsed().as_secs_f64();
 
         let size = whole.size(1);
@@ -236,7 +240,7 @@ fn whole_photo(photo: &Photo, about: &Sensor) {
                 reading.push(start.elapsed().as_secs_f64());
                 let start = Instant::now();
                 let read = sensor(pixels, (place.left, place.top), 1);
-                let image = whole.develop(&read, part).unwrap();
+                let image = whole.develop(&brightness, &noise, &read, part).unwrap();
                 developing.push(start.elapsed().as_secs_f64());
                 let ours = mean(&image, [0.0, 0.0, 1.0, 1.0]);
                 let place = |v: u32, of: u32| f64::from(v) / f64::from(of);

@@ -10,7 +10,7 @@ mod tone;
 mod whole;
 
 pub use camera::{Camera, LensLight, camera, corner_light, is_developed};
-pub use whole::{Whole, noise_patches, whole};
+pub use whole::{Brightness, Noise, Whole, noise_patches, whole};
 
 use crate::cpu::{TABLE_SIZE, encode_table};
 use crate::geometry::{Frame, Geometry, View, crop_and_scale, orient};
@@ -35,7 +35,18 @@ pub fn develop_raw(
     max_edge: Option<u32>,
     with_lens: bool,
 ) -> Option<PixelBuf> {
-    develop_raw_in_steps(s, g, p, max_edge, with_lens, usize::MAX, &mut |_| {})
+    develop_raw_and_brightness(s, g, p, max_edge, with_lens).map(|(image, _)| image)
+}
+
+/// The same, and what pieces of the photo need to be as bright as this picture.
+pub fn develop_raw_and_brightness(
+    s: &Sensor,
+    g: &Geometry,
+    p: &Params,
+    max_edge: Option<u32>,
+    with_lens: bool,
+) -> Option<(PixelBuf, Brightness)> {
+    develop_steps(s, g, p, max_edge, with_lens, usize::MAX, &mut |_| {})
 }
 
 /// The same, sharpening so many rows at a time, and naming each step once it is
@@ -50,13 +61,27 @@ pub fn develop_raw_in_steps(
     sharpened_rows: usize,
     is_done: &mut dyn FnMut(&'static str),
 ) -> Option<PixelBuf> {
+    let made = develop_steps(s, g, p, max_edge, with_lens, sharpened_rows, is_done);
+    made.map(|(image, _)| image)
+}
+
+fn develop_steps(
+    s: &Sensor,
+    g: &Geometry,
+    p: &Params,
+    max_edge: Option<u32>,
+    with_lens: bool,
+    sharpened_rows: usize,
+    is_done: &mut dyn FnMut(&'static str),
+) -> Option<(PixelBuf, Brightness)> {
     let (camera, color) = camera_color(s, p)?;
     let balance = color.balance().after(s.neutral_for);
     let framed = Framed::new(s, g, max_edge, &balance)?;
     is_done("color noise and frame");
     let stops = p.exposure.clamp(-5.0, 5.0) + camera.offset;
     let corner = lens_light(s, with_lens);
-    let mut image = framed.develop(&color, &Tone::new(p, stops), stops, corner);
+    let brightness = Brightness::new(&framed, &color);
+    let mut image = framed.develop(&color, &Tone::new(p, stops), stops, corner, &brightness);
     is_done("color and tone");
     let scale = Scale {
         pixel: (framed.frame.long_edge() / f64::from(image.width.max(image.height))) as f32,
@@ -66,7 +91,7 @@ pub fn develop_raw_in_steps(
     is_done("sharpening");
     let image = orient(image, g.orientation);
     is_done("turning upright");
-    Some(image)
+    Some((image, brightness))
 }
 
 /// How much brighter the lens makes it necessary to have the corners.
@@ -163,8 +188,14 @@ impl Framed {
     }
 
     /// `stops` is the exposure, and `corner` how much brighter corners get.
-    fn develop(&self, color: &CameraColor, tone: &Tone, stops: f32, corner: f32) -> PixelBuf {
-        let (area, covered) = self.area(color);
+    fn develop(
+        &self,
+        color: &CameraColor,
+        tone: &Tone,
+        stops: f32,
+        corner: f32,
+        brightness: &Brightness,
+    ) -> PixelBuf {
         let size = (self.width, self.height);
         let light = Light {
             color,
@@ -173,8 +204,8 @@ impl Framed {
             corner,
             frame: &self.frame,
             full_size: self.full_size,
-            area: &area,
-            covered,
+            area: brightness.area(),
+            covered: brightness.covered(size),
             size,
         };
         let all = culler_image::Frame {

@@ -195,6 +195,10 @@ pub(crate) struct Area {
 }
 
 impl Area {
+    pub fn bytes(&self) -> usize {
+        size_of_val(&self.cells[..])
+    }
+
     /// `brightness` is linear, row by row. More than 512 pixels along the
     /// longer side are averaged down to that.
     pub fn new(brightness: &[f32], width: usize) -> Area {

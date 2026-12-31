@@ -17,10 +17,11 @@ const AROUND: f64 = 34.0;
 /// Pixels of the result that count for its neighbors when they are sharpened.
 const SHARPENED: u32 = 12;
 
-/// What developing a piece of a photo needs to know of the rest of it.
-///
-/// All pieces of a photo fit together, and have the brightness that
+/// Develops a photo in pieces that fit together, and have the brightness that
 /// [`super::develop_raw`] gives the reduced photo.
+///
+/// Two things are measured on all of the photo: [`Brightness`] and [`Noise`].
+/// Everything but [`Self::develop`] works without them.
 pub struct Whole {
     color: CameraColor,
     tone: Tone,
@@ -28,20 +29,61 @@ pub struct Whole {
     /// The exposure, and how much brighter corners get.
     stops: f32,
     corner: f32,
-    orientation: u8,
+    geometry: Geometry,
     /// The crop, in pixels of the sensor.
     frame: Frame,
     full_size: (u32, u32),
-    /// The brightness of areas, and the size in pixels of the picture that this
-    /// was measured on, of which it covers a little more.
-    area: Area,
-    measured: (u32, u32),
-    covered: (f32, f32),
-    /// The noise with every pixel, and in averages of 2 x 2.
-    noise: [Option<f64>; 2],
 }
 
-/// Where to read `patches` for [`whole`]: small parts all over a photo of this
+/// The brightness of areas of a photo, for its white balance and crop.
+pub struct Brightness {
+    area: Area,
+    /// The size in pixels of the picture that this was measured on, and how much of
+    /// it is covered, which is a little more.
+    measured: (u32, u32),
+    covered: (f32, f32),
+}
+
+impl Brightness {
+    pub(super) fn new(framed: &Framed, color: &CameraColor) -> Brightness {
+        let (area, covered) = framed.area(color);
+        Brightness {
+            area,
+            measured: (framed.width, framed.height),
+            covered,
+        }
+    }
+
+    /// The memory it takes.
+    pub fn bytes(&self) -> usize {
+        self.area.bytes()
+    }
+
+    pub(super) fn area(&self) -> &Area {
+        &self.area
+    }
+
+    /// The width and height that the area covers of a picture of this size.
+    pub(super) fn covered(&self, size: (u32, u32)) -> (f32, f32) {
+        if size == self.measured {
+            return self.covered;
+        }
+        (
+            self.covered.0 * size.0 as f32 / self.measured.0 as f32,
+            self.covered.1 * size.1 as f32 / self.measured.1 as f32,
+        )
+    }
+}
+
+/// How much noise a photo has for its white balance, with every pixel or in
+/// averages of 2 x 2.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Noise {
+    by: u32,
+    variance: f64,
+}
+
+/// Where to read the patches for [`Whole::noise`]: small parts all over a photo of this
 /// size.
 pub fn noise_patches(full: (u32, u32)) -> Vec<Place> {
     const SIDE: u32 = 96;
@@ -61,43 +103,22 @@ pub fn noise_patches(full: (u32, u32)) -> Vec<Place> {
         .collect()
 }
 
-/// `reduced` is the photo as it is read for a picture of `max_edge` pixels, with
-/// [`super::sensor_edge`]. `patches` are the parts that [`noise_patches`] names,
-/// with every pixel, or in averages of 2 x 2, or both: pieces can be developed
-/// from what there are patches of. The rest is as in [`super::develop_raw`].
-pub fn whole(
-    reduced: &Sensor,
-    patches: &[Sensor],
-    g: &Geometry,
-    p: &Params,
-    max_edge: u32,
-    with_lens: bool,
-) -> Option<Whole> {
-    let (camera, color) = camera_color(reduced, p)?;
-    let balance = color.balance().after(reduced.neutral_for);
-    let framed = Framed::new(reduced, g, Some(max_edge), &balance)?;
-    let (area, covered) = framed.area(&color);
-    let noise = [1, 2].map(|by| {
-        let pixels = |s: &&Sensor| s.reduced == by && is_sound(&s.pixels);
-        let patches: Vec<(&SensorBuf, Balance)> = (patches.iter().filter(pixels))
-            .map(|s| (&s.pixels, color.balance().after(s.neutral_for)))
-            .collect();
-        (!patches.is_empty()).then(|| noise_of(&patches, by))
-    });
+/// `s` may be without pixels. The rest is as in [`super::develop_raw`].
+pub fn whole(s: &Sensor, g: &Geometry, p: &Params, with_lens: bool) -> Option<Whole> {
+    let (camera, color) = camera_color(s, p)?;
+    if s.full_size.0 == 0 || s.full_size.1 == 0 {
+        return None;
+    }
     let stops = p.exposure.clamp(-5.0, 5.0) + camera.offset;
     Some(Whole {
         color,
         tone: Tone::new(p, stops),
         sharpening: p.sharpening,
         stops,
-        corner: lens_light(reduced, with_lens),
-        orientation: g.orientation,
-        frame: Frame::new(reduced.full_size, g.crop.as_ref()),
-        full_size: reduced.full_size,
-        area,
-        measured: (framed.width, framed.height),
-        covered,
-        noise,
+        corner: lens_light(s, with_lens),
+        geometry: *g,
+        frame: Frame::new(s.full_size, g.crop.as_ref()),
+        full_size: s.full_size,
     })
 }
 
@@ -111,7 +132,7 @@ impl Whole {
     /// for half of them.
     pub fn size(&self, by: u32) -> (u32, u32) {
         let (width, height) = self.stored_size(by);
-        match swaps_axes(self.orientation) {
+        match swaps_axes(self.geometry.orientation) {
             true => (height, width),
             false => (width, height),
         }
@@ -120,6 +141,37 @@ impl Whole {
     /// The white balance to read pieces for.
     pub fn multipliers(&self) -> [f32; 3] {
         self.color.balance().multipliers()
+    }
+
+    /// The brightness of areas, as [`super::develop_raw_and_brightness`] gives it
+    /// with the picture. `reduced` is what that is made from for `max_edge`.
+    pub fn brightness(&self, reduced: &Sensor, max_edge: u32) -> Option<Brightness> {
+        if reduced.full_size != self.full_size {
+            return None;
+        }
+        let balance = self.color.balance().after(reduced.neutral_for);
+        let framed = Framed::new(reduced, &self.geometry, Some(max_edge), &balance)?;
+        Some(Brightness::new(&framed, &self.color))
+    }
+
+    /// The noise, from the parts that [`noise_patches`] names, in the averages that
+    /// pieces will be read in.
+    pub fn noise(&self, patches: &[Sensor]) -> Option<Noise> {
+        let by = patches.first()?.reduced;
+        if !patches
+            .iter()
+            .all(|s| s.reduced == by && is_sound(&s.pixels))
+        {
+            return None;
+        }
+        let patches: Vec<(&SensorBuf, Balance)> = patches
+            .iter()
+            .map(|s| (&s.pixels, self.color.balance().after(s.neutral_for)))
+            .collect();
+        Some(Noise {
+            by,
+            variance: noise_of(&patches, by),
+        })
     }
 
     /// The part of the sensor to read for a `part` of the picture of that size,
@@ -156,9 +208,15 @@ impl Whole {
     }
 
     /// Develops a `part` of the picture from what was read for it, in averages of
-    /// [`Sensor::reduced`]. `None` if that is too little, or if no patches were
-    /// given for it.
-    pub fn develop(&self, s: &Sensor, part: Place) -> Option<PixelBuf> {
+    /// [`Sensor::reduced`]. `None` if that is too little, or if the noise is that
+    /// of other averages.
+    pub fn develop(
+        &self,
+        brightness: &Brightness,
+        noise: &Noise,
+        s: &Sensor,
+        part: Place,
+    ) -> Option<PixelBuf> {
         let by = s.reduced;
         let needed = self.sensor_frame(part, by)?;
         let src = &s.pixels;
@@ -172,6 +230,7 @@ impl Whole {
             start.is_multiple_of(by) && start <= needed && start + length >= needed + more
         };
         if !is_sound(src)
+            || noise.by != by
             || s.full_size != self.full_size
             || !read.is_inside(self.full_size)
             || !holds(read.left, read.width, needed.left, needed.width)
@@ -179,7 +238,6 @@ impl Whole {
         {
             return None;
         }
-        let noise = self.noise[by as usize - 1]?;
 
         // Everything has its place in the whole photo, and only then in what was
         // read, or pieces would not fit together.
@@ -192,7 +250,7 @@ impl Whole {
             height: (needed.height / by) as usize,
         };
         let balance = self.color.balance().after(s.neutral_for);
-        let pixels = smooth_color_beyond(src, by, &balance, part, noise);
+        let pixels = smooth_color_beyond(src, by, &balance, part, noise.variance);
         let corner = (needed.left / by, needed.top / by);
         let view = View {
             width: part.width as u32,
@@ -208,11 +266,8 @@ impl Whole {
             corner: self.corner,
             frame: &self.frame,
             full_size: self.full_size,
-            area: &self.area,
-            covered: (
-                self.covered.0 * size.0 as f32 / self.measured.0 as f32,
-                self.covered.1 * size.1 as f32 / self.measured.1 as f32,
-            ),
+            area: brightness.area(),
+            covered: brightness.covered(size),
             size,
         };
         let mut image = light.develop(&pixels, around);
@@ -221,7 +276,7 @@ impl Whole {
             averaged: by,
         };
         sharpen(&mut image, &self.sharpening, scale, usize::MAX);
-        Some(orient(cut_out(&image, inner), self.orientation))
+        Some(orient(cut_out(&image, inner), self.geometry.orientation))
     }
 
     /// Before it is turned upright.
@@ -242,7 +297,7 @@ impl Whole {
     /// upright, and where it is in that.
     fn sharpened(&self, part: Place, by: u32) -> (Place, Place) {
         let size = self.stored_size(by);
-        let inner = stored(part, self.size(by), self.orientation);
+        let inner = stored(part, self.size(by), self.geometry.orientation);
         let span = |start: u32, length: u32, limit: u32| {
             let low = start.saturating_sub(SHARPENED);
             (low, (start + length + SHARPENED).min(limit) - low)
