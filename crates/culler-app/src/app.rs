@@ -489,7 +489,7 @@ impl CullerApp {
             Mode::Grid => self.move_in_grid(dx, dy, extend),
             // Here up and down are the previous and next photo too.
             Mode::Loupe if !self.is_comparing() => {
-                self.change_selection(|selection| selection.move_by(dx + dy, 0, 1, false));
+                self.step_in_loupe(dx + dy);
             }
             Mode::Loupe | Mode::Compare => self.move_in_compare(dx + dy),
         }
@@ -756,14 +756,14 @@ impl CullerApp {
         self.library.mark(targets, change);
         self.refresh();
         if let Some(next) = next {
-            self.change_selection(|selection| selection.click(next));
+            self.turn_to(next);
         }
         next.is_some()
     }
 
     /// The next photo on screen that has not been deleted meanwhile.
     fn after(&self, id: PhotoId) -> Option<PhotoId> {
-        let shown = self.selection.visible();
+        let shown = self.lineup();
         let at = shown.iter().position(|&other| other == id)?;
         let mut others = shown[at + 1..].iter().copied();
         others.find(|&id| self.photo(id).is_some())
@@ -979,6 +979,9 @@ impl eframe::App for CullerApp {
                 // Which photos the keys are for changes with the compare view, and
                 // in it with the focus.
                 is_unseen |= before != after && (before.0 || after.0);
+                // Nor is the next photo on screen yet while one is alone there, and
+                // back in the grid a stack may show another one.
+                is_unseen |= before.1 == Mode::Loupe && before.2 != after.2;
                 if is_search {
                     // The keys after it are for the field.
                     break;

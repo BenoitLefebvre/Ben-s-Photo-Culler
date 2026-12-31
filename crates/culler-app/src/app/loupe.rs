@@ -3,7 +3,7 @@
 
 use culler_core::PhotoId;
 use culler_xmp::{Label, Rating};
-use eframe::egui::{self, MouseWheelSource, Pos2, TouchPhase, Vec2, ViewportCommand};
+use eframe::egui::{self, MouseWheelSource, Pos2, Rect, TouchPhase, Vec2, ViewportCommand};
 
 use super::{CullerApp, Mode};
 use crate::theme;
@@ -48,6 +48,8 @@ pub(crate) struct LoupeState {
     /// space below that is taken. See `Message::raised`.
     pub zoomed: Option<f64>,
     pub zoom_raised: f32,
+    /// Where it says which photo of its burst this is.
+    pub count: Option<Rect>,
     /// The large image and the one with every pixel.
     pub large: Tiles,
     pub full: Tiles,
@@ -124,6 +126,7 @@ impl LoupeState {
         self.view = None;
         self.grabbed = None;
         self.zoomed = None;
+        self.count = None;
         self.waiting = None;
         self.large.clear();
         self.full.clear();
@@ -192,12 +195,16 @@ impl CullerApp {
     /// One step back: from full screen or the compare view to where it was opened
     /// from, or from the loupe to the grid.
     pub(super) fn step_back(&mut self) {
+        let was_alone = self.mode == Mode::Loupe;
         self.mode = match self.loupe.full_screen.take() {
             Some(before) => before,
             None if self.mode == Mode::Compare => self.before_compare(),
             None => Mode::Grid,
         };
         if self.mode == Mode::Grid {
+            if was_alone {
+                self.show_best_of_burst();
+            }
             self.grid.reveal_focus();
         }
     }

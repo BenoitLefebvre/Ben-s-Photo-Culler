@@ -107,6 +107,23 @@ impl StackState {
         others.collect()
     }
 
+    /// What the grid shows: all but those that a closed stack hides.
+    fn cells(&self) -> Vec<PhotoId> {
+        if self.of.is_empty() {
+            return self.photos().collect();
+        }
+        let mut shown = HashSet::new();
+        for pile in &self.piles {
+            match pile.front {
+                Some(front) => _ = shown.insert(front),
+                None => shown.extend(&pile.stack.photos),
+            }
+        }
+        // Stacks of two cameras can overlap: opened, each photo goes where it
+        // was taken.
+        self.photos().filter(|id| shown.contains(id)).collect()
+    }
+
     fn stacks(&self) -> impl Iterator<Item = &Pile> {
         self.piles.iter().filter(|pile| pile.stack.id.is_some())
     }
@@ -117,6 +134,15 @@ impl StackState {
 
     pub fn has_closed(&self) -> bool {
         self.stacks().any(|pile| !pile.is_open)
+    }
+
+    /// Lets the closed stack of `id` show it. Returns whether it did not before.
+    fn put_in_front(&mut self, id: PhotoId) -> bool {
+        let Some(&(at, _)) = self.of.get(&id) else {
+            return false;
+        };
+        let pile = &mut self.piles[at];
+        !pile.is_open && pile.front.replace(id) != Some(id)
     }
 
     fn set_open(&mut self, id: StackId, is_open: bool) {
@@ -197,40 +223,100 @@ impl CullerApp {
         for (pile, front) in self.stacks.piles.iter_mut().zip(fronts) {
             pile.front = front;
         }
+        // Alone on the screen, the survivor itself comes next, not the best one.
+        if self.mode == Mode::Loupe
+            && let Some(id) = survivor
+        {
+            self.stacks.put_in_front(id);
+        }
         let shown_for = |id| self.stacks.pile(id).and_then(|pile| pile.front);
         self.stacks.heir = survivor.map(|id| shown_for(id).unwrap_or(id));
-        if self.stacks.of.is_empty() {
-            return photos;
-        }
-        let mut cells = Vec::new();
-        for pile in &self.stacks.piles {
-            match pile.front {
-                Some(front) => cells.push(front),
-                None => cells.extend(&pile.stack.photos),
-            }
-        }
-        // Stacks of two cameras can overlap: opened, each photo goes where it
-        // was taken.
-        let shown: HashSet<_> = cells.iter().copied().collect();
-        let mut cells = photos;
-        cells.retain(|id| shown.contains(id));
         let stacks = &self.stacks;
         self.grid.stand_in(|id| stacks.pile(id)?.front);
-        cells
+        self.stacks.cells()
+    }
+
+    /// What the arrow keys go through: the cells of the grid, or with one photo on
+    /// screen all photos, also those that closed stacks hide.
+    pub(crate) fn lineup(&self) -> Vec<PhotoId> {
+        match self.mode {
+            Mode::Loupe => self.stacks.photos().collect(),
+            Mode::Grid | Mode::Compare => self.selection.visible().to_vec(),
+        }
+    }
+
+    /// Goes so many photos on, or back if negative, and stops at the ends.
+    pub(super) fn step_in_loupe(&mut self, by: isize) {
+        let photos = self.lineup();
+        let focused = self.selection.focused();
+        if let Some(at) = photos.iter().position(|&id| Some(id) == focused) {
+            let to = at.saturating_add_signed(by).min(photos.len() - 1);
+            self.turn_to(photos[to]);
+        }
+    }
+
+    /// Selects `id` alone. A closed stack that hides it stays closed and shows it
+    /// from now on: so the photo that has the focus is always one of the grid's
+    /// too, and whatever is done to that is done to the one on screen.
+    pub(super) fn turn_to(&mut self, id: PhotoId) {
+        self.turn(id, |selection| selection.click(id));
+    }
+
+    fn turn(&mut self, id: PhotoId, select: impl FnOnce(&mut Selection)) {
+        if !self.stacks.put_in_front(id) {
+            return self.change_selection(select);
+        }
+        let stacks = &self.stacks;
+        self.grid.stand_in(|id| stacks.pile(id)?.front);
+        let cells = stacks.cells();
+        self.change_selection(|selection| {
+            selection.set_visible(cells);
+            select(selection);
+        });
+        self.grid.list_changed();
+    }
+
+    /// Back in the grid, the closed stack of the photo that was on screen shows its
+    /// best one, which takes over the focus. Others that are selected stay so.
+    pub(super) fn show_best_of_burst(&mut self) {
+        let Some(id) = self.selection.focused() else {
+            return;
+        };
+        let rating = |id: PhotoId| self.photo(id).and_then(|photo| photo.xmp.rating);
+        let pile = self.stacks.pile(id).filter(|pile| !pile.is_open);
+        let Some(best) = pile.map(|pile| pile.stack.front(rating)) else {
+            return;
+        };
+        if best == id {
+            return;
+        }
+        match self.selection.ids().len() {
+            1 => self.turn_to(best),
+            _ => self.turn(best, |selection| selection.toggle(best)),
+        }
+        self.release();
     }
 
     /// If the only selected photo is on show for a closed stack and is not among
-    /// `photos`, the next one of that stack that is.
+    /// `photos`, the next one of that stack that is. If it is alone on the screen,
+    /// the next one of all.
     fn survivor(&self, photos: &[PhotoId]) -> Option<PhotoId> {
         let id = self.selection.focused()?;
-        let pile = self.stacks.pile(id).filter(|pile| !pile.is_open)?;
         if photos.contains(&id) || self.selection.ids() != [id] {
             return None;
         }
-        let (before, after) = pile.stack.photos.split_at(self.stacks.of[&id].1);
-        let is_left = |id: &&PhotoId| photos.contains(id);
-        let mut others = after.iter().chain(before.iter().rev());
-        others.find(is_left).copied()
+        let next_in = |all: &[PhotoId]| {
+            let at = all.iter().position(|&other| other == id)?;
+            let (before, after) = all.split_at(at);
+            let mut others = after.iter().chain(before.iter().rev());
+            others.find(|id| photos.contains(id)).copied()
+        };
+        let pile = self.stacks.pile(id).filter(|pile| !pile.is_open);
+        let next = pile.and_then(|pile| next_in(&pile.stack.photos));
+        next.or_else(|| match self.mode {
+            Mode::Loupe => next_in(&self.lineup()),
+            Mode::Grid | Mode::Compare => None,
+        })
     }
 
     /// Keeps the focus in a stack whose photo is gone. To be called once the grid
@@ -353,15 +439,13 @@ impl CullerApp {
         self.toggle_stack(id);
     }
 
-    /// Opens the closed stack that hides `id`, if one does. Returns how many photos
-    /// it has.
-    pub(super) fn uncover(&mut self, id: PhotoId) -> Option<usize> {
-        let stack = self.stacks.about(id).filter(|stack| !stack.is_open)?;
-        if self.stacks.pile(id)?.front == Some(id) {
-            return None;
+    /// Opens the closed stack that hides `id`, if one does.
+    pub(super) fn uncover(&mut self, id: PhotoId) {
+        let pile = self.stacks.pile(id);
+        let pile = pile.filter(|pile| !pile.is_open && pile.front != Some(id));
+        if let Some(stack) = pile.and_then(|pile| pile.stack.id) {
+            self.toggle_stack(stack);
         }
-        self.toggle_stack(stack.id);
-        Some(stack.count)
     }
 
     pub(crate) fn open_all_stacks(&mut self, is_open: bool) {
@@ -409,8 +493,8 @@ impl CullerApp {
         if self.mode == Mode::Loupe {
             let count = stack.count;
             self.say(Said::Text(match stack.is_open {
-                false => format!("Stack opened: the arrow keys go through its {count} photos."),
-                true => format!("Stack closed: only this one of its {count} photos is shown."),
+                false => format!("The grid now shows all {count} photos of this stack."),
+                true => format!("The grid now shows one of the {count} photos of this stack."),
             }));
         }
     }

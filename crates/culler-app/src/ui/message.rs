@@ -216,7 +216,7 @@ pub fn errors(ui: &Ui, app: &mut CullerApp, rect: Rect) {
 
 /// Lets what is shown for a moment go above another message at `place`, if there
 /// is no room beside it.
-fn make_room(app: &mut CullerApp, rect: Rect, place: Rect) {
+pub fn make_room(app: &mut CullerApp, rect: Rect, place: Rect) {
     let raised = &mut app.message.raised;
     *raised = raised.max(taken_by(rect, place, WIDTH));
     let raised = &mut app.loupe.zoom_raised;
@@ -253,9 +253,16 @@ pub fn in_the_corner(ui: &Ui, app: &mut CullerApp, rect: Rect, text: &str) {
         .painter()
         .layout(text.to_owned(), font, theme::TEXT, width);
     let corner = rect.right_bottom() - vec2(18.0, 14.0);
-    let place = Align2::RIGHT_BOTTOM.anchor_size(corner, galley.size());
+    let margin = vec2(8.0, 4.0);
+    let mut place = Align2::RIGHT_BOTTOM.anchor_size(corner, galley.size());
+    // The count stays where it is.
+    if let Some(count) = app.loupe.count
+        && place.expand2(margin).intersects(count)
+    {
+        place = place.translate(vec2(0.0, count.top() - 6.0 - margin.y - place.bottom()));
+    }
     announce(ui, place, text);
-    let plate = place.expand2(vec2(8.0, 4.0));
+    let plate = place.expand2(margin);
     make_room(app, rect, plate);
     let fill = theme::PANEL.gamma_multiply(0.9);
     ui.painter().rect_filled(plate, CornerRadius::same(4), fill);
@@ -263,7 +270,7 @@ pub fn in_the_corner(ui: &Ui, app: &mut CullerApp, rect: Rect, text: &str) {
 }
 
 /// For assistive technology.
-fn announce(ui: &Ui, rect: Rect, text: &str) {
+pub fn announce(ui: &Ui, rect: Rect, text: &str) {
     let response = ui.interact(
         rect,
         Id::unique(("state of the photo", text, rect.min.round().to_string())),
