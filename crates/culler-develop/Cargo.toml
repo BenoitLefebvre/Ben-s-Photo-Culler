@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytemuck.workspace = true
 culler-image = { path = "../culler-image" }
 culler-xmp = { path = "../culler-xmp" }
 fast_image_resize.workspace = true

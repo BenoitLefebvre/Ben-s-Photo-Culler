@@ -12,9 +12,36 @@ pub struct Geometry {
     pub crop: Option<Crop>,
 }
 
+/// A picture whose channels are 8 bits or floats.
+#[derive(Clone, Copy)]
+pub(crate) struct View<'a, T> {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: &'a [[T; 3]],
+}
+
+pub(crate) trait Channel: bytemuck::Pod + Default + Send + Sync + Into<f32> {
+    const PIXEL: PixelType;
+    fn nearest(value: f32) -> Self;
+}
+
+impl Channel for u8 {
+    const PIXEL: PixelType = PixelType::U8x3;
+    fn nearest(value: f32) -> u8 {
+        value.round() as u8
+    }
+}
+
+impl Channel for f32 {
+    const PIXEL: PixelType = PixelType::F32x3;
+    fn nearest(value: f32) -> f32 {
+        value
+    }
+}
+
 /// The part of the source to show, in source pixels: a rectangle that starts
 /// at `left`, `top` and is turned clockwise around that corner.
-struct Frame {
+pub(crate) struct Frame {
     left: f64,
     top: f64,
     width: f64,
@@ -147,37 +174,61 @@ pub fn apply_geometry(src: &PixelBuf, g: &Geometry, max_edge: Option<u32>) -> Pi
     }
     let frame = Frame::new((src.width, src.height), g.crop.as_ref());
     let size = frame.size(max_edge);
-    let cropped = if frame.is_turned() {
-        turned_crop(src, &frame, size)
-    } else {
-        straight_crop(src, &frame, size)
+    let view = View {
+        width: src.width,
+        height: src.height,
+        pixels: src.rgb.as_chunks().0,
+    };
+    let cropped = PixelBuf {
+        width: size.0,
+        height: size.1,
+        rgb: crop_and_scale(view, &frame, size).into_flattened(),
     };
     orient(cropped, g.orientation)
 }
 
-fn straight_crop(src: &PixelBuf, frame: &Frame, (width, height): (u32, u32)) -> PixelBuf {
+/// Cuts out the frame, turns it straight and scales it to `size`.
+pub(crate) fn crop_and_scale<T: Channel>(
+    src: View<T>,
+    frame: &Frame,
+    size: (u32, u32),
+) -> Vec<[T; 3]> {
+    if frame.is_turned() {
+        turned_crop(src, frame, size)
+    } else {
+        straight_crop(src, frame, size)
+    }
+}
+
+fn straight_crop<T: Channel>(
+    src: View<T>,
+    frame: &Frame,
+    (width, height): (u32, u32),
+) -> Vec<[T; 3]> {
     if (f64::from(width), f64::from(height)) != (frame.width.round(), frame.height.round()) {
         let area = (frame.left, frame.top, frame.width, frame.height);
         return resize(src, area, (width, height));
     }
     if (width, height) == (src.width, src.height) {
-        return src.clone();
+        return src.pixels.to_vec();
     }
     // Same scale: copy whole pixels, which keeps them exact.
     let left = (frame.left.round() as u32).min(src.width - width) as usize;
     let top = (frame.top.round() as u32).min(src.height - height) as usize;
-    let rgb = src
-        .rgb
-        .chunks_exact(src.width as usize * 3)
+    src.pixels
+        .chunks_exact(src.width as usize)
         .skip(top)
         .take(height as usize)
-        .flat_map(|row| &row[left * 3..(left + width as usize) * 3])
+        .flat_map(|row| &row[left..left + width as usize])
         .copied()
-        .collect();
-    PixelBuf { width, height, rgb }
+        .collect()
 }
 
-fn turned_crop(src: &PixelBuf, frame: &Frame, (width, height): (u32, u32)) -> PixelBuf {
+fn turned_crop<T: Channel>(
+    src: View<T>,
+    frame: &Frame,
+    (width, height): (u32, u32),
+) -> Vec<[T; 3]> {
     // Source pixels per output pixel.
     let (step_x, step_y) = (
         frame.width / f64::from(width),
@@ -204,19 +255,24 @@ fn turned_crop(src: &PixelBuf, frame: &Frame, (width, height): (u32, u32)) -> Pi
         let pixels = |length: f64, shrink: f64| ((length / shrink).round() as u32).max(1);
         let size = (pixels(x1 - x0, shrink_x), pixels(y1 - y0, shrink_y));
         shrunk = resize(src, (x0, y0, x1 - x0, y1 - y0), size);
+        let shrunk = View {
+            width: size.0,
+            height: size.1,
+            pixels: &shrunk,
+        };
         let scale_x = f64::from(size.0) / (x1 - x0);
         let scale_y = f64::from(size.1) / (y1 - y0);
-        (&shrunk, x0, y0, scale_x, scale_y)
+        (shrunk, x0, y0, scale_x, scale_y)
     } else {
         (src, 0.0, 0.0, 1.0, 1.0)
     };
 
-    let mut rgb = vec![0; width as usize * height as usize * 3];
-    rgb.par_chunks_exact_mut(width as usize * 3)
+    let mut out = vec![[T::default(); 3]; width as usize * height as usize];
+    out.par_chunks_exact_mut(width as usize)
         .enumerate()
         .for_each(|(y, row)| {
             let v = (y as f64 + 0.5) * step_y;
-            for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            for (x, pixel) in row.iter_mut().enumerate() {
                 let u = (x as f64 + 0.5) * step_x;
                 let sx = frame.left + u * frame.cos - v * frame.sin;
                 let sy = frame.top + u * frame.sin + v * frame.cos;
@@ -224,28 +280,28 @@ fn turned_crop(src: &PixelBuf, frame: &Frame, (width, height): (u32, u32)) -> Pi
                 *pixel = interpolate(area, sx, sy);
             }
         });
-    PixelBuf { width, height, rgb }
+    out
 }
 
 /// The color at a position between pixel centres. Beyond the edge, the edge
 /// pixels continue.
-fn interpolate(src: &PixelBuf, x: f64, y: f64) -> [u8; 3] {
+fn interpolate<T: Channel>(src: View<T>, x: f64, y: f64) -> [T; 3] {
     let (column, row) = (x.floor(), y.floor());
     let weights_x = catmull_rom((x - column) as f32);
     let weights_y = catmull_rom((y - row) as f32);
     let clamp = |i: i64, size: u32| i.clamp(0, i64::from(size) - 1) as usize;
-    let columns = [-1, 0, 1, 2].map(|i| clamp(column as i64 + i, src.width) * 3);
+    let columns = [-1, 0, 1, 2].map(|i| clamp(column as i64 + i, src.width));
     let mut sum = [0.0; 3];
     for (i, weight_y) in (-1..).zip(weights_y) {
-        let start = clamp(row as i64 + i, src.height) * src.width as usize * 3;
+        let start = clamp(row as i64 + i, src.height) * src.width as usize;
         for (column, weight_x) in columns.iter().zip(weights_x) {
-            let pixel = &src.rgb[start + column..start + column + 3];
-            for (sum, &value) in sum.iter_mut().zip(pixel) {
-                *sum += f32::from(value) * weight_x * weight_y;
+            let pixel = src.pixels[start + column];
+            for (sum, value) in sum.iter_mut().zip(pixel) {
+                *sum += value.into() * weight_x * weight_y;
             }
         }
     }
-    sum.map(|v| v.round() as u8)
+    sum.map(T::nearest)
 }
 
 /// Weights of the four samples around a position `t` past the second one.
@@ -264,25 +320,33 @@ fn catmull_rom(t: f32) -> [f32; 4] {
 /// This averages the stored, sRGB encoded values. Averaging linear light would
 /// be more exact where fine light and dark detail alternates, but needs 16 bits
 /// per channel and is slower, for a difference that is hard to see in a photo.
-fn resize(src: &PixelBuf, area: (f64, f64, f64, f64), (width, height): (u32, u32)) -> PixelBuf {
-    let view = ImageRef::new(src.width, src.height, &src.rgb, PixelType::U8x3)
-        .expect("a PixelBuf holds width x height pixels");
-    let mut out = Image::new(width, height, PixelType::U8x3);
+fn resize<T: Channel>(
+    src: View<T>,
+    area: (f64, f64, f64, f64),
+    (width, height): (u32, u32),
+) -> Vec<[T; 3]> {
+    let view = ImageRef::new(
+        src.width,
+        src.height,
+        bytemuck::cast_slice(src.pixels),
+        T::PIXEL,
+    )
+    .expect("a picture holds width x height pixels");
+    let mut pixels = vec![[T::default(); 3]; width as usize * height as usize];
+    let bytes = bytemuck::cast_slice_mut(&mut pixels);
+    let mut out = Image::from_slice_u8(width, height, bytes, T::PIXEL)
+        .expect("there is room for width x height pixels");
     let options = ResizeOptions::new()
         .resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom))
         .crop(area.0, area.1, area.2, area.3);
     Resizer::new()
         .resize(&view, &mut out, &options)
         .expect("the area lies inside the image");
-    PixelBuf {
-        width,
-        height,
-        rgb: out.into_vec(),
-    }
+    pixels
 }
 
 /// Turns or mirrors stored pixels as the EXIF orientation asks.
-fn orient(src: PixelBuf, orientation: u8) -> PixelBuf {
+pub(crate) fn orient(src: PixelBuf, orientation: u8) -> PixelBuf {
     if !(2..=8).contains(&orientation) {
         return src;
     }
