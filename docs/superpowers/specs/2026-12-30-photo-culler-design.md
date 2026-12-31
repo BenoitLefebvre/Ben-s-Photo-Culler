@@ -93,7 +93,7 @@ A virtualized grid with adjustable size. Each cell shows the image, name, stars,
 - **Filmstrip:** the highlighted photo fills the space, and the thumbnails stand in one row below it that scrolls sideways. The large photo works as in the loupe: click, wheel and `Z` zoom, focus point, warnings, zoomed area in the preview.
 - **"Thumbnails only"**, a checkbox beside the icons, for both views: only the pictures, without names and rows of buttons, and closer together. Stars, reject mark and label stand small over the lower edge of a picture, only where there are any, on a dark ground so that they can be read on any photo.
 - Calls: the filmstrip is a place to be, like the gallery, so the filters stay in the toolbar, and Space, `F` and `C` open the loupe, full screen and Compare from it and come back to it. Its keys rate what is selected, as in the gallery. The left and right arrows go through every photo, those of a closed stack too, so the strip shows each of them; those of one burst are joined by a line. Subfolders are not in the strip. The highlighted photo stays in view in the strip. The size slider changes the strip there and the thumbnails in the gallery, each remembered.
-- **Map:** not decided. It needs coordinates, which most cameras do not record, and map pictures from the internet.
+- **Map:** left out for now (decided by the user). It needs coordinates, which most cameras do not record, and map pictures from the internet.
 
 **Filtering** (requested by the user, after BridgeCraft's filter panel, and changed by them after trying the first bar: stars and labels must be at hand all the time, "it will be quicker for my workflow"):
 
