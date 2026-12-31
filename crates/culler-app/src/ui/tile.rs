@@ -45,7 +45,7 @@ pub fn show(
         if app.drag_over(ui, rect, folder, absence) == Some(true) {
             drag::mark_target(ui.painter(), rect);
         }
-        let (image, name_row) = grid::image_and_name(rect);
+        let (image, name_row) = grid::image_and_name(rect, app.settings.thumbnails_only);
         let scale = ui.pixels_per_point();
         let side = side(image.width().min(image.height()) * scale) / scale;
         icon::show(ui, app, folder, image.center(), side, false);

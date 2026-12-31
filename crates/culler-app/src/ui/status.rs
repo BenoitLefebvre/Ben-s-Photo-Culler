@@ -7,7 +7,7 @@ use eframe::egui::{
     TextStyle, Ui, vec2,
 };
 
-use super::{file_work, marks};
+use super::{file_work, marks, views};
 use crate::app::CullerApp;
 use crate::library::FileProgress;
 pub use crate::numbers::{count, plural};
@@ -19,6 +19,8 @@ use crate::tree::PRIVACY_HINT;
 /// What work on files and the controls need of the bar. The numbers get the rest,
 /// but at least this part.
 const FILES: f32 = 740.0;
+/// The same where the controls have words.
+const FILES_AND_WORDS: f32 = 900.0;
 const FILES_LEAVE: f32 = 0.18;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
@@ -30,7 +32,11 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         ui.scope(|ui| {
             if has_files {
                 let width = ui.available_width();
-                ui.set_max_width((width - FILES).max(width * FILES_LEAVE));
+                let files = match views::has_words(ui) {
+                    true => FILES_AND_WORDS,
+                    false => FILES,
+                };
+                ui.set_max_width((width - files).max(width * FILES_LEAVE));
                 let all = text.clone();
                 let all = ui.painter().layout_no_wrap(all, theme::body(), theme::TEXT);
                 // The end is cut off. What the next key is for must not be there.
@@ -49,10 +55,14 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
                 let size = f64::from(app.settings.thumbnail_size);
                 egui::WidgetInfo::slider(true, size, "Size of the thumbnails")
             });
-            ui.label(RichText::new("Size").color(theme::WEAK_TEXT));
-            ui.add_space(8.0);
-            ui.checkbox(&mut app.settings.auto_advance, "Auto-advance")
-                .on_hover_text("Go on to the next photo after rating a single one");
+            if views::has_words(ui) {
+                ui.label(RichText::new("Size").color(theme::WEAK_TEXT));
+                ui.add_space(8.0);
+            }
+            views::controls(ui, app);
+            let is_on = &mut app.settings.auto_advance;
+            let tip = "Go on to the next photo after rating a single one";
+            views::check(ui, is_on, "Auto-advance", tip, views::advance);
             if has_files {
                 ui.add_space(10.0);
                 file_work::status(ui, app);

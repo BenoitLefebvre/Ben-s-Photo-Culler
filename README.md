@@ -64,8 +64,10 @@ favorites included.
   exact number. The button with the small frame marks in green where the
   camera focused, on the thumbnails and on large photos. This works for Canon EOS
   and Fujifilm cameras.
-- **Bottom:** the size of the thumbnails, and "Auto-advance", which goes on to
-  the next photo after you rate one.
+- **Bottom:** the size of the thumbnails; "Thumbnails only", which leaves out the
+  names and the buttons and shows the stars and labels on the pictures; and
+  "Auto-advance", which goes on to the next photo after you rate one. In a narrow
+  window, these are icons; point at one to see what it does.
 
 ## Keys
 

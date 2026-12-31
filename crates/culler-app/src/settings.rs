@@ -43,6 +43,8 @@ pub struct Settings {
     pub details_width: f32,
     /// Width of a cell in points.
     pub thumbnail_size: f32,
+    /// Show the pictures without names and buttons.
+    pub thumbnails_only: bool,
     #[serde(with = "SortFields")]
     pub sort: Sort,
     /// Go on to the next photo after rating a single one.
@@ -94,6 +96,7 @@ impl Default for Settings {
             folders_width: 220.0,
             details_width: 260.0,
             thumbnail_size: 200.0,
+            thumbnails_only: false,
             sort: Sort::default(),
             auto_advance: false,
             pins_filter: false,
@@ -322,6 +325,7 @@ mod tests {
             folders_width: 200.0,
             details_width: 300.0,
             thumbnail_size: 333.0,
+            thumbnails_only: true,
             sort: Sort {
                 key: SortKey::Rating,
                 descending: true,
@@ -440,6 +444,7 @@ mod tests {
         assert_eq!(settings.tab, Tab::Places);
         assert_eq!(settings.last_folder, Some("/p/2026".into()));
         assert_eq!(settings.thumbnail_size, 180.0);
+        assert!(!settings.thumbnails_only);
         assert!(settings.auto_advance && settings.sort.descending);
         assert!(!settings.pins_filter);
         assert!(!settings.shows_filter);

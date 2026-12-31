@@ -8,9 +8,9 @@ use crate::app::CullerApp;
 
 const SIZE: f32 = 16.0;
 /// Dark enough for white text over a white photo.
-const GROUND: Color32 = Color32::from_black_alpha(0xa8);
+pub const GROUND: Color32 = Color32::from_black_alpha(0xa8);
 /// A trace of an edge, for a black photo.
-const EDGE: Color32 = Color32::from_rgba_premultiplied(0x30, 0x30, 0x30, 0x30);
+pub const EDGE: Color32 = Color32::from_rgba_premultiplied(0x30, 0x30, 0x30, 0x30);
 
 pub struct Count {
     text: String,

@@ -24,6 +24,7 @@ mod open_in;
 mod part;
 mod path_bar;
 mod photo_menu;
+mod plate;
 mod rating;
 mod rename;
 pub(crate) mod search;
@@ -32,6 +33,7 @@ mod stacks;
 pub(crate) mod status;
 mod tile;
 mod toolbar;
+mod views;
 
 use std::ops::RangeInclusive;
 

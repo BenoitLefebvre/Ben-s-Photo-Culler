@@ -12,7 +12,7 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
-use super::{inspect, marks, photo_menu, stacks, tile};
+use super::{inspect, marks, photo_menu, plate, stacks, tile};
 use crate::app::{Cell, CullerApp};
 use crate::library::Size;
 use crate::settings::THUMBNAIL_SIZES;
@@ -22,6 +22,10 @@ use crate::theme;
 const GAP: f32 = 6.0;
 /// Between the edge of a cell and what is in it.
 const PADDING: f32 = 7.0;
+/// The same if there are only pictures. The thick line around the focused cell is
+/// still beside its picture.
+const BARE_GAP: f32 = 2.0;
+const BARE_PADDING: f32 = 5.0;
 /// Height of an image, compared to its greatest width.
 const IMAGE_SHAPE: f32 = 0.8;
 const NAME_ROW: f32 = 22.0;
@@ -40,44 +44,50 @@ pub fn least_width(ui: &Ui) -> f32 {
 struct Layout {
     columns: usize,
     cell: Vec2,
+    gap: f32,
 }
 
 impl Layout {
     /// As many cells of at least `wanted` as fit in `width`. They share what is
-    /// left over.
-    fn new(width: f32, wanted: f32) -> Self {
-        let room = (width - GAP).max(1.0);
-        let columns = ((room / (wanted + GAP)).floor() as usize).max(1);
-        let width = (room / columns as f32 - GAP).max(1.0);
-        let image = (width - 2.0 * PADDING).max(1.0) * IMAGE_SHAPE;
-        let height = (image + 2.0 * PADDING + NAME_ROW + MARK_ROW).round();
+    /// left over. If `is_bare`, they have only pictures.
+    fn new(width: f32, wanted: f32, is_bare: bool) -> Self {
+        let (gap, padding, rows) = match is_bare {
+            true => (BARE_GAP, BARE_PADDING, 0.0),
+            false => (GAP, PADDING, NAME_ROW + MARK_ROW),
+        };
+        let room = (width - gap).max(1.0);
+        let columns = ((room / (wanted + gap)).floor() as usize).max(1);
+        let width = (room / columns as f32 - gap).max(1.0);
+        let image = (width - 2.0 * padding).max(1.0) * IMAGE_SHAPE;
+        let height = (image + 2.0 * padding + rows).round();
         Self {
             columns,
             cell: vec2(width, height),
+            gap,
         }
     }
 
     fn row_height(&self) -> f32 {
-        self.cell.y + GAP
+        self.cell.y + self.gap
     }
 
     fn row_top(&self, index: usize) -> f32 {
-        GAP + (index / self.columns) as f32 * self.row_height()
+        self.gap + (index / self.columns) as f32 * self.row_height()
     }
 
     fn rect(&self, index: usize) -> Rect {
-        let left = GAP + (index % self.columns) as f32 * (self.cell.x + GAP);
+        let left = self.gap + (index % self.columns) as f32 * (self.cell.x + self.gap);
         Rect::from_min_size(pos2(left, self.row_top(index)), self.cell)
     }
 
     fn height(&self, count: usize) -> f32 {
-        GAP + count.div_ceil(self.columns) as f32 * self.row_height()
+        self.gap + count.div_ceil(self.columns) as f32 * self.row_height()
     }
 
     /// The cells in the rows that touch the part from `top` to `bottom`, and
     /// in `more` rows before and after.
     fn cells(&self, top: f32, bottom: f32, more: usize, count: usize) -> Range<usize> {
-        let row = |y: f32| ((y - GAP) / self.row_height()).max(0.0) as usize;
+        let row = |y: f32| ((y - self.gap) / self.row_height()).max(0.0) as usize;
         let first = row(top).saturating_sub(more);
         let end = row(bottom) + 1 + more;
         let start = (first * self.columns).min(count);
@@ -241,7 +251,7 @@ impl GridState {
         }
         if let Some(top) = wanted.or(focused) {
             let lowest = top + layout.row_height() - height;
-            offset = offset.max(lowest).min(top - GAP);
+            offset = offset.max(lowest).min(top - layout.gap);
         }
         self.is_other_list = false;
         self.layout = Some(layout);
@@ -265,10 +275,15 @@ pub enum Action {
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     let bar = ui.spacing().scroll.allocated_width();
-    let layout = Layout::new(ui.available_width() - bar, app.settings.thumbnail_size);
+    let is_bare = app.settings.thumbnails_only;
+    let layout = Layout::new(
+        ui.available_width() - bar,
+        app.settings.thumbnail_size,
+        is_bare,
+    );
     let height = ui.available_height();
     app.grid.height = height;
-    let image = layout.cell.x - 2.0 * PADDING;
+    let image = layout.cell.x - 2.0 * padding(is_bare);
     app.grid.image_pixels = image * ui.pixels_per_point();
     let (folders, photos) = (app.tiles.clone(), app.selection.visible().to_vec());
     let shown = Cells {
@@ -313,7 +328,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             }
             match cell {
                 Cell::Folder(folder) => tile::show(ui, app, &folder, rect, &mut action),
-                Cell::Photo(id) => show_cell(ui, app, id, rect, &mut action),
+                Cell::Photo(id) => show_cell(ui, app, id, rect, layout.gap, &mut action),
             }
         }
     });
@@ -331,10 +346,16 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     }
 }
 
-/// Where in the cell `rect` the image and the name go.
-pub fn image_and_name(rect: Rect) -> (Rect, Rect) {
-    let inside = rect.shrink(PADDING);
-    let (image, below) = inside.split_top_bottom_at_y(inside.bottom() - NAME_ROW - MARK_ROW);
+fn padding(is_bare: bool) -> f32 {
+    if is_bare { BARE_PADDING } else { PADDING }
+}
+
+/// Where in the cell `rect` the image and the name go. A folder has its name also
+/// where photos have only pictures.
+pub fn image_and_name(rect: Rect, is_bare: bool) -> (Rect, Rect) {
+    let inside = rect.shrink(padding(is_bare));
+    let rows = NAME_ROW + if is_bare { 0.0 } else { MARK_ROW };
+    let (image, below) = inside.split_top_bottom_at_y(inside.bottom() - rows);
     let (name, _) = below.split_top_bottom_at_y(below.top() + NAME_ROW);
     (image, name)
 }
@@ -362,8 +383,10 @@ fn show_cell(
     app: &mut CullerApp,
     id: PhotoId,
     rect: Rect,
+    gap: f32,
     action: &mut Option<Action>,
 ) {
+    let is_bare = app.settings.thumbnails_only;
     // Even off screen, so that it is there when scrolled to.
     let texture = app
         .textures
@@ -390,9 +413,13 @@ fn show_cell(
     }
 
     let painter = ui.painter();
-    stacks::paint_band(painter, rect, GAP, stack);
+    stacks::paint_band(painter, rect, gap, stack);
     paint_plate(painter, rect, is_selected, is_focused, is_hovered);
-    let (image_area, name_row) = image_and_name(rect);
+    let (mut image_area, name_row) = image_and_name(rect, is_bare);
+    if is_bare {
+        image_area = rect.shrink(BARE_PADDING);
+    }
+    let mut picture = fit(vec2(3.0, 2.0), image_area);
     let mut shown_at = None;
     if let Some(texture) = &texture {
         let image = fit(texture.resolution_vec2(), image_area);
@@ -400,10 +427,10 @@ fn show_cell(
         let light = if is_rejected { 80 } else { 255 };
         paint_image(painter, texture, image, Color32::from_gray(light));
         shown_at = Some(image);
+        picture = image;
     } else {
-        let shape = fit(vec2(3.0, 2.0), image_area);
-        stacks::paint_behind(painter, shape, stack);
-        painter.rect_filled(shape, CornerRadius::ZERO, theme::PLACEHOLDER);
+        stacks::paint_behind(painter, picture, stack);
+        painter.rect_filled(picture, CornerRadius::ZERO, theme::PLACEHOLDER);
     }
     if let Some(problem) = &photo.problem {
         let center = image_area.center();
@@ -415,18 +442,31 @@ fn show_cell(
             theme::small(),
             theme::WEAK_TEXT,
         );
-        response = response.on_hover_text(problem);
+        if !is_bare {
+            response = response.on_hover_text(problem);
+        }
     }
 
-    let mark_row = Rect::from_min_size(name_row.left_bottom(), vec2(name_row.width(), MARK_ROW));
-    show_name(ui, photo, &name, name_row, id, is_hovered);
-    let clicked = show_marks(ui, app, photo, mark_row, is_hovered);
+    let mut clicked = None;
+    if is_bare {
+        if is_hovered {
+            response = response.on_hover_text(plate::tip(photo, &name));
+        }
+    } else {
+        let mark_row =
+            Rect::from_min_size(name_row.left_bottom(), vec2(name_row.width(), MARK_ROW));
+        show_name(ui, photo, &name, name_row, id, is_hovered);
+        clicked = show_marks(ui, app, photo, mark_row, is_hovered);
+    }
 
     if let Some(image) = shown_at {
         let painter = ui
             .painter()
             .with_clip_rect(ui.clip_rect().intersect(image_area));
         inspect::marks(ui, app, &painter, id, &[Size::Grid], image);
+    }
+    if is_bare && let Some(photo) = app.photo(id) {
+        plate::show(ui.painter(), photo, picture, image_area);
     }
     // Over the marks in the photo.
     let is_stack_clicked = stacks::number(ui, id, &name, image_area, stack);
@@ -485,25 +525,13 @@ fn show_name(ui: &Ui, photo: &Photo, name: &str, row: Rect, id: PhotoId, is_hove
             marks::warning(painter, at, 5.5, theme::TEXT);
         });
     }
-    let badge = badge(photo.xmp.develop.as_ref());
-    if badge != Badge::None {
-        let is_partial = badge == Badge::Partial;
-        let text = if is_partial {
-            "Edited (partial)"
-        } else {
-            "Edited (approx.)"
-        };
+    if let Some(text) = plate::edited(photo) {
+        let is_partial = badge(photo.xmp.develop.as_ref()) == Badge::Partial;
         mark(ui, text, &|painter, at| {
             marks::edited(painter, at, 5.5, theme::WEAK_TEXT, is_partial);
         });
     }
-    if !photo.paired.is_empty() {
-        let names: Vec<_> = photo
-            .paired
-            .iter()
-            .map(|path| crate::tree::name(path))
-            .collect();
-        let text = format!("Rated together with {}", names.join(", "));
+    if let Some(text) = plate::pair(photo) {
         mark(ui, &text, &|painter, at| {
             marks::pair(painter, at, 5.5, theme::WEAK_TEXT);
         });
@@ -663,15 +691,18 @@ mod tests {
     const LAYOUT: Layout = Layout {
         columns: 4,
         cell: vec2(100.0, 94.0),
+        gap: GAP,
     };
 
     #[test]
     fn cells_fill_the_width() {
         for width in [80.0, 300.0, 640.0, 1500.0, 3000.0] {
-            let layout = Layout::new(width, 200.0);
-            let last = layout.rect(layout.columns - 1);
-            assert!((last.right() + GAP - width).abs() < 0.01 || width < 200.0);
-            assert!(layout.columns == 1 || layout.cell.x >= 200.0);
+            for is_bare in [false, true] {
+                let layout = Layout::new(width, 200.0, is_bare);
+                let last = layout.rect(layout.columns - 1);
+                assert!((last.right() + layout.gap - width).abs() < 0.01 || width < 200.0);
+                assert!(layout.columns == 1 || layout.cell.x >= 200.0);
+            }
         }
     }
 
@@ -778,6 +809,7 @@ mod tests {
         let wider = Layout {
             columns: 2,
             cell: vec2(200.0, 194.0),
+            gap: GAP,
         };
         // Photo 20 was first, 6 below the top. It is in row 10 now.
         let target = target(&mut grid, wider, &ids(0..40), None);
