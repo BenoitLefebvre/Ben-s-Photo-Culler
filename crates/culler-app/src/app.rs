@@ -825,7 +825,7 @@ impl eframe::App for CullerApp {
         // A photo that has just taken the place of a deleted one was not
         // highlighted yet when the key was pressed.
         let is_replaced = self.focused_cell() != self.seen_focus;
-        if !self.quit.is_open() && !is_replaced {
+        if !self.quit.is_open() {
             let is_dragging = !self.is_full_screen() && self.panel.takes_escape(ui.ctx());
             // The field opened by a click has the keyboard from this frame on.
             let is_typing = self.was_typing || self.search.wants_keyboard;
@@ -840,6 +840,11 @@ impl eframe::App for CullerApp {
                 }
                 has_jumped |= command == Command::NextUnreviewed;
                 let is_search = command == Command::Search;
+                // The search changes no photo. Without it, the name typed next
+                // would be keys for the photos.
+                if is_replaced && !is_search {
+                    continue;
+                }
                 self.run(command);
                 if is_search {
                     // The keys after it are for the field.

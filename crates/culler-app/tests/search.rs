@@ -210,6 +210,31 @@ fn a_key_before_the_search_counts_and_is_not_typed() {
 }
 
 #[test]
+fn the_search_opens_also_when_the_focused_photo_has_just_been_replaced() {
+    let fixture = numbered(410..413);
+    let mut window = by_name(&fixture, 3);
+    window.click_cell("IMG_0410.jpg", Modifiers::NONE);
+    // As when the focused photo is gone.
+    let next = window.id("IMG_0411");
+    window.app().selection.click(next);
+    let marks = [
+        key(Key::Num3, Modifiers::NONE),
+        key(Key::X, Modifiers::NONE),
+        key(Key::Num6, Modifiers::NONE),
+    ];
+    let events = marks.into_iter().chain([key(Key::F, CMD)]);
+    send(&mut window, events.chain(digit(2)));
+    assert!(has_field(&window));
+    // The next frame is for the field as well.
+    send(&mut window, [key(Key::X, Modifiers::NONE)]);
+    window.harness.run();
+    assert_eq!(window.shown(), ["IMG_0412"]);
+    let names = ["IMG_0410", "IMG_0411", "IMG_0412"];
+    assert_eq!(ratings(&mut window, &names), [None; 3]);
+    assert_eq!(window.app().photo(next).unwrap().xmp.label, None);
+}
+
+#[test]
 fn enter_goes_to_the_first_photo_found() {
     let fixture = numbered(410..416);
     let mut window = by_name(&fixture, 6);
