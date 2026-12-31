@@ -11,7 +11,7 @@ use eframe::egui::{
 use super::{icon, marks};
 use crate::app::CullerApp;
 use crate::theme;
-use crate::tree::{GONE, Row, Tab};
+use crate::tree::{Absence, Row, Tab};
 
 const ROW: f32 = 22.0;
 const INDENT: f32 = 14.0;
@@ -91,6 +91,8 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         tree(ui, app);
     }
     take_drop(ui, app, panel, favorites_tab);
+    // After a click on a tab or a star, too.
+    app.watch_favorites();
 }
 
 /// Returns where the first tab is.
@@ -343,7 +345,7 @@ fn show_row(
             depth,
             is_open,
             can_open,
-            is_gone,
+            absence,
         } => {
             let folder = Folder {
                 path,
@@ -353,7 +355,7 @@ fn show_row(
                 is_top: *depth == 0,
                 is_open: *is_open,
                 can_open: *can_open,
-                is_gone: *is_gone,
+                absence: *absence,
                 left: left_of(rect, *depth),
             };
             show_folder(ui, app, rect, &folder, action);
@@ -377,7 +379,7 @@ struct Folder<'a> {
     is_top: bool,
     is_open: bool,
     can_open: bool,
-    is_gone: bool,
+    absence: Option<Absence>,
     left: f32,
 }
 
@@ -403,7 +405,13 @@ fn show_folder(
     // down. Among the favorites, a folder can also be inside another one.
     let id = ui.scope_id().with((folder.root, path));
     let response = ui.interact(rect, id, sense);
-    response.widget_info(|| WidgetInfo::selected(Role::ListBoxOption, true, is_selected, name));
+    response.widget_info(|| {
+        let text = match folder.absence {
+            Some(absence) => format!("{name}: {}", absence.text()),
+            None => name.to_owned(),
+        };
+        WidgetInfo::selected(Role::ListBoxOption, true, is_selected, text)
+    });
     if can_move && response.drag_started_by(egui::PointerButton::Primary) {
         app.panel.moving = Some(path.to_owned());
     }
@@ -423,7 +431,10 @@ fn show_folder(
     marks::focus_ring(ui, rect, &response);
 
     let middle = pos2(folder.left + icon::SMALL / 2.0, rect.center().y);
-    icon::show(ui, app, path, middle, icon::SMALL, folder.is_gone);
+    icon::show(ui, app, path, middle, icon::SMALL, folder.absence.is_some());
+    if folder.absence.is_some() {
+        marks::missing(ui.painter(), middle, icon::SMALL);
+    }
     let has_pin = is_hovered || response.has_focus();
     let right = rect.right() - if has_pin { 26.0 } else { 8.0 };
     let is_short = show_names(ui, rect, folder, right);
@@ -467,15 +478,15 @@ fn show_folder(
     }
     if response.double_clicked() && folder.can_open {
         *action = Some(Action::Expand(path.to_owned(), !folder.is_open));
-    } else if response.clicked() && !is_selected {
+    } else if response.clicked() && !is_selected && folder.absence.is_none() {
         *action = Some(Action::Open(path.to_owned()));
     }
     let is_favorite = app.settings.tab == Tab::Favorites && folder.is_top;
     let mut tip = Vec::new();
-    if folder.is_gone {
-        tip.push(GONE.to_owned());
+    if let Some(absence) = folder.absence {
+        tip.push(absence.text().to_owned());
     }
-    if is_favorite || folder.is_gone {
+    if is_favorite || folder.absence.is_some() {
         tip.push(path.to_string_lossy().into_owned());
     } else if is_short {
         tip.push(name.to_owned());
@@ -490,9 +501,9 @@ fn show_folder(
 fn show_names(ui: &Ui, rect: Rect, folder: &Folder<'_>, right: f32) -> bool {
     let left = folder.left + icon::SMALL + 6.0;
     let room = (right - left).max(0.0);
-    let (name_color, parent_color) = match folder.is_gone {
-        true => (theme::DIMMED, theme::DIMMED),
-        false => (theme::TEXT, theme::WEAK_TEXT),
+    let (name_color, parent_color) = match folder.absence {
+        Some(_) => (theme::DIMMED, theme::DIMMED),
+        None => (theme::TEXT, theme::WEAK_TEXT),
     };
     let font = theme::body();
     let at = pos2(left, rect.center().y);
@@ -561,7 +572,7 @@ mod tests {
             depth,
             is_open: false,
             can_open: true,
-            is_gone: false,
+            absence: None,
         };
         // The same folder below two others.
         let mut rows = vec![row("/a".into(), 0), row("/a/x".into(), 1)];

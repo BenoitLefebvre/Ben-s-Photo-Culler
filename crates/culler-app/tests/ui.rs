@@ -397,6 +397,7 @@ fn settings_and_the_last_folder_come_back() {
     window.harness.get_by_label("Hide the details").click();
     window.harness.run();
     window.app().settings.thumbnail_size = 300.0;
+    fs::create_dir(fixture.path("favorite")).unwrap();
     window.app().settings.favorites = vec![fixture.path("favorite")];
     window.click("Favorites");
     window.harness.run();

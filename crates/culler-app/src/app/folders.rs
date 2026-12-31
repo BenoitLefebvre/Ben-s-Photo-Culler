@@ -187,7 +187,20 @@ impl CullerApp {
         }
     }
 
+    /// Looks again and again whether the favorites are there, while they are
+    /// shown.
+    pub(crate) fn watch_favorites(&mut self) {
+        let is_shown = self.settings.shows_folders && self.settings.tab == Tab::Favorites;
+        let shown = if is_shown {
+            &self.settings.favorites[..]
+        } else {
+            &[]
+        };
+        self.tree.watch(shown);
+    }
+
     pub(super) fn take_tree_news(&mut self) {
+        self.watch_favorites();
         for volume in self.tree.take_returned() {
             self.icons.refresh(&volume);
         }

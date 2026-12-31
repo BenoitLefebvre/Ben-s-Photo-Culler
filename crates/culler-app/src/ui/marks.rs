@@ -61,6 +61,14 @@ pub fn cross(painter: &Painter, center: Pos2, radius: f32, stroke: Stroke) {
     }
 }
 
+/// Over the icon of a folder that is not there. The dark edge sets it off from
+/// the icon and from any row.
+pub fn missing(painter: &Painter, center: Pos2, side: f32) {
+    let radius = side * 0.42;
+    cross(painter, center, radius + 1.0, Stroke::new(3.5, theme::LINE));
+    cross(painter, center, radius, Stroke::new(2.0, theme::MISSING));
+}
+
 /// A triangle with an exclamation mark, about `2 * radius` wide.
 pub fn warning(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
     let corners = [

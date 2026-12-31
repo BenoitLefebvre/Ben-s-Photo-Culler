@@ -9,6 +9,7 @@ pub mod icons;
 mod jobs;
 pub mod library;
 mod platform;
+mod presence;
 pub mod quit;
 pub mod settings;
 pub mod sidecars;

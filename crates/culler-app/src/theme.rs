@@ -29,6 +29,10 @@ pub const DIMMED: Color32 = Color32::from_gray(0x94);
 pub const FAINT: Color32 = Color32::from_gray(0x84);
 /// Selection and focus. Far from all five label colors.
 pub const ACCENT: Color32 = Color32::from_rgb(0x5c, 0xcb, 0xd8);
+/// The icon of a folder that is not there, seen on a selected row too.
+pub const GONE: Color32 = Color32::from_gray(0x6c);
+/// The X over it.
+pub const MISSING: Color32 = Color32::from_rgb(0xff, 0x5c, 0x52);
 
 pub const SMALL: f32 = 11.5;
 pub const BODY: f32 = 13.0;
@@ -171,6 +175,10 @@ mod tests {
                 let contrast = contrast(text, background);
                 assert!(contrast >= 4.5, "{text:?} on {background:?}: {contrast}");
             }
+        }
+        // Large shapes need less than text.
+        for background in [PANEL, HOVERED, SELECTED] {
+            assert!(contrast(MISSING, background) >= 3.0);
         }
         let widgets = Visuals::dark();
         let mut themed = widgets;
