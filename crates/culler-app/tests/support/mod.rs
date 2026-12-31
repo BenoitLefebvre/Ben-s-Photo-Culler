@@ -93,8 +93,10 @@ impl Gate {
     pub fn new() -> Self {
         let folder = tempfile::tempdir().unwrap();
         let script = format!(
-            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.02; done\nexec '{DECODER}'\n",
-            folder.path().join("open").display()
+            // A test that failed takes the folder along.
+            "#!/bin/sh\nwhile [ ! -e '{0}/open' ]; do [ -d '{0}' ] || exit; sleep 0.02; done\n\
+             exec '{DECODER}'\n",
+            folder.path().display()
         );
         let path = folder.path().join("decoder");
         fs::write(&path, script).unwrap();
@@ -257,11 +259,104 @@ pub fn sidecar(attributes: &str) -> String {
     )
 }
 
+/// A sidecar with these keywords, and a copyright notice unless it is empty.
+pub fn about(keywords: &[&str], copyright: &str) -> String {
+    let keywords = keywords
+        .iter()
+        .map(|keyword| format!("<rdf:li>{keyword}</rdf:li>"));
+    let copyright = match copyright {
+        "" => String::new(),
+        text => format!(
+            r#"<dc:rights><rdf:Alt><rdf:li xml:lang="x-default">{text}</rdf:li></rdf:Alt></dc:rights>"#
+        ),
+    };
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+   <dc:subject><rdf:Bag>{}</rdf:Bag></dc:subject>{copyright}
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>"#,
+        keywords.collect::<String>()
+    )
+}
+
 /// EXIF with an orientation and nothing else.
 pub fn exif(orientation: u8) -> Vec<u8> {
     let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
     exif.extend([orientation, 0, 0, 0, 0, 0, 0, 0]);
     exif
+}
+
+/// EXIF with a camera model, a lens and an ISO value. As cameras do, it has a
+/// high one in a second tag, because the usual one has only 16 bits.
+pub fn camera_exif(camera: &str, lens: &str, iso: u32) -> Vec<u8> {
+    exposure_exif(camera, lens, iso, &Exposure::default())
+}
+
+/// Fractions, or `None` for what the camera did not write.
+#[derive(Default)]
+pub struct Exposure {
+    pub shutter: Option<(u32, u32)>,
+    pub aperture: Option<(u32, u32)>,
+    pub focal: Option<(u32, u32)>,
+    pub program: Option<u16>,
+}
+
+/// The same with an exposure.
+pub fn exposure_exif(camera: &str, lens: &str, iso: u32, exposure: &Exposure) -> Vec<u8> {
+    const TEXT: u16 = 2;
+    const SHORT: u16 = 3;
+    const LONG: u16 = 4;
+    const FRACTION: u16 = 5;
+    let short = |value: u16| u32::from(value).to_le_bytes().to_vec();
+    let text = |text: &str| format!("{text}\0\0\0\0").into_bytes();
+    let fraction = |(a, b): (u32, u32)| [a.to_le_bytes(), b.to_le_bytes()].concat();
+    let main = [
+        Some((0x0110, TEXT, text(camera))),
+        Some((0x8769, LONG, vec![0; 4])),
+    ];
+    let of_photo = [
+        exposure.shutter.map(|it| (0x829A, FRACTION, fraction(it))),
+        exposure.aperture.map(|it| (0x829D, FRACTION, fraction(it))),
+        exposure.program.map(|it| (0x8822, SHORT, short(it))),
+        Some((0x8827, SHORT, short(iso.min(65535) as u16))),
+        (iso > 65535).then(|| (0x8832, LONG, iso.to_le_bytes().to_vec())),
+        exposure.focal.map(|it| (0x920A, FRACTION, fraction(it))),
+        Some((0xA434, TEXT, text(lens))),
+    ];
+    // A table, then what does not fit into it.
+    let table = |start: usize, entries: &[Option<(u16, u16, Vec<u8>)>]| {
+        let entries: Vec<_> = entries.iter().flatten().collect();
+        let after = start + 2 + entries.len() * 12 + 4;
+        let mut table = (entries.len() as u16).to_le_bytes().to_vec();
+        let mut data: Vec<u8> = Vec::new();
+        for (tag, kind, value) in entries {
+            let count = match *kind {
+                TEXT => value.len() as u32,
+                _ => 1,
+            };
+            table.extend(tag.to_le_bytes());
+            table.extend(kind.to_le_bytes());
+            table.extend(count.to_le_bytes());
+            if value.len() > 4 {
+                table.extend(((after + data.len()) as u32).to_le_bytes());
+                data.extend(value);
+            } else {
+                table.extend(value);
+            }
+        }
+        table.extend([0; 4]);
+        table.extend(data);
+        table
+    };
+    let mut first = table(8, &main);
+    let next = (8 + first.len()) as u32;
+    // The value of the second entry says where the second table is.
+    first[2 + 12 + 8..][..4].copy_from_slice(&next.to_le_bytes());
+    let second = table(next as usize, &of_photo);
+    [b"II*\0\x08\0\0\0".to_vec(), first, second].concat()
 }
 
 pub fn jpeg(image: &RgbImage, exif: Option<Vec<u8>>) -> Vec<u8> {

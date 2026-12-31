@@ -15,7 +15,7 @@ use culler_core::{file_name_key, subfolders};
 use serde::{Deserialize, Serialize};
 
 use crate::platform;
-use crate::presence::Presence;
+use crate::presence::{Answer, Presence};
 
 /// How often to look for volumes that came or went.
 const VOLUMES_INTERVAL: Duration = Duration::from_secs(2);
@@ -29,7 +29,7 @@ pub const PRIVACY_HINT: &str = "macOS may be blocking access. You can allow it i
 
 const STARTUP_DISK: &str = "/";
 /// Where macOS puts all other volumes.
-const VOLUMES: &str = "/Volumes";
+pub(crate) const VOLUMES: &str = "/Volumes";
 
 /// Which folders are at the top of the tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -87,6 +87,12 @@ pub(crate) fn folders_in(folder: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// Is to be called with what was chosen, or `None` if that was called off.
+pub type Chosen = Box<dyn FnOnce(Option<PathBuf>) + Send>;
+/// Lets the user choose a folder, beginning in the one given. It must not wait
+/// for that, and can be called from any thread.
+pub type ChooseFolder = Arc<dyn Fn(PathBuf, Chosen) + Send + Sync>;
+
 /// Gives the mounted volumes. It may take long.
 pub type ListVolumes = Arc<dyn Fn() -> Vec<Root> + Send + Sync>;
 pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -97,6 +103,8 @@ enum News {
     Volumes(Vec<Root>),
     /// Those that are folders of what was dropped on the window.
     Dropped(Vec<PathBuf>),
+    /// What was missing, and the folder chosen for it.
+    Located(PathBuf, PathBuf),
 }
 
 #[derive(Default)]
@@ -117,6 +125,7 @@ pub struct Tree {
     /// Volumes that have just been connected.
     returned: Vec<PathBuf>,
     dropped: Vec<PathBuf>,
+    located: Vec<(PathBuf, PathBuf)>,
     /// Whether the favorites are there.
     presence: Presence,
     nodes: HashMap<PathBuf, Node>,
@@ -178,6 +187,7 @@ impl Tree {
             gone: Vec::new(),
             returned: Vec::new(),
             dropped: Vec::new(),
+            located: Vec::new(),
             presence: Presence::new(Arc::clone(&wake)),
             nodes: HashMap::new(),
             requests: 0,
@@ -201,14 +211,21 @@ impl Tree {
                         node.awaited = None;
                         let is_listed = listing.is_ok();
                         node.listing = Some(listing);
-                        // It is there again, and was not when last asked.
-                        if is_listed && self.presence.of(&path) == Some(false) {
-                            self.presence.forget(|other| other == path);
+                        // It may have come or gone since it was last asked.
+                        match self.presence.of(&path) {
+                            Some(answer) if is_listed && answer.is_missing() => {
+                                self.presence.forget(|other| other == path);
+                            }
+                            Some(Answer::There) if !is_listed => {
+                                self.presence.ask_now(|other| other == path);
+                            }
+                            _ => {}
                         }
                     }
                 }
                 News::Volumes(volumes) => self.change_volumes(volumes),
                 News::Dropped(folders) => self.dropped.extend(folders),
+                News::Located(missing, folder) => self.located.push((missing, folder)),
             }
         }
         for (folder, was_missing) in self.presence.poll() {
@@ -240,12 +257,12 @@ impl Tree {
         self.returned.push(folder);
     }
 
-    /// Finds out from now on whether these favorites are there, and no others.
-    pub fn watch(&mut self, favorites: &[PathBuf]) {
-        // On a drive that is not there, there is nothing to ask.
-        let favorites = favorites.iter().filter(|_| self.volumes.is_some());
-        let favorites = favorites.filter(|path| !self.is_off(path));
-        let folders = favorites.map(|path| (path.clone(), self.volume_of(path).path));
+    /// Finds out from now on whether these folders are there, and no others. Also
+    /// if their drive seems not to be: it may be listed in another letter case
+    /// or not at all, or the path may lead through a link.
+    pub fn watch<'a>(&mut self, folders: impl Iterator<Item = &'a PathBuf>) {
+        let folders = folders.filter(|_| self.volumes.is_some());
+        let folders = folders.map(|path| (path.clone(), self.volume_of(path).path));
         self.presence.watch(&folders.collect::<Vec<_>>());
     }
 
@@ -275,6 +292,7 @@ impl Tree {
             let is_on = |volumes: &[Root]| volumes.iter().any(|root| root.holds(path));
             is_on(&before) != is_on(&volumes)
         });
+        self.presence.ask_now(|_| true);
         let is_in = |all: &[Root], root: &Root| all.iter().any(|other| other.path == root.path);
         let new = volumes.iter().filter(|root| !is_in(&before, root));
         // The first time, none of them has been away.
@@ -311,6 +329,33 @@ impl Tree {
     /// The folders dropped on the window since the last call.
     pub fn take_dropped(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.dropped)
+    }
+
+    /// Lets the user choose the folder that `missing` is now, for `take_located`.
+    pub fn locate(&self, missing: PathBuf, choose: ChooseFolder) {
+        let (sender, wake) = (self.sender.clone(), Arc::clone(&self.wake));
+        thread::spawn(move || {
+            let mut above = missing.ancestors().skip(1);
+            let start = above.find(|folder| folder.is_dir());
+            let start = start.unwrap_or(Path::new(STARTUP_DISK)).to_owned();
+            let chosen = move |folder: Option<PathBuf>| {
+                let Some(folder) = folder else { return };
+                // This may be the window's thread.
+                thread::spawn(move || {
+                    if folder.is_dir() && !platform::is_package(&folder) {
+                        let _ = sender.send(News::Located(missing, as_on_disk(folder)));
+                        wake();
+                    }
+                });
+            };
+            choose(start, Box::new(chosen));
+        });
+    }
+
+    /// The folders chosen since the last call, each after the one it was asked
+    /// for.
+    pub fn take_located(&mut self) -> Vec<(PathBuf, PathBuf)> {
+        std::mem::take(&mut self.located)
     }
 
     /// The folders at the top of `tab`.
@@ -365,8 +410,10 @@ impl Tree {
         }
     }
 
-    /// Lists the open folders again, as they may have changed.
+    /// Looks at the open folders and the favorites again, as they may have
+    /// changed.
     pub fn refresh(&mut self) {
+        self.presence.ask_now(|_| true);
         let open = self.nodes.iter().filter(|(_, node)| node.is_open);
         for path in open.map(|(path, _)| path.clone()).collect::<Vec<_>>() {
             self.list(&path);
@@ -440,7 +487,7 @@ impl Tree {
         parts
     }
 
-    /// Whether the drive of `path` is known not to be connected.
+    /// Whether the drive of `path` is not in the list of volumes.
     fn is_off(&self, path: &Path) -> bool {
         let is_on = |all: &[Root]| all.iter().any(|root| root.holds(path));
         self.volumes.as_ref().is_some_and(|volumes| {
@@ -451,14 +498,17 @@ impl Tree {
 
     /// Why `path` cannot be reached, if that is known.
     pub fn absence(&self, path: &Path) -> Option<Absence> {
-        if self.is_off(path) {
-            return Some(Absence::Drive);
+        let is_off = self.is_off(path);
+        match self.presence.of(path) {
+            Some(Answer::There | Answer::Refused) => return None,
+            Some(Answer::Missing) => return Some(Absence::Folder),
+            // If it is still in the list, that is about to change.
+            Some(Answer::NoDrive) => return is_off.then_some(Absence::Drive),
+            None if is_off => return Some(Absence::Drive),
+            None => {}
         }
-        let is_there = self.presence.of(path).or_else(|| {
-            let listing = self.nodes.get(path)?.listing.as_ref()?;
-            Some(!matches!(listing, Err(problem) if problem == GONE))
-        });
-        (is_there == Some(false)).then_some(Absence::Folder)
+        let listing = self.nodes.get(path)?.listing.as_ref()?;
+        matches!(listing, Err(problem) if problem == GONE).then_some(Absence::Folder)
     }
 
     /// The lines to show in `tab`.
@@ -806,6 +856,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let folder = home.path().join("a");
         let favorites = std::slice::from_ref(&folder);
+        let away = home.path().with_extension("away");
         let drive = Root {
             path: home.path().to_owned(),
             name: "Drive".into(),
@@ -821,12 +872,12 @@ mod tests {
             let start = Instant::now();
             while tree.absence(&folder) != absence {
                 assert!(start.elapsed() < Duration::from_secs(60));
-                tree.watch(favorites);
+                tree.watch(favorites.iter());
                 tree.poll();
                 thread::sleep(Duration::from_millis(2));
             }
         };
-        tree.watch(favorites);
+        tree.watch(favorites.iter());
         assert!(tree.absence(&folder).is_none(), "no volume is known yet");
         tree.change_volumes(vec![drive.clone()]);
         assert_eq!(tree.absence(&folder), None, "nobody has answered yet");
@@ -837,12 +888,15 @@ mod tests {
         assert_eq!(tree.take_returned(), favorites);
 
         fs::remove_dir(&folder).unwrap();
+        tree.refresh();
         wait_for(&mut tree, Some(Absence::Folder));
+        fs::rename(home.path(), &away).unwrap();
         tree.change_volumes(Vec::new());
         assert_eq!(tree.absence(&folder), Some(Absence::Drive));
+        fs::rename(&away, home.path()).unwrap();
         // It may take its time once it is back.
         tree.change_volumes(vec![drive]);
-        tree.watch(favorites);
+        tree.watch(favorites.iter());
         assert_eq!(tree.absence(&folder), None);
         wait_for(&mut tree, Some(Absence::Folder));
 
@@ -850,7 +904,7 @@ mod tests {
         // known of them before.
         fs::create_dir(&folder).unwrap();
         wait_for(&mut tree, None);
-        tree.watch(&[]);
+        tree.watch([].iter());
         fs::remove_dir(&folder).unwrap();
         tree.set_open(&folder, true);
         let start = Instant::now();

@@ -10,10 +10,12 @@ publish = false
 
 [workspace.dependencies]
 blake3 = "1"
+block2 = "0.6"
 bytemuck = "1"
 cc = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossbeam-channel = "0.5"
+dispatch2 = "0.3"
 fast_image_resize = { version = "6", features = ["rayon"] }
 culler-image = { path = "crates/culler-image" }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "system_fonts", "wgpu"] }

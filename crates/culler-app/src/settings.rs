@@ -7,15 +7,17 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use culler_core::{Sort, SortKey};
+use culler_core::{Section, Sort, SortKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::tree::Tab;
+use crate::zoom::DefaultZoom;
 
 pub const THUMBNAIL_SIZES: std::ops::RangeInclusive<f32> = 130.0..=420.0;
 pub const FOLDERS_WIDTHS: std::ops::RangeInclusive<f32> = 160.0..=420.0;
 pub const DETAILS_WIDTHS: std::ops::RangeInclusive<f32> = 200.0..=520.0;
+pub const FILTER_HEIGHTS: std::ops::RangeInclusive<f32> = 170.0..=900.0;
 
 /// While something is being dragged, it is saved this long after the end.
 const QUIET: Duration = Duration::from_millis(300);
@@ -38,6 +40,22 @@ pub struct Settings {
     pub sort: Sort,
     /// Go on to the next photo after rating a single one.
     pub auto_advance: bool,
+    /// Keep the filter when another folder is opened.
+    pub pins_filter: bool,
+    pub shows_filter: bool,
+    pub filter_height: f32,
+    /// The titles of the sections that are columns of the filter bar, from the
+    /// left. Those of a later version are kept, but not shown.
+    pub filter_columns: Vec<String>,
+    /// Missing in the files of versions that had no column for the edits, which
+    /// get it once. After that the user can remove it.
+    pub knows_edits_column: bool,
+    /// How far a click on a photo zooms in.
+    pub default_zoom: DefaultZoom,
+    /// Keep the zoom and the position when going to another photo.
+    pub keeps_zoom: bool,
+    /// Space opens a photo in full screen at once.
+    pub opens_full_screen: bool,
 }
 
 impl Default for Settings {
@@ -54,6 +72,22 @@ impl Default for Settings {
             thumbnail_size: 200.0,
             sort: Sort::default(),
             auto_advance: false,
+            pins_filter: false,
+            shows_filter: false,
+            filter_height: 240.0,
+            filter_columns: [
+                Section::Edits,
+                Section::FileType,
+                Section::Camera,
+                Section::Lens,
+                Section::Iso,
+            ]
+            .map(|section| section.title().to_owned())
+            .into(),
+            knows_edits_column: true,
+            default_zoom: DefaultZoom::default(),
+            keeps_zoom: false,
+            opens_full_screen: false,
         }
     }
 }
@@ -93,6 +127,7 @@ impl Settings {
             (&mut settings.folders_width, FOLDERS_WIDTHS),
             (&mut settings.details_width, DETAILS_WIDTHS),
             (&mut settings.thumbnail_size, THUMBNAIL_SIZES),
+            (&mut settings.filter_height, FILTER_HEIGHTS),
         ] {
             *value = value.clamp(*range.start(), *range.end());
         }
@@ -101,6 +136,7 @@ impl Settings {
 
     fn from_fields(fields: Map<String, Value>) -> Self {
         let mut settings = Self::default();
+        let is_older = !fields.contains_key("knows_edits_column");
         let mut good = Map::new();
         for (name, value) in fields {
             good.insert(name.clone(), value);
@@ -110,6 +146,10 @@ impl Settings {
                     good.remove(&name);
                 }
             }
+        }
+        let edits = Section::Edits.title();
+        if is_older && settings.filter_columns.iter().all(|title| title != edits) {
+            settings.filter_columns.insert(0, edits.to_owned());
         }
         settings
     }
@@ -243,6 +283,14 @@ mod tests {
                 descending: true,
             },
             auto_advance: true,
+            pins_filter: true,
+            shows_filter: true,
+            filter_height: 300.0,
+            filter_columns: vec!["Shutter speed".into(), "Something new".into()],
+            knows_edits_column: true,
+            default_zoom: DefaultZoom::Fill,
+            keeps_zoom: true,
+            opens_full_screen: true,
         };
         file.save(&Settings::default());
         file.save(&changed);
@@ -308,10 +356,53 @@ mod tests {
         assert_eq!(settings.last_folder, Some("/p/2026".into()));
         assert_eq!(settings.thumbnail_size, 180.0);
         assert!(settings.auto_advance && settings.sort.descending);
+        assert!(!settings.pins_filter);
+        assert!(!settings.shows_filter);
+        assert_eq!(
+            settings.filter_columns,
+            ["Edits", "File type", "Camera", "Lens", "ISO"]
+        );
+        assert_eq!(settings.default_zoom, DefaultZoom::Actual);
+        assert!(!settings.keeps_zoom && !settings.opens_full_screen);
         // A tab of a later version loses only itself.
         std::fs::write(&path, r#"{"tab": "Recent", "favorites": ["/a"]}"#).unwrap();
         let settings = Settings::read(&path);
         assert_eq!((settings.tab, settings.favorites.len()), (Tab::Places, 1));
+    }
+
+    #[test]
+    fn settings_from_the_filter_menu_load_unchanged() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        let text = r#"{"open_filter_sections": ["Labels", "Lens"], "pins_filter": true,
+            "favorites": ["/a"]}"#;
+        std::fs::write(&path, text).unwrap();
+        let expected = Settings {
+            pins_filter: true,
+            favorites: vec!["/a".into()],
+            ..Settings::default()
+        };
+        assert_eq!(Settings::read(&path), expected);
+        std::fs::write(&path, r#"{"filter_height": 5, "filter_columns": []}"#).unwrap();
+        let settings = Settings::read(&path);
+        assert_eq!(settings.filter_height, *FILTER_HEIGHTS.start());
+        assert_eq!(settings.filter_columns, ["Edits"]);
+    }
+
+    #[test]
+    fn the_column_of_the_edits_comes_once_to_settings_from_before() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        std::fs::write(&path, r#"{"filter_columns": ["Lens", "Mood"]}"#).unwrap();
+        let mut settings = Settings::read(&path);
+        assert_eq!(settings.filter_columns, ["Edits", "Lens", "Mood"]);
+        settings.write(&path).unwrap();
+        assert_eq!(Settings::read(&path), settings);
+        for columns in [vec!["Lens".to_owned()], Vec::new()] {
+            settings.filter_columns = columns;
+            settings.write(&path).unwrap();
+            assert_eq!(Settings::read(&path), settings, "the user removed it");
+        }
     }
 
     #[test]

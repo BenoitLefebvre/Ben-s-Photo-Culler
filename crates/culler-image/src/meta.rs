@@ -15,6 +15,10 @@ use std::path::Path;
 /// Longer values are data for programs, not text for people.
 const MAX_TAG_LEN: usize = 300;
 
+/// What cameras write as the ISO value when it does not fit into the 16 bits of
+/// its tag. The real one is elsewhere then.
+const ISO_TOO_HIGH: f32 = 65535.0;
+
 /// Gives whatever can be read, which for damaged photos may be only a part.
 /// Fails if that is nothing at all.
 pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
@@ -97,6 +101,10 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
     metadata.dimensions = size
         .or_else(|| exif.as_ref().and_then(exif_size))
         .unwrap_or_default();
+    metadata.orientation = match &kind {
+        Some(Kind::Raw(raw, _)) => raw.info().orientation,
+        _ => exif.as_ref().map_or(1, orientation),
+    };
     metadata.embedded_xmp = xmp
         .map(trim_xmp)
         .filter(|x| !x.is_empty() && x.len() <= MAX_BLOCK);
@@ -259,7 +267,7 @@ fn from_exif(exif: &Exif) -> Metadata {
         captured_nanos,
         camera: camera_name(&text(ExifTag::Make), &text(ExifTag::Model)),
         lens: text(ExifTag::LensModel),
-        iso: positive(ExifTag::ISOSpeedRatings),
+        iso: iso(exif),
         shutter: positive(ExifTag::ExposureTime),
         aperture: positive(ExifTag::FNumber),
         focal: positive(ExifTag::FocalLength),
@@ -269,6 +277,7 @@ fn from_exif(exif: &Exif) -> Metadata {
         white_balance,
         gps,
         dimensions: (0, 0),
+        orientation: 1,
         tags,
         embedded_xmp: None,
         color_mode: None,
@@ -276,6 +285,24 @@ fn from_exif(exif: &Exif) -> Metadata {
         focus: Vec::new(),
         copyright: culler_xmp::copyright_notice(&text(ExifTag::Copyright)),
     }
+}
+
+fn iso(exif: &Exif) -> Option<f32> {
+    /// Recommended exposure index, ISO speed, standard output sensitivity.
+    const OTHERS: [u16; 3] = [0x8832, 0x8833, 0x8831];
+
+    let float = |v: &EntryValue| v.try_as_float().map(|v| v as f32);
+    let iso = exif
+        .get(ExifTag::ISOSpeedRatings)
+        .and_then(float)
+        .filter(|&v| v > 0.0)?;
+    if iso != ISO_TOO_HIGH {
+        return Some(iso);
+    }
+    OTHERS
+        .into_iter()
+        .filter_map(|code| float(exif.get_by_code_in(IfdIndex::MAIN, IfdKind::Exif, code)?))
+        .find(|&v| v > ISO_TOO_HIGH)
 }
 
 /// The digits after the decimal point of a second, as billionths.
@@ -328,7 +355,15 @@ fn add_raw_info(metadata: &mut Metadata, info: &RawInfo) {
     if metadata.lens.is_empty() {
         metadata.lens.clone_from(&info.lens);
     }
-    metadata.iso = metadata.iso.or(positive(info.iso));
+    let is_too_high = |(name, value): &(String, String)| {
+        name == "ISOSpeedRatings" && value.parse() == Ok(ISO_TOO_HIGH)
+    };
+    let least = match metadata.tags.iter().any(is_too_high) {
+        true => ISO_TOO_HIGH,
+        false => 0.0,
+    };
+    let raw_iso = Some(info.iso).filter(|&v| v > least && v != ISO_TOO_HIGH);
+    metadata.iso = metadata.iso.or(raw_iso);
     metadata.shutter = metadata.shutter.or(positive(info.shutter));
     metadata.aperture = metadata.aperture.or(positive(info.aperture));
     metadata.focal = metadata.focal.or(positive(info.focal));
@@ -354,8 +389,63 @@ fn camera_name(make: &str, model: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{camera_name, value_text};
-    use nom_exif::{EntryValue, IRational, URational};
+    use super::{add_raw_info, camera_name, from_exif, value_text};
+    use crate::{Metadata, RawInfo};
+    use nom_exif::{EntryValue, Exif, IRational, MediaParser, MediaSource, URational};
+
+    /// The metadata of EXIF with an ISO value of 16 bits, and with others.
+    fn with_iso(iso: u16, further: &[(u16, u32)]) -> Metadata {
+        let mut bytes = b"II*\0\x08\0\0\0\x01\0\x69\x87\x04\0\x01\0\0\0\x1a\0\0\0\0\0\0\0".to_vec();
+        bytes.extend((1 + further.len() as u16).to_le_bytes());
+        bytes.extend(b"\x27\x88\x03\0\x01\0\0\0");
+        bytes.extend(u32::from(iso).to_le_bytes());
+        for (tag, value) in further {
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(b"\x04\0\x01\0\0\0");
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend([0; 4]);
+        let source = MediaSource::from_memory(bytes).unwrap();
+        let exif: Exif = MediaParser::new().parse_exif(source).unwrap().into();
+        from_exif(&exif)
+    }
+
+    #[test]
+    fn a_high_iso_value_comes_from_the_tags_that_have_room_for_it() {
+        assert_eq!(with_iso(400, &[]).iso, Some(400.0));
+        assert_eq!(with_iso(400, &[(0x8832, 102_400)]).iso, Some(400.0));
+        assert_eq!(with_iso(65534, &[]).iso, Some(65534.0));
+        for tag in [0x8831, 0x8832, 0x8833] {
+            let metadata = with_iso(65535, &[(tag, 102_400)]);
+            assert_eq!(metadata.iso, Some(102_400.0), "{tag:x}");
+        }
+        // The recommended one is what the camera was set to.
+        let both = [(0x8831, 80_000), (0x8832, 102_400), (0x8833, 90_000)];
+        assert_eq!(with_iso(65535, &both).iso, Some(102_400.0));
+        assert_eq!(with_iso(65535, &[]).iso, None);
+        assert_eq!(with_iso(65535, &[(0x8832, 65535)]).iso, None);
+        assert_eq!(with_iso(65535, &[(0x8832, 0)]).iso, None);
+    }
+
+    #[test]
+    fn a_high_iso_value_can_come_from_the_raw_file() {
+        let filled = |mut metadata: Metadata, iso: f32| {
+            let info = RawInfo {
+                iso,
+                ..RawInfo::default()
+            };
+            add_raw_info(&mut metadata, &info);
+            metadata.iso
+        };
+        let unknown = || with_iso(65535, &[]);
+        assert_eq!(filled(unknown(), 204_800.0), Some(204_800.0));
+        assert_eq!(filled(unknown(), 65535.0), None);
+        assert_eq!(filled(unknown(), 100.0), None);
+        assert_eq!(filled(Metadata::default(), 65535.0), None);
+        assert_eq!(filled(Metadata::default(), 100.0), Some(100.0));
+        let known = with_iso(65535, &[(0x8832, 102_400)]);
+        assert_eq!(filled(known, 65535.0), Some(102_400.0));
+    }
 
     #[test]
     fn tag_values_are_readable() {

@@ -12,6 +12,7 @@ mod exposure;
 mod geometry;
 mod params;
 mod raw;
+mod tones;
 
 pub use cpu::{WhitePoint, develop_preview};
 pub use exposure::{Clip, ClipMask, Histogram, clip_mask, histogram};
@@ -21,3 +22,4 @@ pub use raw::{
     Camera, LensLight, camera, corner_light, develop_raw, is_developed, sensor_edge, sensor_part,
     uses_lens_profile,
 };
+pub use tones::match_tones;

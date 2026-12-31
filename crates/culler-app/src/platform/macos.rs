@@ -1,6 +1,14 @@
 //! The parts that only macOS has.
 #![allow(unsafe_code)]
 
+#[allow(dead_code, reason = "for the work on files, which is still to come")]
+mod apps;
+#[allow(dead_code, reason = "for the work on files, which is still to come")]
+mod chooser;
+#[allow(dead_code, reason = "for the work on files, which is still to come")]
+mod trash;
+
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +33,10 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use super::Folders;
 use crate::icons::IconSize;
 use crate::tree::Root;
+
+pub use apps::{apps_for, open_in, show_in_finder};
+pub use chooser::{choose_app, choose_folder};
+pub use trash::trash;
 
 /// `None` if the home folder is not known.
 pub fn folders() -> Option<Folders> {
@@ -203,6 +215,13 @@ pub fn volumes() -> Vec<Root> {
     })
 }
 
+/// What a message calls `file`.
+#[allow(dead_code, reason = "for the work on files, which is still to come")]
+fn file_name(file: &Path) -> String {
+    let name = file.file_name().unwrap_or(file.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
 /// Whether `folder` is one that the Finder does not show as a folder: it is
 /// hidden, or a package such as an app or a photo library. Not for the window's
 /// thread, as this reads the disk.
@@ -218,6 +237,18 @@ pub fn is_package(folder: &Path) -> bool {
     // SAFETY: as above.
     let keys = unsafe { [NSURLIsPackageKey] };
     is_any(folder, &keys)
+}
+
+/// Whether `folder` is no link, and on the same drive as the folder it is in.
+/// Reads the disk.
+pub fn is_plain_folder(folder: &Path) -> bool {
+    let place = folder
+        .parent()
+        .and_then(|place| std::fs::metadata(place).ok());
+    let found = std::fs::symlink_metadata(folder).ok();
+    found
+        .zip(place)
+        .is_some_and(|(found, place)| found.is_dir() && found.dev() == place.dev())
 }
 
 fn is_any(folder: &Path, keys: &[&NSURLResourceKey]) -> bool {
@@ -361,6 +392,19 @@ mod tests {
         assert!(super::is_left_out(&hidden));
         assert!(!super::is_package(&hidden));
         assert!(!super::is_left_out(&folder.path().join("gone")));
+    }
+
+    #[test]
+    fn a_folder_is_told_from_a_drive_or_a_link() {
+        let place = tempfile::tempdir().unwrap();
+        let folder = place.path().join("a");
+        assert!(!super::is_plain_folder(&folder));
+        fs::create_dir(&folder).unwrap();
+        assert!(super::is_plain_folder(&folder));
+        let link = place.path().join("link");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        assert!(!super::is_plain_folder(&link));
+        assert!(!super::is_plain_folder(Path::new("/dev")));
     }
 
     #[test]

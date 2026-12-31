@@ -107,6 +107,7 @@ fn raw_pairs_with_jpeg_and_heif() {
 #[test]
 fn photo_carries_the_primary_files_details() {
     let dir = folder(&["A.JPG"]);
+    write(dir.path(), "A.JPG", "jpeg");
     write(dir.path(), "A.CR3", "raw bytes");
     let photos = scan(dir.path(), false).unwrap();
     let primary = dir.path().join("A.CR3");
@@ -115,10 +116,13 @@ fn photo_carries_the_primary_files_details() {
         [Photo {
             id: PhotoId(0),
             modified: fs::metadata(&primary).unwrap().modified().unwrap(),
+            created: fs::metadata(&primary).unwrap().created().ok(),
+            modified_day: 0,
             primary,
             paired: vec![dir.path().join("A.JPG")],
             kind: FileKind::Raw,
             size: 9,
+            paired_size: 4,
             sidecar: SidecarPath {
                 path: dir.path().join("A.xmp"),
                 exists: false,

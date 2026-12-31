@@ -233,6 +233,7 @@ fn dng_with(photometric: u16, compression: u16, further: &[(u16, u16, Vec<u8>)])
         (271, 2, text("Foo Cameras")),
         (272, 2, text("X-1")),
         (273, 4, 1024u32.to_le_bytes().to_vec()),
+        (274, 3, short(6)),
         (277, 3, short(1)),
         (278, 4, 64u32.to_le_bytes().to_vec()),
         (279, 4, (64u32 * 64 * 2).to_le_bytes().to_vec()),
@@ -257,6 +258,20 @@ fn a_raw_file_is_rgb_unless_its_sensor_is_monochrome() {
     // The same when nothing can develop it.
     let unreadable = dng_with(34892, 61234, &[]);
     assert_eq!(read("c.dng", unreadable).color_mode, gray);
+}
+
+#[test]
+fn the_orientation_is_that_of_the_image() {
+    let turned = exif_segment(&tiff(&[(274, 3, short(6))]));
+    assert_eq!(read("a.jpg", jpeg_with(&[turned])).orientation, 6);
+    assert_eq!(read("b.jpg", encoded(ImageFormat::Jpeg)).orientation, 1);
+    assert_eq!(read("c.dng", dng(32803)).orientation, 6);
+    // One that only LibRaw can read, because of an unusual start.
+    let mut unusual = dng(32803);
+    unusual[2..4].copy_from_slice(b"RO");
+    let metadata = read("d.orf", unusual);
+    assert!(metadata.tags.is_empty(), "{:?}", metadata.tags);
+    assert_eq!(metadata.orientation, 6);
 }
 
 #[test]

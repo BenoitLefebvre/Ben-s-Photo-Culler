@@ -2,7 +2,6 @@
 
 use std::time::Instant;
 
-use culler_core::Filter;
 use eframe::egui::{
     self, Align, Frame, Id, Label, Layout, Modal, Panel, RichText, ScrollArea, Slider, Stroke,
     TextStyle, Ui, vec2,
@@ -39,11 +38,11 @@ fn summary(app: &CullerApp) -> String {
     if total == 0 {
         return String::new();
     }
-    let photos = if app.filter == Filter::default() {
-        plural(total, "photo")
-    } else {
+    let photos = if app.filter.is_on() {
         let shown = count(app.selection.visible().len());
         format!("{shown} of {}", plural(total, "photo"))
+    } else {
+        plural(total, "photo")
     };
     let mut parts = vec![photos, format!("{} rated", count(app.summary.rated))];
     let selected = app.selection.ids().len();
@@ -93,7 +92,7 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     lines.extend(app.settings_problem().map(str::to_owned));
     // With nothing to show, the fault is in the middle of the window.
     if !(app.library.photos().is_empty() && app.tiles.is_empty()) {
-        lines.extend(app.library.folder_fault().map(with_hint));
+        lines.extend(app.folder_fault().as_deref().map(with_hint));
     }
     // `problem` is about the decoder too, and then the cause of this.
     if app.problem.is_none() {

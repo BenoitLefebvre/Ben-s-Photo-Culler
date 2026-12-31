@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, unbounded};
-use culler_core::{Filter, PhotoId, Sort, visible};
+use culler_core::{PhotoId, Sort, visible};
 use eframe::egui;
 
 use crate::library::{ImageState, Library, LibraryConfig, Look, Size};
@@ -88,12 +88,7 @@ impl View {
     /// The photos in the order in which the grid first shows them.
     pub fn photos(&self) -> Vec<PhotoId> {
         let photos = self.library.photos();
-        visible(
-            photos,
-            &Filter::default(),
-            Sort::default(),
-            &Default::default(),
-        )
+        visible(photos, |_| true, Sort::default(), &Default::default())
     }
 
     /// Says what is on screen, as the grid and the loupe do.

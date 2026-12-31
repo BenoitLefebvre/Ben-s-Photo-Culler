@@ -22,6 +22,11 @@ enum Rank {
 type Order = (Rank, u32, u8, u64);
 type JobKey = (PhotoId, Task);
 
+/// How many photos that take much memory are worked on at once: as many as the
+/// decoder allows. A worker with one more would only wait there, also when the
+/// user has long gone on to another photo.
+const LARGE_LIMIT: usize = 2;
+
 /// The jobs waiting to be done. Every image or metadata is in it at most once,
 /// from the time it is asked for until the library has the result.
 ///
@@ -47,6 +52,8 @@ struct State {
     /// takes much memory.
     ahead: usize,
     large_ahead: bool,
+    /// Those that somebody waits for and that take much memory.
+    large_now: usize,
     closed: bool,
 }
 
@@ -60,23 +67,33 @@ struct Waiting {
 /// How a job counts while it is being done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Place {
-    /// The user is waiting for it.
+    /// The user is waiting for it. Like `Ahead`, it must be put back if it
+    /// takes much memory.
     Now,
-    /// Done before anybody asks. It must be put back if it takes much memory.
+    /// Done before anybody asks.
     Ahead,
     LargeAhead,
+    /// The user is waiting for it, and it takes much memory.
+    LargeNow,
 }
 
 impl State {
     /// The first job that can be done now.
     fn first_allowed(&self, ahead_limit: usize) -> Option<(Order, Place)> {
+        let has_room = self.large_now + usize::from(self.large_ahead) < LARGE_LIMIT;
         for (&order, waiting) in &self.waiting {
             let is_large = waiting.large || matches!(waiting.job.task, Task::Image(Size::Full, _));
             match order.0 {
-                Rank::Focused | Rank::Visible | Rank::Asked => return Some((order, Place::Now)),
+                Rank::Focused | Rank::Visible | Rank::Asked if !is_large => {
+                    return Some((order, Place::Now));
+                }
+                Rank::Focused | Rank::Visible | Rank::Asked if has_room => {
+                    return Some((order, Place::LargeNow));
+                }
+                Rank::Focused | Rank::Visible | Rank::Asked => {}
                 Rank::Near | Rank::Background if self.ahead >= ahead_limit => {}
                 Rank::Near | Rank::Background if !is_large => return Some((order, Place::Ahead)),
-                Rank::Near | Rank::Background if !self.large_ahead => {
+                Rank::Near | Rank::Background if has_room && !self.large_ahead => {
                     return Some((order, Place::LargeAhead));
                 }
                 Rank::Near | Rank::Background => {}
@@ -85,9 +102,16 @@ impl State {
         None
     }
 
+    fn enter(&mut self, place: Place) {
+        self.ahead += usize::from(matches!(place, Place::Ahead | Place::LargeAhead));
+        self.large_ahead |= place == Place::LargeAhead;
+        self.large_now += usize::from(place == Place::LargeNow);
+    }
+
     fn leave(&mut self, place: Place) {
-        self.ahead -= usize::from(place != Place::Now);
+        self.ahead -= usize::from(matches!(place, Place::Ahead | Place::LargeAhead));
         self.large_ahead &= place != Place::LargeAhead;
+        self.large_now -= usize::from(place == Place::LargeNow);
     }
 
     fn insert(&mut self, new: Waiting) {
@@ -196,7 +220,8 @@ impl Queue {
     ///
     /// Work ahead of the user leaves one worker free, if there are several, and
     /// only one worker at a time does such work on a photo that takes much
-    /// memory. Those can wait for each other in the decoder.
+    /// memory. Of those that take much, no more are given than the decoder does
+    /// at once.
     pub fn next(&self) -> Option<(Job, Place)> {
         let mut state = self.lock();
         loop {
@@ -209,8 +234,7 @@ impl Queue {
                 let key = (job.photo, job.task);
                 state.orders.remove(&key);
                 state.started.insert((key, job.revision), wanted);
-                state.ahead += usize::from(place != Place::Now);
-                state.large_ahead |= place == Place::LargeAhead;
+                state.enter(place);
                 return Some((job, place));
             }
             state = self
@@ -226,22 +250,34 @@ impl Queue {
         // The worker itself looks for more, and there is room for only one.
     }
 
-    /// Returns a job, given as `Place::Ahead`, that turned out to take much
-    /// memory. It is given again when there is room for that.
-    pub fn put_back(&self, job: Job) {
+    /// Returns a job, given as `Place::Now` or `Place::Ahead`, that turned out to
+    /// take much memory. It is given again when there is room for that, unless
+    /// the user has gone on to other photos.
+    pub fn put_back(&self, job: Job, place: Place) {
         let mut state = self.lock();
-        state.leave(Place::Ahead);
+        state.leave(place);
         let key = (job.photo, job.task);
+        // As in `prioritize`, what the user has left is no longer wanted.
+        let is_left = !state.ranks.is_empty() && !state.ranks.contains_key(&job.photo);
         // If neither is true, it is out of date.
         if let Some(wanted) = state.started.remove(&(key, job.revision))
             && !state.orders.contains_key(&key)
+            && (!is_left || job.fill)
         {
+            let wanted = wanted && !is_left;
             state.insert(Waiting {
                 job,
                 wanted,
                 large: true,
             });
         }
+    }
+
+    /// Whether a job is waiting or being done, for any revision.
+    pub fn contains(&self, photo: PhotoId, task: Task) -> bool {
+        let state = self.lock();
+        let key = (photo, task);
+        state.orders.contains_key(&key) || state.started.keys().any(|(other, _)| *other == key)
     }
 
     /// Whether somebody waits for the result of a job that is being done.
@@ -283,6 +319,7 @@ impl Queue {
             arrivals: state.arrivals,
             ahead: state.ahead,
             large_ahead: state.large_ahead,
+            large_now: state.large_now,
             ..State::default()
         };
     }
@@ -475,7 +512,7 @@ mod tests {
         for _ in 1..4 {
             let (large, place) = queue.next().unwrap();
             assert_eq!(place, Place::Ahead);
-            queue.put_back(large);
+            queue.put_back(large, Place::Ahead);
         }
         assert_eq!(queue.next().unwrap().0.photo, PhotoId(4), "the small one");
         let (first, place) = queue.next().unwrap();
@@ -483,10 +520,58 @@ mod tests {
         assert_eq!(queue.lock().first_allowed(queue.ahead_limit), None);
         queue.prioritize(Some(PhotoId(3)), &[], &[]);
         let (focused, place) = queue.next().unwrap();
-        assert_eq!((focused.photo, place), (PhotoId(3), Place::Now));
+        assert_eq!((focused.photo, place), (PhotoId(3), Place::LargeNow));
         queue.done(Place::LargeAhead);
         let (second, place) = queue.next().unwrap();
         assert_eq!((second.photo, place), (PhotoId(2), Place::LargeAhead));
+    }
+
+    #[test]
+    fn passing_large_photos_leaves_workers_for_the_last_one() {
+        const FULL: Task = Task::Image(Size::Full, Look::Original);
+        let workers = 8;
+        let queue = Queue::new(workers);
+        let mut busy = Vec::new();
+        for photo in 1..9 {
+            queue.prioritize(Some(PhotoId(photo)), &[], &ids(&[photo + 1]));
+            queue.put(job(photo, FULL), true);
+            if queue.lock().first_allowed(queue.ahead_limit).is_some() {
+                busy.push(queue.next().unwrap());
+            }
+        }
+        // As many as the decoder does at once. More would only wait there.
+        assert_eq!(busy.len(), 2);
+        queue.put(job(8, LARGE), true);
+        assert_eq!(start(&queue).task, LARGE);
+        let (_, place) = busy.remove(0);
+        queue.done(place);
+        let (next, _) = queue.next().unwrap();
+        assert_eq!((next.photo, next.task), (PhotoId(8), FULL));
+        assert_eq!(order(&queue), [], "the others are not wanted any more");
+    }
+
+    #[test]
+    fn a_photo_found_to_be_large_waits_its_turn_and_is_dropped_when_left() {
+        let queue = Queue::new(8);
+        for photo in 1..4 {
+            queue.prioritize(Some(PhotoId(photo)), &[], &[]);
+            queue.put(job(photo, LARGE), true);
+            let (large, place) = queue.next().unwrap();
+            queue.put_back(large, place);
+        }
+        let (last, place) = queue.next().unwrap();
+        assert_eq!((last.photo, place), (PhotoId(3), Place::LargeNow));
+        // Left while a worker found out.
+        queue.put(job(3, GRID), true);
+        let (grid, place) = queue.next().unwrap();
+        queue.prioritize(Some(PhotoId(4)), &[], &[]);
+        queue.put(job(4, LARGE), true);
+        let (other, other_place) = queue.next().unwrap();
+        queue.prioritize(Some(PhotoId(5)), &[], &[]);
+        queue.put_back(other, other_place);
+        queue.put_back(grid, place);
+        // Every photo gets a thumbnail in the end.
+        assert_eq!(order(&queue), [(3, GRID)]);
     }
 
     #[test]
@@ -495,7 +580,7 @@ mod tests {
         queue.put(job(1, GRID), false);
         let (large, _) = queue.next().unwrap();
         queue.put(job(1, GRID), true);
-        queue.put_back(large);
+        queue.put_back(large, Place::Ahead);
         let (large, place) = queue.next().unwrap();
         assert!(queue.is_wanted(&large));
         queue.done(place);
@@ -509,14 +594,14 @@ mod tests {
             },
             false,
         );
-        queue.put_back(old);
+        queue.put_back(old, Place::Ahead);
         assert_eq!(start(&queue).revision, 2);
         assert_eq!(order(&queue), []);
 
         queue.put(job(3, GRID), false);
         let (old, _) = queue.next().unwrap();
         queue.clear();
-        queue.put_back(old);
+        queue.put_back(old, Place::Ahead);
         assert_eq!(order(&queue), []);
         assert_eq!(queue.lock().ahead, 0);
     }

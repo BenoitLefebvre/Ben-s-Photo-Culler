@@ -27,8 +27,15 @@ pub struct Photo {
     pub kind: FileKind,
     /// Size of `primary` in bytes.
     pub size: u64,
+    /// Size of all files in `paired` together.
+    pub paired_size: u64,
     /// Modification time of `primary`.
     pub modified: SystemTime,
+    /// When `primary` was created, if the drive keeps that.
+    pub created: Option<SystemTime>,
+    /// The local calendar day of `modified`, in days since the start of 1970. Set
+    /// by the app, as this crate knows no time zones.
+    pub modified_day: i64,
     pub sidecar: SidecarPath,
     pub xmp: XmpData,
     /// Capture time in seconds, once the metadata has been read.

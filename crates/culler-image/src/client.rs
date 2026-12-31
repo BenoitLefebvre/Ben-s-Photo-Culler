@@ -17,6 +17,8 @@ const MAX_LARGE: usize = 2;
 const TIME_LIMIT: Duration = Duration::from_secs(60);
 /// How long a new helper may take to answer at all.
 const START_LIMIT: Duration = Duration::from_secs(5);
+/// Names the folder that libheif loads plug-ins from.
+const PLUG_INS: &str = "LIBHEIF_PLUGIN_PATH";
 
 /// Decodes photos in helper processes, which are started when first needed and
 /// replaced when they crash or take too long.
@@ -296,7 +298,17 @@ impl Helper {
         // inherit them, and would then hide the end of that stream.
         static STARTING: Mutex<()> = Mutex::new(());
         let starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        // macOS sets what the bundle's Info.plist says only if it starts the
+        // app itself.
+        if program
+            .parent()
+            .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
+            && std::env::var_os(PLUG_INS).is_none()
+        {
+            command.env(PLUG_INS, "/var/empty");
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;

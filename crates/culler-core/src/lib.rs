@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod exposure;
+mod filter;
 mod kind;
 mod photo;
 mod progress;
@@ -13,6 +15,10 @@ mod stack;
 mod undo;
 mod view;
 
+pub use exposure::{Aperture, Focal, Shutter};
+pub use filter::{
+    ColorMode, Facts, Filter, Name, Options, ReadFacts, Section, Sidecar, Tally, Value,
+};
 pub use kind::{FileKind, kind_of};
 pub use photo::{Photo, PhotoId, SidecarPath};
 pub use progress::{NextUnreviewed, Progress, is_reviewed, next_unreviewed, progress};
@@ -26,4 +32,4 @@ pub use search::{NameIndex, NameMatches, copied_names};
 pub use selection::{Selection, step};
 pub use stack::{CameraKey, Shot, Stack, StackId, Stacks};
 pub use undo::{Edit, Item, Step, UndoStack, Values};
-pub use view::{Filter, RatingFilter, RejectFilter, Sort, SortKey, visible};
+pub use view::{Sort, SortKey, visible};

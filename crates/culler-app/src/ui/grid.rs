@@ -124,6 +124,8 @@ impl Cells<'_> {
 pub struct GridState {
     layout: Option<Layout>,
     offset: f32,
+    /// Of the part of the grid on screen.
+    height: f32,
     image_pixels: f32,
     /// The cells on screen, and how far from the top each is.
     on_screen: Vec<(Cell, f32)>,
@@ -141,6 +143,22 @@ impl GridState {
     /// The long side of a thumbnail in physical pixels.
     pub fn image_pixels(&self) -> f32 {
         self.image_pixels
+    }
+
+    /// Whether a photo is on screen with its marks, which are at its lower end.
+    pub fn shows(&self, id: PhotoId) -> bool {
+        let cell = self.layout.map_or(0.0, |layout| layout.cell.y);
+        self.on_screen.iter().any(|(other, y)| {
+            *other == Cell::Photo(id) && *y + cell > MARK_ROW && *y + cell <= self.height
+        })
+    }
+
+    /// Whether any part of `cell` is on screen.
+    pub fn shows_part(&self, cell: &Cell) -> bool {
+        let height = self.layout.map_or(0.0, |layout| layout.cell.y);
+        self.on_screen
+            .iter()
+            .any(|(other, y)| other == cell && *y + height > 0.0 && *y < self.height)
     }
 
     /// To be called when the visible list has changed.
@@ -220,6 +238,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     let bar = ui.spacing().scroll.allocated_width();
     let layout = Layout::new(ui.available_width() - bar, app.settings.thumbnail_size);
     let height = ui.available_height();
+    app.grid.height = height;
     let image = layout.cell.x - 2.0 * PADDING;
     app.grid.image_pixels = image * ui.pixels_per_point();
     let (folders, photos) = (app.tiles.clone(), app.selection.visible().to_vec());
@@ -269,7 +288,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     });
     app.grid.offset = output.state.clamped_offset().y;
 
-    match action {
+    match action.filter(|_| !app.is_dismissing) {
         Some(Action::Select(id, modifiers)) => app.click(id, modifiers),
         Some(Action::Open(id)) => app.double_click(Cell::Photo(id)),
         Some(Action::Focus(folder, modifiers)) => app.click_folder(folder, modifiers),
@@ -366,7 +385,9 @@ fn show_cell(
 
     if let Some(rating) = clicked {
         *action = Some(Action::Rate(id, rating));
-    } else if response.double_clicked() {
+    } else if response.double_clicked()
+        || (response.triple_clicked() && app.was_clicked_before(&Cell::Photo(id)))
+    {
         *action = Some(Action::Open(id));
     } else if response.clicked() {
         *action = Some(Action::Select(id, ui.input(|input| input.modifiers)));
@@ -552,7 +573,7 @@ fn show_marks(
 
 /// What a click on the mark for `mark` does, if it gives `rating` to one photo
 /// or to `many`.
-fn mark_text(mark: Rating, rating: Rating, many: Option<&str>) -> String {
+pub fn mark_text(mark: Rating, rating: Rating, many: Option<&str>) -> String {
     let photos = |word: &str| many.map_or(String::new(), |many| format!("{word}{many}"));
     match (mark, rating) {
         (Rating::Rejected, Rating::Rejected) => format!("Reject{} (X)", photos(" ")),

@@ -45,9 +45,11 @@
 //! others wait for the metadata too, unless the sidecar has edits.
 
 mod apply;
+mod framing;
 mod marks;
 mod memory;
 mod ratings;
+mod shown;
 mod track;
 
 use std::collections::{HashMap, HashSet};
@@ -394,6 +396,11 @@ impl Library {
     /// the next one or `dismiss_notice`.
     pub fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
+    }
+
+    /// Tells the user something in the same place.
+    pub(crate) fn notify(&mut self, text: String) {
+        self.notice = Some(text);
     }
 
     pub fn dismiss_notice(&mut self) {

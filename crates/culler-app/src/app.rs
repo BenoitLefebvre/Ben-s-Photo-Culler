@@ -4,16 +4,18 @@
 //! draws. Nothing here reads a file or waits. A new frame is asked for by
 //! `Library` and `Tree` when they have news, and by egui for input.
 
+mod filter;
 mod folders;
+mod loupe;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use culler_core::{FileKind, Filter, Photo, PhotoId, Selection, Sort, visible};
-use culler_xmp::{Change, Label, Rating};
+use culler_core::{Filter, Options, Photo, PhotoId, Section, Selection, Sort, visible};
+use culler_xmp::{Change, Rating};
 use eframe::egui::{self, ViewportCommand};
 
 use crate::command::{self, Command};
@@ -24,11 +26,14 @@ use crate::quit::Quit;
 use crate::settings::{Settings, SettingsFile};
 use crate::textures::Textures;
 use crate::theme;
-use crate::tree::{ListVolumes, Root, Tree};
+use crate::tree::{ChooseFolder, ListVolumes, Root, Tree};
 use crate::ui;
+use crate::ui::filter_bar::{BarState, Choices};
 use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
+use loupe::LoupeState;
+pub(crate) use loupe::{Around, Message, Said};
 
 /// How often the grid is sorted again while metadata arrives.
 const SORT_INTERVAL: Duration = Duration::from_millis(300);
@@ -45,6 +50,7 @@ pub struct Config {
     pub places: Vec<Root>,
     pub volumes: ListVolumes,
     pub icons: IconSource,
+    pub choose_folder: ChooseFolder,
     /// What is wrong with the app as installed.
     pub problem: Option<String>,
     pub unsaved: Unsaved,
@@ -85,6 +91,10 @@ impl Config {
             settings_file,
             places,
             volumes: Arc::new(platform::volumes),
+            choose_folder: Arc::new(|start, chosen| {
+                let message = "Choose the folder that takes the place of this favorite.";
+                platform::choose_folder(&start, message, chosen);
+            }),
             icons: system(),
         }
     }
@@ -119,10 +129,17 @@ pub(crate) enum Cell {
 /// What the toolbar and the status bar say about the folder.
 #[derive(Default)]
 pub(crate) struct Summary {
+    /// How often the photos have been counted.
+    pub number: usize,
     pub rated: usize,
-    /// Labels in use that the app has no color for.
-    pub other_labels: BTreeSet<String>,
-    pub kinds: BTreeSet<FileKind>,
+    /// What the filter bar lists.
+    pub options: BTreeMap<Section, Options>,
+}
+
+impl Summary {
+    fn count_rated(&mut self, photo: &Photo) {
+        self.rated += usize::from(matches!(photo.xmp.rating, Some(Rating::Stars(1..))));
+    }
 }
 
 pub struct CullerApp {
@@ -137,7 +154,12 @@ pub struct CullerApp {
     pub quit: Quit,
     pub(crate) grid: GridState,
     pub(crate) panel: PanelState,
+    pub(crate) filter_bar: BarState,
+    pub(crate) filter_choices: Choices,
+    pub(crate) loupe: LoupeState,
+    pub(crate) message: Message,
     pub(crate) icons: Icons,
+    pub(crate) choose_folder: ChooseFolder,
     /// The folders in the open one that the grid shows, before the photos.
     pub(crate) tiles: Arc<[PathBuf]>,
     /// The focused one of them. A folder is never selected: while one has the
@@ -149,8 +171,6 @@ pub struct CullerApp {
     pub(crate) tree: Tree,
     pub(crate) summary: Summary,
     pub(crate) problem: Option<String>,
-    /// Whether the stars of the filter mean exactly that many.
-    pub(crate) is_exact: bool,
     settings_file: SettingsFile,
     pub(crate) unsaved: Unsaved,
     /// Something is not saved yet, for those who may end the app.
@@ -161,6 +181,9 @@ pub struct CullerApp {
     /// where it is, and nothing takes the place of a photo that a key is meant
     /// for.
     held: HashMap<PhotoId, Photo>,
+    /// The photos that passed the filter when last counted, and that filter.
+    passing: HashSet<PhotoId>,
+    counted_for: Filter,
     /// The photo that was clicked last, even if that took it out of the
     /// selection. It is held until the focus moves.
     clicked: Option<PhotoId>,
@@ -169,6 +192,10 @@ pub struct CullerApp {
     /// The same for the click before the one in this frame: the first half, if
     /// this is a double click.
     first_click: Option<Cell>,
+    /// The button went down beside an open menu, so the click closes that menu and
+    /// does nothing to photos or folders. Whatever a click outside of menus does to
+    /// them must check this first: `response.clicked() && !app.is_dismissing`.
+    pub(crate) is_dismissing: bool,
     /// The pointer was used, and another click may follow. Until then nothing
     /// that a click causes may move the cells: see `settle`.
     is_settling: bool,
@@ -208,7 +235,12 @@ impl CullerApp {
             quit: Quit::No,
             grid: GridState::default(),
             panel: PanelState::default(),
+            filter_bar: BarState::default(),
+            filter_choices: Choices::default(),
+            loupe: LoupeState::default(),
+            message: Message::default(),
             icons,
+            choose_folder: config.choose_folder,
             tiles: Arc::default(),
             tile: None,
             arriving: None,
@@ -216,14 +248,16 @@ impl CullerApp {
             tree,
             summary: Summary::default(),
             problem: config.problem,
-            is_exact: false,
             settings_file: config.settings_file,
             unsaved: config.unsaved,
             is_unsaved: Arc::default(),
             held: HashMap::new(),
+            passing: HashSet::new(),
+            counted_for: Filter::default(),
             clicked: None,
             last_click: None,
             first_click: None,
+            is_dismissing: false,
             is_settling: false,
             is_release_due: false,
             is_reveal_due: false,
@@ -244,12 +278,14 @@ impl CullerApp {
     /// Shows the photos of another folder, or of the same one from the start.
     pub fn open(&mut self, folder: PathBuf) {
         self.leave(&folder);
+        self.leave_filter(&folder);
         self.library
             .open(folder.clone(), self.settings.include_subfolders);
         self.tiles = Arc::clone(self.library.folders());
         self.settings.last_folder = Some(folder);
         self.selection = Selection::default();
         self.mode = Mode::Grid;
+        self.message = Message::default();
         self.grid = GridState::default();
         self.grid.start_over(false);
         self.textures.clear();
@@ -267,10 +303,16 @@ impl CullerApp {
     pub fn run(&mut self, command: Command) {
         match command {
             Command::Move { dx, dy, extend } => self.move_focus(dx, dy, extend),
-            Command::Rate(stars) => self.rate_by_key(Rating::Stars(stars)),
+            Command::Rate(stars) => {
+                let focused = self.selection.focused();
+                self.rate_by_key(Rating::Stars(stars));
+                self.show_marks_of(focused);
+            }
             Command::ToggleReject => {
+                let focused = self.selection.focused();
                 let rating = self.or_clear(&self.targets(), Rating::Rejected);
                 self.rate_by_key(rating);
+                self.show_marks_of(focused);
             }
             Command::ToggleLabel(label) => {
                 let targets = self.targets();
@@ -283,16 +325,11 @@ impl CullerApp {
                 self.library.mark(&targets, change);
                 self.refresh();
                 self.grid.reveal_focus();
+                self.show_marks_of(self.selection.focused());
             }
-            Command::ToggleLoupe if self.mode == Mode::Grid => {
-                if self.selection.focused().is_some() {
-                    self.mode = Mode::Loupe;
-                }
-            }
-            Command::ToggleLoupe | Command::Back => {
-                self.mode = Mode::Grid;
-                self.grid.reveal_focus();
-            }
+            Command::ToggleLoupe if self.mode == Mode::Grid => self.open_loupe(),
+            Command::ToggleLoupe | Command::Back => self.step_back(),
+            Command::ToggleFullScreen => self.toggle_full_screen(),
             Command::OpenFolder => {
                 if let Some(folder) = self.tile.clone() {
                     self.go_to(folder);
@@ -311,21 +348,30 @@ impl CullerApp {
                     self.change_selection(Selection::select_all);
                 }
             }
-            // Zooming comes with the complete loupe.
-            Command::ToggleZoom => {}
+            Command::ToggleZoom => self.loupe.toggle = Some(Around::Pointer),
             Command::ToggleLook => {
                 self.look = match self.look {
                     Look::Edited => Look::Original,
                     Look::Original => Look::Edited,
                 };
+                // Elsewhere, a line above the photos says so.
+                if self.is_full_screen() {
+                    let text = match self.look {
+                        Look::Edited => "Edited look",
+                        Look::Original => "Original look, without edits",
+                    };
+                    self.say(Said::Text(text.into()));
+                }
             }
             Command::Undo => {
-                self.library.undo();
+                let changed = self.library.undo();
                 self.refresh();
+                self.tell_what_changed("Undone", &changed);
             }
             Command::Redo => {
-                self.library.redo();
+                let changed = self.library.redo();
                 self.refresh();
+                self.tell_what_changed("Redone", &changed);
             }
         }
     }
@@ -363,6 +409,24 @@ impl CullerApp {
     /// anything reacts to a click: one on a button or in a menu counts too, so
     /// that it is not taken for one on the photo clicked before.
     fn notice_click(&mut self, ctx: &egui::Context) {
+        let press = |event: &egui::Event| match event {
+            egui::Event::PointerButton {
+                pos, pressed: true, ..
+            } => Some(*pos),
+            _ => None,
+        };
+        let (pressed, is_over) = ctx.input(|input| {
+            let pointer = &input.pointer;
+            let is_over = !pointer.any_down() && !pointer.any_released();
+            (input.events.iter().find_map(press), is_over)
+        });
+        self.is_dismissing &= !is_over;
+        // Now, because a menu that is drawn before the photos has closed by then.
+        if let Some(at) = pressed {
+            let layer = ctx.layer_id_at(at);
+            let is_beside = layer.is_none_or(|layer| layer.order < egui::Order::Foreground);
+            self.is_dismissing = is_beside && egui::Popup::is_any_open(ctx);
+        }
         let (is_click, count) = ctx.input(|input| {
             let is_release = |event: &&egui::Event| {
                 matches!(event, egui::Event::PointerButton { pressed: false, .. })
@@ -394,7 +458,15 @@ impl CullerApp {
         // Else it has been deleted since.
         if self.selection.focused() == Some(id) {
             self.run(Command::ToggleLoupe);
+            self.loupe.is_opened_by_click = true;
         }
+    }
+
+    /// Whether the click before the one in this frame was on `cell`, and not on
+    /// one of its marks. A quick click on a star before a double click makes
+    /// egui count three clicks.
+    pub(crate) fn was_clicked_before(&self, cell: &Cell) -> bool {
+        self.first_click.as_ref() == Some(cell)
     }
 
     /// Changes the selection. If that moves the focus, the photos that were held
@@ -423,7 +495,7 @@ impl CullerApp {
         self.held
             .retain(|&id, _| selection.contains(id) || clicked == Some(id));
         if self.held.len() != count {
-            self.refresh();
+            self.arrange();
         }
     }
 
@@ -484,7 +556,7 @@ impl CullerApp {
     }
 
     /// The photos that a key changes: the selected ones, or the one in the loupe.
-    fn targets(&self) -> Vec<PhotoId> {
+    pub(crate) fn targets(&self) -> Vec<PhotoId> {
         match self.mode {
             Mode::Grid => self.selection.ids(),
             Mode::Loupe => self.selection.focused().into_iter().collect(),
@@ -530,6 +602,8 @@ impl CullerApp {
             self.click(id, egui::Modifiers::NONE);
         }
         self.is_reveal_due |= self.rate(&targets, rating);
+        // A star is no first half of a double click.
+        self.last_click = None;
     }
 
     /// Returns whether that moved the focus to the next photo.
@@ -573,18 +647,17 @@ impl CullerApp {
         self.settings_file.problem()
     }
 
-    /// Shows the photos that pass the filter now, in the order of now.
+    /// Counts the photos, and shows those that pass the filter now, in the order
+    /// of now. For when photos, their ratings or the filter have changed: with
+    /// thousands of photos, this takes a while.
     fn refresh(&mut self) {
+        let (mut summary, passing) = self.sift();
+        summary.number = self.summary.number + 1;
+        self.summary = summary;
+        self.passing = passing.into_iter().collect();
+        self.counted_for = self.filter.clone();
         let photos = self.library.photos();
         self.index = photos.iter().map(|photo| photo.id).zip(0..).collect();
-        self.summary = Summary::default();
-        for photo in photos {
-            self.summary.kinds.insert(photo.kind);
-            self.summary.rated += usize::from(matches!(photo.xmp.rating, Some(Rating::Stars(1..))));
-            if let Some(Label::Other(name)) = &photo.xmp.label {
-                self.summary.other_labels.insert(name.clone());
-            }
-        }
         self.held.retain(|id, held| {
             let photo = self.index.get(id).map(|&index| &photos[index]);
             // One that was not known yet is no place to keep.
@@ -596,7 +669,15 @@ impl CullerApp {
             }
             photo.is_some()
         });
-        let shown = visible(photos, &self.filter, self.sort, &self.held);
+        self.arrange();
+        self.is_stale = false;
+        self.sorted_at = Instant::now();
+    }
+
+    /// Shows the photos that passed when last counted, and those that are held.
+    fn arrange(&mut self) {
+        let passes = |photo: &Photo| self.passing.contains(&photo.id);
+        let shown = visible(self.library.photos(), passes, self.sort, &self.held);
         if shown != self.selection.visible() {
             self.selection.set_visible(shown);
             self.grid.list_changed();
@@ -605,15 +686,16 @@ impl CullerApp {
         if self.selection.focused().is_none() {
             self.mode = Mode::Grid;
         }
-        self.is_stale = false;
-        self.sorted_at = Instant::now();
     }
 
     /// To be called when the user has changed the filter or the order.
     pub(crate) fn view_changed(&mut self) {
         self.held.clear();
         self.settings.sort = self.sort;
-        self.refresh();
+        match self.filter == self.counted_for {
+            true => self.arrange(),
+            false => self.refresh(),
+        }
         self.grid.start_over(self.focused_cell().is_some());
     }
 
@@ -624,7 +706,8 @@ impl CullerApp {
         self.is_stale |= self.library.poll();
         // Its drive may have been away for so short a time that nobody noticed.
         let has_fault = self.library.folder_fault().is_some();
-        if std::mem::replace(&mut self.had_fault, has_fault) && !has_fault {
+        // And the panel is to say the same as the middle of the window.
+        if std::mem::replace(&mut self.had_fault, has_fault) != has_fault {
             self.tree.refresh();
         }
         if self.has_other_tiles() && !self.is_settling {
@@ -706,6 +789,7 @@ impl eframe::App for CullerApp {
                 self.run(command);
             }
         }
+        self.update_loupe(ui.ctx());
         self.note_drag(ui.ctx(), frame);
         self.icons.begin_frame(ui.ctx());
         self.textures.begin_frame(self.grid.image_pixels());
@@ -738,14 +822,14 @@ impl eframe::App for CullerApp {
 pub const TITLE: &str = "Ben's Photo Culler";
 
 fn window_options() -> eframe::NativeOptions {
-    let icon = include_bytes!("../assets/icon.png");
-    let icon = eframe::icon_data::from_png_bytes(icon).expect("the icon is a PNG");
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([900.0, 600.0])
-            .with_icon(icon),
+            // Empty, so that the Dock keeps the icon of the bundle. Without this,
+            // eframe would show its own.
+            .with_icon(egui::IconData::default()),
         ..Default::default()
     }
 }
@@ -772,5 +856,11 @@ mod tests {
     fn the_window_has_the_name_of_the_app() {
         let title = window_options().viewport.title;
         assert_eq!(title.as_deref(), Some("Ben's Photo Culler"));
+    }
+
+    #[test]
+    fn the_icon_of_the_bundle_stays_in_the_dock() {
+        let icon = window_options().viewport.icon;
+        assert_eq!(icon.as_deref(), Some(&egui::IconData::default()));
     }
 }

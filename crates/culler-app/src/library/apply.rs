@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use culler_core::{FileKind, Photo, PhotoId};
+use culler_core::{FileKind, Photo, PhotoId, Sidecar};
 use culler_image::Metadata;
 use culler_xmp::{XmpData, merge};
 
@@ -17,9 +17,12 @@ pub(super) struct State {
     source: Arc<Source>,
     file_revision: u64,
     pub image_revision: u64,
-    recipe: Arc<Recipe>,
+    pub recipe: Arc<Recipe>,
     /// The sidecar has been loaded, or could not be.
     pub is_answered: bool,
+    /// Not the same as `is_answered`: the photo may have changed to another
+    /// sidecar since.
+    pub sidecar: Sidecar,
     /// Of the current or, until it is read again, the previous file.
     pub metadata: Option<Arc<Metadata>>,
     /// Whether the metadata of the current file has been read, or why not.
@@ -298,6 +301,7 @@ impl Library {
                 image_revision: revision,
                 recipe: Arc::default(),
                 is_answered: false,
+                sidecar: Sidecar::Awaited,
                 metadata: None,
                 read: None,
                 failed: HashMap::new(),
@@ -348,6 +352,9 @@ impl Library {
         state.scan_warning = found.sidecar_problem;
         let photo = &mut self.photos[index];
         photo.paired = found.paired;
+        photo.paired_size = found.paired_size;
+        photo.created = found.created;
+        photo.modified_day = found.modified_day;
         if source != state.source || found.problem.is_some() {
             photo.size = found.size;
             photo.modified = found.modified;
@@ -393,6 +400,11 @@ impl Library {
         photo.sidecar.exists = track.exists;
         photo.sidecar.path.clone_from(&track.path);
         state.is_answered = track.is_answered;
+        state.sidecar = match (&track.confirmed, track.is_unreadable) {
+            (Some(_), _) => Sidecar::Known,
+            (None, true) => Sidecar::Unreadable,
+            (None, false) => Sidecar::Awaited,
+        };
         let warning = track.problem.as_ref().or(state.scan_warning.as_ref());
         photo.sidecar_problem = warning.cloned();
 
