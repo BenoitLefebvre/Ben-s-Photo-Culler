@@ -62,10 +62,12 @@ impl CullerApp {
         unread.max().unwrap_or(0)
     }
 
-    /// Whether the photos that `undecided` counts have to be measured, and not
-    /// only read.
-    pub(crate) fn awaits_measuring(&self) -> bool {
-        !self.filter.checked(Section::Sharpness).is_empty() && self.undecided() > 0
+    /// How many of those have to be measured, and not only read.
+    pub(crate) fn left_to_measure(&self) -> usize {
+        const SHARPNESS: Section = Section::Sharpness;
+        let options = self.summary.options.get(&SHARPNESS);
+        let is_checked = !self.filter.checked(SHARPNESS).is_empty();
+        options.filter(|_| is_checked).map_or(0, |it| it.unread)
     }
 
     /// Has the sharpness measured only while it is of use: it takes minutes in a
@@ -198,5 +200,41 @@ fn color_mode(mode: culler_image::ColorMode) -> ColorMode {
         Stored::Lab => ColorMode::Lab,
         Stored::Indexed => ColorMode::Indexed,
         Stored::Other => ColorMode::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use culler_core::{Filter, Options, Value};
+    use eframe::egui;
+
+    use super::*;
+    use crate::app::tests::config_in;
+
+    #[test]
+    fn only_photos_without_an_answer_are_left_to_measure() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = CullerApp::new(&egui::Context::default(), config_in(folder.path()));
+        let mut filter = Filter::default();
+        filter.toggle(Section::Edits, Value::NotEdited);
+        filter.toggle(Section::Sharpness, Value::Sharpness(Sharpness::Sharp));
+        for (edits, sharpness, expected) in [
+            (0, 0, (0, 0)),
+            (5, 3, (5, 3)),
+            // All are measured, and only their edits are still to be read.
+            (5, 0, (5, 0)),
+        ] {
+            let unread = [(Section::Edits, edits), (Section::Sharpness, sharpness)];
+            app.summary.options = unread
+                .map(|(section, unread)| {
+                    let values = Vec::new();
+                    (section, Options { values, unread })
+                })
+                .into();
+            app.filter = filter.clone();
+            assert_eq!((app.undecided(), app.left_to_measure()), expected);
+            app.filter = Filter::default();
+            assert_eq!((app.undecided(), app.left_to_measure()), (0, 0));
+        }
     }
 }

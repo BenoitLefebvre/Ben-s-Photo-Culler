@@ -8,7 +8,7 @@ use culler_core::{Section, Sharpness as Shown, Value, scan};
 use culler_image::Sharpness::{self, Blurred, NotSure, Sharp};
 use eframe::egui::{Key, accesskit::Role};
 use egui_kittest::kittest::{NodeT, Queryable};
-use support::sharp::{discs, without_focus};
+use support::sharp::{discs, turned, without_focus};
 use support::*;
 use window::Window;
 
@@ -157,6 +157,29 @@ fn of_a_pair_the_raw_file_decides() {
         measured(&mut app),
         expected.map(|(name, sharpness)| (name.to_owned(), sharpness))
     );
+}
+
+#[test]
+fn the_focus_point_of_a_turned_photo_is_found() {
+    let fixture = Fixture::new();
+    let mut expected = Vec::new();
+    for orientation in [1, 3, 6, 8] {
+        for (name, blurs, sharpness) in [("s", (SHARP, BLUR), Sharp), ("b", (BLUR, SHARP), Blurred)]
+        {
+            // Turned or mirrored, this would be another place.
+            let photo = turned(orientation, (0.2, 0.3), blurs.0, blurs.1);
+            let name = format!("{name}{orientation}.jpg");
+            fixture.write(&name, photo);
+            expected.push((name, sharpness));
+        }
+    }
+    let mut app = fixture.open();
+    app.loaded(8);
+    app.library.measure_sharpness(true);
+    let mut found = measured(&mut app);
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(found, expected);
 }
 
 /// Many photos, and how many have an answer.
@@ -382,6 +405,57 @@ fn photos_still_to_measure_are_counted_and_hidden_while_a_check_is_on() {
     window.harness.run();
     assert_eq!(window.shown(), ["c"]);
     assert!(has(&window, "Sharpness: Not sure"));
+}
+
+#[test]
+fn a_photo_that_changes_under_a_check_stays_until_the_user_goes_on() {
+    let fixture = four();
+    let mut window = fixture.loaded_window(4);
+    window.filter_by(&[option(Shown::Sharp)]);
+    window.until("the answers", |app| {
+        answers(&app.library) == 4 && app.selection.visible().len() == 2
+    });
+    assert_eq!(window.shown(), ["a", "d"]);
+    window.press(Key::ArrowRight);
+    assert_eq!(window.selected(), ["a"]);
+    let id = window.id("a");
+    fixture.write("a.jpg", discs(BLUR));
+    // Not measured yet, and then blurred, it is still what the user looks at.
+    let start = Instant::now();
+    while window.app().library.sharpness(id) != Some(Blurred) {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        window.harness.step();
+        assert_eq!(window.selected(), ["a"]);
+        assert_eq!(window.shown(), ["a", "d"]);
+    }
+    std::thread::sleep(Duration::from_millis(350));
+    window.harness.run();
+    assert_eq!(window.shown(), ["a", "d"]);
+    window.press(Key::ArrowRight);
+    assert_eq!(window.selected(), ["d"]);
+    assert_eq!(window.shown(), ["d"]);
+}
+
+#[test]
+fn an_answer_brings_photos_and_leaves_the_focus_where_it_is() {
+    let fixture = four();
+    let mut window = fixture.loaded_window(4);
+    window.press(Key::ArrowRight);
+    window.press(Key::ArrowRight);
+    assert_eq!(window.selected(), ["b"]);
+    // Opening the column has the focused photo measured, without a check.
+    show_column(&mut window);
+    window.until("the answers", |app| answers(&app.library) == 4);
+    window.harness.run();
+    assert_eq!(window.selected(), ["b"]);
+    window.filter_by(&[option(Shown::Blurred)]);
+    assert_eq!(window.shown(), ["b"]);
+    assert_eq!(window.selected(), ["b"]);
+    // Another photo becomes blurred.
+    fixture.write("a.jpg", discs(BLUR));
+    window.until("the other", |app| app.selection.visible().len() == 2);
+    assert_eq!(window.shown(), ["a", "b"]);
+    assert_eq!(window.selected(), ["b"]);
 }
 
 /// Draws the bar into image files, to look at, as `frames` does.

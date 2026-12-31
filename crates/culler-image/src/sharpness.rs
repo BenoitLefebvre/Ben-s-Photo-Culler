@@ -28,18 +28,35 @@ pub enum Sharpness {
 
 /// Runs in the helper process.
 pub(crate) fn of_photo(path: &Path, budget: &Budget) -> Result<Sharpness, Stop> {
-    let points = meta::metadata(path)?.focus;
-    if points.is_empty() {
+    let metadata = meta::metadata(path)?;
+    if metadata.focus.is_empty() {
         return Ok(Sharpness::NotSure);
     }
     let picture = gray(path, budget)?;
-    Ok(picture.map_or(Sharpness::NotSure, |picture| sharpness(&picture, &points)))
+    Ok(picture.map_or(Sharpness::NotSure, |picture| {
+        of_picture(&picture, metadata.dimensions, &metadata.focus)
+    }))
+}
+
+/// `dimensions` are those of the photo. In a picture of another shape, which has
+/// black bars or is a crop, the focus point would be elsewhere.
+fn of_picture(picture: &GrayPicture, dimensions: (u32, u32), points: &[FocusArea]) -> Sharpness {
+    let shape = |(width, height): (u32, u32)| f64::from(width) / f64::from(height);
+    let ratio = shape((picture.width, picture.height)) / shape(dimensions);
+    if (0.98..1.02).contains(&ratio) {
+        sharpness(picture, points)
+    } else {
+        Sharpness::NotSure
+    }
 }
 
 /// All widths are given for a picture as wide as this.
 const REFERENCE: f32 = 4096.0;
 /// Up to this width, a picture is one of the small ones that cameras add.
 const SMALL: u32 = 2048;
+/// The limits were found with pictures up to `SMALL` and from about this width
+/// on. Between them, both have to agree that a photo is blurred.
+const LARGE: u32 = 3000;
 /// In a smaller picture even a sharp photo looks blurred.
 pub(crate) const SMALLEST: u32 = 1600;
 /// The side of a tile in a large picture, in pixels.
@@ -57,22 +74,43 @@ const SHARP_PART: f32 = 0.3;
 /// `points` are the focus areas, in parts of the picture as stored. Without any,
 /// it is not sure.
 pub fn sharpness(picture: &GrayPicture, points: &[FocusArea]) -> Sharpness {
-    let (sharp, blurred) = match picture.width.max(picture.height) {
-        ..=SMALL => (1.9, 2.65),
-        _ => (1.3, 1.9),
+    let long_edge = picture.width.max(picture.height);
+    let sharp = if long_edge <= SMALL { 1.9 } else { 1.3 };
+    let blurred = if long_edge <= LARGE { 2.65 } else { 1.9 };
+    let Some(widths) = edge_width(picture, points) else {
+        return Sharpness::NotSure;
     };
-    match edge_width(picture, points) {
-        Some(width) if width <= sharp => Sharpness::Sharp,
-        Some(width) if width > blurred => Sharpness::Blurred,
-        _ => Sharpness::NotSure,
+    // Without a direction, the trial went by half the width, which let a blurred
+    // photo pass for sharp. Now both have to agree.
+    let (at_most, at_least) = match widths.widest {
+        Some(widest) => [(widths.all + widest) / 2.0; 2].into(),
+        None => (widths.all, widths.all / 2.0),
+    };
+    if at_most <= sharp {
+        Sharpness::Sharp
+    } else if at_least > blurred {
+        Sharpness::Blurred
+    } else {
+        Sharpness::NotSure
     }
+}
+
+/// How wide the edges at the focus point are.
+#[derive(Debug, Clone, Copy)]
+struct Widths {
+    /// Of all directions together.
+    all: f32,
+    /// In the direction where they are widest, which counts as much as all of
+    /// them, since motion blurs only the edges across it. `None` if there are too
+    /// few in each.
+    widest: Option<f32>,
 }
 
 /// How wide the edges at the focus point are, in pixels of a picture that is
 /// 4,096 wide. `None` if there are too few.
-fn edge_width(picture: &GrayPicture, points: &[FocusArea]) -> Option<f32> {
+fn edge_width(picture: &GrayPicture, points: &[FocusArea]) -> Option<Widths> {
     let long_edge = picture.width.max(picture.height);
-    if points.is_empty() || long_edge < SMALLEST {
+    if long_edge < SMALLEST {
         return None;
     }
     let scale = REFERENCE / long_edge as f32;
@@ -92,12 +130,7 @@ fn edge_width(picture: &GrayPicture, points: &[FocusArea]) -> Option<f32> {
             min_edges: 24.0,
         }
     };
-    let middle = |of: fn(&FocusArea) -> f32| {
-        let mut places: Vec<_> = points.iter().map(of).collect();
-        percentile(&mut places, 0.5).clamp(0.0, 1.0)
-    };
-    let (x, y) = (middle(|area| area.x), middle(|area| area.y));
-    let (mut part, focus) = Part::around(picture, (x, y), look.tile);
+    let (mut part, focus) = Part::around(picture, focus_point(picture, points)?, look.tile);
     let mut found = look.edge_width(&part, focus);
     if is_small {
         return found;
@@ -117,6 +150,27 @@ fn edge_width(picture: &GrayPicture, points: &[FocusArea]) -> Option<f32> {
         found = look.edge_width(&part, focus);
     }
     found
+}
+
+/// The area nearest to the middle of all, and not that itself: between two groups
+/// of areas there may be nothing in focus. `None` without any area.
+fn focus_point(picture: &GrayPicture, points: &[FocusArea]) -> Option<(f32, f32)> {
+    if points.is_empty() {
+        return None;
+    }
+    let middle = |of: fn(&FocusArea) -> f32| {
+        let mut places: Vec<_> = points.iter().map(of).collect();
+        percentile(&mut places, 0.5)
+    };
+    let (x, y) = (middle(|area| area.x), middle(|area| area.y));
+    let from_middle = |area: &&FocusArea| {
+        let across = (area.x - x) * picture.width as f32;
+        length((across, (area.y - y) * picture.height as f32))
+    };
+    let nearest = points
+        .iter()
+        .min_by(|a, b| from_middle(a).total_cmp(&from_middle(b)))?;
+    Some((nearest.x.clamp(0.0, 1.0), nearest.y.clamp(0.0, 1.0)))
 }
 
 /// Sorts `values`, of which there must be one, and gives the one at this part of
@@ -255,14 +309,16 @@ struct Look {
     tile: usize,
     /// How many pixels of the reference one pixel is.
     scale: f32,
-    /// In gray levels for each pixel. Below it may be noise.
+    /// In gray levels for each pixel. Below it may be noise. Very strong noise is
+    /// above it and counts as sharp edges, so that a blurred photo at a very high
+    /// ISO can pass for sharp.
     min_gradient: f32,
     /// How many edge pixels a tile needs, and half as many for one direction.
     min_edges: f32,
 }
 
 impl Look {
-    fn edge_width(&self, part: &Part, focus: (f32, f32)) -> Option<f32> {
+    fn edge_width(&self, part: &Part, focus: (f32, f32)) -> Option<Widths> {
         let columns = part.width.div_ceil(self.tile);
         let tiles = self.tiles(part, columns);
         let (mut all, mut directions) = (Vec::new(), [const { Vec::new() }; 4]);
@@ -288,13 +344,13 @@ impl Look {
         if all.len() < MIN_TILES {
             return None;
         }
-        // Motion blurs only the edges across it, so the widest direction counts
-        // as much as all of them.
         let directions = directions.iter_mut();
         let known = directions.filter(|medians| medians.len() >= MIN_TILES);
         let widest = known.map(|medians| percentile(medians, SHARP_PART));
-        let widest = widest.fold(0.0, f32::max);
-        Some((percentile(&mut all, SHARP_PART) + widest) / 2.0)
+        Some(Widths {
+            all: percentile(&mut all, SHARP_PART),
+            widest: widest.max_by(f32::total_cmp),
+        })
     }
 
     /// Finds the edges and how wide each is, from how much less steep it gets

@@ -49,6 +49,18 @@ impl Canvas {
         canvas
     }
 
+    /// A single light disc in the middle, which has few edges in each direction.
+    fn soft_disc((width, height): (usize, usize), sigma: f32) -> Self {
+        let radius = if width > 2048 { 72.0 } else { 30.0 };
+        let mut canvas = Self::plain((width, height), 0.0);
+        for (place, light) in canvas.light.iter_mut().enumerate() {
+            let across = (place % width) as f32 - width as f32 / 2.0;
+            let down = (place / width) as f32 - height as f32 / 2.0;
+            *light = 60.0 + 130.0 * below(radius - across.hypot(down), sigma);
+        }
+        canvas
+    }
+
     fn plain((width, height): (usize, usize), light: f32) -> Self {
         Self {
             width,
@@ -161,7 +173,9 @@ fn edges_have_the_width_that_they_were_given() {
     for size in [SMALL, LARGE] {
         let scale = 4096.0 / size.0 as f32;
         for sigma in [1.0, 1.5, 2.0, 3.0] {
-            let width = edge_width(&Canvas::soft_discs(size, sigma).picture(), &CENTER).unwrap();
+            let picture = Canvas::soft_discs(size, sigma).picture();
+            let found = edge_width(&picture, &CENTER).unwrap();
+            let width = (found.all + found.widest.unwrap()) / 2.0;
             // Measuring over two pixels adds to it.
             let expected = (sigma * sigma + 1.0 / 3.0).sqrt() * scale;
             let ratio = width / expected;
@@ -215,6 +229,77 @@ fn several_areas_count_as_the_one_in_the_middle() {
     let picture = Canvas::soft_discs(SMALL, 4.0).with(&sharp, 0.3, 200.0);
     let areas = [at(0.95, 0.1), at(0.3, 0.5), at(0.28, 0.9)];
     assert_eq!(picture.at(&areas), Sharp);
+}
+
+#[test]
+fn between_two_groups_of_areas_nothing_is_looked_at() {
+    for size in [SMALL, LARGE] {
+        let sharp = Canvas::discs(size);
+        let reach = size.0 as f32 * 0.12;
+        let picture = Canvas::soft_discs(size, 4.0)
+            .with(&sharp, 0.25, reach)
+            .with(&sharp, 0.75, reach);
+        assert_eq!(picture.at(&CENTER), Blurred, "{size:?}: the ground");
+        let mut areas = [0.24, 0.25, 0.26, 0.74, 0.75, 0.76].map(|x| at(x, 0.5));
+        assert_eq!(picture.at(&areas), Sharp, "{size:?}");
+        areas.reverse();
+        assert_eq!(picture.at(&areas), Sharp, "{size:?}");
+        assert_eq!(picture.at(&[areas[0], areas[5]]), Sharp, "{size:?}");
+    }
+}
+
+/// The blur that makes edges as wide as this, in pixels of the reference.
+fn blur_for(width: f32, size: (usize, usize)) -> f32 {
+    let width = width * size.0 as f32 / 4096.0;
+    (width * width - 1.0 / 3.0).max(0.08).sqrt()
+}
+
+#[test]
+fn with_too_few_edges_in_each_direction_it_is_not_sharp_by_half() {
+    for (size, sharp, blurred) in [(SMALL, 1.9, 2.65), (LARGE, 1.3, 1.9)] {
+        for (width, expected) in [
+            (sharp * 0.85, Sharp),
+            // Half of these is within the limit for sharp ones.
+            (sharp * 1.15, NotSure),
+            (sharp * 1.85, NotSure),
+            // That was never called blurred, so it still is not.
+            (blurred * 1.85, NotSure),
+            (blurred * 2.2, Blurred),
+        ] {
+            let picture = Canvas::soft_disc(size, blur_for(width, size)).picture();
+            let found = edge_width(&picture, &CENTER).unwrap();
+            assert_eq!(found.widest, None, "{size:?} {width}");
+            let ratio = found.all / width;
+            assert!((0.9..1.1).contains(&ratio), "{size:?} {width}: {ratio}");
+            assert_eq!(sharpness(&picture, &CENTER), expected, "{size:?} {width}");
+        }
+    }
+}
+
+#[test]
+fn a_picture_a_little_larger_than_the_small_ones_is_not_called_blurred_sooner() {
+    let at = |long_edge, width| {
+        let size = (long_edge, 600);
+        Canvas::soft_discs(size, blur_for(width, size)).at(&CENTER)
+    };
+    assert_eq!(at(2400, 2.2), NotSure);
+    assert_eq!(at(3000, 2.2), NotSure);
+    assert_eq!(at(3001, 2.2), Blurred);
+    assert_eq!(at(2400, 3.0), Blurred);
+    assert_eq!(at(2400, 1.0), Sharp);
+}
+
+#[test]
+fn a_picture_of_another_shape_than_the_photo_is_not_sure() {
+    let picture = Canvas::discs((1620, 1080)).picture();
+    let judged = |dimensions| of_picture(&picture, dimensions, &CENTER);
+    assert_eq!(judged((8192, 5464)), Sharp);
+    assert_eq!(judged((1620, 1080)), Sharp);
+    // Black bars or a crop: the focus point is elsewhere in it.
+    assert_eq!(judged((8192, 6144)), NotSure);
+    assert_eq!(judged((8192, 4608)), NotSure);
+    assert_eq!(judged((5464, 8192)), NotSure);
+    assert_eq!(judged((0, 0)), NotSure);
 }
 
 #[test]
