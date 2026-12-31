@@ -984,22 +984,33 @@ fn a_rating_left_behind_is_told_at_the_end_although_another_is_not_compared() {
     }
     desk.library.refocused();
     desk.quiet();
-    let stop = desk.stop_store_at(SaveStep::AfterLoad, |path| path.ends_with("a.cr3.xmp"));
+    let stop = {
+        // Either can be read first.
+        let count = AtomicUsize::new(0);
+        desk.stop_store_at(SaveStep::AfterLoad, move |path| {
+            let is_own = path.to_str().unwrap().ends_with(".cr3.xmp");
+            is_own && count.fetch_add(1, Ordering::SeqCst) == 1
+        })
+    };
     for name in ["in/a.jpg", "in/b.jpg"] {
         fs::remove_file(desk.path(name)).unwrap();
     }
     desk.library.refocused();
-    // The one that comes later in the list is read first.
     desk.until(|_| stop.is_reached().then_some(()));
-    let b = desk.path("in/b.cr3");
-    desk.until(|library| library.ratings.is_settled(&b).then_some(()));
+    let photos = ["a", "b"].map(|name| (name, desk.path(&format!("in/{name}.cr3"))));
+    let first = desk.until(|library| {
+        let mut photos = photos.iter();
+        let read = photos.find(|(_, photo)| library.ratings.is_settled(photo));
+        read.map(|(name, _)| *name)
+    });
     assert_eq!(desk.library.errors(), [""; 0]);
     let limits = (Duration::from_millis(500), Duration::from_millis(500));
     desk.library.shutdown_limits = limits;
     desk.library.shutdown();
     let told = desk.library.told_at_end().to_vec();
     assert_eq!(told.len(), 1, "{told:?}");
-    names_all(&told[0], &["“b.cr3”", "no stars", "4 stars", "“b.xmp”"]);
+    let (photo, sidecar) = (format!("“{first}.cr3”"), format!("“{first}.xmp”"));
+    names_all(&told[0], &[&photo, "no stars", "4 stars", &sidecar]);
 }
 
 /// The user has changed the rating, so a message would tell nothing new.

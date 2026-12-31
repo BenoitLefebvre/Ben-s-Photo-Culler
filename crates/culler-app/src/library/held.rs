@@ -348,29 +348,24 @@ impl HeldNote {
 /// The file, for its thread.
 struct Note {
     file: PathBuf,
-    /// Locked as long as this runs. `None` if another instance has it: then nothing
-    /// is noted.
+    /// Locked from when there is something in the file until this ends. `None` before
+    /// that, and if another instance has it: then nothing is noted.
     lock: Option<File>,
     written: Vec<Held>,
 }
 
 impl Note {
     fn open(file: PathBuf, outbox: &Outbox) -> Self {
-        let start = Instant::now();
-        let lock = loop {
-            match lock(&file.with_extension("lock")) {
-                // The app was started again before the last one has quite ended.
-                Ok(None) if start.elapsed() < PATIENCE => {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                lock => break lock.ok().flatten(),
-            }
-        };
         let mut note = Self {
             file,
-            lock,
+            lock: None,
             written: Vec::new(),
         };
+        let start = Instant::now();
+        // The app can be started again before the last one has quite ended.
+        while note.file.exists() && !note.take_lock() && start.elapsed() < PATIENCE {
+            thread::sleep(Duration::from_millis(20));
+        }
         if note.lock.is_some() {
             match note.read() {
                 Ok(held) => note.written = held,
@@ -384,6 +379,28 @@ impl Note {
         let held = note.written.clone();
         outbox.send(Finished::Held(HeldEvent::Read(held)));
         note
+    }
+
+    fn take_lock(&mut self) -> bool {
+        if self.lock.is_none() {
+            self.lock = lock(&self.file.with_extension("lock")).ok().flatten();
+        }
+        self.lock.is_some()
+    }
+
+    /// Whether the file may be written now. Not if another instance has it, or has
+    /// left something in it since this one was started: the next start reads that.
+    fn may_write(&mut self) -> bool {
+        if self.lock.is_some() {
+            return true;
+        }
+        if !self.take_lock() {
+            return false;
+        }
+        if self.file.exists() {
+            self.lock = None;
+        }
+        self.lock.is_some()
     }
 
     fn read(&self) -> io::Result<Vec<Held>> {
@@ -418,7 +435,6 @@ impl Note {
 
     /// Brings the file up to date. Returns the time until more of it is due.
     fn write_due(&mut self, waiting: &[Waiting]) -> Option<Duration> {
-        self.lock.as_ref()?;
         let is_written = |held: &Held| {
             let mut written = self.written.iter();
             written.any(|other| other.photo == held.photo)
@@ -435,6 +451,9 @@ impl Note {
         let due: Vec<Held> = due.into_iter().map(|(held, _)| held.clone()).collect();
         let next = later.into_iter().map(|(_, since)| rest(since)).min();
         if due != self.written {
+            if !self.may_write() {
+                return Some(PATIENCE);
+            }
             match write(&self.file, &due) {
                 Ok(()) => self.written = due,
                 // Such as a full drive.

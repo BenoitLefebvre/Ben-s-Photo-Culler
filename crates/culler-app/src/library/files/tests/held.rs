@@ -338,3 +338,42 @@ fn a_rating_during_a_copy_is_saved_and_goes_along() {
         assert_eq!(desk.names("out"), [""; 0]);
     }
 }
+
+/// The app was started twice. The second one takes nothing for left by a crash, and
+/// changes nothing in the note of the first.
+#[test]
+fn a_second_app_leaves_the_note_of_the_first_alone() {
+    let (hook, stop) = waits_at(Moment::Copied);
+    let mut desk = Desk::with(&["a.cr3", "b.cr3", "c.cr3"], hook);
+    desk.stops.push(stop.clone());
+    assert!(!desk.path("held-ratings.lock").exists(), "nothing to note");
+    let ids = desk.listed(3);
+    desk.start(&ids, desk.to_other_drive(), false);
+    desk.until(|_| stop.is_reached().then_some(()));
+    desk.library.mark(&ids[1..], rate(4));
+    let note = desk.path(NOTE);
+    desk.until(|_| note.exists().then_some(()));
+    let before = desk.note();
+    let config = LibraryConfig::new("/does/not/exist".into());
+    let mut second = Library::new(config, Arc::new(|| {}));
+    second.files = FileWork::new(
+        Some(FileWorker::without_thread()),
+        Some(desk.path("journal")),
+        &second.tools.outbox,
+    );
+    let start = Instant::now();
+    while !second.files.held_note.as_ref().unwrap().is_read {
+        assert!(start.elapsed() < LIMIT);
+        second.poll();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    second.files.held_note = None;
+    assert_eq!(second.errors(), [""; 0]);
+    assert_eq!(desk.note(), before);
+    stop.open();
+    desk.idle();
+    desk.note_is_gone();
+    for name in ["b", "c"] {
+        assert_eq!(desk.stars_of(name), rate(4).rating, "{name}");
+    }
+}
