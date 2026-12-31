@@ -789,7 +789,12 @@ fn another_photo_opens_whole_unless_the_zoom_is_kept() {
     click_at(&mut window, at);
     let middle = |window: &mut Window| {
         let view = view(window);
-        let space = window.harness.get_by_label_contains("Photo ").rect();
+        // The photo on screen, whichever it is.
+        let is_photo = |label: String| label.starts_with("Photo ");
+        let photo = window
+            .harness
+            .get_by(|node| node.label().is_some_and(is_photo));
+        let space = photo.rect();
         view.to_shown(space.center()).to_vec2() / view.size()
     };
     let before = middle(&mut window);

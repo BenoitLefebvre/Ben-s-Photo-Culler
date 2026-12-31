@@ -12,6 +12,7 @@ mod loupe;
 mod loupe_bar;
 mod marks;
 mod message;
+mod name_bar;
 mod path_bar;
 mod rating;
 pub(crate) mod search;
@@ -39,6 +40,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         status::quit_dialog(ui, app);
         return;
     }
+    name_bar::show(ui);
     let bar = Frame::new()
         .fill(theme::PANEL)
         .inner_margin(Margin::symmetric(8, 5));

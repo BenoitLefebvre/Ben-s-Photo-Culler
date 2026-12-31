@@ -629,13 +629,13 @@ fn folders_and_paths() {
         fixture.folder.path().to_owned(),
     ];
     window.harness.run_ok();
-    window.harness.hover_at(pos2(120.0, 178.0));
+    window.harness.hover_at(pos2(120.0, 222.0));
     save(&mut window, "34-favorites-2x");
-    window.harness.drag_at(pos2(120.0, 178.0));
+    window.harness.drag_at(pos2(120.0, 222.0));
     window.harness.step();
-    window.harness.hover_at(pos2(120.0, 215.0));
+    window.harness.hover_at(pos2(120.0, 259.0));
     window.harness.step();
-    window.harness.hover_at(pos2(120.0, 243.0));
+    window.harness.hover_at(pos2(120.0, 287.0));
     save(&mut window, "35-moving-a-favorite-2x");
     window.harness.drop_at(pos2(900.0, 400.0));
     window.harness.input_mut().hovered_files = vec![HoveredFile::default()];
