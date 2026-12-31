@@ -189,7 +189,7 @@ fn a_photo_without_exif_has_facts_about_its_file_and_no_empty_rows() {
 }
 
 /// A photo from a camera with a very long lens name.
-fn with_camera(iso: u16) -> Vec<u8> {
+fn with_camera(iso: u32) -> Vec<u8> {
     let lens = "Lens AF 70-200mm F2.8 with a name that is longer than any panel is wide, II USM";
     let image = RgbImage::from_pixel(60, 40, Rgb(RED));
     jpeg(&image, Some(camera_exif("Camera 7", lens, iso)))
@@ -269,6 +269,18 @@ fn the_camera_display_fits_any_panel_and_its_tooltip_has_the_whole_names() {
         let all = window.harness.query_all_by_label_contains(name);
         assert_eq!(all.count(), 2, "the display and its tooltip");
     }
+}
+
+#[test]
+fn an_iso_value_above_16_bits_is_right_in_the_display_and_the_filter() {
+    let fixture = Fixture::new();
+    fixture.write("high.jpg", with_camera(102_400));
+    fixture.write("low.jpg", with_camera(200));
+    let mut window = fixture.loaded_window(2);
+    window.press(Key::ArrowRight);
+    window.harness.get_by_label_contains("ISO 102400,");
+    window.filter_by(&[(Section::Iso, Value::Iso(102_400))]);
+    assert_eq!(window.shown(), ["high"]);
 }
 
 #[test]
