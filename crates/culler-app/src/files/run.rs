@@ -15,7 +15,8 @@ use super::disk::{self, Copied, Moment, Placed, Problem, folder};
 use super::journal::Journal;
 use super::prepare::{before, has_new_sidecar, is_simple, photos_in};
 use super::{
-    CHANGED, FileEvent, INTERNAL, Lot, Mover, Moves, Outcome, STOPPED, Tools, is_copy, name, repair,
+    CHANGED, FileEvent, HAS_NO_TRASH, INTERNAL, Lot, Mover, Moves, NO_TRASH, Outcome, STOPPED,
+    Tools, is_copy, name, repair,
 };
 
 /// How many photos the journal is flushed for at once. A copy is slow enough to
@@ -419,6 +420,7 @@ impl<'a> Runner<'a> {
         };
         // It can have gone there all the same.
         match fs::symlink_metadata(&step.from) {
+            Ok(_) if reason == NO_TRASH => Err(Failure::new(HAS_NO_TRASH, true)),
             Ok(_) => Err(Failure::new(reason.trim_end_matches('.'), false)),
             Err(error) => match failed(error) {
                 Problem::Io(error) if error.kind() == ErrorKind::NotFound => Ok(None),

@@ -5,6 +5,8 @@ mod support;
 #[path = "support/window.rs"]
 mod window;
 
+use std::sync::Mutex;
+
 use culler_app::app::{Config, Mode};
 use culler_app::files::{How, Order};
 use culler_core::PhotoId;
@@ -182,7 +184,7 @@ fn work_in_which_all_failed_offers_no_undo() {
     window.app().library.run_files(plan);
     until_done(&mut window);
     fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(has(&window, "0 photos renamed, 3 not."));
+    assert!(has(&window, "0 of 3 photos renamed. 3 were not."));
     assert!(!has_undo(&window));
     assert_eq!(names(&fixture, "q"), 3);
 }
@@ -307,7 +309,7 @@ fn photos_that_stay_are_counted_and_named_with_the_reason() {
         true
     });
     until_done(&mut window);
-    assert!(has(&window, "2 photos renamed, 1 not."));
+    assert!(has(&window, "2 of 3 photos renamed. 1 was not."));
     assert!(has(&window, "“p0001.jpg” was not renamed: "));
 }
 
@@ -402,6 +404,32 @@ fn work_that_was_cut_off_can_be_repaired() {
     assert!(window.harness.query_by_label("Repair").is_none());
     assert!(fixture.path("a.xmp").exists());
     rename_again(&mut window, &fixture);
+}
+
+#[test]
+fn photos_of_work_that_was_cut_off_can_be_found_and_new_work_waits() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let drive = tempfile::tempdir().unwrap();
+    leave_beside_a_drive(&fixture, drive.path());
+    let shown = Arc::<Mutex<Vec<PathBuf>>>::default();
+    let mut config = working(&fixture);
+    let to = Arc::clone(&shown);
+    config.other_apps.show = Arc::new(move |files| to.lock().unwrap().extend_from_slice(files));
+    let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until_text("Moving of 1 photo was cut off");
+    window.click("Show in Finder");
+    // Where it would be on the drive, it is not.
+    window.until("the Finder", |_| !shown.lock().unwrap().is_empty());
+    assert_eq!(*shown.lock().unwrap(), [fixture.path("a.jpg")]);
+
+    window.until("the photo", |app| app.selection.visible().len() == 1);
+    window.click_cell("a.jpg", Modifiers::NONE);
+    window.press_with(CMD, Key::Backspace);
+    window.until_text("Earlier file work has to be put right first.");
+    window.click("Close");
+    assert!(!window.app().is_file_dialog_open());
+    assert!(fixture.path("a.jpg").exists());
 }
 
 #[test]

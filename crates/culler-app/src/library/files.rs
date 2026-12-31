@@ -90,6 +90,8 @@ pub(super) struct FileWork {
     held: Option<Mover>,
     /// What could not be repaired yet.
     leftover: Option<Vec<String>>,
+    /// The photos that this is about, before and after.
+    leftover_photos: Vec<PathBuf>,
     /// Trying again can put it right.
     is_repairable: bool,
     /// The user has asked for that, and there is no answer yet.
@@ -200,6 +202,7 @@ impl FileWork {
             past: HashMap::new(),
             last_work: 0,
             leftover: None,
+            leftover_photos: Vec::new(),
             is_repairable: false,
             is_repair_asked: false,
             note,
@@ -288,6 +291,13 @@ impl Library {
         let mut job = Job::new(number, Purpose::Do, plan.work, photos, &label);
         job.start(&plan);
         job.text = label.text(job.progress.1);
+        // For renaming, the user has been told which photos cannot.
+        if matches!(
+            plan.work,
+            Work::Move | Work::CopyThenRemove | Work::Copy | Work::Trash
+        ) {
+            job.skipped.clone_from(&plan.skipped);
+        }
         if is_new && !plan.units.is_empty() {
             self.undo.push_files(number);
         }
@@ -400,6 +410,12 @@ impl Library {
     /// missing, it is put right as soon as that is back.
     pub fn leftover(&self) -> Option<&[String]> {
         self.files.leftover.as_deref()
+    }
+
+    /// Where the photos of `leftover` can be: each at its place before the work or
+    /// at the one after.
+    pub fn leftover_photos(&self) -> &[PathBuf] {
+        &self.files.leftover_photos
     }
 
     /// Whether `repair_files` can put `leftover` right. If not, there is only
@@ -591,6 +607,7 @@ impl Library {
             FileEvent::Repairing { folders, photos } => {
                 self.files.held = (!photos.is_empty()).then(|| self.freeze(&photos));
                 self.files.repair = Repair::In(folders);
+                self.files.leftover_photos = photos;
                 self.start_due_scan();
             }
             FileEvent::Repaired {
@@ -723,6 +740,7 @@ impl Library {
             self.repair_files();
         }
         if job.purpose == Purpose::Do {
+            outcome.failed.splice(..0, std::mem::take(&mut job.skipped));
             self.files.last_done = last_done;
             self.files.outcome = Some(outcome);
         }

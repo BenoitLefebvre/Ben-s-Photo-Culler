@@ -11,6 +11,7 @@ pub use std::sync::Arc;
 pub use std::time::{Duration, Instant};
 
 pub use crossbeam_channel::{Receiver, unbounded};
+pub use culler_app::files::TrashCan;
 pub use culler_app::library::{ImageState, Library, LibraryConfig, Look, Size};
 pub use culler_core::{Photo, PhotoId};
 pub use culler_image::PixelBuf;
@@ -71,6 +72,7 @@ impl Fixture {
         LibraryConfig {
             workers: 2,
             sidecar_retry: Duration::from_millis(200),
+            trash: TrashCan::new(|_| panic!("nobody asked for the Trash")),
             ..LibraryConfig::new(DECODER.into())
         }
     }

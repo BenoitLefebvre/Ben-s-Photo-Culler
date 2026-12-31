@@ -9,7 +9,7 @@ use eframe::egui::{
 };
 
 use super::status::{count, plural};
-use super::{clocks, compare, marks, rename};
+use super::{clocks, compare, files, marks, rename};
 use crate::app::CullerApp;
 use crate::app::open_in::App;
 use crate::command::Command;
@@ -32,8 +32,8 @@ pub fn on_right_click(
     show(Popup::context_menu(response), app);
 }
 
-/// The button with the same menu, for the photo that is shown, or for all that are
-/// compared.
+/// The button with the same menu, for the photo that is shown, for all that are
+/// compared, or for the selected ones.
 pub fn button(ui: &mut Ui, app: &mut CullerApp) {
     let name = "Open in another app, and more";
     let button = marks::button(ui, vec2(28.0, 22.0), name, false, |painter, at, color| {
@@ -81,8 +81,9 @@ fn contents(ui: &mut Ui, app: &mut CullerApp) {
     names(ui, app, &photos);
     ui.separator();
     rename::entry(ui, app, &photos);
-    // Here is the place for moving, copying and the Trash.
     clocks::same_moment(ui, app, &photos);
+    ui.separator();
+    files::entries(ui, app, &photos);
 }
 
 /// The apps that open the photos.
@@ -149,6 +150,7 @@ pub fn with_keys<'a>(button: Button<'a>, command: &Command, app: &CullerApp) -> 
         Command::ToggleCompare => "C",
         Command::CopyNames => "Shift+Cmd+C",
         Command::Rename => "Shift+Cmd+R",
+        Command::Trash => "Cmd+Backspace",
         _ => return button,
     };
     match app.acts_on_menu(command) {

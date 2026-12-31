@@ -4,12 +4,12 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use eframe::egui::{
-    Align2, Button, Color32, CornerRadius, Popup, Rect, Response, Role, Sense, Ui, WidgetInfo,
-    pos2, vec2,
+    Align, Align2, Button, Color32, CornerRadius, Layout, Popup, Rect, Response, Role, Sense, Ui,
+    WidgetInfo, pos2, vec2,
 };
 
-use super::{folders, icon, marks};
-use crate::app::CullerApp;
+use super::{folders, icon, marks, photo_menu};
+use crate::app::{CullerApp, Mode};
 use crate::theme;
 use crate::tree::Root;
 
@@ -19,6 +19,8 @@ const PADDING: f32 = 5.0;
 /// Between two parts, for the arrow.
 const GAP: f32 = 12.0;
 const MORE: f32 = 24.0;
+/// For the button with the menu of the selected photos, at the right end.
+const MENU: f32 = 32.0;
 /// If there is not enough room, longer names are shortened to this first.
 const LONG: f32 = 240.0;
 const ICON: f32 = icon::SMALL + 4.0;
@@ -37,14 +39,23 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             app.go_to(parent);
         }
         ui.add_space(6.0);
+        // The bar above a large photo has it too.
+        let has_menu = app.mode == Mode::Grid;
+        let room = ui.available_width() - if has_menu { MENU } else { 0.0 };
         if let Some(folder) = app.settings.last_folder.clone() {
-            path(ui, app, app.tree.parts(&folder));
+            path(ui, app, app.tree.parts(&folder), room);
+        }
+        if has_menu {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let has_photos = !app.photos_for_menu().is_empty();
+                ui.add_enabled_ui(has_photos, |ui| photo_menu::button(ui, app));
+            });
         }
     });
 }
 
-fn path(ui: &mut Ui, app: &mut CullerApp, parts: Vec<Root>) {
-    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
+fn path(ui: &mut Ui, app: &mut CullerApp, parts: Vec<Root>, room: f32) {
+    let (bar, _) = ui.allocate_exact_size(vec2(room, HEIGHT), Sense::hover());
     let font = theme::body();
     let measure = |(index, part): (usize, &Root)| {
         let painter = ui.painter();

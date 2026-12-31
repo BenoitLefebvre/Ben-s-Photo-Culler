@@ -9,6 +9,7 @@ use objc2_foundation::{
 };
 
 use super::{file_name, is_any};
+use crate::files::NO_TRASH;
 
 /// Puts `file` in the Trash of its drive, and returns where it is there. If that
 /// is not possible, it stays where it is: it is never deleted instead. A link
@@ -33,12 +34,10 @@ fn reason(error: &NSError, name: &str, is_read_only: impl FnOnce() -> bool) -> S
     let is_general = *error.domain() == *unsafe { NSCocoaErrorDomain };
     if is_general && error.code() == NSFeatureUnsupportedError {
         // The same error stands for both.
-        let why = if is_read_only() {
-            "is read-only"
-        } else {
-            "has no Trash"
+        return match is_read_only() {
+            true => format!("“{name}” stays where it is, because its drive is read-only."),
+            false => NO_TRASH.to_owned(),
         };
-        return format!("“{name}” stays where it is, because its drive {why}.");
     }
     error.localizedDescription().to_string()
 }
@@ -224,10 +223,7 @@ mod tests {
         let problem = reason(&error(general, NSFeatureUnsupportedError), "A.JPG", || {
             false
         });
-        assert_eq!(
-            problem,
-            "“A.JPG” stays where it is, because its drive has no Trash."
-        );
+        assert_eq!(problem, NO_TRASH);
         let other = objc2_foundation::NSString::from_str("other");
         for error in [
             error(general, 513),

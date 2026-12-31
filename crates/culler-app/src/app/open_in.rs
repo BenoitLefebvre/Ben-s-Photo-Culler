@@ -390,6 +390,22 @@ impl OpenIn {
         });
     }
 
+    /// Shows those of `files` that are there in the Finder.
+    pub fn show_any(&self, files: Vec<PathBuf>) {
+        let (show, is_gone) = (
+            Arc::clone(&self.system.show),
+            Arc::clone(&self.system.is_gone),
+        );
+        let tell = self.teller();
+        thread::spawn(move || match remaining(files, &*is_gone, |_| ()) {
+            Some(files) => show(&files),
+            None => {
+                let text = "These photos cannot be found now. Maybe their drive is disconnected.";
+                tell(News::Problem(text.into()));
+            }
+        });
+    }
+
     fn add_problem(&mut self, text: String) {
         self.problems.retain(|other| *other != text);
         self.problems.push(text);

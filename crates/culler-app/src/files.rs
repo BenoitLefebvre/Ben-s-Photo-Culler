@@ -16,8 +16,9 @@ mod run;
 pub(crate) mod tests;
 mod worker;
 
-use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::{fmt, io};
 
 use culler_core::files::{Done, FilePlan, Skipped, Work};
 use culler_core::{Photo, PhotoId};
@@ -160,6 +161,34 @@ impl Outcome {
 type Moves = Vec<(PathBuf, Option<Photo>)>;
 
 pub(crate) type Trash = dyn Fn(&Path) -> Result<PathBuf, String> + Send + Sync;
+
+/// What that says if the drive has none. No other file of it can go there either.
+pub const NO_TRASH: &str = "This drive has no Trash.";
+pub(crate) const HAS_NO_TRASH: &str = "this drive has no Trash";
+
+/// What puts a file in the Trash of its drive and returns where it is there. By
+/// default it is macOS. Tests must not reach the user's Trash.
+#[derive(Clone)]
+pub struct TrashCan(Arc<Trash>);
+
+impl TrashCan {
+    pub fn new(trash: impl Fn(&Path) -> Result<PathBuf, String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(trash))
+    }
+}
+
+impl Default for TrashCan {
+    fn default() -> Self {
+        Self::new(crate::platform::trash)
+    }
+}
+
+impl fmt::Debug for TrashCan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TrashCan")
+    }
+}
+
 pub(crate) type Step = dyn Fn(Moment, &Path) -> io::Result<()> + Send + Sync;
 
 /// What the tests replace: they must not reach the user's Trash, and step in at
@@ -167,6 +196,15 @@ pub(crate) type Step = dyn Fn(Moment, &Path) -> io::Result<()> + Send + Sync;
 pub(crate) struct Tools {
     pub(crate) trash: Box<Trash>,
     pub(crate) hook: Box<Step>,
+}
+
+impl Tools {
+    pub(crate) fn with_trash(TrashCan(trash): TrashCan) -> Self {
+        Self {
+            trash: Box::new(move |file| trash(file)),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for Tools {

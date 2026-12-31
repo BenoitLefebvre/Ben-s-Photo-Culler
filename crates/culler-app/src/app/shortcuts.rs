@@ -93,12 +93,15 @@ impl CullerApp {
                 return false;
             };
             // The keys after these are for what they open.
-            let opens_field = |event| {
+            let opens_window = |event| {
                 let command = command::command_of(event);
-                matches!(command, Some(Command::Search | Command::Rename))
+                matches!(
+                    command,
+                    Some(Command::Search | Command::Rename | Command::Trash)
+                )
             };
             // What is being dragged would go on below the sheet.
-            if input.pointer.any_down() || input.events[..at].iter().any(opens_field) {
+            if input.pointer.any_down() || input.events[..at].iter().any(opens_window) {
                 return false;
             }
             let mut index = 0;

@@ -53,6 +53,8 @@ pub enum Command {
     CopyNames,
     /// Opens the window to rename the selected photos.
     Rename,
+    /// Asks whether to put the selected photos in the Trash.
+    Trash,
 }
 
 impl Command {
@@ -80,6 +82,7 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
             Key::F if !mods.shift => Some(Command::Search),
             Key::C if mods.shift => Some(Command::CopyNames),
             Key::R if mods.shift => Some(Command::Rename),
+            Key::Backspace if !mods.shift => Some(Command::Trash),
             _ => None,
         };
     }
@@ -257,6 +260,7 @@ mod tests {
             (Key::Z, CMD | shift, Command::Redo),
             (Key::F, CMD, Command::Search),
             (Key::C, CMD | shift, Command::CopyNames),
+            (Key::Backspace, CMD, Command::Trash),
             (Key::N, none, Command::NextUnreviewed),
             (Key::R, CMD | shift, Command::Rename),
         ] {

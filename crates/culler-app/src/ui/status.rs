@@ -15,8 +15,10 @@ use crate::settings::THUMBNAIL_SIZES;
 use crate::theme;
 use crate::tree::PRIVACY_HINT;
 
-/// The part of the bar that the numbers get beside work on files.
-const FILES_LEAVE: f32 = 0.3;
+/// What work on files and the controls need of the bar. The numbers get the rest,
+/// but at least this part.
+const FILES: f32 = 740.0;
+const FILES_LEAVE: f32 = 0.18;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     ui.horizontal(|ui| {
@@ -26,7 +28,8 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
                    It starts after the highlighted photo, also if Auto-advance has moved there.";
         ui.scope(|ui| {
             if has_files {
-                ui.set_max_width(ui.available_width() * FILES_LEAVE);
+                let width = ui.available_width();
+                ui.set_max_width((width - FILES).max(width * FILES_LEAVE));
             }
             ui.add(Label::new(text).truncate()).on_hover_text(tip);
         });
@@ -178,6 +181,7 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
                         let button = ui.button("Dismiss").on_hover_text(tip);
                         closes_errors = is_clicked(&button);
                         copy_button(ui, errors);
+                        file_work::names_button(ui, app);
                     });
                 }
                 if let Some(note) = note {
@@ -209,9 +213,11 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     }
     if closes_errors {
         app.library.dismiss_errors();
+        app.file_work.not_done.clear();
     }
     match decision {
         Some(file_work::Leftover::Repair) => app.repair_files(),
+        Some(file_work::Leftover::Show) => app.show_leftover(),
         Some(file_work::Leftover::Dismiss) => app.library.forget_leftover(),
         None => {}
     }

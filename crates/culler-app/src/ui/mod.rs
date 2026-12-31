@@ -6,6 +6,7 @@ pub mod details;
 mod display;
 mod facts;
 mod file_work;
+mod files;
 pub mod filter_bar;
 pub mod folders;
 pub mod grid;
@@ -46,6 +47,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         loupe::show_full_screen(ui, app);
         open_in::problems_over(ui, app, rect);
         message::show(ui, app, rect);
+        files::show(ui, app);
         photo_menu::question(ui, app);
         shortcuts::show(ui, app);
         open_in::quit_dialog(ui, app);
@@ -79,6 +81,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     // Before the clocks, which can be opened from there: Escape is for them.
     rename::show(ui, app);
     clocks::show(ui, app);
+    files::show(ui, app);
     photo_menu::question(ui, app);
     shortcuts::show(ui, app);
     open_in::quit_dialog(ui, app);
