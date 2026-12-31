@@ -1357,6 +1357,80 @@ fn the_filters_are_in_their_place_from_the_first_frame_on() {
     }
 }
 
+/// How much of `area` has the color of the focus mark, and of the warning for
+/// pure white.
+fn marks_in(window: &mut Window, area: egui::Rect) -> (usize, usize) {
+    let image = window.harness.render().unwrap();
+    let mut found = (0, 0);
+    for y in area.top() as u32..area.bottom() as u32 {
+        for x in area.left() as u32..area.right() as u32 {
+            let [r, g, b, _] = image.get_pixel(x, y).0;
+            found.0 += usize::from(g > 200 && r < 190 && b < 150);
+            found.1 += usize::from(r > 200 && g < 120 && b < 120);
+        }
+    }
+    found
+}
+
+/// A stack of `b`, which is white with the focus in the upper right corner, and
+/// `c`, which is gray.
+fn white_and_gray() -> Fixture {
+    let fixture = Fixture::new();
+    let size = (480, 400);
+    // As high as a cell has room for, so that the number is over the photo.
+    let image = |color| RgbImage::from_pixel(size.0, size.1, Rgb(color));
+    let focus = Exif::at(0).focus((size.0 as i16, size.1 as i16), [70, 50, 205, 175]);
+    fixture.write("b.jpg", jpeg(&image([255; 3]), Some(focus.bytes())));
+    let gray = Exif::at(200).model("Canon EOS R5");
+    fixture.write("c.jpg", jpeg(&image([120; 3]), Some(gray.bytes())));
+    fixture
+}
+
+fn turn_marks_on(window: &mut Window) {
+    window.press(Key::A);
+    window.press(Key::W);
+    window.harness.run_steps(4);
+    std::thread::sleep(Duration::from_millis(300));
+    window.harness.run_ok();
+}
+
+#[test]
+fn marks_in_the_photo_do_not_cover_the_number_of_a_stack() {
+    let fixture = white_and_gray();
+    let mut window = loaded(&fixture, 2);
+    assert_eq!(window.shown(), ["b"]);
+    turn_marks_on(&mut window);
+    let label = cell_label(&window, "b");
+    let cell = window.cell(&label).rect();
+    let (focus, white) = marks_in(&mut window, cell);
+    assert!(focus > 20 && white > 1_000, "{focus} {white}");
+    let number = "Open the stack of 2 at “b.jpg”";
+    let number = window.harness.get_by_label(number).rect().shrink(3.0);
+    assert!(cell.contains_rect(number));
+    assert_eq!(marks_in(&mut window, number), (0, 0));
+}
+
+#[test]
+fn marks_are_those_of_the_photo_that_a_closed_stack_shows() {
+    let fixture = white_and_gray();
+    rated(&fixture, "c", 5);
+    let mut window = loaded(&fixture, 2);
+    assert_eq!(window.shown(), ["c"]);
+    turn_marks_on(&mut window);
+    let label = cell_label(&window, "c");
+    let cell = window.cell(&label).rect();
+    assert_eq!(marks_in(&mut window, cell), (0, 0));
+    click_number(&mut window, "c");
+    click(&mut window, "b", Modifiers::NONE);
+    click_number(&mut window, "b");
+    assert_eq!(window.shown(), ["b"]);
+    window.harness.run_steps(4);
+    let label = cell_label(&window, "b");
+    let cell = window.cell(&label).rect();
+    let (focus, white) = marks_in(&mut window, cell);
+    assert!(focus > 20 && white > 1_000, "{focus} {white}");
+}
+
 /// The best time of `count` frames, each after `change`, in milliseconds.
 fn best(window: &mut Window, count: usize, change: impl Fn(&mut Window, usize)) -> f64 {
     let times = (0..count).map(|turn| {
