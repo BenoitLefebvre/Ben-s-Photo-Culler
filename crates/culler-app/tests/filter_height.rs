@@ -110,6 +110,20 @@ fn it_is_as_tall_as_the_longest_column_within_limits() {
 }
 
 #[test]
+fn the_last_option_is_in_view_where_the_columns_scroll() {
+    let fixture = keywords(8);
+    let mut window = opened(&fixture, (900.0, 900.0), 8);
+    let columns = ["Keywords", "Edits", "File type", "Camera", "Lens", "ISO"];
+    window.app().settings.filter_columns = columns.map(str::to_owned).into();
+    window.harness.run_steps(5);
+    assert!(window.harness.get_by_label("ISO").rect().right() > 900.0);
+    let last = window.harness.get_by_label("Word 07 (1)").rect().bottom();
+    // The scroll bar and the part that can be dragged are below it.
+    let end = edge(&window).y;
+    assert!((8.0..24.0).contains(&(end - last)), "{last} {end}");
+}
+
+#[test]
 fn it_follows_the_columns_and_the_folder() {
     let fixture = keywords(8);
     std::fs::create_dir(fixture.path("few")).unwrap();

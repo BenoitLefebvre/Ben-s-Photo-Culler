@@ -46,6 +46,8 @@ pub const COLUMNS: [Section; 16] = [
 
 /// The part of the lower edge that can be dragged.
 const HANDLE: f32 = 6.0;
+/// On the left and on the right.
+const MARGIN: i8 = 8;
 /// The path bar and the status bar.
 const OTHER_BARS: f32 = 62.0;
 
@@ -162,7 +164,8 @@ impl BarState {
                 return fit.height;
             }
         }
-        let height = columns::height(app, &columns) + HANDLE;
+        let bar_width = ui.available_width() - 2.0 * f32::from(MARGIN);
+        let height = columns::height(ui, app, &columns, bar_width) + HANDLE;
         self.fit = Some(Fit {
             height,
             columns,
@@ -193,7 +196,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     let height = height.min(greatest);
     let frame = Frame::new()
         .fill(theme::PANEL)
-        .inner_margin(Margin::symmetric(8, 0));
+        .inner_margin(Margin::symmetric(MARGIN, 0));
     let panel = Panel::top("filter")
         .resizable(false)
         .exact_size(height)

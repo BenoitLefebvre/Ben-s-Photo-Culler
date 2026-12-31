@@ -50,7 +50,7 @@ impl Change {
 
 /// What the longest of `columns` needs. The one for the sharpness, with its note,
 /// is lower than the bar can be.
-pub fn height(app: &CullerApp, columns: &[Section]) -> f32 {
+pub fn height(ui: &Ui, app: &CullerApp, columns: &[Section], width: f32) -> f32 {
     let height = |section: &Section| {
         let options = app.summary.options.get(section);
         let options = options.map_or(0, |options| options.values.len());
@@ -63,7 +63,11 @@ pub fn height(app: &CullerApp, columns: &[Section]) -> f32 {
         }
         height
     };
-    columns.iter().map(height).fold(0.0, f32::max)
+    let longest = columns.iter().map(height).fold(0.0, f32::max);
+    match columns.len() as f32 * NARROWEST > width - END {
+        true => longest + ui.spacing().scroll.allocated_width(),
+        false => longest,
+    }
 }
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp, state: &mut BarState, area: Rect) -> Option<Change> {
@@ -73,8 +77,12 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp, state: &mut BarState, area: Rect) 
         .filter(|section| !shown.contains(section))
         .collect();
     let room = area.width() - END;
-    let share = room / shown.len().max(1) as f32;
-    let width = share.floor().clamp(NARROWEST, WIDEST);
+    let share = (room / shown.len().max(1) as f32).floor();
+    let width = match share < NARROWEST {
+        // They scroll. As many as fit take all of the room.
+        true => room / (room / NARROWEST).floor(),
+        false => share.min(WIDEST),
+    };
     let mut change = None;
     let (area, rest) = {
         let all = shown.len() as f32 * width;
