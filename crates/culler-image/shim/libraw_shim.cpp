@@ -252,11 +252,36 @@ int open_mosaic(shim_raw *raw) {
 
 // A pixel past an edge is taken from as far inside, where the color is the same.
 uint32_t mirrored(int64_t at, uint32_t size) {
-  if (at < 0)
-    return static_cast<uint32_t>(-at);
-  if (at >= size)
-    return static_cast<uint32_t>(2 * (int64_t(size) - 1) - at);
+  const int64_t last = int64_t(size) - 1;
+  while (at < 0 || at > last)
+    at = at < 0 ? -at : 2 * last - at;
   return static_cast<uint32_t>(at);
+}
+
+// Reads a row as shim_levels does. False if the levels make no sense.
+bool read_row(const shim_raw &raw, const Mosaic &mosaic, const float *multipliers, int64_t left,
+              int64_t top, size_t width, float *to) {
+  const auto &levels = mosaic.data.color;
+  const float white = levels.maximum;
+  const bool has_pattern = mosaic.has_black_pattern();
+  const uint32_t row = mirrored(top, raw.info.frame_height);
+  const uint16_t *from = mosaic.row(row);
+  float black[2], multiplier[2];
+  for (int i = 0; i < 2; i++) {
+    const int filter = mosaic.color(row, i);
+    black[i] = float(levels.black) + levels.cblack[filter];
+    multiplier[i] = multipliers[filter == 3 ? 1 : filter];
+  }
+  for (size_t x = 0; x < width; x++) {
+    const uint32_t column = mirrored(left + int64_t(x), raw.info.frame_width);
+    float dark = black[column & 1];
+    if (has_pattern)
+      dark += mosaic.black_pattern(row, column);
+    if (!(white > dark))
+      return false;
+    to[x] = (from[column] - dark) / (white - dark) * multiplier[column & 1];
+  }
+  return true;
 }
 
 } // namespace
@@ -495,35 +520,13 @@ int shim_sensor_part(shim_raw *raw, const float *multipliers, uint32_t left, uin
     if (int err = open_mosaic(raw))
       return err;
     const Mosaic mosaic(*raw);
-    const auto &levels = mosaic.data.color;
-    const float white = levels.maximum;
-    const bool has_pattern = mosaic.has_black_pattern();
-
     // Five rows with two more pixels on each side, balanced.
     constexpr int64_t reach = 2;
     const size_t stride = size_t(width) + 2 * reach;
     std::vector<float> lines(5 * stride);
     const auto line = [&](int64_t y) { return lines.data() + size_t((y + 5) % 5) * stride + reach; };
     const auto read = [&](int64_t y) {
-      const uint32_t row = mirrored(top + y, info.frame_height);
-      const uint16_t *from = mosaic.row(row);
-      float *to = line(y);
-      float black[2], multiplier[2];
-      for (int i = 0; i < 2; i++) {
-        const int filter = mosaic.color(row, i);
-        black[i] = float(levels.black) + levels.cblack[filter];
-        multiplier[i] = multipliers[filter == 3 ? 1 : filter];
-      }
-      for (int64_t x = -reach; x < int64_t(width) + reach; x++) {
-        const uint32_t column = mirrored(left + x, info.frame_width);
-        float dark = black[column & 1];
-        if (has_pattern)
-          dark += mosaic.black_pattern(row, column);
-        if (!(white > dark))
-          return false;
-        to[x] = (from[column] - dark) / (white - dark) * multiplier[column & 1];
-      }
-      return true;
+      return read_row(*raw, mosaic, multipliers, left - reach, top + y, stride, line(y) - reach);
     };
     for (int64_t y = -reach; y < reach; y++)
       if (!read(y))
@@ -559,6 +562,27 @@ int shim_sensor_part(shim_raw *raw, const float *multipliers, uint32_t left, uin
           dst[c] = static_cast<uint16_t>(std::clamp(value[c] * scale[c] + 2000.5f, 0.0f, 65535.0f));
       }
     }
+    return 0;
+  });
+}
+
+int shim_levels(shim_raw *raw, const float *multipliers, int32_t left, int32_t top, uint32_t width,
+                uint32_t height, float *dst, uint8_t *colors) {
+  return guarded([&]() -> int {
+    const uint32_t across = raw->info.frame_width, down = raw->info.frame_height;
+    if (!width || !height || across < 4 || down < 4)
+      return LIBRAW_NOT_IMPLEMENTED;
+    if (int err = open_mosaic(raw))
+      return err;
+    const Mosaic mosaic(*raw);
+    for (int i = 0; i < 4; i++) {
+      const int filter = mosaic.color(mirrored(int64_t(top) + i / 2, down),
+                                      mirrored(int64_t(left) + i % 2, across));
+      colors[i] = static_cast<uint8_t>(filter == 3 ? 1 : filter);
+    }
+    for (uint32_t y = 0; y < height; y++, dst += width)
+      if (!read_row(*raw, mosaic, multipliers, left, int64_t(top) + y, width, dst))
+        return LIBRAW_DATA_ERROR;
     return 0;
   });
 }

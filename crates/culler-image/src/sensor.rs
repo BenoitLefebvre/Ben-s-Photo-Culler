@@ -104,7 +104,7 @@ fn mosaic_bytes(info: &RawInfo) -> u64 {
 }
 
 /// Whether a part of a photo of this size can be read.
-fn check_part(part: Frame, full_size: (u32, u32)) -> Result<(), ImageError> {
+pub(crate) fn check_part(part: Frame, full_size: (u32, u32)) -> Result<(), ImageError> {
     let wrong = |what: &str| Err(ImageError::Unsupported(what.into()));
     if !part.is_inside(full_size) {
         return wrong("this is not a part of the photo");

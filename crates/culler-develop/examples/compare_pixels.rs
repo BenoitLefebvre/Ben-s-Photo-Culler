@@ -13,15 +13,12 @@
 mod compare;
 #[path = "../tests/support/detail.rs"]
 mod detail;
-#[path = "../tests/support/fill.rs"]
-mod fill;
 
 use compare::{P3_TO_XYZ, ciede2000, to_lab};
 use culler_develop::{Geometry, Params, develop_raw, uses_lens_profile};
 use culler_image::raw::RawFile;
-use culler_image::{DecoderPool, Frame, PixelBuf, SENSOR_BLACK, SENSOR_RANGE, Sensor, SensorBuf};
+use culler_image::{DecoderPool, Frame, PixelBuf, Sensor, SensorBuf};
 use culler_xmp::Develop;
-use fill::Mosaic;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -123,66 +120,25 @@ fn read(raw: &Path, multipliers: [f32; 3]) -> [SensorBuf; 3] {
     let own = file.sensor_part(whole, multipliers).unwrap();
     let mut file = RawFile::open(raw).unwrap();
     let libraw = file.every_pixel(3, multipliers, || {}).unwrap();
-    let mosaic = mosaic(&own, &libraw, multipliers);
-    let start = Instant::now();
-    for _ in 0..4 {
-        std::hint::black_box(fill::one(&mosaic, 256, 256));
-    }
-    let piece = start.elapsed() / 4;
-    eprintln!(
-        "{:.1} ms for a piece on one core",
-        piece.as_secs_f64() * 1000.0
-    );
-    let rgb = fill::fill(&mosaic).into_iter().flat_map(|pixel| {
-        [0, 1, 2].map(|c| {
-            let level = pixel[c] / multipliers[c] * SENSOR_RANGE + SENSOR_BLACK;
-            (level + 0.5).clamp(0.0, 65535.0) as u16
-        })
-    });
-    let edges = SensorBuf {
+    let mut file = RawFile::open(raw).unwrap();
+    let mut edges = SensorBuf {
         width: own.width,
         height: own.height,
-        rgb: rgb.collect(),
+        rgb: Vec::new(),
     };
+    let start = Instant::now();
+    for top in (0..own.height).step_by(1024) {
+        let strip = Frame {
+            top,
+            height: 1024.min(own.height - top),
+            ..whole
+        };
+        edges
+            .rgb
+            .extend(file.piece(strip, multipliers, 4).unwrap().rgb);
+    }
+    eprintln!("{:.2} s for all pixels", start.elapsed().as_secs_f64());
     [own, libraw, edges]
-}
-
-/// Takes the measured color of each pixel. Where red is shows in what both ways
-/// leave alone.
-fn mosaic(own: &SensorBuf, other: &SensorBuf, multipliers: [f32; 3]) -> Mosaic {
-    assert_eq!((own.width, own.height), (other.width, other.height));
-    let (width, height) = (own.width as usize, own.height as usize);
-    let (a, b) = (own.rgb.as_chunks::<3>().0, other.rgb.as_chunks::<3>().0);
-    let apart = |place: (usize, usize), color: usize| {
-        let (mut sum, mut count) = (0.0, 0.0);
-        for y in (place.1..height).step_by(38) {
-            for x in (place.0..width).step_by(22) {
-                let i = y * width + x;
-                // LibRaw cuts off what is below black.
-                if a[i][color] > 2000 {
-                    sum += (f64::from(a[i][color]) - f64::from(b[i][color])).abs();
-                    count += 1.0;
-                }
-            }
-        }
-        sum / count
-    };
-    let places = [(0, 0), (1, 0), (0, 1), (1, 1)];
-    let best = places.map(|place| (apart(place, 0), place));
-    let red = best.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
-    assert!(red.0 < 4.0, "the ways do not fit together: {best:?}");
-    let mut mosaic = Mosaic {
-        width,
-        height,
-        values: Vec::new(),
-        red: red.1,
-    };
-    let values = a.par_iter().enumerate().map(|(i, pixel)| {
-        let color = mosaic.color(i % width, i / width);
-        (f32::from(pixel[color]) - SENSOR_BLACK) / SENSOR_RANGE * multipliers[color]
-    });
-    mosaic.values = values.collect();
-    mosaic
 }
 
 fn pixels(photo: &Photo, about: &Sensor, out: &Path) {

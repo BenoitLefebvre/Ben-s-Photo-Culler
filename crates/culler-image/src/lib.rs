@@ -8,6 +8,7 @@ mod client;
 mod color;
 mod decode;
 mod embedded;
+mod fill;
 mod focus;
 mod heif;
 mod helper;

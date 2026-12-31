@@ -2172,6 +2172,140 @@ fn a_part_shows_what_is_at_its_place() {
     }
 }
 
+/// The frame can start on any color, and pixels past its edges are taken from
+/// inside.
+#[test]
+fn a_piece_has_the_colors_of_the_whole_up_to_the_edges() {
+    let f = Fixture::new();
+    let mut corners = std::collections::BTreeSet::new();
+    for pattern in [[0, 1, 1, 2], [2, 1, 1, 0], [1, 0, 2, 1], [1, 2, 0, 1]] {
+        for crop in [(2, 2, 80, 60), (3, 2, 81, 63), (1, 1, 79, 61), (2, 5, 9, 7)] {
+            let count = 15;
+            let mosaic = Mosaic {
+                active: (6, 8, 90, 70),
+                crop,
+                black: (3, 5, (0..count).map(|i| 1000 + i).collect()),
+                white: 60_000,
+                pattern,
+                ..Mosaic::new(110, 88)
+            };
+            // Flat colors, but spots where there is another one.
+            let flat = |c: u8, _, _| TENTHS[usize::from(c)];
+            let spots = |c: u8, x: u32, y: u32| {
+                let is_spot = (x * 7 + y * 13) % 31 < 9;
+                TENTHS[usize::from(c)] * if is_spot { 9 } else { 1 }
+            };
+            for (name, bytes) in [("flat", mosaic.dng(flat)), ("spots", mosaic.dng(spots))] {
+                let path = f.write("a.dng", bytes);
+                let mut raw = culler_image::raw::RawFile::open(&path).unwrap();
+                let frame = raw.info().frame;
+                corners.insert((frame.left % 2, frame.top % 2));
+                let (across, down) = (frame.width, frame.height);
+                let all = Frame {
+                    left: 0,
+                    top: 0,
+                    ..frame
+                };
+                let whole = raw.piece(all, [2.0, 1.0, 1.5], 2).unwrap();
+                assert_eq!((whole.width, whole.height), (across, down));
+                if name == "flat" {
+                    let expected =
+                        [1200.0, 2400.0, 3600.0].map(|v: f32| v / 58_993.0 * 60_000.0 + 2000.0);
+                    for pixel in whole.rgb.as_chunks::<3>().0 {
+                        for c in 0..3 {
+                            assert!((f32::from(pixel[c]) - expected[c]).abs() < 3.0, "{pixel:?}");
+                        }
+                    }
+                }
+                for (left, top) in [(0, 0), ((across / 2) & !1, 0), (4, (down / 2) & !1)] {
+                    let part = Frame {
+                        left,
+                        top,
+                        width: across - left,
+                        height: down - top,
+                    };
+                    let found = raw.piece(part, [2.0, 1.0, 1.5], 1).unwrap();
+                    let rows = found.rgb.chunks_exact(part.width as usize * 3);
+                    for (y, row) in rows.enumerate() {
+                        let start = ((top as usize + y) * across as usize + left as usize) * 3;
+                        assert!(
+                            row == &whole.rgb[start..][..row.len()],
+                            "{name} {part:?} {y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(corners.len() > 1, "{corners:?}");
+}
+
+/// Zooming in must not change the color of lamps and skies.
+#[test]
+fn clipped_highlights_of_a_piece_have_the_colors_of_the_reduced_photo() {
+    let f = Fixture::new();
+    let mosaic = Mosaic::new(240, 160);
+    for multipliers in [
+        [2.0_f32, 1.0, 1.5],
+        [1.3, 1.0, 2.8],
+        [2.8, 1.0, 1.2],
+        [0.8, 1.0, 2.2],
+    ] {
+        // A white lamp on dark ground, and a sky that is blue until it is clipped.
+        let level = |c: u8, x: u32, y: u32| {
+            let far = (x as f32 - 60.0).hypot(y as f32 - 80.0);
+            let lamp = 0.02 + 4.0 / (1.0 + ((far - 16.0) * 0.3).exp());
+            // Blue goes from 0.8 of what the sensor can tell to 1.2.
+            let blue = multipliers[2] * (0.4 + x as f32 / 300.0);
+            let sky = blue * [0.6, 0.8, 1.0][usize::from(c)];
+            let light = if x < 120 { lamp } else { sky };
+            ((light / multipliers[usize::from(c)]).min(1.0) * 12_000.0) as i32
+        };
+        let path = f.write("a.dng", mosaic.dng(level));
+        let mut raw = culler_image::raw::RawFile::open(&path).unwrap();
+        let all = Frame {
+            left: 0,
+            top: 0,
+            width: 240,
+            height: 160,
+        };
+        let piece = raw.piece(all, multipliers, 1).unwrap();
+        let reduced = raw.sensor_for(4, multipliers).unwrap();
+        let mut lamp = [0.0; 3];
+        for (i, expected) in reduced.rgb.as_chunks::<3>().0.iter().enumerate() {
+            let (left, top) = (i % 60 * 4, i / 60 * 4);
+            // The edge between the two pictures is sharper than any lens.
+            if (112..128).contains(&left) {
+                continue;
+            }
+            for c in 0..3 {
+                let mean = |is_counted: fn(usize) -> bool| {
+                    let places = (0..16).filter(|k| is_counted(k % 2 + k / 4 % 2));
+                    let values = places.map(|k| {
+                        let at = ((top + k / 4) * 240 + left + k % 4) * 3 + c;
+                        f32::from(piece.rgb[at])
+                    });
+                    let values: Vec<f32> = values.collect();
+                    let mean = values.iter().sum::<f32>() / values.len() as f32;
+                    (mean - f32::from(expected[c])) * multipliers[c] / 60_000.0
+                };
+                // Of the pixels that measured this color, as in the reduced photo.
+                let off = mean([|n| n == 0, |n| n == 1, |n| n == 2][c]);
+                // Next to full squares, a piece is a little closer to white.
+                let most = if left < 120 { 0.1 } else { 0.03 };
+                assert!(off.abs() < most, "{multipliers:?} {left} {top} {c}: {off}");
+                if left < 120 {
+                    lamp[c] += mean(|_| true) / (28.0 * 40.0);
+                }
+            }
+        }
+        assert!(
+            lamp.iter().all(|off| off.abs() < 0.005),
+            "{multipliers:?}: {lamp:?}"
+        );
+    }
+}
+
 #[test]
 fn parts_that_make_no_sense_are_errors_and_harm_nothing() {
     let f = Fixture::new();

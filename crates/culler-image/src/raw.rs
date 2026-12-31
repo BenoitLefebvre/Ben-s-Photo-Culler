@@ -1,5 +1,7 @@
 //! RAW files, read through LibRaw.
 
+use crate::fill::{Levels, MARGIN, fill};
+use crate::sensor::check_part;
 use crate::{
     Frame, ImageError, LinearBuf, NEARLY_FULL, PixelBuf, RawInfo, SensorBuf, ThumbInfo,
     clipped_level, color,
@@ -101,6 +103,16 @@ mod ffi {
             width: u32,
             height: u32,
             dst: *mut u16,
+        ) -> c_int;
+        pub fn shim_levels(
+            raw: *mut Raw,
+            multipliers: *const f32,
+            left: i32,
+            top: i32,
+            width: u32,
+            height: u32,
+            dst: *mut f32,
+            colors: *mut u8,
         ) -> c_int;
         pub fn shim_every_pixel(
             raw: *mut Raw,
@@ -273,6 +285,28 @@ impl RawFile {
         self.attempt(|raw| raw.read_sensor_part(part, multipliers))
     }
 
+    /// The same for being looked at closely: the colors are filled in along edges,
+    /// so that fine lines stay whole, which takes several times as long. Clipped
+    /// highlights are neutral for `multipliers`. The part must start on even
+    /// numbers, and has exactly the pixels that the whole would have there. Up to
+    /// `threads` work on it.
+    pub fn piece(
+        &mut self,
+        part: Frame,
+        multipliers: [f32; 3],
+        threads: usize,
+    ) -> Result<SensorBuf, ImageError> {
+        let frame = self.info.frame;
+        check_part(part, (frame.width, frame.height))?;
+        check_multipliers(multipliers)?;
+        let levels = self.attempt(|raw| raw.read_levels(part, multipliers))?;
+        Ok(SensorBuf {
+            width: part.width,
+            height: part.height,
+            rgb: fill(levels, multipliers, threads),
+        })
+    }
+
     /// Every pixel of [`RawInfo::frame`] on the levels of [`Self::sensor`], with
     /// the missing colors filled in by LibRaw: `quality` 0 is quick, 3 its usual
     /// one. Colors are balanced with `multipliers` only for that. An edge can lose
@@ -384,6 +418,34 @@ impl RawFile {
             )
         })?;
         Ok(SensorBuf { width, height, rgb })
+    }
+
+    /// The balanced levels of a part and [`MARGIN`] pixels around it.
+    fn read_levels(&mut self, part: Frame, multipliers: [f32; 3]) -> Result<Levels, ImageError> {
+        const AROUND: u32 = 2 * MARGIN as u32;
+        let (width, height) = (part.width + AROUND, part.height + AROUND);
+        let corner = |at: u32| at as i32 - MARGIN as i32;
+        let mut values = vec![0.0; width as usize * height as usize];
+        let mut colors = [0; 4];
+        // SAFETY: the handle is open, `multipliers` are three numbers, and there
+        // is room for one number for each pixel and for four colors.
+        check(unsafe {
+            ffi::shim_levels(
+                self.handle.as_ptr(),
+                multipliers.as_ptr(),
+                corner(part.left),
+                corner(part.top),
+                width,
+                height,
+                values.as_mut_ptr(),
+                colors.as_mut_ptr(),
+            )
+        })?;
+        Ok(Levels {
+            width: width as usize,
+            values,
+            colors,
+        })
     }
 
     /// Gives the width, height and number of channels.

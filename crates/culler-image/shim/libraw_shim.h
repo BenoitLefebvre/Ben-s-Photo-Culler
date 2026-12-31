@@ -91,6 +91,14 @@ int shim_sensor_copy(shim_raw *raw, const float *multipliers, float limit, float
 int shim_sensor_part(shim_raw *raw, const float *multipliers, uint32_t left, uint32_t top,
                      uint32_t width, uint32_t height, uint16_t *dst);
 
+// Writes what each pixel of the sensor measured to `dst`, width * height numbers:
+// 0 is black and 1 full, times the multiplier of its color. The place is counted
+// from the corner of the photo's frame and can reach past its edges, where pixels
+// from as far inside follow. `colors` gets the colors of the first two pixels of
+// the first row, then of the second: 0 red, 1 green, 2 blue.
+int shim_levels(shim_raw *raw, const float *multipliers, int32_t left, int32_t top, uint32_t width,
+                uint32_t height, float *dst, uint8_t *colors);
+
 // Develops every pixel of the photo's frame in the sensor's own colors, with
 // LibRaw's `quality`: 0 is quick, 3 its usual one. Colors are balanced with
 // `multipliers`, for red, green and blue, only while they are filled in. Only for
