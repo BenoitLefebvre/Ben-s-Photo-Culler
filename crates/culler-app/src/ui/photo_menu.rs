@@ -51,7 +51,8 @@ fn show(popup: Popup<'_>, app: &mut CullerApp) {
     let (id, ctx) = (popup.get_id(), popup.ctx().clone());
     let shown = popup.show(|ui| {
         app.update_photo_menu();
-        if app.open_in.menu.photos.is_empty() {
+        let menu = &app.open_in.menu;
+        if menu.photos.is_empty() && !menu.is_without {
             return ui.close();
         }
         contents(ui, app);
@@ -66,22 +67,27 @@ fn show(popup: Popup<'_>, app: &mut CullerApp) {
 fn contents(ui: &mut Ui, app: &mut CullerApp) {
     let photos = app.open_in.menu.photos.clone();
     let left_out = app.stacks.left_out(&photos);
-    let text = format!("{}{left_out}", plural(photos.len(), "photo"));
+    let text = match photos.len() {
+        0 => "No photo selected".to_owned(),
+        many => format!("{}{left_out}", plural(many, "photo")),
+    };
     ui.add(Label::new(RichText::new(text).small().color(theme::WEAK_TEXT)).extend());
 
-    let config = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
-    SubMenuButton::new("Open in")
-        .config(config)
-        .ui(ui, |ui| apps(ui, app));
-    if ui.button("Show in Finder").clicked() {
-        app.show_in_finder();
-    }
-    compare::entry(ui, app, &photos);
-    ui.separator();
-    names(ui, app, &photos);
-    ui.separator();
-    rename::entry(ui, app, &photos);
-    clocks::same_moment(ui, app, &photos);
+    ui.add_enabled_ui(!photos.is_empty(), |ui| {
+        let config = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+        SubMenuButton::new("Open in")
+            .config(config)
+            .ui(ui, |ui| apps(ui, app));
+        if ui.button("Show in Finder").clicked() {
+            app.show_in_finder();
+        }
+        compare::entry(ui, app, &photos);
+        ui.separator();
+        names(ui, app, &photos);
+        ui.separator();
+        rename::entry(ui, app, &photos);
+        clocks::same_moment(ui, app, &photos);
+    });
     ui.separator();
     files::entries(ui, app, &photos);
 }
@@ -161,6 +167,7 @@ pub fn with_keys<'a>(button: Button<'a>, command: &Command, app: &CullerApp) -> 
 
 fn names(ui: &mut Ui, app: &mut CullerApp, photos: &[PhotoId]) {
     let names = match photos.len() {
+        0 => "Copy names".to_owned(),
         1 => "Copy name".to_owned(),
         many => format!("Copy {} names", count(many)),
     };

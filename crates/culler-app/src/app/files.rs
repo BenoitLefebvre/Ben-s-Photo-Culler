@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use culler_core::files::{FilePlan, OnClash, Work};
-use culler_core::{Correction, PhotoId, Sidecar};
+use culler_core::{Correction, Photo, PhotoId, Sidecar};
 use culler_xmp::Rating;
 
 use super::{CullerApp, Mode, Said};
@@ -53,6 +53,14 @@ impl FileWindow {
 
     pub fn close(&mut self) {
         self.dialog = None;
+        self.number += 1;
+    }
+
+    /// Asks this next. A folder that is still chosen for an earlier question is no
+    /// answer to it.
+    fn ask(&mut self, dialog: FileDialog) {
+        self.dialog = Some(dialog);
+        self.number += 1;
     }
 
     /// Whether there is a window that takes the keys.
@@ -243,6 +251,10 @@ impl FileDialog {
     }
 }
 
+fn is_reject(photo: &Photo) -> bool {
+    photo.xmp.rating == Some(Rating::Rejected)
+}
+
 /// The photos of a plan.
 fn planned(plan: &FilePlan) -> impl Iterator<Item = PhotoId> {
     plan.units.iter().flat_map(|unit| &unit.photos).copied()
@@ -265,7 +277,7 @@ impl CullerApp {
         let mut dialog = FileDialog::new(What::Transfer(how), self.with_hidden(ids));
         dialog.to = Some(to);
         dialog.is_ordered = true;
-        self.files.dialog = Some(dialog);
+        self.files.ask(dialog);
         // For the case that nothing else draws.
         (self.files.wake)();
     }
@@ -278,6 +290,10 @@ impl CullerApp {
 
     /// Asks for a folder to move or copy `photos` to.
     pub(crate) fn open_transfer(&mut self, photos: Vec<PhotoId>, how: How) {
+        // What was ordered may still wait, without a window.
+        if self.is_file_dialog_open() {
+            return;
+        }
         let mut dialog = FileDialog::new(What::Transfer(how), self.with_hidden(photos));
         if self.mode == Mode::Grid {
             let shown = self.selection.visible();
@@ -291,32 +307,38 @@ impl CullerApp {
     }
 
     pub(crate) fn open_trash(&mut self, photos: Vec<PhotoId>) {
+        if self.is_file_dialog_open() {
+            return;
+        }
         if photos.is_empty() {
             let text = "Select photos to move them to the Trash.";
             return self.say(Said::Text(text.into()));
         }
-        self.files.dialog = Some(FileDialog::new(What::Trash, self.with_hidden(photos)));
+        let dialog = FileDialog::new(What::Trash, self.with_hidden(photos));
+        self.files.ask(dialog);
     }
 
     /// The rejected photos of the open folder, whether they are shown or not:
     /// who rejects the rest of a stack and closes it means these too.
     pub(crate) fn rejects(&self) -> impl Iterator<Item = PhotoId> {
         let photos = self.library.photos().iter();
-        let rejects = photos.filter(|photo| photo.xmp.rating == Some(Rating::Rejected));
-        rejects.map(|photo| photo.id)
+        photos
+            .filter(|photo| is_reject(photo))
+            .map(|photo| photo.id)
     }
 
     pub(crate) fn open_trash_rejects(&mut self) {
         let shown: HashSet<PhotoId> = self.selection.visible().iter().copied().collect();
         let (photos, hidden): (Vec<_>, Vec<_>) = self.rejects().partition(|id| shown.contains(id));
-        if photos.is_empty() && hidden.is_empty() {
+        let has_none = photos.is_empty() && hidden.is_empty();
+        if has_none || self.is_file_dialog_open() {
             return;
         }
         let mut dialog = FileDialog::new(What::TrashRejects, Scope { photos, hidden });
         dialog.includes_hidden = true;
         let (read, all) = self.library.progress();
         dialog.unknown = all.saturating_sub(read);
-        self.files.dialog = Some(dialog);
+        self.files.ask(dialog);
     }
 
     fn with_hidden(&self, photos: Vec<PhotoId>) -> Scope {
@@ -368,18 +390,26 @@ impl CullerApp {
                 None => {}
             }
         }
-        if dialog.counted != Some(self.summary.number) {
+        // The photos are counted only now and then, and a new plan would take what
+        // has changed since for what was asked about.
+        let is_new_plan =
+            dialog.what == What::TrashRejects && matches!(dialog.stage, Stage::Saving);
+        if dialog.counted != Some(self.summary.number) || is_new_plan {
             dialog.counted = Some(self.summary.number);
             let before = dialog.count();
+            let is_here = dialog.ids().iter().any(|&id| self.photo(id).is_some());
             self.leave_out_missing(dialog);
-            if dialog.chosen.photos.len() + dialog.chosen.hidden.len() == 0 {
+            let has_none = dialog.chosen.photos.len() + dialog.chosen.hidden.len() == 0;
+            if has_none || dialog.count() == 0 {
                 let done = match dialog.what {
                     What::Transfer(How::Copy) => "copied",
                     _ => "moved",
                 };
-                let text =
-                    format!("Nothing was {done}: the photos are not in the folder any more.");
-                self.say(Said::Text(text));
+                let reason = match dialog.what {
+                    What::TrashRejects if is_here => "none of these photos is rejected any more",
+                    _ => "the photos are not in the folder any more",
+                };
+                self.say(Said::Text(format!("Nothing was {done}: {reason}.")));
                 return false;
             }
             if dialog.count() != before {
@@ -403,11 +433,18 @@ impl CullerApp {
         true
     }
 
+    /// Whether the photo is still there, and still rejected if it is about those.
+    fn is_meant(&self, what: What, id: PhotoId) -> bool {
+        let photo = self.photo(id);
+        photo.is_some_and(|photo| what != What::TrashRejects || is_reject(photo))
+    }
+
     fn leave_out_missing(&self, dialog: &mut FileDialog) {
+        let what = dialog.what;
         let scopes = std::iter::once(&mut dialog.chosen).chain(&mut dialog.all);
         for scope in scopes {
-            scope.photos.retain(|&id| self.photo(id).is_some());
-            scope.hidden.retain(|&id| self.photo(id).is_some());
+            scope.photos.retain(|&id| self.is_meant(what, id));
+            scope.hidden.retain(|&id| self.is_meant(what, id));
         }
     }
 
@@ -493,8 +530,15 @@ impl CullerApp {
         is_known && dialog.prepared().is_some_and(is_any)
     }
 
-    /// Carries out the plan. Returns whether there was one.
+    /// Carries out the plan. Returns whether that was possible.
     pub(crate) fn start_files(&mut self, dialog: &mut FileDialog) -> bool {
+        // The question was about others then, and is asked again.
+        if dialog.what == What::TrashRejects
+            && !(dialog.ids().iter()).all(|&id| self.is_meant(dialog.what, id))
+        {
+            dialog.stage = Stage::Saving;
+            return false;
+        }
         let Stage::Ready(prepared) = std::mem::replace(&mut dialog.stage, Stage::Checking) else {
             return false;
         };
@@ -538,5 +582,71 @@ impl FileDialog {
             [one, other] => format!("“{one}” and “{other}”"),
             [one, others @ ..] => format!("“{one}” and {} other folders", count(others.len())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use culler_xmp::Change;
+    use egui_kittest::Harness;
+
+    use super::*;
+    use crate::app::tests::config_in;
+
+    #[test]
+    fn a_change_that_is_not_counted_yet_stops_the_start() {
+        let folder = tempfile::tempdir().unwrap();
+        let inside = folder.path().join("in");
+        std::fs::create_dir(&inside).unwrap();
+        for name in ["a.jpg", "b.jpg"] {
+            std::fs::write(inside.join(name), name).unwrap();
+        }
+        let config = config_in(folder.path());
+        let mut harness = Harness::builder()
+            .with_size([1200.0, 800.0])
+            .build_eframe(|cc| CullerApp::new(&cc.egui_ctx, config));
+        harness.state_mut().open(inside.clone());
+        let start = Instant::now();
+        let until = |harness: &mut Harness<'_, CullerApp>,
+                     what: &mut dyn FnMut(&mut CullerApp) -> bool| {
+            while !what(harness.state_mut()) {
+                assert!(start.elapsed() < Duration::from_secs(60));
+                harness.step();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        until(&mut harness, &mut |app| app.library.photos().len() == 2);
+        let ids: Vec<_> = harness
+            .state_mut()
+            .library
+            .photos()
+            .iter()
+            .map(|it| it.id)
+            .collect();
+        let rate = |app: &mut CullerApp, ids: &[PhotoId], rating| {
+            let change = Change {
+                rating: Some(rating),
+                label: None,
+            };
+            app.library.mark(ids, change);
+        };
+        rate(harness.state_mut(), &ids, Rating::Rejected);
+        until(&mut harness, &mut |app| {
+            app.library.pending_saves() == 0 && !app.is_stale
+        });
+        let app = harness.state_mut();
+        app.open_trash_rejects();
+        let mut dialog = app.files.dialog.take().unwrap();
+        until(&mut harness, &mut |app| {
+            assert!(app.renew_file_dialog(&mut dialog));
+            dialog.prepared().is_some()
+        });
+        let app = harness.state_mut();
+        rate(app, &ids[..1], Rating::Stars(3));
+        assert!(!app.start_files(&mut dialog));
+        assert!(!app.library.is_working_on_files());
+        assert!(app.renew_file_dialog(&mut dialog));
+        assert_eq!(dialog.count(), 1);
+        assert!(dialog.prepared().is_none());
     }
 }

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use culler_app::app::{Config, CullerApp, Mode};
 use culler_app::files::How;
 use culler_core::{Correction, PhotoId, Section, Value};
+use culler_xmp::Label;
 use eframe::egui::accesskit::Role;
 use eframe::egui::{Event, Key, Modifiers, OutputCommand, PointerButton, Pos2, Rect, Shape, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -93,7 +94,17 @@ impl Desk {
 
     #[track_caller]
     fn window_of(&self, count: usize, width: f32, height: f32, scale: f32) -> Window {
-        let mut window = Window::new(self.config(), vec2(width, height), scale);
+        let window = Window::new(self.config(), vec2(width, height), scale);
+        self.opened(window, count)
+    }
+
+    #[track_caller]
+    fn window_with(&self, config: Config, count: usize) -> Window {
+        self.opened(Window::new(config, vec2(900.0, 600.0), 1.0), count)
+    }
+
+    #[track_caller]
+    fn opened(&self, mut window: Window, count: usize) -> Window {
         window.app().settings.thumbnail_size = 130.0;
         window.app().open(self.fixture.folder.path().to_owned());
         window.until("the photos", |app| all_read(app, count));
@@ -708,6 +719,135 @@ fn rejects_that_are_not_shown_can_be_left_out() {
     assert_eq!(names(&desk.trash), ["a.jpg", "a.xmp"]);
 }
 
+/// Rates a photo that was rejected, in a sidecar of the same size.
+fn not_rejected(fixture: &Fixture, name: &str) {
+    let before = fs::read_to_string(fixture.path(name)).unwrap();
+    let after = before.replace("\"-1\"", "\" 3\"");
+    assert_ne!(after, before);
+    fixture.write(name, after);
+}
+
+#[test]
+fn a_photo_that_is_no_longer_rejected_stays() {
+    for (is_same_size, then) in [(true, "b.xmp"), (false, "b.xmp"), (false, "c.xmp")] {
+        let desk = four();
+        rejected(&desk.fixture, "b.xmp");
+        rejected(&desk.fixture, "c.xmp");
+        let mut window = desk.window(4);
+        choose(&mut window, "a", "Move 2 rejects to Trash…");
+        until_button(&mut window, "Move to Trash");
+        match is_same_size {
+            true => not_rejected(&desk.fixture, then),
+            false => {
+                let text = r#"xmp:Rating="3" xmp:Label="Red""#;
+                desk.fixture.write(then, sidecar(text));
+            }
+        }
+        window.until_text("Move 1 reject to the Trash?");
+        window.harness.run_steps(30);
+        until_button(&mut window, "Move to Trash");
+        assert_eq!(names(&desk.trash), [""; 0]);
+        click_button(&mut window, "Move to Trash");
+        until_done(&mut window);
+        let other = if then == "b.xmp" { "c" } else { "b" };
+        let gone = [format!("{other}.jpg"), format!("{other}.xmp")];
+        assert_eq!(names(&desk.trash), gone);
+    }
+}
+
+#[test]
+fn when_no_photo_is_rejected_any_more_the_question_goes_and_says_so() {
+    let desk = four();
+    rejected(&desk.fixture, "b.xmp");
+    let mut window = desk.window(4);
+    choose(&mut window, "a", "Move 1 reject to Trash…");
+    until_button(&mut window, "Move to Trash");
+    not_rejected(&desk.fixture, "b.xmp");
+    window.until("the end", |app| !app.is_file_dialog_open());
+    window.harness.run_steps(3);
+    assert_has(&window, "none of these photos is rejected any more");
+    assert_eq!(names(&desk.trash), [""; 0]);
+}
+
+#[test]
+fn a_photo_that_is_no_longer_rejected_when_the_ratings_are_saved_stays() {
+    let desk = four();
+    rejected(&desk.fixture, "b.xmp");
+    rejected(&desk.fixture, "c.xmp");
+    // No sidecar can be written there.
+    fs::create_dir(desk.fixture.path("d.xmp")).unwrap();
+    let mut config = desk.config();
+    config.library.sidecar_retry = Duration::from_secs(8);
+    let mut window = desk.window_with(config, 4);
+    select(&mut window, &["d"]);
+    window.press(Key::Num4);
+    std::thread::sleep(Duration::from_millis(400));
+    window.harness.run_steps(5);
+    assert_eq!(window.app().library.pending_saves(), 1);
+    window.click(MENU);
+    window.harness.run_steps(3);
+    window.click("Move 2 rejects to Trash…");
+    window.until_text("Saving the ratings…");
+    not_rejected(&desk.fixture, "b.xmp");
+    window.until_text("Move 1 reject to the Trash?");
+    assert_has(&window, "Saving the ratings…");
+    fs::remove_dir(desk.fixture.path("d.xmp")).unwrap();
+    until_button(&mut window, "Move to Trash");
+    click_button(&mut window, "Move to Trash");
+    until_done(&mut window);
+    assert_eq!(names(&desk.trash), ["c.jpg", "c.xmp"]);
+}
+
+#[test]
+fn a_photo_that_is_no_longer_rejected_after_others_were_left_out_stays() {
+    let desk = four();
+    let red = r#"xmp:Rating="-1" xmp:Label="Red""#;
+    for name in ["a.xmp", "b.xmp"] {
+        desk.fixture.write(name, sidecar(red));
+    }
+    rejected(&desk.fixture, "c.xmp");
+    let mut window = desk.window(4);
+    window.filter_by(&[(Section::Labels, Value::Label(Label::Red))]);
+    window.harness.run_steps(5);
+    choose(&mut window, "a", "Move 3 rejects to Trash…");
+    until_button(&mut window, "Move to Trash");
+    click_button(&mut window, "Leave it out");
+    window.until_text("Move 2 rejects to the Trash?");
+    not_rejected(&desk.fixture, "a.xmp");
+    window.until_text("Move 1 reject to the Trash?");
+    // The one that was left out does not take its place.
+    not_rejected(&desk.fixture, "b.xmp");
+    window.until("the end", |app| !app.is_file_dialog_open());
+    window.harness.run_steps(3);
+    assert_has(&window, "none of these photos is rejected any more");
+    assert_eq!(names(&desk.trash), [""; 0]);
+}
+
+#[test]
+fn rejects_that_are_not_shown_are_told_right_above_the_buttons() {
+    let desk = four();
+    let red = r#"xmp:Rating="-1" xmp:Label="Red""#;
+    desk.fixture.write("a.xmp", sidecar(red));
+    rejected(&desk.fixture, "c.xmp");
+    desk.fixture
+        .write("b.xmp", sidecar(&format!(r#"xmp:Rating="-1" {LIGHTROOM}"#)));
+    let mut window = desk.window(4);
+    window.filter_by(&[(Section::Labels, Value::Label(Label::Red))]);
+    window.harness.run_steps(5);
+    choose(&mut window, "a", "Move 3 rejects to Trash…");
+    until_button(&mut window, "Move to Trash");
+    let find = |text: &str| {
+        let text = window.harness.get_by_label_contains(text);
+        text.rect()
+    };
+    let line = find("2 of them are not shown now");
+    let button = find("Cancel");
+    assert!(line.top() > find("been in Lightroom").bottom());
+    assert!((0.0..24.0).contains(&(button.top() - line.bottom())));
+    // The way out is beside the button that they would go with.
+    assert_eq!(find("Leave them out").center().y, button.center().y);
+}
+
 #[test]
 fn without_rejects_there_is_nothing_to_trash() {
     let desk = four();
@@ -1134,6 +1274,156 @@ fn without_a_photo_the_menu_in_the_path_bar_is_off() {
 }
 
 #[test]
+fn without_a_selection_the_menu_in_the_path_bar_still_has_the_rejects() {
+    let desk = four();
+    rejected(&desk.fixture, "b.xmp");
+    let mut window = desk.window(4);
+    window.filter_by(&[(Section::Ratings, Value::Stars(2))]);
+    window.harness.run_steps(5);
+    assert!(window.app().selection.visible().is_empty());
+    window.click(MENU);
+    window.harness.run_steps(3);
+    let dimmed = [
+        "Open in",
+        "Show in Finder",
+        "Compare",
+        "Copy names",
+        "Copy names without extensions",
+        "Rename…",
+        "Taken at the same moment…",
+        "Move to…",
+        "Copy to…",
+        "Move to Trash…",
+    ];
+    for entry in dimmed {
+        let all = window.harness.query_all_by_label_contains(entry);
+        // The button of the menu itself is named like its first entry.
+        let mut all = all.filter(|it| it.accesskit_node().label().as_deref() != Some(MENU));
+        let is_dimmed = |it: egui_kittest::Node| it.accesskit_node().is_disabled();
+        assert!(has(&window, entry) && all.all(is_dimmed), "{entry}");
+    }
+    window
+        .harness
+        .get_by_label("Move 1 reject to Trash…")
+        .click();
+    window.harness.run_steps(3);
+    until_button(&mut window, "Move to Trash");
+    click_button(&mut window, "Move to Trash");
+    until_done(&mut window);
+    assert_eq!(names(&desk.trash), ["b.jpg", "b.xmp"]);
+}
+
+#[test]
+fn a_menu_whose_photos_are_gone_closes() {
+    let desk = four();
+    let mut window = desk.window(4);
+    select(&mut window, &["b"]);
+    window.click(MENU);
+    window.harness.run_steps(3);
+    assert!(has(&window, "Move to…"));
+    fs::remove_file(desk.fixture.path("b.jpg")).unwrap();
+    window.until("the end", |app| app.library.photos().len() == 3);
+    window.harness.run_steps(5);
+    assert!(!has(&window, "Move to…"));
+}
+
+#[test]
+fn the_keys_for_the_trash_do_not_replace_an_ordered_move() {
+    let desk = four();
+    let mut window = desk.window(4);
+    select(&mut window, &["c"]);
+    let ids = [window.id("b")];
+    window
+        .app()
+        .transfer(ids.into(), desk.out.clone(), How::Move);
+    window.harness.key_press_modifiers(CMD, Key::Backspace);
+    window.harness.step();
+    until_done(&mut window);
+    assert_eq!(names(&desk.out), ["b.jpg"]);
+    assert!(!has(&window, "to the Trash?"));
+}
+
+#[test]
+fn a_folder_chosen_too_late_is_no_answer_to_the_next_question() {
+    let desk = four();
+    let mut window = desk.window(4);
+    choose(&mut window, "b", "Move to…");
+    fs::remove_file(desk.fixture.path("b.jpg")).unwrap();
+    window.until("the end", |app| !app.is_file_dialog_open());
+    select(&mut window, &["c"]);
+    trash(&mut window);
+    until_button(&mut window, "Move to Trash");
+    window.harness.run_steps(8);
+    desk.answer(&mut window, Some(&desk.out));
+    // A new plan would take the button away for a moment.
+    assert!(!is_disabled(&window, "Move to Trash"));
+    click_button(&mut window, "Cancel");
+
+    choose(&mut window, "c", "Move to…");
+    fs::remove_file(desk.fixture.path("c.jpg")).unwrap();
+    window.until("the end", |app| !app.is_file_dialog_open());
+    let ids = [window.id("d")];
+    let other = desk.out.join("other");
+    fs::create_dir(&other).unwrap();
+    window.app().transfer(ids.into(), other.clone(), How::Move);
+    desk.answer(&mut window, Some(&desk.out));
+    until_done(&mut window);
+    assert_eq!(names(&other), ["d.jpg"]);
+}
+
+#[test]
+fn taken_names_are_not_listed_with_what_cannot_go() {
+    let desk = four();
+    fs::write(desk.out.join("b.jpg"), "another").unwrap();
+    let inner = desk.out.join("inner");
+    fs::create_dir(&inner).unwrap();
+    fs::write(inner.join("b.jpg"), "another").unwrap();
+    fs::write(inner.join("e.jpg"), "a photo").unwrap();
+    let mut window = Window::new(desk.config(), vec2(900.0, 600.0), 1.0);
+    window.app().settings.thumbnail_size = 130.0;
+    window.app().settings.include_subfolders = true;
+    window.app().open(desk.out.clone());
+    window.until("the photos", |app| all_read(app, 3));
+    std::thread::sleep(Duration::from_millis(350));
+    window.harness.run_ok();
+    let ids = window.app().library.photos().iter().map(|it| it.id);
+    let ids = ids.collect();
+    window.app().transfer(ids, inner, How::Move);
+    until_button(&mut window, "Add a number");
+    assert_has(&window, "1 photo has a name that is already taken");
+    assert_has(&window, "2 photos cannot be moved:");
+    let mut lines = painted(&window);
+    lines.retain(|line| line.contains(".jpg: "));
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines.iter().all(|line| line.ends_with(": already there")));
+}
+
+#[test]
+fn the_selection_comes_first_when_there_is_little_room_for_the_numbers() {
+    let desk = Desk::new(burst());
+    let mut window = desk.window(4);
+    select(&mut window, &["a", "b"]);
+    let first = |window: &Window, start: &str| {
+        let painted = painted(window);
+        assert!(
+            painted.iter().any(|it| it.starts_with(start)),
+            "{painted:?}"
+        );
+    };
+    first(
+        &window,
+        "4 photos  ·  0 of 4 reviewed  ·  1 stack  ·  2 selected",
+    );
+    let ids = [window.id("a")];
+    window
+        .app()
+        .transfer(ids.into(), desk.out.clone(), How::Copy);
+    until_done(&mut window);
+    assert_has(&window, "1 photo copied.");
+    first(&window, "2 selected, not");
+}
+
+#[test]
 fn the_menu_lists_the_keys_only_for_the_photos_that_they_trash() {
     let desk = four();
     let mut window = desk.window(4);
@@ -1364,5 +1654,27 @@ fn frames() {
         trash(&mut window);
         until_button(&mut window, "Move to Trash");
         save(&mut window, "13-full-screen");
+
+        let desk = day_out();
+        let mut window = desk.window_of(24, width, height, scale);
+        window.filter_by(&[(Section::Ratings, Value::Stars(5))]);
+        window.click(MENU);
+        window.harness.run_steps(4);
+        save(&mut window, "14-menu-without-photos");
+
+        // Too many for a line that names them all.
+        let fixture = Fixture::new();
+        for number in 0..300 {
+            fixture.write(&format!("IMG_{}.jpg", 4000 + number), scene(number, 0));
+        }
+        let desk = Desk::new(fixture);
+        let mut window = desk.window_of(300, width, height, scale);
+        window.press_with(CMD, Key::A);
+        trash(&mut window);
+        until_button(&mut window, "Move to Trash");
+        desk.refuse("IMG_40", "The file is in use by another app.");
+        click_button(&mut window, "Move to Trash");
+        until_done(&mut window);
+        save(&mut window, "15-many-stayed");
     }
 }

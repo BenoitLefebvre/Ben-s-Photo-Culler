@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::{
-    Entry, FilePlan, Group, Names, OnClash, Role, Spellings, Step, Unit, Work, distinct, fold,
-    folder_key, is_compatible, name_of, occupied,
+    Entry, FilePlan, Group, Names, OnClash, Role, Skipped, Spellings, Step, Unit, Work, distinct,
+    fold, folder_key, is_compatible, name_of, occupied,
 };
 
 /// How many of the photos cannot keep their name in the folder that `target`
@@ -49,10 +49,10 @@ pub fn plan_transfer(
                 });
                 plan.left.extend(group.left.iter().cloned());
             }
-            Place::Taken => plan.skipped.extend(group.skipped(format!(
-                "a photo or sidecar named {} is already there",
-                group.base()
-            ))),
+            Place::Taken => {
+                let reason = Skipped::taken(group.base());
+                plan.skipped.extend(group.skipped(reason));
+            }
             Place::Refused(reason) => plan.skipped.extend(group.skipped(reason)),
         }
     }

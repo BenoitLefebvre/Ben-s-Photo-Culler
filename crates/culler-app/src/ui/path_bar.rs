@@ -47,7 +47,8 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         }
         if has_menu {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let has_photos = !app.photos_for_menu().is_empty();
+                // Without a selection, it still has what is about all of them.
+                let has_photos = !app.library.photos().is_empty();
                 ui.add_enabled_ui(has_photos, |ui| photo_menu::button(ui, app));
             });
         }

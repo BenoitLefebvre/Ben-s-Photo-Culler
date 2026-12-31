@@ -31,16 +31,18 @@ enum Decision {
 }
 
 pub fn entries(ui: &mut Ui, app: &mut CullerApp, photos: &[PhotoId]) {
-    for (text, how) in [("Move to…", How::Move), ("Copy to…", How::Copy)] {
-        if ui.button(text).clicked() {
-            app.open_transfer(photos.to_vec(), how);
+    ui.add_enabled_ui(!photos.is_empty(), |ui| {
+        for (text, how) in [("Move to…", How::Move), ("Copy to…", How::Copy)] {
+            if ui.button(text).clicked() {
+                app.open_transfer(photos.to_vec(), how);
+            }
         }
-    }
-    let button = Button::new("Move to Trash…");
-    let button = photo_menu::with_keys(button, &Command::Trash, app);
-    if ui.add(button).clicked() {
-        app.open_trash(photos.to_vec());
-    }
+        let button = Button::new("Move to Trash…");
+        let button = photo_menu::with_keys(button, &Command::Trash, app);
+        if ui.add(button).clicked() {
+            app.open_trash(photos.to_vec());
+        }
+    });
     let rejects = app.rejects().count();
     let text = match rejects {
         0 => "Move rejects to Trash…".to_owned(),
@@ -90,6 +92,7 @@ pub fn show(ui: &Ui, app: &mut CullerApp) {
             if app.start_files(&mut dialog) {
                 return;
             }
+            ui.ctx().request_repaint();
         }
         Some(Decision::AddNumbers) => {
             dialog.add_numbers();
@@ -142,9 +145,16 @@ fn contents(ui: &mut Ui, app: &CullerApp, dialog: &mut FileDialog) -> Option<Dec
         });
     }
     about(ui, app, dialog);
+    let is_about_rejects = dialog.what == What::TrashRejects;
+    if is_about_rejects {
+        hidden(ui, dialog);
+    }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         decision = decision.take().or(buttons(ui, app, dialog));
+        if is_about_rejects {
+            hidden_button(ui, dialog);
+        }
     });
     decision
 }
@@ -191,10 +201,13 @@ fn which_photos(ui: &mut Ui, dialog: &mut FileDialog) {
         let text = format!("{photos} had not been read yet. There may be rejects among them.");
         warning(ui, &text);
     }
-    hidden(ui, dialog);
+    if dialog.what != What::TrashRejects {
+        hidden(ui, dialog);
+        hidden_button(ui, dialog);
+    }
 }
 
-fn hidden(ui: &mut Ui, dialog: &mut FileDialog) {
+fn hidden(ui: &mut Ui, dialog: &FileDialog) {
     let hidden = dialog.scope().hidden.len();
     if hidden == 0 {
         return;
@@ -224,12 +237,21 @@ fn hidden(ui: &mut Ui, dialog: &mut FileDialog) {
         (_, true, true) => "This includes 1 that is hidden in a closed stack.".into(),
         (_, true, false) => format!("This includes {number} that are hidden in closed stacks."),
     };
-    weak(ui, text);
+    // Those go although the user does not see them.
+    match dialog.what == What::TrashRejects && dialog.includes_hidden {
+        true => warning(ui, &text),
+        false => weak(ui, text),
+    }
+}
+
+/// Takes the hidden ones in, or leaves them out.
+fn hidden_button(ui: &mut Ui, dialog: &mut FileDialog) {
+    let hidden = dialog.scope().hidden.len();
     // Without them, nothing would be left.
-    if dialog.is_all_hidden() {
+    if hidden == 0 || dialog.is_all_hidden() {
         return;
     }
-    let button = match (dialog.includes_hidden, is_one) {
+    let button = match (dialog.includes_hidden, hidden == 1) {
         (false, true) => "Include it",
         (false, false) => "Include them",
         (true, true) => "Leave it out",
@@ -255,14 +277,16 @@ fn about(ui: &mut Ui, app: &CullerApp, dialog: &FileDialog) {
         Stage::Saving | Stage::Checking => return weak(ui, "Looking at the files…"),
         Stage::Ready(prepared) => {
             let plan = &prepared.plan;
-            let others = plan
-                .skipped
-                .len()
-                .saturating_sub(match dialog.has_clashes() {
-                    true => prepared.clashes,
-                    false => 0,
-                });
-            if dialog.has_clashes() {
+            // Those whose name is taken can still go.
+            let has_clashes = dialog.has_clashes();
+            let others = plan.skipped.iter();
+            let others = others.filter(|skipped| !(has_clashes && skipped.is_clash()));
+            let lines = others.map(|skipped| {
+                let name = crate::tree::name(&skipped.photo);
+                format!("{name}: {}", skipped.reason)
+            });
+            let lines: Vec<String> = lines.collect();
+            if has_clashes {
                 let text = match prepared.clashes {
                     1 => format!("1 photo has a name that is already taken in “{to}”."),
                     many => format!(
@@ -272,15 +296,10 @@ fn about(ui: &mut Ui, app: &CullerApp, dialog: &FileDialog) {
                 };
                 warning(ui, &text);
             }
-            if others > 0 {
+            if !lines.is_empty() {
                 let verb = if dialog.is_copy() { "copied" } else { "moved" };
-                let photos = plural(others, "photo");
+                let photos = plural(lines.len(), "photo");
                 warning(ui, &format!("{photos} cannot be {verb}:"));
-                let lines = plan.skipped.iter().map(|skipped| {
-                    let name = crate::tree::name(&skipped.photo);
-                    format!("{name}: {}", skipped.reason)
-                });
-                let lines: Vec<String> = lines.collect();
                 status::list(ui, "cannot go", &lines, ROWS);
             }
         }

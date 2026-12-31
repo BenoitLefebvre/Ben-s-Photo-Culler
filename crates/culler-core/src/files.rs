@@ -143,6 +143,19 @@ pub struct Skipped {
     pub reason: String,
 }
 
+impl Skipped {
+    fn taken(base: &str) -> String {
+        format!("{TAKEN}{base} is already there")
+    }
+
+    /// Whether `clashes` counts it: it could go with a number.
+    pub fn is_clash(&self) -> bool {
+        self.reason.starts_with(TAKEN)
+    }
+}
+
+const TAKEN: &str = "a photo or sidecar named ";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilePlan {
     pub work: Work,

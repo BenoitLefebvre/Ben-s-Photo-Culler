@@ -23,7 +23,7 @@ const FILES_LEAVE: f32 = 0.18;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     ui.horizontal(|ui| {
-        let text = RichText::new(summary(app)).color(theme::WEAK_TEXT);
+        let mut text = summary(app, false);
         let has_files = file_work::has_status(app);
         let tip = "Reviewed: rated, labeled or rejected. N goes to the next one that is not. \
                    It starts after the highlighted photo, also if Auto-advance has moved there.";
@@ -31,7 +31,14 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             if has_files {
                 let width = ui.available_width();
                 ui.set_max_width((width - FILES).max(width * FILES_LEAVE));
+                let all = text.clone();
+                let all = ui.painter().layout_no_wrap(all, theme::body(), theme::TEXT);
+                // The end is cut off. What the next key is for must not be there.
+                if all.size().x > ui.available_width() {
+                    text = summary(app, true);
+                }
             }
+            let text = RichText::new(text).color(theme::WEAK_TEXT);
             ui.add(Label::new(text).truncate()).on_hover_text(tip);
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -54,7 +61,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     });
 }
 
-fn summary(app: &CullerApp) -> String {
+fn summary(app: &CullerApp, has_selection_first: bool) -> String {
     let (done, total) = app.library.progress();
     if total == 0 {
         return String::new();
@@ -75,7 +82,11 @@ fn summary(app: &CullerApp) -> String {
     let selected = app.selection.ids();
     if !selected.is_empty() {
         let left_out = app.stacks.left_out(&selected);
-        parts.push(format!("{} selected{left_out}", count(selected.len())));
+        let place = if has_selection_first { 0 } else { parts.len() };
+        parts.insert(
+            place,
+            format!("{} selected{left_out}", count(selected.len())),
+        );
     }
     if done < total {
         parts.push(format!("loading {}", count(total - done)));
