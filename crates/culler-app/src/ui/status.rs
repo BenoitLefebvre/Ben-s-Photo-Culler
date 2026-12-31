@@ -27,8 +27,9 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     ui.horizontal(|ui| {
         let mut text = summary(app, false);
         let has_files = file_work::has_status(app);
-        let tip = "Reviewed: rated, labeled or rejected. N goes to the next one that is not. \
-                   It starts after the highlighted photo, also if Auto-advance has moved there.";
+        let mut tip = "Reviewed: rated, labeled or rejected. N goes to the next one that is not. \
+                   It starts after the highlighted photo, also if Auto-advance has moved there."
+            .to_owned();
         ui.scope(|ui| {
             let width = ui.available_width();
             ui.set_max_width(match has_files {
@@ -39,7 +40,8 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             let all = ui.painter().layout_no_wrap(all, theme::body(), theme::TEXT);
             // The end is cut off. What the next key is for must not be there.
             if all.size().x > ui.available_width() {
-                text = summary(app, true);
+                tip = format!("{text}\n{tip}");
+                text = short_summary(ui, app);
             }
             let text = RichText::new(text).color(theme::WEAK_TEXT);
             ui.add(Label::new(text).truncate()).on_hover_text(tip);
@@ -62,6 +64,33 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             }
         });
     });
+}
+
+/// For little room: how many photos there are, are left and are selected, in few
+/// words. If these numbers are too long for it, what the next key is for comes first.
+fn short_summary(ui: &Ui, app: &CullerApp) -> String {
+    let total = app.library.photos().len();
+    let mut text = match app.filter.is_on() || app.search.is_on() {
+        true => format!("{} of {}", count(app.stacks.photo_count()), count(total)),
+        false => plural(total, "photo"),
+    };
+    let left = app.left_to_measure().max(app.undecided());
+    if left > 0 {
+        text += &format!(", {} left", count(left));
+    }
+    let selected = app.selection.ids();
+    if selected.is_empty() {
+        return text;
+    }
+    text += &format!(" · {}", count(selected.len()));
+    let needed = format!("{text}…");
+    let needed = ui
+        .painter()
+        .layout_no_wrap(needed, theme::body(), theme::TEXT);
+    match needed.size().x <= ui.available_width() {
+        true => text + " selected" + &app.left_out(&selected),
+        false => summary(app, true),
+    }
 }
 
 fn summary(app: &CullerApp, has_selection_first: bool) -> String {

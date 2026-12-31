@@ -21,6 +21,7 @@ impl CullerApp {
     /// To be called before `next` is opened instead of the folder of now.
     pub(super) fn leave_filter(&mut self, next: &Path) {
         if self.settings.last_folder.as_deref() == Some(next) {
+            self.filter_bar.read_again();
             return;
         }
         self.filter_bar.for_next_folder();

@@ -1656,7 +1656,7 @@ fn taken_names_are_not_listed_with_what_cannot_go() {
 }
 
 #[test]
-fn the_selection_comes_first_when_there_is_little_room_for_the_numbers() {
+fn the_selection_can_be_read_when_there_is_little_room_for_the_numbers() {
     let desk = Desk::new(burst());
     let mut window = desk.window(4);
     select(&mut window, &["a", "b"]);
@@ -1677,7 +1677,7 @@ fn the_selection_comes_first_when_there_is_little_room_for_the_numbers() {
         .transfer(ids.into(), desk.out.clone(), How::Copy);
     until_done(&mut window);
     assert_has(&window, "1 photo copied.");
-    first(&window, "2 selected, not");
+    first(&window, "4 photos · 2 selected, not");
 }
 
 #[test]

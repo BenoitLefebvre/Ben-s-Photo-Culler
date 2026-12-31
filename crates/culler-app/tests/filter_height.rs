@@ -117,10 +117,67 @@ fn the_last_option_is_in_view_where_the_columns_scroll() {
     window.app().settings.filter_columns = columns.map(str::to_owned).into();
     window.harness.run_steps(5);
     assert!(window.harness.get_by_label("ISO").rect().right() > 900.0);
+    assert_last_option_is_in_view(&window);
+
+    // Also if they scroll only once the window is narrow.
+    window.harness.set_size(vec2(1300.0, 900.0));
+    window.harness.run_steps(5);
+    window.click("Keywords");
+    window.click("Move right");
+    window.harness.run_steps(5);
+    assert!(window.harness.get_by_label("ISO").rect().right() < 1300.0);
+    window.harness.set_size(vec2(900.0, 900.0));
+    window.harness.run_steps(5);
+    assert!(window.harness.get_by_label("ISO").rect().right() > 900.0);
+    assert_last_option_is_in_view(&window);
+}
+
+#[track_caller]
+fn assert_last_option_is_in_view(window: &Window) {
     let last = window.harness.get_by_label("Word 07 (1)").rect().bottom();
     // The scroll bar and the part that can be dragged are below it.
-    let end = edge(&window).y;
+    let end = edge(window).y;
     assert!((8.0..24.0).contains(&(end - last)), "{last} {end}");
+}
+
+#[test]
+fn nothing_moves_under_a_pointer_that_rests_below_the_bar() {
+    let fixture = keywords(1);
+    std::fs::create_dir(fixture.path("many")).unwrap();
+    for number in 0..60 {
+        add(&fixture, "many/", number);
+    }
+    let mut window = opened(&fixture, (1200.0, 900.0), 1);
+    assert_eq!(height(&window), LEAST);
+    // On the folders, where the user has just clicked one.
+    pointer(&mut window, pos2(100.0, 600.0));
+    window.app().open(fixture.path("many"));
+    read(&mut window, 60);
+    assert_eq!(height(&window), LEAST);
+    // On a photo, which stays where it is.
+    pointer(&mut window, pos2(500.0, 600.0));
+    assert_eq!(height(&window), LEAST);
+    let before = window.cell("p05.jpg").rect();
+    window.harness.run_steps(40);
+    assert!(height(&window) > LEAST + 100.0);
+    assert_eq!(window.cell("p05.jpg").rect(), before);
+}
+
+#[test]
+fn it_follows_when_the_photos_of_subfolders_go() {
+    let fixture = keywords(2);
+    std::fs::create_dir(fixture.path("sub")).unwrap();
+    for number in 2..10 {
+        add(&fixture, "sub/", number);
+    }
+    let mut window = opened(&fixture, (1200.0, 900.0), 2);
+    for (count, expected) in [(10, AROUND + 10.0 * ROW), (2, LEAST)] {
+        window.click("Include subfolders");
+        read(&mut window, count);
+        pointer(&mut window, pos2(600.0, 700.0));
+        window.harness.run_steps(40);
+        assert!((height(&window) - expected).abs() <= 1.0, "{count}");
+    }
 }
 
 #[test]

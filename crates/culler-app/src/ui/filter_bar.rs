@@ -62,9 +62,12 @@ pub struct BarState {
     /// As it was drawn last. 0 before that.
     height: f32,
     fit: Option<Fit>,
+    /// The height is another one now since photos have been read.
+    is_by_reading: bool,
 }
 
-/// The height that the columns need, for when the user has not dragged the edge.
+/// The height that the columns need, without their scroll bar, for when the user has
+/// not dragged the edge.
 struct Fit {
     height: f32,
     columns: Vec<Section>,
@@ -149,34 +152,57 @@ impl BarState {
         };
     }
 
+    /// To be called before the photos of the same folder are read again, when there
+    /// may be other ones.
+    pub fn read_again(&mut self) {
+        if let Some(fit) = &mut self.fit {
+            fit.photos = 0;
+        }
+    }
+
     /// The height that fits. It changes only with the columns and when photos have
     /// been read, and for the latter not while the pointer is about to click.
     fn fitting(&mut self, ui: &Ui, app: &CullerApp) -> f32 {
         let columns = app.filter_columns();
+        let width = ui.available_width() - 2.0 * f32::from(MARGIN);
+        let scroll_bar = columns::scroll_bar(ui, columns.len(), width);
         let read = app.photos_if_read();
-        if let Some(fit) = self.fit.as_mut().filter(|fit| fit.columns == columns) {
+        let old = self.fit.as_mut().filter(|fit| fit.columns == columns);
+        let old = old.map(|fit| {
             // Fewer if some were moved away.
             fit.photos = fit.photos.min(read.unwrap_or(fit.photos));
-            let bar = ui.available_rect_before_wrap();
-            let bar = bar.with_max_y(bar.top() + self.height);
-            let is_due = read.is_some_and(|read| read > fit.photos);
-            if !is_due || ui.rect_contains_pointer(bar) || !CullerApp::is_at_rest(ui.ctx()) {
-                return fit.height;
-            }
+            (fit.height, read.is_some_and(|read| read > fit.photos))
+        });
+        if let Some((height, is_due)) = old
+            && (!is_due || would_move(ui, app) || !CullerApp::is_at_rest(ui.ctx()))
+        {
+            return height + scroll_bar;
         }
-        let bar_width = ui.available_width() - 2.0 * f32::from(MARGIN);
-        let height = columns::height(ui, app, &columns, bar_width) + HANDLE;
+        self.is_by_reading = old.is_some();
+        let height = columns::height(app, &columns) + HANDLE;
         self.fit = Some(Fit {
             height,
             columns,
             photos: read.unwrap_or(0),
         });
-        height
+        height + scroll_bar
     }
 
     pub fn forget(&mut self, section: Section) {
         self.lists.remove(&section);
     }
+}
+
+/// Whether the pointer is on what another height of the bar would move, or on the
+/// bar. The photos are none of that, as they are scrolled by as much.
+fn would_move(ui: &Ui, app: &CullerApp) -> bool {
+    let pointer = ui.ctx().pointer_hover_pos();
+    pointer.is_some_and(|at| at.y >= ui.cursor().top()) && !points_at_photos(ui, app)
+}
+
+fn points_at_photos(ui: &Ui, app: &CullerApp) -> bool {
+    let pointer = ui.ctx().pointer_hover_pos();
+    pointer.is_some_and(|at| app.grid.is_at(at))
 }
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
@@ -202,7 +228,11 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         .exact_size(height)
         .frame(frame);
     // The grid comes after the bar, so it is still as it was.
-    if height > std::mem::replace(&mut state.height, height) {
+    let before_it = std::mem::replace(&mut state.height, height);
+    if std::mem::take(&mut state.is_by_reading) && points_at_photos(ui, app) {
+        app.grid.scroll_by(height - before_it);
+    }
+    if height > before_it {
         app.hold_focus();
     }
     panel.show(ui, |ui| {
