@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 use culler_core::files::{Done, FilePlan, OnClash, Role, Skipped, Step, Work};
 use culler_core::{Entry, Photo, PhotoId, composed_path};
+use culler_xmp::Rating;
 
 use super::{FolderChange, Library};
 use crate::files::{
@@ -37,6 +38,10 @@ use crate::numbers::{count as count_of, plural};
 
 /// While work runs, for everything that has to wait for it.
 pub const STILL_MOVING: &str = "Files are still being moved.";
+
+/// Begins what is said when new work has to wait for `leftover`. The rest says
+/// where in the window that is.
+pub const PUT_RIGHT_FIRST: &str = "Earlier file work has to be put right first.";
 
 /// Names in one message, before it only counts.
 const NAMES: usize = 5;
@@ -279,9 +284,7 @@ impl Library {
                 0 | 1 => "See the message below.".to_owned(),
                 many => format!("See the {} messages below.", count_of(many)),
             };
-            return Err(format!(
-                "Earlier file work has to be put right first. {below}"
-            ));
+            return Err(format!("{PUT_RIGHT_FIRST} {below}"));
         }
         match &self.files.worker {
             Some(worker) if worker.is_alive() => Ok(()),
@@ -711,6 +714,23 @@ impl Library {
         };
         let id = job.ids.get(primary).filter(|id| job.planned.contains(id));
         job.work != Work::Copy && id.is_some_and(|id| !job.moved.contains_key(id))
+    }
+
+    /// Of rejects that are about to go, one that the user has given another rating
+    /// stays, though that is saved only after they went.
+    pub(super) fn spare_unrejected(&self, id: PhotoId) {
+        let is_about_rejects = |job: &&Job| job.rejected.is_some();
+        let Some(job) = self.files.job.as_ref().filter(is_about_rejects) else {
+            return;
+        };
+        let Some(&index) = self.index.get(&id) else {
+            return;
+        };
+        let photo = &self.photos[index];
+        let of_job = job.ids.get(&photo.primary);
+        if let (Some(&of_job), Some(worker)) = (of_job, &self.files.worker) {
+            worker.spare(of_job, photo.xmp.rating != Some(Rating::Rejected));
+        }
     }
 
     /// Remembers where the photos of the work going on are now.

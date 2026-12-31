@@ -81,7 +81,7 @@ use crate::watch::Watch;
 use apply::State;
 pub use clocks::{CameraPhotos, Forecast};
 use files::FileWork;
-pub use files::{FileProgress, STILL_MOVING, UndoHint};
+pub use files::{FileProgress, PUT_RIGHT_FIRST, STILL_MOVING, UndoHint};
 pub use folders::FolderChange;
 pub use framing::Focus;
 use memory::Memory;

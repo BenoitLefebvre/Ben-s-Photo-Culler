@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use culler_core::files::{Done, FilePlan, NEEDED, Role, Skipped, Stamp, Step, Unit, Work};
 use culler_core::{Photo, PhotoId};
@@ -15,8 +16,8 @@ use super::disk::{self, Copied, Moment, Placed, Problem, folder};
 use super::journal::Journal;
 use super::prepare::{before, has_new_sidecar, is_simple, photos_in, why_kept};
 use super::{
-    CHANGED, FileEvent, HAS_NO_TRASH, INTERNAL, Lot, Mover, Moves, NO_TRASH, Outcome, Rejected,
-    STOPPED, Tools, is_copy, name, repair,
+    CHANGED, FileEvent, HAS_NO_TRASH, INTERNAL, Lot, Mover, Moves, NO_TRASH, NOT_REJECTED, Outcome,
+    Rejected, STOPPED, Tools, is_copy, name, repair,
 };
 
 /// How many photos the journal is flushed for at once. A copy is slow enough to
@@ -43,6 +44,7 @@ pub(super) struct Runner<'a> {
     pub photos: HashMap<PhotoId, Photo>,
     /// If only photos that are still rejected may go: what is known of that.
     pub rejected: Option<HashMap<PhotoId, Rejected>>,
+    pub spared: Spared,
     settle: Settle<'a>,
     pub events: &'a dyn Fn(FileEvent),
     pub outcome: Outcome,
@@ -51,6 +53,10 @@ pub(super) struct Runner<'a> {
     /// Why all the rest is not done.
     end: Option<String>,
 }
+
+/// Rejects that the user has given another rating since they were asked for last.
+/// Locked only to look or to change it, never while a file is worked on.
+pub(super) type Spared = Arc<Mutex<HashSet<PhotoId>>>;
 
 /// Waits until the photos can be moved. `None` if that was stopped.
 pub(super) type Settle<'a> = &'a mut dyn FnMut(Mover) -> Option<Settled>;
@@ -114,6 +120,7 @@ impl<'a> Runner<'a> {
             mover: None,
             photos: HashMap::new(),
             rejected: None,
+            spared: Spared::default(),
             settle,
             events,
             outcome: Outcome::nothing(work),
@@ -339,6 +346,8 @@ impl<'a> Runner<'a> {
                 }
                 let why_kept =
                     (self.rejected.as_ref()).and_then(|rejected| why_kept(unit, rejected));
+                // Last, since the user can change it at any time.
+                let why_kept = why_kept.or_else(|| self.why_spared(unit));
                 if let Some(reason) = why_kept {
                     self.pass(journal, index);
                     self.report(index, unit, Err(Failure::new(reason, false)));
@@ -360,6 +369,12 @@ impl<'a> Runner<'a> {
         });
         let indices: Vec<usize> = begun.iter().map(|(index, _)| *index).collect();
         self.end_lot(journal, plan, &indices);
+    }
+
+    fn why_spared(&self, unit: &Unit) -> Option<&'static str> {
+        let spared = self.spared.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_spared = unit.photos.iter().any(|id| spared.contains(id));
+        is_spared.then_some(NOT_REJECTED)
     }
 
     fn pass(&mut self, journal: &mut Journal, index: usize) {

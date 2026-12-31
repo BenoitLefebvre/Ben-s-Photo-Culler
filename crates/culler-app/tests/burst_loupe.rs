@@ -847,12 +847,42 @@ fn everything_else_is_about_the_photo_on_screen_too() {
     window.until_text("1 file name copied, without extensions.");
     window.press_with(CMD | SHIFT, Key::R);
     window.until_text("Rename 1 photo");
-    window.until_text("2 more are hidden in closed stacks and are not renamed.");
     assert!(window.harness.query_all_by_label_contains("c.jpg").count() > 1);
+    assert!(
+        window
+            .harness
+            .query_by_label_contains("hidden in")
+            .is_none()
+    );
     assert_eq!(
         window.harness.query_all_by_label_contains("b.jpg").count(),
         0
     );
+}
+
+#[test]
+fn renaming_from_full_screen_is_about_the_photo_that_was_there_and_leaves_it_highlighted() {
+    let fixture = two_bursts();
+    // The grid would show this one for the burst.
+    rated(&fixture, "b", 3);
+    let mut window = at(&fixture, 7, "b", Key::F);
+    window.press(Key::ArrowRight);
+    assert_eq!(on_screen(&mut window), "c");
+    window.press_with(CMD | SHIFT, Key::R);
+    window.until_text("Rename 1 photo");
+    assert!(!window.app().is_full_screen());
+    assert!(
+        window
+            .harness
+            .query_by_label_contains("hidden in closed stacks")
+            .is_none()
+    );
+    assert_eq!(window.selected(), ["c"]);
+    window.press(Key::Escape);
+    window.harness.run_steps(3);
+    assert_eq!(window.app().mode, Mode::Grid);
+    assert_eq!(window.selected(), ["c"]);
+    assert_eq!(window.shown(), ["a", "c", "e", "f"]);
 }
 
 #[test]

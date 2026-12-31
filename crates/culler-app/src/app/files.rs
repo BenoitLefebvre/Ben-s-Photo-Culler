@@ -113,7 +113,7 @@ impl What {
 /// but may mean as well.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Scope {
-    photos: Vec<PhotoId>,
+    pub photos: Vec<PhotoId>,
     pub hidden: Vec<PhotoId>,
 }
 
@@ -368,7 +368,7 @@ impl CullerApp {
         self.files.ask(dialog);
     }
 
-    fn with_hidden(&self, photos: Vec<PhotoId>) -> Scope {
+    pub(super) fn with_hidden(&self, photos: Vec<PhotoId>) -> Scope {
         // In the loupe, the arrows go through those too.
         let hidden = match self.mode {
             Mode::Loupe => Vec::new(),

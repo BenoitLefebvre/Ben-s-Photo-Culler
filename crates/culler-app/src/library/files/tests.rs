@@ -1161,6 +1161,55 @@ fn a_reject_that_is_rated_after_the_order_stays() {
     assert!(main.exists());
 }
 
+/// All of them are in the lot that is being moved, and the ratings are not saved
+/// before that ends.
+#[test]
+fn a_reject_that_is_rated_while_others_go_stays_until_its_turn() {
+    let stop = Stop::default();
+    let wait = stop.clone();
+    let hook = move |moment, path: &Path| {
+        if moment == Moment::Step && path.ends_with("0.cr3") {
+            wait.wait();
+        }
+        Ok(())
+    };
+    let names = ["0.cr3", "a.cr3", "b.cr3", "c.cr3", "d.cr3"];
+    let mut desk = Desk::with(&names, Box::new(hook));
+    desk.stops.push(stop.clone());
+    for name in ["0", "a", "b", "c", "d"] {
+        fs::write(desk.path(&format!("in/{name}.xmp")), REJECTED).unwrap();
+    }
+    let ids = desk.rejected(5);
+    desk.library
+        .prepare_files(&ids, Order::TrashRejects, OnClash::Skip)
+        .unwrap();
+    let plan = desk.until(Library::take_prepared).plan;
+    desk.library.run_files(plan);
+    desk.until(|_| stop.is_reached().then_some(()));
+    let reject = Change {
+        rating: Some(Rating::Rejected),
+        label: None,
+    };
+    let label = Change {
+        rating: None,
+        label: Some(Some(culler_xmp::Label::Red)),
+    };
+    // The first one has begun to go.
+    desk.library.mark(&[ids[0], ids[1], ids[2]], rate(4));
+    desk.library.mark(&[ids[2]], reject);
+    desk.library.mark(&[ids[3]], label);
+    stop.open();
+    let outcome = desk.until(Library::take_outcome);
+    assert_eq!(outcome.done.len(), 4, "{:?}", outcome.failed);
+    assert_eq!(outcome.failed.len(), 1);
+    assert_eq!(outcome.failed[0].photo, desk.path("in/a.cr3"));
+    assert_eq!(outcome.failed[0].reason, "it is not rejected any more");
+    desk.until(|library| (library.pending_saves() == 0).then_some(()));
+    assert_eq!(desk.names("in"), ["a.cr3", "a.xmp"]);
+    let saved = fs::read_to_string(desk.path("in/a.xmp")).unwrap();
+    assert!(saved.contains("Rating=\"4\""), "{saved}");
+}
+
 /// Who goes on to another folder has still said yes to these.
 #[test]
 fn rejects_go_when_their_folder_was_closed() {

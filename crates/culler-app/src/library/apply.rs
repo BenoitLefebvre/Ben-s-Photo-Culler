@@ -530,6 +530,7 @@ impl Library {
             state.failed.clear();
             state.is_filled = false;
         }
+        self.spare_unrejected(id);
     }
 
     /// Queues what every photo needs, whether it is on screen or not: the

@@ -15,7 +15,8 @@ use culler_core::{
 };
 use eframe::egui;
 
-use super::{CullerApp, Said};
+use super::files::Scope;
+use super::{CullerApp, Mode, Said};
 use crate::files::{Order, Prepared};
 use crate::theme;
 use maker::Maker;
@@ -293,11 +294,17 @@ impl CullerApp {
         if photos.is_empty() {
             return self.say(Said::Text("Select photos to rename them.".into()));
         }
+        // Before full screen is left: there, the arrows reach every photo.
+        let Scope { photos, hidden } = self.with_hidden(photos);
         // The window is not drawn over a photo that is alone on the screen.
-        if self.is_full_screen() {
-            self.step_back();
+        if let Some(before) = self.loupe.full_screen.take() {
+            // Not `step_back`: a stack in the grid would show and highlight its
+            // best photo, not this one.
+            self.mode = before;
+            if before == Mode::Grid {
+                self.grid.reveal_focus();
+            }
         }
-        let hidden = self.stacks.hidden_behind(&photos);
         let text = self.settings.last_pattern.clone();
         self.rename = Some(RenameWindow::new(photos, hidden, text));
     }

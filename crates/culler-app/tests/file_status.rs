@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use culler_app::app::{Config, Mode};
 use culler_app::files::{How, Order, TrashCan};
 use culler_core::PhotoId;
-use culler_core::files::{FilePlan, OnClash};
+use culler_core::files::{FilePlan, OnClash, Work};
 use eframe::egui::{
     Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Rect, TouchPhase, Vec2, vec2,
 };
@@ -599,6 +599,48 @@ fn a_refusal_fits_however_much_was_cut_off() {
     }
 }
 
+/// There, the messages are not below, and not on screen at all.
+#[track_caller]
+fn refused_in_full_screen(other: &Path, size: Vec2, scale: f32) -> Window {
+    let fixture = leave_many_unsolved(3, other);
+    let mut window = Window::new(working(&fixture), size, scale);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the message", |app| app.library.leftover().is_some());
+    window.until("the photos", |app| app.library.progress() == (3, 3));
+    window.harness.run_ok();
+    window.click_cell("p0000.jpg", Modifiers::NONE);
+    window.press(Key::F);
+    window.press_with(CMD, Key::Backspace);
+    window.until_text("Earlier file work has to be put right first.");
+    window.harness.run_ok();
+    window
+}
+
+#[test]
+fn a_refusal_in_full_screen_says_where_to_look() {
+    let other = tempfile::tempdir().unwrap();
+    let mut window = refused_in_full_screen(other.path(), vec2(900.0, 600.0), 1.0);
+    assert!(window.app().is_full_screen());
+    let problem =
+        "Earlier file work has to be put right first. Leave full screen to see what to do.";
+    let screen = window.harness.ctx.content_rect();
+    assert!(screen.contains_rect(place(&window, problem)));
+    assert!(!has(&window, "below"));
+    window.click("Close");
+    // The same as a message over the photo.
+    window.app().library.run_files(FilePlan {
+        work: Work::Move,
+        units: Vec::new(),
+        skipped: Vec::new(),
+        left: Vec::new(),
+    });
+    window.harness.run_ok();
+    assert!(screen.contains_rect(place(&window, problem)));
+    window.press(Key::Escape);
+    assert!(has(&window, "must be looked at by hand"));
+    assert!(has(&window, "See the 3 messages below."));
+}
+
 /// Many photos stayed, and then work on as many was found cut off.
 #[track_caller]
 fn failed_and_cut_off(count: usize, other: &Path, size: Vec2, scale: f32) -> Window {
@@ -813,6 +855,10 @@ fn frames() {
         window.until_text("Earlier file work has to be put right first.");
         window.harness.run_ok();
         save(&mut window, "21-refused-over-many");
+
+        let other = tempfile::tempdir().unwrap();
+        let mut window = refused_in_full_screen(other.path(), size, scale);
+        save(&mut window, "23-refused-in-full-screen");
 
         let other = tempfile::tempdir().unwrap();
         let mut window = failed_and_cut_off(12, other.path(), size, scale);

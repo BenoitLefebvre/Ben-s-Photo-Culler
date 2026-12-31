@@ -1,5 +1,7 @@
 //! Short messages over the photos. None of them asks for anything.
 
+use std::borrow::Cow;
+
 use culler_xmp::Rating;
 use eframe::egui::{
     Align2, Area, Color32, CornerRadius, Frame, Id, Label, Margin, Order, Rect, RichText, Role,
@@ -8,6 +10,7 @@ use eframe::egui::{
 
 use super::{loupe_bar, marks, status};
 use crate::app::{CullerApp, Message, Said};
+use crate::library::PUT_RIGHT_FIRST;
 use crate::theme;
 
 /// How long the rating just given is shown.
@@ -182,7 +185,7 @@ pub fn errors(ui: &Ui, app: &mut CullerApp, rect: Rect) {
             format!("{what} with files. Esc shows more.")
         });
     }
-    lines.extend(app.library.notice().map(str::to_owned));
+    lines.extend((app.library.notice()).map(|it| in_place(app, it).into_owned()));
     lines.extend(app.library.folder_fault().map(str::to_owned));
     if app.problem.is_none() {
         lines.extend(app.library.decoder_fault().map(str::to_owned));
@@ -212,6 +215,14 @@ pub fn errors(ui: &Ui, app: &mut CullerApp, rect: Rect) {
             });
         });
     make_room(app, rect, shown.response.rect);
+}
+
+/// `text`, which may say where a message is. In full screen it is nowhere.
+pub fn in_place<'a>(app: &CullerApp, text: &'a str) -> Cow<'a, str> {
+    match app.is_full_screen() && text.starts_with(PUT_RIGHT_FIRST) {
+        true => format!("{PUT_RIGHT_FIRST} Leave full screen to see what to do.").into(),
+        false => text.into(),
+    }
 }
 
 /// Lets what is shown for a moment go above another message at `place`, if there

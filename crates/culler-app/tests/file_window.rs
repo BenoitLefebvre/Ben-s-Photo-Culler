@@ -1195,6 +1195,42 @@ fn from_the_large_view_exactly_the_photo_on_screen_goes_also_a_hidden_one() {
 }
 
 #[test]
+fn a_reject_on_screen_counts_as_shown_also_when_a_stack_or_the_filter_hides_it() {
+    let ways = [Key::Space, Key::F];
+    for (way, is_filtered) in ways.into_iter().flat_map(|it| [(it, false), (it, true)]) {
+        let desk = long_burst();
+        rejected(&desk.fixture, "f.xmp");
+        if !is_filtered {
+            rejected(&desk.fixture, "d.xmp");
+        }
+        let mut window = desk.window(8);
+        if is_filtered {
+            window.filter_by(&[(Section::Ratings, Value::Missing)]);
+            window.harness.run_steps(5);
+        }
+        assert_eq!(window.shown(), ["a", "b"]);
+        select(&mut window, &["b"]);
+        window.press(way);
+        window.press(Key::ArrowRight);
+        window.press(Key::ArrowRight);
+        if is_filtered {
+            window.press(Key::X);
+            assert_on_screen(&mut window, "d", "3 of 6");
+        } else {
+            assert_on_screen(&mut window, "d", "3 of 7");
+        }
+        choose_in_view(&mut window, "Move 2 rejects to Trash…");
+        until_button(&mut window, "Move to Trash");
+        assert_has(&window, "1 of them is not shown now");
+        click_button(&mut window, "Leave it out");
+        until_button(&mut window, "Move to Trash");
+        click_button(&mut window, "Move to Trash");
+        until_done(&mut window);
+        assert_eq!(names(&desk.trash), ["d.jpg", "d.xmp"]);
+    }
+}
+
+#[test]
 fn keys_for_the_trash_that_come_too_early_trash_nothing() {
     for way in [Key::Space, Key::F] {
         let desk = long_burst();

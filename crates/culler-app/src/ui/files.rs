@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 
 use super::status::{self, count, plural};
-use super::{marks, photo_menu};
+use super::{marks, message, photo_menu};
 use crate::app::CullerApp;
 use crate::app::files::{FileDialog, Stage, What, sizes};
 use crate::command::Command;
@@ -269,7 +269,7 @@ fn about(ui: &mut Ui, app: &CullerApp, dialog: &FileDialog) {
     let to = dialog.to.as_deref().map(crate::tree::name);
     let to = to.unwrap_or_default();
     match &dialog.stage {
-        Stage::Refused(problem) => return warning(ui, problem),
+        Stage::Refused(problem) => return warning(ui, &message::in_place(app, problem)),
         Stage::Saving if dialog.to.is_none() && !dialog.what.is_trash() => return,
         Stage::Saving if app.library.pending_saves() > 0 => {
             return weak(ui, "Saving the ratings…");

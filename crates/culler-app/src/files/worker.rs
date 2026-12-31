@@ -5,7 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,7 @@ use super::prepare::{photos_in, prepare};
 use super::repair::{
     Leftover, contents, forget_leftover, is_away, is_readable, leftover, repair_noting,
 };
-use super::run::{Runner, Settled, mains};
+use super::run::{Runner, Settled, Spared, mains};
 use super::{
     CHANGED, FileEvent, INTERNAL, Mover, Order, Outcome, Prepared, Rejected, STOPPED, Tools,
 };
@@ -41,6 +41,7 @@ pub struct FileWorker {
     commands: Option<Sender<Command>>,
     /// Of the run that was asked for last.
     stop: Mutex<Arc<AtomicBool>>,
+    spared: Spared,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -67,11 +68,14 @@ impl FileWorker {
         tools: Tools,
     ) -> Self {
         let (commands, received) = channel();
+        let spared = Spared::default();
+        let same = Arc::clone(&spared);
         let work = move || {
             Thread {
                 journal,
                 events,
                 tools,
+                spared: same,
                 received,
                 waiting: VecDeque::new(),
                 last: None,
@@ -85,6 +89,7 @@ impl FileWorker {
         Self {
             commands: Some(commands),
             stop: Mutex::default(),
+            spared,
             // Without a thread, each command says so by a missing answer.
             thread: thread.ok(),
         }
@@ -96,6 +101,7 @@ impl FileWorker {
         Self {
             commands: Some(channel().0),
             stop: Mutex::default(),
+            spared: Spared::default(),
             thread: None,
         }
     }
@@ -109,6 +115,7 @@ impl FileWorker {
     /// Carries out the plan of the last `Prepared`. If it is about photos, that
     /// begins only after `settled`, since saving a rating can make a new sidecar.
     pub fn run(&self, plan: FilePlan) {
+        self.spared().clear();
         let stop = Arc::<AtomicBool>::default();
         *self.stop.lock().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&stop);
         self.send(Command::Run(plan, stop));
@@ -134,6 +141,20 @@ impl FileWorker {
             rejected,
             mover,
         }));
+    }
+
+    /// Whether this photo of a run of `Order::TrashRejects` is to stay after all.
+    /// Unlike `settled_rejects`, this counts at once, for all that is not on its
+    /// way yet.
+    pub fn spare(&self, id: PhotoId, is_spared: bool) {
+        match is_spared {
+            true => self.spared().insert(id),
+            false => self.spared().remove(&id),
+        };
+    }
+
+    fn spared(&self) -> MutexGuard<'_, HashSet<PhotoId>> {
+        self.spared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Ends the last run after the photo that it is at. A photo that is only
@@ -196,6 +217,7 @@ struct Thread {
     journal: PathBuf,
     events: Box<dyn Fn(FileEvent) + Send>,
     tools: Tools,
+    spared: Spared,
     received: Receiver<Command>,
     /// What came while a run waited for its photos.
     waiting: VecDeque<Command>,
@@ -389,6 +411,7 @@ impl Thread {
             runner.mover = Some(settled.mover);
             if let Order::TrashRejects = last.order {
                 runner.rejected = Some(settled.rejected);
+                runner.spared = Arc::clone(&self.spared);
             }
             match again {
                 Ok((plan, lost)) => {
