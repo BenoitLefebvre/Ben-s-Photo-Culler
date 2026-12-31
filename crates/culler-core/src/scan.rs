@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, DirEntry};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use culler_xmp::XmpData;
 use unicode_normalization::UnicodeNormalization;
@@ -264,7 +264,18 @@ pub(crate) fn arrange(
     photos
 }
 
+/// Drives that do not know the date give the first one they can write: the start
+/// of 1970, or 1 January 1980 in local time on those from the time of DOS.
+fn real_creation(time: SystemTime) -> Option<SystemTime> {
+    /// The end of that day in the last time zone to have it.
+    const FIRST: Duration = Duration::from_secs(3653 * 86_400 + 12 * 3600);
+    (time > SystemTime::UNIX_EPOCH + FIRST).then_some(time)
+}
+
 fn unpaired(path: PathBuf, kind: FileKind, metadata: io::Result<fs::Metadata>) -> Photo {
+    // Some drives have no such date.
+    let created = metadata.as_ref().ok().and_then(|m| m.created().ok());
+    let created = created.and_then(real_creation);
     let (size, modified, problem) = match metadata.and_then(|m| Ok((m.len(), m.modified()?))) {
         Ok((size, modified)) => (size, modified, None),
         Err(e) => (0, SystemTime::UNIX_EPOCH, Some(e.to_string())),
@@ -279,7 +290,9 @@ fn unpaired(path: PathBuf, kind: FileKind, metadata: io::Result<fs::Metadata>) -
         paired: Vec::new(),
         kind,
         size,
+        paired_size: 0,
         modified,
+        created,
         modified_day: 0,
         xmp: XmpData::default(),
         captured: None,
@@ -299,6 +312,7 @@ fn pair(group: Vec<Photo>) -> Vec<Photo> {
         .into_iter()
         .partition(|p| matches!(p.kind, FileKind::Jpeg | FileKind::Heif));
     if let Some(raw) = rest.iter_mut().find(|p| p.kind == FileKind::Raw) {
+        raw.paired_size = companions.iter().map(|p| p.size).sum();
         raw.paired = companions.into_iter().map(|p| p.primary).collect();
     }
     rest
@@ -373,6 +387,16 @@ fn shared_sidecar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_creation_date_that_only_means_unknown_is_none() {
+        let day = |days: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(days * 86_400);
+        // 1 January 1980, in any time zone.
+        for unknown in [day(0), day(3652) - Duration::from_secs(50_400), day(3653)] {
+            assert_eq!(real_creation(unknown), None);
+        }
+        assert_eq!(real_creation(day(20_000)), Some(day(20_000)));
+    }
 
     /// Arranges made-up files, which may differ only in case on any disk.
     fn arranged(files: &[&str], sidecars: &[&str], content: &str) -> Vec<(String, String, bool)> {

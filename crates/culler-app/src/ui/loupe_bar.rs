@@ -11,14 +11,26 @@ use crate::app::CullerApp;
 use crate::command::Command;
 use crate::library::Look;
 use crate::theme;
-use crate::zoom::DefaultZoom;
+use crate::zoom::{DefaultZoom, View};
 
-/// How near the pointer has to come to the upper edge in full screen. More than
-/// the menu bar and the title that macOS brings out there.
-const EDGE: f32 = 90.0;
+/// How near the pointer has to come to the upper edge in full screen. Little, as
+/// the bar covers a part of the photo.
+const EDGE: f32 = 24.0;
+/// How far it may go from there before the bar leaves. As far as the menu bar and
+/// the title that macOS brings out there, which hide this bar at first.
+const STAY: f32 = 70.0;
 
 pub fn percent(factor: f32) -> String {
     format!("{:.0}%", factor * 100.0)
+}
+
+/// How large the photo is shown.
+pub fn zoom_text(view: &View) -> String {
+    let percent = percent(view.factor());
+    match view.is_fit() {
+        true => format!("Fit, {percent}"),
+        false => percent,
+    }
 }
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
@@ -31,8 +43,12 @@ pub fn show_at_edge(ui: &Ui, app: &mut CullerApp, rect: Rect) {
     let id = Id::unique("bar in full screen");
     let height: f32 = ui.data(|data| data.get_temp(id)).unwrap_or(0.0);
     let pointer = ui.ctx().pointer_hover_pos();
-    let is_near = pointer.is_some_and(|at| at.y < rect.top() + EDGE.max(height));
-    let has_menu = height > 0.0 && Popup::is_any_open(ui.ctx());
+    let is_open = height > 0.0;
+    let reach = if is_open { STAY.max(height) } else { EDGE };
+    // Moving the photo up there is no wish for the bar.
+    let is_dragging = !is_open && ui.input(|input| input.pointer.any_down());
+    let is_near = !is_dragging && pointer.is_some_and(|at| at.y < rect.top() + reach);
+    let has_menu = is_open && Popup::is_any_open(ui.ctx());
     if !is_near && !has_menu {
         ui.data_mut(|data| data.insert_temp(id, 0.0_f32));
         return;
@@ -85,13 +101,7 @@ fn group(ui: &mut Ui, width: f32, contents: impl FnOnce(&mut Ui)) {
 }
 
 fn zoom(ui: &mut Ui, app: &mut CullerApp) {
-    let text = app.loupe_view().map_or(String::new(), |view| {
-        let percent = percent(view.factor());
-        match view.is_fit() {
-            true => format!("Fit, {percent}"),
-            false => percent,
-        }
-    });
+    let text = app.loupe_view().map_or(String::new(), zoom_text);
     // Always as wide, so that nothing beside it moves while zooming.
     let (rect, response) = ui.allocate_exact_size(vec2(62.0, 22.0), Sense::hover());
     response.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("Zoom: {text}")));
@@ -131,7 +141,9 @@ fn look(ui: &mut Ui, app: &mut CullerApp) {
         ui.selectable_value(&mut wanted, Look::Edited, "Edited")
             .on_hover_text("With the edits from Camera Raw or Lightroom (O)");
         ui.selectable_value(&mut wanted, Look::Original, "Original")
-            .on_hover_text("As the camera made it, with the crop (O)");
+            .on_hover_text(
+                "Without the edits: close to the camera's own picture, with the crop (O)",
+            );
     });
     if wanted != app.look {
         app.run(Command::ToggleLook);

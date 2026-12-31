@@ -3,12 +3,16 @@
 
 use culler_core::PhotoId;
 use culler_xmp::{Label, Rating};
-use eframe::egui::{self, Pos2, ViewportCommand};
+use eframe::egui::{self, MouseWheelSource, Pos2, TouchPhase, ViewportCommand};
 
 use super::{CullerApp, Mode};
 use crate::theme;
 use crate::tiles::Tiles;
+use crate::wheel::Wheel;
 use crate::zoom::{View, Zoom};
+
+/// Scrolling with longer pauses than this has begun anew.
+const COASTING: f64 = 0.15;
 
 /// Where to zoom in: around a click, or around the pointer if it is on the
 /// photo.
@@ -25,9 +29,20 @@ pub(crate) struct LoupeState {
     /// The photo shown, and since when.
     pub photo: Option<PhotoId>,
     pub since: f64,
+    wheel: Wheel,
+    /// How many steps up, or down if negative, it was turned in this frame.
+    pub steps: i32,
+    /// When the wheel or trackpad last turned, wherever that was.
+    scrolled: Option<f64>,
+    /// It has not stopped since before the photo was shown.
+    pub is_coasting: bool,
     /// To zoom in or out, as soon as the size of the photo is known.
     pub toggle: Option<Around>,
     pub view: Option<View>,
+    /// When the zoom last changed, while that is shown, and how much of the
+    /// space below that is taken. See `Message::raised`.
+    pub zoomed: Option<f64>,
+    pub zoom_raised: f32,
     /// The large image and the one with every pixel.
     pub large: Tiles,
     pub full: Tiles,
@@ -61,6 +76,30 @@ impl LoupeState {
         self.leave(keeps_zoom);
         self.photo = Some(photo);
         self.since = now;
+        self.is_coasting = self.scrolled.is_some_and(|time| now - time < COASTING);
+    }
+
+    /// egui spreads a turn of the wheel over several frames, to scroll smoothly.
+    /// Steps have to be counted from the events themselves.
+    fn turn_wheel(&mut self, events: &[egui::Event], now: f64) {
+        if self.scrolled.is_none_or(|time| now - time >= COASTING) {
+            self.is_coasting = false;
+        }
+        self.steps = 0;
+        for event in events {
+            let egui::Event::MouseWheel { phase, source, .. } = event else {
+                continue;
+            };
+            let is_new = *phase == TouchPhase::Start && *source != MouseWheelSource::Momentum;
+            if is_new {
+                self.is_coasting = false;
+            }
+            self.scrolled = Some(now);
+            self.steps += self.wheel.turn(event, now);
+        }
+        if self.is_coasting {
+            self.steps = 0;
+        }
     }
 
     /// Frees what belongs to the photo.
@@ -68,8 +107,11 @@ impl LoupeState {
         if !keeps_zoom {
             self.zoom = Zoom::FIT;
         }
-        self.photo = None;
+        if self.photo.take().is_some() {
+            self.toggle = None;
+        }
         self.view = None;
+        self.zoomed = None;
         self.waiting = None;
         self.large.clear();
         self.full.clear();
@@ -94,6 +136,9 @@ pub(crate) struct Message {
     pub said: Option<Said>,
     /// When it was first drawn.
     pub since: Option<f64>,
+    /// How much of the space below is taken by other messages. It stays above
+    /// them, and does not come down when they go.
+    pub raised: f32,
 }
 
 impl CullerApp {
@@ -101,6 +146,7 @@ impl CullerApp {
         self.message = Message {
             said: Some(said),
             since: None,
+            raised: 0.0,
         };
     }
 
@@ -156,6 +202,12 @@ impl CullerApp {
     /// Brings the window in line with what the commands have changed. To be
     /// called in each frame before drawing.
     pub(super) fn update_loupe(&mut self, ctx: &egui::Context) {
+        let state = &mut self.loupe;
+        ctx.input(|input| state.turn_wheel(&input.events, input.time));
+        // What it says is about a part of the window that is hidden.
+        if self.is_full_screen() && self.quit.is_open() {
+            self.step_back();
+        }
         let is_full = ctx.input(|input| input.viewport().fullscreen);
         let window = &mut self.loupe.window;
         if is_full != Some(true) {

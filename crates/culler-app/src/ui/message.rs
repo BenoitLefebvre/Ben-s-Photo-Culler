@@ -6,7 +6,7 @@ use eframe::egui::{
     Sense, Stroke, Ui, WidgetInfo, pos2, vec2,
 };
 
-use super::{marks, status};
+use super::{loupe_bar, marks, status};
 use crate::app::{CullerApp, Message, Said};
 use crate::theme;
 
@@ -14,6 +14,12 @@ use crate::theme;
 const MARKS_TIME: f64 = 1.2;
 /// How long a sentence is shown.
 const TEXT_TIME: f64 = 6.0;
+/// The size of the text that says how large the photo is shown.
+const LARGE: f32 = 28.0;
+/// How wide that is at most.
+const ZOOM_WIDTH: f32 = 170.0;
+/// How wide a message may get.
+const WIDTH: f32 = 560.0;
 
 fn frame() -> Frame {
     Frame::new()
@@ -25,6 +31,11 @@ fn frame() -> Frame {
 
 /// Shows what is to be said for a moment, at the lower end of `rect`.
 pub fn show(ui: &Ui, app: &mut CullerApp, rect: Rect) {
+    said(ui, app, rect);
+    zoom(ui, app, rect);
+}
+
+fn said(ui: &Ui, app: &mut CullerApp, rect: Rect) {
     let Some(said) = app.message.said.clone() else {
         return;
     };
@@ -54,11 +65,11 @@ pub fn show(ui: &Ui, app: &mut CullerApp, rect: Rect) {
             Sense::hover()
         })
         .pivot(Align2::CENTER_BOTTOM)
-        .fixed_pos(rect.center_bottom() - vec2(0.0, 22.0))
+        .fixed_pos(rect.center_bottom() - vec2(0.0, app.message.raised + 22.0))
         .constrain_to(rect)
         .fade_in(false);
     let shown = area.show(ui.ctx(), |ui| {
-        ui.set_max_width((rect.width() - 24.0).min(560.0));
+        ui.set_max_width((rect.width() - 24.0).min(WIDTH));
         frame().show(ui, |ui| match said {
             Said::Text(text) => {
                 ui.add(Label::new(text).wrap());
@@ -83,9 +94,41 @@ pub fn show(ui: &Ui, app: &mut CullerApp, rect: Rect) {
             }
         });
     });
+    let place = shown.response.rect;
     if is_text && shown.response.clicked() {
         app.message = Message::default();
+    } else {
+        let taken = taken_by(rect, place, ZOOM_WIDTH);
+        app.loupe.zoom_raised = app.loupe.zoom_raised.max(taken);
     }
+}
+
+/// How large the photo is shown, for a moment after that has changed. Above all
+/// other messages, which are of more use later.
+fn zoom(ui: &Ui, app: &mut CullerApp, rect: Rect) {
+    let (Some(since), Some(view)) = (app.loupe.zoomed, app.loupe_view()) else {
+        return;
+    };
+    let text = loupe_bar::zoom_text(view);
+    let left = MARKS_TIME - (ui.input(|input| input.time) - since);
+    if left <= 0.0 {
+        app.loupe.zoomed = None;
+        return;
+    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_secs_f64(left));
+    Area::new(Id::unique("zoom"))
+        .order(Order::Middle)
+        .interactable(false)
+        .pivot(Align2::CENTER_BOTTOM)
+        .fixed_pos(rect.center_bottom() - vec2(0.0, app.loupe.zoom_raised + 22.0))
+        .constrain_to(rect)
+        .fade_in(false)
+        .show(ui.ctx(), |ui| {
+            frame().show(ui, |ui| {
+                ui.add(Label::new(RichText::new(text).size(LARGE)).extend());
+            });
+        });
 }
 
 /// Five stars, or that the photo is rejected.
@@ -118,13 +161,14 @@ fn rating_marks(ui: &mut Ui, rating: Option<Rating>) {
 }
 
 /// In full screen the list of problems is hidden, but not that there is one.
-pub fn errors(ui: &Ui, app: &CullerApp, rect: Rect) {
+pub fn errors(ui: &Ui, app: &mut CullerApp, rect: Rect) {
     let new = app
         .library
         .errors()
         .len()
         .checked_sub(app.loupe.known_errors);
-    let mut lines = Vec::new();
+    let mut lines = Vec::from_iter(app.problem.clone());
+    lines.extend(app.settings_problem().map(str::to_owned));
     if let Some(count @ 1..) = new {
         let what = status::plural(count, "rating or label change");
         let verb = if count == 1 { "was" } else { "were" };
@@ -132,11 +176,13 @@ pub fn errors(ui: &Ui, app: &CullerApp, rect: Rect) {
     }
     lines.extend(app.library.notice().map(str::to_owned));
     lines.extend(app.library.folder_fault().map(str::to_owned));
-    lines.extend(app.library.decoder_fault().map(str::to_owned));
+    if app.problem.is_none() {
+        lines.extend(app.library.decoder_fault().map(str::to_owned));
+    }
     if lines.is_empty() {
         return;
     }
-    Area::new(Id::unique("problems in full screen"))
+    let shown = Area::new(Id::unique("problems in full screen"))
         .order(Order::Middle)
         .interactable(false)
         .fixed_pos(rect.left_bottom() + vec2(12.0, -12.0))
@@ -157,6 +203,27 @@ pub fn errors(ui: &Ui, app: &CullerApp, rect: Rect) {
                 });
             });
         });
+    make_room(app, rect, shown.response.rect);
+}
+
+/// Lets what is shown for a moment go above another message at `place`, if there
+/// is no room beside it.
+fn make_room(app: &mut CullerApp, rect: Rect, place: Rect) {
+    let raised = &mut app.message.raised;
+    *raised = raised.max(taken_by(rect, place, WIDTH));
+    let raised = &mut app.loupe.zoom_raised;
+    *raised = raised.max(taken_by(rect, place, ZOOM_WIDTH));
+}
+
+/// The height that something at `place` takes at the lower end of `rect`, from
+/// something in the middle that is `width` wide.
+fn taken_by(rect: Rect, place: Rect, width: f32) -> f32 {
+    let half = (width / 2.0).min(rect.width() / 2.0) + 12.0;
+    let middle = rect.center().x - half..=rect.center().x + half;
+    match place.right() > *middle.start() && place.left() < *middle.end() {
+        true => rect.bottom() - place.top(),
+        false => 0.0,
+    }
 }
 
 /// Why there is no photo.
@@ -171,7 +238,7 @@ pub fn in_the_middle(ui: &Ui, rect: Rect, text: &str) {
 }
 
 /// Something about the image, in its lower right corner.
-pub fn in_the_corner(ui: &Ui, rect: Rect, text: &str) {
+pub fn in_the_corner(ui: &Ui, app: &mut CullerApp, rect: Rect, text: &str) {
     let width = (rect.width() - 40.0).clamp(80.0, 420.0);
     let font = theme::small();
     let galley = ui
@@ -181,6 +248,7 @@ pub fn in_the_corner(ui: &Ui, rect: Rect, text: &str) {
     let place = Align2::RIGHT_BOTTOM.anchor_size(corner, galley.size());
     announce(ui, place, text);
     let plate = place.expand2(vec2(8.0, 4.0));
+    make_room(app, rect, plate);
     let fill = theme::PANEL.gamma_multiply(0.9);
     ui.painter().rect_filled(plate, CornerRadius::same(4), fill);
     ui.painter().galley(place.min, galley, theme::TEXT);

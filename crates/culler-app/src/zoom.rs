@@ -18,6 +18,10 @@ use serde::{Deserialize, Serialize};
 pub const GREATEST: f32 = 8.0;
 /// Zooms this close to each other look the same.
 const SAME: f32 = 1.001;
+/// Where the wheel stops between the whole photo and `GREATEST`.
+const STEPS: [f32; 10] = [0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, GREATEST];
+/// How much larger than the whole photo the first of them has to be.
+const APART: f32 = 1.1;
 
 /// How far a click zooms in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -187,6 +191,22 @@ impl View {
         })
     }
 
+    /// Zooms by `steps`, down if negative, to the next of the usual sizes. What
+    /// is at `at` stays there.
+    pub fn stepped(&self, steps: i32, at: Pos2) -> Zoom {
+        let is_apart = |step: &f32| *step >= self.fit * APART;
+        let mut factor = self.factor();
+        for _ in 0..steps.unsigned_abs() {
+            let mut sizes = STEPS.into_iter().filter(is_apart);
+            factor = if steps > 0 {
+                sizes.find(|&s| s > factor * SAME).unwrap_or(factor)
+            } else {
+                sizes.rfind(|&s| s < factor / SAME).unwrap_or(self.fit)
+            };
+        }
+        self.zoomed(factor, at)
+    }
+
     /// Moves the photo along with the pointer.
     pub fn panned(&self, by: Vec2) -> Zoom {
         let scaled = self.size * self.factor() / self.pixels_per_point;
@@ -302,9 +322,10 @@ fn turn(v: Vec2, angle: f32) -> Vec2 {
 }
 
 /// The size in full pixels of the photo that `image` is a smaller version of.
-/// If the photo is known to be of another shape, `image` is of an earlier
-/// state, and keeps its own shape rather than be stretched.
-pub fn full_size(framing: Option<&Framing>, image: (u32, u32)) -> Vec2 {
+/// `is_current` says that it shows the photo as it is now. Then it may be a
+/// little wider or higher, as cameras round the size of previews. An image from
+/// before a change of the crop keeps its own shape rather than be stretched.
+pub fn full_size(framing: Option<&Framing>, image: (u32, u32), is_current: bool) -> Vec2 {
     let image = vec2(image.0 as f32, image.1 as f32);
     let Some(framing) = framing else {
         return image;
@@ -314,14 +335,21 @@ pub fn full_size(framing: Option<&Framing>, image: (u32, u32)) -> Vec2 {
     // Should the orientation be wrong or missing, the other way may fit.
     let fitting = [size, size.yx()]
         .into_iter()
-        .find(|&s| is_same_shape(s, image));
+        .find(|&s| is_same_shape(s, image, is_current));
     fitting.unwrap_or_else(|| image * (size.max_elem() / image.max_elem()).max(1.0))
 }
 
 /// Whether an image of size `image` can be one of `size`, scaled and rounded.
-pub fn is_same_shape(size: Vec2, image: Vec2) -> bool {
+fn is_same_shape(size: Vec2, image: Vec2, is_current: bool) -> bool {
+    /// A little more than the decoder accepts.
+    const PREVIEW: f32 = 0.025;
     let scaled = size * (image.max_elem() / size.max_elem());
-    (scaled - image).abs().max_elem() <= 1.0
+    let allowed = if is_current {
+        (image.max_elem() * PREVIEW).max(1.0)
+    } else {
+        1.0
+    };
+    (scaled - image).abs().max_elem() <= allowed
 }
 
 #[cfg(test)]
@@ -525,6 +553,96 @@ mod tests {
         }
     }
 
+    /// The zooms that single steps lead to from `start`, until nothing changes.
+    fn way(size: Vec2, start: Zoom, step: i32) -> Vec<f32> {
+        let area = Rect::from_min_size(pos2(10.0, 20.0), vec2(600.0, 400.0));
+        let mut view = View::new(size, area, 1.0, start);
+        let at = view.rect().lerp_inside(vec2(0.3, 0.4));
+        let point = view.to_shown(at);
+        let mut way = Vec::new();
+        loop {
+            let next = View::new(size, area, 1.0, view.stepped(step, at));
+            if next.factor() == view.factor() {
+                return way;
+            }
+            // On the way back, the edges may come in from where a step up began.
+            let moved = next.to_screen(point) - at;
+            let is_still = step < 0 || moved.length() < 1.5;
+            assert!(is_still, "{moved:?} at {}", next.factor());
+            view = next;
+            way.push(view.factor());
+        }
+    }
+
+    #[test]
+    fn steps_go_through_the_usual_sizes_and_back() {
+        let usual = [0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        // Shown whole at 10%.
+        let size = vec2(6000.0, 4000.0);
+        assert_eq!(way(size, Zoom::FIT, 1), usual);
+        let greatest = Zoom {
+            factor: Some(8.0),
+            ..Zoom::FIT
+        };
+        let mut back = usual;
+        back.reverse();
+        assert_eq!(way(size, greatest, -1)[..9], back[1..]);
+        assert_eq!(way(size, greatest, -1)[9..], [0.1]);
+        assert!(way(size, Zoom::FIT, -1).is_empty());
+        assert_eq!(way(size, Zoom::FIT, 3), [1.5, 4.0, 7.0, 8.0]);
+    }
+
+    #[test]
+    fn steps_from_between_lead_to_the_nearest_usual_size() {
+        let size = vec2(6000.0, 4000.0);
+        let between = |factor| Zoom {
+            factor: Some(factor),
+            ..Zoom::FIT
+        };
+        assert_eq!(way(size, between(0.7), 1)[..2], [1.0, 1.5]);
+        assert_eq!(way(size, between(0.7), -1), [0.5, 0.1]);
+        assert_eq!(way(size, between(0.2), -1), [0.1]);
+        assert_eq!(way(size, between(2.0004), 1)[0], 3.0, "that was 200%");
+    }
+
+    #[test]
+    fn steps_that_hardly_differ_from_the_whole_photo_are_left_out() {
+        // The photo fits at 49%, 46%, 45%, 50% and 51%.
+        for (width, first) in [
+            (1224.0, 1.0),
+            (1304.0, 1.0),
+            (1334.0, 0.5),
+            (1200.0, 1.0),
+            (1176.0, 1.0),
+        ] {
+            let size = vec2(width, width / 1.5);
+            assert_eq!(way(size, Zoom::FIT, 1)[0], first, "{width}");
+            let start = Zoom {
+                factor: Some(1.5),
+                ..Zoom::FIT
+            };
+            let down = way(size, start, -1);
+            assert_eq!(down.len(), if first == 0.5 { 3 } else { 2 }, "{width}");
+        }
+        // A small photo is shown at 100%.
+        assert_eq!(way(vec2(60.0, 40.0), Zoom::FIT, 1)[..2], [1.5, 2.0]);
+    }
+
+    #[test]
+    fn a_preview_of_almost_the_same_shape_stands_for_the_whole_photo() {
+        let framing = Framing {
+            stored: (6000, 4000),
+            orientation: 1,
+            crop: None,
+        };
+        let size = |image, is_current| full_size(Some(&framing), image, is_current);
+        assert_eq!(size((1616, 1080), true), LANDSCAPE);
+        assert_eq!(size((1080, 1616), true), PORTRAIT);
+        // From before a crop, it would be stretched.
+        assert_ne!(size((1616, 1080), false), LANDSCAPE);
+        assert_eq!(size((500, 500), true), vec2(6000.0, 6000.0));
+    }
+
     #[test]
     fn a_smaller_image_tells_the_way_up_and_keeps_its_shape() {
         let framing = Framing {
@@ -532,12 +650,12 @@ mod tests {
             orientation: 1,
             crop: None,
         };
-        let size = |image| full_size(Some(&framing), image);
+        let size = |image| full_size(Some(&framing), image, false);
         assert_eq!(size((512, 341)), LANDSCAPE);
         // The file says nothing about being upright.
         assert_eq!(size((341, 512)), PORTRAIT);
         // Made before a crop that is new.
         assert_eq!(size((500, 500)), vec2(6000.0, 6000.0));
-        assert_eq!(full_size(None, (60, 40)), vec2(60.0, 40.0));
+        assert_eq!(full_size(None, (60, 40), true), vec2(60.0, 40.0));
     }
 }

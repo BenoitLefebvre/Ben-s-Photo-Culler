@@ -22,4 +22,5 @@ pub mod tree;
 mod ui;
 pub mod unsaved;
 mod watch;
+mod wheel;
 pub mod zoom;

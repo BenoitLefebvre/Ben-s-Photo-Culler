@@ -1,5 +1,7 @@
 //! The details of a photo, and one large photo: zoom, full screen, look.
 
+#[path = "support/raw.rs"]
+mod raw;
 mod support;
 #[path = "support/window.rs"]
 mod window;
@@ -8,11 +10,12 @@ use std::sync::OnceLock;
 
 use culler_app::app::Mode;
 use culler_app::library::Look;
+use culler_app::quit::Quit;
 use culler_app::zoom::{DefaultZoom, View};
 use culler_core::{Section, Value};
 use eframe::egui::{
-    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, Rect, TouchPhase,
-    Vec2, ViewportCommand, pos2, vec2,
+    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Popup, Pos2, Rect,
+    Role, TouchPhase, Vec2, ViewportCommand, pos2, vec2,
 };
 use egui_kittest::kittest::Queryable;
 use support::*;
@@ -66,7 +69,7 @@ fn settled(window: &mut Window) {
     window.until("the photo in the loupe", |app| {
         let id = app.selection.focused().unwrap();
         let look = app.look;
-        app.library.is_read(id)
+        app.library.has_metadata_answer(id)
             && matches!(
                 app.library.image(id, Size::Large, look),
                 ImageState::Ready(_)
@@ -97,15 +100,22 @@ fn click_at(window: &mut Window, pos: Pos2) {
     window.harness.run_steps(3);
 }
 
-fn scroll(window: &mut Window, points: f32) {
-    window.harness.event(Event::MouseWheel {
-        unit: MouseWheelUnit::Point,
-        delta: vec2(0.0, points),
-        phase: TouchPhase::Move,
-        source: MouseWheelSource::Unknown,
+fn wheel(unit: MouseWheelUnit, amount: f32, phase: TouchPhase, from: MouseWheelSource) -> Event {
+    Event::MouseWheel {
+        unit,
+        delta: vec2(0.0, amount),
+        phase,
+        source: from,
         modifiers: Modifiers::NONE,
-    });
-    window.harness.run_steps(20);
+    }
+}
+
+/// Turns the wheel of a mouse by one notch, up or down.
+fn notch(window: &mut Window, lines: f32) {
+    let from = MouseWheelSource::Wheel;
+    let event = wheel(MouseWheelUnit::Line, lines, TouchPhase::Move, from);
+    window.harness.event(event);
+    window.harness.run_steps(2);
 }
 
 /// What the window was told about full screen in the frames of `act`.
@@ -215,6 +225,60 @@ fn stars_and_labels_in_the_details_count_for_what_is_selected() {
     window.click("5 stars (5) in the details");
     assert_eq!(window.rating("a"), STARS(2));
     assert_eq!(window.rating("b"), STARS(5));
+}
+
+#[test]
+fn the_click_that_closes_a_menu_rates_and_zooms_nothing() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.press(Key::ArrowRight);
+    let id = window.id("a");
+    let marks = [
+        "4 stars (4) in the details",
+        "Reject (X) in the details",
+        "Red label (6) in the details",
+    ];
+    let click_beside = |window: &mut Window, menu: &str, at: &str| {
+        let before = window.app().photo(id).unwrap().xmp.clone();
+        window.harness.run_steps(40);
+        let is_open = |window: &Window| Popup::is_any_open(&window.harness.ctx);
+        let at = window.harness.get_by_label(at).rect().center();
+        window.harness.get_by_role(Role::ComboBox).click();
+        window.harness.run();
+        assert!(is_open(window), "{menu}, {at:?}");
+        click_at(window, at);
+        window.harness.run();
+        assert!(!is_open(window), "{menu}, {at:?}");
+        let after = window.app().photo(id).unwrap().xmp.clone();
+        assert_eq!(after, before, "{menu}, {at:?}");
+    };
+    for mark in marks {
+        click_beside(&mut window, "sort", mark);
+    }
+    window.click(marks[0]);
+    assert_eq!(window.rating("a"), STARS(4), "the next click counts");
+    window.press(Key::Num0);
+
+    // The same in the bar of full screen.
+    window.press(Key::F);
+    window.harness.hover_at(pos2(600.0, 2.0));
+    window.harness.run_steps(3);
+    for mark in marks {
+        click_beside(&mut window, "default zoom", mark);
+    }
+
+    // Nor does it zoom.
+    window.app().settings.default_zoom = DefaultZoom::Quadruple;
+    window.harness.get_by_role(Role::ComboBox).click();
+    window.harness.run();
+    let at = view(&mut window).rect().center();
+    click_at(&mut window, at);
+    window.harness.run();
+    assert!(view(&mut window).is_fit());
+    window.harness.run_steps(40);
+    click_at(&mut window, at);
+    window.harness.run();
+    assert!(!view(&mut window).is_fit());
 }
 
 #[test]
@@ -372,26 +436,108 @@ fn scrolling_zooms_around_the_pointer_within_its_limits() {
     let point = whole.to_shown(at);
     window.harness.hover_at(at);
     window.harness.run_steps(2);
-    scroll(&mut window, 60.0);
-    let first = view(&mut window);
-    assert!(first.factor() > whole.factor() * 1.1);
-    assert!(first.factor() < 1.0);
-    assert_near(first.to_screen(point), at);
-    for _ in 0..15 {
-        scroll(&mut window, 100.0);
+    // The system makes the notches of one turn unequal.
+    for (lines, factor) in [(1.0, 0.5), (0.1, 1.0), (6.0, 1.5), (1.0, 2.0), (1.0, 3.0)] {
+        notch(&mut window, lines);
+        let now = view(&mut window);
+        assert_eq!(now.factor(), factor);
+        assert_near(now.to_screen(point), at);
+    }
+    for _ in 0..6 {
+        notch(&mut window, 1.0);
     }
     let last = view(&mut window);
     assert_eq!(last.factor(), 8.0);
     assert!((last.to_screen(point) - at).length() < 1.0);
-    for _ in 0..20 {
-        scroll(&mut window, -100.0);
+    for _ in 0..11 {
+        notch(&mut window, -1.0);
     }
     assert_eq!(view(&mut window), whole);
-    // Pinching does the same.
+    // Pinching is smooth.
     window.harness.event(Event::Zoom(2.0));
     window.harness.run_steps(2);
     let pinched = view(&mut window).factor() / whole.factor();
     assert!((pinched - 2.0).abs() < 0.01, "{pinched}");
+}
+
+#[test]
+fn a_new_zoom_shows_its_percentage_for_a_moment() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    // In full screen, 50% is hardly more than the whole photo.
+    for (is_full, first, second) in [(false, "50%", "100%"), (true, "100%", "150%")] {
+        if is_full {
+            window.press(Key::F);
+            window.harness.run_steps(8);
+        }
+        let shown = |window: &Window, text: &str| {
+            let all = window.harness.query_all_by_label(text);
+            all.map(|node| node.rect()).next()
+        };
+        let at = view(&mut window).rect().center();
+        window.harness.hover_at(at);
+        window.harness.run_steps(2);
+        let fit = format!("Fit, {:.0}%", view(&mut window).factor() * 100.0);
+        assert_eq!(shown(&window, &fit), None);
+        notch(&mut window, 1.0);
+        notch(&mut window, 1.0);
+        let place = shown(&window, second).expect("the percentage");
+        assert!(place.height() > 20.0, "{place:?} is not large");
+        assert!(at.y < place.top(), "{place:?} is not near the bottom");
+        assert_eq!(shown(&window, first), None);
+        window.harness.run_steps(8);
+        assert_eq!(shown(&window, second), None, "{is_full}");
+
+        window.harness.event(Event::Zoom(1.3));
+        window.harness.run_steps(2);
+        let pinched = format!("{:.0}%", view(&mut window).factor() * 100.0);
+        assert!(!pinched.ends_with("00%"), "{pinched} is smooth");
+        assert!(shown(&window, &pinched).is_some());
+        tap(&mut window, Key::Z);
+        window.harness.run_steps(1);
+        assert!(shown(&window, &fit).is_some());
+        window.harness.run_steps(8);
+        assert_eq!(shown(&window, &fit), None);
+
+        // Neither moving the photo nor going on to the next one changes it.
+        notch(&mut window, 1.0);
+        tap(&mut window, Key::ArrowRight);
+        window.harness.run_steps(1);
+        assert_eq!(shown(&window, first), None);
+        assert_eq!(shown(&window, &fit), None);
+        window.press(Key::ArrowLeft);
+        window.harness.run_steps(8);
+    }
+}
+
+#[test]
+fn the_percentage_does_not_cover_what_was_not_saved() {
+    let fixture = five();
+    let mut window = opened(&fixture, 5);
+    window.press(Key::F);
+    window.harness.set_size(vec2(600.0, 500.0));
+    let folder = fixture.folder.path();
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+    window.press(Key::Num3);
+    window.until("the error", |app| !app.library.errors().is_empty());
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    let at = view(&mut window).rect().center();
+    window.harness.hover_at(at);
+    window.harness.run_steps(8);
+    let from = MouseWheelSource::Wheel;
+    let event = wheel(MouseWheelUnit::Line, 1.0, TouchPhase::Move, from);
+    window.harness.event(event);
+    // From the first frame that has it: egui measures it in the one before.
+    window.harness.step();
+    for _ in 0..3 {
+        window.harness.step();
+        let error = window
+            .harness
+            .get_by_label_contains("not saved. Esc")
+            .rect();
+        let zoom = window.harness.get_by_label("150%").rect();
+        assert!(!error.expand(6.0).intersects(zoom), "{error:?} {zoom:?}");
+    }
 }
 
 #[test]
@@ -649,9 +795,7 @@ fn escape_leaves_full_screen_from_any_state() {
     let mut window = fixture.loaded_window(2);
     window.press(Key::ArrowRight);
     window.press(Key::F);
-    window
-        .harness
-        .get_by_label_contains("This photo cannot be shown");
+    window.until_text("This photo cannot be shown");
     let off = told(&mut window, |window| tap(window, Key::Escape));
     assert_eq!(off, [false]);
     assert!(!window.app().is_full_screen());
@@ -895,6 +1039,281 @@ fn quick_third(window: &mut Window, pos: Pos2) {
     window.harness.input_mut().time = None;
 }
 
+// What the review found
+
+/// Draws a frame at `time`.
+fn frame_at(window: &mut Window, time: f64) {
+    window.harness.input_mut().time = Some(time);
+    window.harness.step();
+    window.harness.input_mut().time = None;
+}
+
+fn time(window: &Window) -> f64 {
+    window.harness.ctx.input(|input| input.time)
+}
+
+/// A trackpad tells something, and a frame is drawn 20 ms after the one before.
+fn glide(window: &mut Window, phase: TouchPhase, points: f32, from: MouseWheelSource) {
+    let event = wheel(MouseWheelUnit::Point, points, phase, from);
+    window.harness.event(event);
+    let now = time(window) + 0.02;
+    frame_at(window, now);
+}
+
+#[test]
+fn a_raw_with_a_preview_of_a_slightly_different_shape_gets_sharp() {
+    let fixture = Fixture::new();
+    let preview = RgbImage::from_pixel(1616, 1080, Rgb([150, 150, 150]));
+    let file = raw::dng(
+        (3000, 2000),
+        |_, _| 12000,
+        &jpeg(&preview, None),
+        (1616, 1080),
+    );
+    fixture.write("a.dng", file);
+    let mut window = opened(&fixture, 1);
+    let whole = view(&mut window);
+    assert_eq!(whole.size(), vec2(3000.0, 2000.0));
+    let few = window.app().loupe_textures();
+    window.press(Key::Z);
+    let before = view(&mut window);
+    let id = window.id("a");
+    window.until("every pixel", |app| {
+        app.library.has_image(id, Size::Full, Look::Edited)
+    });
+    window.harness.run_steps(20);
+    assert!(window.harness.query_by_label("Loading…").is_none());
+    assert!(window.app().loupe_textures() > few);
+    assert_eq!(view(&mut window), before);
+}
+
+#[test]
+fn a_photo_passed_while_zoomed_is_not_decoded_completely() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    // So that the large image of the last one is there at once.
+    for key in [
+        Key::ArrowRight,
+        Key::ArrowRight,
+        Key::ArrowLeft,
+        Key::ArrowLeft,
+    ] {
+        window.press(key);
+        settled(&mut window);
+    }
+    window.press(Key::Z);
+    window.app().settings.keeps_zoom = true;
+    let (a, c) = (window.id("a"), window.id("c"));
+    window.until("every pixel", |app| {
+        app.library.has_image(a, Size::Full, Look::Edited)
+    });
+    let asked = |window: &mut Window| {
+        let library = &mut window.app().library;
+        library.is_on_its_way(c, Size::Full, Look::Edited)
+            || library.has_image(c, Size::Full, Look::Edited)
+    };
+    let start = time(&window);
+    window.harness.input_mut().time = Some(start + 0.02);
+    tap(&mut window, Key::ArrowRight);
+    window.harness.input_mut().time = Some(start + 0.04);
+    tap(&mut window, Key::ArrowRight);
+    assert_eq!(window.selected(), ["c"]);
+    frame_at(&mut window, start + 0.06);
+    assert_eq!(view(&mut window).factor(), 1.0);
+    assert!(!asked(&mut window));
+    frame_at(&mut window, start + 0.5);
+    assert!(asked(&mut window));
+}
+
+#[test]
+fn a_zoom_asked_for_while_loading_is_not_for_the_next_photo() {
+    let fixture = large();
+    let gate = Gate::new();
+    let mut config = fixture.window_config();
+    config.library.decoder = gate.decoder();
+    let mut window = fixture.window_with(config);
+    window.until("the list", |app| app.selection.visible().len() == 3);
+    window.press(Key::ArrowRight);
+    window.press(Key::Space);
+    window.press(Key::Z);
+    window.press(Key::ArrowRight);
+    gate.open();
+    settled(&mut window);
+    assert_eq!(window.selected(), ["b"]);
+    assert!(view(&mut window).is_fit());
+}
+
+#[test]
+fn scrolling_that_goes_on_from_before_does_not_zoom() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    window.press(Key::ArrowRight);
+    settled(&mut window);
+    window.press(Key::ArrowLeft);
+    let at = view(&mut window).rect().center();
+    window.harness.hover_at(at);
+    window.harness.run_steps(8);
+    let fingers = MouseWheelSource::Trackpad;
+    glide(&mut window, TouchPhase::Start, 0.0, fingers);
+    glide(&mut window, TouchPhase::Move, 60.0, fingers);
+    assert_eq!(view(&mut window).factor(), 0.5, "it is about zooming");
+    let now = time(&window) + 0.02;
+    window.harness.input_mut().time = Some(now);
+    tap(&mut window, Key::ArrowRight);
+    // The fingers still move, then the system goes on for them.
+    for _ in 0..30 {
+        glide(&mut window, TouchPhase::Move, 30.0, fingers);
+    }
+    glide(&mut window, TouchPhase::End, 0.0, fingers);
+    for _ in 0..30 {
+        glide(
+            &mut window,
+            TouchPhase::Move,
+            30.0,
+            MouseWheelSource::Momentum,
+        );
+    }
+    assert!(view(&mut window).is_fit());
+    // Fingers put down again mean this photo.
+    glide(&mut window, TouchPhase::Start, 0.0, fingers);
+    glide(&mut window, TouchPhase::Move, 60.0, fingers);
+    assert_eq!(view(&mut window).factor(), 0.5);
+
+    // A wheel that is still turned needs a pause.
+    let now = time(&window) + 0.02;
+    window.harness.input_mut().time = Some(now);
+    tap(&mut window, Key::ArrowLeft);
+    let mouse = MouseWheelSource::Wheel;
+    for _ in 0..20 {
+        let event = wheel(MouseWheelUnit::Line, 1.0, TouchPhase::Move, mouse);
+        window.harness.event(event);
+        let now = time(&window) + 0.02;
+        frame_at(&mut window, now);
+    }
+    assert!(view(&mut window).is_fit());
+    window.harness.run_steps(3);
+    notch(&mut window, 1.0);
+    assert_eq!(view(&mut window).factor(), 0.5);
+}
+
+#[test]
+fn the_upper_part_of_a_photo_in_full_screen_can_be_used() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    window.press(Key::F);
+    let is_there = |window: &mut Window| {
+        window.harness.run_steps(3);
+        window.harness.query_by_label("Default zoom").is_some()
+    };
+    window.harness.hover_at(pos2(600.0, 45.0));
+    assert!(!is_there(&mut window));
+    window.harness.hover_at(pos2(600.0, 2.0));
+    assert!(is_there(&mut window));
+    // Below the menu bar of the system, which comes out there too.
+    window.harness.hover_at(pos2(600.0, 60.0));
+    assert!(is_there(&mut window));
+    window.harness.hover_at(pos2(600.0, 200.0));
+    assert!(!is_there(&mut window));
+
+    // Dragging the photo there does not bring it out.
+    window.press(Key::Z);
+    window.harness.hover_at(pos2(600.0, 300.0));
+    pointer(&window, pos2(600.0, 300.0), true);
+    window.harness.run_steps(2);
+    window.harness.hover_at(pos2(600.0, 5.0));
+    assert!(!is_there(&mut window));
+    pointer(&window, pos2(600.0, 5.0), false);
+    assert!(is_there(&mut window));
+}
+
+#[test]
+fn messages_do_not_cover_each_other() {
+    let fixture = five();
+    let mut window = opened(&fixture, 5);
+    window.press(Key::Num2);
+    window.press(Key::ArrowRight);
+    window.press(Key::F);
+    let folder = fixture.folder.path();
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+    window.press(Key::Num3);
+    window.until("the error", |app| !app.library.errors().is_empty());
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    // Narrow, as with a long name in a wider window.
+    window.harness.set_size(vec2(700.0, 500.0));
+    window.press(Key::ArrowRight);
+    window.press_with(CMD, Key::Z);
+    window.harness.run_steps(2);
+    let error = window
+        .harness
+        .get_by_label_contains("not saved. Esc")
+        .rect();
+    let undone = window.harness.get_by_label_contains("Undone").rect();
+    assert!(
+        !error.expand(6.0).intersects(undone.expand(6.0)),
+        "{error:?} {undone:?}"
+    );
+}
+
+#[test]
+fn a_message_does_not_cover_that_the_photo_is_loading() {
+    let fixture = large();
+    let long = "20260102_120001-0500_IMG_0001.jpg";
+    fs::rename(fixture.path("a.jpg"), fixture.path(long)).unwrap();
+    let mut window = real_window(&fixture, 3, vec2(900.0, 600.0), 1.0);
+    window.press(Key::ArrowRight);
+    window.press(Key::Num2);
+    window.press(Key::Space);
+    window.press(Key::ArrowRight);
+    settled(&mut window);
+    window.press_with(CMD, Key::Z);
+    window.press(Key::Z);
+    let Some(loading) = window.harness.query_by_label("Loading…") else {
+        panic!("the photo was too quick for this test");
+    };
+    let loading = loading.rect();
+    let undone = window.harness.get_by_label_contains("Undone").rect();
+    let zoom = window.harness.get_by_label("100%").rect();
+    assert!(zoom.bottom() < undone.top(), "{zoom:?} {undone:?}");
+    assert!(
+        !loading.expand(4.0).intersects(undone.expand(6.0)),
+        "{loading:?} {undone:?}"
+    );
+}
+
+#[test]
+fn the_question_on_quitting_ends_full_screen() {
+    let fixture = five();
+    let mut window = opened(&fixture, 5);
+    window.press(Key::F);
+    window.app().quit = Quit::AskFailed;
+    window.harness.run_steps(2);
+    assert!(!window.app().is_full_screen());
+    window.click("Do not quit");
+    assert_eq!(window.app().mode, Mode::Loupe);
+}
+
+#[test]
+fn full_screen_tells_that_the_settings_are_not_saved() {
+    let fixture = five();
+    let mut window = opened(&fixture, 5);
+    window.press(Key::F);
+    let file = fixture.settings_file();
+    let folder = file.parent().unwrap();
+    fs::create_dir_all(folder).unwrap();
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+    window.app().settings.keeps_zoom = true;
+    let start = Instant::now();
+    while window.harness.query_by_label_contains("settings").is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "it does not say so"
+        );
+        window.harness.run_steps(1);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 // To look at, and to measure
 
 fn folder_from(variable: &str) -> PathBuf {
@@ -992,13 +1411,34 @@ fn frames_of_real_photos() {
         all_pixels(&mut window);
         save(&mut window, "07-zoomed");
         window.press(Key::Z);
+        window.harness.run_steps(8);
+        notch(&mut window, 1.0);
+        save(&mut window, "07-zoom-by-wheel");
+        window.press(Key::Z);
         window.press(Key::F);
         window.harness.hover_at(pos2(size.x / 2.0, size.y / 2.0));
+        window.harness.run_steps(8);
+        notch(&mut window, 1.0);
+        notch(&mut window, 1.0);
+        save(&mut window, "08-full-screen-zoom");
+        window.press(Key::Z);
+        window.harness.run_steps(8);
         tap(&mut window, Key::Num3);
         save(&mut window, "08-full-screen");
         window.harness.hover_at(pos2(size.x / 2.0, 20.0));
         window.harness.run_steps(8);
         save(&mut window, "09-full-screen-bar");
+        window.harness.hover_at(pos2(size.x / 2.0, size.y / 2.0));
+        let folder = fixture.folder.path();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+        window.press(Key::Num5);
+        window.until("the error", |app| !app.library.errors().is_empty());
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        window.press(Key::Num4);
+        window.press(Key::ArrowLeft);
+        settled(&mut window);
+        window.press_with(CMD, Key::Z);
+        save(&mut window, "10-full-screen-problem");
     }
 }
 

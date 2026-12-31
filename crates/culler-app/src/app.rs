@@ -419,7 +419,7 @@ impl CullerApp {
         // Now, because a menu that is drawn before the photos has closed by then.
         if let Some(at) = pressed {
             let layer = ctx.layer_id_at(at);
-            let is_beside = layer.is_none_or(|layer| layer.order == egui::Order::Background);
+            let is_beside = layer.is_none_or(|layer| layer.order < egui::Order::Foreground);
             self.is_dismissing = is_beside && egui::Popup::is_any_open(ctx);
         }
         let (is_click, count) = ctx.input(|input| {

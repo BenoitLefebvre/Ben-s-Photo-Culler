@@ -1,8 +1,12 @@
 //! How a photo is cropped and turned, for finding a point of it on screen.
 
+use std::sync::Arc;
+
 use culler_core::PhotoId;
+use culler_image::PixelBuf;
 
 use super::{Library, Look, Size};
+use crate::jobs::Task;
 use crate::zoom::Framing;
 
 impl Library {
@@ -25,11 +29,26 @@ impl Library {
         })
     }
 
+    /// An image that is in memory and shows the photo as it is now. Unlike
+    /// `image`, this does not ask for it, and gives no earlier one.
+    pub fn current_image(&mut self, id: PhotoId, size: Size, look: Look) -> Option<Arc<PixelBuf>> {
+        let state = self.states.get(&id)?;
+        let (image, revision) = self.memory.get((id, size, state.look(look)))?;
+        (revision == state.image_revision).then_some(image)
+    }
+
     /// Whether an image is in memory, without asking for it. For tests.
     #[doc(hidden)]
     pub fn has_image(&mut self, id: PhotoId, size: Size, look: Look) -> bool {
         let look = self.states.get(&id).map_or(look, |state| state.look(look));
         self.memory.get((id, size, look)).is_some()
+    }
+
+    /// Whether an image has been asked for and is not here yet. For tests.
+    #[doc(hidden)]
+    pub fn is_on_its_way(&self, id: PhotoId, size: Size, look: Look) -> bool {
+        let look = self.states.get(&id).map_or(look, |state| state.look(look));
+        self.tools.queue.contains(id, Task::Image(size, look))
     }
 
     /// Whether `framing` and `metadata` say all that they ever will about the

@@ -42,7 +42,15 @@ pub fn about_file(photo: &Photo, framing: Option<&Framing>) -> Vec<Row> {
         let names: Vec<_> = photo.paired.iter().map(|p| crate::tree::name(p)).collect();
         rows.push(("Together with", names.join(", ")));
     }
-    rows.push(("Size", bytes(photo.size)));
+    let size = match photo.paired_size {
+        0 => bytes(photo.size),
+        paired => format!(
+            "{} (RAW\u{a0}{})",
+            bytes(photo.size + paired),
+            bytes(photo.size)
+        ),
+    };
+    rows.push(("Size", size));
     if let Some(framing) = framing {
         let (shown, stored) = (framing.shown_size(), framing.stored);
         rows.push(("Dimensions", dimensions(shown)));
@@ -51,6 +59,7 @@ pub fn about_file(photo: &Photo, framing: Option<&Framing>) -> Vec<Row> {
             rows.push(("Before crop", dimensions(stored)));
         }
     }
+    rows.extend(photo.created.map(|time| ("Created", local_time(time))));
     rows.push(("Modified", local_time(photo.modified)));
     rows
 }
@@ -231,6 +240,27 @@ mod tests {
         assert_eq!(dimensions((8192, 5464)), "8192 × 5464 (44.8\u{a0}MP)");
         assert_eq!(dimensions((60, 40)), "60 × 40");
         assert_eq!(position((-33.5, 151.25)), "33.50000° S, 151.25000° E");
+    }
+
+    #[test]
+    fn a_file_has_its_dates_and_the_size_of_all_its_files() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("a.cr3"), vec![0; 3_000_000]).unwrap();
+        let photo = || culler_core::scan(folder.path(), false).unwrap().remove(0);
+        let value = |photo: &Photo, name| {
+            let rows = about_file(photo, None);
+            let row = rows.into_iter().find(|(other, _)| *other == name);
+            row.map(|(_, value)| value)
+        };
+        assert_eq!(value(&photo(), "Size").unwrap(), "3.0 MB");
+        std::fs::write(folder.path().join("a.jpg"), vec![0; 1_500_000]).unwrap();
+        let mut photo = photo();
+        assert_eq!(value(&photo, "Size").unwrap(), "4.5 MB (RAW\u{a0}3.0 MB)");
+        let created = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        photo.created = Some(created);
+        assert_eq!(value(&photo, "Created"), Some(local_time(created)));
+        photo.created = None;
+        assert_eq!(value(&photo, "Created"), None);
     }
 
     #[test]
