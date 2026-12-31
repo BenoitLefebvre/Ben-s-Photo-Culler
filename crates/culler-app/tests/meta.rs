@@ -2,7 +2,7 @@
 
 mod support;
 
-use culler_core::{Filter, Sort, visible};
+use culler_core::{Sort, visible};
 use support::*;
 
 /// EXIF with a capture time in one and the same second, and its fraction.
@@ -28,6 +28,6 @@ fn photos_of_one_second_are_sorted_by_its_fraction() {
     let ids = app.loaded(3);
     assert_eq!(app.photo(ids[1]).captured_nanos, Some(50_000_000));
     let photos = app.library.photos();
-    let shown = visible(photos, &Filter::default(), Sort::default(), &HashMap::new());
+    let shown = visible(photos, |_| true, Sort::default(), &HashMap::new());
     assert_eq!(shown, [ids[1], ids[2], ids[0]]);
 }
