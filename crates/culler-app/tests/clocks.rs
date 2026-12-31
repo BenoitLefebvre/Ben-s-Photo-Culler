@@ -688,6 +688,79 @@ fn a_correction_makes_the_stacks_anew_and_hides_nothing_selected() {
 }
 
 #[test]
+fn a_correction_counts_for_the_photos_that_are_hidden_too() {
+    let fixture = event();
+    let mut window = loaded(&fixture, 6);
+    select(&mut window, &["f1", "c1"]);
+    window.press(Key::Num4);
+    window.filter_by(&[(Section::Ratings, Value::Stars(4))]);
+    window.harness.run();
+    assert_eq!(window.shown(), ["f1", "c1"]);
+    // They no longer pass the filter, but stay in sight.
+    window.press(Key::Num3);
+    assert_eq!(window.shown(), ["f1", "c1"]);
+    choose(&mut window, CLOCKS);
+    let hidden = "and the folders in it, also for photos hidden by the filter.";
+    assert!(has(&window, hidden));
+    window.click("Cancel");
+    choose(&mut window, SAME);
+    window.click("The Canon EOS R5 is right");
+    let says = "3 photos get a later time, 2 of them hidden by the filter.";
+    assert!(has(&window, says));
+    window.click("Correct the X-T5");
+    assert_eq!(window.shown(), ["c1", "f1"]);
+    assert_eq!(window.selected(), ["c1", "f1"]);
+    assert_eq!(
+        (time(&mut window, "f2"), time(&mut window, "f3")),
+        (105, 115)
+    );
+    window.press_with(CMD, Key::Z);
+    assert_eq!(window.selected(), ["f1", "c1"]);
+    assert_eq!(time(&mut window, "f3"), 35);
+
+    window.filter_by(&[]);
+    window.press_with(CMD, Key::F);
+    window.harness.event(Event::Text("1".into()));
+    window.harness.run();
+    assert_eq!(window.shown(), ["f1", "c1"]);
+    choose(&mut window, SAME);
+    window.click("The Canon EOS R5 is right");
+    let says = "3 photos get a later time, 2 of them hidden by the search.";
+    assert!(has(&window, says));
+    // Neither this key nor the others reach what is behind the question.
+    for key in [Key::A, Key::W, Key::G, Key::N, Key::Num5, Key::X] {
+        window.press(key);
+    }
+    window.press_with(CMD, Key::F);
+    window.press(Key::Escape);
+    assert!(!has(&window, QUESTION));
+    assert_eq!(window.shown(), ["f1", "c1"]);
+    assert_eq!(window.selected(), ["f1", "c1"]);
+    assert_eq!(window.rating("f1"), Some(Rating::Stars(3)));
+}
+
+#[test]
+fn a_window_does_not_keep_the_height_of_the_one_before() {
+    let fixture = event();
+    let mut window = loaded(&fixture, 6);
+    let height = |window: &mut Window| {
+        choose(window, CLOCKS);
+        window.harness.run_steps(30);
+        let top = window.harness.get_by_label("Camera clocks").rect().top();
+        let bottom = window.harness.get_by_label("Cancel").rect().bottom();
+        window.click("Cancel");
+        bottom - top
+    };
+    let before = height(&mut window);
+    select(&mut window, &["f1", "c1"]);
+    choose(&mut window, SAME);
+    window.click("Cancel");
+    // The line about the two photos is not higher than the one without them.
+    let after = height(&mut window);
+    assert!(after <= before + 1.0, "{before}, then {after}");
+}
+
+#[test]
 fn undo_takes_back_ratings_and_corrections_in_the_order_they_were_made() {
     let fixture = event();
     let mut window = loaded(&fixture, 6);
@@ -1073,6 +1146,9 @@ fn frames() {
         window.app().selection.click(both[0]);
         window.app().selection.toggle(both[1]);
         window.harness.run();
+        menu_of(&mut window, "DSCF0512");
+        save(&mut window, "10-photo-menu");
+        window.press(Key::Escape);
         window.harness.get_by_role(Role::ComboBox).click();
         window.harness.run();
         save(&mut window, "1-menu");
@@ -1084,6 +1160,20 @@ fn frames() {
         save(&mut window, "4-corrected");
         window.app().selection.click(both[0]);
         save(&mut window, "7-details");
+        window.app().selection.toggle(both[1]);
+        window.press(Key::Num4);
+        window.filter_by(&[(Section::Ratings, Value::Stars(4))]);
+        choose(&mut window, CLOCKS);
+        save(&mut window, "11-filtered-cameras");
+        window.click("Cancel");
+        window.press_with(CMD, Key::Z);
+        window.press_with(CMD, Key::Z);
+        choose(&mut window, SAME);
+        window.click("The Canon EOS R5 is right");
+        save(&mut window, "12-filtered");
+        window.click("Cancel");
+        window.filter_by(&[]);
+        correct(&mut window, 1, "80");
         let other = window.id("DSCF0510");
         window.app().selection.click(other);
         window.app().selection.toggle(both[1]);

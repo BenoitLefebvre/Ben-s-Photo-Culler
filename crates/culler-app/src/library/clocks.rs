@@ -27,8 +27,8 @@ pub struct CameraPhotos {
 pub struct Forecast {
     /// The photos that are next to each other then, with their times.
     pub around: Vec<(PhotoId, i64)>,
-    /// How many photos get another time.
-    pub changed: usize,
+    /// All photos that get another time, whether the grid shows them or not.
+    pub changed: Vec<PhotoId>,
 }
 
 /// Gives `photo` its corrected time. This is the only place that does so, and it
@@ -165,12 +165,14 @@ impl Library {
     /// What would happen with other corrections: the photos next to `pair`, up
     /// to `count` of them.
     pub fn forecast(&self, clocks: &Clocks, pair: [PhotoId; 2], count: usize) -> Forecast {
-        let mut changed = 0;
+        let mut changed = Vec::new();
         let mut all = Vec::new();
         for (photo, reading) in self.readings() {
             let correction = correction_of(photo, reading, clocks);
             if let Some(own) = reading.own {
-                changed += usize::from(correction != reading.correction);
+                if correction != reading.correction {
+                    changed.push(photo.id);
+                }
                 let time = correction.apply(own);
                 let taken = Taken::new(photo, Some(time), reading.nanos);
                 all.push((taken, photo.id, time));

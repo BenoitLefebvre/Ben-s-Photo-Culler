@@ -1,6 +1,6 @@
 //! Correcting the clocks of cameras: the two windows for it, and undo.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use culler_core::{CameraKey, Correction, Mismatch, PhotoId, Reading, match_clock};
@@ -113,6 +113,8 @@ pub(crate) struct Outcome {
     pub correction: Correction,
     /// The one that counts for the photo until then.
     pub before: Correction,
+    /// How many of the photos that change are not among those that pass.
+    pub hidden: usize,
     pub forecast: Forecast,
 }
 
@@ -149,6 +151,17 @@ impl CullerApp {
             unknown: photos.len().saturating_sub(listed + unread),
             counted: self.summary.number,
         }
+    }
+
+    /// What hides photos now, if any are hidden. Those in a closed stack are not:
+    /// it stands for them.
+    pub(crate) fn hidden_by(&self) -> Option<&'static str> {
+        let has_hidden = self.stacks.photo_count() < self.library.photos().len();
+        has_hidden.then(|| match (self.filter.is_on(), self.search.is_on()) {
+            (true, true) => "the filter or the search",
+            (false, true) => "the search",
+            _ => "the filter",
+        })
     }
 
     fn unread(&self) -> usize {
@@ -252,13 +265,16 @@ impl CullerApp {
             let folder = self.library.clock_folder(other);
             let mut clocks = self.library.clocks().clone();
             clocks.set(&folder, &camera, correction);
-            let pair = [right, other];
+            let forecast = self.library.forecast(&clocks, [right, other], AROUND);
+            let passing: HashSet<_> = self.stacks.photos().collect();
+            let hidden = forecast.changed.iter().filter(|id| !passing.contains(id));
             Outcome {
                 folder,
                 camera,
                 correction,
                 before: reading.correction,
-                forecast: self.library.forecast(&clocks, pair, AROUND),
+                hidden: hidden.count(),
+                forecast,
             }
         });
     }
@@ -330,11 +346,18 @@ impl CullerApp {
         }
     }
 
-    /// Puts the photos in their new order. None keeps its place, but what was
-    /// focused and selected stays so.
+    /// Puts the photos in their new order. Those that are held go along, and stay
+    /// in sight even if they no longer pass the filter: they may be selected.
     fn clocks_changed(&mut self) {
         self.settings.clocks = self.library.clocks().clone();
-        self.held.clear();
+        let mut held = std::mem::take(&mut self.held);
+        for (&id, held) in &mut held {
+            if let Some(photo) = self.photo(id) {
+                held.captured = photo.captured;
+                held.captured_nanos = photo.captured_nanos;
+            }
+        }
+        self.held = held;
         self.refresh();
         self.grid.reveal_focus();
     }
