@@ -2,6 +2,7 @@
 #![allow(dead_code, unused_imports)]
 
 pub mod exif;
+pub mod sharp;
 
 pub use std::collections::HashMap;
 pub use std::fs;

@@ -57,6 +57,8 @@ pub struct Settings {
     /// Missing in the files of versions that had no column for the edits, which
     /// get it once. After that the user can remove it.
     pub knows_edits_column: bool,
+    /// The same for the sharpness.
+    pub knows_sharpness_column: bool,
     /// How far a click on a photo zooms in.
     pub default_zoom: DefaultZoom,
     /// Keep the zoom and the position when going to another photo.
@@ -99,6 +101,7 @@ impl Default for Settings {
             filter_height: 240.0,
             filter_columns: [
                 Section::Edits,
+                Section::Sharpness,
                 Section::FileType,
                 Section::Camera,
                 Section::Lens,
@@ -107,6 +110,7 @@ impl Default for Settings {
             .map(|section| section.title().to_owned())
             .into(),
             knows_edits_column: true,
+            knows_sharpness_column: true,
             default_zoom: DefaultZoom::default(),
             keeps_zoom: false,
             opens_full_screen: false,
@@ -166,7 +170,11 @@ impl Settings {
 
     fn from_fields(fields: Map<String, Value>) -> Self {
         let mut settings = Self::default();
-        let is_older = !fields.contains_key("knows_edits_column");
+        let has_no = |field| !fields.contains_key(field);
+        let new = [
+            (Section::Edits, has_no("knows_edits_column")),
+            (Section::Sharpness, has_no("knows_sharpness_column")),
+        ];
         let mut good = Map::new();
         for (name, value) in fields {
             good.insert(name.clone(), value);
@@ -177,9 +185,13 @@ impl Settings {
                 }
             }
         }
-        let edits = Section::Edits.title();
-        if is_older && settings.filter_columns.iter().all(|title| title != edits) {
-            settings.filter_columns.insert(0, edits.to_owned());
+        let columns = &mut settings.filter_columns;
+        for (section, is_new) in new {
+            let place = |of: Section| columns.iter().position(|title| title == of.title());
+            if is_new && place(section).is_none() {
+                let next = place(Section::Edits).map_or(0, |edits| edits + 1);
+                columns.insert(next, section.title().to_owned());
+            }
         }
         settings
     }
@@ -320,6 +332,7 @@ mod tests {
             filter_height: 300.0,
             filter_columns: vec!["Shutter speed".into(), "Something new".into()],
             knows_edits_column: true,
+            knows_sharpness_column: true,
             default_zoom: DefaultZoom::Fill,
             keeps_zoom: true,
             opens_full_screen: true,
@@ -432,7 +445,7 @@ mod tests {
         assert!(!settings.shows_filter);
         assert_eq!(
             settings.filter_columns,
-            ["Edits", "File type", "Camera", "Lens", "ISO"]
+            ["Edits", "Sharpness", "File type", "Camera", "Lens", "ISO"]
         );
         assert_eq!(settings.default_zoom, DefaultZoom::Actual);
         assert!(!settings.keeps_zoom && !settings.opens_full_screen);
@@ -463,16 +476,17 @@ mod tests {
         std::fs::write(&path, r#"{"filter_height": 5, "filter_columns": []}"#).unwrap();
         let settings = Settings::read(&path);
         assert_eq!(settings.filter_height, *FILTER_HEIGHTS.start());
-        assert_eq!(settings.filter_columns, ["Edits"]);
+        assert_eq!(settings.filter_columns, ["Edits", "Sharpness"]);
     }
 
     #[test]
-    fn the_column_of_the_edits_comes_once_to_settings_from_before() {
+    fn new_columns_come_once_to_settings_from_before() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("settings.json");
         std::fs::write(&path, r#"{"filter_columns": ["Lens", "Mood"]}"#).unwrap();
         let mut settings = Settings::read(&path);
-        assert_eq!(settings.filter_columns, ["Edits", "Lens", "Mood"]);
+        let expected = ["Edits", "Sharpness", "Lens", "Mood"];
+        assert_eq!(settings.filter_columns, expected);
         settings.write(&path).unwrap();
         assert_eq!(Settings::read(&path), settings);
         for columns in [vec!["Lens".to_owned()], Vec::new()] {
@@ -480,6 +494,13 @@ mod tests {
             settings.write(&path).unwrap();
             assert_eq!(Settings::read(&path), settings, "the user removed it");
         }
+        // From the version before, where the user had removed the other.
+        let text = r#"{"filter_columns": ["Lens"], "knows_edits_column": true}"#;
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(Settings::read(&path).filter_columns, ["Sharpness", "Lens"]);
+        let text = r#"{"filter_columns": ["Lens", "Sharpness"], "knows_edits_column": true}"#;
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(Settings::read(&path).filter_columns, ["Lens", "Sharpness"]);
     }
 
     #[test]

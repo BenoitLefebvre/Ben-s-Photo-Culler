@@ -20,7 +20,7 @@ mod view;
 pub use clocks::{ClockStep, Clocks, Correction, Mismatch, Reading, match_clock};
 pub use exposure::{Aperture, Focal, Shutter};
 pub use filter::{
-    ColorMode, Facts, Filter, Name, Options, ReadFacts, Section, Sidecar, Tally, Value,
+    ColorMode, Facts, Filter, Name, Options, ReadFacts, Section, Sharpness, Sidecar, Tally, Value,
 };
 pub use kind::{FileKind, kind_of};
 pub use photo::{Photo, PhotoId, SharedSidecar, SidecarPath};

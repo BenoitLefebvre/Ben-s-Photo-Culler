@@ -9,7 +9,7 @@ use culler_core::{FileKind, kind_of};
 use culler_develop::{
     Geometry, WhitePoint, apply_geometry, develop_preview, match_tones, output_size,
 };
-use culler_image::{Decoded, DecoderPool, ImageError, Metadata, PixelBuf, Want};
+use culler_image::{Decoded, DecoderPool, ImageError, Metadata, PixelBuf, Sharpness, Want};
 use culler_xmp::XmpData;
 
 use super::{
@@ -35,6 +35,15 @@ pub(crate) fn work(tools: &Tools) {
                 let result = guarded(|| tools.metadata(&job.source));
                 tools.check(&job);
                 Finished::Metadata { result, job }
+            }
+            Task::Sharpness => {
+                let sharpness = guarded(|| tools.sharpness(&job.source, place));
+                let Some(result) = sharpness.transpose() else {
+                    tools.queue.put_back(job, place);
+                    continue;
+                };
+                tools.check(&job);
+                Finished::Sharpness { result, job }
             }
             Task::Image(size, look) => {
                 let mut decoded = false;
@@ -87,6 +96,15 @@ impl Tools {
         let embedded = metadata.embedded_xmp.as_deref();
         let embedded = embedded.and_then(|xmp| culler_xmp::parse(xmp).ok());
         Ok((Arc::new(metadata), embedded))
+    }
+
+    /// `None` as for `make`.
+    fn sharpness(&self, source: &Source, place: Place) -> Result<Option<Sharpness>, Problem> {
+        let sharpness = match place {
+            Place::Now | Place::Ahead | Place::Spare => self.decoder.modest_sharpness(&source.path),
+            Place::LargeNow | Place::LargeAhead => self.decoder.sharpness(&source.path).map(Some),
+        };
+        sharpness.map_err(|error| problem(source, &error))
     }
 
     /// `None` if this takes more memory than its `place` allows.
@@ -161,7 +179,7 @@ impl Tools {
     fn decode(&self, job: &Job, size: Size, place: Place) -> Result<Option<Decoded>, ImageError> {
         let path = &job.source.path;
         let decode = |want| match place {
-            Place::Now | Place::Ahead => self.decoder.modest_image(path, want),
+            Place::Now | Place::Ahead | Place::Spare => self.decoder.modest_image(path, want),
             Place::LargeNow | Place::LargeAhead => self.decoder.image(path, want).map(Some),
         };
         let Some(edge) = size.max_edge() else {

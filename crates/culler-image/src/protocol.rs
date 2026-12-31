@@ -10,7 +10,7 @@
 //! Neither side trusts the other: every length is checked against a limit
 //! before anything is read into memory.
 
-use crate::{ColorMode, Decoded, FocusArea, ImageError, Metadata, PixelBuf, Want};
+use crate::{ColorMode, Decoded, FocusArea, ImageError, Metadata, PixelBuf, Sharpness, Want};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -30,6 +30,11 @@ pub(crate) enum Request {
         allow_large: bool,
     },
     Metadata(PathBuf),
+    Sharpness {
+        path: PathBuf,
+        /// As for an image.
+        allow_large: bool,
+    },
     /// Only to see whether the helper works.
     Ping,
 }
@@ -38,6 +43,7 @@ pub(crate) enum Request {
 pub(crate) enum Reply {
     Image(Decoded),
     Metadata(Box<Metadata>),
+    Sharpness(Sharpness),
     Failed(ImageError),
     Pong,
     /// The image is large, and the request did not allow that.
@@ -71,6 +77,7 @@ pub(crate) fn write_request(to: &mut impl Write, id: u64, request: &Request) -> 
         },
         Request::Metadata(path) => (2, 0, false, path.as_path()),
         Request::Ping => (3, 0, false, nowhere),
+        Request::Sharpness { path, allow_large } => (4, 0, *allow_large, path.as_path()),
     };
     let mut body = id.to_le_bytes().to_vec();
     body.push(code);
@@ -105,6 +112,7 @@ pub(crate) fn read_request(from: &mut impl Read) -> io::Result<Option<(u64, Requ
         1 => image(Want::Full),
         2 => Request::Metadata(path),
         3 => Request::Ping,
+        4 => Request::Sharpness { path, allow_large },
         _ => return Err(malformed("request")),
     };
     Ok(Some((id, request)))
@@ -141,6 +149,10 @@ pub(crate) fn write_reply(to: &mut impl Write, id: u64, reply: &Reply) -> io::Re
         }
         Reply::Pong => body.push(3),
         Reply::Large => body.push(4),
+        Reply::Sharpness(sharpness) => {
+            let place = SHARPNESS.iter().position(|known| known == sharpness);
+            body.extend([5, place.expect("every answer is listed") as u8]);
+        }
     }
     write_block(to, &body)?;
     to.write_all(pixels)?;
@@ -194,6 +206,11 @@ pub(crate) fn read_reply(from: &mut impl Read) -> io::Result<(u64, Reply)> {
             } else {
                 Reply::Large
             }
+        }
+        5 => {
+            let sharpness = SHARPNESS.get(usize::from(f.u8()?));
+            f.end()?;
+            Reply::Sharpness(*sharpness.ok_or_else(|| malformed("reply"))?)
         }
         _ => return Err(malformed("reply")),
     };
@@ -307,6 +324,9 @@ const COLOR_MODES: [ColorMode; 6] = [
     ColorMode::Indexed,
     ColorMode::Other,
 ];
+
+/// The same for the answers about sharpness.
+const SHARPNESS: [Sharpness; 3] = [Sharpness::Sharp, Sharpness::Blurred, Sharpness::NotSure];
 
 /// Kinds of I/O errors that can arise without the system giving a number. A
 /// kind's place in this list stands for it in messages.
@@ -558,6 +578,14 @@ mod tests {
             },
             Request::Metadata("c".into()),
             Request::Ping,
+            Request::Sharpness {
+                path: "d".into(),
+                allow_large: false,
+            },
+            Request::Sharpness {
+                path: "e".into(),
+                allow_large: true,
+            },
         ];
         let mut bytes = Vec::new();
         for (id, request) in (1..).zip(&requests) {
@@ -611,6 +639,17 @@ mod tests {
     }
 
     #[test]
+    fn every_answer_about_sharpness_arrives_as_sent() {
+        for sharpness in [Sharpness::Sharp, Sharpness::Blurred, Sharpness::NotSure] {
+            let got = read_reply(&mut &sent(&Reply::Sharpness(sharpness))[..]);
+            assert!(matches!(got, Ok((7, Reply::Sharpness(got))) if got == sharpness));
+        }
+        let mut bytes = sent(&Reply::Sharpness(Sharpness::Sharp));
+        *bytes.last_mut().unwrap() = 3;
+        assert!(read_reply(&mut &bytes[..]).is_err());
+    }
+
+    #[test]
     fn errors_arrive_as_sent() {
         let mut errors = vec![
             ImageError::Unsupported("u".into()),
@@ -644,6 +683,7 @@ mod tests {
             Reply::Image(image()),
             Reply::Metadata(Box::new(metadata())),
             Reply::Failed(ImageError::Corrupt("c".into())),
+            Reply::Sharpness(Sharpness::Blurred),
         ] {
             let bytes = sent(&reply);
             for len in 0..bytes.len() {

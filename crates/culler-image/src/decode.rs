@@ -18,6 +18,8 @@ use zune_jpeg::zune_core::bytestream::{ZByteReaderTrait, ZCursor};
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::{DecoderOptions, JpegScale};
 
+pub(crate) mod gray;
+
 /// The most pixels an image may have. Several times more than any camera, yet
 /// small enough for the memory of an ordinary computer.
 const MAX_PIXELS: u64 = 400_000_000;
@@ -667,6 +669,23 @@ fn in_order_of_use(previews: Vec<Preview>, min_edge: Option<u32>) -> Vec<Preview
     order
 }
 
+/// `None` if it cannot be read.
+fn preview_bytes(
+    preview: &Preview,
+    origin: &mut Origin,
+    budget: &Budget,
+) -> Result<Option<Vec<u8>>, Stop> {
+    Ok(match (&preview.jpeg, origin) {
+        (&Jpeg::Place(at, len), Origin::File(file)) => {
+            budget.check(len as u64)?;
+            let mut bytes = vec![0; len];
+            file.read_exact_at(&mut bytes, at).map(|()| bytes).ok()
+        }
+        (&Jpeg::Index(index), Origin::Raw(raw)) => raw.thumb(index).ok(),
+        _ => None,
+    })
+}
+
 /// Decodes the first preview that is not damaged.
 fn decode_first(
     previews: Vec<Preview>,
@@ -676,16 +695,9 @@ fn decode_first(
     budget: &Budget,
 ) -> Result<Option<PixelBuf>, Stop> {
     for preview in previews {
-        let bytes = match (preview.jpeg, &mut origin) {
-            (Jpeg::Place(at, len), Origin::File(file)) => {
-                budget.check(len as u64)?;
-                let mut bytes = vec![0; len];
-                file.read_exact_at(&mut bytes, at).map(|()| bytes).ok()
-            }
-            (Jpeg::Index(index), Origin::Raw(raw)) => raw.thumb(index).ok(),
-            _ => None,
+        let Some(bytes) = preview_bytes(&preview, &mut origin, budget)? else {
+            continue;
         };
-        let Some(bytes) = bytes else { continue };
         match jpeg(&bytes, min_edge, is_adobe_rgb, budget) {
             Ok((pixels, _)) => return Ok(Some(pixels)),
             Err(Stop::Large) => return Err(Stop::Large),

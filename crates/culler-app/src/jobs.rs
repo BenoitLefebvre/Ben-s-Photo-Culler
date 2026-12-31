@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use crossbeam_channel::Sender;
 use culler_core::PhotoId;
 use culler_develop::Params;
-use culler_image::{Metadata, PixelBuf};
+use culler_image::{Metadata, PixelBuf, Sharpness};
 use culler_xmp::{Develop, XmpData};
 
 use crate::clipping::Marks;
@@ -121,10 +121,11 @@ impl Recipe {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Task {
     Metadata,
+    Sharpness,
     Image(Size, Look),
 }
 
-const TASKS: [Task; 7] = [
+const TASKS: [Task; 8] = [
     Task::Image(Size::Grid, Look::Edited),
     Task::Image(Size::Grid, Look::Original),
     Task::Image(Size::Large, Look::Edited),
@@ -132,6 +133,7 @@ const TASKS: [Task; 7] = [
     Task::Metadata,
     Task::Image(Size::Full, Look::Edited),
     Task::Image(Size::Full, Look::Original),
+    Task::Sharpness,
 ];
 
 impl Task {
@@ -142,6 +144,7 @@ impl Task {
             Self::Image(Size::Large, _) => 1,
             Self::Metadata => 2,
             Self::Image(Size::Full, _) => 3,
+            Self::Sharpness => 4,
         }
     }
 }
@@ -197,6 +200,10 @@ pub(crate) enum Finished {
         result: Result<Made, Problem>,
         /// The decoder was used, so it works.
         decoded: bool,
+    },
+    Sharpness {
+        job: Job,
+        result: Result<Sharpness, Problem>,
     },
     Folder {
         /// Which `open` this belongs to.

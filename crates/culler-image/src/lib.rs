@@ -16,10 +16,12 @@ mod meta;
 mod protocol;
 mod psd;
 pub mod raw;
+mod sharpness;
 mod tiff;
 
 pub use client::DecoderPool;
 pub use helper::helper_main;
+pub use sharpness::{GrayPicture, Sharpness, sharpness};
 
 /// Tightly packed 8-bit RGB pixels.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

@@ -1003,7 +1003,7 @@ fn columns_can_be_changed_moved_added_and_removed() {
     window.click("More filters");
     assert_eq!(
         columns(&window),
-        ["Edits", "File type", "Camera", "Lens", "ISO"]
+        ["Edits", "Sharpness", "File type", "Camera", "Lens", "ISO"]
     );
     window.click("Add a column");
     for title in ["Labels", "Ratings", "Camera"] {
@@ -1011,8 +1011,10 @@ fn columns_can_be_changed_moved_added_and_removed() {
         assert_eq!(offered, usize::from(title == "Camera"), "{title}");
     }
     window.click("Orientation");
-    window.click("Edits");
-    window.click("Remove this column");
+    for title in ["Edits", "Sharpness"] {
+        window.click(title);
+        window.click("Remove this column");
+    }
     window.click("Camera");
     window.click("Move left");
     window.click("Lens");
@@ -1704,6 +1706,9 @@ fn only_the_pin_keeps_the_checks_in_another_folder() {
             listed,
             [
                 "Not edited (1)",
+                "Sharp (0)",
+                "Blurred (0)",
+                "Not sure (1)",
                 "JPEG (1)",
                 "Unknown (1)",
                 "Unknown (1)",

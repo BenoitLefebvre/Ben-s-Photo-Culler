@@ -27,8 +27,9 @@ pub use button::{active, button};
 pub use choices::Choices;
 
 /// What can be a column. The others are in the toolbar.
-pub const COLUMNS: [Section; 15] = [
+pub const COLUMNS: [Section; 16] = [
     Section::Edits,
+    Section::Sharpness,
     Section::FileType,
     Section::Camera,
     Section::Lens,

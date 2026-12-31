@@ -205,12 +205,16 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
     }
     let has_match = app.library.photos().is_empty() || !app.selection.visible().is_empty();
     let is_not_found = search::finds_nothing(app);
-    let no_match = match app.undecided() {
+    let no_match = match (app.left_to_measure(), app.undecided()) {
         _ if is_not_found => "No photo has this in its name".to_owned(),
-        0 if app.search.is_on() => "The filter hides what was found".to_owned(),
-        0 => "No photos match the filter".to_owned(),
-        left => format!(
+        (0, 0) if app.search.is_on() => "The filter hides what was found".to_owned(),
+        (0, 0) => "No photos match the filter".to_owned(),
+        (0, left) => format!(
             "No matches yet, {} left to read",
+            status::plural(left, "photo")
+        ),
+        (left, _) => format!(
+            "No matches yet, {} left to measure",
             status::plural(left, "photo")
         ),
     };
