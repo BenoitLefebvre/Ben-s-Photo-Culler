@@ -86,10 +86,12 @@ pub fn about_photo(metadata: &Metadata) -> Vec<Row> {
     rows
 }
 
-/// All EXIF tags that have no row of their own.
+/// All EXIF tags that have no row of their own, except serial numbers: they
+/// tell whose camera it is, and the details may be seen or copied by others.
 pub fn other_tags(metadata: &Metadata) -> Vec<&(String, String)> {
+    let is_serial = |name: &str| name.to_ascii_lowercase().contains("serialnumber");
     let tags = metadata.tags.iter();
-    tags.filter(|(name, _)| !SAID.contains(&name.as_str()))
+    tags.filter(|(name, _)| !SAID.contains(&name.as_str()) && !is_serial(name))
         .collect()
 }
 
@@ -251,6 +253,27 @@ mod tests {
             ("Flash", "Did not fire"),
         ];
         assert_eq!(rows, expected.map(|(name, value)| (name, value.to_owned())));
+    }
+
+    #[test]
+    fn serial_numbers_are_never_listed() {
+        let tags = [
+            ("CameraSerialNumber", "000111222333"),
+            ("LensSerialNumber", "0000444555"),
+            ("BODYSERIALNUMBER", "000666777"),
+            ("lensserialnumber", "000888999"),
+            ("Software", "Firmware 1.0"),
+        ];
+        let metadata = Metadata {
+            tags: tags.map(|(name, value)| (name.into(), value.into())).into(),
+            ..Metadata::default()
+        };
+        let listed = other_tags(&metadata);
+        assert_eq!(
+            listed,
+            [&("Software".to_owned(), "Firmware 1.0".to_owned())]
+        );
+        assert_eq!(about_photo(&metadata), []);
     }
 
     #[test]
