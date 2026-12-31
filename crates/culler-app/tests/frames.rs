@@ -945,6 +945,42 @@ fn the_search_with_stacks() {
 }
 
 #[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn everything_together() {
+    for (size, scale, name) in [
+        ((900.0, 600.0), 1.0, "900-1x"),
+        ((900.0, 600.0), 2.0, "900-2x"),
+        ((1440.0, 900.0), 1.0, "1440-1x"),
+        ((1440.0, 900.0), 2.0, "1440-2x"),
+    ] {
+        let fixture = Fixture::new();
+        for number in 0..12_u32 {
+            // Three of every four are a burst.
+            let at = number / 4 * 5_000 + number % 4 * 200 + number % 4 / 3 * 2_000;
+            let exif = support::exif::Exif::at(at).focus((600, 480), [60, 60, -120, 60]);
+            let image = RgbImage::from_fn(600, 480, |x, y| match (x, y) {
+                (400.., 0..160) => Rgb([255; 3]),
+                (0..180, 400..) => Rgb([0; 3]),
+                _ => Rgb([70, 90 + (y / 5) as u8, 60 + (number * 12) as u8]),
+            });
+            let bytes = jpeg(&image, Some(exif.bytes()));
+            fixture.write(&format!("IMG_{:04}.jpg", 1000 + number), bytes);
+        }
+        let mut window = window(&fixture, size, scale);
+        window.until("the photos", all_loaded);
+        window.filter_by(&[(Section::Ratings, Value::Missing)]);
+        window.press_with(CMD, Key::F);
+        window.harness.event(Event::Text("IMG".into()));
+        window.harness.run_ok();
+        window.press(Key::Enter);
+        window.press(Key::A);
+        window.press(Key::W);
+        window.harness.run_steps(10);
+        save(&mut window, &format!("90-everything-{name}"));
+    }
+}
+
+#[test]
 #[ignore = "needs CULLER_SAMPLES and CULLER_FRAMES"]
 fn real_photos() {
     let fixture = Fixture::new();

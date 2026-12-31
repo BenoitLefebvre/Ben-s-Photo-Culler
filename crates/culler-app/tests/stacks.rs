@@ -1432,6 +1432,23 @@ fn marks_are_those_of_the_photo_that_a_closed_stack_shows() {
     assert!(focus > 20 && white > 1_000, "{focus} {white}");
 }
 
+#[test]
+fn a_whole_row_is_in_view_in_the_smallest_window_with_all_bars() {
+    let fixture = white_and_gray();
+    let mut window = Window::new(fixture.window_config(), vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    until_loaded(&mut window, 2);
+    turn_marks_on(&mut window);
+    find(&mut window, "b, c");
+    window.press(Key::Enter);
+    let label = cell_label(&window, "b");
+    let cell = window.cell(&label).rect();
+    let bar = window.harness.get_by_label("Hide warnings").rect();
+    let status = window.harness.get_by_label_contains("2 of 2 photos").rect();
+    assert!(cell.top() >= bar.bottom(), "{cell:?} {bar:?}");
+    assert!(cell.bottom() <= status.top(), "{cell:?} {status:?}");
+}
+
 /// The best time of `count` frames, each after `change`, in milliseconds.
 fn best(window: &mut Window, count: usize, change: impl Fn(&mut Window, usize)) -> f64 {
     let times = (0..count).map(|turn| {
