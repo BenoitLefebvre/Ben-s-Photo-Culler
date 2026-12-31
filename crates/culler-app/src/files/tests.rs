@@ -5,6 +5,7 @@
 pub(crate) mod drive;
 mod kill;
 mod left;
+mod probe;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;

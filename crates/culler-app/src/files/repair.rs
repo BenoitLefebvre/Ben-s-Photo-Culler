@@ -184,23 +184,22 @@ pub(super) fn repair_noting(path: &Path, tools: &Tools, taken_back: &mut Vec<Ste
     let mut lines = Vec::new();
     // The units with something to tell.
     let mut failed = HashSet::new();
-    let mut add = |started: &Started, result: Result<(), String>| {
-        if let Err(line) = result {
+    for (started, index, temporary) in temporaries(&record.lot) {
+        // One that stays needs the copies after it, to tell whose it is.
+        let is_needed = started.is_verified && failed.contains(&started.begun.index);
+        if let Err(line) = settle_temporary(started, index, temporary, is_needed, tools) {
             lines.push(line);
             failed.insert(started.begun.index);
         }
-    };
-    for (started, index, temporary) in temporaries(&record.lot) {
-        add(started, settle_temporary(started, index, temporary, tools));
     }
     let view = View::new(record);
     // The last unit first, as it can have the name of one before it.
     let known = known(&record.lot);
     for (started, repair) in view.to_repair().rev() {
-        add(
-            started,
-            carry_out(started, repair, &known, tools, taken_back),
-        );
+        if let Err(line) = carry_out(started, repair, &known, tools, taken_back) {
+            lines.push(line);
+            failed.insert(started.begun.index);
+        }
     }
     flush_folders(
         record
@@ -460,13 +459,19 @@ impl<'a> View<'a> {
                 Repair::Back { .. } if is_copy(self.record.work) => {
                     lines.push(format!("{photo} was copied only in part."));
                 }
-                Repair::Back { .. } => {
-                    lines.push(format!("The files of {photo} are in two places."));
+                Repair::Back { steps, .. } => {
+                    lines.push(format!(
+                        "The files of {photo} are in two places. {}",
+                        whereabouts(started, Some(steps.len()))
+                    ));
                 }
                 Repair::InBothPlaces { .. } => {
-                    lines.push(format!("{photo} was copied, but its original is not gone."));
+                    lines.push(format!(
+                        "{photo} was copied, but its original is not gone. {}",
+                        whereabouts(started, None)
+                    ));
                 }
-                Repair::Unclear(places) => lines.push(unclear(&photo, places)),
+                Repair::Unclear(places) => lines.push(unclear(started, places)),
             }
         }
         lines
@@ -513,13 +518,66 @@ fn photos(count: usize) -> String {
     }
 }
 
-fn unclear(photo: &str, places: &[PathBuf]) -> String {
+fn unclear(started: &Started, places: &[PathBuf]) -> String {
     let places: Vec<String> = places.iter().map(|p| p.display().to_string()).collect();
     format!(
-        "{photo} must be looked at by hand, since files are missing or not as expected: {}. \
-         Look in the Trash, too.",
-        places.join(", ")
+        "{} must be looked at by hand, since files are missing or not as expected: {}. \
+         Look in the Trash, too. {}",
+        photo_of(&started.begun),
+        places.join(", "),
+        whereabouts(started, None)
     )
+}
+
+/// Where each file of a unit is, as a sentence, with the names from before the
+/// work. With `done`, so many of the steps are done for certain; else the files
+/// are looked for. Once the note is gone, nothing else says which file is whose.
+fn whereabouts(started: &Started, done: Option<usize>) -> String {
+    let begun = as_it_is(started);
+    let steps = &begun.unit.steps;
+    let is_copy = !started.temporary.is_empty();
+    let known = files(steps, done.unwrap_or(0)).into_iter();
+    let told = known.filter_map(|(of, place)| {
+        let first = &steps[*of.first()?];
+        let name = name(&first.from);
+        if done.is_some() {
+            return Some(match place {
+                Some(place) => format!("{name} is at {}", place.display()),
+                None => format!("{name} is in the Trash"),
+            });
+        }
+        let ends = of.iter().filter_map(|&step| steps[step].to.as_ref());
+        let mut there: Vec<(&PathBuf, Found)> = Vec::new();
+        for place in std::iter::once(&first.from).chain(ends) {
+            // Two spellings can be one name.
+            if let Some(found) = found(place)
+                && there.iter().all(|(_, other)| other.file != found.file)
+            {
+                there.push((place, found));
+            }
+        }
+        let fits = |(_, found): &(&PathBuf, Found)| found.size == first.size;
+        let is_certain = there.iter().any(fits);
+        // One with nothing in it only claims the name.
+        there.retain(|file| {
+            if is_certain {
+                fits(file)
+            } else {
+                file.1.size > 0
+            }
+        });
+        let there: Vec<String> = there.iter().map(|(p, _)| p.display().to_string()).collect();
+        Some(match (there.is_empty(), is_certain) {
+            (true, _) => format!("{name} was not found"),
+            (_, true) => {
+                let or = if is_copy { " and " } else { " or " };
+                format!("{name} is at {}", there.join(or))
+            }
+            // Of another size than it was.
+            (_, false) => format!("{name} is maybe at {}", there.join(" or ")),
+        })
+    });
+    format!("Its files: {}.", told.collect::<Vec<_>>().join("; "))
 }
 
 fn photo_of(begun: &Begun) -> String {
@@ -591,11 +649,12 @@ fn temporaries(lot: &[Started]) -> impl Iterator<Item = (&Started, usize, &Path)
 
 /// Deletes a temporary file, unless it can be the only copy. One that was
 /// verified can be: after a power cut, the original can be gone and another photo
-/// have its name.
+/// have its name. With `is_needed`, one that could be deleted stays.
 fn settle_temporary(
     started: &Started,
     index: usize,
     temporary: &Path,
+    is_needed: bool,
     tools: &Tools,
 ) -> Result<(), String> {
     let step = &started.begun.unit.steps[index];
@@ -605,6 +664,23 @@ fn settle_temporary(
         let result = (tools.hook)(Moment::Step, path);
         result.map_err(|error| failed(Problem::new(error, &[path])))
     };
+    let remove = || match disk::remove(temporary) {
+        Err(error) if error.kind() != ErrorKind::NotFound || !is_gone(temporary) => {
+            Err(failed(Problem::new(error, &[temporary])))
+        }
+        _ => Ok(()),
+    };
+    let is_file = |path: &Path| found(path).is_some_and(|file| file.size != u64::MAX);
+    // The photo can have been rated since. Then this is only what its sidecar was.
+    if step.role == Role::Sidecar
+        && is_file(temporary)
+        && found(&step.from).is_some_and(|source| source.size != 0 && source.size != u64::MAX)
+    {
+        hook(temporary)?;
+        if !started.is_verified || are_photos_there(started, tools).map_err(failed)? {
+            return remove();
+        }
+    }
     if found(&step.from).is_some_and(|source| source.size == step.size) {
         hook(temporary)?;
         if started.is_verified {
@@ -620,12 +696,7 @@ fn settle_temporary(
                 Err(problem) => return Err(failed(problem)),
             }
         }
-        return match disk::remove(temporary) {
-            Err(error) if error.kind() != ErrorKind::NotFound || !is_gone(temporary) => {
-                Err(failed(Problem::new(error, &[temporary])))
-            }
-            _ => Ok(()),
-        };
+        return if is_needed { Ok(()) } else { remove() };
     }
     let is_ours = |copy: Found| {
         let number = started.begun.placed.get(index).copied().flatten();
@@ -647,6 +718,27 @@ fn settle_temporary(
     rename(temporary, to, &stamp, tools).map_err(failed)
 }
 
+/// Whether the originals of all photo files of a verified copy are still there,
+/// and not other files with their names.
+fn are_photos_there(started: &Started, tools: &Tools) -> Result<bool, Problem> {
+    let steps = started.begun.unit.steps.iter().zip(&started.temporary);
+    for (step, temporary) in steps.filter(|(step, _)| step.role == Role::Photo) {
+        let mut copies = [Some(temporary), step.to.as_ref()].into_iter().flatten();
+        let Some(copy) = copies.find(|copy| !is_gone(copy)) else {
+            return Ok(false);
+        };
+        if is_gone(&step.from) {
+            return Ok(false);
+        }
+        match disk::compare(copy, &step.from, &*tools.hook) {
+            Ok(_) => {}
+            Err(Problem::Different | Problem::Changed) => return Ok(false),
+            Err(problem) => return Err(problem),
+        }
+    }
+    Ok(true)
+}
+
 fn carry_out(
     started: &Started,
     repair: &Repair,
@@ -656,45 +748,46 @@ fn carry_out(
 ) -> Result<(), String> {
     let begun = &started.begun;
     let photo = photo_of(begun);
-    let failed = |path: &Path, problem: Problem| {
+    let is_copy = !started.temporary.is_empty();
+    let failed = |path: &Path, problem: Problem, left: usize| {
         format!(
-            "{photo}: {} could not be put back: {}.",
+            "{photo}: {} could not be put back: {}. {}",
             path.display(),
-            problem.reason()
+            problem.reason(),
+            whereabouts(started, (left > 0 && !is_copy).then_some(left))
         )
     };
     match repair {
         Repair::Nothing => Ok(()),
-        Repair::Unclear(places) => Err(unclear(&photo, places)),
+        Repair::Unclear(places) => Err(unclear(started, places)),
         Repair::Back { claims, steps } => {
             // All copies were complete, so they can be the ones in use by now.
             let is_needless = |step: &Step| step.to.is_none();
             if started.known.is_some() && steps.iter().any(is_needless) {
                 let ends = begun.unit.steps.iter();
                 let ends = ends.flat_map(|step| [Some(step.from.clone()), step.to.clone()]);
-                return Err(unclear(&photo, &ends.flatten().collect::<Vec<_>>()));
+                return Err(unclear(started, &ends.flatten().collect::<Vec<_>>()));
             }
             let was_alone = started.known.as_ref().is_some_and(|k| k.was_alone);
             let along = match check_sidecars(begun, true, known) {
                 Ok(()) => Vec::new(),
                 Err(line) if !was_alone => return Err(line),
-                Err(line) => new_sidecars(begun, known).ok_or(line)?,
+                Err(line) => new_sidecars(begun, claims, steps, known).ok_or(line)?,
             };
             for claim in claims {
                 (tools.hook)(Moment::Step, claim)
-                    .map_err(|e| failed(claim, Problem::new(e, &[claim])))?;
+                    .map_err(|e| failed(claim, Problem::new(e, &[claim]), steps.len()))?;
                 // Something can have been written into it meanwhile.
                 match found(claim) {
                     None => {}
-                    Some(file) if file.size == 0 => {
-                        disk::remove(claim).map_err(|e| failed(claim, Problem::new(e, &[claim])))?
-                    }
+                    Some(file) if file.size == 0 => disk::remove(claim)
+                        .map_err(|e| failed(claim, Problem::new(e, &[claim]), steps.len()))?,
                     Some(_) => {
-                        return Err(unclear(&photo, std::slice::from_ref(claim)));
+                        return Err(unclear(started, std::slice::from_ref(claim)));
                     }
                 }
             }
-            for step in steps {
+            for (number, step) in steps.iter().enumerate() {
                 let mut result = Ok(());
                 let mut moved = Vec::new();
                 // First, so that no crash can part it from its photo unnoticed.
@@ -711,7 +804,7 @@ fn carry_out(
                             let _ = rename(to, &sidecar.from, &stamp, tools);
                         }
                     }
-                    return Err(failed(&step.from, problem));
+                    return Err(failed(&step.from, problem, steps.len() - number));
                 }
                 if step.role == Role::Photo {
                     taken_back.push(step.clone());
@@ -722,28 +815,60 @@ fn carry_out(
         Repair::InBothPlaces { to_compare } => {
             check_sidecars(begun, false, known)?;
             finish_move(&photo, to_compare, tools)
+                .map_err(|line| format!("{line} {}", whereabouts(started, None)))
         }
     }
 }
 
-/// The moves that take the new sidecars of a unit back, each with the place of
-/// its photo. `None` if one can be that of another photo, or its name is taken.
-fn new_sidecars(begun: &Begun, known: &HashSet<PathBuf>) -> Option<Vec<(PathBuf, Step)>> {
+/// The moves that take new sidecars along with the photos that `steps` take back,
+/// each with the place of its photo. `None` if one can be that of another photo,
+/// its name is taken, or its photo goes back in more than one step: after a crash
+/// between them, nobody could tell whose it is.
+fn new_sidecars(
+    begun: &Begun,
+    claims: &[PathBuf],
+    steps: &[Step],
+    known: &HashSet<PathBuf>,
+) -> Option<Vec<(PathBuf, Step)>> {
     let is_there = |path: &Path| fs::symlink_metadata(path).is_ok();
+    // Where the photo file at `path` is after all steps, and after how many.
+    let end = |path: &Path| {
+        let mut end = (path.to_owned(), 0);
+        for step in steps.iter().filter(|step| step.role == Role::Photo) {
+            if let Some(to) = step.to.as_ref().filter(|_| step.from == end.0) {
+                end = (to.clone(), end.1 + 1);
+            }
+        }
+        end
+    };
+    let photos = begun.unit.steps.iter().filter(|s| s.role == Role::Photo);
+    let places = photos.flat_map(|step| [Some(&step.from), step.to.as_ref()]);
+    let places = places
+        .flatten()
+        .filter(|place| !is_in_trash(place) && !claims.contains(place) && is_there(place));
+    let places: HashSet<&PathBuf> = places.collect();
     let mut found: Vec<(PathBuf, Step)> = Vec::new();
-    for step in begun.unit.steps.iter().filter(|s| s.role == Role::Photo) {
-        let Some(photo) = step.to.as_ref().filter(|to| is_there(to)) else {
-            continue;
-        };
-        let names = sidecar_names(photo)
-            .into_iter()
-            .zip(sidecar_names(&step.from));
+    for &photo in &places {
+        let (last, count) = end(photo);
+        let names = sidecar_names(photo).into_iter().zip(sidecar_names(&last));
         for (number, (from, to)) in names.enumerate() {
             let is_known = known.contains(&key(&from)) || found.iter().any(|f| f.1.from == from);
             if is_known || !is_there(&from) {
                 continue;
             }
-            // Only the first name says nothing about the file type.
+            // Only the first name says nothing about the file type. All that it
+            // can belong to have to stay together.
+            let is_shared = number == 0
+                && places.iter().any(|other| {
+                    let [name, _] = sidecar_names(other);
+                    key(&name) == key(&from) && sidecar_names(&end(other).0)[0] != to
+                });
+            if is_shared || count > 1 {
+                return None;
+            }
+            if count == 0 {
+                continue;
+            }
             if is_there(&to) || number == 0 && !is_only(begun, &from, &to) {
                 return None;
             }
