@@ -549,6 +549,8 @@ struct Place {
     from: PathBuf,
     /// Where it is, or can be.
     now: Vec<PathBuf>,
+    /// Those of `now` that another file of the work comes to.
+    shared: Vec<PathBuf>,
     is_certain: bool,
 }
 
@@ -566,9 +568,8 @@ fn whereabouts(started: &Started, done: Option<usize>, known: &Places) -> String
         let Some(first) = of.first().map(|&step| &steps[step]) else {
             continue;
         };
-        let (now, is_certain) = match (done, place) {
-            (Some(_), Some(place)) => (vec![place], true),
-            (Some(_), None) => (Vec::new(), true),
+        let (now, shared, is_certain) = match (done, place) {
+            (Some(_), place) => (place.into_iter().collect(), Vec::new(), true),
             (None, _) => {
                 let ends = of.iter().filter_map(|&step| steps[step].to.as_ref());
                 look_for(first, std::iter::once(&first.from).chain(ends), known)
@@ -579,6 +580,7 @@ fn whereabouts(started: &Started, done: Option<usize>, known: &Places) -> String
             role: first.role,
             from: first.from.clone(),
             now,
+            shared,
             is_certain,
         });
     }
@@ -599,7 +601,10 @@ fn whereabouts(started: &Started, done: Option<usize>, known: &Places) -> String
                 )
             }
             _ => {
-                let last = changed_last(&file.now).filter(|_| file.role == Role::Sidecar);
+                // That of another photo says nothing about this one.
+                let is_own = |last: &&PathBuf| !file.shared.contains(last);
+                let last = changed_last(&file.now).filter(is_own);
+                let last = last.filter(|_| file.role == Role::Sidecar);
                 let last = last.map(|path| format!(" ({} was changed last)", path.display()));
                 format!(
                     "{name} is maybe at {}{}",
@@ -612,13 +617,13 @@ fn whereabouts(started: &Started, done: Option<usize>, known: &Places) -> String
     format!("Its files: {}.", told.collect::<Vec<_>>().join("; "))
 }
 
-/// Which of `places` can have the file of `step`, and whether it is certain that
-/// one has it.
+/// Which of `places` can have the file of `step`, those of them that another file
+/// comes to, and whether it is certain that one has it.
 fn look_for<'a>(
     step: &Step,
     places: impl Iterator<Item = &'a PathBuf>,
     known: &Places,
-) -> (Vec<PathBuf>, bool) {
+) -> (Vec<PathBuf>, Vec<PathBuf>, bool) {
     let mut there: Vec<(&PathBuf, Found)> = Vec::new();
     for place in places {
         // Two spellings can be one name.
@@ -637,10 +642,11 @@ fn look_for<'a>(
         _ => file.1.size > 0,
     });
     // It can be that of another photo.
-    let is_shared = |(place, _): &(&PathBuf, Found)| known.get(&key(place)) > Some(&1);
-    let is_certain = is_there && !there.iter().any(is_shared);
-    let now = there.into_iter().map(|(place, _)| place.clone());
-    (now.collect(), is_certain)
+    let is_shared = |place: &&PathBuf| known.get(&key(place)) > Some(&1);
+    let now: Vec<PathBuf> = there.into_iter().map(|(place, _)| place.clone()).collect();
+    let shared: Vec<PathBuf> = now.iter().filter(is_shared).cloned().collect();
+    let is_certain = is_there && shared.is_empty();
+    (now, shared, is_certain)
 }
 
 /// Adds the sidecars beside the photos in `told` that are not in it yet.
@@ -663,13 +669,19 @@ fn add_new_sidecars(told: &mut Vec<Place>, known: &Places) {
         if !is_file || told_places.any(|told| key(told) == key(&path)) {
             continue;
         }
+        let is_known = known.contains_key(&key(&path));
+        let shared = Vec::from_iter(is_known.then(|| path.clone()));
         match told.iter_mut().find(is_own) {
-            Some(file) => file.now.push(path),
+            Some(file) => {
+                file.now.push(path);
+                file.shared.extend(shared);
+            }
             None => told.push(Place {
                 name: "a new sidecar".to_owned(),
                 role: Role::Sidecar,
                 from: own[0].clone(),
-                is_certain: !known.contains_key(&key(&path)),
+                shared,
+                is_certain: !is_known,
                 now: vec![path],
             }),
         }
@@ -933,14 +945,16 @@ fn carry_out(
 
 /// The first of `steps` that would find its name taken.
 fn blocked<'a>(claims: &[PathBuf], steps: &'a [Step]) -> Option<&'a Step> {
-    let mut free: HashSet<&PathBuf> = claims.iter().collect();
+    // Two spellings are one name on most drives. Where they are not, the move
+    // itself still refuses a name that is taken.
+    let mut free: HashSet<PathBuf> = claims.iter().map(|claim| key(claim)).collect();
     steps.iter().find(|step| {
         let is_taken = step.to.as_ref().is_some_and(|to| {
             // Not by itself, under another spelling.
-            let there = found(to).filter(|_| !free.contains(to));
+            let there = found(to).filter(|_| !free.contains(&key(to)));
             there.is_some_and(|there| found(&step.from).is_none_or(|own| own.file != there.file))
         });
-        free.insert(&step.from);
+        free.insert(key(&step.from));
         is_taken
     })
 }

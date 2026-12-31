@@ -10,6 +10,14 @@ type Names = &'static [(&'static str, &'static str)];
 const SWAP: Names = &[("a", "b"), ("b", "a")];
 const RING: Names = &[("a", "b"), ("b", "c"), ("c", "a")];
 const CHAIN: Names = &[("a", "b"), ("b", "c"), ("c", "d")];
+/// The same with other letter case, which is no other name on most drives.
+const SPELLED: [Names; 5] = [
+    &[("a", "B"), ("b", "a")],
+    &[("a", "B"), ("b", "A")],
+    &[("a", "B"), ("b", "C"), ("c", "A")],
+    &[("a", "B"), ("b", "C"), ("c", "d")],
+    &[("a", "A"), ("b", "B")],
+];
 const PLAIN: Names = &[("a", ""), ("b", "")];
 
 #[derive(Debug, Clone, Copy)]
@@ -60,14 +68,15 @@ fn desk(case: Case) -> (Desk, FilePlan) {
 }
 
 /// All files but those in the Trash, by the path without the last ending. A photo
-/// and its sidecar are together if they have that in common.
+/// and its sidecar are together if they have that in common, whatever the letter
+/// case.
 fn sets(desk: &Desk) -> BTreeMap<String, Vec<(String, String)>> {
     let mut sets: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for (path, content) in desk.files() {
         if let Some((base, kind)) = path.rsplit_once('.')
             && !path.starts_with(TRASH)
         {
-            let set = sets.entry(base.to_owned()).or_default();
+            let set = sets.entry(base.to_lowercase()).or_default();
             set.push((kind.to_owned(), content));
         }
     }
@@ -99,7 +108,17 @@ fn rate(desk: &Desk, which: usize, who: &str, ratings: &mut Vec<Rating>) {
     for (number, (base, set)) in photos.enumerate() {
         if which & (1 << number) != 0 {
             let rating = format!("a rating by {who}, number {number}");
-            let path = desk.path().join(format!("{base}.xmp"));
+            // As the photo is spelled.
+            let files = desk.files();
+            let is_it = |path: &&String| {
+                let path = Path::new(path).with_extension("");
+                path.to_string_lossy().to_lowercase() == *base
+            };
+            let photo = files
+                .keys()
+                .filter(is_it)
+                .find(|path| !path.ends_with(".xmp"));
+            let path = desk.path().join(photo.unwrap()).with_extension("xmp");
             let old = set.iter().find(|(kind, _)| kind == "xmp");
             ratings.retain(|(rating, _)| old.is_none_or(|(_, old)| old != rating));
             // A file of its own, as after each save.
@@ -137,7 +156,8 @@ fn check_places(
 ) {
     let files = desk.files();
     for line in &repaired.lines {
-        let Some((of, places)) = line.split_once("Its files: ") else {
+        let line = line.to_lowercase();
+        let Some((of, places)) = line.split_once("its files: ") else {
             continue;
         };
         // Before the first path.
@@ -150,7 +170,7 @@ fn check_places(
             let own = ratings.iter().filter(|(_, owners)| owners == &[*name]);
             let own: Vec<&String> = own.map(|(rating, _)| rating).collect();
             for (path, content) in &files {
-                let path = desk.path().join(path).display().to_string();
+                let path = desk.path().join(path).display().to_string().to_lowercase();
                 if own.contains(&content) {
                     assert!(places.contains(&path), "{path} is not named, {}", at());
                 }
@@ -208,6 +228,16 @@ fn check(
         "{}",
         at()
     );
+    // Each file has one of the two names, exactly as it is spelled.
+    for (path, content) in desk.files() {
+        let of = case
+            .names
+            .iter()
+            .find(|(name, _)| content.ends_with(&format!(" {name}")));
+        let base = Path::new(&path).file_stem().unwrap().to_str().unwrap();
+        let is_right = of.is_none_or(|(from, to)| base == *from || base == *to);
+        assert!(is_right || path.starts_with(TRASH), "{path}, {}", at());
+    }
     let copies = if case.work == Work::Copy {
         1..=2
     } else {
@@ -358,6 +388,9 @@ fn probe(case: Case, is_quick: bool) -> [usize; 2] {
                     end.is_ok() || case.work != Work::Copy || is_copy_rated,
                     "{at}"
                 );
+                // One that is cut off is always put right.
+                let is_rated = early > 0 || which > 0;
+                assert!(end.is_ok() || is_rated, "{at}: {repaired:?}");
                 // Nothing is missing of these, whoever has rated them.
                 if case.work == Work::Move {
                     for name in &together {
@@ -428,5 +461,12 @@ fn all_work_on_names_that_is_rated_ends_whole_or_with_a_message() {
 #[ignore = "takes minutes"]
 fn all_copies_that_are_rated_end_whole_or_with_a_message() {
     let works = [(Work::Copy, PLAIN), (Work::CopyThenRemove, PLAIN)];
+    probe_all(&works, &[false, true], &[true, false], false);
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn all_work_on_letter_case_that_is_rated_ends_whole_or_with_a_message() {
+    let works = SPELLED.map(|names| (Work::Rename, names));
     probe_all(&works, &[false, true], &[true, false], false);
 }

@@ -1072,6 +1072,14 @@ fn the_sidecar_of_another_photo_is_not_given_as_that_of_this_one() {
         b.display()
     );
     assert!(line.contains(&text), "{text}: {line}");
+    // The newest one is probably that of the other photo, which says nothing.
+    changed_later(&b, "sidecar of b");
+    let file = fs::File::options().write(true).open(&a).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    let line = of_a(repair_with(&desk.journal(), &plain()).lines);
+    let both = format!("a.xmp is maybe at {} or {}; ", a.display(), b.display());
+    assert!(line.contains(&both), "{both}: {line}");
     // Without its own, that of the other one is still no fact.
     fs::remove_file(&a).unwrap();
     let line = of_a(repair_with(&desk.journal(), &plain()).lines);
@@ -1149,6 +1157,39 @@ fn a_photo_stays_if_one_of_its_files_cannot_go_back() {
     let line = line.unwrap_or_else(|| panic!("{repaired:?}"));
     assert!(line.contains("already a file with this name"), "{line}");
     assert_eq!(desk.files(), before);
+}
+
+/// On most drives of a Mac, both spellings are one name. It is free again as soon
+/// as the file under the other spelling is back.
+#[test]
+fn photos_that_exchange_names_in_another_spelling_are_put_back() {
+    let (one, two) = ("\u{e9}", "e\u{301}");
+    let swaps = [
+        [("a", "B"), ("b", "a")],
+        [("a", "B"), ("b", "A")],
+        [("a", two), (one, "a")],
+        [("a", one), (two, "a")],
+    ];
+    for swap in swaps {
+        for step in 0.. {
+            let desk = Desk::new(&swap.map(|(from, _)| from));
+            let before = desk.files();
+            let plan = desk.plan(&desk.rename(&swap.map(|(_, to)| to)));
+            let count = AtomicUsize::new(0);
+            let is_it = move |moment, _: &Path| {
+                matches!(moment, Moment::Step | Moment::BeforeName)
+                    && count.fetch_add(1, Ordering::Relaxed) == step
+            };
+            if !crash_when(&desk, &plan, is_it) {
+                assert!(step > 6, "{swap:?}");
+                break;
+            }
+            let repaired = repair_with(&desk.journal(), &plain());
+            assert!(repaired.is_over, "{swap:?}, {step}: {repaired:?}");
+            assert_eq!(repaired.lines, Vec::<String>::new());
+            assert_eq!(desk.files(), before, "{swap:?}, {step}");
+        }
+    }
 }
 
 /// Its photo has to go back over a name that was only parked.
