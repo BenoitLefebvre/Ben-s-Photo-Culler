@@ -52,7 +52,7 @@ Everything below is in linear light unless it says "encoded", which means the sR
 4. **White balance** with the camera's multipliers, or converted ones. Clipped highlights made neutral.
 5. **Camera color to ProPhoto primaries (D50)**: LibRaw's matrix, rows scaled so that neutral stays neutral, then the camera's 3x3 correction. Negative values become 0.
 6. **Gain**: `2^(exposure + camera offset) * (1 + corner * r²)`, `r` = distance from the center of the *uncropped* photo, 1 at its corner.
-7. **Shadows and highlights** by the brightness of the area.
+7. **Shadows and highlights** by the brightness of the area. That brightness is measured before the camera's 3x3 correction, as in the study; the expected levels in Task 5 depend on it.
 8. **Tone**: one curve on the strongest and the weakest channel, the middle one in proportion, as `Table::apply` in `cpu.rs` does.
 9. **Color**: saturation, vibrance, then the mixer.
 10. To Display P3, clipped, encoded, 8 bits. Orientation last.
