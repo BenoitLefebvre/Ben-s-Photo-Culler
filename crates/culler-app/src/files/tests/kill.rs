@@ -338,3 +338,55 @@ fn moves_to_exfat_and_back() {
     assert_eq!(office.run(&[], undo).failed, []);
     assert_eq!(files(&desk.input()), before);
 }
+
+/// Whatever is on the disk then, the note is there and names the right photo.
+#[test]
+fn a_kill_while_the_note_is_rewritten_leaves_the_old_or_the_new_one() {
+    let mut texts = HashSet::new();
+    for moment in 0.. {
+        let desk = left::with_an_unclear_photo();
+        let journal = desk.journal();
+        let old = fs::read_to_string(&journal).unwrap();
+        let is_done = run_child(desk.path(), "repair", moment);
+        let text = fs::read_to_string(&journal).unwrap();
+        assert!(text.starts_with(&old), "{moment}: {text}");
+        texts.insert(text.len() - old.len());
+        let left = leftover(&journal).unwrap();
+        assert!(
+            left.lines.iter().any(|line| line.contains("a.cr3")),
+            "{moment}: {left:?}"
+        );
+        assert!(
+            !left.lines.iter().any(|line| line.contains("b.cr3")),
+            "{moment}: {left:?}"
+        );
+        repair_with(&journal, &plain());
+        fs::write(desk.input().join("b.xmp"), "sidecar of b with a label").unwrap();
+        let repaired = repair_with(&journal, &plain());
+        assert_eq!(repaired.lines.len(), 1, "{moment}: {repaired:?}");
+        assert!(
+            repaired.lines[0].starts_with("a.cr3 "),
+            "{moment}: {repaired:?}"
+        );
+        if is_done {
+            break;
+        }
+    }
+    assert_eq!(
+        texts.len(),
+        2,
+        "a part of the new line, and all of it: {texts:?}"
+    );
+
+    // A power cut can leave any part of it.
+    let desk = left::with_an_unclear_photo();
+    let journal = desk.journal();
+    let old = fs::read(&journal).unwrap().len();
+    let first = repair_with(&journal, &plain());
+    let new = fs::read(&journal).unwrap();
+    for length in old..=new.len() {
+        fs::write(&journal, &new[..length]).unwrap();
+        assert_eq!(repair_with(&journal, &plain()), first, "{length}");
+        assert_eq!(fs::read(&journal).unwrap(), new, "{length}");
+    }
+}

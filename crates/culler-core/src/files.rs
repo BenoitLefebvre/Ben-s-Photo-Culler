@@ -18,7 +18,7 @@ use unicode_normalization::UnicodeNormalization;
 
 pub use group::{group, groups};
 pub use rename::plan_rename;
-pub use repair::{Begun, Found, Repair, repair};
+pub use repair::{Begun, Found, Repair, related, repair};
 pub use transfer::{clashes, plan_transfer, plan_trash};
 pub use undo::{Done, Folder, Stamp, plan_undo};
 

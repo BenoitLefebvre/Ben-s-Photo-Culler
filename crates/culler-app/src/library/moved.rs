@@ -108,8 +108,14 @@ impl Library {
         }
     }
 
-    /// Applies a lot that is done.
-    pub(super) fn apply_moved(&mut self, mover: u64, gate: &Arc<Gate>, moved: &[Moved]) {
+    /// Applies a lot that is done. All in it are saved again but those in `kept`.
+    pub(super) fn apply_moved(
+        &mut self,
+        mover: u64,
+        gate: &Arc<Gate>,
+        moved: &[Moved],
+        kept: &[PathBuf],
+    ) {
         let mut found = moved.to_vec();
         for Moved { from, .. } in &mut found {
             if let Some(now) = self.respelled.remove(from) {
@@ -131,7 +137,9 @@ impl Library {
         for primary in &arrived {
             self.ratings.reload(primary);
         }
-        self.release(mover, &arrived);
+        let done = arrived.into_iter().filter(|now| !kept.contains(now));
+        let done: Vec<_> = done.collect();
+        self.release(mover, &done);
         self.apply_sidecar_news();
         self.ratings.load_more();
     }

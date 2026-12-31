@@ -876,3 +876,36 @@ fn photos_with_accents_are_followed_on_exfat() {
     let it = of(&app, true);
     app.until_rating(it, Some(3));
 }
+
+/// exFAT keeps only hundredths of a second, and lists the name in another form.
+/// The photo must be found in the list all the same.
+#[test]
+#[ignore = "attaches disk images"]
+fn a_photo_whose_time_the_drive_has_rounded_keeps_its_id() {
+    let drive = Drive::new("ExFAT", 64);
+    // Both the Mac's own drive and the other one are below this folder.
+    let root = drive.path().parent().unwrap().to_owned();
+    let mac = root.join("mac");
+    fs::create_dir(&mac).unwrap();
+    let fixture = Fixture::with(&["a.jpg"]);
+    let photo = mac.join("caf\u{e9}.jpg");
+    fs::copy(fixture.path("a.jpg"), &photo).unwrap();
+    let time = std::time::UNIX_EPOCH + Duration::new(1_700_000_001, 123_456_789);
+    let file = fs::File::options().write(true).open(&photo).unwrap();
+    file.set_modified(time).unwrap();
+    drop(file);
+    let mut app = App::new(fixture.working());
+    app.library.open(root, true);
+    let ids = app.loaded(1);
+    assert_eq!(run(&mut app, &ids, moving(&drive.path())).failed, []);
+    app.library.refocused();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(app.listed(1), ids);
+    let there = app.photo(ids[0]);
+    assert_ne!(there.modified, time, "the drive has not rounded it");
+    undo(&mut app);
+    app.library.refocused();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(app.listed(1), ids);
+    assert_eq!(names(&mac).len(), 1);
+}

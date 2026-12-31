@@ -871,6 +871,56 @@ fn a_rating_waits_for_the_repair() {
     assert_eq!(rating_in(&desk.path("in/a.xmp")), Some(Rating::Stars(5)));
 }
 
+/// The photo had moved already when its last file failed. The rating waits until
+/// the repair has taken it back.
+#[test]
+fn a_held_rating_follows_a_photo_that_the_repair_takes_back() {
+    let (moving, repairing) = (Stop::default(), Stop::default());
+    let stops = [moving.clone(), repairing.clone()];
+    let tries = AtomicUsize::new(0);
+    let hook = move |moment, path: &Path| {
+        let failed = || Err(io::Error::other("failed"));
+        match moment {
+            Moment::BeforeName if path.ends_with("out/a.cr3") => moving.wait(),
+            Moment::BeforeName if path.ends_with("out/a.cr3.dop") => {
+                tries.store(1, Ordering::SeqCst);
+                return failed();
+            }
+            Moment::Step if tries.load(Ordering::SeqCst) > 0 => {
+                match tries.fetch_add(1, Ordering::SeqCst) {
+                    // Putting it back at once.
+                    1 => return failed(),
+                    2 => repairing.wait(),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    };
+    let mut desk = Desk::with(&["a.cr3"], Box::new(hook));
+    desk.stops.extend(stops.clone());
+    let [moving, repairing] = stops;
+    fs::write(desk.path("in/a.cr3.dop"), "dop").unwrap();
+    let ids = desk.listed(1);
+    desk.start(&ids, desk.to_out(How::Move), false);
+    desk.until(|_| moving.is_reached().then_some(()));
+    desk.library.mark(&ids, rate(3));
+    moving.open();
+    desk.until(|_| repairing.is_reached().then_some(()));
+    let start = Instant::now();
+    desk.until(|_| (start.elapsed() > Duration::from_millis(300)).then_some(()));
+    assert_eq!(desk.names("out"), ["a.cr3"], "nothing is saved there");
+    assert_eq!(desk.library.pending_saves(), 1);
+    repairing.open();
+    desk.until(|library| (library.pending_saves() == 0).then_some(()));
+    assert_eq!(desk.names("in"), ["a.cr3", "a.cr3.dop", "a.xmp"]);
+    assert_eq!(desk.names("out"), Vec::<String>::new());
+    assert_eq!(rating_in(&desk.path("in/a.xmp")), Some(Rating::Stars(3)));
+    assert_eq!(desk.library.unsaved(), []);
+    assert_eq!(desk.library.leftover(), None);
+}
+
 #[test]
 fn a_folder_is_shown_without_a_thread_for_files_and_after_a_panic_in_it() {
     let mut desk = Desk::new(&["a.cr3"]);

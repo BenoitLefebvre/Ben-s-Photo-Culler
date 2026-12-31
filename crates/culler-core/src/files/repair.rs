@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use super::{Spellings, Step, Unit, Work, fold, folder_key, is_same_spelling, name_of};
+use super::{Role, Spellings, Step, Unit, Work, fold, folder_key, is_same_spelling, name_of};
 
 /// What is on the disk under some name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +73,12 @@ pub fn repair(lot: &[Begun], work: Work, find: impl Fn(&Path) -> Option<Found>) 
         }
         Work::Move | Work::Rename | Work::Trash => Lot::new(lot, &find).repair(),
     }
+}
+
+/// For each unit of `lot` the others that it cannot be judged without: those that
+/// come to the same places, need it or are needed by it.
+pub fn related(lot: &[Begun]) -> Vec<Vec<usize>> {
+    Lot::new(lot, |_: &Path| None).near
 }
 
 /// `step` from its end to its start, or `None` if its end is unknown.
@@ -632,9 +638,10 @@ fn repair_copy(begun: &Begun, work: Work, find: impl Fn(&Path) -> Option<Found>)
         let is_copied = copy.as_ref().is_some_and(is_ours);
         // A file that is not the copy may be the only one of someone else.
         let is_known = copy.is_none() || is_copied || is_empty;
-        if source.as_ref().is_some_and(|s| s.size != step.size)
-            || !is_known
-            || (source.is_none() && !is_copied)
+        // A sidecar can have been written since. The one at the old place stays, or
+        // the two are compared.
+        let is_changed = |s: &Found| s.size != step.size && step.role != Role::Sidecar;
+        if source.as_ref().is_some_and(is_changed) || !is_known || (source.is_none() && !is_copied)
         {
             unclear.extend(ends(step));
             continue;

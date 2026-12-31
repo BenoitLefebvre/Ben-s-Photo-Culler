@@ -208,6 +208,9 @@ pub(crate) enum Finished {
         mover: u64,
         gate: Arc<Gate>,
         moved: Vec<Moved>,
+        /// The main files, where they are now, of photos that this mover will
+        /// maybe take back. They stay frozen.
+        kept: Vec<PathBuf>,
     },
     /// This mover will move no more.
     Thaw(u64),

@@ -137,9 +137,14 @@ impl Library {
                 }
                 true
             }
-            Finished::Moved { mover, gate, moved } => {
+            Finished::Moved {
+                mover,
+                gate,
+                moved,
+                kept,
+            } => {
                 self.note_moved(mover, &moved);
-                self.apply_moved(mover, &gate, &moved);
+                self.apply_moved(mover, &gate, &moved, &kept);
                 true
             }
             Finished::Thaw(mover) => {

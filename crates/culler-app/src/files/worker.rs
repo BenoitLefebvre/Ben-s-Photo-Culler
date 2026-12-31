@@ -9,12 +9,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use culler_core::files::{FilePlan, OnClash, Skipped, Work};
+use culler_core::files::{FilePlan, OnClash, Skipped, Step, Work};
 use culler_core::{Photo, PhotoId};
 
 use super::disk::Moment;
 use super::prepare::{photos_in, prepare};
-use super::repair::{Leftover, contents, forget_leftover, is_away, leftover, repair_with};
+use super::repair::{Leftover, contents, forget_leftover, is_away, leftover, repair_noting};
 use super::run::{Runner, mains};
 use super::{CHANGED, FileEvent, INTERNAL, Mover, Order, Outcome, Prepared, STOPPED, Tools};
 
@@ -183,8 +183,9 @@ struct Thread {
     last: Option<Last>,
     /// A repair waits for it.
     is_drive_away: bool,
-    /// Holds the ratings of photos whose files are in two places.
-    held: Option<Mover>,
+    /// Holds the ratings of photos whose files are in two places. With all photos
+    /// of that run as they were before it.
+    held: Option<(Mover, HashMap<PhotoId, Photo>)>,
 }
 
 struct Last {
@@ -255,7 +256,8 @@ impl Thread {
         };
         let (folders, photos) = caught(look).unwrap_or_default();
         (self.events)(FileEvent::Repairing { folders, photos });
-        let work = || match leftover(&self.journal) {
+        let mut taken_back = Vec::new();
+        let work = |taken_back: &mut Vec<Step>| match leftover(&self.journal) {
             None => (Vec::new(), Vec::new(), true),
             Some(Leftover {
                 lines,
@@ -267,16 +269,27 @@ impl Thread {
                 (lines, Vec::new(), true)
             }
             Some(Leftover { lines, .. }) => {
-                let repaired = repair_with(&self.journal, &self.tools);
+                let repaired = repair_noting(&self.journal, &self.tools, taken_back);
                 (lines, repaired.lines, repaired.is_over)
             }
         };
-        let (found, left, is_over) = caught(work).unwrap_or_else(|| {
+        let result = match self.held.take() {
+            None => caught(|| work(&mut taken_back)),
+            // The library has to hear where they are before they are released.
+            Some((mover, photos)) => {
+                let mut result = None;
+                let _ = mover.run(|lot| {
+                    result = caught(|| work(&mut taken_back));
+                    lot.unit(&[], || returned(&photos, &taken_back));
+                });
+                result
+            }
+        };
+        let (found, left, is_over) = result.unwrap_or_else(|| {
             let line = format!("Earlier file work could not be put right: {INTERNAL}.");
             (vec![line], Vec::new(), false)
         });
         self.is_drive_away = !is_over && self.is_away();
-        self.held = None;
         (self.events)(FileEvent::Repaired {
             found,
             left,
@@ -361,10 +374,30 @@ impl Thread {
         }
         // Else the mover is dropped here, before anyone hears of the end.
         if runner.outcome.needs_repair {
-            self.held = runner.mover.take();
+            let photos = std::mem::take(&mut runner.photos);
+            self.held = runner.mover.take().map(|mover| (mover, photos));
         }
         runner.outcome
     }
+}
+
+/// The photos that a repair has taken back to where they were before a run, by
+/// where their main files were in between.
+fn returned(photos: &HashMap<PhotoId, Photo>, steps: &[Step]) -> Vec<(PathBuf, Option<Photo>)> {
+    let mut ends: Vec<(&Path, &Path)> = Vec::new();
+    for step in steps {
+        let Some(to) = &step.to else { continue };
+        match ends.iter_mut().find(|(_, now)| *now == step.from) {
+            Some((_, now)) => *now = to,
+            None => ends.push((&step.from, to)),
+        }
+    }
+    let ends = ends.into_iter().filter(|(from, to)| from != to);
+    ends.filter_map(|(from, to)| {
+        let photo = photos.values().find(|photo| photo.primary == to)?;
+        Some((from.to_owned(), Some(photo.clone())))
+    })
+    .collect()
 }
 
 /// `None` after a panic.

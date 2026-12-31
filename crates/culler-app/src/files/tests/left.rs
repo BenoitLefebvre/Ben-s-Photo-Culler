@@ -637,3 +637,198 @@ fn a_claim_with_accents_does_not_block_the_repair_on_exfat() {
         assert_eq!(desk.files(), before);
     }
 }
+
+/// A lot of two in which the main file of the first was replaced by another one
+/// after its sidecar had moved, so that nobody can tell what happened.
+pub(super) fn with_an_unclear_photo() -> Desk {
+    let desk = Desk::new(&["a", "b"]);
+    let plan = desk.plan(&desk.transfer(How::Move));
+    cut_off(&desk, &plan, "out/b.xmp");
+    fs::write(desk.output().join("a.cr3"), "something else").unwrap();
+    desk
+}
+
+#[test]
+fn photos_that_are_fine_leave_the_note() {
+    let desk = with_an_unclear_photo();
+    let first = repair_with(&desk.journal(), &plain());
+    assert_eq!(first.lines.len(), 1, "{first:?}");
+    assert!(first.lines[0].starts_with("a.cr3 "), "{first:?}");
+    // A label, and much later the user moves it.
+    let sidecar = desk.input().join("b.xmp");
+    fs::write(&sidecar, "sidecar of b with a label").unwrap();
+    assert_eq!(repair_with(&desk.journal(), &plain()), first);
+    fs::remove_file(sidecar).unwrap();
+    assert_eq!(repair_with(&desk.journal(), &plain()), first);
+    let left = leftover(&desk.journal()).unwrap();
+    assert!(
+        !left.lines.iter().any(|line| line.contains("b.cr3")),
+        "{left:?}"
+    );
+
+    // As soon as the user has put it right, it is over.
+    fs::write(desk.output().join("a.cr3"), "photo a").unwrap();
+    assert!(repair_with(&desk.journal(), &plain()).is_over);
+    assert!(!desk.journal().exists());
+}
+
+/// They are judged together, as one gets the name of the other.
+#[test]
+fn a_photo_that_shares_a_name_stays_in_the_note_but_is_not_named() {
+    let desk = Desk::new(&["a", "bb", "c"]);
+    // `bb` goes first, then `a` takes its name.
+    let plan = desk.plan(&desk.rename(&["bb", "x", "y"]));
+    cut_off(&desk, &plan, "in/y.xmp");
+    // The first one is at both places now.
+    fs::write(desk.input().join("a.cr3"), "something else").unwrap();
+    let first = repair_with(&desk.journal(), &plain());
+    assert_eq!(first.lines.len(), 1, "{first:?}");
+    assert!(first.lines[0].starts_with("a.cr3 "), "{first:?}");
+    for (name, text) in [
+        ("x.xmp", "sidecar of bb with a label"),
+        ("c.xmp", "a long label"),
+    ] {
+        assert!(desk.input().join(name).exists());
+        fs::write(desk.input().join(name), text).unwrap();
+        assert_eq!(repair_with(&desk.journal(), &plain()), first, "{name}");
+    }
+    let text = fs::read_to_string(desk.journal()).unwrap();
+    let lines = text.lines().count();
+    repair_with(&desk.journal(), &plain());
+    let text = fs::read_to_string(desk.journal()).unwrap();
+    assert_eq!(text.lines().count(), lines, "nothing new to note");
+    // The other one is still where it was put.
+    assert_eq!(
+        fs::read_to_string(desk.input().join("x.cr3")).unwrap(),
+        "photo bb"
+    );
+}
+
+/// What was held is saved after the repair, and that must not be in the way of
+/// the next one.
+#[test]
+fn a_rating_saved_after_a_repair_that_failed_goes_back_with_the_photo() {
+    for has_sidecar in [true, false] {
+        let mut desk = Desk::new(&["a"]);
+        if !has_sidecar {
+            fs::remove_file(desk.input().join("a.xmp")).unwrap();
+            desk.photos[0] = photo(0, &desk.input().join("a.cr3"));
+        }
+        // The sidecar and the main file have moved, and only the last not.
+        let plan = desk.plan(&desk.transfer(How::Move));
+        cut_off(&desk, &plan, "out/a.cr3.dop");
+        assert!(desk.output().join("a.cr3").exists());
+        let failing = failing(Moment::Step, "out/a.cr3", ErrorKind::Other);
+        let repaired = repair_with(&desk.journal(), &failing);
+        assert!(!repaired.is_over);
+        fs::write(desk.output().join("a.xmp"), "a rating, much longer").unwrap();
+        // It fails once more, with that rating there.
+        let again = repair_with(&desk.journal(), &failing);
+        assert_eq!(again, repaired);
+        let repaired = repair_with(&desk.journal(), &plain());
+        assert!(repaired.is_over, "{has_sidecar}: {repaired:?}");
+        assert_eq!(names(&desk.output()), Vec::<String>::new());
+        assert_eq!(names(&desk.input()), ["a.cr3", "a.cr3.dop", "a.xmp"]);
+        let sidecar = fs::read_to_string(desk.input().join("a.xmp")).unwrap();
+        assert_eq!(sidecar, "a rating, much longer");
+    }
+}
+
+/// It can be that of the other photo.
+#[test]
+fn a_new_sidecar_that_two_photos_can_own_stays() {
+    let mut desk = Desk::new(&["a"]);
+    fs::remove_file(desk.input().join("a.xmp")).unwrap();
+    desk.photos[0] = photo(0, &desk.input().join("a.cr3"));
+    let plan = desk.plan(&desk.transfer(How::Move));
+    cut_off(&desk, &plan, "out/a.cr3.dop");
+    let failing = failing(Moment::Step, "out/a.cr3", ErrorKind::Other);
+    assert!(!repair_with(&desk.journal(), &failing).is_over);
+    fs::write(desk.output().join("a.xmp"), "a rating").unwrap();
+    fs::write(desk.output().join("a.psd"), "another photo").unwrap();
+    let before = desk.files();
+    let repaired = repair_with(&desk.journal(), &plain());
+    assert!(
+        repaired.lines[0].contains("a.xmp was written after"),
+        "{repaired:?}"
+    );
+    assert_eq!(desk.files(), before);
+}
+
+/// The drive goes away in the middle of a copy, and the photo is rated meanwhile.
+#[test]
+fn a_rating_at_the_old_place_does_not_stop_the_repair_of_a_copy() {
+    for sidecar in ["a.xmp", "a.cr3.xmp"] {
+        let desk = Desk::new(&["a"]);
+        crash(&desk, &desk.plan_across(), Moment::BeforeName, "out/a.cr3");
+        let away = desk.path().join("unplugged");
+        fs::rename(desk.output(), &away).unwrap();
+        assert!(!repair_with(&desk.journal(), &plain()).is_over);
+        fs::write(desk.input().join(sidecar), "a rating, much longer").unwrap();
+        fs::rename(&away, desk.output()).unwrap();
+        let repaired = repair_with(&desk.journal(), &plain());
+        assert!(repaired.is_over, "{sidecar}: {repaired:?}");
+        assert_eq!(names(&desk.output()), Vec::<String>::new());
+        assert_eq!(files(&desk.input())[sidecar], "a rating, much longer");
+        assert_eq!(files(&desk.input())["a.cr3"], "photo a");
+    }
+}
+
+/// The copy has been rated since. The two are different then, and both stay.
+#[test]
+fn a_rating_of_a_copy_whose_original_is_still_there_is_not_blamed() {
+    let desk = Desk::new(&["a"]);
+    crash(&desk, &desk.plan_across(), Moment::BeforeRemove, "in/a.cr3");
+    let failing = failing(Moment::BeforeRemove, "in/a", ErrorKind::Other);
+    assert!(!repair_with(&desk.journal(), &failing).is_over);
+    let sidecar = desk.output().join("a.xmp");
+    fs::remove_file(&sidecar).unwrap();
+    fs::write(&sidecar, "a rating, much longer").unwrap();
+    let before = desk.files();
+    let repaired = repair_with(&desk.journal(), &plain());
+    assert!(
+        repaired.lines[0].contains("the original is still there"),
+        "{repaired:?}"
+    );
+    assert_eq!(desk.files(), before);
+}
+
+/// Only with the other photo in its place is it certain that the empty file is
+/// no photo.
+#[test]
+fn a_name_that_is_only_claimed_is_freed_after_a_change_of_the_other_photo() {
+    let desk = Desk::new(&["a", "bb"]);
+    let plan = desk.plan(&desk.rename(&["bb", "x"]));
+    cut_off(&desk, &plan, "in/bb.cr3");
+    fs::File::create_new(desk.input().join("bb.cr3")).unwrap();
+    let failing = failing(Moment::Step, "in/bb.cr3", ErrorKind::Other);
+    assert!(!repair_with(&desk.journal(), &failing).is_over);
+    fs::write(desk.input().join("x.cr3.dop"), "dop bb, and more").unwrap();
+    // It is still known where that one is, however often this fails.
+    assert!(!repair_with(&desk.journal(), &failing).is_over);
+    assert!(!repair_with(&desk.journal(), &failing).is_over);
+    let repaired = repair_with(&desk.journal(), &plain());
+    assert!(repaired.is_over, "{repaired:?}");
+    let expected = ["a.cr3", "a.cr3.dop", "a.xmp", "x.cr3", "x.cr3.dop", "x.xmp"];
+    assert_eq!(names(&desk.input()), expected);
+}
+
+/// The user has deleted the copy but not what was rated with it.
+#[test]
+fn a_rated_copy_is_not_put_in_the_trash() {
+    let desk = Desk::new(&["a"]);
+    crash(
+        &desk,
+        &desk.plan_across(),
+        Moment::BeforeRemove,
+        "a.cr3.dop",
+    );
+    let failing = failing(Moment::BeforeRemove, "in/a", ErrorKind::Other);
+    assert!(!repair_with(&desk.journal(), &failing).is_over);
+    fs::write(desk.output().join("a.xmp"), "a rating, much longer").unwrap();
+    fs::remove_file(desk.output().join("a.cr3")).unwrap();
+    let before = desk.files();
+    let repaired = repair_with(&desk.journal(), &plain());
+    assert!(!repaired.is_over, "{repaired:?}");
+    assert_eq!(desk.files(), before);
+}
