@@ -530,7 +530,8 @@ struct Move {
 struct Disk<'a> {
     paths: Vec<&'a Path>,
     found: Vec<Option<Found>>,
-    index: HashMap<&'a Path, usize>,
+    /// By `spelled`: both accent forms of a name are one place.
+    index: HashMap<String, usize>,
     /// The sizes of the files that a unit can have there.
     sizes: HashMap<usize, HashSet<u64>>,
 }
@@ -545,13 +546,14 @@ impl<'a> Disk<'a> {
     }
 
     fn look(&mut self, path: &'a Path, find: impl Fn(&Path) -> Option<Found>) -> usize {
-        if let Some(&known) = self.index.get(path) {
+        let key = spelled(path);
+        if let Some(&known) = self.index.get(&key) {
             return known;
         }
         let place = self.paths.len();
         self.paths.push(path);
         self.found.push(find(path));
-        self.index.insert(path, place);
+        self.index.insert(key, place);
         place
     }
 

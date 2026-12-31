@@ -834,7 +834,7 @@ fn random_work_loses_nothing_wherever_it_is_cut_off() {
         rings += plan.units.iter().filter(|u| u.photos.len() > 1).count();
         failed += count;
 
-        let words = if random.one_in(2) {
+        let mut words = if random.one_in(2) {
             meddle(&mut disk, &mut random, &done)
         } else {
             BTreeSet::new()
@@ -864,7 +864,24 @@ fn random_work_loses_nothing_wherever_it_is_cut_off() {
         if words.is_empty() {
             assert_eq!(disk.all(), before.all(), "{context}");
         }
-        // What nobody came near goes back.
+        // What nobody came near goes back, unless it shared a name with a photo
+        // that somebody came near.
+        loop {
+            let count = words.len();
+            for unit in done.iter().map(|d| &d.unit) {
+                let places = unit
+                    .steps
+                    .iter()
+                    .flat_map(|s| [Some(&s.from), s.to.as_ref()]);
+                let near: Vec<_> = places.flatten().map(|p| word(p)).collect();
+                if near.iter().any(|w| words.contains(w)) {
+                    words.extend(near);
+                }
+            }
+            if words.len() == count {
+                break;
+            }
+        }
         for step in done.iter().filter(|_| work != Work::Rename).flat_map(|d| {
             let places = d
                 .unit
