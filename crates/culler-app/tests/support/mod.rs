@@ -292,39 +292,71 @@ pub fn exif(orientation: u8) -> Vec<u8> {
 /// EXIF with a camera model, a lens and an ISO value. As cameras do, it has a
 /// high one in a second tag, because the usual one has only 16 bits.
 pub fn camera_exif(camera: &str, lens: &str, iso: u32) -> Vec<u8> {
+    exposure_exif(camera, lens, iso, &Exposure::default())
+}
+
+/// Fractions, or `None` for what the camera did not write.
+#[derive(Default)]
+pub struct Exposure {
+    pub shutter: Option<(u32, u32)>,
+    pub aperture: Option<(u32, u32)>,
+    pub focal: Option<(u32, u32)>,
+    pub program: Option<u16>,
+}
+
+/// The same with an exposure.
+pub fn exposure_exif(camera: &str, lens: &str, iso: u32, exposure: &Exposure) -> Vec<u8> {
     const TEXT: u16 = 2;
     const SHORT: u16 = 3;
     const LONG: u16 = 4;
-    let texts = [camera, lens].map(|text| format!("{text}\0\0\0\0").into_bytes());
-    // Two tables, then the texts.
-    let exif_at = 8 + 2 + 2 * 12 + 4;
-    let camera_at = exif_at + 2 + 3 * 12 + 4;
-    let lens_at = camera_at + texts[0].len();
-    let mut bytes = b"II*\0\x08\0\0\0".to_vec();
-    let entry = |tag: u16, kind: u16, count: usize, value: usize| {
-        let mut entry = tag.to_le_bytes().to_vec();
-        entry.extend(kind.to_le_bytes());
-        entry.extend((count as u32).to_le_bytes());
-        entry.extend((value as u32).to_le_bytes());
-        entry
+    const FRACTION: u16 = 5;
+    let short = |value: u16| u32::from(value).to_le_bytes().to_vec();
+    let text = |text: &str| format!("{text}\0\0\0\0").into_bytes();
+    let fraction = |(a, b): (u32, u32)| [a.to_le_bytes(), b.to_le_bytes()].concat();
+    let main = [
+        Some((0x0110, TEXT, text(camera))),
+        Some((0x8769, LONG, vec![0; 4])),
+    ];
+    let of_photo = [
+        exposure.shutter.map(|it| (0x829A, FRACTION, fraction(it))),
+        exposure.aperture.map(|it| (0x829D, FRACTION, fraction(it))),
+        exposure.program.map(|it| (0x8822, SHORT, short(it))),
+        Some((0x8827, SHORT, short(iso.min(65535) as u16))),
+        (iso > 65535).then(|| (0x8832, LONG, iso.to_le_bytes().to_vec())),
+        exposure.focal.map(|it| (0x920A, FRACTION, fraction(it))),
+        Some((0xA434, TEXT, text(lens))),
+    ];
+    // A table, then what does not fit into it.
+    let table = |start: usize, entries: &[Option<(u16, u16, Vec<u8>)>]| {
+        let entries: Vec<_> = entries.iter().flatten().collect();
+        let after = start + 2 + entries.len() * 12 + 4;
+        let mut table = (entries.len() as u16).to_le_bytes().to_vec();
+        let mut data: Vec<u8> = Vec::new();
+        for (tag, kind, value) in entries {
+            let count = match *kind {
+                TEXT => value.len() as u32,
+                _ => 1,
+            };
+            table.extend(tag.to_le_bytes());
+            table.extend(kind.to_le_bytes());
+            table.extend(count.to_le_bytes());
+            if value.len() > 4 {
+                table.extend(((after + data.len()) as u32).to_le_bytes());
+                data.extend(value);
+            } else {
+                table.extend(value);
+            }
+        }
+        table.extend([0; 4]);
+        table.extend(data);
+        table
     };
-    for table in [
-        vec![
-            entry(0x0110, TEXT, texts[0].len(), camera_at),
-            entry(0x8769, LONG, 1, exif_at),
-        ],
-        vec![
-            entry(0x8827, SHORT, 1, iso.min(u16::MAX.into()) as usize),
-            entry(0x8832, LONG, 1, iso as usize),
-            entry(0xA434, TEXT, texts[1].len(), lens_at),
-        ],
-    ] {
-        bytes.extend((table.len() as u16).to_le_bytes());
-        bytes.extend(table.concat());
-        bytes.extend([0; 4]);
-    }
-    bytes.extend(texts.concat());
-    bytes
+    let mut first = table(8, &main);
+    let next = (8 + first.len()) as u32;
+    // The value of the second entry says where the second table is.
+    first[2 + 12 + 8..][..4].copy_from_slice(&next.to_le_bytes());
+    let second = table(next as usize, &of_photo);
+    [b"II*\0\x08\0\0\0".to_vec(), first, second].concat()
 }
 
 /// EXIF of a camera that focused on `areas`: width, height, and the center, from

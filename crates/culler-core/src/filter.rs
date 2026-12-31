@@ -17,7 +17,7 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
 use crate::view::{natural_key, rating};
-use crate::{FileKind, Photo};
+use crate::{Aperture, FileKind, Focal, Photo, Shutter};
 
 const SECONDS_PER_DAY: i64 = 86_400;
 
@@ -38,10 +38,13 @@ pub enum Section {
     Camera,
     Lens,
     Iso,
+    Aperture,
+    Shutter,
+    Focal,
 }
 
 impl Section {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 17] = [
         Self::Labels,
         Self::Ratings,
         Self::FileType,
@@ -56,6 +59,9 @@ impl Section {
         Self::Camera,
         Self::Lens,
         Self::Iso,
+        Self::Aperture,
+        Self::Shutter,
+        Self::Focal,
     ];
 
     /// Also what the settings call it.
@@ -75,6 +81,9 @@ impl Section {
             Self::Camera => "Camera",
             Self::Lens => "Lens",
             Self::Iso => "ISO",
+            Self::Aperture => "Aperture",
+            Self::Shutter => "Shutter speed",
+            Self::Focal => "Focal length",
         }
     }
 }
@@ -102,6 +111,12 @@ pub enum Value {
     Color(ColorMode),
     Name(Name),
     Iso(u32),
+    Aperture(Aperture),
+    Shutter(Shutter),
+    /// One of [`FOCAL_RANGES`], in millimeters. Both ends belong to it.
+    FocalRange(u32, u32),
+    /// In whole millimeters.
+    Focal(u32),
     /// The photo has none, or it is not known.
     Missing,
     /// The photo may have some, but that cannot be read.
@@ -198,13 +213,27 @@ pub struct ReadFacts<'a> {
     pub camera: &'a str,
     pub lens: &'a str,
     pub iso: Option<f32>,
+    pub aperture: Option<Aperture>,
+    pub shutter: Option<Shutter>,
+    pub focal: Option<Focal>,
     pub color_mode: Option<ColorMode>,
     /// In any order and spelling, with repeats.
     pub keywords: &'a [String],
     pub copyright: &'a str,
-    /// The sidecar cannot be read, and it may have other keywords and another
-    /// copyright notice than these.
-    pub is_sidecar_unreadable: bool,
+    pub sidecar: Sidecar,
+}
+
+/// Whether it is known what the sidecar says. It may have other keywords and
+/// another copyright notice than the file, and another rotation and crop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sidecar {
+    /// Also if there is none.
+    #[default]
+    Known,
+    /// It has not been read yet.
+    Awaited,
+    /// It cannot be read.
+    Unreadable,
 }
 
 /// The checked values of each section. The default filters nothing out.
@@ -456,12 +485,9 @@ fn each_value<'a>(
             types.dedup();
             types.into_iter().map(Value::Type).map(Some).for_each(one);
         }
-        Section::Edits => one(Some(match photo.xmp.develop {
-            Some(_) => Value::Edited,
-            None => Value::NotEdited,
-        })),
         Section::DateModified => one(Some(Value::Day(photo.modified_day))),
-        Section::ColorMode
+        Section::Edits
+        | Section::ColorMode
         | Section::Keywords
         | Section::Copyright
         | Section::DateCreated
@@ -469,16 +495,30 @@ fn each_value<'a>(
         | Section::AspectRatio
         | Section::Camera
         | Section::Lens
-        | Section::Iso => {
+        | Section::Iso
+        | Section::Aperture
+        | Section::Shutter
+        | Section::Focal => {
             let Some(read) = &facts.read else {
                 return false;
             };
+            let needs_sidecar = matches!(
+                section,
+                Section::Keywords
+                    | Section::Copyright
+                    | Section::Orientation
+                    | Section::AspectRatio
+                    | Section::Edits
+            );
+            if needs_sidecar && read.sidecar == Sidecar::Awaited {
+                return false;
+            }
             let name = |text: &'a str| match text {
                 "" => Found::Value(Value::Missing),
                 text => Found::Name(text),
             };
             match section {
-                Section::Keywords | Section::Copyright if read.is_sidecar_unreadable => {
+                Section::Keywords | Section::Copyright if read.sidecar == Sidecar::Unreadable => {
                     one(Some(Value::Unknown));
                 }
                 Section::Keywords if read.keywords.is_empty() => visit(name("")),
@@ -486,6 +526,15 @@ fn each_value<'a>(
                 Section::Copyright => visit(name(read.copyright)),
                 Section::Camera => visit(name(read.camera)),
                 Section::Lens => visit(name(read.lens)),
+                Section::Focal => {
+                    let length = read.focal.map(Focal::whole).filter(|&length| length > 0);
+                    if let Some(length) = length {
+                        let is_in = |&&(from, to): &&(u32, u32)| (from..=to).contains(&length);
+                        let range = FOCAL_RANGES.iter().find(is_in);
+                        one(range.map(|&(from, to)| Value::FocalRange(from, to)));
+                    }
+                    one(length.map(Value::Focal));
+                }
                 _ => one(read_value(section, photo, read)),
             }
         }
@@ -501,6 +550,10 @@ fn read_value(section: Section, photo: &Photo, read: &ReadFacts) -> Option<Value
             let day = photo.captured?.div_euclid(SECONDS_PER_DAY);
             Some(Value::Day(day))
         }
+        Section::Edits => Some(match photo.xmp.develop {
+            Some(_) => Value::Edited,
+            None => Value::NotEdited,
+        }),
         Section::Orientation => Some(match aspect_ratio(read.size)? {
             Value::Ratio(1, 1) => Value::Square,
             _ if read.size.0 > read.size.1 => Value::Landscape,
@@ -509,9 +562,22 @@ fn read_value(section: Section, photo: &Photo, read: &ReadFacts) -> Option<Value
         Section::AspectRatio => aspect_ratio(read.size),
         Section::ColorMode => read.color_mode.map(Value::Color),
         Section::Iso => read.iso.map(|iso| Value::Iso(iso.round() as u32)),
+        Section::Aperture => read.aperture.map(Value::Aperture),
+        Section::Shutter => read.shutter.map(Value::Shutter),
         _ => None,
     }
 }
+
+/// A zoom lens leaves dozens of lengths, so these can be checked at once. The
+/// last one has no end.
+const FOCAL_RANGES: [(u32, u32); 6] = [
+    (0, 23),
+    (24, 49),
+    (50, 99),
+    (100, 199),
+    (200, 399),
+    (400, u32::MAX),
+];
 
 /// Those of cameras, screens and paper.
 const RATIOS: [(u8, u8); 8] = [
@@ -714,6 +780,10 @@ mod tests {
             (Value::Missing, 1),
         ];
         assert_eq!(listed.values, expected);
+        let mut photos = photos;
+        for (_, facts) in &mut photos {
+            facts.read = Some(ReadFacts::default());
+        }
         let listed = options(&photos, &Filter::default(), Section::Edits);
         assert_eq!(listed.values, [(Value::Edited, 1), (Value::NotEdited, 3)]);
     }
@@ -901,7 +971,7 @@ mod tests {
         let facts = ReadFacts {
             keywords: &keywords,
             copyright: "Someone",
-            is_sidecar_unreadable: true,
+            sidecar: Sidecar::Unreadable,
             ..ReadFacts::default()
         };
         let photos = read(vec![facts, ReadFacts::default()]);
@@ -912,6 +982,31 @@ mod tests {
             filter.all_keywords = true;
             assert!(passes(&filter, &photos[0].0, &photos[0].1));
             assert!(!passes(&filter, &photos[1].0, &photos[1].1));
+        }
+    }
+
+    #[test]
+    fn only_what_a_sidecar_can_change_waits_for_it() {
+        let facts = ReadFacts {
+            size: (3, 2),
+            camera: "R5",
+            iso: Some(100.0),
+            sidecar: Sidecar::Awaited,
+            ..ReadFacts::default()
+        };
+        let photos = read(vec![facts]);
+        for section in Section::ALL {
+            let listed = options(&photos, &Filter::default(), section);
+            let waits = [
+                Section::Keywords,
+                Section::Copyright,
+                Section::Orientation,
+                Section::AspectRatio,
+                Section::Edits,
+            ]
+            .contains(&section);
+            assert_eq!(listed.unread, usize::from(waits), "{section:?}");
+            assert_eq!(listed.values.is_empty(), waits, "{section:?}");
         }
     }
 
@@ -972,6 +1067,132 @@ mod tests {
         assert!(!summer.contains("eta"));
     }
 
+    /// Of photos with these apertures, shutter speeds and focal lengths.
+    fn exposed(exposures: &[(f32, f32, f32)]) -> Vec<(Photo, Facts<'static>)> {
+        let facts = exposures
+            .iter()
+            .map(|&(aperture, shutter, focal)| ReadFacts {
+                aperture: Aperture::new(aperture),
+                shutter: Shutter::new(shutter),
+                focal: Focal::new(focal),
+                ..ReadFacts::default()
+            });
+        read(facts.collect())
+    }
+
+    #[test]
+    fn apertures_are_listed_from_wide_open_and_speeds_from_fast() {
+        let mut photos = exposed(&[
+            (11.0, 30.0, 50.0),
+            (2.8, 1.0 / 199.8, 50.0),
+            (0.95, 2.5, 50.0),
+            (2.828, 1.0 / 200.0, 50.0),
+            (0.0, f32::NAN, 0.0),
+            (4.0, 0.8, 50.0),
+            (4.0, 1.0 / 8000.0, 50.0),
+        ]);
+        photos.extend(read(vec![ReadFacts {
+            shutter: Some(Shutter::Bulb),
+            ..ReadFacts::default()
+        }]));
+        let none = Filter::default();
+        let f = |number| Value::Aperture(Aperture::new(number).unwrap());
+        let expected = [
+            (f(0.95), 1),
+            (f(2.8), 2),
+            (f(4.0), 2),
+            (f(11.0), 1),
+            (Value::Missing, 2),
+        ];
+        let listed = options(&photos, &none, Section::Aperture);
+        assert_eq!(listed.values, expected);
+        let expected = [
+            (Value::Shutter(Shutter::OneOver(8000)), 1),
+            (Value::Shutter(Shutter::OneOver(200)), 2),
+            (Value::Shutter(Shutter::Tenths(8)), 1),
+            (Value::Shutter(Shutter::Tenths(25)), 1),
+            (Value::Shutter(Shutter::Tenths(300)), 1),
+            (Value::Shutter(Shutter::Bulb), 1),
+            (Value::Missing, 1),
+        ];
+        let listed = options(&photos, &none, Section::Shutter);
+        assert_eq!(listed.values, expected);
+    }
+
+    #[test]
+    fn focal_lengths_come_after_the_ranges_that_occur() {
+        let range_of = |millimeters| {
+            let photos = exposed(&[(4.0, 1.0, millimeters)]);
+            let listed = options(&photos, &Filter::default(), Section::Focal);
+            let first = listed.values.into_iter().next();
+            first.map(|(value, _)| value)
+        };
+        for (from, to) in FOCAL_RANGES {
+            let range = Some(Value::FocalRange(from, to));
+            assert_eq!(range_of(from.max(1) as f32), range, "{from}");
+            assert_eq!(range_of(to.min(2000) as f32), range, "{to}");
+        }
+        assert_eq!(range_of(23.4), Some(Value::FocalRange(0, 23)));
+        assert_eq!(range_of(23.5), Some(Value::FocalRange(24, 49)));
+        assert_eq!(range_of(199.6), Some(Value::FocalRange(200, 399)));
+        assert_eq!(range_of(0.2), Some(Value::Missing));
+
+        let lengths = [23.5, 24.0, 35.0, 600.0, 85.0, 0.0];
+        let photos = exposed(&lengths.map(|focal| (4.0, 1.0, focal)));
+        let listed = options(&photos, &Filter::default(), Section::Focal);
+        let expected = [
+            (Value::FocalRange(24, 49), 3),
+            (Value::FocalRange(50, 99), 1),
+            (Value::FocalRange(400, u32::MAX), 1),
+            (Value::Focal(24), 2),
+            (Value::Focal(35), 1),
+            (Value::Focal(85), 1),
+            (Value::Focal(600), 1),
+            (Value::Missing, 1),
+        ];
+        assert_eq!(listed.values, expected);
+
+        // A range and a single length add up, also if one is in the other.
+        let shown = |checks: &[Value]| -> Vec<bool> {
+            let checks: Vec<_> = checks.iter().map(|v| (Section::Focal, v.clone())).collect();
+            let filter = filter(&checks);
+            photos.iter().map(|(p, f)| passes(&filter, p, f)).collect()
+        };
+        let wide = Value::FocalRange(24, 49);
+        let expected = [true, true, true, false, true, false];
+        assert_eq!(shown(&[wide.clone(), Value::Focal(85)]), expected);
+        let expected = [true, true, true, false, false, false];
+        assert_eq!(shown(&[wide, Value::Focal(35)]), expected);
+    }
+
+    #[test]
+    fn the_exposure_narrows_with_camera_and_iso() {
+        let facts = |camera, iso, aperture| ReadFacts {
+            camera,
+            iso: Some(iso),
+            aperture: Aperture::new(aperture),
+            focal: Focal::new(35.0),
+            ..ReadFacts::default()
+        };
+        let photos = read(vec![
+            facts("R5", 100.0, 2.8),
+            facts("R6", 100.0, 2.8),
+            facts("R5", 400.0, 2.8),
+            facts("R5", 100.0, 4.0),
+        ]);
+        let filter = filter(&[
+            (Section::Camera, name("R5")),
+            (Section::Iso, Value::Iso(100)),
+            (
+                Section::Aperture,
+                Value::Aperture(Aperture::new(2.8).unwrap()),
+            ),
+            (Section::Focal, Value::FocalRange(24, 49)),
+        ]);
+        let shown: Vec<_> = photos.iter().map(|(p, f)| passes(&filter, p, f)).collect();
+        assert_eq!(shown, [true, false, false, false]);
+    }
+
     #[test]
     fn color_modes_are_listed_the_usual_ones_first() {
         use ColorMode::{Cmyk, Grayscale, Lab, Other, Rgb};
@@ -1004,6 +1225,7 @@ mod tests {
     fn a_photo_that_is_not_read_matches_nothing_that_needs_it() {
         let photos = unread(rated(&[Some(Rating::Stars(3)), None]));
         let needs_reading = [
+            Section::Edits,
             Section::ColorMode,
             Section::Keywords,
             Section::Copyright,
@@ -1013,6 +1235,9 @@ mod tests {
             Section::Camera,
             Section::Lens,
             Section::Iso,
+            Section::Aperture,
+            Section::Shutter,
+            Section::Focal,
         ];
         for section in Section::ALL {
             let options = options(&photos, &Filter::default(), section);

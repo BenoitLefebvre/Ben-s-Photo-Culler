@@ -2,7 +2,10 @@
 
 use std::path::Path;
 
-use culler_core::{ColorMode, Facts, Filter, Photo, PhotoId, ReadFacts, Section, Tally};
+use culler_core::{
+    Aperture, ColorMode, Facts, Filter, Focal, Photo, PhotoId, ReadFacts, Section, Shutter,
+    Sidecar, Tally,
+};
 
 use super::{CullerApp, Mode, Summary};
 use crate::library::Library;
@@ -21,6 +24,7 @@ impl CullerApp {
             return;
         }
         self.filter_bar = BarState::default();
+        self.filter_choices.forget_labels();
         if !self.settings.pins_filter {
             self.filter = Filter::default();
         }
@@ -69,12 +73,15 @@ impl CullerApp {
         self.settings.shows_filter = !self.settings.shows_filter;
         if !self.settings.shows_filter {
             self.filter_bar = BarState::default();
-            return;
         }
-        // The grid stays where it is scrolled to, unless the bar would push the
-        // focused cell out of sight.
+    }
+
+    /// To be called when the bar takes room from the grid. That stays where it is
+    /// scrolled to, unless the focused cell would go out of sight: the next key
+    /// is for that one.
+    pub(crate) fn hold_focus(&mut self) {
         let focused = self.focused_cell();
-        if focused.is_some_and(|cell| self.grid.shows_whole(&cell)) {
+        if focused.is_some_and(|cell| self.grid.shows_part(&cell)) {
             self.grid.reveal_focus();
         }
     }
@@ -134,10 +141,13 @@ fn facts<'a>(library: &'a Library, photo: &'a Photo) -> Facts<'a> {
             camera: &metadata.camera,
             lens: &metadata.lens,
             iso: metadata.iso,
+            aperture: metadata.aperture.and_then(Aperture::new),
+            shutter: Shutter::read(metadata.shutter, &metadata.tags),
+            focal: metadata.focal.and_then(Focal::new),
             color_mode: metadata.color_mode.map(color_mode),
             keywords: &metadata.keywords,
             copyright: metadata.copyright.as_deref().unwrap_or_default(),
-            is_sidecar_unreadable: false,
+            sidecar: Sidecar::Awaited,
         });
     // From the sidecar, or if it has none, from the XMP in the file. EXIF and
     // IPTC come after these.
@@ -147,7 +157,7 @@ fn facts<'a>(library: &'a Library, photo: &'a Photo) -> Facts<'a> {
     if let Some(copyright) = &photo.xmp.copyright {
         read.copyright = copyright;
     }
-    read.is_sidecar_unreadable = library.is_sidecar_unreadable(photo.id);
+    read.sidecar = library.sidecar(photo.id);
     Facts { read: Some(read) }
 }
 

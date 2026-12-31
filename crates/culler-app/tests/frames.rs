@@ -13,7 +13,7 @@ use culler_app::app::CullerApp;
 use culler_app::icons;
 use culler_app::quit::Quit;
 use culler_app::tree::{ListVolumes, Root, Tab};
-use culler_core::{Name, Section, SortKey, Value};
+use culler_core::{Aperture, Name, Section, Shutter, SortKey, Value};
 use eframe::egui::{
     Event, HoveredFile, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase,
     accesskit::Role, pos2, vec2,
@@ -206,7 +206,14 @@ fn varied() -> Fixture {
             [(600, 400), (400, 600), (500, 500), (640, 360), (600, 200)][number % 5];
         let image = RgbImage::from_pixel(width, height, Rgb([90, 120, number as u8 * 5]));
         let iso = [100, 200, 400, 800, 1600, 3200, 6400, 12_800][number % 8];
-        let exif = camera_exif(cameras[number % 4], lenses[number % 3], iso);
+        let exposure = Exposure {
+            aperture: Some([(28, 10), (4, 1), (8, 1), (11, 1), (18, 10)][number % 5]),
+            shutter: Some([(1, 200), (1, 1000), (1, 60), (8, 10), (1, 4000), (30, 1)][number % 6]),
+            focal: Some([(24, 1), (35, 1), (50, 1), (105, 1), (400, 1), (70, 1)][number % 6]),
+            program: None,
+        };
+        let (camera, lens) = (cameras[number % 4], lenses[number % 3]);
+        let exif = exposure_exif(camera, lens, iso, &exposure);
         let name = format!("varied_{number:02}.jpg");
         let path = fixture.write(&name, jpeg(&image, Some(exif)));
         let age = Duration::from_secs(number as u64 / 3 * 86_400);
@@ -368,6 +375,142 @@ fn keyword_column() {
         window.harness.event(Event::Text("x".into()));
         window.app().filter = Default::default();
         save(&mut window, &format!("64-not-found-{name}"));
+    }
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn exposure_columns() {
+    let fixture = Fixture::new();
+    let shutters = [
+        (1, 4000),
+        (1, 1000),
+        (1, 500),
+        (1, 200),
+        (1, 60),
+        (8, 10),
+        (25, 10),
+        (30, 1),
+    ];
+    for number in 0..40_usize {
+        let (width, height) = [(600, 400), (400, 600)][usize::from(number % 5 == 1)];
+        let color = [60 + number as u8 * 3, 110, 190 - number as u8 * 3];
+        let image = RgbImage::from_pixel(width, height, Rgb(color));
+        let exposure = Exposure {
+            shutter: Some(shutters[number % 8]),
+            aperture: Some([(95, 100), (18, 10), (28, 10), (4, 1), (8, 1), (11, 1)][number % 6]),
+            focal: Some(
+                [
+                    (14, 1),
+                    (24, 1),
+                    (35, 1),
+                    (70, 1),
+                    (85, 1),
+                    (200, 1),
+                    (500, 1),
+                ][number % 7],
+            ),
+            program: None,
+        };
+        let exposure = if number == 39 {
+            Exposure {
+                program: Some(9),
+                ..Exposure::default()
+            }
+        } else {
+            exposure
+        };
+        let exif = exposure_exif("Camera 7", "Lens 24-70mm", 400, &exposure);
+        fixture.write(&format!("test_{number:02}.jpg"), jpeg(&image, Some(exif)));
+    }
+    let exposed = [Section::Aperture, Section::Shutter, Section::Focal];
+    let columns = [&[Section::Camera], &exposed[..]].concat();
+    let aperture = |number| Value::Aperture(Aperture::new(number).unwrap());
+    let shutter = |seconds| Value::Shutter(Shutter::new(seconds).unwrap());
+    let checks = [
+        (Section::Aperture, aperture(1.8)),
+        (Section::Aperture, aperture(2.8)),
+        (Section::Shutter, shutter(1.0 / 1000.0)),
+        (Section::Shutter, shutter(1.0 / 500.0)),
+        (Section::Shutter, shutter(0.8)),
+        (Section::Focal, Value::FocalRange(24, 49)),
+        (Section::Focal, Value::Focal(85)),
+    ];
+    for (size, scale, name) in [
+        ((900.0, 600.0), 1.0, "900-1x"),
+        ((1440.0, 900.0), 1.0, "1440-1x"),
+        ((1440.0, 900.0), 2.0, "1440-2x"),
+    ] {
+        let mut window = window(&fixture, size, scale);
+        window.until("everything", all_loaded);
+        show_filter(&mut window, &columns);
+        save(&mut window, &format!("70-exposure-{name}"));
+        window.filter_by(&checks);
+        window.press(Key::ArrowRight);
+        save(&mut window, &format!("71-exposure-checked-{name}"));
+        window.app().settings.shows_filter = false;
+        save(&mut window, &format!("72-exposure-hidden-{name}"));
+    }
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn toolbar_filters() {
+    let fixture = varied();
+    for number in 0..40 {
+        let label = match number % 4 {
+            0 | 1 => r#" xmp:Label="Green""#,
+            2 => r#" xmp:Label="Red""#,
+            _ => "",
+        };
+        let marks = format!(r#"xmp:Rating="{}"{label}"#, (number * 7 + 3) % 6);
+        fixture.write(&format!("varied_{number:02}.xmp"), sidecar(&marks));
+    }
+    let columns = [
+        Section::Edits,
+        Section::FileType,
+        Section::Camera,
+        Section::Aperture,
+        Section::Shutter,
+        Section::Focal,
+    ];
+    let checks = [
+        (Section::Ratings, Value::Stars(5)),
+        (Section::Ratings, Value::Stars(3)),
+        (Section::Labels, Value::Label(Label::Green)),
+    ];
+    for (size, scale, name) in [
+        ((900.0, 600.0), 1.0, "900-1x"),
+        ((900.0, 600.0), 2.0, "900-2x"),
+        ((1440.0, 900.0), 1.0, "1440-1x"),
+        ((1440.0, 900.0), 2.0, "1440-2x"),
+        ((2560.0, 1400.0), 1.0, "2560-1x"),
+    ] {
+        let mut window = window(&fixture, size, scale);
+        window.until("everything", all_loaded);
+        save(&mut window, &format!("80-toolbar-no-checks-{name}"));
+        window.filter_by(&checks);
+        // Past the folders.
+        for _ in 0..4 {
+            window.press(Key::ArrowRight);
+        }
+        save(&mut window, &format!("81-toolbar-hidden-{name}"));
+        show_filter(&mut window, &columns);
+        window.filter_by(
+            &[
+                &checks[..],
+                &[
+                    (Section::FileType, Value::Type("JPEG".into())),
+                    (Section::Edits, Value::NotEdited),
+                ],
+            ]
+            .concat(),
+        );
+        save(&mut window, &format!("82-toolbar-shown-{name}"));
+        window.app().settings.shows_filter = false;
+        save(&mut window, &format!("83-toolbar-hidden-with-more-{name}"));
+        window.press(Key::Space);
+        save(&mut window, &format!("84-loupe-{name}"));
     }
 }
 
