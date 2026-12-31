@@ -68,6 +68,9 @@ checks! {
     keeps_a_source_whose_copy_changed
     keeps_a_source_that_is_its_own_copy
     keeps_a_locked_source
+    keeps_a_source_whose_copy_the_drive_cannot_flush
+    keeps_a_source_whose_date_the_copy_lost
+    never_copies_over_a_temporary_file
     lists_files_but_no_companions_or_folders
     tells_folders_apart
     finds_the_listed_names
@@ -147,7 +150,8 @@ fn lock(path: &Path, is_locked: bool) {
 }
 
 fn copy_now<'a>(from: &Path, to: &Path, hook: Hook<'a>) -> Result<Copied<'a>, Problem> {
-    copy(from, to, &AtomicBool::new(false), &|_| {}, hook)
+    let temporary = temporary_path(to);
+    copy(from, to, &temporary, &AtomicBool::new(false), &|_| {}, hook)
 }
 
 /// Copies `from` to `to` in full, the source still there.
@@ -364,10 +368,17 @@ mod checks {
             Ok(())
         };
         let count = |bytes| copied.set(copied.get() + bytes);
-        copy(&a, &b, &AtomicBool::new(false), &count, &hook)
-            .unwrap()
-            .place()
-            .unwrap();
+        copy(
+            &a,
+            &b,
+            &temporary_path(&b),
+            &AtomicBool::new(false),
+            &count,
+            &hook,
+        )
+        .unwrap()
+        .place()
+        .unwrap();
 
         assert_eq!(copied.get(), content.len() as u64);
         assert_eq!(
@@ -542,7 +553,7 @@ mod checks {
             blocks.set(blocks.get() + 1);
             stop.store(true, Ordering::Relaxed);
         };
-        let result = copy(&a, &b, &stop, &count, NO_HOOK);
+        let result = copy(&a, &b, &temporary_path(&b), &stop, &count, NO_HOOK);
         assert!(matches!(result, Err(Problem::Stopped)));
         assert_eq!(blocks.get(), 1);
         assert_eq!(all_names(folder), before);
@@ -554,7 +565,7 @@ mod checks {
             stop.store(true, Ordering::Relaxed);
             Ok(())
         };
-        let result = copy(&a, &b, &stop, &|_| {}, &hook);
+        let result = copy(&a, &b, &temporary_path(&b), &stop, &|_| {}, &hook);
         assert!(matches!(result, Err(Problem::Stopped)));
         assert_eq!(all_names(folder), before);
     }
@@ -583,12 +594,18 @@ mod checks {
     pub fn a_temporary_file_is_hidden(folder: &Path) {
         let (a, b) = (folder.join("a.cr3"), folder.join("b.cr3"));
         old_file(&a, "photo");
-        let copied = copy_now(&a, &b, NO_HOOK).unwrap();
+        let planned = temporary_path(&b);
+        assert_ne!(planned, temporary_path(&b));
+        let stop = AtomicBool::new(false);
+        let copied = copy(&a, &b, &planned, &stop, &|_| {}, NO_HOOK).unwrap();
         let path: &Path = &copied.temporary;
+        assert_eq!(path, planned);
         assert_eq!(path.parent(), Some(folder));
         let name = path.file_name().unwrap().to_str().unwrap();
         assert!(name.starts_with(".b.cr3."), "{name}");
         assert!(name.ends_with(".culler-tmp"), "{name}");
+        // Saving a sidecar removes old files whose random part has 6 letters.
+        assert_eq!(name.len(), ".b.cr3..culler-tmp".len() + 8);
         assert!(!b.exists());
     }
 
@@ -707,6 +724,77 @@ mod checks {
         lock(&a, false);
         assert!(matches!(result, Err(Problem::Locked)));
         assert_eq!((read(&a), read(&b)), ("photo".into(), "photo".into()));
+    }
+
+    pub fn keeps_a_source_whose_copy_the_drive_cannot_flush(folder: &Path) {
+        let (a, b) = (folder.join("a.cr3"), folder.join("b.cr3"));
+        old_file(&a, "photo");
+        let refusal = Cell::new(Errno::NOTSUP);
+        let (asked, refused) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        // Refuses each path in `refused` as many times as it is there.
+        let hook = |moment, path: &Path| {
+            if moment != Moment::Flush {
+                return Ok(());
+            }
+            asked.borrow_mut().push(path.to_owned());
+            let mut refused = refused.borrow_mut();
+            match refused.iter().position(|other| other == path) {
+                Some(index) => {
+                    refused.remove(index);
+                    Err(refusal.get().into())
+                }
+                None => Ok(()),
+            }
+        };
+        let placed = copy_now(&a, &b, &hook).unwrap().place().unwrap();
+        for path in [&b, folder] {
+            *refused.borrow_mut() = vec![path.to_owned(); 2];
+            let problem = placed.remove_source().unwrap_err();
+            assert!(problem.reason().contains("safely stored"), "{problem:?}");
+            assert!(!problem.ends_all());
+        }
+        // A real error is not passed over for the second best way.
+        refusal.set(Errno::IO);
+        *refused.borrow_mut() = vec![b.clone()];
+        assert!(placed.remove_source().is_err());
+        assert_eq!((read(&a), read(&b)), ("photo".into(), "photo".into()));
+
+        // The second best way will do.
+        refusal.set(Errno::NOTSUP);
+        *refused.borrow_mut() = vec![b.clone(), folder.to_owned()];
+        asked.borrow_mut().clear();
+        placed.remove_source().unwrap();
+        assert_eq!(*asked.borrow(), [&b, &b, folder, folder]);
+        assert!(!a.exists());
+        assert_eq!(read(&b), "photo");
+    }
+
+    pub fn keeps_a_source_whose_date_the_copy_lost(folder: &Path) {
+        let (a, b) = (folder.join("a.cr3"), folder.join("b.cr3"));
+        old_file(&a, "photo");
+        let mut placed = placed(&a, &b);
+        // As if the drive had not taken the time when the copy was made.
+        set_modified(&b, SystemTime::now());
+        placed.stamp = Stamp::of(&b).unwrap();
+        let problem = placed.remove_source().unwrap_err();
+        assert!(problem.reason().contains("date"), "{problem:?}");
+        assert_eq!((read(&a), read(&b)), ("photo".into(), "photo".into()));
+    }
+
+    /// Whosever it is, it is neither written to nor deleted.
+    pub fn never_copies_over_a_temporary_file(folder: &Path) {
+        let (a, b) = (folder.join("a.cr3"), folder.join("b.cr3"));
+        old_file(&a, "photo");
+        let temporary = temporary_path(&b);
+        assert!(!temporary.exists());
+        write(&temporary, "other");
+        let stop = AtomicBool::new(false);
+        let problem = copy(&a, &b, &temporary, &stop, &|_| {}, NO_HOOK)
+            .err()
+            .unwrap();
+        assert!(problem.reason().contains("temporary file"), "{problem:?}");
+        assert_eq!(read(&temporary), "other");
+        assert!(!b.exists());
     }
 
     pub fn lists_files_but_no_companions_or_folders(folder: &Path) {
@@ -876,6 +964,11 @@ fn every_problem_has_a_reason_without_a_path() {
         (problem(ErrorKind::NotFound, &away), true),
         // A drive pulled out answers with all kinds of errors.
         (problem(ErrorKind::Other, &away), true),
+        (problem(ErrorKind::PermissionDenied, &away), true),
+        (problem(ErrorKind::ReadOnlyFilesystem, &away), true),
+        (Problem::Io(NOT_FLUSHED.into()), false),
+        (Problem::Io(DATE_LOST.into()), false),
+        (Problem::Io(NAME_IN_USE.into()), false),
         (problem(ErrorKind::ReadOnlyFilesystem, &there), true),
         (problem(ErrorKind::StorageFull, &there), true),
         (problem(ErrorKind::QuotaExceeded, &there), true),
@@ -884,6 +977,87 @@ fn every_problem_has_a_reason_without_a_path() {
         assert_eq!(problem.ends_all(), ends_all, "{problem:?}");
         let reason = problem.reason();
         assert!(!reason.is_empty() && !reason.contains('/'), "{reason}");
+    }
+}
+
+/// A drive pulled out can answer that something is locked. That is no reason
+/// to go on with the next file.
+#[test]
+fn a_missing_folder_counts_more_than_the_error() {
+    let folder = tempfile::tempdir().unwrap();
+    let shoot = folder.path().join("shoot");
+    fs::create_dir_all(shoot.join("raw")).unwrap();
+    let path = shoot.join("raw/a.cr3");
+    let problem = || Problem::new(ErrorKind::PermissionDenied.into(), &[folder.path(), &path]);
+    assert!(matches!(problem(), Problem::Locked));
+    // There, but not to be looked into.
+    fs::set_permissions(&shoot, fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = problem();
+    fs::set_permissions(&shoot, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(hidden, Problem::Locked), "{hidden:?}");
+    fs::remove_dir_all(&shoot).unwrap();
+    assert!(matches!(problem(), Problem::Gone));
+}
+
+#[test]
+fn a_time_may_be_rounded_and_in_another_zone_but_not_lost() {
+    let source = long_ago() + Duration::from_millis(1_999);
+    let is_same = |copy: SystemTime| is_same_time(Some(source), Some(copy));
+    let seconds = Duration::from_secs;
+    for apart in [0, 1, 2, 3600, 3598, 3602, 14 * 3600] {
+        assert!(is_same(source + seconds(apart)), "{apart}");
+        assert!(is_same(source - seconds(apart)), "{apart}");
+    }
+    for apart in [3, 60, 1800, 3597, 3603, 15 * 3600, 24 * 3600, 1 << 30] {
+        assert!(!is_same(source + seconds(apart)), "{apart}");
+        assert!(!is_same(source - seconds(apart)), "{apart}");
+    }
+    assert!(!is_same_time(Some(source), None));
+    assert!(!is_same_time(None, None));
+}
+
+#[test]
+fn fills_a_block_from_small_reads() {
+    let mut block = [0; 4];
+    let mut reader = [1, 2]
+        .as_slice()
+        .chain([3].as_slice())
+        .chain([4, 5].as_slice());
+    assert_eq!(fill(&mut reader, &mut block).unwrap(), 4);
+    assert_eq!(block, [1, 2, 3, 4]);
+    assert_eq!(fill(&mut reader, &mut block).unwrap(), 1);
+    assert_eq!(fill(&mut reader, &mut block).unwrap(), 0);
+}
+
+/// Times that a drive must round, and one before the first that FAT knows,
+/// as from a camera whose clock was never set.
+#[test]
+#[ignore = "attaches a disk image"]
+fn a_move_is_refused_for_a_lost_date_but_not_for_a_rounded_one() {
+    for (kind, keeps_1975) in [("ExFAT", false), ("MS-DOS FAT32", false), ("HFS+", true)] {
+        let drive = Drive::new(kind, 64);
+        let mac = tempfile::tempdir().unwrap();
+        let (here, there) = (mac.path().join("a.cr3"), drive.path().join("a.cr3"));
+        // In winter and in summer, just before and after a full step.
+        for days in [0, 180] {
+            for milliseconds in [1, 999, 1_001, 1_999] {
+                write(&here, "photo");
+                let time = long_ago()
+                    + Duration::from_secs(days * 24 * 3600)
+                    + Duration::from_millis(milliseconds);
+                set_modified(&here, time);
+                placed(&here, &there).remove_source().unwrap();
+                assert!(!here.exists());
+                fs::remove_file(&there).unwrap();
+            }
+        }
+        write(&here, "photo");
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(5 * 365 * 24 * 3600);
+        set_modified(&here, time);
+        let result = placed(&here, &there).remove_source();
+        assert_eq!(result.is_ok(), keeps_1975, "{kind}: {result:?}");
+        assert_eq!(here.exists(), !keeps_1975);
+        assert_eq!(read(&there), "photo");
     }
 }
 
@@ -1022,7 +1196,14 @@ fn a_drive_that_goes_away_ends_all_and_the_source_stays() {
                 drive.detach();
             }
         };
-        let result = copy(&from, &to, &AtomicBool::new(false), &detach, NO_HOOK);
+        let result = copy(
+            &from,
+            &to,
+            &temporary_path(&to),
+            &AtomicBool::new(false),
+            &detach,
+            NO_HOOK,
+        );
         let problem = result.err().unwrap();
         assert!(matches!(problem, Problem::Gone), "{problem:?}");
         assert!(problem.ends_all());

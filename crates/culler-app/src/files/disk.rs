@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File, FileTimes, Metadata};
+use std::hash::{BuildHasher, Hasher as _, RandomState};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -27,14 +28,16 @@ use blake3::{Hash, Hasher};
 use culler_core::file_name_key;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use rustix::io::Errno;
-use tempfile::{NamedTempFile, TempPath};
+use tempfile::TempPath;
 
 /// How much is read and written at once.
 const BLOCK: usize = 1024 * 1024;
 
-/// Temporary files are named `.NAME.RANDOM.culler-tmp`, as those for sidecars.
+/// Temporary files are named `.NAME.RANDOM.culler-tmp`. The random part is
+/// longer than that of the files for saving sidecars, which are cleaned up by
+/// their pattern: a copy of a sidecar must not be taken for one of those.
 const SUFFIX: &str = ".culler-tmp";
-const RANDOM: usize = 6;
+const RANDOM: usize = 8;
 /// The longest file name that every usual drive accepts, in bytes.
 const LONGEST_NAME: usize = 255;
 
@@ -42,6 +45,14 @@ const LONGEST_NAME: usize = 255;
 /// FAT, one on HFS+. A file last changed longer ago than this cannot change
 /// again without getting another time.
 const COARSEST_TIME: Duration = Duration::from_secs(3);
+
+/// The most that a time can be off after a drive has rounded it: the two
+/// seconds of FAT. The finer steps of other drives are within that.
+const ROUNDING: Duration = Duration::from_secs(2);
+/// FAT stores local time without its zone. So a time can come back wrong by
+/// the whole hours between two zones, or by the one of daylight saving.
+const HOUR: Duration = Duration::from_secs(60 * 60);
+const MOST_HOURS: u32 = 14;
 
 /// Moments at which the tests step in.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,6 +67,10 @@ pub(crate) enum Moment {
     /// The source, which is the path given, is about to be checked for the
     /// last time and deleted.
     BeforeRemove,
+    /// The drive is about to be told, before a source is deleted, to write
+    /// down the path given. An error here counts as the answer of the drive.
+    /// Comes again if it refuses the best way, for the second best.
+    Flush,
 }
 
 /// Lets the tests make a step fail, or change files at the worst moment.
@@ -84,12 +99,14 @@ impl Problem {
     /// that was pulled out answers with all kinds of errors, and is only
     /// recognized by a missing folder. So call this right after the error.
     pub(crate) fn new(error: io::Error, paths: &[&Path]) -> Self {
+        if paths.iter().any(|path| is_missing(folder(path))) {
+            return Self::Gone;
+        }
         match error.kind() {
             ErrorKind::AlreadyExists => Self::Exists,
             ErrorKind::PermissionDenied => Self::Locked,
             ErrorKind::ReadOnlyFilesystem => Self::ReadOnly,
             ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Self::Full,
-            _ if paths.iter().any(|path| fs::metadata(folder(path)).is_err()) => Self::Gone,
             _ => Self::Io(error),
         }
     }
@@ -106,14 +123,19 @@ impl Problem {
             Self::Changed => "another app changed the file meanwhile",
             Self::Different => "the copy is not the same as the original",
             Self::Stopped => "it was stopped",
+            // One of ours: the system's have a number.
+            Self::Io(error) if error.raw_os_error().is_none() => match error.kind() {
+                NOT_A_FILE => "it is a link or otherwise not a regular file",
+                NOT_FLUSHED => "the drive cannot confirm that the copy is safely stored",
+                DATE_LOST => "the drive of the copy did not keep the date of the file",
+                NAME_IN_USE => "the temporary file needed for the copy is already there",
+                ErrorKind::NotFound => "the file is no longer there",
+                _ => "the drive reported an error, or was disconnected",
+            },
             Self::Io(error) => match error.kind() {
                 ErrorKind::NotFound => "the file is no longer there",
                 ErrorKind::CrossesDevices => "it is on another drive",
                 ErrorKind::FileTooLarge => "the file is too large for this kind of drive",
-                // One of ours, see `not_a_file`: the system's have a number.
-                ErrorKind::InvalidInput if error.raw_os_error().is_none() => {
-                    "it is a link or otherwise not a regular file"
-                }
                 _ => "the drive reported an error, or was disconnected",
             },
         }
@@ -128,8 +150,15 @@ impl Problem {
     }
 }
 
-fn not_a_file() -> io::Error {
-    io::Error::new(ErrorKind::InvalidInput, "not a regular file")
+/// The kinds of the errors that these steps make themselves.
+const NOT_A_FILE: ErrorKind = ErrorKind::InvalidInput;
+const NOT_FLUSHED: ErrorKind = ErrorKind::Unsupported;
+const DATE_LOST: ErrorKind = ErrorKind::InvalidData;
+const NAME_IN_USE: ErrorKind = ErrorKind::ResourceBusy;
+
+/// Whether the folder is away. One that this app may not look into is there.
+fn is_missing(folder: &Path) -> bool {
+    fs::metadata(folder).is_err_and(|error| error.kind() != ErrorKind::PermissionDenied)
 }
 
 /// Gives the file `from` the path `to` on the same drive, also if only the
@@ -139,8 +168,14 @@ fn not_a_file() -> io::Error {
 /// What lasts: the file keeps its number, size and times, but not the time of
 /// its last change of any kind (`ctime`). The new name survives a power cut
 /// only once both folders were flushed, which is left to the caller, who may
-/// have many files to rename. Until then the file has one name or the other.
-/// The drive may list the name in another form, see `listed_names`.
+/// have many files to rename. The drive may list the name in another form, see `listed_names`.
+///
+/// After a crash the file has one name or the other on most drives. FAT and
+/// exFAT cannot rename in one step without overwriting. There, a crash can
+/// leave the file under its old name and an empty file under the new one,
+/// which makes a second try fail with `AlreadyExists`. The caller's journal
+/// must know both names, to recognize the empty file and remove it. A power
+/// cut can do more harm to these drives, which keep no journal of their own.
 ///
 /// If the connection to a network drive breaks, an error can come although
 /// the file has its new name. Look for it at both places then.
@@ -150,7 +185,7 @@ pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 
 fn rename_with(from: &Path, to: &Path, hook: Hook) -> io::Result<()> {
     if !fs::symlink_metadata(from)?.is_file() {
-        return Err(not_a_file());
+        return Err(NOT_A_FILE.into());
     }
     hook(Moment::BeforeName, to)?;
     match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
@@ -166,7 +201,8 @@ fn rename_with(from: &Path, to: &Path, hook: Hook) -> io::Result<()> {
 /// Claims the name with an empty file, which fails if there is one already,
 /// then renames over that. Another app that writes into the empty file just
 /// between the last look at it and the rename would lose that. It would have
-/// to open, within microseconds, a file that it did not make.
+/// to open, within microseconds, a file that it did not make. A crash before
+/// the rename leaves the empty file, see `rename_new`.
 fn rename_in_two_steps(from: &Path, to: &Path, hook: Hook) -> io::Result<()> {
     // A change of case only: claiming the name would find the file itself.
     if is_other_spelling(from, to)? {
@@ -292,7 +328,8 @@ impl Source {
 }
 
 /// A verified copy that does not have its name yet. The temporary file is
-/// deleted when this is dropped; after a crash it stays.
+/// deleted when this is dropped; after a crash it stays, and the caller's
+/// journal has to know its name.
 ///
 /// What lasts: all of it, also if a drive is unplugged and comes back at the
 /// same path. Whether both files are still as they were is checked again when
@@ -306,16 +343,26 @@ pub(crate) struct Copied<'a> {
     hook: Hook<'a>,
 }
 
-/// Copies the file `from` to a hidden temporary file beside `to`, and reads
-/// that back from the drive to compare it. `bytes` hears how many more were
-/// written; reading them back takes about as long again. `stop` is heeded
-/// after each block.
+/// A new name for the hidden temporary file that becomes the copy `to`. Only
+/// a name: nothing is made. So the caller can write it into a journal first,
+/// then hand it to `copy`. Take a new one for each copy.
+pub(crate) fn temporary_path(to: &Path) -> PathBuf {
+    let random = RandomState::new().build_hasher().finish() as u32;
+    to.with_file_name(format!("{}{random:08x}{SUFFIX}", temporary_prefix(to)))
+}
+
+/// Copies the file `from` to the file `temporary`, a name from
+/// `temporary_path(to)`, and reads that back to compare it, from the drive
+/// itself if macOS can be told to. `bytes` hears how many more were written;
+/// reading them back takes about as long again. `stop` is heeded after each
+/// block. An existing file at `temporary` is left alone.
 ///
 /// Permissions, times and extended attributes such as Finder tags go along as
 /// far as the other drive can keep them. Whether a file is locked does not.
 pub(crate) fn copy<'a>(
     from: &Path,
     to: &Path,
+    temporary: &Path,
     stop: &AtomicBool,
     bytes: &dyn Fn(u64),
     hook: Hook<'a>,
@@ -325,7 +372,7 @@ pub(crate) fn copy<'a>(
 
     let metadata = fs::symlink_metadata(from).map_err(from_failed)?;
     if !metadata.is_file() {
-        return Err(from_failed(not_a_file()));
+        return Err(from_failed(NOT_A_FILE.into()));
     }
     let source = Source::look(from, &metadata);
     // `place` decides. This only saves the time for a copy in vain.
@@ -336,7 +383,7 @@ pub(crate) fn copy<'a>(
     }
 
     let mut reader = File::open(from).map_err(from_failed)?;
-    let (mut writer, temporary) = create_temporary(to).map_err(to_failed)?;
+    let (mut writer, temporary) = create_temporary(temporary).map_err(to_failed)?;
     keep_out_of_cache(&reader);
     keep_out_of_cache(&writer);
     let mut hasher = Hasher::new();
@@ -390,7 +437,9 @@ pub(crate) fn copy<'a>(
 
 impl<'a> Copied<'a> {
     /// Gives the copy its name, unless that is taken by now or one of the two
-    /// files changed. On an error there is no copy.
+    /// files changed. On an error there is no copy, with one exception: a
+    /// network drive can report an error although the file has its new name.
+    /// The complete copy is there then, and the source as well.
     ///
     /// What lasts: as for `rename_new`, the name survives a power cut only
     /// once the folder was flushed. `Placed::remove_source` does that itself.
@@ -426,17 +475,30 @@ pub(crate) struct Placed<'a> {
 impl Placed<'_> {
     /// Deletes the source for good, which makes a move of the copy. This is
     /// the only place where a photo is deleted. Refused, with both files left
-    /// alone, unless the copy is still the verified one, is safely on its
-    /// drive, and the source has not changed since it was read.
+    /// alone, unless the copy is still the verified one and has the date of
+    /// the source, the drive confirms that it has written down the copy and
+    /// its name, and the source has not changed since it was read.
     pub(crate) fn remove_source(&self) -> Result<(), Problem> {
         let from = &self.source.path;
         let from_failed = |error| Problem::new(error, &[from]);
         let to_failed = |error| Problem::new(error, &[&self.to]);
         (self.hook)(Moment::BeforeRemove, from).map_err(from_failed)?;
-        // The copy's name must outlast a power cut before the source goes.
-        File::open(folder(&self.to))
-            .and_then(|folder| flush(&folder))
-            .map_err(to_failed)?;
+        if !is_same_time(self.source.stamp.modified, self.stamp.modified) {
+            return Err(to_failed(DATE_LOST.into()));
+        }
+        check_copy(&self.to, &self.stamp)?;
+        // The copy and its name must outlast a power cut before the source
+        // goes. It is not certain that every drive writes the name with the
+        // folder alone.
+        for path in [&self.to, folder(&self.to)] {
+            let ask = || (self.hook)(Moment::Flush, path);
+            let is_flushed = File::open(path)
+                .and_then(|file| flush_with(&file, &ask))
+                .map_err(to_failed)?;
+            if !is_flushed {
+                return Err(to_failed(NOT_FLUSHED.into()));
+            }
+        }
         self.source.check(self.hash)?;
         check_copy(&self.to, &self.stamp)?;
         let own = fs::symlink_metadata(from).map_err(from_failed)?;
@@ -465,20 +527,31 @@ fn for_each_block(
     stop: &AtomicBool,
     mut use_block: impl FnMut(&[u8]) -> Result<(), Problem>,
 ) -> Result<(), Problem> {
-    let mut block = Vec::with_capacity(BLOCK);
+    let mut block = vec![0; BLOCK];
     loop {
         if stop.load(Ordering::Relaxed) {
             return Err(Problem::Stopped);
         }
-        block.clear();
-        file.take(BLOCK as u64)
-            .read_to_end(&mut block)
-            .map_err(|error| Problem::new(error, &[path]))?;
-        if block.is_empty() {
+        let length = fill(file, &mut block).map_err(|error| Problem::new(error, &[path]))?;
+        if length == 0 {
             return Ok(());
         }
-        use_block(&block)?;
+        use_block(&block[..length])?;
     }
+}
+
+/// Reads until `block` is full or the file ends. Returns how much it read.
+fn fill(file: &mut impl Read, block: &mut [u8]) -> io::Result<usize> {
+    let mut length = 0;
+    while length < block.len() {
+        match file.read(&mut block[length..]) {
+            Ok(0) => break,
+            Ok(more) => length += more,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(length)
 }
 
 /// The hash of the file's content, read from the drive if possible.
@@ -503,15 +576,24 @@ fn keep_out_of_cache(file: &File) {
 }
 
 /// Has the drive itself write everything down. Where it cannot be told to, as
-/// on a network drive, at least everything is sent there.
-fn flush(file: &File) -> io::Result<()> {
-    match file.sync_all() {
-        Err(error) if is_unsupported(&error) => match rustix::fs::fsync(file) {
-            Err(Errno::NOTSUP | Errno::OPNOTSUPP | Errno::INVAL | Errno::NOTTY) => Ok(()),
-            result => Ok(result?),
-        },
-        result => result,
+/// on a network drive, at least everything is sent there. Returns whether one
+/// of the two was done: some drives can do neither.
+fn flush(file: &File) -> io::Result<bool> {
+    flush_with(file, &|| Ok(()))
+}
+
+/// `ask` comes before each of the two ways, and can fail in its place.
+fn flush_with(file: &File, ask: &dyn Fn() -> io::Result<()>) -> io::Result<bool> {
+    let ways: [&dyn Fn() -> io::Result<()>; 2] =
+        [&|| file.sync_all(), &|| Ok(rustix::fs::fsync(file)?)];
+    for way in ways {
+        match ask().and_then(|()| way()) {
+            Ok(()) => return Ok(true),
+            Err(error) if is_unsupported(&error) => {}
+            Err(error) => return Err(error),
+        }
     }
+    Ok(false)
 }
 
 fn is_unsupported(error: &io::Error) -> bool {
@@ -520,13 +602,14 @@ fn is_unsupported(error: &io::Error) -> bool {
         .any(|unsupported| error.raw_os_error() == Some(unsupported.raw_os_error()))
 }
 
-fn create_temporary(to: &Path) -> io::Result<(File, TempPath)> {
-    tempfile::Builder::new()
-        .prefix(&temporary_prefix(to))
-        .suffix(SUFFIX)
-        .rand_bytes(RANDOM)
-        .make_in(folder(to), |name| File::create_new(name))
-        .map(NamedTempFile::into_parts)
+fn create_temporary(path: &Path) -> io::Result<(File, TempPath)> {
+    let file = File::create_new(path).map_err(|error| match error.kind() {
+        // Not the name that the user asked for.
+        ErrorKind::AlreadyExists => NAME_IN_USE.into(),
+        _ => error,
+    })?;
+    // Only now, since it deletes the file when dropped.
+    Ok((file, TempPath::try_from_path(path)?))
 }
 
 /// What the names of the temporary files for `to` begin with.
@@ -559,6 +642,18 @@ fn copy_times(from: &Metadata, to: &File) {
     if !is_done {
         let _ = to.set_times(times);
     }
+}
+
+/// Whether `copy` can be the time `source` as another drive keeps it.
+fn is_same_time(source: Option<SystemTime>, copy: Option<SystemTime>) -> bool {
+    let (Some(source), Some(copy)) = (source, copy) else {
+        return false;
+    };
+    let apart = match source.duration_since(copy) {
+        Ok(apart) => apart,
+        Err(error) => error.duration(),
+    };
+    (0..=MOST_HOURS).any(|hours| apart.abs_diff(HOUR * hours) <= ROUNDING)
 }
 
 fn with_created(times: FileTimes, created: SystemTime) -> FileTimes {
