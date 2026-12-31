@@ -11,7 +11,7 @@ mod stack;
 mod undo;
 mod view;
 
-pub use filter::{Facts, Filter, Name, Options, ReadFacts, Section, Tally, Value};
+pub use filter::{ColorMode, Facts, Filter, Name, Options, ReadFacts, Section, Tally, Value};
 pub use kind::{FileKind, kind_of};
 pub use photo::{Photo, PhotoId, SidecarPath};
 pub use scan::{file_name_key, resolve_sidecar, scan, subfolders};

@@ -3,10 +3,11 @@
 use std::collections::BTreeMap;
 
 use chrono::DateTime;
-use culler_core::{Filter, Options, Section, Value};
+use culler_core::{ColorMode, Filter, Options, Section, Value};
 use eframe::egui::{
-    Align2, Color32, CornerRadius, Label, Painter, Popup, PopupCloseBehavior, Pos2, Rect, Response,
-    RichText, Role, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
+    Align, Align2, Color32, CornerRadius, Label, Painter, Popup, PopupCloseBehavior, Pos2, Rect,
+    Response, RichText, Role, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui,
+    UiBuilder, WidgetInfo, pos2, vec2,
 };
 
 use super::marks;
@@ -18,6 +19,9 @@ const MENU_WIDTH: f32 = 270.0;
 const HEADER: f32 = 26.0;
 const ROW: f32 = 22.0;
 const FOOTER: f32 = 26.0;
+const SEARCH: f32 = 30.0;
+/// With more keywords than this, there is a field to find one.
+const MANY: usize = 12;
 /// Left of the check boxes, where the headers have their arrow.
 const INDENT: f32 = 20.0;
 const CHECK_BOX: f32 = 14.0;
@@ -34,6 +38,8 @@ pub struct MenuState {
     number: Option<usize>,
     /// Where the list was in the last frame.
     list: Option<Rect>,
+    /// Only keywords with this in them are listed.
+    search: String,
 }
 
 impl MenuState {
@@ -48,6 +54,13 @@ impl MenuState {
             is_complete &= rows.follow(options, may_add(section));
         }
         self.number = is_complete.then_some(summary.number);
+    }
+
+    fn is_wanted(&self, value: &Value) -> bool {
+        match value {
+            Value::Name(name) => name.contains(self.search.trim()),
+            _ => self.search.trim().is_empty(),
+        }
     }
 }
 
@@ -110,11 +123,12 @@ fn show_menu(ui: &mut Ui, app: &mut CullerApp, top: f32) {
     // Below the sections: a line, the footer, and the edge of the menu.
     let room = ui.ctx().content_rect().bottom() - top - FOOTER - 36.0;
     let room = room.max(100.0);
-    let list = app.filter_menu.list;
+    let mut menu = std::mem::take(&mut app.filter_menu);
+    let list = menu.list;
     let is_on_list = list.is_some_and(|list| ui.rect_contains_pointer(list));
     let open = Section::ALL.map(|section| (section, app.is_section_open(section)));
     let may_add = |section| !is_on_list || !open.contains(&(section, true));
-    app.filter_menu.follow(&app.summary, may_add);
+    menu.follow(&app.summary, may_add);
     let list = ScrollArea::vertical()
         .auto_shrink([false, true])
         .max_height(room)
@@ -125,10 +139,11 @@ fn show_menu(ui: &mut Ui, app: &mut CullerApp, top: f32) {
                 if index > 0 {
                     line(ui);
                 }
-                show_section(ui, app, section);
+                show_section(ui, app, &mut menu, section);
             }
         });
-    app.filter_menu.list = Some(list.inner_rect);
+    menu.list = Some(list.inner_rect);
+    app.filter_menu = menu;
     line(ui);
     footer(ui, app);
 }
@@ -146,6 +161,7 @@ fn footer(ui: &mut Ui, app: &mut CullerApp) {
         let center = pos2(row.right() - from_right - size.x / 2.0, row.center().y);
         Rect::from_center_size(center, size)
     };
+    all_keywords(ui, row, &mut app.filter.all_keywords);
     let pins = &mut app.settings.pins_filter;
     let is_pinned = *pins;
     let name = match is_pinned {
@@ -160,7 +176,7 @@ fn footer(ui: &mut Ui, app: &mut CullerApp) {
     if pin.on_hover_text(name).clicked() {
         *pins = !is_pinned;
     }
-    ui.add_enabled_ui(app.filter.is_on(), |ui| {
+    ui.add_enabled_ui(app.filter != Filter::default(), |ui| {
         let clear = ui.interact(place(0.0), id.with("clear"), Sense::click());
         let name = "Clear all checks";
         marks::finish_button(ui, clear.rect, &clear, name, false, draw_cross);
@@ -170,43 +186,129 @@ fn footer(ui: &mut Ui, app: &mut CullerApp) {
     });
 }
 
-fn show_section(ui: &mut Ui, app: &mut CullerApp, section: Section) {
+/// The check box at the left end of the footer.
+fn all_keywords(ui: &Ui, row: Rect, is_checked: &mut bool) {
+    let name = "All keywords";
+    let painter = ui.painter();
+    let text = painter.layout_no_wrap(name.to_owned(), theme::body(), theme::TEXT);
+    let middle = row.center().y;
+    let left = row.left() + INDENT;
+    let at = pos2(left + CHECK_BOX + GAP, middle - text.size().y / 2.0);
+    let right = at.x + text.size().x + GAP;
+    let area = Rect::from_min_max(pos2(left - GAP, row.top()), pos2(right, row.bottom()));
+    let id = ui.scope_id().with("all keywords");
+    let response = ui.interact(area, id, Sense::click());
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, *is_checked, name));
+    hover_plate(ui, area, &response);
+    let square = Rect::from_center_size(
+        pos2(left + CHECK_BOX / 2.0, middle),
+        vec2(CHECK_BOX, CHECK_BOX),
+    );
+    check_box(painter, square, *is_checked);
+    painter.galley(at, text, theme::TEXT);
+    let tip = "Show only photos that have every checked keyword";
+    if response.on_hover_text(tip).clicked() {
+        *is_checked = !*is_checked;
+    }
+}
+
+fn show_section(ui: &mut Ui, app: &mut CullerApp, menu: &mut MenuState, section: Section) {
     let is_open = app.is_section_open(section);
-    let (checked, unread) = {
-        let options = app.filter_menu.rows.get(&section);
-        let unread = options.map_or(0, |options| options.unread);
-        (app.filter.checked(section).len(), unread)
-    };
+    let nothing = Options::default();
+    let options = menu.rows.get(&section).unwrap_or(&nothing);
+    let checked = app.filter.checked(section).len();
     let mut notes = Vec::new();
     if checked > 0 && !is_open {
         notes.push(format!("{} checked", count(checked)));
     }
-    if unread > 0 {
-        notes.push(format!("{} left to read", count(unread)));
+    if options.unread > 0 {
+        notes.push(format!("{} left to read", count(options.unread)));
     }
-    if header(ui, section.title(), &notes, is_open).clicked() {
+    let has_search = section == Section::Keywords && options.values.len() > MANY;
+    let mut rows: Vec<_> = match is_open {
+        true => options.values.iter().collect(),
+        false => Vec::new(),
+    };
+    if has_search {
+        // What is checked can always be unchecked.
+        rows.retain(|(value, _)| menu.is_wanted(value) || app.filter.is_checked(section, value));
+    }
+    let is_in_vain = has_search && is_open && rows.is_empty();
+    let search_height = if has_search && is_open { SEARCH } else { 0.0 };
+    let below = match is_open {
+        true => {
+            let lines = rows.len() + usize::from(is_in_vain);
+            lines as f32 * ROW + search_height + 3.0
+        }
+        false => 0.0,
+    };
+
+    // The header and the search field stay in view as long as any row does.
+    let size = vec2(ui.available_width(), HEADER);
+    let (place, _) = ui.allocate_exact_size(size, Sense::hover());
+    let clip = ui.clip_rect();
+    let shift = (clip.top() - place.top()).clamp(0.0, below - search_height);
+    let rect = place.translate(vec2(0.0, shift));
+    let header = header(ui, rect, section, &notes, is_open);
+    if header.gained_focus() || (header.clicked() && shift > 0.0) {
+        ui.scroll_to_rect(place, header.clicked().then_some(Align::TOP));
+    }
+    if header.clicked() {
         app.toggle_section(section);
     }
     if !is_open {
         return;
     }
     let mut toggled = None;
-    let options = app.filter_menu.rows.get(&section);
-    for (value, count) in options.iter().flat_map(|options| &options.values) {
-        let is_checked = app.filter.is_checked(section, value);
-        if row(ui, section, value, *count, is_checked).clicked() {
-            toggled = Some(value.clone());
+    let search = has_search.then(|| {
+        let (place, _) = ui.allocate_exact_size(vec2(size.x, SEARCH), Sense::hover());
+        let place = place.translate(vec2(0.0, shift));
+        search_field(ui, place, menu.search.clone())
+    });
+    ui.scope(|ui| {
+        let top = rect.bottom() + search_height;
+        ui.set_clip_rect(clip.with_min_y(clip.top().max(top)));
+        for (value, count) in rows {
+            let is_checked = app.filter.is_checked(section, value);
+            if row(ui, section, value, *count, is_checked).clicked() {
+                toggled = Some(value.clone());
+            }
         }
-    }
+        if is_in_vain {
+            let (line, _) = ui.allocate_exact_size(vec2(size.x, ROW), Sense::hover());
+            let at = pos2(line.left() + INDENT, line.center().y);
+            let text = "No keyword contains this text";
+            let align = Align2::LEFT_CENTER;
+            ui.painter()
+                .text(at, align, text, theme::body(), theme::WEAK_TEXT);
+        }
+    });
     if let Some(value) = toggled {
         app.filter.toggle(section, value);
+    }
+    if let Some(search) = search {
+        menu.search = search;
     }
     ui.add_space(3.0);
 }
 
+/// Returns what is in the field now.
+fn search_field(ui: &mut Ui, row: Rect, mut text: String) -> String {
+    let left = pos2(row.left() + INDENT, row.top() + 2.0);
+    let place = Rect::from_min_max(left, row.right_bottom() - vec2(6.0, 5.0));
+    let field = TextEdit::singleline(&mut text)
+        .hint_text("Find a keyword")
+        .align(Align2::LEFT_CENTER);
+    // Not `put`, which would also move what comes next.
+    let mut child = ui.new_child(UiBuilder::new().max_rect(place));
+    child.add_sized(place.size(), field);
+    text
+}
+
 /// A click opens or shuts the section.
-fn header(ui: &mut Ui, title: &str, notes: &[String], is_open: bool) -> Response {
-    let (rect, response) = full_width(ui, HEADER);
+fn header(ui: &Ui, rect: Rect, section: Section, notes: &[String], is_open: bool) -> Response {
+    let title = section.title();
+    let response = ui.interact(rect, ui.scope_id().with(section), Sense::click());
     response.widget_info(|| {
         let text = [&[title.to_owned()], notes].concat().join(", ");
         WidgetInfo::selected(Role::Button, true, is_open, text)
@@ -229,16 +331,22 @@ fn header(ui: &mut Ui, title: &str, notes: &[String], is_open: bool) -> Response
 
 /// An option with its number of photos. A click checks it.
 fn row(ui: &mut Ui, section: Section, value: &Value, photos: usize, is_checked: bool) -> Response {
-    let (rect, response) = full_width(ui, ROW);
-    let name = name(section, value);
+    let size = vec2(ui.available_width(), ROW);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if response.gained_focus() {
+        // Not below the header and the search field.
+        let above = vec2(0.0, HEADER + SEARCH);
+        ui.scroll_to_rect(rect.union(rect.translate(-above)), None);
+    }
     let photos = format!("({})", count(photos));
     response.widget_info(|| {
-        let text = format!("{name} {photos}");
+        let text = format!("{} {photos}", name(section, value));
         WidgetInfo::selected(Role::CheckBox, true, is_checked, text)
     });
     if !ui.is_rect_visible(rect) {
         return response;
     }
+    let name = name(section, value);
     hover_plate(ui, rect, &response);
     let middle = rect.center().y;
     let mut left = rect.left() + INDENT;
@@ -256,7 +364,11 @@ fn row(ui: &mut Ui, section: Section, value: &Value, photos: usize, is_checked: 
     let painter = ui.painter();
     let photos = painter.layout_no_wrap(photos, theme::body(), theme::WEAK_TEXT);
     let room = rect.right() - 6.0 - left - photos.size().x - GAP;
-    let shown = marks::shorten(ui, &name, &theme::body(), room);
+    let shown = match section {
+        // The name of the photographer comes first, and often a long text after.
+        Section::Copyright => start_of(ui, &name, room),
+        _ => marks::shorten(ui, &name, &theme::body(), room),
+    };
     let is_short = shown != name;
     let text = painter.layout_no_wrap(shown, theme::body(), theme::TEXT);
     let top = middle - text.size().y / 2.0;
@@ -269,13 +381,20 @@ fn row(ui: &mut Ui, section: Section, value: &Value, photos: usize, is_checked: 
     }
 }
 
-fn full_width(ui: &mut Ui, height: f32) -> (Rect, Response) {
-    let size = vec2(ui.available_width(), height);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    if response.gained_focus() {
-        response.scroll_to_me(None);
+/// As much of `text` as fits, with a sign that there is more.
+fn start_of(ui: &Ui, text: &str, room: f32) -> String {
+    let font = theme::body();
+    let mut width = |letter| ui.fonts_mut(|fonts| fonts.glyph_width(&font, letter));
+    if text.chars().map(&mut width).sum::<f32>() <= room {
+        return text.to_owned();
     }
-    (rect, response)
+    let mut left = room - width('…');
+    let fitting = text.chars().take_while(|letter| {
+        left -= width(*letter);
+        left >= 0.0
+    });
+    let start: String = fitting.collect();
+    format!("{}…", start.trim_end())
 }
 
 fn hover_plate(ui: &Ui, rect: Rect, response: &Response) {
@@ -347,11 +466,22 @@ fn name(section: Section, value: &Value) -> String {
         Value::Square => "Square",
         Value::Ratio(long, short) => return format!("{long}:{short}"),
         Value::OtherRatio => "Other",
-        Value::Name(name) => &name.0,
+        Value::Color(mode) => match mode {
+            ColorMode::Rgb => "RGB",
+            ColorMode::Grayscale => "Grayscale",
+            ColorMode::Cmyk => "CMYK",
+            ColorMode::Lab => "Lab",
+            ColorMode::Indexed => "Indexed",
+            ColorMode::Other => "Other",
+        },
+        // A copyright notice can have several lines.
+        Value::Name(name) => return name.text().split_whitespace().collect::<Vec<_>>().join(" "),
         Value::Iso(iso) => return iso.to_string(),
         Value::Missing => match section {
             Section::Labels => "No label",
             Section::Ratings => "No rating",
+            Section::Keywords => "No keywords",
+            Section::Copyright => "No copyright",
             Section::DateCreated | Section::DateModified => "No date",
             _ => "Unknown",
         },
@@ -376,14 +506,21 @@ fn summary(filter: &Filter) -> String {
         let names = (!names.is_empty()).then(|| names.join(", "))?;
         // Where the values do not say what they are about.
         let has_missing = checked.contains(&&Value::Missing);
-        let has_other = checked.contains(&&Value::OtherRatio);
+        let others = [&Value::OtherRatio, &Value::Color(ColorMode::Other)];
+        let has_other = others.iter().any(|other| checked.contains(other));
         let is_unclear = match section {
+            // "No keywords" by itself is clear.
+            Section::Keywords | Section::Copyright => !(has_missing && checked.len() == 1),
             Section::Iso | Section::DateCreated | Section::DateModified => true,
             Section::Labels | Section::Ratings => false,
             _ => has_missing || has_other,
         };
+        let title = match section == Section::Keywords && filter.all_keywords && checked.len() > 1 {
+            true => "All keywords",
+            false => section.title(),
+        };
         Some(match is_unclear {
-            true => format!("{}: {names}", section.title()),
+            true => format!("{title}: {names}"),
             false => names,
         })
     });
@@ -405,7 +542,7 @@ mod tests {
             (Section::Ratings, Value::Stars(1)),
             (Section::Ratings, Value::Stars(5)),
             (Section::Labels, Value::Missing),
-            (Section::Camera, Value::Name(Name("Canon EOS R5".into()))),
+            (Section::Camera, Value::Name(Name::new("Canon EOS R5"))),
             (Section::Lens, Value::Missing),
             (Section::DateModified, Value::Day(20_454)),
         ] {
@@ -415,5 +552,19 @@ mod tests {
                         Canon EOS R5  ·  Lens: Unknown  ·  ISO: 400, 1600";
         assert_eq!(summary(&filter), expected);
         assert_eq!(summary(&Filter::default()), "");
+
+        let mut filter = Filter::default();
+        filter.all_keywords = true;
+        let keyword = |text: &str| Value::Name(Name::new(text));
+        filter.toggle(Section::Keywords, keyword("cake"));
+        filter.toggle(Section::Copyright, Value::Missing);
+        filter.toggle(Section::ColorMode, Value::Color(ColorMode::Rgb));
+        assert_eq!(summary(&filter), "RGB  ·  Keywords: cake  ·  No copyright");
+        filter.toggle(Section::Keywords, keyword("Dance"));
+        filter.toggle(Section::Copyright, keyword("(c) 2026\nSomeone"));
+        filter.toggle(Section::ColorMode, Value::Color(ColorMode::Other));
+        let expected = "Color mode: RGB, Other  ·  All keywords: cake, Dance  ·  \
+                        Copyright: (c) 2026 Someone, No copyright";
+        assert_eq!(summary(&filter), expected);
     }
 }

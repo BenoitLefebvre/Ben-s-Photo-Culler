@@ -569,6 +569,144 @@ fn cameras_lenses_and_iso_come_from_the_files() {
 }
 
 #[test]
+fn keywords_and_copyright_come_from_the_sidecar_or_else_the_file() {
+    let fixture = Fixture::with(&["a.jpg", "b.jpg", "none.jpg"]);
+    let image = RgbImage::from_pixel(60, 40, Rgb(RED));
+    let mut exif = b"II*\0\x08\0\0\0\x01\0\x98\x82\x02\0\x0A\0\0\0\x1A\0\0\0\0\0\0\0".to_vec();
+    exif.extend(b"From EXIF\0");
+    fixture.write("c.jpg", jpeg(&image, Some(exif.clone())));
+    fixture.write("d.jpg", jpeg(&image, Some(exif)));
+    fixture.write("a.xmp", about(&["Cake", "Dance"], "Someone"));
+    fixture.write("b.xmp", about(&["dance"], ""));
+    fixture.write("d.xmp", about(&["Cake"], "Someone"));
+    let mut window = wide(&fixture, 5);
+    window.click("Filter");
+    let sections = [Section::Keywords, Section::Copyright];
+    let expected = [
+        "Cake (2)",
+        "Dance (2)",
+        "No keywords (2)",
+        "From EXIF (1)",
+        "Someone (2)",
+        "No copyright (2)",
+    ];
+    assert_eq!(options_of(&mut window, &sections), expected);
+    window.click("Cake (2)");
+    window.click("Dance (2)");
+    assert_eq!(window.shown(), ["a", "b", "d"]);
+    window.click("All keywords");
+    assert_eq!(window.shown(), ["a"]);
+    window.click("Dance (2)");
+    assert_eq!(window.shown(), ["a", "d"]);
+    window.click("Clear all checks");
+    window.click("Cake (2)");
+    window.click("Dance (2)");
+    assert_eq!(
+        window.shown(),
+        ["a", "b", "d"],
+        "any of them is enough again"
+    );
+}
+
+#[test]
+fn color_modes_come_from_the_files() {
+    let fixture = Fixture::with(&["a.jpg", "b.jpg"]);
+    image::GrayImage::new(60, 40)
+        .save(fixture.path("gray.png"))
+        .unwrap();
+    let mut window = wide(&fixture, 3);
+    window.click("Filter");
+    let expected = ["RGB (2)", "Grayscale (1)"];
+    assert_eq!(options_of(&mut window, &[Section::ColorMode]), expected);
+    window.click("Grayscale (1)");
+    assert_eq!(window.shown(), ["gray"]);
+}
+
+/// 300 keywords on 30 photos of different days.
+fn many_keywords() -> Fixture {
+    let names: Vec<_> = (10..40).map(|number| format!("{number}.jpg")).collect();
+    let fixture = Fixture::with(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    for (photo, name) in names.iter().enumerate() {
+        let keywords: Vec<_> = (0..10)
+            .map(|n| format!("Guest {}", photo * 10 + n))
+            .collect();
+        let keywords: Vec<_> = keywords.iter().map(String::as_str).collect();
+        let file = fs::File::options().write(true).open(fixture.path(name));
+        let age = Duration::from_secs(photo as u64 * 24 * 60 * 60);
+        let modified = std::time::SystemTime::now() - age;
+        file.unwrap().set_modified(modified).unwrap();
+        fixture.write(&format!("{}.xmp", photo + 10), about(&keywords, ""));
+    }
+    fixture
+}
+
+#[test]
+fn one_of_many_keywords_is_easy_to_find_and_the_section_to_shut() {
+    let fixture = many_keywords();
+    let mut window = Window::new(fixture.window_config(), vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| app.library.progress() == (30, 30));
+    std::thread::sleep(Duration::from_millis(350));
+    window.harness.run();
+    window.click("Filter");
+    window.app().settings.open_filter_sections =
+        ["Keywords", "Date modified"].map(str::to_owned).into();
+    window.harness.run();
+    let start = window.harness.get_by_label("Keywords").rect();
+    let scroll = |window: &mut Window, by: f32| {
+        window.harness.hover_at(start.center());
+        window.harness.event(Event::MouseWheel {
+            source: MouseWheelSource::Unknown,
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, by),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        });
+        window.harness.run();
+    };
+    scroll(&mut window, -3000.0);
+    // The header is still there, and what is below it cannot be clicked.
+    let header = window.harness.get_by_label("Keywords").rect();
+    let list_top = header.top();
+    let field = window.harness.get_by_role(Role::TextInput).rect();
+    assert!((header.bottom()..header.bottom() + 10.0).contains(&field.top()));
+    assert!(list_top < start.top(), "{list_top}");
+    click_at(&mut window, header.center());
+    window.harness.run();
+    assert!(!window.app().filter.is_on());
+    assert!(!has(&window, "Guest 0 (1)"), "it is shut");
+    let header = window.harness.get_by_label("Keywords").rect();
+    let below = window.harness.get_by_label("Clear all checks").rect();
+    assert!(header.top() >= list_top && header.bottom() < below.top());
+
+    window.click("Keywords");
+    let field = window.harness.get_by_role(Role::TextInput);
+    field.focus();
+    window.harness.run();
+    window.harness.event(Event::Text("GUEST 12".into()));
+    window.harness.run();
+    window.click("Date modified");
+    let mut expected = vec!["Guest 12 (1)".to_owned()];
+    expected.extend((120..130).map(|number| format!("Guest {number} (1)")));
+    assert_eq!(options(&window), expected);
+    window.click("Guest 123 (1)");
+    assert_eq!(window.shown(), ["22"]);
+    // What is checked stays listed.
+    window.harness.get_by_role(Role::TextInput).focus();
+    window.harness.run();
+    window.harness.event(Event::Text("x".into()));
+    window.harness.run();
+    assert_eq!(options(&window), ["Guest 123 (1)"]);
+    assert_eq!(window.rating("22"), None);
+    window.click("Guest 123 (1)");
+    window.harness.get_by_label("Clear all checks");
+    assert!(options(&window).is_empty());
+    window.press(Key::Escape);
+    window.click("Filter");
+    assert_eq!(options(&window).len(), 300, "the text is gone");
+}
+
+#[test]
 fn a_pair_is_listed_as_raw_and_as_jpeg() {
     let fixture = Fixture::with(&["pair.jpg", "single.jpg"]);
     fs::copy(fixture.path("pair.jpg"), fixture.path("pair.cr3")).unwrap();

@@ -4,12 +4,17 @@
 //! file types, and so on. The filter holds the values that are checked. For
 //! something new to filter by, add a section, its values, and what a photo has
 //! of them to `each_value`; matching, counting and listing follow.
+//!
+//! Counting is done again after every rating, for thousands of photos that can
+//! have many keywords each, so it should not do anything slow for each of them.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use culler_xmp::{Label, Rating};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 use crate::view::{natural_key, rating};
 use crate::{FileKind, Photo};
@@ -23,6 +28,9 @@ pub enum Section {
     Ratings,
     FileType,
     Edits,
+    ColorMode,
+    Keywords,
+    Copyright,
     DateCreated,
     DateModified,
     Orientation,
@@ -33,11 +41,14 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 14] = [
         Self::Labels,
         Self::Ratings,
         Self::FileType,
         Self::Edits,
+        Self::ColorMode,
+        Self::Keywords,
+        Self::Copyright,
         Self::DateCreated,
         Self::DateModified,
         Self::Orientation,
@@ -54,6 +65,9 @@ impl Section {
             Self::Ratings => "Ratings",
             Self::FileType => "File type",
             Self::Edits => "Edits",
+            Self::ColorMode => "Color mode",
+            Self::Keywords => "Keywords",
+            Self::Copyright => "Copyright",
             Self::DateCreated => "Date created",
             Self::DateModified => "Date modified",
             Self::Orientation => "Orientation",
@@ -85,6 +99,7 @@ pub enum Value {
     /// The long side to the short side.
     Ratio(u8, u8),
     OtherRatio,
+    Color(ColorMode),
     Name(Name),
     Iso(u32),
     /// The photo has none, or it is not known.
@@ -93,20 +108,62 @@ pub enum Value {
     Rejected,
 }
 
-/// The name of a camera or lens. Case does not count, because the same camera
-/// is spelled `NIKON` in its JPEG files and `Nikon` in its RAW files.
+/// How the colors of a file are stored. In the order of the menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ColorMode {
+    Rgb,
+    Grayscale,
+    Cmyk,
+    Lab,
+    Indexed,
+    Other,
+}
+
+/// The name of a camera or lens, a keyword or a copyright notice. Case does not
+/// count, because the same camera is spelled `NIKON` in its JPEG files and
+/// `Nikon` in its RAW files. Nor does the form in which accents are stored.
 #[derive(Debug, Clone)]
-pub struct Name(pub String);
+pub struct Name {
+    text: String,
+    /// The same for all spellings.
+    folded: String,
+    /// Where it belongs in a list: numbers by value, accents beside their letter.
+    order: Vec<u8>,
+}
 
 impl Name {
-    fn folded(&self) -> impl Iterator<Item = u8> {
-        self.0.bytes().map(|byte| byte.to_ascii_lowercase())
+    pub fn new(text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self {
+            folded: fold(&text),
+            order: natural_key(&plain(&text)),
+            text,
+        }
     }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Whether `text` occurs in it, without regard to case and accents.
+    pub fn contains(&self, text: &str) -> bool {
+        text.is_empty() || plain(&self.text).contains(&plain(text))
+    }
+}
+
+fn fold(text: &str) -> String {
+    text.nfc().flat_map(char::to_lowercase).collect()
+}
+
+/// `text` without capitals and accents.
+fn plain(text: &str) -> String {
+    let letters = text.nfd().filter(|letter| !is_combining_mark(*letter));
+    letters.flat_map(char::to_lowercase).collect()
 }
 
 impl Ord for Name {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.folded().cmp(other.folded())
+        self.folded.cmp(&other.folded)
     }
 }
 
@@ -139,6 +196,10 @@ pub struct ReadFacts<'a> {
     pub camera: &'a str,
     pub lens: &'a str,
     pub iso: Option<f32>,
+    pub color_mode: Option<ColorMode>,
+    /// In any order and spelling, with repeats.
+    pub keywords: &'a [String],
+    pub copyright: &'a str,
 }
 
 /// The checked values of each section. The default filters nothing out.
@@ -146,6 +207,9 @@ pub struct ReadFacts<'a> {
 pub struct Filter {
     /// No set in it is empty.
     checked: BTreeMap<Section, BTreeSet<Value>>,
+    /// A photo needs every checked keyword, not just one of them. Having no
+    /// keywords is not a keyword, so if that is checked, such photos pass too.
+    pub all_keywords: bool,
 }
 
 impl Filter {
@@ -176,16 +240,15 @@ impl Filter {
         checked
     }
 
-    /// Whether the photo has a checked value in every section with checks. One
-    /// that is not read yet does not pass a check that depends on it.
-    pub fn matches(&self, photo: &Photo, facts: &Facts) -> bool {
-        self.checked.iter().all(|(&section, checked)| {
-            let mut has_one = false;
-            each_value(section, photo, facts, |value| {
-                has_one |= checked.contains(&value);
-            });
-            has_one
-        })
+    /// How many of the checked values a photo needs that has any.
+    fn needed(&self, section: Section) -> usize {
+        match section {
+            Section::Keywords if self.all_keywords => {
+                let is_name = |value: &&&Value| matches!(value, Value::Name(_));
+                self.checked(section).iter().filter(is_name).count()
+            }
+            _ => 1,
+        }
     }
 }
 
@@ -221,78 +284,178 @@ impl Options {
     }
 }
 
-/// Counts the photos of a folder.
-#[derive(Debug, Default)]
-pub struct Tally {
-    counts: BTreeMap<Section, (BTreeMap<Value, usize>, usize)>,
+/// Counts the photos of a folder, and finds those that pass the filter.
+pub struct Tally<'a> {
+    counts: BTreeMap<Section, Count<'a>>,
 }
 
-impl Tally {
-    pub fn add(&mut self, photo: &Photo, facts: &Facts) {
-        for section in Section::ALL {
-            let (counts, unread) = self.counts.entry(section).or_default();
-            let is_known = each_value(section, photo, facts, |value| {
-                *counts.entry(value).or_default() += 1;
-            });
-            *unread += usize::from(!is_known);
+/// The photos of one section.
+#[derive(Default)]
+struct Count<'a> {
+    values: BTreeMap<Value, Known>,
+    names: Names<'a>,
+    unread: usize,
+    /// How many checked values a photo needs. `None` if any photo will do.
+    needed: Option<usize>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Known {
+    photos: usize,
+    is_checked: bool,
+}
+
+/// Names with their photos. Comparing names without regard to spelling is slow,
+/// so each spelling is looked into only once.
+#[derive(Default)]
+struct Names<'a> {
+    known: Vec<(Name, Known)>,
+    /// Which of `known` a spelling belongs to.
+    spellings: HashMap<&'a str, usize>,
+    folded: HashMap<String, usize>,
+}
+
+impl<'a> Names<'a> {
+    fn place_of(&mut self, text: &'a str) -> usize {
+        if let Some(&place) = self.spellings.get(text) {
+            return place;
+        }
+        let place = self.add(Name::new(text));
+        self.spellings.insert(text, place);
+        place
+    }
+
+    fn add(&mut self, name: Name) -> usize {
+        let next = self.known.len();
+        let place = *self.folded.entry(name.folded.clone()).or_insert(next);
+        if place == next {
+            self.known.push((name, Known::default()));
+        }
+        place
+    }
+}
+
+impl<'a> Tally<'a> {
+    pub fn new(filter: &Filter) -> Self {
+        let sections = Section::ALL.into_iter().map(|section| {
+            let mut count = Count::default();
+            let checked = filter.checked(section);
+            count.needed = (!checked.is_empty()).then(|| filter.needed(section));
+            for value in checked {
+                let known = match value {
+                    Value::Name(name) => {
+                        let place = count.names.add(name.clone());
+                        &mut count.names.known[place].1
+                    }
+                    value => count.values.entry(value.clone()).or_default(),
+                };
+                known.is_checked = true;
+            }
+            (section, count)
+        });
+        Self {
+            counts: sections.collect(),
         }
     }
 
-    /// The options of every section: the values that occur, and those that are
-    /// checked in `filter` even if none is left.
-    pub fn options(self, filter: &Filter) -> BTreeMap<Section, Options> {
-        let mut counts = self.counts;
-        for (&section, checked) in &filter.checked {
-            let (counts, _) = counts.entry(section).or_default();
-            for value in checked {
-                if !counts.contains_key(value) {
-                    counts.insert(value.clone(), 0);
-                }
+    /// Whether the photo passes: it has a checked value in every section with
+    /// checks. One that is not read yet does not pass a check that depends on it.
+    pub fn add(&mut self, photo: &'a Photo, facts: &Facts<'a>) -> bool {
+        let mut passes = true;
+        for (&section, count) in &mut self.counts {
+            let mut found = 0;
+            let mut is_missing = false;
+            let mut places = Vec::new();
+            let is_read = each_value(section, photo, facts, |value| {
+                let known = match value {
+                    Found::Name(text) => {
+                        places.push(count.names.place_of(text));
+                        return;
+                    }
+                    Found::Value(value) => {
+                        is_missing = value == Value::Missing;
+                        count.values.entry(value).or_default()
+                    }
+                };
+                known.photos += 1;
+                found += usize::from(known.is_checked);
+            });
+            // Two spellings of one keyword are one keyword.
+            places.sort_unstable();
+            places.dedup();
+            for place in places {
+                let known = &mut count.names.known[place].1;
+                known.photos += 1;
+                found += usize::from(known.is_checked);
             }
+            count.unread += usize::from(!is_read);
+            passes &= count.needed.is_none_or(|needed| {
+                // One without keywords is not asked for all of them.
+                found > 0 && (is_missing || found >= needed)
+            });
         }
-        let options = counts.into_iter().map(|(section, (counts, unread))| {
-            let mut values: Vec<_> = counts.into_iter().collect();
+        passes
+    }
+
+    /// The options of every section: the values that occur, and those that are
+    /// checked even if no photo is left.
+    pub fn options(self) -> BTreeMap<Section, Options> {
+        let options = self.counts.into_iter().map(|(section, count)| {
+            let names = count.names.known.into_iter();
+            let names = names.map(|(name, known)| (Value::Name(name), known.photos));
+            let values = count.values.into_iter();
+            let values = values.map(|(value, known)| (value, known.photos));
+            let mut values: Vec<_> = names.chain(values).collect();
             values.sort_by(|(a, _), (b, _)| menu_order(a, b));
+            let unread = count.unread;
             (section, Options { values, unread })
         });
         options.collect()
     }
 }
 
-/// Calls `visit` with each value that `photo` has in `section`, once. False if
-/// they are not known until the photo is read.
-fn each_value(
+/// What a photo has in a section.
+enum Found<'a> {
+    Value(Value),
+    /// Becomes a [`Name`]. Can come again in another spelling.
+    Name(&'a str),
+}
+
+/// Calls `visit` with each value that `photo` has in `section`. False if they
+/// are not known until the photo is read.
+fn each_value<'a>(
     section: Section,
     photo: &Photo,
-    facts: &Facts,
-    mut visit: impl FnMut(Value),
+    facts: &Facts<'a>,
+    mut visit: impl FnMut(Found<'a>),
 ) -> bool {
+    let mut one = |value: Option<Value>| visit(Found::Value(value.unwrap_or(Value::Missing)));
     match section {
-        Section::Labels => {
-            let label = photo.xmp.label.clone();
-            visit(label.map_or(Value::Missing, Value::Label));
-        }
-        Section::Ratings => visit(match rating(photo) {
-            Rating::Rejected => Value::Rejected,
-            Rating::Stars(0) => Value::Missing,
-            Rating::Stars(stars) => Value::Stars(stars),
+        Section::Labels => one(photo.xmp.label.clone().map(Value::Label)),
+        Section::Ratings => one(match rating(photo) {
+            Rating::Rejected => Some(Value::Rejected),
+            Rating::Stars(0) => None,
+            Rating::Stars(stars) => Some(Value::Stars(stars)),
         }),
         Section::FileType => {
             if photo.kind == FileKind::Raw {
-                visit(Value::AllRaw);
+                one(Some(Value::AllRaw));
             }
             let paths = std::iter::once(&photo.primary).chain(&photo.paired);
             let mut types: Vec<_> = paths.map(|path| type_name(path)).collect();
             types.sort_unstable();
             types.dedup();
-            types.into_iter().map(Value::Type).for_each(visit);
+            types.into_iter().map(Value::Type).map(Some).for_each(one);
         }
-        Section::Edits => visit(match photo.xmp.develop {
+        Section::Edits => one(Some(match photo.xmp.develop {
             Some(_) => Value::Edited,
             None => Value::NotEdited,
-        }),
-        Section::DateModified => visit(Value::Day(photo.modified_day)),
-        Section::DateCreated
+        })),
+        Section::DateModified => one(Some(Value::Day(photo.modified_day))),
+        Section::ColorMode
+        | Section::Keywords
+        | Section::Copyright
+        | Section::DateCreated
         | Section::Orientation
         | Section::AspectRatio
         | Section::Camera
@@ -301,7 +464,18 @@ fn each_value(
             let Some(read) = &facts.read else {
                 return false;
             };
-            visit(read_value(section, photo, read).unwrap_or(Value::Missing));
+            let name = |text: &'a str| match text {
+                "" => Found::Value(Value::Missing),
+                text => Found::Name(text),
+            };
+            match section {
+                Section::Keywords if read.keywords.is_empty() => visit(name("")),
+                Section::Keywords => read.keywords.iter().map(|text| name(text)).for_each(visit),
+                Section::Copyright => visit(name(read.copyright)),
+                Section::Camera => visit(name(read.camera)),
+                Section::Lens => visit(name(read.lens)),
+                _ => one(read_value(section, photo, read)),
+            }
         }
     }
     true
@@ -309,7 +483,6 @@ fn each_value(
 
 /// The value in a section that depends on what the photo says about itself.
 fn read_value(section: Section, photo: &Photo, read: &ReadFacts) -> Option<Value> {
-    let name = |text: &str| (!text.is_empty()).then(|| Value::Name(Name(text.to_owned())));
     match section {
         Section::DateCreated => {
             // The clock of the camera, wherever it was.
@@ -322,8 +495,7 @@ fn read_value(section: Section, photo: &Photo, read: &ReadFacts) -> Option<Value
             _ => Value::Portrait,
         }),
         Section::AspectRatio => aspect_ratio(read.size),
-        Section::Camera => name(read.camera),
-        Section::Lens => name(read.lens),
+        Section::ColorMode => read.color_mode.map(Value::Color),
         Section::Iso => read.iso.map(|iso| Value::Iso(iso.round() as u32)),
         _ => None,
     }
@@ -380,10 +552,7 @@ fn menu_order(a: &Value, b: &Value) -> Ordering {
             let product = |long: u8, short: u8| u16::from(long) * u16::from(short);
             product(*a_long, *b_short).cmp(&product(*b_long, *a_short))
         }
-        (Value::Name(a), Value::Name(b)) => {
-            let key = |name: &Name| natural_key(&name.0.to_lowercase());
-            key(a).cmp(&key(b)).then_with(|| a.cmp(b))
-        }
+        (Value::Name(a), Value::Name(b)) => a.order.cmp(&b.order).then_with(|| a.cmp(b)),
         _ => a.cmp(b),
     }
 }
@@ -415,21 +584,25 @@ mod tests {
         filter
     }
 
+    fn passes(filter: &Filter, photo: &Photo, facts: &Facts) -> bool {
+        Tally::new(filter).add(photo, facts)
+    }
+
     /// The numbers of the photos that match.
     fn matching(photos: &[Photo], filter: &Filter) -> Vec<u32> {
         let read = Facts {
             read: Some(ReadFacts::default()),
         };
-        let matches = photos.iter().filter(|photo| filter.matches(photo, &read));
+        let matches = photos.iter().filter(|photo| passes(filter, photo, &read));
         matches.map(|photo| photo.id.0).collect()
     }
 
     fn options(photos: &[(Photo, Facts)], filter: &Filter, section: Section) -> Options {
-        let mut tally = Tally::default();
+        let mut tally = Tally::new(filter);
         for (photo, facts) in photos {
             tally.add(photo, facts);
         }
-        tally.options(filter)[&section].clone()
+        tally.options()[&section].clone()
     }
 
     fn unread(photos: Vec<Photo>) -> Vec<(Photo, Facts<'static>)> {
@@ -446,7 +619,7 @@ mod tests {
     }
 
     fn name(text: &str) -> Value {
-        Value::Name(Name(text.into()))
+        Value::Name(Name::new(text))
     }
 
     #[test]
@@ -663,9 +836,113 @@ mod tests {
     }
 
     #[test]
+    fn any_or_all_of_the_checked_keywords_are_needed() {
+        let lists = [
+            vec!["Dance".to_owned(), "First".to_owned()],
+            vec!["dance".to_owned(), "DANCE".to_owned()],
+            vec!["first".to_owned(), "Cake".to_owned()],
+            vec![],
+        ];
+        let facts = lists.iter().map(|keywords| ReadFacts {
+            keywords,
+            ..ReadFacts::default()
+        });
+        let photos = read(facts.collect());
+        let listed = options(&photos, &Filter::default(), Section::Keywords);
+        let expected = [
+            (name("Cake"), 1),
+            (name("Dance"), 2),
+            (name("First"), 2),
+            (Value::Missing, 1),
+        ];
+        assert_eq!(listed.values, expected);
+
+        let shown = |values: &[Value], all_keywords| {
+            let checks = values.iter().map(|v| (Section::Keywords, v.clone()));
+            let mut filter = filter(&checks.collect::<Vec<_>>());
+            filter.all_keywords = all_keywords;
+            let matches = photos
+                .iter()
+                .filter(|(photo, facts)| passes(&filter, photo, facts));
+            matches.map(|(photo, _)| photo.id.0).collect::<Vec<_>>()
+        };
+        let both = [name("dance"), name("first")];
+        assert_eq!(shown(&both, false), [0, 1, 2]);
+        assert_eq!(shown(&both, true), [0]);
+        assert_eq!(shown(&both[..1], true), [0, 1]);
+        assert_eq!(shown(&[name("cake"), name("dance")], true), [0; 0]);
+        let or_none = [&both[..], &[Value::Missing]].concat();
+        assert_eq!(shown(&or_none, false), [0, 1, 2, 3]);
+        assert_eq!(shown(&or_none, true), [0, 3]);
+        assert_eq!(shown(&[Value::Missing], true), [3]);
+        assert_eq!(shown(&[], true), [0, 1, 2, 3]);
+        let filter = Filter {
+            all_keywords: true,
+            ..Filter::default()
+        };
+        assert!(!filter.is_on(), "that hides nothing by itself");
+    }
+
+    #[test]
+    fn accents_count_but_not_how_they_are_stored() {
+        let lists = ["Zoo", "\u{c9}t\u{e9}", "e\u{301}te\u{301}", "Ete", "Fall"];
+        let lists = lists.map(|keyword| vec![keyword.to_owned()]);
+        let facts = lists.iter().map(|keywords| ReadFacts {
+            keywords,
+            copyright: &keywords[0],
+            ..ReadFacts::default()
+        });
+        let photos = read(facts.collect());
+        let expected = [
+            (name("Ete"), 1),
+            (name("\u{c9}t\u{e9}"), 2),
+            (name("Fall"), 1),
+            (name("Zoo"), 1),
+        ];
+        for section in [Section::Keywords, Section::Copyright] {
+            let listed = options(&photos, &Filter::default(), section);
+            assert_eq!(listed.values, expected);
+        }
+        let summer = Name::new("Plage, \u{c9}t\u{e9}");
+        assert!(summer.contains("ETE") && summer.contains("\u{e9}t") && summer.contains(""));
+        assert!(!summer.contains("eta"));
+    }
+
+    #[test]
+    fn color_modes_are_listed_the_usual_ones_first() {
+        use ColorMode::{Cmyk, Grayscale, Lab, Other, Rgb};
+        let modes = [
+            Some(Other),
+            Some(Lab),
+            Some(Cmyk),
+            None,
+            Some(Rgb),
+            Some(Grayscale),
+            Some(Rgb),
+        ];
+        let facts = modes.map(|color_mode| ReadFacts {
+            color_mode,
+            ..ReadFacts::default()
+        });
+        let listed = options(&read(facts.into()), &Filter::default(), Section::ColorMode);
+        let expected = [
+            (Value::Color(Rgb), 2),
+            (Value::Color(Grayscale), 1),
+            (Value::Color(Cmyk), 1),
+            (Value::Color(Lab), 1),
+            (Value::Color(Other), 1),
+            (Value::Missing, 1),
+        ];
+        assert_eq!(listed.values, expected);
+    }
+
+    #[test]
     fn a_photo_that_is_not_read_matches_nothing_that_needs_it() {
         let photos = unread(rated(&[Some(Rating::Stars(3)), None]));
         let needs_reading = [
+            Section::ColorMode,
+            Section::Keywords,
+            Section::Copyright,
             Section::DateCreated,
             Section::Orientation,
             Section::AspectRatio,
@@ -680,11 +957,11 @@ mod tests {
             assert_eq!(options.values.is_empty(), is_needed, "{section:?}");
             if is_needed {
                 let filter = filter(&[(section, Value::Missing)]);
-                assert!(!filter.matches(&photos[0].0, &photos[0].1));
+                assert!(!passes(&filter, &photos[0].0, &photos[0].1));
             }
         }
         let three = filter(&[(Section::Ratings, Value::Stars(3))]);
-        assert!(three.matches(&photos[0].0, &photos[0].1));
+        assert!(passes(&three, &photos[0].0, &photos[0].1));
     }
 
     #[test]

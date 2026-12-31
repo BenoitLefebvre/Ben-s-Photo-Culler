@@ -2,8 +2,7 @@
 
 use std::path::Path;
 
-use culler_core::{Facts, Filter, Photo, PhotoId, ReadFacts, Section, Tally};
-use culler_image::Metadata;
+use culler_core::{ColorMode, Facts, Filter, Photo, PhotoId, ReadFacts, Section, Tally};
 
 use super::{CullerApp, Summary};
 use crate::library::Library;
@@ -25,19 +24,20 @@ impl CullerApp {
 
     /// Counts the photos, and finds those that pass all conditions.
     pub(super) fn sift(&self) -> (Summary, Vec<PhotoId>) {
-        let mut tally = Tally::default();
+        let mut tally = Tally::new(&self.filter);
         let mut summary = Summary::default();
         let mut passing = Vec::new();
         for photo in self.library.photos() {
-            let metadata = self.library.metadata(photo.id);
-            let facts = facts(&self.library, photo, metadata.as_deref());
-            tally.add(photo, &facts);
+            let facts = facts(&self.library, photo);
+            let is_match = tally.add(photo, &facts);
             summary.count_rated(photo);
-            if self.passes(photo, &facts) {
+            // For another condition besides the filter, such as a search by
+            // name, this is the place.
+            if is_match {
                 passing.push(photo.id);
             }
         }
-        summary.options = tally.options(&self.filter);
+        summary.options = tally.options();
         (summary, passing)
     }
 
@@ -55,12 +55,6 @@ impl CullerApp {
         unread.max().unwrap_or(0)
     }
 
-    /// Every condition on what the grid shows. For another one besides the
-    /// filter, such as a search by name, this is the place.
-    fn passes(&self, photo: &Photo, facts: &Facts) -> bool {
-        self.filter.matches(photo, facts)
-    }
-
     pub(crate) fn is_section_open(&self, section: Section) -> bool {
         let open = &self.settings.open_filter_sections;
         open.contains(section.title())
@@ -74,15 +68,40 @@ impl CullerApp {
     }
 }
 
-fn facts<'a>(library: &Library, photo: &Photo, metadata: Option<&'a Metadata>) -> Facts<'a> {
-    let read = library.is_read(photo.id).then(|| {
-        let read = metadata.map(|metadata| ReadFacts {
+fn facts<'a>(library: &'a Library, photo: &'a Photo) -> Facts<'a> {
+    if !library.is_read(photo.id) {
+        return Facts::default();
+    }
+    let mut read = library
+        .known(photo.id)
+        .map_or_else(ReadFacts::default, |metadata| ReadFacts {
             size: library.shown_size(photo.id),
             camera: &metadata.camera,
             lens: &metadata.lens,
             iso: metadata.iso,
+            color_mode: metadata.color_mode.map(color_mode),
+            keywords: &metadata.keywords,
+            copyright: metadata.copyright.as_deref().unwrap_or_default(),
         });
-        read.unwrap_or_default()
-    });
-    Facts { read }
+    // From the sidecar, or if it has none, from the XMP in the file. EXIF and
+    // IPTC come after these.
+    if !photo.xmp.keywords.is_empty() {
+        read.keywords = &photo.xmp.keywords;
+    }
+    if let Some(copyright) = &photo.xmp.copyright {
+        read.copyright = copyright;
+    }
+    Facts { read: Some(read) }
+}
+
+fn color_mode(mode: culler_image::ColorMode) -> ColorMode {
+    use culler_image::ColorMode as Stored;
+    match mode {
+        Stored::Rgb => ColorMode::Rgb,
+        Stored::Grayscale => ColorMode::Grayscale,
+        Stored::Cmyk => ColorMode::Cmyk,
+        Stored::Lab => ColorMode::Lab,
+        Stored::Indexed => ColorMode::Indexed,
+        Stored::Other => ColorMode::Other,
+    }
 }

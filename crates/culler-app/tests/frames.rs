@@ -11,9 +11,10 @@ use culler_app::app::CullerApp;
 use culler_app::icons;
 use culler_app::quit::Quit;
 use culler_app::tree::{Root, Tab};
-use culler_core::{Section, SortKey, Value};
+use culler_core::{Name, Section, SortKey, Value};
 use eframe::egui::{
-    Event, HoveredFile, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, pos2, vec2,
+    Event, HoveredFile, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase,
+    accesskit::Role, pos2, vec2,
 };
 use egui_kittest::kittest::Queryable;
 use support::*;
@@ -293,6 +294,83 @@ fn filter_menu() {
     loading.filter_by(&[(Section::Camera, Value::Missing)]);
     loading.click("Filter");
     save(&mut loading, "58-not-read-yet-1x");
+}
+
+/// 60 photos with 400 keywords and a few copyright notices.
+fn described() -> Fixture {
+    let fixture = Fixture::new();
+    let copyrights = [
+        "",
+        "© 2026 Someone",
+        "© 2026 A Studio with a Long Name\nAll rights reserved, no use without permission",
+    ];
+    let common = ["Ceremony", "Été", "First dance", "Reception"];
+    for number in 0..60_usize {
+        let color = [90, 120, number as u8 * 4];
+        fixture.photo(&format!("photo_{number:02}.jpg"), color);
+        let mut keywords: Vec<_> = (number..400)
+            .step_by(60)
+            .map(|guest| format!("Guest {guest}"))
+            .collect();
+        let usual = common.iter().enumerate();
+        let usual = usual.filter(|(place, _)| number % (place + 2) == 0);
+        keywords.extend(usual.map(|(_, keyword)| (*keyword).to_owned()));
+        if number % 9 == 0 {
+            keywords.push("A keyword that is much longer than the menu is wide".to_owned());
+        }
+        let keywords: Vec<_> = keywords.iter().map(String::as_str).collect();
+        let text = about(&keywords, copyrights[number % 3]);
+        fixture.write(&format!("photo_{number:02}.xmp"), text);
+    }
+    fixture
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn keyword_menu() {
+    let fixture = described();
+    let open = ["Keywords", "Copyright", "Color mode"].map(str::to_owned);
+    let keyword = |text: &str| (Section::Keywords, Value::Name(Name::new(text)));
+    for (size, scale, name) in [
+        ((900.0, 600.0), 1.0, "900-1x"),
+        ((900.0, 600.0), 2.0, "900-2x"),
+        ((1440.0, 900.0), 2.0, "1440-2x"),
+    ] {
+        let mut window = window(&fixture, size, scale);
+        window.until("everything", all_loaded);
+        window.app().settings.open_filter_sections = open.clone().into();
+        window.click("Filter");
+        save(&mut window, &format!("60-keywords-{name}"));
+        window.harness.hover_at(pos2(200.0, 300.0));
+        window.harness.event(Event::MouseWheel {
+            source: MouseWheelSource::Unknown,
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, -2000.0),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        });
+        save(&mut window, &format!("61-scrolled-{name}"));
+        window.harness.event(Event::MouseWheel {
+            source: MouseWheelSource::Unknown,
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, -20_000.0),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        });
+        save(&mut window, &format!("62-end-{name}"));
+        window.press(Key::Escape);
+
+        window.filter_by(&[keyword("été"), keyword("Ceremony")]);
+        window.app().filter.all_keywords = true;
+        window.click("Filter");
+        window.harness.get_by_role(Role::TextInput).focus();
+        window.harness.run();
+        window.harness.event(Event::Text("guest 11".into()));
+        save(&mut window, &format!("63-found-{name}"));
+        window.harness.event(Event::Text("x".into()));
+        window.app().filter = Default::default();
+        save(&mut window, &format!("64-not-found-{name}"));
+    }
 }
 
 /// Lost ratings of this run and the last one, and a message about undo.
