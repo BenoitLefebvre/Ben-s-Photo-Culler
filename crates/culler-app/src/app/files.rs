@@ -12,8 +12,10 @@ use culler_core::files::{FilePlan, OnClash, Work};
 use culler_core::{Correction, Photo, PhotoId, Sidecar};
 use culler_xmp::Rating;
 
+use super::new_folder::moved;
 use super::{CullerApp, Mode, Said};
 use crate::files::{How, Order, Prepared};
+use crate::library::FolderChange;
 use crate::tree::{Chosen, Wake, name};
 use crate::ui::status::{count, plural};
 
@@ -61,6 +63,30 @@ impl FileWindow {
     fn ask(&mut self, dialog: FileDialog) {
         self.dialog = Some(dialog);
         self.number += 1;
+    }
+
+    /// Goes on with where a folder is now, before a plan is made for it.
+    pub fn follow_folder(&mut self, change: &FolderChange) {
+        match change {
+            FolderChange::Made(_) => {}
+            FolderChange::Named { from, to } => {
+                let now = |path: &Option<PathBuf>| moved(path.as_ref()?, from, to);
+                if let Some(now) = now(&self.last) {
+                    self.last = Some(now);
+                }
+                if let Some(dialog) = &mut self.dialog
+                    && let Some(now) = now(&dialog.to)
+                {
+                    dialog.to = Some(now);
+                    dialog.stage = Stage::Saving;
+                }
+            }
+            FolderChange::Removed(folder) => {
+                if self.last.as_ref().is_some_and(|it| it.starts_with(folder)) {
+                    self.last = folder.parent().map(Path::to_owned);
+                }
+            }
+        }
     }
 
     /// Whether there is a window that takes the keys.
@@ -278,6 +304,7 @@ impl CullerApp {
         dialog.to = Some(to);
         dialog.is_ordered = true;
         self.files.ask(dialog);
+        self.leave_folder_name();
         // For the case that nothing else draws.
         (self.files.wake)();
     }
@@ -390,6 +417,10 @@ impl CullerApp {
                 None => {}
             }
         }
+        // The keys are for the question now, not for a name.
+        if dialog.is_shown() {
+            self.leave_folder_name();
+        }
         // The photos are counted only now and then, and a new plan would take what
         // has changed since for what was asked about.
         let is_new_plan =
@@ -461,6 +492,7 @@ impl CullerApp {
         if let Stage::Saving = dialog.stage
             && self.library.pending_saves() == 0
             && !self.is_stale
+            && !self.is_folder_changing()
         {
             let ids = dialog.ids();
             dialog.stage = match self.library.prepare_files(&ids, order, dialog.on_clash) {
@@ -527,7 +559,7 @@ impl CullerApp {
         // Without the decoder, some would never be read.
         let is_known = dialog.about.unread == 0 || self.library.decoder_fault().is_some();
         let is_any = |it: &Prepared| !it.plan.units.is_empty();
-        is_known && dialog.prepared().is_some_and(is_any)
+        is_known && dialog.prepared().is_some_and(is_any) && !self.is_folder_changing()
     }
 
     /// Carries out the plan. Returns whether that was possible.

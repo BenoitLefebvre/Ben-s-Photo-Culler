@@ -4,6 +4,7 @@ use std::path::Path;
 
 use culler_core::files::Work;
 
+use super::new_folder::is_for_folder;
 use super::{CullerApp, Said};
 use crate::command::Command;
 use crate::files::{HAS_NO_TRASH, NO_TRASH, Outcome, STOPPED};
@@ -51,13 +52,20 @@ impl CullerApp {
                 self.say(Said::Text("It could not be repaired yet.".into()));
             }
         }
-        if self.library.is_working_on_files() {
+        if let Some(progress) = self.library.file_progress() {
             self.file_work.ended = None;
-            self.file_work.not_done.clear();
+            // The photos that stayed are still among the errors.
+            if !is_for_folder(progress.work) {
+                self.file_work.not_done.clear();
+            }
         }
         let Some(outcome) = self.library.take_outcome() else {
             return;
         };
+        if is_for_folder(outcome.work) {
+            self.file_work.ended = None;
+            return;
+        }
         let from_lightroom = std::mem::take(&mut self.file_work.from_lightroom);
         self.file_work.ended = ended(&outcome);
         let failed = outcome.failed.iter();

@@ -8,7 +8,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use culler_app::app::{Config, CullerApp, Mode};
-use culler_app::files::How;
+use culler_app::command::Command;
+use culler_app::files::{How, Order};
 use culler_core::{Correction, PhotoId, Section, Value};
 use culler_xmp::Label;
 use eframe::egui::accesskit::Role;
@@ -1506,6 +1507,226 @@ fn the_sheet_with_the_keys_for_the_trash_fits_a_small_window() {
     let title = window.harness.get_by_label("Keyboard shortcuts").rect();
     // With the same margin at both ends, or else it has to be scrolled.
     assert!(line.bottom() + title.top() < 600.0, "{title:?} {line:?}");
+}
+
+/// In the grid, below everything.
+const EMPTY: Pos2 = Pos2::new(600.0, 555.0);
+const FIELD: &str = "Name of the new folder";
+
+/// Makes a folder from the menu of the grid, and types its name.
+#[track_caller]
+fn new_folder(window: &mut Window, name: &str) {
+    click_at(window, EMPTY, PointerButton::Secondary);
+    window.click("New folder");
+    window.until_text(FIELD);
+    window.harness.run_steps(2);
+    window.harness.event(Event::Text(name.into()));
+    window.harness.run_steps(2);
+}
+
+#[track_caller]
+fn until_folder(window: &mut Window, folder: &Path) {
+    window.until("the folder", |app| {
+        folder.is_dir() && !app.is_naming_folder() && !app.library.is_working_on_files()
+    });
+    window.harness.run_steps(6);
+}
+
+#[track_caller]
+fn step_back(window: &mut Window, modifiers: Modifiers) {
+    window.press_with(modifiers, Key::Z);
+    until_done(window);
+}
+
+#[test]
+fn undo_brings_photos_back_from_a_new_folder_and_then_removes_it() {
+    let desk = four();
+    let before = desk.names();
+    let mut window = desk.window(4);
+    new_folder(&mut window, "Keep");
+    window.press(Key::Enter);
+    let keep = desk.fixture.path("Keep");
+    until_folder(&mut window, &keep);
+    select(&mut window, &["a", "b"]);
+    choose(&mut window, "a", "Move to…");
+    desk.answer(&mut window, Some(&keep));
+    until_button(&mut window, "Move 2 photos");
+    click_button(&mut window, "Move 2 photos");
+    until_done(&mut window);
+    let moved = ["a.cr3", "a.jpg", "a.xmp", "b.jpg"];
+    assert_eq!(names(&keep), moved);
+    assert_eq!(desk.names(), ["Keep", "c.jpg", "d.jpg"]);
+
+    step_back(&mut window, CMD);
+    assert_eq!(names(&keep), [""; 0]);
+    assert_eq!(desk.names().len(), before.len() + 1);
+    step_back(&mut window, CMD);
+    assert_eq!(desk.names(), before);
+
+    let again = CMD | Modifiers::SHIFT;
+    step_back(&mut window, again);
+    assert_eq!(names(&keep), [""; 0]);
+    step_back(&mut window, again);
+    assert_eq!(names(&keep), moved);
+    assert_eq!(window.app().library.errors(), [""; 0]);
+}
+
+#[test]
+fn a_move_into_a_folder_that_was_taken_back_moves_nothing() {
+    let desk = four();
+    let before = desk.names();
+    let mut window = desk.window(4);
+    new_folder(&mut window, "Keep");
+    window.press(Key::Enter);
+    let keep = desk.fixture.path("Keep");
+    until_folder(&mut window, &keep);
+    let ids = [window.id("b")];
+    window.app().transfer(ids.into(), keep.clone(), How::Move);
+    until_done(&mut window);
+    assert_eq!(names(&keep), ["b.jpg"]);
+    step_back(&mut window, CMD);
+    step_back(&mut window, CMD);
+    assert_eq!(desk.names(), before);
+
+    let ids = [window.id("b")];
+    window.app().transfer(ids.into(), keep.clone(), How::Move);
+    window.until_text("The folder “Keep” is missing");
+    click_button(&mut window, "Close");
+    assert_eq!(desk.names(), before);
+    // The panel cannot begin there either.
+    choose(&mut window, "b", "Move to…");
+    assert_eq!(
+        desk.asked.lock().unwrap()[0].0,
+        desk.fixture.folder.path().to_owned()
+    );
+}
+
+#[test]
+fn photos_moved_while_a_new_folder_gets_its_name_go_to_it() {
+    let desk = four();
+    let mut window = desk.window(4);
+    new_folder(&mut window, "Keep");
+    // The name is not given yet.
+    let ids = [window.id("b")];
+    let unnamed = desk.fixture.path("New folder");
+    window.app().transfer(ids.into(), unnamed, How::Move);
+    until_done(&mut window);
+    assert_eq!(desk.names().len(), 6);
+    assert_eq!(names(&desk.fixture.path("Keep")), ["b.jpg"]);
+    // The next choice begins there, under its name.
+    choose(&mut window, "c", "Move to…");
+    assert_eq!(desk.asked.lock().unwrap()[0].0, desk.fixture.path("Keep"));
+    desk.answer(&mut window, None);
+    step_back(&mut window, CMD);
+    step_back(&mut window, CMD);
+    assert!(!desk.fixture.path("Keep").exists());
+    assert!(desk.fixture.path("b.jpg").exists());
+}
+
+#[test]
+fn a_folder_cannot_be_made_while_photos_move_and_says_so() {
+    let desk = four();
+    let mut window = desk.window(4);
+    let mover = window.app().library.freeze(&[desk.fixture.path("b.jpg")]);
+    let ids = [window.id("b")];
+    window
+        .app()
+        .transfer(ids.into(), desk.out.clone(), How::Move);
+    window.until("the start", |app| app.library.is_working_on_files());
+    click_at(&mut window, EMPTY, PointerButton::Secondary);
+    window.click("New folder");
+    window.until_text("Files are still being moved.");
+    assert!(!window.app().is_naming_folder());
+    drop(mover);
+    until_done(&mut window);
+    assert_eq!(names(&desk.out), ["b.jpg"]);
+    assert_eq!(desk.names(), ["a.cr3", "a.jpg", "a.xmp", "c.jpg", "d.jpg"]);
+}
+
+#[test]
+fn a_question_for_the_trash_ends_the_name_of_a_new_folder_first() {
+    let desk = four();
+    let mut window = desk.window(4);
+    select(&mut window, &["b"]);
+    new_folder(&mut window, "Keep");
+    // There, the keys are for the text.
+    trash(&mut window);
+    assert!(!window.app().is_file_dialog_open());
+    window.harness.event(Event::Text("Keep".into()));
+    window.harness.run_steps(2);
+    window.click(MENU);
+    window.click("Move to Trash… Cmd+Backspace");
+    until_button(&mut window, "Move to Trash");
+    assert!(desk.fixture.path("Keep").is_dir());
+    assert!(!window.app().is_naming_folder());
+    click_button(&mut window, "Move to Trash");
+    until_done(&mut window);
+    assert_eq!(names(&desk.trash), ["b.jpg"]);
+}
+
+#[test]
+fn an_open_question_ends_the_name_of_a_new_folder() {
+    let desk = four();
+    let mut window = desk.window(4);
+    select(&mut window, &["b"]);
+    new_folder(&mut window, "Keep");
+    window.app().run(Command::Trash);
+    until_button(&mut window, "Move to Trash");
+    assert!(desk.fixture.path("Keep").is_dir());
+    // The keys are for the question now.
+    window.press(Key::Escape);
+    assert!(!window.app().is_file_dialog_open());
+    assert!(desk.fixture.path("b.jpg").exists());
+}
+
+#[test]
+fn a_new_folder_leaves_the_names_of_photos_that_stayed() {
+    let desk = four();
+    desk.refuse("b.jpg", "“b.jpg” is in use.");
+    let mut window = desk.window(4);
+    select(&mut window, &["b"]);
+    trash(&mut window);
+    until_button(&mut window, "Move to Trash");
+    click_button(&mut window, "Move to Trash");
+    until_done(&mut window);
+    assert!(has_button(&window, "Copy names"));
+    let app = window.app();
+    let folder = app.settings.last_folder.clone().unwrap();
+    app.library
+        .prepare_folder(Order::NewFolder { parent: folder })
+        .unwrap();
+    let start = Instant::now();
+    let prepared = loop {
+        assert!(start.elapsed() < LIMIT);
+        window.harness.step();
+        if let Some(prepared) = window.app().library.take_prepared_folder() {
+            break prepared;
+        }
+    };
+    window.app().library.run_files(prepared.plan);
+    until_folder(&mut window, &desk.fixture.path("New folder"));
+    window.harness.get_by_label("Copy names").click();
+    let copied = (0..4).find_map(|_| {
+        window.harness.step();
+        copied(&window)
+    });
+    assert_eq!(copied.as_deref(), Some("b.jpg"));
+}
+
+#[test]
+fn a_folder_without_photos_still_offers_a_new_folder() {
+    let desk = Desk::new(Fixture::new());
+    let mut window = desk.window(0);
+    assert!(is_disabled(&window, MENU));
+    click_at(&mut window, EMPTY, PointerButton::Secondary);
+    assert!(has(&window, "New folder"));
+    assert!(!has(&window, "Move to…"));
+    window.press(Key::Escape);
+    new_folder(&mut window, "Keep");
+    window.press(Key::Enter);
+    until_folder(&mut window, &desk.fixture.path("Keep"));
+    // Only a photo has something to choose there.
+    assert!(is_disabled(&window, MENU));
 }
 
 /// A made-up landscape.

@@ -5,6 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, bounded};
+use culler_core::files::Work;
 use eframe::egui::{self, Event, Id, Key, Popup, Rect};
 
 use super::shortcuts::is_typing;
@@ -160,6 +161,10 @@ impl Naming {
     }
 }
 
+pub(super) fn is_for_folder(work: Work) -> bool {
+    matches!(work, Work::NewFolder | Work::RemoveFolder)
+}
+
 /// What is wrong with a name, as far as the name alone tells.
 fn problem_of(name: &str) -> Option<&'static str> {
     if name.is_empty() {
@@ -176,7 +181,7 @@ fn problem_of(name: &str) -> Option<&'static str> {
 }
 
 /// Where `path` is once `from` is called `to`, if that changes it.
-fn moved(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+pub(super) fn moved(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
     let below = path.strip_prefix(from).ok()?;
     // An empty rest would add a slash.
     Some(match below.as_os_str().is_empty() {
@@ -460,6 +465,23 @@ impl CullerApp {
         }
     }
 
+    /// Ends the typing with the name typed so far, for something that the user has
+    /// turned to since.
+    pub(super) fn leave_folder_name(&mut self) {
+        if let Some(naming) = &mut self.new_folder.naming {
+            naming.is_leaving_due |= !naming.is_leaving;
+        }
+    }
+
+    /// Whether a folder is being made, named or removed, other than that the user
+    /// still types. No plan for photos can be made or carried out meanwhile.
+    pub(super) fn is_folder_changing(&self) -> bool {
+        let is_going_on = |naming: &Naming| naming.step != Step::Naming || naming.is_leaving_due;
+        let progress = self.library.file_progress();
+        self.new_folder.naming.as_ref().is_some_and(is_going_on)
+            || progress.is_some_and(|progress| is_for_folder(progress.work))
+    }
+
     /// To be called after another folder was opened.
     pub(super) fn repeat_refusal(&mut self) {
         if let Some(text) = self.new_folder.refusal.clone() {
@@ -490,6 +512,7 @@ impl CullerApp {
     fn follow_folder_change(&mut self, change: &FolderChange) {
         self.library.follow_folder(change);
         self.tree.follow_folder(change);
+        self.files.follow_folder(change);
         let open = self.settings.last_folder.clone();
         match change {
             FolderChange::Made(_) => {}
