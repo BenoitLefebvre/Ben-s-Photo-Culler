@@ -1,6 +1,7 @@
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use culler_core::Sidecar;
 use culler_xmp::{Change, Rating, XmpData, parse};
 use tempfile::TempDir;
 
@@ -30,7 +31,13 @@ struct ByHand {
 impl ByHand {
     /// Lists `count` photos and loads their sidecars. None has one.
     fn new(count: usize) -> Self {
+        Self::with(count, |_| {})
+    }
+
+    /// The same, but `prepare` writes something into the folder before.
+    fn with(count: usize, prepare: impl Fn(&Path)) -> Self {
         let folder = tempfile::tempdir().unwrap();
+        prepare(folder.path());
         for n in 0..count {
             fs::write(folder.path().join(format!("{n:04}.jpg")), "").unwrap();
         }
@@ -99,7 +106,7 @@ impl ByHand {
 }
 
 #[test]
-fn a_photo_is_not_read_before_its_sidecar() {
+fn a_photo_can_be_read_before_its_sidecar() {
     let folder = tempfile::tempdir().unwrap();
     fs::write(folder.path().join("a.jpg"), "").unwrap();
     let config = LibraryConfig::new("/does/not/exist".into());
@@ -123,21 +130,24 @@ fn a_photo_is_not_read_before_its_sidecar() {
     let result = Ok((Arc::default(), None));
     let job = job.unwrap();
     library.apply(Finished::Metadata { job, result });
-    assert!(library.known(id).is_some());
-    assert!(!library.is_read(id), "its sidecar may have keywords");
-    library.apply(sidecar.unwrap());
     assert!(library.is_read(id));
-    assert!(!library.is_sidecar_unreadable(id));
+    assert_eq!(
+        library.sidecar(id),
+        Sidecar::Awaited,
+        "it may have keywords"
+    );
+    library.apply(sidecar.unwrap());
+    assert_eq!(library.sidecar(id), Sidecar::Known);
 }
 
 #[test]
-fn a_photo_that_changes_to_another_sidecar_is_still_to_be_read() {
+fn another_sidecar_is_still_to_be_read() {
     let mut by_hand = ByHand::new(1);
     let id = by_hand.ids()[0];
     for result in by_hand.metadata(&Ok((Arc::default(), None))) {
         by_hand.library.apply(result);
     }
-    assert!(by_hand.library.is_read(id));
+    assert_eq!(by_hand.library.sidecar(id), Sidecar::Known);
     // It turns out to belong to a RAW file.
     let of_other = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF
         xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description
@@ -150,15 +160,41 @@ fn a_photo_that_changes_to_another_sidecar_is_still_to_be_read() {
     let mut was_unread = false;
     let own = by_hand.folder.path().join("0000.jpg.xmp");
     loop {
-        assert!(!by_hand.library.is_sidecar_unreadable(id));
+        let sidecar = by_hand.library.sidecar(id);
+        assert_ne!(sidecar, Sidecar::Unreadable);
+        assert!(by_hand.library.is_read(id), "the camera is still known");
         let has_moved = by_hand.library.photos[0].sidecar.path == own;
-        if has_moved && by_hand.library.is_read(id) {
+        if has_moved && sidecar == Sidecar::Known {
             break;
         }
         was_unread |= has_moved;
         by_hand.step();
     }
     assert!(was_unread);
+}
+
+#[test]
+fn a_retry_does_not_make_a_sidecar_unknown_again() {
+    let sidecar = |folder: &Path| folder.join("0000.xmp");
+    let mut by_hand = ByHand::with(1, |folder| {
+        fs::write(sidecar(folder), "<x:xmpmeta").unwrap();
+    });
+    let ids = by_hand.ids();
+    let primary = by_hand.library.photos[0].primary.clone();
+    let unreadable = |library: &Library| library.sidecar(ids[0]) == Sidecar::Unreadable;
+    assert!(unreadable(&by_hand.library));
+    by_hand.library.mark(&ids, rate(3));
+    assert!(unreadable(&by_hand.library), "while it is asked again");
+    while by_hand.library.ratings.get(&primary).unwrap().is_held() {
+        assert!(unreadable(&by_hand.library));
+        by_hand.step();
+    }
+    assert!(unreadable(&by_hand.library));
+    let empty = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"/>"#;
+    fs::write(sidecar(by_hand.folder.path()), empty).unwrap();
+    by_hand.library.ratings.reload(&primary);
+    by_hand.library.ratings.load_more();
+    by_hand.until(|library| library.sidecar(ids[0]) == Sidecar::Known);
 }
 
 #[test]

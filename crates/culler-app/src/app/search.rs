@@ -79,7 +79,7 @@ impl CullerApp {
         self.search.follow(self.library.photos());
         // The field must not push the focused cell out of sight.
         let focused = self.focused_cell();
-        if focused.is_some_and(|cell| self.grid.shows_whole(&cell)) {
+        if focused.is_some_and(|cell| self.grid.shows_part(&cell)) {
             self.grid.reveal_focus();
         }
     }

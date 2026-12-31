@@ -47,6 +47,9 @@ pub struct Settings {
     /// The titles of the sections that are columns of the filter bar, from the
     /// left. Those of a later version are kept, but not shown.
     pub filter_columns: Vec<String>,
+    /// Missing in the files of versions that had no column for the edits, which
+    /// get it once. After that the user can remove it.
+    pub knows_edits_column: bool,
     /// How far a click on a photo zooms in.
     pub default_zoom: DefaultZoom,
     /// Keep the zoom and the position when going to another photo.
@@ -75,6 +78,7 @@ impl Default for Settings {
             shows_filter: false,
             filter_height: 240.0,
             filter_columns: [
+                Section::Edits,
                 Section::FileType,
                 Section::Camera,
                 Section::Lens,
@@ -82,6 +86,7 @@ impl Default for Settings {
             ]
             .map(|section| section.title().to_owned())
             .into(),
+            knows_edits_column: true,
             default_zoom: DefaultZoom::default(),
             keeps_zoom: false,
             opens_full_screen: false,
@@ -134,6 +139,7 @@ impl Settings {
 
     fn from_fields(fields: Map<String, Value>) -> Self {
         let mut settings = Self::default();
+        let is_older = !fields.contains_key("knows_edits_column");
         let mut good = Map::new();
         for (name, value) in fields {
             good.insert(name.clone(), value);
@@ -143,6 +149,10 @@ impl Settings {
                     good.remove(&name);
                 }
             }
+        }
+        let edits = Section::Edits.title();
+        if is_older && settings.filter_columns.iter().all(|title| title != edits) {
+            settings.filter_columns.insert(0, edits.to_owned());
         }
         settings
     }
@@ -279,7 +289,8 @@ mod tests {
             pins_filter: true,
             shows_filter: true,
             filter_height: 300.0,
-            filter_columns: vec!["Lens".into(), "Something new".into()],
+            filter_columns: vec!["Shutter speed".into(), "Something new".into()],
+            knows_edits_column: true,
             default_zoom: DefaultZoom::Fill,
             keeps_zoom: true,
             opens_full_screen: true,
@@ -353,7 +364,7 @@ mod tests {
         assert!(!settings.shows_filter);
         assert_eq!(
             settings.filter_columns,
-            ["File type", "Camera", "Lens", "ISO"]
+            ["Edits", "File type", "Camera", "Lens", "ISO"]
         );
         assert_eq!(settings.default_zoom, DefaultZoom::Actual);
         assert!(!settings.keeps_zoom && !settings.opens_full_screen);
@@ -379,10 +390,23 @@ mod tests {
         std::fs::write(&path, r#"{"filter_height": 5, "filter_columns": []}"#).unwrap();
         let settings = Settings::read(&path);
         assert_eq!(settings.filter_height, *FILTER_HEIGHTS.start());
-        assert!(
-            settings.filter_columns.is_empty(),
-            "the user took them all out"
-        );
+        assert_eq!(settings.filter_columns, ["Edits"]);
+    }
+
+    #[test]
+    fn the_column_of_the_edits_comes_once_to_settings_from_before() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        std::fs::write(&path, r#"{"filter_columns": ["Lens", "Mood"]}"#).unwrap();
+        let mut settings = Settings::read(&path);
+        assert_eq!(settings.filter_columns, ["Edits", "Lens", "Mood"]);
+        settings.write(&path).unwrap();
+        assert_eq!(Settings::read(&path), settings);
+        for columns in [vec!["Lens".to_owned()], Vec::new()] {
+            settings.filter_columns = columns;
+            settings.write(&path).unwrap();
+            assert_eq!(Settings::read(&path), settings, "the user removed it");
+        }
     }
 
     #[test]
