@@ -240,7 +240,7 @@ Requested by the user: open photos in other apps, drag them out, create folders,
 2. **Stage 1:** embedded preview, oriented and cropped, with edits approximated on it. For photos without edits this is the final result, unless there is no usable preview, in which case the RAW is decoded.
 3. **Stage 2:** for edited RAWs, LibRaw decodes to linear sensor color at the resolution needed, then a develop pass on the graphics chip through `wgpu` applies the edits. The result replaces stage 1.
 
-Work order: the photo being viewed, then visible cells, then the next and previous photos, then the rest of the folder. Work that is no longer wanted is cancelled or dropped. The number of simultaneous RAW decodes is limited by available memory, since GFX files are very large.
+Work order: the photo being viewed, with its full-size image for zooming before its development from RAW, then visible cells, then the next and previous photos, then the rest of the folder. Work that is no longer wanted is cancelled or dropped. The number of simultaneous RAW decodes is limited by available memory, since GFX files are very large.
 
 At 100% zoom, an embedded preview smaller than the photo is replaced by a full decode, with a visible loading mark.
 
@@ -263,7 +263,7 @@ Images are color managed: embedded profiles (sRGB, Adobe RGB, Display P3 and oth
 ### Cache
 **Nothing is cached on disk** (decided by the user). Rendered images live in memory only and are gone when the app exits, even after a crash.
 
-Thumbnails and larger previews are kept compressed in memory, beside the smaller set of decoded images on screen. Limits: 1 GB compressed and 1.5 GB decoded, least recently used removed first; a removed image is made again when needed. The key covers file path, size, modification time, the develop fields of the sidecar, renderer version and output size. A rating change must not invalidate an image. Returning to a folder within one run is fast; after a restart, its thumbnails are made again, visible ones first.
+Thumbnails and larger previews are kept compressed in memory, beside the smaller set of decoded images on screen. Limits: 1 GB compressed and 1.5 GB decoded, least recently used removed first; a removed image is made again when needed. While a larger RAW picture is being developed, which needs much memory itself, the decoded images are kept to 0.6 GB, but the photo being viewed and those on screen always stay. The key covers file path, size, modification time, the develop fields of the sidecar, renderer version and output size. A rating change must not invalidate an image. Returning to a folder within one run is fast; after a restart, its thumbnails are made again, visible ones first.
 
 The only files the app writes are sidecars, its settings, and a short note if ratings could not be saved at exit.
 
