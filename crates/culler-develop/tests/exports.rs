@@ -92,6 +92,10 @@ fn mean(scores: &[Score], value: impl Fn(&Score) -> f64) -> f64 {
     scores.iter().map(value).sum::<f64>() / scores.len() as f64
 }
 
+/// How many photos of each camera the comparison needs at least, and how many
+/// of them with a lens that has a value. Lower these only on purpose.
+const FEWEST: usize = 8;
+
 #[test]
 #[ignore = "needs CULLER_EXPORTS"]
 fn developed_photos_are_close_to_lightroom() {
@@ -99,6 +103,7 @@ fn developed_photos_are_close_to_lightroom() {
     let pool = pool();
     let mut problems = Vec::new();
     let mut scores = [Vec::new(), Vec::new()];
+    let mut known_lenses = [0, 0];
     let line = |name: &str, new: Score, quick: Score| {
         println!(
             "{name:<4} {:5.2} {:5.2} {:+6.2} {:5.2} {:+6.1}   quick {:5.2} {:5.2}",
@@ -109,10 +114,7 @@ fn developed_photos_are_close_to_lightroom() {
         let export = shot.export();
         let (quick, full_size) = shot.quick(&pool, 2500);
         let sensor = shot.sensor(&pool, full_size, 2500);
-        assert!(
-            corner_light(&sensor.model, &sensor.lens) > 0.0,
-            "{label}: lens"
-        );
+        let has_lens = corner_light(&sensor.model, &sensor.lens) > 0.0;
         let new = compare(&shot.develop(&sensor, 2500), &export);
         let quick = compare(&quick, &export);
         line(&label, new, quick);
@@ -120,10 +122,13 @@ fn developed_photos_are_close_to_lightroom() {
             problems.push(format!("{label}: {new:?}, quick {quick:?}"));
         }
         scores[usize::from(shot.is_canon)].push((new, quick));
+        known_lenses[usize::from(shot.is_canon)] += usize::from(has_lens);
     }
-    for (scores, name) in scores.iter().zip(["Fuji", "Canon"]) {
+    for ((scores, name), lenses) in scores.iter().zip(["Fuji", "Canon"]).zip(known_lenses) {
         let (new, quick): (Vec<_>, Vec<_>) = scores.iter().copied().unzip();
-        assert!(!new.is_empty(), "no photos of {name}");
+        let count = new.len();
+        println!("{count} photos of {name}, {lenses} with a known lens");
+        assert!(count >= FEWEST && lenses >= FEWEST, "too few of {name}");
         let means = |scores: &[Score]| Score {
             median: mean(scores, |s| s.median),
             p95: mean(scores, |s| s.p95),

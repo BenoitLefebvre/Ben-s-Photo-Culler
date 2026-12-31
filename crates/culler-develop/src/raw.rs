@@ -13,7 +13,7 @@ use crate::cpu::{TABLE_SIZE, encode_table};
 use crate::geometry::{Frame, Geometry, View, crop_and_scale, orient};
 use crate::params::Params;
 use camera::{Balance, CameraColor};
-use culler_image::{PixelBuf, Sensor};
+use culler_image::{MAX_SENSOR_PART, PixelBuf, Sensor};
 use culler_xmp::Develop;
 use noise::{Part, smooth_color};
 use rayon::prelude::*;
@@ -78,20 +78,27 @@ impl Framed {
         let src = &s.pixels;
         let size = (src.width, src.height);
         let count = src.width as usize * src.height as usize;
-        let is_reduced = |full: u32, pixels: u32| full.checked_div(s.reduced) == Some(pixels);
-        if count == 0
-            || src.rgb.len() != count * 3
-            || !is_reduced(s.full_size.0, size.0)
-            || !is_reduced(s.full_size.1, size.1)
-        {
+        if count == 0 || src.rgb.len() != count * 3 {
             return None;
         }
         let whole = Frame::new(s.full_size, g.crop.as_ref());
+        let is_reduced = |full: u32, pixels: u32| full.checked_div(s.reduced) == Some(pixels);
+        let fits = if s.reduced == 1 {
+            covers(s, &whole)
+        } else {
+            s.origin == (0, 0)
+                && is_reduced(s.full_size.0, size.0)
+                && is_reduced(s.full_size.1, size.1)
+        };
+        if !fits {
+            return None;
+        }
         let longest = ((whole.long_edge() / f64::from(s.reduced)).round() as u32).max(1);
         let (width, height) = whole.size(Some(max_edge.unwrap_or(longest).min(longest)));
 
         // What the reader left out at the right and bottom is missing here.
-        let frame = whole.reduced(s.reduced).inside(size);
+        let frame = whole.moved(s.origin.0, s.origin.1);
+        let frame = frame.reduced(s.reduced).inside(size);
         let part = part_around(&frame, (width, height), size);
         let mut pixels = smooth_color(src, s.reduced, balance, part);
         if frame.is_turned() || (part.width, part.height) != (width as usize, height as usize) {
@@ -185,6 +192,31 @@ impl Framed {
     }
 }
 
+/// Whether every sensor pixel that a frame shows is there.
+fn covers(s: &Sensor, frame: &Frame) -> bool {
+    let has = |(low, high): (f64, f64), start: u32, length: u32, full: u32| {
+        let full = f64::from(full);
+        let (from, to) = (f64::from(start), f64::from(start) + f64::from(length));
+        // Less than a pixel may be missing at the edge.
+        to <= full && from < low.clamp(0.0, full) + 1.0 && to > high.clamp(0.0, full) - 1.0
+    };
+    let (across, down) = extent(frame);
+    has(across, s.origin.0, s.pixels.width, s.full_size.0)
+        && has(down, s.origin.1, s.pixels.height, s.full_size.1)
+}
+
+/// From where to where a frame reaches, across and down.
+fn extent(frame: &Frame) -> ((f64, f64), (f64, f64)) {
+    let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(u, v)| frame.point(u, v));
+    let range = |values: [f64; 4]| {
+        (
+            values.into_iter().fold(f64::INFINITY, f64::min),
+            values.into_iter().fold(f64::NEG_INFINITY, f64::max),
+        )
+    };
+    (range(corners.map(|c| c.0)), range(corners.map(|c| c.1)))
+}
+
 /// The pixels of a picture of this `size` that a frame needs when it is scaled
 /// to `target`.
 fn part_around(frame: &Frame, target: (u32, u32), size: (u32, u32)) -> Part {
@@ -196,22 +228,20 @@ fn part_around(frame: &Frame, target: (u32, u32), size: (u32, u32)) -> Part {
             height: size.1 as usize,
         };
     }
-    let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(u, v)| frame.point(u, v));
+    let (columns, rows) = extent(frame);
     let (across, down) = frame.steps(target);
-    let span = |values: [f64; 4], limit: u32| {
+    let span = |(low, high): (f64, f64), limit: u32| {
         // Enough for the filters that turn and scale.
         let margin = 6.0 * across.max(down).max(1.0) + 2.0;
         let limit = f64::from(limit);
-        let low = values.into_iter().fold(f64::INFINITY, f64::min) - margin;
-        let high = values.into_iter().fold(f64::NEG_INFINITY, f64::max) + margin;
-        let low = low.floor().clamp(0.0, limit - 1.0);
+        let low = (low - margin).floor().clamp(0.0, limit - 1.0);
         (
             low as usize,
-            (high.ceil().clamp(low + 1.0, limit) - low) as usize,
+            ((high + margin).ceil().clamp(low + 1.0, limit) - low) as usize,
         )
     };
-    let (left, width) = span(corners.map(|c| c.0), size.0);
-    let (top, height) = span(corners.map(|c| c.1), size.1);
+    let (left, width) = span(columns, size.0);
+    let (top, height) = span(rows, size.1);
     Part {
         left,
         top,
@@ -235,4 +265,31 @@ pub fn sensor_edge(full: (u32, u32), g: &Geometry, edge: u32) -> u32 {
     let part = Frame::new(full, g.crop.as_ref()).long_edge() / f64::from(long);
     // Not one more because of rounding.
     ((f64::from(edge) / part - 1e-3).ceil() as u32).min(long)
+}
+
+/// The part of a photo of size `full` to read with every sensor pixel, because
+/// half of them would leave its crop shorter than `edge`. `None` if half is
+/// enough, or if it is too much to read: then ask for [`sensor_edge`].
+pub fn sensor_part(full: (u32, u32), g: &Geometry, edge: u32) -> Option<culler_image::Frame> {
+    /// What the filters for noise, turning and scaling reach beyond the crop.
+    const MARGIN: f64 = 40.0;
+    let frame = Frame::new(full, g.crop.as_ref());
+    if full.0 == 0 || full.1 == 0 || frame.long_edge() / 2.0 >= f64::from(edge) {
+        return None;
+    }
+    let span = |(low, high): (f64, f64), limit: u32| {
+        let limit = f64::from(limit);
+        let low = (low - MARGIN).clamp(0.0, limit - 1.0) as u32 & !1;
+        let high = (high + MARGIN).ceil().clamp(f64::from(low) + 1.0, limit) as u32;
+        (low, high - low)
+    };
+    let (columns, rows) = extent(&frame);
+    let (left, width) = span(columns, full.0);
+    let (top, height) = span(rows, full.1);
+    (u64::from(width) * u64::from(height) <= MAX_SENSOR_PART).then_some(culler_image::Frame {
+        left,
+        top,
+        width,
+        height,
+    })
 }

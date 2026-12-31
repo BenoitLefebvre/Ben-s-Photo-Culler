@@ -2,7 +2,7 @@
 
 use culler_develop::{
     Geometry, Params, WhitePoint, apply_geometry, develop_preview, develop_raw, sensor_edge,
-    uses_lens_profile,
+    sensor_part, uses_lens_profile,
 };
 use culler_image::{DecoderPool, PixelBuf, Sensor, Want};
 use culler_xmp::Develop;
@@ -89,8 +89,12 @@ impl Shot {
 
     /// As much as the app reads for a picture of this size.
     pub fn sensor(&self, pool: &DecoderPool, full_size: (u32, u32), edge: u32) -> Sensor {
-        let edge = sensor_edge(full_size, &self.geometry(1), edge);
-        pool.sensor(&self.raw, edge).unwrap()
+        let geometry = self.geometry(1);
+        match sensor_part(full_size, &geometry, edge) {
+            Some(part) => pool.sensor_part(&self.raw, part),
+            None => pool.sensor(&self.raw, sensor_edge(full_size, &geometry, edge)),
+        }
+        .unwrap()
     }
 
     pub fn develop(&self, sensor: &Sensor, edge: u32) -> PixelBuf {

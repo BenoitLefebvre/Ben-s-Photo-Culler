@@ -2,7 +2,7 @@
 
 use culler_develop::{
     Geometry, Params, apply_geometry, corner_light, develop_raw, output_size, sensor_edge,
-    uses_lens_profile,
+    sensor_part, uses_lens_profile,
 };
 use culler_image::{PixelBuf, SENSOR_BLACK, SENSOR_RANGE, Sensor, SensorBuf};
 use culler_xmp::{Crop, Develop};
@@ -228,9 +228,9 @@ fn center(image: &PixelBuf) -> (f64, f64) {
 #[test]
 fn a_spot_is_where_the_quick_version_has_it() {
     // The full size is odd, so a few sensor pixels are missing at the edge.
-    let full = (485, 323);
-    for spot in [(180, 140), (300, 200)] {
-        let is_spot = |x: u32, y: u32| x.abs_diff(spot.0) <= 6 && y.abs_diff(spot.1) <= 6;
+    let full = (245, 163);
+    for spot in [(90, 70), (150, 100)] {
+        let is_spot = |x: u32, y: u32| x.abs_diff(spot.0) <= 4 && y.abs_diff(spot.1) <= 4;
         let picture = PixelBuf {
             width: full.0,
             height: full.1,
@@ -244,7 +244,8 @@ fn a_spot_is_where_the_quick_version_has_it() {
                 })
                 .collect(),
         };
-        for reduced in [2, 4] {
+        // Every size of the result that fits the data, up to full size.
+        for (reduced, edge) in [(1, None), (1, Some(100)), (2, Some(60)), (4, Some(30))] {
             let mut s = photo(false, (full.0 / reduced, full.1 / reduced), |x, y| {
                 let inside = (0..reduced * reduced)
                     .filter(|i| is_spot(x * reduced + i % reduced, y * reduced + i / reduced))
@@ -255,8 +256,8 @@ fn a_spot_is_where_the_quick_version_has_it() {
             s.reduced = reduced;
             s.full_size = full;
             for g in framings() {
-                let ours = develop(&s, &g, &Params::default(), Some(60));
-                let theirs = apply_geometry(&picture, &g, Some(60));
+                let ours = develop(&s, &g, &Params::default(), edge);
+                let theirs = apply_geometry(&picture, &g, edge);
                 let size = (ours.width, ours.height);
                 assert_eq!(size, (theirs.width, theirs.height), "{g:?}");
                 let (a, b) = (center(&ours), center(&theirs));
@@ -407,6 +408,143 @@ fn enough_is_read_for_the_crop() {
     assert_eq!(sensor_edge(full, &half(1), 6000), 8192);
     assert_eq!(sensor_edge((5464, 8192), &UPRIGHT, 512), 512);
     assert_eq!(sensor_edge((0, 0), &UPRIGHT, 512), 512);
+}
+
+/// The box is around the crop, even at its start, and never the whole photo.
+#[test]
+fn every_pixel_is_read_only_for_crops_that_need_it() {
+    let (canon, fuji) = ((8192, 5464), (11_648, 8_736));
+    assert_eq!(sensor_part(canon, &UPRIGHT, 2560), None);
+    assert_eq!(sensor_part(canon, &UPRIGHT, 8192), None);
+    assert_eq!(sensor_part(fuji, &UPRIGHT, 20_000), None);
+    assert_eq!(sensor_part((0, 0), &UPRIGHT, 512), None);
+    let crop = |left: f32, top: f32, size: f32, angle| Geometry {
+        orientation: 6,
+        crop: Some(Crop {
+            left,
+            top,
+            right: left + size,
+            bottom: top + size,
+            angle,
+        }),
+    };
+    // 4096 pixels long: half is enough for 2048, but not for one more.
+    assert_eq!(sensor_part(canon, &crop(0.25, 0.25, 0.5, 0.0), 2048), None);
+    for (full, g) in [
+        (canon, crop(0.25, 0.25, 0.5, 0.0)),
+        (canon, crop(0.0, 0.0, 0.3, 0.0)),
+        (canon, crop(0.7, 0.7, 0.3, 0.0)),
+        (canon, crop(0.35, 0.35, 0.3, 30.0)),
+        (fuji, crop(0.4, 0.4, 0.4, 0.0)),
+        (fuji, crop(0.999, 0.999, 0.001, 0.0)),
+    ] {
+        let part = sensor_part(full, &g, 2560).unwrap();
+        assert!(part.is_inside(full), "{part:?}");
+        assert!(
+            part.left.is_multiple_of(2) && part.top.is_multiple_of(2),
+            "{part:?}"
+        );
+        // The size of the box is that of the crop, its margins, and what a
+        // turned crop needs.
+        let (width, height) = output_size(full, &g);
+        let (width, height) = (height, width);
+        let is_straight = g.crop.unwrap().angle == 0.0;
+        assert!(!is_straight || (part.width >= width && part.height >= height));
+        let extra = if is_straight { 84 } else { 1600 };
+        assert!(part.width <= width + extra && part.height <= height + extra);
+    }
+    // Small pictures take little even then.
+    let part = sensor_part(canon, &crop(0.4, 0.4, 0.1, 0.0), 512).unwrap();
+    assert!(part.width < 910 && part.height < 640, "{part:?}");
+}
+
+/// A part gives the same picture as the whole photo, wherever it is.
+#[test]
+fn a_part_of_the_sensor_is_developed_as_in_the_whole() {
+    let full = (600, 400);
+    let mut s = photo(false, full, |x, y| {
+        let wave = |v: u32, by: f32| 0.5 + 0.4 * (v as f32 / by).sin();
+        [
+            0.12 * wave(x, 9.0),
+            0.2 * wave(y, 13.0),
+            0.1 * wave(x + y, 17.0),
+        ]
+    });
+    s.lens = "Canon EF 50mm f/1.2L USM".into();
+    let crop = |left, top, right, bottom, angle| Crop {
+        left,
+        top,
+        right,
+        bottom,
+        angle,
+    };
+    for crop in [
+        crop(0.3, 0.3, 0.6, 0.7, 0.0),
+        crop(0.0, 0.0, 0.31, 0.4, 0.0),
+        crop(0.71, 0.63, 1.0, 1.0, 0.0),
+        crop(0.4, 0.3, 0.7, 0.6, 9.0),
+    ] {
+        for orientation in [1, 6] {
+            let g = Geometry {
+                orientation,
+                crop: Some(crop),
+            };
+            let part = sensor_part(full, &g, 2560).unwrap();
+            let mut cut = s.clone();
+            cut.origin = (part.left, part.top);
+            cut.pixels = SensorBuf {
+                width: part.width,
+                height: part.height,
+                rgb: (part.top..part.top + part.height)
+                    .flat_map(|y| {
+                        let start = ((y * full.0 + part.left) * 3) as usize;
+                        &s.pixels.rgb[start..start + part.width as usize * 3]
+                    })
+                    .copied()
+                    .collect(),
+            };
+            for max_edge in [None, Some(100)] {
+                let p = Params::default();
+                let whole = develop_raw(&s, &g, &p, max_edge, true).unwrap();
+                let out = develop_raw(&cut, &g, &p, max_edge, true).unwrap();
+                assert_eq!((out.width, out.height), (whole.width, whole.height));
+                // Only the measured noise differs, which is none here but for
+                // the waves.
+                let off = out.rgb.iter().zip(&whole.rgb).map(|(a, b)| a.abs_diff(*b));
+                assert!(off.max().unwrap() <= 2, "{crop:?}");
+            }
+            // A part that does not hold the crop.
+            cut.origin.0 = if part.left > 100 { 0 } else { 300 };
+            assert_eq!(develop_raw(&cut, &g, &Params::default(), None, true), None);
+        }
+    }
+}
+
+/// The same flat color, read in full and in squares of 2 x 2.
+#[test]
+fn levels_do_not_depend_on_how_much_is_read() {
+    for is_canon in [true, false] {
+        let mut half = flat(is_canon, [0.05, 0.12, 0.10]);
+        half.reduced = 2;
+        half.full_size = (128, 128);
+        let mut part = flat(is_canon, [0.05, 0.12, 0.10]);
+        part.full_size = (128, 128);
+        part.origin = (32, 32);
+        let g = Geometry {
+            orientation: 1,
+            crop: Some(Crop {
+                left: 0.3,
+                top: 0.3,
+                right: 0.7,
+                bottom: 0.7,
+                angle: 0.0,
+            }),
+        };
+        let p = Params::default();
+        let (half, part) = (develop(&half, &g, &p, None), develop(&part, &g, &p, None));
+        assert_eq!((half.width, part.width), (26, 51));
+        assert_eq!(at(&half, 9, 9), at(&part, 9, 9));
+    }
 }
 
 #[test]

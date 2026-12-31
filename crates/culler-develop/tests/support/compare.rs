@@ -23,6 +23,17 @@ pub struct Score {
 /// Compares a Display P3 picture with an sRGB export of the same framing.
 /// Both are scaled to 640 pixels and blurred, so that they need not be aligned.
 pub fn compare(ours: &PixelBuf, export: &PixelBuf) -> Score {
+    // Within a pixel of the smaller picture: otherwise they show different crops.
+    let height = f64::from(ours.width) * f64::from(export.height) / f64::from(export.width);
+    let tolerance = 1.0 + f64::from(ours.height) / f64::from(ours.height.min(export.height));
+    assert!(
+        (height - f64::from(ours.height)).abs() <= tolerance,
+        "{} x {} is not the shape of {} x {}",
+        ours.width,
+        ours.height,
+        export.width,
+        export.height
+    );
     let long = export.width.max(export.height);
     let scaled = |v: u32| ((f64::from(v) * 640.0 / f64::from(long)).round() as u32).max(1);
     let (width, height) = (scaled(export.width), scaled(export.height));

@@ -376,9 +376,9 @@ fn catmull_rom(t: f32) -> [f32; 4] {
 
 /// Scales the `left, top, width, height` area of an image to `size`.
 ///
-/// This averages the stored, sRGB encoded values. Averaging linear light would
-/// be more exact where fine light and dark detail alternates, but needs 16 bits
-/// per channel and is slower, for a difference that is hard to see in a photo.
+/// Values are averaged as they are: sRGB encoded ones in 8 bits, linear light in
+/// sensor data. Linear light is more exact where fine light and dark detail
+/// alternates, but for 8 bits that would be slower and is hard to see.
 fn resize<T: Channel>(
     src: View<T>,
     area: (f64, f64, f64, f64),

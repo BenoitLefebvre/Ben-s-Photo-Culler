@@ -54,7 +54,7 @@ fn smooth_in_strips(
     let source = Source::new(src, balance);
     let radius = radius(reduced);
     // Three times the noise. Without any, the smallest differences count.
-    let edge = (3.0 * source.noise()).max(1e-9);
+    let edge = (3.0 * source.noise(if reduced == 1 { 2 } else { 1 })).max(1e-9);
     out.par_chunks_mut(part.width * strip)
         .enumerate()
         .for_each(|(i, out)| {
@@ -107,15 +107,22 @@ impl<'a> Source<'a> {
 
     /// The variance of the noise in red and blue: how far pixels usually are
     /// from the mean of their neighbors, where edges are too few to matter.
-    fn noise(&self) -> f64 {
+    ///
+    /// Interpolated pixels resemble their neighbors, which hides much of the
+    /// noise. Those 2 `apart` were on the same color of the mosaic and do not.
+    fn noise(&self, apart: usize) -> f64 {
         const EVERY: usize = 37;
+        let around = |at: usize, size: usize| {
+            let first = at.checked_sub(apart).unwrap_or(at);
+            (first..size.min(at + apart + 1)).step_by(apart)
+        };
         let samples: Vec<[f32; 2]> = (0..self.pixels.len().div_ceil(EVERY))
             .into_par_iter()
             .map(|i| {
                 let (x, y) = (i * EVERY % self.width, i * EVERY / self.width);
                 let (mut sums, mut count) = ([0.0; 2], 0.0);
-                for y in y.saturating_sub(1)..(y + 2).min(self.height) {
-                    for x in x.saturating_sub(1)..(x + 2).min(self.width) {
+                for y in around(y, self.height) {
+                    for x in around(x, self.width) {
                         let [_, red, blue] = self.color(x, y);
                         sums = [sums[0] + red, sums[1] + blue];
                         count += 1.0;
@@ -510,6 +517,41 @@ mod tests {
                 assert!((a[0] - b[0]).abs() < 1e-3, "{a:?} {b:?}");
             }
         }
+    }
+
+    /// Neighbors that share most of their noise, as after interpolation.
+    #[test]
+    fn noise_is_found_in_interpolated_pixels() {
+        let raw = picture(400, 300, 0.02, |_, _| [0.4; 3]);
+        let balance = balance();
+        // Each color is measured at one pixel of four, and means fill the gaps.
+        let mut src = raw.clone();
+        for y in 0..300 {
+            for x in 0..400 {
+                for c in [0, 2] {
+                    let (dx, dy) = (x % 2, y % 2);
+                    let sum: u32 = [(0, 0), (dx, 0), (0, dy), (dx, dy)]
+                        .iter()
+                        .map(|(ax, ay)| {
+                            let x = (x - dx + 2 * ax).min(398);
+                            let y = (y - dy + 2 * ay).min(298);
+                            u32::from(raw.rgb[(y * 400 + x) * 3 + c])
+                        })
+                        .sum();
+                    src.rgb[(y * 400 + x) * 3 + c] = (sum / 4) as u16;
+                }
+            }
+        }
+        let source = Source::new(&src, &balance);
+        let (near, apart) = (source.noise(1).sqrt(), source.noise(2).sqrt());
+        // How far the pixels really are from their color, which is gray.
+        let variance = |c: usize| {
+            let colors = (0..400 * 300).map(|i| source.color(i % 400, i / 400)[c]);
+            f64::from(spread(colors)).powi(2)
+        };
+        let truth = ((variance(1) + variance(2)) / 2.0).sqrt();
+        assert!(near < 0.8 * truth, "{near} of {truth}");
+        assert!((0.8..1.2).contains(&(apart / truth)), "{apart} of {truth}");
     }
 
     #[test]
