@@ -289,8 +289,9 @@ pub fn exif(orientation: u8) -> Vec<u8> {
     exif
 }
 
-/// EXIF with a camera model, a lens and an ISO value.
-pub fn camera_exif(camera: &str, lens: &str, iso: u16) -> Vec<u8> {
+/// EXIF with a camera model, a lens and an ISO value. As cameras do, it has a
+/// high one in a second tag, because the usual one has only 16 bits.
+pub fn camera_exif(camera: &str, lens: &str, iso: u32) -> Vec<u8> {
     exposure_exif(camera, lens, iso, &Exposure::default())
 }
 
@@ -304,7 +305,7 @@ pub struct Exposure {
 }
 
 /// The same with an exposure.
-pub fn exposure_exif(camera: &str, lens: &str, iso: u16, exposure: &Exposure) -> Vec<u8> {
+pub fn exposure_exif(camera: &str, lens: &str, iso: u32, exposure: &Exposure) -> Vec<u8> {
     const TEXT: u16 = 2;
     const SHORT: u16 = 3;
     const LONG: u16 = 4;
@@ -320,7 +321,8 @@ pub fn exposure_exif(camera: &str, lens: &str, iso: u16, exposure: &Exposure) ->
         exposure.shutter.map(|it| (0x829A, FRACTION, fraction(it))),
         exposure.aperture.map(|it| (0x829D, FRACTION, fraction(it))),
         exposure.program.map(|it| (0x8822, SHORT, short(it))),
-        Some((0x8827, SHORT, short(iso))),
+        Some((0x8827, SHORT, short(iso.min(65535) as u16))),
+        (iso > 65535).then(|| (0x8832, LONG, iso.to_le_bytes().to_vec())),
         exposure.focal.map(|it| (0x920A, FRACTION, fraction(it))),
         Some((0xA434, TEXT, text(lens))),
     ];

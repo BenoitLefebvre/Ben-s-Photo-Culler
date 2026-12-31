@@ -14,8 +14,8 @@ use culler_app::quit::Quit;
 use culler_app::zoom::{DefaultZoom, View};
 use culler_core::{Section, Value};
 use eframe::egui::{
-    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Popup, Pos2, Rect,
-    Role, TouchPhase, Vec2, ViewportCommand, pos2, vec2,
+    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand, PointerButton, Popup,
+    Pos2, Rect, Role, TouchPhase, Vec2, ViewportCommand, pos2, vec2,
 };
 use egui_kittest::kittest::Queryable;
 use support::*;
@@ -189,7 +189,7 @@ fn a_photo_without_exif_has_facts_about_its_file_and_no_empty_rows() {
 }
 
 /// A photo from a camera with a very long lens name.
-fn with_camera(iso: u16) -> Vec<u8> {
+fn with_camera(iso: u32) -> Vec<u8> {
     let lens = "Lens AF 70-200mm F2.8 with a name that is longer than any panel is wide, II USM";
     let image = RgbImage::from_pixel(60, 40, Rgb(RED));
     jpeg(&image, Some(camera_exif("Camera 7", lens, iso)))
@@ -269,6 +269,80 @@ fn the_camera_display_fits_any_panel_and_its_tooltip_has_the_whole_names() {
         let all = window.harness.query_all_by_label_contains(name);
         assert_eq!(all.count(), 2, "the display and its tooltip");
     }
+}
+
+#[test]
+fn the_camera_display_keeps_its_size_when_a_scroll_bar_appears() {
+    for height in (400..=900).step_by(50) {
+        let fixture = Fixture::new();
+        fixture.write("a.jpg", with_camera(200));
+        let gate = Gate::new();
+        let mut config = fixture.window_config();
+        config.library.decoder = gate.decoder();
+        config.settings.details_width = 200.0;
+        let mut window = Window::new(config, vec2(1000.0, height as f32), 1.0);
+        window.app().open(fixture.folder.path().to_owned());
+        window.until("the list", |app| app.selection.visible().len() == 1);
+        window.press(Key::ArrowRight);
+        window.harness.run_steps(4);
+        let display = |window: &Window| {
+            let node = window.harness.get_by_label_contains("Camera display: ");
+            node.rect()
+        };
+        let empty = display(&window);
+        gate.open();
+        window.until("the photo", |app| app.library.progress() == (1, 1));
+        window.harness.run_steps(8);
+        assert_eq!(display(&window), empty, "{height}");
+    }
+}
+
+#[test]
+fn a_right_click_on_the_camera_display_copies_its_text() {
+    let fixture = Fixture::new();
+    fixture.write("a.jpg", with_camera(200));
+    fixture.photo("b.jpg", RED);
+    let mut window = fixture.loaded_window(2);
+    window.press(Key::ArrowRight);
+    let right_click = |window: &mut Window| {
+        let display = window.harness.get_by_label_contains("Camera display: ");
+        display.click_secondary();
+        window.harness.run_steps(4);
+    };
+    right_click(&mut window);
+    window.harness.get_by_label("Copy").click();
+    window.harness.step();
+    let copied = window
+        .harness
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        });
+    let expected = "Camera 7, Lens AF 70-200mm F2.8 with a name that is longer than any panel \
+                    is wide, II USM, ISO 200";
+    assert_eq!(copied.as_deref(), Some(expected));
+    assert_eq!(window.selected(), ["a"]);
+    window.harness.run_steps(4);
+    // Nothing is known of this one.
+    window.press(Key::ArrowRight);
+    right_click(&mut window);
+    assert!(window.harness.query_by_label("Copy").is_none());
+}
+
+#[test]
+fn an_iso_value_above_16_bits_is_right_in_the_display_and_the_filter() {
+    let fixture = Fixture::new();
+    fixture.write("high.jpg", with_camera(102_400));
+    fixture.write("low.jpg", with_camera(200));
+    let mut window = fixture.loaded_window(2);
+    window.press(Key::ArrowRight);
+    window.harness.get_by_label_contains("ISO 102400,");
+    window.filter_by(&[(Section::Iso, Value::Iso(102_400))]);
+    assert_eq!(window.shown(), ["high"]);
 }
 
 #[test]
