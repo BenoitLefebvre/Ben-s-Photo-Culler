@@ -47,9 +47,9 @@ Presented to the user on 2026-12-30 as the plan's recommendation; the user has t
 Everything below is in linear light unless it says "encoded", which means the sRGB curve.
 
 1. **Read.** Helper: black level removed, squares of `n` x `n` sensor pixels averaged per color. No white balance, no clipping of small negative values.
-2. **Color noise** smoothed at this size, before scaling: colors, not brightness.
+2. **White balance and highlights, then color noise.** The camera's or converted multipliers, clipped highlights made neutral, and only then the colors (not the brightness) smoothed at this size, before scaling. The highlight rule comes first, since smoothing would spread the color of clipped pixels into a pink line around them. The full level is the smallest multiplier, at least 0.5.
 3. **Frame.** Crop, turn and scale with the rules of `geometry.rs`, in 16 bits or float.
-4. **White balance** with the camera's multipliers, or converted ones. Clipped highlights made neutral.
+4. (White balance and highlights moved to step 2.)
 5. **Camera color to ProPhoto primaries (D50)**: LibRaw's matrix, rows scaled so that neutral stays neutral, then the camera's 3x3 correction. Negative values become 0.
 6. **Gain**: `2^(exposure + camera offset) * (1 + corner * r²)`, `r` = distance from the center of the *uncropped* photo, 1 at its corner.
 7. **Shadows and highlights** by the brightness of the area. That brightness is measured before the camera's 3x3 correction, as in the study; the expected levels in Task 5 depend on it.
