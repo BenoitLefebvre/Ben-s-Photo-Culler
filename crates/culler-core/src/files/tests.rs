@@ -1253,6 +1253,15 @@ fn nobody_leaves_a_sidecar_that_names_a_lost_partner_to_another() {
     assert_eq!(undo.units[0].steps.len(), 3);
 }
 
+#[test]
+fn the_sidecar_of_a_lost_photo_does_not_go_to_one_that_stayed() {
+    let names = ["A.CR3", "A.dng", "A.psd", "A.xmp"];
+    let plan = renamed(&names, &[("A.CR3", "B"), ("A.psd", "B")]).unwrap();
+    let undo = undone_after(&names, &plan, &[("B.CR3", None)]);
+    // As A.xmp it would be the DNG's.
+    assert_eq!(all_steps(&undo), [["B.xmp > A.psd.xmp", "B.psd > A.psd"]]);
+}
+
 /// Moves the first photo, whose shared sidecar names its JPEG.
 fn moved_pair(names: &[&str]) -> FilePlan {
     let files = files_for(names, "jpg");

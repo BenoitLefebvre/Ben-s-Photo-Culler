@@ -492,16 +492,17 @@ impl<'a> Past<'a> {
         let keeps_base = folder_key(group.primary()) == folder && fold(now) == fold(base);
         let is_alone = claimed.get(&format!("{folder}{}", fold(base))) <= Some(&1);
         let origin = place(&first.from);
-        // Its sidecar may name the type of a partner that is gone.
-        let is_apart = !is_alone
-            && self
-                .units(group)
-                .iter()
-                .any(|&unit| lost.contains(&(unit, origin.clone())));
+        // Its sidecar may name the type of a partner that is gone, or be that of
+        // another photo that is gone.
+        let units = self.units(group);
+        let is_apart = |sidecar: &Moved| {
+            let mut units = units.iter().copied().chain([sidecar.unit]);
+            !is_alone && units.any(|unit| lost.contains(&(unit, origin.clone())))
+        };
         let mut to = Vec::new();
         for member in &group.members {
             if let Some(file) = self.find(&member.path) {
-                if is_apart && is_short(&file.from, base) {
+                if is_short(&file.from, base) && is_apart(file) {
                     if !group.with.is_empty() {
                         return Err(unclear(name_of(&member.path)));
                     }

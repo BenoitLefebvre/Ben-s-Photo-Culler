@@ -484,11 +484,14 @@ fn check_photos(before: &MadeUpDisk, earlier: &MadeUpDisk, disk: &MadeUpDisk, co
             // A newcomer can only lose a sidecar that it took from a photo of the
             // plan, which goes back with that.
             let is_given_back = is_newcomer && new.sidecar.is_none();
+            // What is left of a pair has the sidecar of the pair again.
             let is_regained = earlier.iter().any(|e| {
                 let sidecar = e.sidecar.as_ref().zip(new.sidecar.as_ref());
-                e.photo == new.photo && sidecar.is_some_and(|(old, new)| new.starts_with(old))
+                let is_its = e.photo == new.photo || e.pair.contains(&new.photo);
+                is_its && sidecar.is_some_and(|(old, new)| new.starts_with(old))
             });
-            let is_same = old.sidecar == new.sidecar || is_regained;
+            let has_left = is_newcomer && old.sidecar.as_ref().is_some_and(is_back);
+            let is_same = old.sidecar == new.sidecar || is_regained || has_left;
             old.pair == new.pair && (is_given_back || (is_same && has_all))
         };
         assert!(
