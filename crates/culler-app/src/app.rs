@@ -29,7 +29,7 @@ use crate::textures::Textures;
 use crate::theme;
 use crate::tree::{ChooseFolder, ListVolumes, Root, Tree};
 use crate::ui;
-use crate::ui::filter_bar::BarState;
+use crate::ui::filter_bar::{BarState, Choices};
 use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
@@ -94,7 +94,10 @@ impl Config {
             settings_file,
             places,
             volumes: Arc::new(platform::volumes),
-            choose_folder: Arc::new(platform::choose_folder),
+            choose_folder: Arc::new(|start, chosen| {
+                let message = "Choose the folder that takes the place of this favorite.";
+                platform::choose_folder(&start, message, chosen);
+            }),
             icons: system(),
         }
     }
@@ -155,6 +158,7 @@ pub struct CullerApp {
     pub(crate) grid: GridState,
     pub(crate) panel: PanelState,
     pub(crate) filter_bar: BarState,
+    pub(crate) filter_choices: Choices,
     pub(crate) loupe: LoupeState,
     pub(crate) stacks: StackState,
     pub(crate) message: Message,
@@ -236,6 +240,7 @@ impl CullerApp {
             grid: GridState::default(),
             panel: PanelState::default(),
             filter_bar: BarState::default(),
+            filter_choices: Choices::default(),
             loupe: LoupeState::default(),
             stacks: StackState::default(),
             message: Message::default(),

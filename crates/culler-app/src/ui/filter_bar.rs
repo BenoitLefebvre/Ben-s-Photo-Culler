@@ -1,4 +1,5 @@
-//! The filter bar: above the path bar, over the whole width of the window.
+//! The filter: ratings and labels in the toolbar, always at hand, and all else in
+//! a bar above the path bar, over the whole width of the window.
 //!
 //! It is a place to click, not a mode. A click in it leaves the keyboard to the
 //! photos, and only the search fields take what is typed.
@@ -19,17 +20,22 @@ use eframe::egui::{
 
 use super::marks;
 use super::status::count;
-use crate::app::{CullerApp, Summary};
+use crate::app::CullerApp;
 use crate::settings::FILTER_HEIGHTS;
 use crate::theme;
 pub use button::{active, button};
+pub use choices::Choices;
 
-/// What can be a column. The others are in the top row.
-pub const COLUMNS: [Section; 11] = [
+/// What can be a column. The others are in the toolbar.
+pub const COLUMNS: [Section; 15] = [
+    Section::Edits,
     Section::FileType,
     Section::Camera,
     Section::Lens,
     Section::Iso,
+    Section::Aperture,
+    Section::Shutter,
+    Section::Focal,
     Section::Keywords,
     Section::Copyright,
     Section::DateCreated,
@@ -39,7 +45,6 @@ pub const COLUMNS: [Section; 11] = [
     Section::ColorMode,
 ];
 
-const TOP: f32 = 32.0;
 const FOOTER: f32 = 28.0;
 /// The part of the lower edge that can be dragged.
 const HANDLE: f32 = 6.0;
@@ -54,6 +59,8 @@ pub struct BarState {
     wants_last: bool,
     /// How far the pointer is below the height that it drags.
     grip: f32,
+    /// As it was drawn last. 0 before that.
+    height: f32,
 }
 
 /// The rows of one section. None may move away from under the pointer, so while
@@ -69,6 +76,9 @@ struct List {
     is_waiting: bool,
     /// Only values with this in them are listed.
     search: String,
+    /// Which of `options` have it. `None` if that has to be found out again:
+    /// with thousands of them it is too slow for every frame.
+    found: Option<Vec<bool>>,
     wants_top: bool,
     /// Where the rows were in the last frame.
     area: Option<Rect>,
@@ -87,30 +97,39 @@ impl List {
             self.is_behind = self.options.values != now.values;
         } else {
             self.options = now.clone();
+            self.found = None;
             self.is_waiting = false;
             self.is_behind = false;
         }
     }
 
-    /// Whether the search field leaves `value` in the list.
-    fn is_wanted(&self, section: Section, value: &Value) -> bool {
+    fn look_for(&mut self, search: String) {
+        self.search = search;
+        self.found = None;
+        self.wants_top = true;
+    }
+
+    /// The options that have what is searched for, and those that are checked,
+    /// since these can always be unchecked.
+    fn shown(&mut self, section: Section, filter: &Filter) -> Vec<&(Value, usize)> {
         let search = self.search.trim();
-        search.is_empty()
-            || match value {
+        let found = self.found.get_or_insert_with(|| {
+            let has_it = |(value, _): &(Value, usize)| match value {
+                _ if search.is_empty() => true,
                 Value::Name(name) => name.contains(search),
                 _ => Name::new(names::name(section, value)).contains(search),
-            }
+            };
+            self.options.values.iter().map(has_it).collect()
+        });
+        let options = self.options.values.iter().zip(found);
+        options
+            .filter(|((value, _), has_it)| **has_it || filter.is_checked(section, value))
+            .map(|(option, _)| option)
+            .collect()
     }
 }
 
 impl BarState {
-    fn follow(&mut self, section: Section, summary: &Summary, is_held: bool) {
-        if let Some(options) = summary.options.get(&section) {
-            let list = self.lists.entry(section).or_default();
-            list.follow(options, summary.number, is_held);
-        }
-    }
-
     pub fn forget(&mut self, section: Section) {
         self.lists.remove(&section);
     }
@@ -134,17 +153,18 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         .frame(frame);
     // Changed below, and `app` with it.
     let mut state = std::mem::take(&mut app.filter_bar);
+    // The grid comes after the bar, so it is still as it was.
+    if height > std::mem::replace(&mut state.height, height) {
+        app.hold_focus();
+    }
     panel.show(ui, |ui| {
         let all = ui.max_rect();
-        let (top, rest) = all.split_top_bottom_at_y(all.top() + TOP);
-        let (rest, handle) = rest.split_top_bottom_at_y(rest.bottom() - HANDLE);
+        let (rest, handle) = all.split_top_bottom_at_y(all.bottom() - HANDLE);
         let (middle, footer) = rest.split_top_bottom_at_y(rest.bottom() - FOOTER);
         let line = Stroke::new(1.0, theme::SELECTED);
-        for y in [middle.top(), middle.bottom()] {
-            ui.painter().hline(all.x_range().expand(8.0), y, line);
-        }
-        choices::show(ui, app, &mut state, top);
-        let middle = middle.shrink2(vec2(0.0, 1.0));
+        ui.painter()
+            .hline(all.x_range().expand(8.0), middle.bottom(), line);
+        let middle = middle.with_max_y(middle.bottom() - 1.0);
         let change = columns::show(ui, app, &mut state, middle);
         show_footer(ui, app, footer);
         resize(
@@ -286,10 +306,6 @@ fn check_box(painter: &Painter, rect: Rect, is_checked: bool) {
     painter.add(Shape::line(points.into(), Stroke::new(1.8, theme::LINE)));
 }
 
-fn draw_cross(painter: &Painter, center: Pos2, color: Color32) {
-    marks::cross(painter, center, 6.0, Stroke::new(1.4, color));
-}
-
 fn push_pin(painter: &Painter, center: Pos2, is_set: bool, color: Color32) {
     let at = |x: f32, y: f32| center + vec2(x, y);
     let stroke = Stroke::new(1.3, color);
@@ -301,4 +317,41 @@ fn push_pin(painter: &Painter, center: Pos2, is_set: bool, color: Color32) {
     painter.line_segment([at(-4.0, -5.5), at(4.0, -5.5)], stroke);
     painter.line_segment([at(-4.8, 0.8), at(4.8, 0.8)], stroke);
     painter.line_segment([at(0.0, 0.8), at(0.0, 6.0)], stroke);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_is_done_again_only_for_other_text_or_options() {
+        const CAMERA: Section = Section::Camera;
+        let options = |names: &[&str]| Options {
+            values: names
+                .iter()
+                .map(|name| (Value::Name(Name::new(*name)), 1))
+                .collect(),
+            unread: 0,
+        };
+        let mut list = List::default();
+        list.follow(&options(&["R5", "R6", "X100"]), 1, false);
+        let texts = |list: &mut List| -> Vec<String> {
+            let shown = list.shown(CAMERA, &Filter::default());
+            shown.iter().map(|(v, _)| names::name(CAMERA, v)).collect()
+        };
+        assert_eq!(texts(&mut list), ["R5", "R6", "X100"]);
+        list.look_for("r".to_owned());
+        assert!(list.found.is_none());
+        assert_eq!(texts(&mut list), ["R5", "R6"]);
+
+        // The same count, and one while the pointer is on the rows.
+        let next = options(&["R3", "R5", "X100"]);
+        list.follow(&options(&["R5", "R6", "X100"]), 1, false);
+        list.follow(&next, 2, true);
+        assert!(list.found.is_some());
+        assert_eq!(texts(&mut list), ["R5", "R6"]);
+        list.follow(&next, 2, false);
+        assert!(list.found.is_none());
+        assert_eq!(texts(&mut list), ["R3", "R5"]);
+    }
 }

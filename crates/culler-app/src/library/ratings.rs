@@ -235,6 +235,7 @@ impl Ratings {
         track.retry = Retry::Unused;
         track.is_urgent = false;
         track.exists = false;
+        track.is_unreadable = false;
         track.confirmed = None;
         track.hold_all();
         if self.by_sidecar.get(&old).is_some_and(|p| p == primary) {
@@ -422,6 +423,7 @@ impl Ratings {
                     return;
                 }
                 track.is_answered = true;
+                track.is_unreadable = false;
                 track.problem = None;
                 track.exists |= data != XmpData::default();
                 track.confirmed = Some(data);
@@ -489,6 +491,7 @@ impl Ratings {
             }
             SidecarEvent::Failed { message, .. } => {
                 track.is_answered = true;
+                track.is_unreadable = track.confirmed.is_none();
                 if track.load != Load::Queued {
                     track.load = Load::Failed;
                 }
