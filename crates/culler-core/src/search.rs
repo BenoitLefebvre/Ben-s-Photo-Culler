@@ -30,7 +30,8 @@ use crate::{PhotoId, kind_of};
 /// 2. For text: the same words and numbers inside a name, beginning at the start
 ///    of a word or number. The signs between them and leading zeros do not
 ///    matter: `IMG-412` finds `20260115_IMG_0412`. An entry never ends inside a
-///    number: `IMG_04` does not find `IMG_0412`.
+///    number: `IMG_04` does not find `IMG_0412`. A last word of one or two
+///    letters must be a whole word: `I` does not find `IMG_0412`.
 /// 3. For a number: the photo with that frame number, with or without its zeros.
 ///    That is the last number of three or more digits in the name, so `12` finds
 ///    `2026-12-30_IMG_0012` and no other photo of December. If no photo has it,
@@ -41,7 +42,10 @@ use crate::{PhotoId, kind_of};
 /// Words separated by a space are one entry if a name contains them so, or if
 /// they are a camera's name for a photo: `img 0412`. The latter is one entry
 /// even if there is no such photo, since `img` alone would find them all.
-/// Bullets and the numbers of a numbered list (`1.`, `2)`) are skipped.
+/// A range such as `0412 - 0415` is one entry too, and as a rule a missing one:
+/// it does not stand for the photos between. `0412/0413`, also with `+` or `|`,
+/// are two numbers. Signs alone are looked for as they are, but dashes, bullets
+/// and the numbers of a numbered list (`1.`, `2)`) are skipped.
 #[derive(Debug, Clone, Default)]
 pub struct NameIndex {
     files: Vec<IndexedFile>,
@@ -176,7 +180,13 @@ impl NameIndex {
         while at < count {
             let most = self.longest.clamp(1, count - at);
             let entry = |length: usize| line.folded(at, length);
-            if let Some((length, files)) = (1..=most).rev().find_map(|length| {
+            let together = line.together(at);
+            let range = (1..=together.min(LONGEST_RANGE))
+                .rev()
+                .find(|&length| is_range(entry(length)));
+            // The first photo of a range alone is not what was meant.
+            let least = range.unwrap_or(1);
+            if let Some((length, files)) = (least..=most).rev().find_map(|length| {
                 let files = self.whole_name(entry(length))?;
                 Some((length, files))
             }) {
@@ -188,7 +198,20 @@ impl NameIndex {
                 at += 1;
                 continue;
             }
-            let together = line.together(at).min(most.max(2));
+            if let Some(length) = range {
+                match self.phrase(entry(length)) {
+                    Some(files) => found.files.extend(files),
+                    None => found.miss(line.typed(at, length), entry(length)),
+                }
+                at += length;
+                continue;
+            }
+            if words(entry(1)).is_empty() {
+                self.search_signs(line, at, found);
+                at += 1;
+                continue;
+            }
+            let together = together.min(most.max(2));
             if let Some((length, files)) = (2..=together).rev().find_map(|length| {
                 let files = self.phrase(entry(length))?;
                 Some((length, files))
@@ -202,19 +225,54 @@ impl NameIndex {
                 at += 2;
                 continue;
             }
-            let text = without_extension(entry(1));
-            let key = words(text);
-            let files = if is_number(&key) {
-                self.numbered(text)
+            let numbers = entry(1).split(NUMBER_SIGNS);
+            if numbers.clone().count() > 1 && numbers.clone().all(is_number) {
+                for number in numbers {
+                    self.search_word(number, number, found);
+                }
             } else {
-                self.containing(&key)
-            };
-            if !key.is_empty() && files.is_empty() {
-                found.miss(line.typed(at, 1), entry(1));
+                self.search_word(entry(1), line.typed(at, 1), found);
             }
-            found.files.extend(files);
             at += 1;
         }
+    }
+
+    fn search_word(&self, entry: &str, typed: &str, found: &mut Found) {
+        let text = without_extension(entry);
+        let key = words(text);
+        let files = if is_number(&key) {
+            self.numbered(text)
+        } else {
+            self.containing(&key)
+        };
+        if files.is_empty() {
+            found.miss(typed, entry);
+        }
+        found.files.extend(files);
+    }
+
+    /// Looks for a piece without letters and digits, unless it only marks or
+    /// joins entries.
+    fn search_signs(&self, line: &Line, at: usize, found: &mut Found) {
+        let signs = line.folded(at, 1);
+        let is_number_at = |at: usize| is_number(&words(line.folded(at, 1)));
+        let is_between = at > 0 && at + 1 < line.pieces.len();
+        let is_mark = matches!(signs, "-" | "\u{2013}" | "\u{2014}")
+            || (at == 0 && BULLETS.contains(&signs))
+            || (is_between
+                && [at - 1, at + 1].into_iter().all(is_number_at)
+                && signs.chars().all(|c| NUMBER_SIGNS.contains(&c)));
+        if is_mark {
+            return;
+        }
+        let files = (0..).zip(&self.files);
+        let mut files = files
+            .filter(|(_, file)| file.name.contains(signs))
+            .peekable();
+        if files.peek().is_none() {
+            found.miss(line.typed(at, 1), signs);
+        }
+        found.files.extend(files.map(|(number, _)| number));
     }
 
     fn whole_name(&self, entry: &str) -> Option<Vec<u32>> {
@@ -260,12 +318,16 @@ impl NameIndex {
         if key.is_empty() {
             return Vec::new();
         }
-        let ends_in_number = key.ends_with(|c: char| c.is_ascii_digit());
+        let last = key.rsplit(' ').next().unwrap_or(key);
+        // Two characters are a whole word in some scripts, and a part of one in
+        // no useful way in the others.
+        let is_short = last.chars().count() <= 2 && last.chars().all(|c| c < FIRST_EAST_ASIAN);
+        let is_whole = is_short || is_number(last);
         self.starting(key)
             .iter()
             .filter(|&&start| {
                 let rest = &text_from(&self.files, start)[key.len()..];
-                !ends_in_number || rest.is_empty() || rest.starts_with(' ')
+                !is_whole || rest.is_empty() || rest.starts_with(' ')
             })
             .map(|&(number, _)| number)
             .collect()
@@ -293,6 +355,44 @@ impl NameIndex {
             .map(|&(_, file)| file)
             .collect()
     }
+}
+
+/// Signs that can stand between numbers of a list without spaces.
+const NUMBER_SIGNS: [char; 3] = ['/', '+', '|'];
+/// Signs before the entries of a list with one entry per line. A dash is one,
+/// too.
+const BULLETS: [&str; 10] = [
+    "*", "+", ">", "\u{b7}", "\u{2022}", "\u{2023}", "\u{25aa}", "\u{25cf}", "\u{25cb}", "\u{25e6}",
+];
+/// The first character of the scripts written without spaces.
+const FIRST_EAST_ASIAN: char = '\u{2e80}';
+/// `img 0412 - img 0415`, in pieces.
+const LONGEST_RANGE: usize = 5;
+
+/// Whether `entry` is two frames, the first and last of a series, with a dash
+/// and a space between them. Without the space it is one entry anyway.
+fn is_range(entry: &str) -> bool {
+    let is_frame = |text: &str| {
+        let text = text.trim();
+        let words = words(without_extension(text));
+        let mut words = words.rsplit(' ');
+        let is_numbered = words.next().is_some_and(is_number);
+        let is_short = match text.split_once(' ') {
+            None => true,
+            // A word and its number.
+            Some((word, number)) => {
+                word.chars().all(char::is_alphabetic)
+                    && is_number(&self::words(without_extension(number)))
+            }
+        };
+        is_numbered && is_short
+    };
+    entry
+        .match_indices(['-', '\u{2013}', '\u{2014}'])
+        .any(|(at, dash)| {
+            let (first, last) = (&entry[..at], &entry[at + dash.len()..]);
+            (first.ends_with(' ') || last.starts_with(' ')) && is_frame(first) && is_frame(last)
+        })
 }
 
 /// The names of `photos` for the clipboard, one per line. Give the displayed
@@ -701,6 +801,95 @@ mod tests {
         assert_eq!(shown(&names, "1. IMG_0412\n2) 0413"), names[1..]);
         assert_eq!(shown(&names, "- 0412\n\u{2022} 0413."), names[1..]);
         assert_eq!(search(&names, "- -").1, ["- -"]);
+    }
+
+    #[test]
+    fn a_range_is_reported_and_not_cut_in_two() {
+        let names = ["IMG_0412.CR3", "IMG_0413.CR3", "IMG_0415.CR3"];
+        for range in [
+            "0412 - 0415",
+            "0412 \u{2013} 0415",
+            "0412 \u{2014} 0415",
+            "0412- 0415",
+            "0412 -0415",
+            "0412-0415",
+            "IMG_0412 - IMG_0415",
+            "img 0412 - 0415",
+            "img 0412 - img 0415",
+            "0412.jpg - 0415.jpg",
+        ] {
+            assert_eq!(search(&names, range), (vec![], vec![range.to_owned()]));
+            let list = format!("- 0413, {range}");
+            let expected = (vec!["IMG_0413.CR3"], vec![range.to_owned()]);
+            assert_eq!(search(&names, &list), expected, "{list}");
+        }
+        assert_eq!(shown(&names, "- 0412\n- 0415"), [names[0], names[2]]);
+        assert_eq!(
+            shown(&["a.jpg", "0412.jpg"], "a - 0412"),
+            ["a.jpg", "0412.jpg"]
+        );
+        let joined = ["Party 12 - 13.jpg", "IMG_0012.CR3"];
+        assert_eq!(shown(&joined, "Party 12 - 13, 12 - 13"), joined[..1]);
+    }
+
+    #[test]
+    fn a_very_short_word_in_a_list_is_a_whole_word() {
+        let names = [
+            "IMG_0412.CR3",
+            "IMG_0413.CR3",
+            "I am.jpg",
+            "Al_1.jpg",
+            "Alice.jpg",
+        ];
+        assert_eq!(shown(&names, "I, 0412"), ["IMG_0412.CR3", "I am.jpg"]);
+        assert_eq!(shown(&names, "al, 0412"), ["IMG_0412.CR3", "Al_1.jpg"]);
+        assert_eq!(search(&names, "im, 0412").1, ["im"]);
+        assert_eq!(shown(&names, "ali, 0412"), ["IMG_0412.CR3", "Alice.jpg"]);
+        assert_eq!(
+            shown(
+                &["\u{6771}\u{4eac}\u{99c5}.jpg", "a.jpg"],
+                "\u{6771}\u{4eac}, a"
+            )
+            .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn signs_are_looked_for_and_reported() {
+        let names = ["a & b.jpg", "\u{1f338} 1.jpg", "IMG_0412.CR3"];
+        assert_eq!(shown(&names, "0412, &"), ["a & b.jpg", "IMG_0412.CR3"]);
+        assert_eq!(shown(&names, "0412, \u{1f338}"), names[1..]);
+        assert_eq!(
+            search(&names, "0412, \u{2764}\u{fe0f}, %").1,
+            ["\u{2764}\u{fe0f}", "%"]
+        );
+        assert_eq!(
+            shown(&names, "* 0412\n\u{2022}\n0412 - \u{1f338}"),
+            names[1..]
+        );
+    }
+
+    #[test]
+    fn numbers_joined_by_a_slash_plus_or_bar_are_a_list() {
+        let names = ["IMG_0412.CR3", "IMG_0413.CR3", "IMG_0414.CR3", "1+2.jpg"];
+        for list in [
+            "0412/0413/0414",
+            "412+413+414",
+            "0412|0413|0414",
+            "0412 / 0413 / 0414",
+        ] {
+            assert_eq!(shown(&names, list), names[..3], "{list}");
+        }
+        assert_eq!(
+            search(&names, "0412/0499"),
+            (vec![names[0]], vec!["0499".to_owned()])
+        );
+        assert_eq!(shown(&names, "1+2, 0412"), ["IMG_0412.CR3", "1+2.jpg"]);
+        assert_eq!(
+            search(&names, "a/0412"),
+            (vec![], vec!["a/0412".to_owned()])
+        );
     }
 
     #[test]
