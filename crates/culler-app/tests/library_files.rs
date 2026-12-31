@@ -776,6 +776,36 @@ fn a_note_that_cannot_be_read_goes_only_when_the_user_says_so() {
     run(&mut app, &ids, renaming(&ids, &["m"]));
 }
 
+#[test]
+fn an_undo_stopped_in_the_middle_can_go_on_and_be_redone() {
+    const COUNT: usize = 520;
+    let fixture = Fixture::new();
+    many(&fixture, COUNT);
+    let target = Fixture::new();
+    let mut app = fixture.open_with(fixture.working());
+    let ids = app.listed(COUNT);
+    run(&mut app, &ids, moving(target.folder.path()));
+    app.library.undo();
+    until_done(&mut app, 256);
+    app.library.stop_files();
+    finish(&mut app);
+    let left = target.names().len();
+    assert!((1..=COUNT - 256).contains(&left), "{left}");
+    let counts = |hint: Option<UndoHint>, count: usize| {
+        let Some(UndoHint::Files { text, .. }) = hint else {
+            panic!("{hint:?}");
+        };
+        assert!(text.contains(&format!(" {count} photo")), "{text}");
+    };
+    counts(app.library.next_undo(), left);
+    counts(app.library.next_redo(), COUNT - left);
+    undo(&mut app);
+    assert_eq!(app.listed(COUNT), ids);
+    redo(&mut app);
+    redo(&mut app);
+    assert_eq!(target.names().len(), COUNT);
+}
+
 /// exFAT lists accented names in another form than they were given, and paths
 /// that differ in case only are the same there.
 #[test]
