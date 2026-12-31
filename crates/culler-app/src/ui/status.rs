@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 
 use super::{file_work, marks};
-use crate::app::CullerApp;
+use crate::app::{CullerApp, Mode};
 use crate::library::FileProgress;
 pub use crate::numbers::{count, plural};
 use crate::quit::{Left, Quit};
@@ -71,7 +71,11 @@ fn summary(app: &CullerApp) -> String {
     }
     let selected = app.selection.ids();
     if !selected.is_empty() {
-        let left_out = app.stacks.left_out(&selected);
+        let left_out = match app.mode {
+            // There, the arrows reach them.
+            Mode::Loupe => String::new(),
+            Mode::Grid | Mode::Compare => app.stacks.left_out(&selected),
+        };
         parts.push(format!("{} selected{left_out}", count(selected.len())));
     }
     if done < total {

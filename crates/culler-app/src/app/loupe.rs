@@ -30,6 +30,8 @@ pub(crate) struct LoupeState {
     pub zoom: Zoom,
     /// The photo shown, and since when.
     pub photo: Option<PhotoId>,
+    /// The one drawn in this frame. What is drawn after it can move the focus.
+    pub drawn: Option<PhotoId>,
     pub since: f64,
     wheel: Wheel,
     /// How many steps up, or down if negative, it was turned in this frame.

@@ -501,6 +501,11 @@ fn a_key_is_for_the_photo_that_was_marked_when_it_was_pressed() {
     window.harness.run_steps(3);
     assert_eq!(marked(&window), ["b"]);
     assert_eq!(rated(&mut window), []);
+    window.until_text("A key came too early for this photo and was not used.");
+    // What follows is not used either, or that photo would lose the focus.
+    at_once(&mut window, &[Key::ArrowRight, Key::Num5, Key::ArrowLeft]);
+    assert_eq!(marked(&window), ["c"]);
+    window.press(Key::ArrowLeft);
     at_once(&mut window, &[Key::Num2, Key::ArrowLeft]);
     assert_eq!(rated(&mut window), [("b".into(), STARS(2))]);
     let at = place(&window, "c").center();
@@ -540,6 +545,7 @@ fn n_closes_it_and_goes_to_the_next_photo_not_reviewed() {
     assert_eq!(window.app().mode, Mode::Grid);
     assert_eq!(window.selected(), ["d"]);
     assert_eq!(rated(&mut window), [("c".into(), STARS(1))]);
+    window.until_text("A key came too early for this photo and was not used.");
     // Also if that is one of those compared.
     select(&mut window, &["a", "b"]);
     window.press(Key::C);

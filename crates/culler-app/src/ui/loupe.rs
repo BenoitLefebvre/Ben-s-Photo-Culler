@@ -82,6 +82,7 @@ fn photo(ui: &mut Ui, app: &mut CullerApp) {
     let Some(id) = app.selection.focused() else {
         return;
     };
+    app.loupe.drawn = Some(id);
     let count = burst::count(ui, app, id, rect);
     picture(ui, app, id, rect, &response, count.as_ref());
     if let Some(count) = count {

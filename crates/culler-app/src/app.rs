@@ -952,13 +952,17 @@ impl eframe::App for CullerApp {
             // The field opened by a click has the keyboard from this frame on.
             let is_typing = self.was_typing || self.search.wants_keyboard;
             let mut is_unseen = false;
+            let mut is_too_early = false;
             for command in command::pressed(ui.ctx(), is_typing) {
                 if command == Command::Back && is_dragging {
                     continue;
                 }
                 // Where N leads to has not been seen yet, nor where an arrow does
                 // in a new order.
-                if is_unseen && command.is_mark() {
+                is_too_early |= (is_unseen || is_replaced) && command.is_mark();
+                // Nothing after it is used either: its photo stays on screen, so that
+                // the key can be pressed again.
+                if is_too_early && command != Command::Search {
                     continue;
                 }
                 is_unseen |= match command {
@@ -991,6 +995,10 @@ impl eframe::App for CullerApp {
                     break;
                 }
             }
+            if is_too_early && self.selection.focused().is_some() {
+                let text = "A key came too early for this photo and was not used. Press it again.";
+                self.say(Said::Text(text.into()));
+            }
         }
         self.update_loupe(ui.ctx());
         self.update_compare();
@@ -1005,7 +1013,12 @@ impl eframe::App for CullerApp {
         self.inspection.end_frame();
         self.textures.end_frame();
         // One that got the focus meanwhile may not be among the photos drawn.
-        self.seen_focus = self.focused_cell().filter(|_| self.is_focus_compared());
+        let drawn = self.loupe.drawn.take().map(Cell::Photo);
+        let focused = || self.focused_cell().filter(|_| self.is_focus_compared());
+        self.seen_focus = drawn.or_else(focused);
+        if self.seen_focus != self.focused_cell() {
+            ui.ctx().request_repaint();
+        }
         self.was_typing = ui.ctx().text_edit_focused();
         if let Some(text) = self.copied.take() {
             ui.ctx().copy_text(text);

@@ -6,9 +6,9 @@ mod support;
 mod window;
 
 use culler_app::app::{CullerApp, Mode};
-use culler_core::{Filter, Section, Value};
+use culler_core::{Filter, Section, SortKey, Value};
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Event, Key, Modifiers, OutputCommand, Rect, vec2};
+use eframe::egui::{Event, Key, Modifiers, OutputCommand, Rect, pos2, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::exif::Exif;
 use support::*;
@@ -484,6 +484,187 @@ fn a_second_key_at_once_does_not_reach_the_photo_that_comes_next() {
     assert_eq!(ratings(&mut window, names), [None, STARS(3), None]);
 }
 
+const TOO_EARLY: &str = "A key came too early for this photo and was not used. Press it again.";
+
+/// Whether there is a word about a key that was not used.
+fn is_told(window: &Window) -> bool {
+    window.harness.query_by_label(TOO_EARLY).is_some()
+}
+
+#[test]
+fn a_key_that_comes_too_early_is_told_and_its_photo_stays_on_screen() {
+    let keys = [Key::Num3, Key::ArrowRight, Key::Num4, Key::ArrowRight];
+    for way in BOTH {
+        for (first, second) in [("a", "b 1 of 3"), ("d", "e")] {
+            let fixture = two_bursts();
+            let mut window = loaded(&fixture, 7);
+            window.click("Open all stacks");
+            select(&mut window, first);
+            window.press(way);
+            press_at_once(&mut window, &keys);
+            assert_eq!(seen(&mut window), second);
+            let names = [first, &second[..1]];
+            assert_eq!(ratings(&mut window, names), [STARS(3), None]);
+            assert!(is_told(&window));
+            window.press(Key::Num4);
+            assert_eq!(ratings(&mut window, names), [STARS(3), STARS(4)]);
+            assert!(!is_told(&window));
+        }
+        // With a frame for each, all of them count.
+        let fixture = two_bursts();
+        let mut window = at(&fixture, 7, "a", way);
+        for key in keys {
+            window.harness.key_press(key);
+        }
+        window.harness.run();
+        assert_eq!(seen(&mut window), "c 2 of 3");
+        let after = [STARS(3), STARS(4), None];
+        assert_eq!(ratings(&mut window, ["a", "b", "c"]), after);
+        assert!(!is_told(&window));
+    }
+}
+
+#[test]
+fn whatever_key_came_too_early_nothing_after_it_is_used() {
+    for mark in [Key::Num2, Key::Num6, Key::X] {
+        for after in [Key::ArrowLeft, Key::N, Key::Escape, Key::F, Key::C] {
+            let fixture = two_bursts();
+            let mut window = at(&fixture, 7, "a", Key::Space);
+            press_at_once(&mut window, &[Key::N, mark, after]);
+            assert_eq!(seen(&mut window), "b 1 of 3", "{mark:?} {after:?}");
+            assert!(!window.app().is_full_screen());
+            assert!(is_told(&window));
+            assert_eq!(ratings(&mut window, ["a", "b"]), [None; 2]);
+        }
+    }
+    // It would take back what the first key did.
+    let fixture = two_bursts();
+    let mut window = at(&fixture, 7, "a", Key::Space);
+    window.app().settings.auto_advance = true;
+    for (modifiers, key) in [
+        (Modifiers::NONE, Key::Num3),
+        (Modifiers::NONE, Key::Num2),
+        (CMD, Key::Z),
+    ] {
+        window.harness.input_mut().events.push(Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+    }
+    window.harness.step();
+    window.harness.run();
+    assert_eq!(seen(&mut window), "b 1 of 3");
+    assert!(is_told(&window));
+    assert_eq!(ratings(&mut window, ["a", "b"]), [STARS(3), None]);
+}
+
+/// The bar over the photo is drawn after it.
+#[test]
+fn a_key_right_after_a_click_in_the_bar_waits_for_the_photo_to_be_drawn() {
+    let fixture = two_bursts();
+    let mut window = at(&fixture, 7, "b", Key::F);
+    window.app().settings.auto_advance = true;
+    let click_and_press = |window: &mut Window, label: &str| {
+        window.harness.hover_at(pos2(600.0, 5.0));
+        window.harness.run();
+        window.harness.run_steps(30);
+        window.harness.get_by_label(label).click();
+        window.harness.key_press(Key::Num5);
+        window.harness.run();
+    };
+    let names = ["b", "c", "d"];
+    click_and_press(&mut window, "3 stars (3) in the details");
+    assert_eq!(seen(&mut window), "c 2 of 3");
+    assert_eq!(ratings(&mut window, names), [STARS(3), None, None]);
+    assert!(is_told(&window));
+    // The grid shows the best one then.
+    click_and_press(&mut window, "Leave full screen (F or Esc)");
+    assert_eq!(window.app().mode, Mode::Grid);
+    assert_eq!(window.selected(), ["b"]);
+    assert_eq!(ratings(&mut window, names), [STARS(3), None, None]);
+    assert!(is_told(&window));
+    // If that is the one that was on screen, the key counts.
+    window.press(Key::F);
+    click_and_press(&mut window, "Leave full screen (F or Esc)");
+    assert_eq!(ratings(&mut window, names), [STARS(5), None, None]);
+}
+
+#[test]
+fn bursts_of_two_cameras_at_once_are_gone_through_in_order_of_time() {
+    let fixture = Fixture::new();
+    for (name, millis, camera) in [
+        ("a", 5_000, "One"),
+        ("b", 5_100, "Two"),
+        ("c", 5_200, "One"),
+        ("d", 5_300, "Two"),
+        ("e", 5_400, "One"),
+        ("f", 9_000, "One"),
+    ] {
+        let image = RgbImage::from_pixel(60, 40, Rgb(RED));
+        let exif = Exif::at(millis).model(camera).bytes();
+        let path = fixture.path(&format!("{name}.jpg"));
+        fs::write(path, jpeg(&image, Some(exif))).unwrap();
+    }
+    let mut window = at(&fixture, 6, "a", Key::Space);
+    assert_eq!(seen(&mut window), "a 1 of 3");
+    let forth = ["b 1 of 2", "c 2 of 3", "d 2 of 2", "e 3 of 3", "f"];
+    assert_eq!(walk(&mut window, Key::ArrowRight, 5), forth);
+    let back = ["e 3 of 3", "d 2 of 2", "c 2 of 3", "b 1 of 2", "a 1 of 3"];
+    assert_eq!(walk(&mut window, Key::ArrowLeft, 5), back);
+    window.press(Key::ArrowRight);
+    window.press(Key::ArrowRight);
+    window.press(Key::ArrowRight);
+    window.press(Key::Num2);
+    window.press(Key::Escape);
+    assert_eq!(window.shown(), ["a", "d", "f"]);
+    assert_eq!(window.selected(), ["d"]);
+}
+
+#[test]
+fn stacks_made_anew_leave_the_photo_on_screen() {
+    let fixture = two_bursts();
+    let mut window = at(&fixture, 7, "f", Key::Space);
+    window.press(Key::ArrowRight);
+    assert_eq!(seen(&mut window), "g 2 of 2");
+    // These two were taken 0.3 seconds apart, the other three 0.2.
+    window.app().settings.stack_gap = 0.2;
+    window.harness.run_steps(3);
+    assert_eq!(seen(&mut window), "g");
+    window.app().settings.stack_gap = 0.5;
+    window.harness.run_steps(3);
+    assert_eq!(seen(&mut window), "g 2 of 2");
+    // Without the order by time there are none.
+    window.app().sort.key = SortKey::Name;
+    window.harness.run_steps(3);
+    assert_eq!(seen(&mut window), "g");
+    window.press(Key::Num2);
+    assert_eq!(ratings(&mut window, ["f", "g"]), [None, STARS(2)]);
+    assert_eq!(walk(&mut window, Key::ArrowLeft, 2), ["f", "e"]);
+}
+
+#[test]
+fn nothing_is_called_hidden_while_its_photos_are_gone_through() {
+    let fixture = two_bursts();
+    let mut window = loaded(&fixture, 7);
+    select(&mut window, "b");
+    let hidden = "not the 2 hidden in their stacks";
+    let is_there = |window: &Window| window.harness.query_by_label_contains(hidden).is_some();
+    assert!(is_there(&window));
+    window.press(Key::Space);
+    assert!(!is_there(&window));
+    assert!(
+        window
+            .harness
+            .query_by_label_contains("1 selected")
+            .is_some()
+    );
+    window.press(Key::Escape);
+    assert!(is_there(&window));
+}
+
 #[test]
 fn a_selection_of_several_outlasts_a_look_at_one() {
     let fixture = two_bursts();
@@ -528,6 +709,9 @@ fn compared_photos_are_still_all_that_the_arrows_reach() {
     ] {
         window.press(key);
         assert_eq!(focused(&mut window), Some(name));
+        // It says where in its burst it is, not which of those compared.
+        let place = (name == "b").then_some("1 of 3");
+        assert_eq!(count(&window).as_deref(), place);
         assert_eq!(window.selected(), ["b", "e"]);
     }
     window.press(Key::Escape);
