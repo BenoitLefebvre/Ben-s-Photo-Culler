@@ -185,6 +185,8 @@ impl Tools {
             // Not offered yet: it would take far more memory than is planned for.
             return Ok(Made::NotDevelopable);
         };
+        // So that the library makes room.
+        self.outbox.wake();
         // Also if it fails: that this cannot be developed is a result as well,
         // which is worth nothing if the file was not the photo.
         *used_decoder = true;
@@ -477,6 +479,7 @@ mod tests {
         tools: Arc<Tools>,
         decoder: Arc<StandIn>,
         finished: Receiver<Finished>,
+        wakes: Receiver<()>,
         file: NamedTempFile,
     }
 
@@ -484,11 +487,15 @@ mod tests {
         fn new(decoder: StandIn) -> Self {
             let decoder = Arc::new(decoder);
             let (sender, finished) = unbounded();
+            let (wake, wakes) = unbounded();
+            let wake = move || {
+                let _ = wake.send(());
+            };
             let tools = Arc::new(Tools {
                 queue: Queue::new(8),
                 decoder: Box::new(Arc::clone(&decoder)),
                 cache: Cache::new(1 << 30),
-                outbox: Arc::new(Outbox::new(sender, Arc::new(|| {}))),
+                outbox: Arc::new(Outbox::new(sender, Arc::new(wake))),
             });
             for _ in 0..8 {
                 let tools = Arc::clone(&tools);
@@ -499,6 +506,7 @@ mod tests {
                 tools,
                 decoder,
                 finished,
+                wakes,
                 file,
             }
         }
@@ -764,9 +772,14 @@ mod tests {
             let job = bench.job(1, Size::Grid, Look::Developed, &bright());
             queue.put(Job { fill, ..job }, true);
             reading.recv_timeout(Duration::from_secs(60)).unwrap();
+            // The library is told that memory is needed.
+            assert!(bench.wakes.try_recv().is_ok() && queue.is_developing());
+            bench.tools.outbox.rearm();
             queue.prioritize(Some(PhotoId(2)), &[], &[]);
             left.send(()).unwrap();
             assert_eq!(bench.result(), Ok(expected));
+            bench.wakes.try_iter().for_each(drop);
+            bench.tools.outbox.rearm();
         }
     }
 

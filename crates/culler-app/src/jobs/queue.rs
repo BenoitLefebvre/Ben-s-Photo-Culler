@@ -61,6 +61,8 @@ struct State {
     busy: usize,
     /// How much of `LARGE_LIMIT` they use.
     large: usize,
+    /// Those that develop a RAW.
+    developing: usize,
     closed: bool,
 }
 
@@ -158,6 +160,7 @@ impl State {
     fn enter(&mut self, place: Place) {
         self.busy += 1;
         self.large += place.share();
+        self.developing += usize::from(matches!(place, Place::Developing { .. }));
         self.ahead += usize::from(place.is_ahead());
         self.large_ahead |= place.is_ahead() && place.share() > 0;
     }
@@ -165,6 +168,7 @@ impl State {
     fn leave(&mut self, place: Place) {
         self.busy -= 1;
         self.large -= place.share();
+        self.developing -= usize::from(matches!(place, Place::Developing { .. }));
         self.ahead -= usize::from(place.is_ahead());
         self.large_ahead &= !(place.is_ahead() && place.share() > 0);
     }
@@ -339,6 +343,11 @@ impl Queue {
         }
     }
 
+    /// Whether a RAW is being developed, which takes much memory.
+    pub fn is_developing(&self) -> bool {
+        self.lock().developing > 0
+    }
+
     /// Whether a job is waiting or being done, for any revision.
     pub fn contains(&self, photo: PhotoId, task: Task) -> bool {
         let state = self.lock();
@@ -387,6 +396,7 @@ impl Queue {
             large_ahead: state.large_ahead,
             busy: state.busy,
             large: state.large,
+            developing: state.developing,
             ..State::default()
         };
     }
@@ -790,8 +800,10 @@ mod tests {
         for photo in 1..4 {
             queue.put(job(photo, RAW_GRID), false);
         }
+        assert!(!queue.is_developing());
         let (photo, _, place) = take(&queue).unwrap();
         assert_eq!(photo, 1);
+        assert!(queue.is_developing());
         assert_eq!(take(&queue), None);
         queue.prioritize(None, &ids(&[3]), &[]);
         assert_eq!(take(&queue).unwrap().0, 3);

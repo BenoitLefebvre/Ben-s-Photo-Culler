@@ -77,6 +77,10 @@ use ratings::{DueRetry, Ratings};
 const POLL_COUNT: usize = 500;
 const POLL_TIME: Duration = Duration::from_millis(4);
 
+/// The most bytes of pixels to hold while a RAW is developed, which itself takes
+/// about 1 GB. More than what is on screen. The rest is still there compressed.
+pub(crate) const DEVELOPING_LIMIT: usize = 600_000_000;
+
 /// How long `shutdown` waits for each save, within its limits.
 const SAVE_TIME: Duration = Duration::from_millis(50);
 
@@ -274,6 +278,9 @@ impl Library {
             if start.elapsed() > POLL_TIME {
                 break;
             }
+        }
+        if self.tools.queue.is_developing() {
+            self.memory.trim(DEVELOPING_LIMIT);
         }
         self.update_history();
         if !self.finished.is_empty() {
