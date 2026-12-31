@@ -83,6 +83,9 @@ pub(super) struct Track {
     /// The sidecar has been loaded, or could not be. Before that, nothing is
     /// known about how the photo looks.
     pub is_answered: bool,
+    /// The sidecar was tried, but never could be read. This stays while it is
+    /// tried again.
+    pub is_unreadable: bool,
     /// What the sidecar holds, as far as the store has reported.
     pub confirmed: Option<XmpData>,
     /// The XMP in the photo itself, of the current or the previous file.
@@ -121,6 +124,7 @@ impl Track {
             retry: Retry::Unused,
             is_urgent: false,
             is_answered: false,
+            is_unreadable: false,
             confirmed: None,
             embedded: None,
             reading: Embedded::Awaited,

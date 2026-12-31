@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use culler_core::{ColorMode, Facts, Filter, Photo, PhotoId, ReadFacts, Section, Tally};
+use culler_core::{ColorMode, Facts, Filter, Photo, PhotoId, ReadFacts, Section, Sidecar, Tally};
 
 use super::{CullerApp, Mode, Summary};
 use crate::library::Library;
@@ -140,7 +140,7 @@ fn facts<'a>(library: &'a Library, photo: &'a Photo) -> Facts<'a> {
             color_mode: metadata.color_mode.map(color_mode),
             keywords: &metadata.keywords,
             copyright: metadata.copyright.as_deref().unwrap_or_default(),
-            is_sidecar_unreadable: false,
+            sidecar: Sidecar::Awaited,
         });
     // From the sidecar, or if it has none, from the XMP in the file. EXIF and
     // IPTC come after these.
@@ -150,7 +150,7 @@ fn facts<'a>(library: &'a Library, photo: &'a Photo) -> Facts<'a> {
     if let Some(copyright) = &photo.xmp.copyright {
         read.copyright = copyright;
     }
-    read.is_sidecar_unreadable = library.is_sidecar_unreadable(photo.id);
+    read.sidecar = library.sidecar(photo.id);
     Facts { read: Some(read) }
 }
 

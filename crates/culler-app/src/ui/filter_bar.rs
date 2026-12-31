@@ -56,6 +56,9 @@ pub struct BarState {
     grip: f32,
     /// As it was drawn last. 0 before that.
     height: f32,
+    /// How much wider the buttons of the top row are for their numbers, 0 if
+    /// there is no room for these.
+    number: Option<f32>,
 }
 
 /// The rows of one section. None may move away from under the pointer, so while
@@ -71,6 +74,9 @@ struct List {
     is_waiting: bool,
     /// Only values with this in them are listed.
     search: String,
+    /// Which of `options` have it. `None` if that has to be found out again:
+    /// with thousands of them it is too slow for every frame.
+    found: Option<Vec<bool>>,
     wants_top: bool,
     /// Where the rows were in the last frame.
     area: Option<Rect>,
@@ -89,19 +95,35 @@ impl List {
             self.is_behind = self.options.values != now.values;
         } else {
             self.options = now.clone();
+            self.found = None;
             self.is_waiting = false;
             self.is_behind = false;
         }
     }
 
-    /// Whether the search field leaves `value` in the list.
-    fn is_wanted(&self, section: Section, value: &Value) -> bool {
+    fn look_for(&mut self, search: String) {
+        self.search = search;
+        self.found = None;
+        self.wants_top = true;
+    }
+
+    /// The options that have what is searched for, and those that are checked,
+    /// since these can always be unchecked.
+    fn shown(&mut self, section: Section, filter: &Filter) -> Vec<&(Value, usize)> {
         let search = self.search.trim();
-        search.is_empty()
-            || match value {
+        let found = self.found.get_or_insert_with(|| {
+            let has_it = |(value, _): &(Value, usize)| match value {
+                _ if search.is_empty() => true,
                 Value::Name(name) => name.contains(search),
                 _ => Name::new(names::name(section, value)).contains(search),
-            }
+            };
+            self.options.values.iter().map(has_it).collect()
+        });
+        let options = self.options.values.iter().zip(found);
+        options
+            .filter(|((value, _), has_it)| **has_it || filter.is_checked(section, value))
+            .map(|(option, _)| option)
+            .collect()
     }
 }
 
@@ -307,4 +329,41 @@ fn push_pin(painter: &Painter, center: Pos2, is_set: bool, color: Color32) {
     painter.line_segment([at(-4.0, -5.5), at(4.0, -5.5)], stroke);
     painter.line_segment([at(-4.8, 0.8), at(4.8, 0.8)], stroke);
     painter.line_segment([at(0.0, 0.8), at(0.0, 6.0)], stroke);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_is_done_again_only_for_other_text_or_options() {
+        const CAMERA: Section = Section::Camera;
+        let options = |names: &[&str]| Options {
+            values: names
+                .iter()
+                .map(|name| (Value::Name(Name::new(*name)), 1))
+                .collect(),
+            unread: 0,
+        };
+        let mut list = List::default();
+        list.follow(&options(&["R5", "R6", "X100"]), 1, false);
+        let texts = |list: &mut List| -> Vec<String> {
+            let shown = list.shown(CAMERA, &Filter::default());
+            shown.iter().map(|(v, _)| names::name(CAMERA, v)).collect()
+        };
+        assert_eq!(texts(&mut list), ["R5", "R6", "X100"]);
+        list.look_for("r".to_owned());
+        assert!(list.found.is_none());
+        assert_eq!(texts(&mut list), ["R5", "R6"]);
+
+        // The same count, and one while the pointer is on the rows.
+        let next = options(&["R3", "R5", "X100"]);
+        list.follow(&options(&["R5", "R6", "X100"]), 1, false);
+        list.follow(&next, 2, true);
+        assert!(list.found.is_some());
+        assert_eq!(texts(&mut list), ["R5", "R6"]);
+        list.follow(&next, 2, false);
+        assert!(list.found.is_none());
+        assert_eq!(texts(&mut list), ["R3", "R5"]);
+    }
 }

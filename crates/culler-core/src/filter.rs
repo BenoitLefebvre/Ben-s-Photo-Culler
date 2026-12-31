@@ -202,9 +202,20 @@ pub struct ReadFacts<'a> {
     /// In any order and spelling, with repeats.
     pub keywords: &'a [String],
     pub copyright: &'a str,
-    /// The sidecar cannot be read, and it may have other keywords and another
-    /// copyright notice than these.
-    pub is_sidecar_unreadable: bool,
+    pub sidecar: Sidecar,
+}
+
+/// Whether it is known what the sidecar says. It may have other keywords and
+/// another copyright notice than the file, and another rotation and crop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sidecar {
+    /// Also if there is none.
+    #[default]
+    Known,
+    /// It has not been read yet.
+    Awaited,
+    /// It cannot be read.
+    Unreadable,
 }
 
 /// The checked values of each section. The default filters nothing out.
@@ -473,12 +484,22 @@ fn each_value<'a>(
             let Some(read) = &facts.read else {
                 return false;
             };
+            let needs_sidecar = matches!(
+                section,
+                Section::Keywords
+                    | Section::Copyright
+                    | Section::Orientation
+                    | Section::AspectRatio
+            );
+            if needs_sidecar && read.sidecar == Sidecar::Awaited {
+                return false;
+            }
             let name = |text: &'a str| match text {
                 "" => Found::Value(Value::Missing),
                 text => Found::Name(text),
             };
             match section {
-                Section::Keywords | Section::Copyright if read.is_sidecar_unreadable => {
+                Section::Keywords | Section::Copyright if read.sidecar == Sidecar::Unreadable => {
                     one(Some(Value::Unknown));
                 }
                 Section::Keywords if read.keywords.is_empty() => visit(name("")),
@@ -901,7 +922,7 @@ mod tests {
         let facts = ReadFacts {
             keywords: &keywords,
             copyright: "Someone",
-            is_sidecar_unreadable: true,
+            sidecar: Sidecar::Unreadable,
             ..ReadFacts::default()
         };
         let photos = read(vec![facts, ReadFacts::default()]);
@@ -912,6 +933,30 @@ mod tests {
             filter.all_keywords = true;
             assert!(passes(&filter, &photos[0].0, &photos[0].1));
             assert!(!passes(&filter, &photos[1].0, &photos[1].1));
+        }
+    }
+
+    #[test]
+    fn only_what_a_sidecar_can_change_waits_for_it() {
+        let facts = ReadFacts {
+            size: (3, 2),
+            camera: "R5",
+            iso: Some(100.0),
+            sidecar: Sidecar::Awaited,
+            ..ReadFacts::default()
+        };
+        let photos = read(vec![facts]);
+        for section in Section::ALL {
+            let listed = options(&photos, &Filter::default(), section);
+            let waits = [
+                Section::Keywords,
+                Section::Copyright,
+                Section::Orientation,
+                Section::AspectRatio,
+            ]
+            .contains(&section);
+            assert_eq!(listed.unread, usize::from(waits), "{section:?}");
+            assert_eq!(listed.values.is_empty(), waits, "{section:?}");
         }
     }
 

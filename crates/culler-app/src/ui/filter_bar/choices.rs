@@ -94,8 +94,14 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp, state: &mut BarState, row: Rect) {
     let buttons = each.clone().count() as f32;
     let plain: f32 = each.map(|(section, value)| width(section, value)).sum();
     let plain = plain + 2.0 * APART;
-    let has_numbers = plain + buttons * number <= row.width();
-    let more = if has_numbers { number } else { 0.0 };
+    let more = match plain + buttons * number <= row.width() {
+        true => number,
+        false => 0.0,
+    };
+    // The photos can get another digit, too.
+    let more = state.number.filter(|_| is_held).unwrap_or(more);
+    state.number = Some(more);
+    let has_numbers = more > 0.0;
 
     let mut child = ui.new_child(UiBuilder::new().max_rect(row));
     let area = ScrollArea::horizontal()

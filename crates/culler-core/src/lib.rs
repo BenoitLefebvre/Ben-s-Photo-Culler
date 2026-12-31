@@ -14,7 +14,9 @@ mod stack;
 mod undo;
 mod view;
 
-pub use filter::{ColorMode, Facts, Filter, Name, Options, ReadFacts, Section, Tally, Value};
+pub use filter::{
+    ColorMode, Facts, Filter, Name, Options, ReadFacts, Section, Sidecar, Tally, Value,
+};
 pub use kind::{FileKind, kind_of};
 pub use photo::{Photo, PhotoId, SidecarPath};
 pub use progress::{NextUnreviewed, Progress, is_reviewed, next_unreviewed, progress};

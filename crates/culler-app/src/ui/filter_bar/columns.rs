@@ -289,12 +289,12 @@ fn tick(ui: &Ui, row: Rect, is_checked: bool) -> f32 {
 
 fn search_field(ui: &mut Ui, section: Section, list: &mut List, row: Rect) {
     let place = row.shrink2(vec2(PADDING - 1.0, 3.0));
-    let before = list.search.clone();
+    let mut search = list.search.clone();
     let hint = match section {
         Section::Keywords => "Find a keyword",
         _ => "Find",
     };
-    let field = TextEdit::singleline(&mut list.search)
+    let field = TextEdit::singleline(&mut search)
         .id_salt((section, "search"))
         .hint_text(hint)
         .align(Align2::LEFT_CENTER);
@@ -303,32 +303,27 @@ fn search_field(ui: &mut Ui, section: Section, list: &mut List, row: Rect) {
     if response.gained_focus() {
         ui.scroll_to_rect(row, None);
     }
-    list.wants_top |= list.search != before;
+    if search != list.search {
+        list.look_for(search);
+    }
 }
 
 fn rows(ui: &mut Ui, app: &mut CullerApp, section: Section, list: &mut List, area: Rect) {
-    let shown: Vec<_> = list
-        .options
-        .values
-        .iter()
-        .filter(|(value, _)| {
-            // What is checked can always be unchecked.
-            list.is_wanted(section, value) || app.filter.is_checked(section, value)
-        })
-        .collect();
     let mut scroll = ScrollArea::vertical()
         .id_salt((section, "rows"))
         .auto_shrink(false);
     if std::mem::take(&mut list.wants_top) {
         scroll = scroll.vertical_scroll_offset(0.0);
     }
+    let is_search = !list.search.is_empty();
+    let shown = list.shown(section, &app.filter);
     let mut toggled = None;
     let mut child = ui.new_child(UiBuilder::new().max_rect(area));
     scroll.show_viewport(&mut child, |ui, view| {
         let lines = shown.len().max(1);
         let size = vec2(ui.available_width(), lines as f32 * ROW);
         let (all, _) = ui.allocate_exact_size(size, Sense::hover());
-        if shown.is_empty() && !list.search.is_empty() {
+        if shown.is_empty() && is_search {
             let line = Rect::from_min_size(all.min, vec2(size.x, ROW));
             let text = RichText::new("Nothing contains this text");
             ui.put(line, Label::new(text.color(theme::WEAK_TEXT)).truncate());

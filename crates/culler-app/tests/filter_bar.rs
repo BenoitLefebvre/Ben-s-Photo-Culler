@@ -6,7 +6,7 @@ mod window;
 
 use chrono::{Days, Local, NaiveTime};
 use culler_app::app::Mode;
-use culler_core::{Section, SortKey, Value};
+use culler_core::{Filter, Section, SortKey, Value};
 use eframe::egui::{
     Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Popup, Pos2, Rect,
     TouchPhase, accesskit::Role, pos2, vec2,
@@ -309,6 +309,23 @@ fn a_new_label_does_not_move_what_is_under_the_pointer() {
 }
 
 #[test]
+fn another_digit_does_not_move_what_is_under_the_pointer() {
+    let names: Vec<_> = (1..10).map(|number| format!("{number}.jpg")).collect();
+    let fixture = Fixture::with(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut window = wide(&fixture, 9);
+    window.click("Filter");
+    let place = window.harness.get_by_label("Edited (0)").rect();
+    window.harness.hover_at(place.center());
+    window.harness.run();
+    fixture.photo("10.jpg", RED);
+    window.until_text("No label (10)");
+    assert_eq!(window.harness.get_by_label("Edited (0)").rect(), place);
+    window.harness.hover_at(pos2(900.0, 600.0));
+    window.harness.run();
+    assert!(window.harness.get_by_label("Edited (0)").rect().left() > place.left() + 5.0);
+}
+
+#[test]
 fn another_folder_is_listed_at_once_and_in_its_place() {
     let fixture = many_keywords();
     fs::create_dir(fixture.path("other")).unwrap();
@@ -426,6 +443,80 @@ fn after_a_click_in_the_bar_the_keys_are_for_the_photos() {
     window.click("Camera");
     window.press(Key::ArrowLeft);
     assert_eq!(window.selected(), ["c"]);
+
+    // The button in the toolbar and the one beside it too.
+    for name in ["Filter", "Clear the filter"] {
+        window.app().filter = Filter::default();
+        window.app().filter.toggle(Section::Edits, Value::NotEdited);
+        window.app().settings.shows_filter = name == "Filter";
+        window.harness.run();
+        let label = match name {
+            "Filter" => "Filter, 1 checked",
+            name => name,
+        };
+        window.harness.get_by_label(label).focus();
+        window.harness.run();
+        window.click(label);
+        assert!(!window.app().settings.shows_filter);
+        window.press(Key::Space);
+        assert_eq!(window.app().mode, Mode::Loupe, "{name}");
+        window.press(Key::Space);
+    }
+}
+
+#[test]
+fn all_photos_can_be_selected_after_a_click_in_the_bar() {
+    let fixture = five();
+    let mut window = wide(&fixture, 5);
+    window.click("Filter");
+    window.harness.get_by_label("JPEG (5)").focus();
+    window.harness.run();
+    window.click("JPEG (5)");
+    window
+        .harness
+        .key_press_modifiers(Modifiers::COMMAND, Key::A);
+    window.harness.run();
+    assert_eq!(window.selected(), ["a", "b", "c", "d", "e"]);
+    window.click("Not edited (5)");
+    window.press(Key::Escape);
+    // There is nothing to leave. Neither the checks nor the photos are let go.
+    assert_eq!(window.app().filter.count(), 2);
+    assert!(window.app().settings.shows_filter);
+    assert_eq!(window.selected().len(), 5);
+    window.press(Key::ArrowRight);
+    assert_eq!(window.selected().len(), 1);
+}
+
+#[test]
+fn a_key_together_with_a_check_is_for_the_photo_that_was_selected() {
+    let fixture = five();
+    let mut window = wide(&fixture, 5);
+    window.click("Filter");
+    window.press(Key::ArrowRight);
+    assert_eq!(window.selected(), ["a"]);
+    let pos = window.harness.get_by_label("3 stars (1)").rect().center();
+    window.harness.event(Event::PointerMoved(pos));
+    window.harness.step();
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let key = Event::Key {
+        key: Key::Num2,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let events = &mut window.harness.input_mut().events;
+    events.extend([button(true), button(false), key]);
+    window.harness.run();
+    assert_eq!(window.app().filter.count(), 1);
+    let ratings = ["a", "b", "c", "d", "e"].map(|name| window.rating(name));
+    let expected = [STARS(2), STARS(4), STARS(3), Some(Rating::Rejected), None];
+    assert_eq!(ratings, expected);
 }
 
 #[test]
@@ -1225,6 +1316,12 @@ fn one_of_many_options_is_easy_to_find() {
     assert_eq!(window.shown(), ["22"]);
     window.press(Key::Num3);
     assert_eq!(window.rating("22"), STARS(3), "the click ended the search");
+
+    // One that comes later is found too.
+    window.harness.hover_at(pos2(900.0, 600.0));
+    fixture.write("11.xmp", about(&["Guest 1234"], ""));
+    window.until_text("Guest 1234 (1)");
+    assert!(!has(&window, "Guest 13 (0)"));
 
     // What is checked stays listed.
     window.harness.get_by_role(Role::TextInput).focus();

@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 
 use super::super::{marks, status};
-use super::{draw_cross, names};
+use super::{draw_cross, is_clicked, names};
 use crate::app::{CullerApp, Mode};
 use crate::theme;
 
@@ -18,12 +18,12 @@ pub fn button(ui: &mut Ui, app: &mut CullerApp) {
     let is_shown = app.shows_filter_bar();
     let is_grid = app.mode == Mode::Grid;
     let button = ui.add_enabled_ui(is_grid, |ui| filter_button(ui, is_shown, checks));
-    if button.inner.clicked() && !app.is_dismissing {
+    if is_clicked(app, &button.inner) {
         app.toggle_filter_bar();
     }
     if app.filter.is_on() && !app.shows_filter_bar() {
         let clear = marks::button(ui, vec2(22.0, 22.0), "Clear the filter", false, draw_cross);
-        if clear.clicked() && !app.is_dismissing {
+        if is_clicked(app, &clear) {
             app.filter = Filter::default();
         }
     }
