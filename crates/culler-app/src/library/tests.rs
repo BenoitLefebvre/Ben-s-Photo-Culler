@@ -8,7 +8,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::cache;
-use crate::jobs::{Facts, Job, Made, Origin, Source};
+use crate::jobs::{Facts, Job, Made, Origin, Recipe, Source};
 use crate::moved::{Lot, Moved, Mover};
 use crate::sidecars::SidecarEvent;
 use crate::watch::Changes;
@@ -419,6 +419,43 @@ fn room_for_developing_is_not_made_on_screen() {
     assert_eq!(kept_while(Some(Size::Large)), large);
     assert_eq!(kept_while(Some(Size::Grid)), [true; 6]);
     assert_eq!(kept_while(None), [true; 6]);
+}
+
+/// The decoder of this library does not work, so each try ends at once.
+#[test]
+fn thumbnails_that_gave_way_are_made_again_once() {
+    let mut by_hand = ByHand::new(2);
+    let ids: [PhotoId; 2] = by_hand.ids().try_into().unwrap();
+    for result in by_hand.metadata(&Ok((Arc::default(), None))) {
+        by_hand.library.apply(result);
+    }
+    let image = PixelBuf {
+        width: 1,
+        height: 1,
+        rgb: vec![100; 3],
+    };
+    let library = &mut by_hand.library;
+    for id in &ids {
+        library.states.get_mut(id).unwrap().is_filled = true;
+    }
+    // Only the first one has an image to lose.
+    let source = Arc::clone(&library.states[&ids[0]].source);
+    let key = cache::key(&source, &Recipe::default(), Size::Grid, Look::Original);
+    library
+        .tools
+        .cache
+        .store(key, &image, &FACTS, &source, true);
+    let filled = |library: &Library| ids.map(|id| library.states[&id].is_filled);
+    library.tools.cache.give_way(|| (usize::MAX, true));
+    assert_eq!(library.tools.cache.usage().0, 0);
+    library.refill();
+    assert_eq!(filled(library), [true, true], "the room is still needed");
+    library.tools.cache.give_way(|| (0, false));
+    library.refill();
+    assert_eq!(filled(library), [false, true]);
+    library.states.get_mut(&ids[0]).unwrap().is_filled = true;
+    library.refill();
+    assert_eq!(filled(library), [true, true], "it goes round in circles");
 }
 
 #[test]

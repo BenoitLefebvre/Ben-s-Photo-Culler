@@ -353,6 +353,7 @@ impl Library {
         }
         self.settle_files();
         self.finish_list();
+        self.refill();
         self.update_history();
         if !self.finished.is_empty() {
             self.tools.outbox.wake();

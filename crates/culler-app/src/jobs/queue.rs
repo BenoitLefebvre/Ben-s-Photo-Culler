@@ -42,6 +42,9 @@ const SPARE: usize = 200_000_000;
 /// What compressed images give way to, for an image with every pixel on screen that
 /// does not fit otherwise.
 const LENT: usize = 600_000_000;
+/// All that images with every pixel can take on screen: those that are there, and
+/// what it takes to decode one more.
+pub(crate) const MOST_FOR_FULL: usize = ROOM + LENT;
 /// The most bytes of images to hold while a RAW is developed at `Size::Large`.
 const DEVELOPING_LIMIT: usize = 600_000_000;
 
@@ -424,10 +427,12 @@ impl Queue {
         }
     }
 
-    /// How many bytes compressed images have to give up for now.
-    pub fn lent(&self) -> usize {
+    /// How many bytes compressed images have to give up for now, and whether that
+    /// is for an image with every pixel.
+    pub fn lent(&self) -> (usize, bool) {
         let state = self.lock();
-        (state.held + state.work()).saturating_sub(ROOM).min(LENT)
+        let bytes = (state.held + state.work()).saturating_sub(ROOM).min(LENT);
+        (bytes, state.taken.iter().any(|taken| taken.key.1.is_full()))
     }
 
     /// Says how many bytes of images must stay in memory. Work has to do with
@@ -1251,12 +1256,26 @@ mod tests {
         queue.set_held(held);
         queue.put(job(2, GRID), true);
         assert_eq!(photos(&take_all(&queue)), [2]);
-        assert_eq!(queue.lent(), 0);
+        assert_eq!(queue.lent(), (0, false));
         queue.put(sized(4, FULL, 102), true);
         assert_eq!(photos(&take_all(&queue)), [4]);
         let more = held + queue.lock().work() - ROOM;
         assert!((1..LENT).contains(&more));
-        assert_eq!(queue.lent(), more);
+        assert_eq!(queue.lent(), (more, true));
+    }
+
+    /// Else a thumbnail that takes this much would push out others, and they it,
+    /// without end.
+    #[test]
+    fn room_lent_to_a_thumbnail_is_not_for_every_pixel() {
+        let queue = Queue::new(8);
+        queue.set_held(ROOM - 100_000_000);
+        let mut large = job(1, GRID);
+        large.needs = 400_000_000;
+        queue.put(large, false);
+        assert_eq!(photos(&take_all(&queue)), [1]);
+        let (bytes, is_for_full) = queue.lent();
+        assert!(bytes > 0 && !is_for_full);
     }
 
     #[test]

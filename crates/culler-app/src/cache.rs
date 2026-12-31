@@ -94,6 +94,10 @@ struct State {
     clock: u64,
     /// What it does without for now, see `give_way`.
     lent: usize,
+    /// What goes for that is to be made again afterwards.
+    is_noting: bool,
+    /// The photos of such images.
+    missing: Vec<Arc<Source>>,
     /// Images removed, to be freed without holding the lock.
     dropped: Vec<Stored>,
     /// The open folder for which there was no more room.
@@ -140,6 +144,12 @@ impl State {
         }
     }
 
+    fn note_missing(&mut self, source: &Arc<Source>) {
+        if self.lent > 0 && self.is_noting {
+            self.missing.push(Arc::clone(source));
+        }
+    }
+
     fn insert(&mut self, key: Hash, stored: Stored, source: Arc<Source>) {
         self.clock += 1;
         self.used += stored.bytes();
@@ -173,6 +183,8 @@ impl State {
             return false;
         }
         for key in &removed {
+            let source = Arc::clone(&self.images[key].source);
+            self.note_missing(&source);
             self.remove(key);
         }
         true
@@ -259,18 +271,32 @@ impl Cache {
             state.insert(key, stored, Arc::clone(source));
         } else if state.lent == 0 {
             state.full_for = Some(Arc::clone(&source.root));
+        } else {
+            state.note_missing(source);
         }
         free_unlocked(state);
     }
 
     /// Does without so many of its bytes from now on, for work that needs them.
-    /// `bytes` is asked under the lock, so that the last answer counts.
-    pub fn give_way(&self, bytes: impl FnOnce() -> usize) {
+    /// `lent` is asked under the lock, so that the last answer counts. It also says
+    /// whether `take_missing` is to tell what went. That must not be so for the
+    /// work of making it again, which would never end.
+    pub fn give_way(&self, lent: impl FnOnce() -> (usize, bool)) {
         let mut state = self.lock();
-        state.lent = bytes();
+        (state.lent, state.is_noting) = lent();
         let limit = self.limit.saturating_sub(state.lent);
         state.shrink(limit, None);
         free_unlocked(state);
+    }
+
+    /// The photos of which images went or were not kept while the room was lent.
+    /// None as long as it is.
+    pub fn take_missing(&self) -> Vec<Arc<Source>> {
+        let mut state = self.lock();
+        match state.lent {
+            0 => std::mem::take(&mut state.missing),
+            _ => Vec::new(),
+        }
     }
 
     /// Keeps images under other names. They are as old as before. All moves of a
@@ -665,7 +691,7 @@ mod tests {
             let cache = Cache::new(600_000_000);
             cache.fill();
             let before = taken();
-            cache.give_way(|| 500_000_000);
+            cache.give_way(|| (500_000_000, true));
             taken() + 400_000_000 < before
         });
         assert!(is_returned);
@@ -678,16 +704,34 @@ mod tests {
         let source = photo_in(&folder("/p"));
         let store = |n| cache.store(number(n), &image(0), &FACTS, &source, false);
         (0..4).for_each(store);
-        cache.give_way(|| 2 * each);
+        cache.give_way(|| (2 * each, true));
         assert_eq!(cache.usage(), (2, 2 * each));
         // The oldest went. The folder is not too large, it only seems so.
         assert!(!cache.touch(&number(1)) && cache.touch(&number(2)));
         store(4);
         assert_eq!(cache.usage().0, 2);
         assert!(!cache.is_full(&source.root));
-        cache.give_way(|| 0);
+        assert_eq!(cache.take_missing(), []);
+        cache.give_way(|| (0, false));
+        // Two that went, and one that was not kept.
+        assert_eq!(cache.take_missing().len(), 3);
+        assert_eq!(cache.take_missing(), []);
         (4..6).for_each(store);
         assert_eq!(cache.usage(), (4, 4 * each));
+    }
+
+    #[test]
+    fn what_goes_for_other_work_is_not_made_again() {
+        let each = one();
+        let cache = Cache::new(2 * each);
+        let source = photo_in(&folder("/p"));
+        let store = |n| cache.store(number(n), &image(0), &FACTS, &source, false);
+        (0..2).for_each(store);
+        cache.give_way(|| (each, false));
+        store(2);
+        cache.give_way(|| (0, false));
+        assert_eq!(cache.usage().0, 1);
+        assert_eq!(cache.take_missing(), []);
     }
 
     #[test]

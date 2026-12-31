@@ -11,7 +11,8 @@ use super::loupe::{self, Images};
 use super::{inspect, loupe_bar, marks, photo_menu, status};
 use crate::app::{Around, CullerApp, Pane};
 use crate::command::Command;
-use crate::compare::{COUNTS, FRAME, Widths, arrange, fit_line, image_area};
+use crate::compare::{COUNTS, FRAME, Widths, arrange, fit_line, image_area, sharp};
+use crate::jobs::{FULL_RAW, MOST_FOR_FULL};
 use crate::library::Size;
 use crate::theme;
 use crate::zoom::View;
@@ -239,13 +240,13 @@ fn limit_full_images(
     let edge = Size::Large.max_edge().map_or(f32::MAX, |edge| edge as f32);
     let large = |size: &Vec2| bytes(*size * (edge / size.max_elem().max(1.0)).min(1.0));
     // Some is left for thumbnails and warnings.
-    let mut room = app.library.memory_limit() as f32 * 0.95;
-    room -= sizes.iter().map(large).sum::<f32>();
-    let mut order: Vec<_> = (0..panes.len()).collect();
-    order.sort_by_key(|&at| Some(panes[at].id) != focused);
-    for at in order {
-        room -= bytes(sizes[at]);
-        panes[at].has_room = room >= 0.0 || Some(panes[at].id) == focused;
+    let larges = sizes.iter().map(large).sum::<f32>();
+    let room = app.library.memory_limit() as f32 * 0.95 - larges;
+    let focused = panes.iter().position(|pane| Some(pane.id) == focused);
+    let work = (MOST_FOR_FULL as f32 - larges, FULL_RAW as f32);
+    let is_sharp = sharp(&sizes, focused, room, work);
+    for (pane, is_sharp) in panes.iter_mut().zip(is_sharp) {
+        pane.has_room = is_sharp;
     }
 }
 

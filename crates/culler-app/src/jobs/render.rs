@@ -214,8 +214,7 @@ impl Tools {
     }
 
     /// `None` if this takes more memory than planned, which `needs` then says, or
-    /// if it gives
-    /// way to the photo being viewed.
+    /// if it gives way to the photo being viewed.
     fn make(
         &self,
         job: &Job,
@@ -1156,7 +1155,7 @@ mod tests {
         tools.queue.put(job, true);
         let (job, place) = tools.next().unwrap();
         let more = 3 * 305_000_000 + takes - 2_100_000_000;
-        assert_eq!(tools.queue.lent(), more);
+        assert_eq!(tools.queue.lent(), (more, true));
         assert!(tools.cache.usage().1 <= 400_000_000 - more);
         assert_eq!(tools.images().used(), 3 * 305_000_000);
         let finished = Finished::Image {
@@ -1169,7 +1168,7 @@ mod tests {
             decoded: true,
         };
         tools.done(&finished, place);
-        assert_eq!(tools.queue.lent(), 0);
+        assert_eq!(tools.queue.lent().0, 0);
         tools.cache.fill();
         assert!(tools.cache.usage().1 >= before);
     }

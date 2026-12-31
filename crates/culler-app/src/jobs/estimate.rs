@@ -9,6 +9,9 @@ use super::{Job, Look, Size, Task};
 /// For photos whose size is not known yet, unless the file is larger.
 const USUAL_SIZE: (u32, u32) = (8200, 5500);
 
+/// What each pixel of a RAW file takes while all of them are developed.
+pub(crate) const FULL_RAW: usize = 14;
+
 /// The most bytes that `job` takes at one time, for the usual files if the decoder
 /// has not said it yet. The numbers for RAW files were measured with 45 and 102
 /// megapixels.
@@ -24,7 +27,7 @@ pub(super) fn bytes(job: &Job) -> usize {
             pixels * 22 / 10 + result * 1_000_000
         }
         // Without a JPEG of this size in the file, all of it is developed.
-        Task::Image(Size::Full, _) if kind == Some(FileKind::Raw) => pixels * 14,
+        Task::Image(Size::Full, _) if kind == Some(FileKind::Raw) => pixels * FULL_RAW,
         Task::Image(Size::Full, _) if kind == Some(FileKind::Jpeg) => pixels * 10,
         Task::Image(Size::Full, _) => usual_bytes((width, height), None) as usize,
         Task::Image(size, _) => {

@@ -543,6 +543,23 @@ impl Library {
         }
     }
 
+    /// Makes thumbnails again that had to go for an image with every pixel.
+    pub(super) fn refill(&mut self) {
+        let missing = self.tools.cache.take_missing();
+        let here = missing
+            .iter()
+            .filter(|source| Arc::ptr_eq(&source.root, &self.root));
+        let ids: HashSet<_> = here
+            .filter_map(|source| self.ids.get(&source.path))
+            .collect();
+        for id in ids.into_iter().copied().collect::<Vec<_>>() {
+            if let Some(state) = self.states.get_mut(&id) {
+                state.is_filled = false;
+                self.fill(id);
+            }
+        }
+    }
+
     /// Queues what every photo needs, whether it is on screen or not: the
     /// metadata, and the thumbnail.
     pub(super) fn fill(&mut self, id: PhotoId) {

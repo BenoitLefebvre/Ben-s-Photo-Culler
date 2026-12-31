@@ -21,7 +21,8 @@ use crate::moved::{Gate, Moved};
 use crate::sidecars::SidecarEvent;
 use crate::watch::Changes;
 
-pub(crate) use queue::{Place, Queue};
+pub(crate) use estimate::FULL_RAW;
+pub(crate) use queue::{MOST_FOR_FULL, Place, Queue};
 pub(crate) use render::{Tools, work};
 
 /// How large an image is. The number of pixels is that of the longer side,
