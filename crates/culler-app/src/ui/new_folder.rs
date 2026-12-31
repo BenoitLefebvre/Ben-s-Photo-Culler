@@ -97,6 +97,8 @@ pub fn field(ui: &mut Ui, app: &mut CullerApp, rect: Rect, font: FontId) {
         .font(font)
         .margin(Margin::symmetric(3, 1))
         .desired_width(f32::INFINITY)
+        // Else it is a little too high beside the icon.
+        .align(Align2::LEFT_CENTER)
         // Else egui takes the keyboard away at Escape and Tab before the letters
         // typed just before have arrived.
         .event_filter(EventFilter {
