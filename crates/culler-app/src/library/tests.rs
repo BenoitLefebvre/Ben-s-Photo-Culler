@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::jobs::{Job, Made};
 use crate::moved::{Lot, Moved, Mover};
-use crate::sidecars::SidecarEvent;
+use crate::sidecars::{SaveStep, SidecarEvent, SidecarStore};
 use crate::watch::Changes;
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -700,17 +700,6 @@ fn swap_while_loading(before: impl Fn(&mut ByHand), after: impl Fn(&mut ByHand))
     let mover = mover.unwrap();
     let paths = by_hand.paths();
     let photos = by_hand.library.photos.clone();
-    for extension in ["xmp", "jpg"] {
-        let [a, b] = [0, 1].map(|n: usize| paths[n].with_extension(extension));
-        let aside = by_hand.folder.path().join("aside");
-        fs::rename(&a, &aside).unwrap();
-        fs::rename(&b, &a).unwrap();
-        fs::rename(&aside, &b).unwrap();
-    }
-    before(&mut by_hand);
-    by_hand.library.ratings.load_more();
-    by_hand.until(|library| library.states.values().all(|state| state.is_answered));
-    after(&mut by_hand);
     let moved = |from: usize, to: usize| {
         let to = Photo {
             primary: photos[to].primary.clone(),
@@ -719,8 +708,43 @@ fn swap_while_loading(before: impl Fn(&mut ByHand), after: impl Fn(&mut ByHand))
         };
         (photos[from].primary.clone(), Some(to))
     };
-    let unit = |lot: &mut Lot| lot.unit(&[&paths[0], &paths[1]], || vec![moved(0, 1), moved(1, 0)]);
-    mover.run(unit).unwrap();
+    let aside = by_hand.folder.path().join("aside");
+    let (reached, moments) = crossbeam_channel::unbounded();
+    let (go_on, orders) = crossbeam_channel::unbounded::<()>();
+    let pause = || {
+        reached.send(()).unwrap();
+        orders.recv().unwrap();
+    };
+    let swap = || {
+        for extension in ["xmp", "jpg"] {
+            let [a, b] = [0, 1].map(|n: usize| paths[n].with_extension(extension));
+            fs::rename(&a, &aside).unwrap();
+            if extension == "jpg" {
+                pause();
+            }
+            fs::rename(&b, &a).unwrap();
+            fs::rename(&aside, &b).unwrap();
+        }
+        pause();
+        vec![moved(0, 1), moved(1, 0)]
+    };
+    let unit = |lot: &mut Lot| lot.unit(&[&paths[0], &paths[1]], swap);
+    std::thread::scope(|scope| {
+        // As the app does it: within the lot, which no scan can look into. One
+        // that did would take the first photo for deleted.
+        let work = scope.spawn(|| mover.run(unit).unwrap());
+        moments.recv_timeout(LIMIT).unwrap();
+        by_hand.library.watch.as_ref().unwrap().rescan();
+        std::thread::sleep(Duration::from_millis(20));
+        go_on.send(()).unwrap();
+        moments.recv_timeout(LIMIT).unwrap();
+        before(&mut by_hand);
+        by_hand.library.ratings.load_more();
+        by_hand.until(|library| library.states.values().all(|state| state.is_answered));
+        after(&mut by_hand);
+        go_on.send(()).unwrap();
+        work.join().unwrap();
+    });
     drop(mover);
     by_hand.until(|library| library.frozen.is_empty());
     by_hand.until_saved();
@@ -752,10 +776,16 @@ fn assert_undo_finds_one_star(mut by_hand: ByHand, name: &str) {
     assert_eq!(by_hand.on_disk(name), Some(Rating::Stars(5)));
     // As `poll` does.
     by_hand.library.update_history();
-    by_hand.library.undo();
+    let next = by_hand.library.undo.next_undo().cloned();
+    let listed: Vec<_> = (by_hand.library.photos.iter())
+        .map(|photo| (photo.id, photo.primary.clone(), photo.xmp.rating))
+        .collect();
+    let changed = by_hand.library.undo();
     by_hand.until_saved();
     assert_eq!(by_hand.library.notice(), None);
-    assert_eq!(by_hand.on_disk(name), Some(Rating::Stars(1)));
+    let now = by_hand.on_disk(name);
+    let one = Some(Rating::Stars(1));
+    assert_eq!(now, one, "changed {changed:?} by {next:?} of {listed:?}");
 }
 
 #[test]
@@ -792,4 +822,167 @@ fn undo_knows_the_rating_from_before_one_given_just_before_a_move() {
     by_hand.until(|library| library.frozen.is_empty());
     by_hand.until_saved();
     assert_undo_finds_one_star(by_hand, "0000.jpg");
+}
+
+/// Where undo comes while the rating before it is being saved.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stopped {
+    Never,
+    HasRead,
+    IsReplacing,
+}
+
+/// Rates a photo and takes that back while the save is `stopped`, after `seen` of
+/// its events. All files get the same time, as on a drive with coarse ones, and
+/// have the same size.
+fn undo_during_a_save(stopped: Stopped, seen: usize, is_read: bool, has_sidecar: bool) {
+    let case = format!("{stopped:?}, {seen}, {is_read}, {has_sidecar}");
+    let before = if has_sidecar { 1 } else { 0 };
+    let mut by_hand = ByHand::with(1, |folder| {
+        if has_sidecar {
+            let sidecar = culler_xmp::apply(None, &rate(1), "2026", "JPG").unwrap();
+            fs::write(folder.join("0000.xmp"), sidecar).unwrap();
+        }
+    });
+    let (sender, events) = crossbeam_channel::unbounded();
+    let outbox = Arc::clone(&by_hand.library.tools.outbox);
+    std::thread::spawn(move || {
+        for event in events {
+            outbox.send(Finished::Sidecar(event));
+        }
+    });
+    let (reached, moments) = crossbeam_channel::unbounded();
+    let (go_on, orders) = crossbeam_channel::unbounded::<()>();
+    let pause = move |step, path: &Path| {
+        let is_replacing = match step {
+            SaveStep::BeforeApply => false,
+            SaveStep::BeforeCommit => true,
+            SaveStep::AfterLoad => return,
+        };
+        for entry in fs::read_dir(path.parent().unwrap()).unwrap().flatten() {
+            let name = entry.file_name();
+            if is_replacing && name.to_string_lossy().ends_with(".culler-tmp") {
+                let file = fs::File::options().write(true).open(entry.path()).unwrap();
+                let time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+                file.set_modified(time).unwrap();
+            }
+        }
+        let now = match is_replacing {
+            false => Stopped::HasRead,
+            true => Stopped::IsReplacing,
+        };
+        if stopped == now {
+            let _ = reached.send(());
+            // Goes on by itself once the test has let go.
+            let _ = orders.recv();
+        }
+    };
+    *by_hand.library.ratings.store() = SidecarStore::with_pause(sender, pause);
+    let no_metadata = Ok((Arc::default(), None));
+    if is_read {
+        for result in by_hand.metadata(&no_metadata) {
+            by_hand.library.apply(result);
+        }
+    }
+    let ids = by_hand.ids();
+    by_hand.library.mark(&ids, rate(5));
+    let is_sent = is_read || has_sidecar;
+    if is_sent && stopped != Stopped::Never {
+        moments.recv_timeout(LIMIT).expect("no save");
+    } else if is_sent {
+        for _ in 0..seen {
+            by_hand.step();
+        }
+    }
+    by_hand.library.update_history();
+    assert_eq!(by_hand.library.undo(), ids, "{case}");
+    let shown = by_hand.library.photos[0].xmp.rating;
+    assert_eq!(shown.map_or(0, stars), before, "{case}");
+    drop(go_on);
+    by_hand.until_saved();
+    assert_eq!(by_hand.library.notice(), None, "{case}");
+    let shown = by_hand.library.photos[0].xmp.rating;
+    assert_eq!(shown.map_or(0, stars), before, "{case}");
+    let on_disk = by_hand.on_disk("0000.jpg");
+    assert_eq!(on_disk.map_or(0, stars), before, "{case}");
+}
+
+fn stars(rating: Rating) -> u8 {
+    match rating {
+        Rating::Stars(stars) => stars,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn undo_counts_at_every_moment_of_the_save_before() {
+    for is_read in [false, true] {
+        for has_sidecar in [false, true] {
+            for seen in 0..=2 {
+                undo_during_a_save(Stopped::Never, seen, is_read, has_sidecar);
+            }
+            undo_during_a_save(Stopped::HasRead, 0, is_read, has_sidecar);
+            undo_during_a_save(Stopped::IsReplacing, 0, is_read, has_sidecar);
+        }
+    }
+}
+
+/// Else the user would take the rating for undone.
+#[test]
+fn undo_says_so_if_the_photo_is_not_in_the_list() {
+    let mut by_hand = ByHand::new(2);
+    for result in by_hand.metadata(&Ok((Arc::default(), None))) {
+        by_hand.library.apply(result);
+    }
+    let ids = by_hand.ids();
+    by_hand.library.mark(&ids[..1], rate(5));
+    by_hand.until_saved();
+    // As an app does that saves in two steps, or the user in the Finder.
+    let [photo, aside] = ["0000.jpg", "aside"].map(|name| by_hand.folder.path().join(name));
+    fs::rename(&photo, &aside).unwrap();
+    by_hand.library.watch.as_ref().unwrap().rescan();
+    by_hand.until(|library| library.states.len() == 1);
+    assert_eq!(by_hand.library.undo(), []);
+    let gone = "“0000.jpg” is not in the list any more, so its rating was not changed.";
+    assert_eq!(by_hand.library.notice(), Some(gone));
+    assert_eq!(by_hand.library.redo(), []);
+    assert_eq!(by_hand.library.notice(), Some(gone));
+    // It is back, and nothing is forgotten.
+    fs::rename(&aside, &photo).unwrap();
+    by_hand.library.watch.as_ref().unwrap().rescan();
+    by_hand.until(|library| library.states.len() == 2);
+    assert_eq!(by_hand.library.undo(), ids[..1]);
+    assert_eq!(by_hand.library.notice(), None);
+    by_hand.until_saved();
+    assert_eq!(by_hand.on_disk("0000.jpg"), Some(Rating::Stars(0)));
+}
+
+/// While a card is being copied, the RAW can come after its JPEG was rated, also
+/// while that is being saved.
+#[test]
+fn undo_reaches_a_jpeg_whose_raw_has_come_since() {
+    for is_saved in [true, false] {
+        let mut by_hand = ByHand::new(1);
+        for result in by_hand.metadata(&Ok((Arc::default(), None))) {
+            by_hand.library.apply(result);
+        }
+        let ids = by_hand.ids();
+        by_hand.library.mark(&ids, rate(5));
+        if is_saved {
+            by_hand.until_saved();
+        }
+        let raw = by_hand.folder.path().join("0000.cr3");
+        fs::write(&raw, "").unwrap();
+        by_hand.library.watch.as_ref().unwrap().rescan();
+        by_hand.until(|library| library.photos[0].primary == raw);
+        assert_eq!(by_hand.ids(), ids);
+        by_hand.until_saved();
+        assert_eq!(by_hand.on_disk("0000.jpg"), Some(Rating::Stars(5)));
+        assert_eq!(by_hand.library.photos[0].xmp.rating, Some(Rating::Stars(5)));
+        by_hand.library.update_history();
+        assert_eq!(by_hand.library.undo(), ids);
+        by_hand.until_saved();
+        assert_eq!(by_hand.on_disk("0000.jpg"), Some(Rating::Stars(0)));
+        assert!(!by_hand.folder.path().join("0000.jpg.xmp").exists());
+    }
 }

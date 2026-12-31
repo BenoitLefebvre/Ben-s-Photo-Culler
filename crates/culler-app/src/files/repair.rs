@@ -73,8 +73,9 @@ pub fn leftover(path: &Path) -> Option<Leftover> {
     })
 }
 
-/// The folders that earlier work is about, and the main files of its photos,
-/// before and after.
+/// The folders that earlier work is about, and the files of its photos without the
+/// sidecars, before and after: until it is put right, each can be listed as a photo
+/// of its own.
 pub(super) fn contents(path: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let Ok(Some(Left {
         record: Some(record),
@@ -92,7 +93,7 @@ pub(super) fn contents(path: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut photos = HashSet::new();
     for (role, end) in ends {
         folders.insert(folder(end).to_owned());
-        if role == Role::Photo {
+        if role != Role::Sidecar {
             photos.insert(end.clone());
         }
     }
@@ -159,8 +160,8 @@ pub(super) fn repair_with(path: &Path, tools: &Tools) -> Repaired {
     repair_noting(path, tools, &mut Vec::new())
 }
 
-/// The same. `taken_back` gets each move of a photo's file, in order, also if
-/// this panics.
+/// The same. `taken_back` gets each move of a file but sidecars, in order, also if
+/// this panics. That includes a move to another drive that ends here.
 pub(super) fn repair_noting(path: &Path, tools: &Tools, taken_back: &mut Vec<Step>) -> Repaired {
     let over = |lines| Repaired {
         lines,
@@ -934,7 +935,7 @@ fn carry_out(
                     }
                     return Err(failed(&step.from, problem, steps.len() - number));
                 }
-                if step.role == Role::Photo {
+                if step.role != Role::Sidecar {
                     taken_back.push(step.clone());
                 }
             }
@@ -943,7 +944,10 @@ fn carry_out(
         Repair::InBothPlaces { to_compare } => {
             check_sidecars(begun, false, known)?;
             finish_move(&photo, to_compare, tools)
-                .map_err(|line| format!("{line} {}", whereabouts(started, None, known)))
+                .map_err(|line| format!("{line} {}", whereabouts(started, None, known)))?;
+            let photos = begun.unit.steps.iter();
+            taken_back.extend(photos.filter(|step| step.role != Role::Sidecar).cloned());
+            Ok(())
         }
     }
 }

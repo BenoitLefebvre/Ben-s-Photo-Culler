@@ -1142,6 +1142,37 @@ fn ratings_are_saved_before_the_photos_leave() {
     end(&mut window, &desk.system, &[], true);
 }
 
+/// A pair, whose sidecar is there, and a photo that has none yet.
+#[test]
+fn a_rating_given_just_before_the_drop_goes_along_and_comes_back() {
+    let desk = Desk::new();
+    let mut window = desk.window();
+    select(&mut window, &["a", "b"]);
+    let to = tile(&window, "Out");
+    drag(&mut window, "b", to);
+    let ids = [window.id("a"), window.id("b")];
+    window.app().library.mark(&ids, rate(5));
+    assert!(window.app().library.pending_saves() > 0);
+    drop_photos(&mut window, to);
+    until_done(&mut window);
+    window.until("the ratings", |app| app.library.pending_saves() == 0);
+    let out = desk.path("Out");
+    let files = ["a.cr3", "a.jpg", "a.xmp", "b.jpg", "b.xmp"];
+    assert_eq!(names(&out), files);
+    let is_five = |folder: &Path| {
+        ["a.xmp", "b.xmp"].iter().all(|name| {
+            let data = culler_xmp::parse(&fs::read(folder.join(name)).unwrap()).unwrap();
+            data.rating == rate(5).rating
+        })
+    };
+    assert!(is_five(&out));
+    window.app().run(Command::Undo);
+    until_done(&mut window);
+    assert!(is_five(desk.fixture.folder.path()));
+    assert_eq!(names(&out), [""; 0]);
+    assert_eq!(window.app().library.errors(), [""; 0]);
+}
+
 #[test]
 fn ratings_that_take_too_long_do_not_hold_the_photos_back() {
     let desk = Desk::new();
@@ -1411,4 +1442,103 @@ fn photos_go_to_a_folder_whose_name_was_just_typed_and_undo_takes_both_back() {
             assert_eq!(window.app().library.errors(), [""; 0], "{when}");
         }
     }
+}
+
+/// The same window, but as a filmstrip.
+#[track_caller]
+fn strip(desk: &Desk, config: Config) -> Window {
+    let mut window = desk.window_with(config);
+    window.click("Filmstrip");
+    window.harness.run_steps(3);
+    window
+}
+
+/// Rates what is highlighted, and drags `photo` to `to` in the very next frames.
+fn rate_and_drag(window: &mut Window, photo: &str, to: Pos2) {
+    window.harness.run_steps(30);
+    let from = cell(window, photo);
+    move_to(window, from);
+    for pressed in [true, false] {
+        window.harness.input_mut().events.push(Event::Key {
+            key: Key::Num5,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+    }
+    window.harness.step();
+    assert_eq!(window.rating(photo), rate(5).rating);
+    button(window, from, true);
+    window.harness.hover_at(from + (to - from) / 2.0);
+    window.harness.step();
+    window.harness.hover_at(to);
+    window.harness.step();
+}
+
+fn is_five(folder: &Path, names: &[&str]) -> bool {
+    names.iter().all(|name| {
+        let data = fs::read(folder.join(name)).unwrap();
+        culler_xmp::parse(&data).unwrap().rating == rate(5).rating
+    })
+}
+
+/// A pair with a sidecar, and a photo that has none yet.
+#[test]
+fn a_rating_goes_along_from_the_filmstrip_to_a_folder_and_comes_back() {
+    let desk = Desk::new();
+    let mut window = strip(&desk, desk.config());
+    window.app().settings.tab = Tab::Favorites;
+    window.app().settings.favorites = vec![desk.path("Picks")];
+    window.harness.run_steps(3);
+    select(&mut window, &["a", "b"]);
+    let to = row(&window, "Picks");
+    rate_and_drag(&mut window, "b", to);
+    drop_photos(&mut window, to);
+    until_done(&mut window);
+    window.until("the ratings", |app| app.library.pending_saves() == 0);
+    let picks = desk.path("Picks");
+    let files = ["a.cr3", "a.jpg", "a.xmp", "b.jpg", "b.xmp"];
+    assert_eq!(names(&picks), files);
+    assert!(is_five(&picks, &["a.xmp", "b.xmp"]));
+    // The next photo is on screen, with no rating.
+    assert_eq!(window.selected(), ["c"]);
+    assert_eq!(window.rating("c"), None);
+    window.app().run(Command::Undo);
+    until_done(&mut window);
+    assert!(is_five(desk.fixture.folder.path(), &["a.xmp", "b.xmp"]));
+    assert_eq!(names(&picks), [""; 0]);
+    assert!(!desk.path("c.xmp").exists());
+    assert_eq!(window.app().library.errors(), [""; 0]);
+}
+
+#[test]
+fn a_rating_is_saved_before_a_photo_leaves_the_filmstrip_for_another_app() {
+    let desk = Desk::new();
+    let mut config = desk.config();
+    let start = config.drag.start;
+    let (saved, folder) = (Rc::new(Cell::new(false)), desk.path(""));
+    let was_saved = Rc::clone(&saved);
+    config.drag.start = Box::new(move |frame, files, label, done| {
+        let is_there = folder.join("b.xmp").exists();
+        was_saved.set(is_there && is_five(&folder, &["a.xmp", "b.xmp"]));
+        start(frame, files, label, done)
+    });
+    let mut window = strip(&desk, config);
+    select(&mut window, &["a", "b"]);
+    let start = Instant::now();
+    rate_and_drag(&mut window, "b", OUTSIDE);
+    while desk.system.started().is_empty() {
+        assert!(start.elapsed() < LIMIT);
+        window.harness.step();
+    }
+    let is_late = start.elapsed() > Duration::from_millis(100);
+    assert!(saved.get() || is_late, "the ratings are on disk");
+    let files = vec![desk.path("a.cr3"), desk.path("b.jpg")];
+    assert_eq!(desk.system.started(), [(files, "2 photos".to_owned())]);
+    end(&mut window, &desk.system, &[], true);
+    window.until("the ratings", |app| app.library.pending_saves() == 0);
+    assert_eq!(window.selected(), ["a", "b"]);
+    assert!(is_five(&desk.path(""), &["a.xmp", "b.xmp"]));
+    assert_eq!(desk.names().len(), 9, "only b.xmp is new");
 }

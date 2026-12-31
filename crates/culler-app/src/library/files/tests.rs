@@ -17,6 +17,8 @@ use crate::jobs::Finished;
 use crate::library::LibraryConfig;
 use crate::watch::Changes;
 
+mod edges;
+
 const LIMIT: Duration = Duration::from_secs(120);
 
 /// A folder of photos, open in a library, and another folder beside it.
@@ -930,6 +932,146 @@ fn a_held_rating_follows_a_photo_that_the_repair_takes_back() {
     assert_eq!(rating_in(&desk.path("in/a.xmp")), Some(Rating::Stars(3)));
     assert_eq!(desk.library.unsaved(), []);
     assert_eq!(desk.library.leftover(), None);
+}
+
+/// All places that were told, as names in the folder of the test.
+fn told(desk: &mut Desk) -> Vec<Vec<(String, String)>> {
+    let folder = desk.folder.path().to_owned();
+    let name = |path: PathBuf| path.strip_prefix(&folder).unwrap().display().to_string();
+    let lots = desk.library.take_places().into_iter();
+    lots.map(|lot| {
+        let mut lot: Vec<_> = (lot.into_iter())
+            .map(|(from, to)| (name(from), to.map(name).unwrap_or_default()))
+            .collect();
+        lot.sort();
+        lot
+    })
+    .filter(|lot| !lot.is_empty())
+    .collect()
+}
+
+/// What waits for these photos goes on right after that, so it has to be told
+/// before. They had exchanged their names in part. A rating given meanwhile goes
+/// along, also to the photo at the name in between.
+#[test]
+fn all_follows_the_photos_that_a_repair_by_hand_moves() {
+    let is_failing = Arc::new(AtomicBool::new(false));
+    let repairing = Stop::default();
+    let (fails, stop) = (Arc::clone(&is_failing), repairing.clone());
+    let is_by_hand = Arc::new(AtomicBool::new(false));
+    let by_hand = Arc::clone(&is_by_hand);
+    let names = AtomicUsize::new(0);
+    let hook = move |moment, _: &Path| {
+        // The last of the three moves.
+        if moment == Moment::BeforeName && names.fetch_add(1, Ordering::SeqCst) == 2 {
+            fails.store(true, Ordering::SeqCst);
+        }
+        if fails.load(Ordering::SeqCst) && matches!(moment, Moment::BeforeName | Moment::Step) {
+            return Err(io::Error::other("failed"));
+        }
+        if by_hand.load(Ordering::SeqCst) && moment == Moment::Step {
+            stop.wait();
+        }
+        Ok(())
+    };
+    let mut desk = Desk::with(&["a.cr3", "b.cr3"], Box::new(hook));
+    desk.stops.push(repairing.clone());
+    let ids = desk.listed(2);
+    let order = Order::Rename(ids.iter().copied().zip(["b".into(), "a".into()]).collect());
+    desk.start(&ids, order, false);
+    desk.until(|library| library.leftover().map(|_| ()));
+    assert_ne!(desk.names("in"), ["a.cr3", "b.cr3"], "one is in between");
+    told(&mut desk);
+
+    is_failing.store(false, Ordering::SeqCst);
+    is_by_hand.store(true, Ordering::SeqCst);
+    desk.library.repair_files();
+    desk.until(|_| repairing.is_reached().then_some(()));
+    let photo = desk.path("in/a.cr3");
+    assert!(desk.library.is_to_move(&photo));
+    assert_eq!(told(&mut desk), [[]; 0]);
+    let ids = desk.listed(2);
+    let mut expected = Vec::new();
+    for (id, stars) in ids.iter().zip([3, 4]) {
+        let photo = desk.library.photos().iter().find(|photo| photo.id == *id);
+        let content = fs::read_to_string(&photo.unwrap().primary).unwrap();
+        desk.library.mark(&[*id], rate(stars));
+        expected.push((content, *id, stars));
+    }
+    repairing.open();
+    desk.until(|library| (!library.is_to_move(&photo)).then_some(()));
+    let lots = told(&mut desk);
+    assert_eq!(lots.len(), 1, "{lots:?}");
+    // The one that was at the place of the other is told to be at its own.
+    let is_there = |from: &str, to: &str| lots[0].contains(&(from.into(), to.into()));
+    assert!(is_there("in/a.cr3", "in/b.cr3") || is_there("in/b.cr3", "in/a.cr3"));
+    for name in ["a.cr3", "b.cr3"] {
+        let content = fs::read_to_string(desk.path("in").join(name)).unwrap();
+        assert_eq!(content, format!("photo {name}"));
+    }
+    desk.until(|library| (library.pending_saves() == 0).then_some(()));
+    assert_eq!(desk.library.unsaved(), []);
+    desk.library.watch.as_ref().unwrap().rescan();
+    for (content, id, stars) in expected {
+        let name = content.strip_prefix("photo ").unwrap();
+        let sidecar = desk.path("in").join(name).with_extension("xmp");
+        assert_eq!(rating_in(&sidecar), Some(Rating::Stars(stars)), "{name}");
+        desk.until(|library| {
+            let photo = library.photos().iter().find(|photo| photo.id == id)?;
+            (photo.primary.ends_with(name) && photo.xmp.rating == Some(Rating::Stars(stars)))
+                .then_some(())
+        });
+    }
+}
+
+/// The app is closed during the repair, and the ratings are still held.
+#[test]
+fn a_rating_given_during_a_repair_follows_the_photo_also_when_the_app_ends() {
+    let repairing = Stop::default();
+    let (stop, names) = (repairing.clone(), AtomicUsize::new(0));
+    let by_hand = Arc::new(AtomicBool::new(false));
+    let is_by_hand = Arc::clone(&by_hand);
+    let hook = move |moment, _: &Path| {
+        if !matches!(moment, Moment::BeforeName | Moment::Step) {
+            return Ok(());
+        }
+        if is_by_hand.load(Ordering::SeqCst) {
+            stop.wait();
+            return Ok(());
+        }
+        let is_begun = moment == Moment::BeforeName && names.fetch_add(1, Ordering::SeqCst) < 2;
+        match is_begun || names.load(Ordering::SeqCst) < 3 {
+            true => Ok(()),
+            false => Err(io::Error::other("failed")),
+        }
+    };
+    let mut desk = Desk::with(&["a.cr3", "b.cr3"], Box::new(hook));
+    desk.stops.push(repairing.clone());
+    let ids = desk.listed(2);
+    let order = Order::Rename(ids.iter().copied().zip(["b".into(), "a".into()]).collect());
+    desk.start(&ids, order, false);
+    desk.until(|library| library.leftover().map(|_| ()));
+    by_hand.store(true, Ordering::SeqCst);
+    desk.library.repair_files();
+    desk.until(|_| repairing.is_reached().then_some(()));
+    let mut expected = Vec::new();
+    for (id, stars) in desk.listed(2).into_iter().zip([3, 4]) {
+        let photo = desk.library.photos().iter().find(|photo| photo.id == id);
+        expected.push((fs::read_to_string(&photo.unwrap().primary).unwrap(), stars));
+        desk.library.mark(&[id], rate(stars));
+    }
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            repairing.open();
+        });
+        assert!(desk.library.shutdown());
+    });
+    for (content, stars) in expected {
+        let name = content.strip_prefix("photo ").unwrap();
+        let sidecar = desk.path("in").join(name).with_extension("xmp");
+        assert_eq!(rating_in(&sidecar), Some(Rating::Stars(stars)), "{name}");
+    }
 }
 
 #[test]

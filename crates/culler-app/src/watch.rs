@@ -30,9 +30,15 @@ const CHECK: Duration = Duration::from_secs(2);
 /// What is different from the last time. The photos have no ids yet.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Changes {
-    /// Photos whose path is listed in another form than the app gave it. They
-    /// come first: the rest names the paths as listed.
+    /// Photos whose path is listed in another form than the app gave it. They come
+    /// first: the rest names the paths as listed.
     pub moved: Vec<Moved>,
+    /// JPEG and HEIF files that were photos of their own and now belong to a RAW that
+    /// has come beside them. These are also `removed`, and the RAW is `added`.
+    pub joined: Vec<(PathBuf, PathBuf)>,
+    /// RAW files that are gone while a JPEG or HEIF of theirs has stayed, which is a
+    /// photo of its own now. Also in `removed` and `added`.
+    pub parted: Vec<(PathBuf, PathBuf)>,
     pub added: Vec<Photo>,
     pub changed: Vec<Photo>,
     pub removed: Vec<PathBuf>,
@@ -345,14 +351,21 @@ impl FolderWatcher {
                 ..photo
             };
             let mut before = old.remove(&photo.primary);
+            let other = other_forms.get(&photo.primary).cloned();
             if before.is_none()
-                && let Some(other) = other_forms.get(&photo.primary)
+                && let Some(other) = &other
             {
                 before = old.remove(other);
                 changes.moved.push(Moved {
                     from: other.clone(),
                     to: Some(photo.clone()),
                 });
+            }
+            if before.is_none() {
+                // They are left in `old`, so they are reported as removed too.
+                let parts = photo.paired.iter().filter(|path| old.contains_key(*path));
+                let joined = parts.map(|part| (part.clone(), photo.primary.clone()));
+                changes.joined.extend(joined);
             }
             // A sidecar that is gone counts too.
             if before.as_ref().is_some_and(|before| news.concerns(before))
@@ -366,6 +379,12 @@ impl FolderWatcher {
                 Some(_) => {}
             }
             self.known.insert(photo.primary.clone(), photo);
+        }
+        let added: HashSet<_> = changes.added.iter().map(|photo| &photo.primary).collect();
+        for before in old.values() {
+            let left = before.paired.iter().find(|part| added.contains(part));
+            let parted = left.map(|part| (before.primary.clone(), part.clone()));
+            changes.parted.extend(parted);
         }
         changes.removed = old.into_keys().collect();
         changes

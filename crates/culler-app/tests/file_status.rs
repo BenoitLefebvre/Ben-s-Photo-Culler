@@ -205,7 +205,9 @@ fn the_number_of_selected_photos_is_never_cut_off() {
         let (_folder, decoder) = stuck_at(&last);
         let mut config = working(&fixture);
         config.library.decoder = decoder;
-        config.library.workers = 2;
+        // One is stuck, one stays free for what is on screen, and one has to read a
+        // photo again if it was renamed while it was read.
+        config.library.workers = 3;
         let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
         window.app().open(fixture.folder.path().to_owned());
         window.until("the list", |app| app.selection.visible().len() == count);
@@ -511,7 +513,7 @@ fn photos_of_work_that_was_cut_off_can_be_found_and_new_work_waits() {
     let shown = Arc::<Mutex<Vec<PathBuf>>>::default();
     let mut config = working(&fixture);
     let to = Arc::clone(&shown);
-    config.other_apps.show = Arc::new(move |files| to.lock().unwrap().extend_from_slice(files));
+    config.other_apps.show = Arc::new(move |files, _| to.lock().unwrap().extend_from_slice(files));
     let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
     window.app().open(fixture.folder.path().to_owned());
     window.until_text("Moving of 1 photo was cut off");

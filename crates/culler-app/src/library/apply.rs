@@ -102,11 +102,23 @@ impl Library {
     /// given up.
     pub(super) fn apply_last(&mut self, finished: Finished) -> bool {
         if let Finished::Files(event) = finished {
-            // How it ended is told. That is not about ratings.
-            if let FileEvent::Finished(_) = event {
+            // How it ended is told. Ratings have to go where a repair puts the
+            // photos.
+            let given_up = |library: &Self| {
+                let unsaved = library.ratings.unsaved();
+                unsaved
+                    .iter()
+                    .filter(|change| change.reason.is_some())
+                    .count()
+            };
+            let before = given_up(self);
+            if let FileEvent::Finished(_)
+            | FileEvent::Repairing { .. }
+            | FileEvent::Repaired { .. } = event
+            {
                 self.apply_file_event(event);
             }
-            return true;
+            return given_up(self) <= before;
         }
         let before = self.errors.len();
         if matches!(
@@ -117,6 +129,7 @@ impl Library {
                 | Finished::Thaw(_)
         ) {
             self.apply(finished);
+            self.settle_repair();
         }
         self.errors.len() == before
     }
@@ -362,10 +375,14 @@ impl Library {
         self.finish_list();
         if !changes.moved.is_empty() {
             self.note_respelled(&changes.moved);
-            self.relocate(&changes.moved);
+            self.relocate(&changes.moved, false);
             for to in changes.moved.iter().filter_map(|moved| moved.to.as_ref()) {
                 self.ratings.reload(&to.primary);
             }
+        }
+        let joined = self.join_before(&mut changes);
+        for (raw, part) in &changes.parted {
+            self.ratings.part(raw, part);
         }
         // The app may have moved a photo to where a scan then finds it anew.
         let known = changes.added.extract_if(.., |photo| {
@@ -373,12 +390,23 @@ impl Library {
             id.is_some_and(|id| self.states.contains_key(id))
         });
         changes.changed.extend(known);
+        // And none may be missing for good because the two do not agree.
+        let ids = &self.ids;
+        let states = &self.states;
+        let unknown = changes.changed.extract_if(.., |photo| {
+            let id = ids.get(&photo.primary);
+            !id.is_some_and(|id| states.contains_key(id))
+        });
+        changes.added.extend(unknown);
         if !changes.removed.is_empty() {
             let removed: HashSet<_> = changes.removed.iter().collect();
             let ids = removed.iter().filter_map(|p| self.ids.get(*p).copied());
             self.drop_photos(&ids.collect());
+            let parts: HashSet<_> = joined.iter().map(|(part, _)| part).collect();
             for primary in &changes.removed {
-                self.ratings.unlist(primary);
+                if !parts.contains(primary) {
+                    self.ratings.unlist(primary, true);
+                }
             }
             // The indices are needed below, and an id can come back.
             self.finish_list();
@@ -416,9 +444,13 @@ impl Library {
             }
             self.ratings.await_embedded(&photo.primary);
             refreshed.push(photo.id);
+            self.joined.remove(&photo.primary);
             self.photos.push(photo);
         }
         self.finish_list();
+        for (part, raw) in joined {
+            self.absorb(&part, &raw, &part);
+        }
         for photo in changes.changed {
             if let Some(&id) = self.ids.get(&photo.primary) {
                 self.update(id, photo);
@@ -468,7 +500,7 @@ impl Library {
     }
 
     /// Applies what a scan found about a photo that is already listed.
-    fn update(&mut self, id: PhotoId, found: Photo) {
+    pub(super) fn update(&mut self, id: PhotoId, found: Photo) {
         let source = self.source(&found);
         let revision = self.new_revision();
         let (Some(&index), Some(state)) = (self.index.get(&id), self.states.get_mut(&id)) else {

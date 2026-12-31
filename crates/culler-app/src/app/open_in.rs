@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -46,8 +46,12 @@ const PROBLEMS: usize = 5;
 pub type Done = Box<dyn Fn(Option<String>) + Send>;
 
 type FindApps = dyn Fn(&[PathBuf]) -> Vec<App> + Send + Sync;
-type OpenFiles = dyn Fn(&Path, &[PathBuf], Done) + Send + Sync;
-type ShowFiles = dyn Fn(&[PathBuf]) + Send + Sync;
+/// To be asked right before the system is, once nothing is left that can take
+/// long. If the answer is no, it is too late, and the system must not be asked.
+pub type MayAsk<'a> = &'a dyn Fn() -> bool;
+
+type OpenFiles = dyn Fn(&Path, &[PathBuf], MayAsk, Done) + Send + Sync;
+type ShowFiles = dyn Fn(&[PathBuf], MayAsk) + Send + Sync;
 type AskFile = dyn Fn(&Path) -> bool + Send + Sync;
 
 /// What the system does with other apps. Tests have their own.
@@ -59,7 +63,8 @@ pub struct OtherApps {
     /// Opens the files in the app, as one request. Returns once the system was
     /// asked, which can take long.
     pub open: Arc<OpenFiles>,
-    /// Shows the files in the Finder. Returns at once.
+    /// Shows the files in the Finder. Returns once it was asked, which can take
+    /// long.
     pub show: Arc<ShowFiles>,
     /// Lets the user choose an app. Returns at once.
     pub choose: Arc<dyn Fn(Chosen) + Send + Sync>,
@@ -92,13 +97,61 @@ enum News {
     Chosen(usize, Option<PathBuf>),
     Problem(String),
     /// The system was asked to open these photos.
-    Asked(Flight),
+    Asked(Number),
     /// It has answered, or there was nothing to ask.
-    Answered(Flight),
+    Answered(Number),
 }
 
-/// Photos that are being handed over, told apart by a number.
-type Flight = usize;
+/// Tells apart what is under way.
+type Number = usize;
+
+/// Photos that are being handed over.
+struct Flight {
+    /// When the app no longer waits for this to quit, or to move the files.
+    until: Instant,
+    files: Arc<[PathBuf]>,
+    turn: Turn,
+    /// `until` is about the answer of the system by now.
+    is_asked: bool,
+}
+
+impl Flight {
+    /// Whether the app still waits for this. If not, the system will not be asked
+    /// any more, as the paths can be those of other photos from now on.
+    fn counts(&mut self, now: Instant) -> bool {
+        if self.until <= now && !self.is_asked && !self.turn.take() {
+            // It was asked just now, or is about to be.
+            self.ask(now);
+        }
+        self.until > now
+    }
+
+    fn ask(&mut self, now: Instant) {
+        self.is_asked = true;
+        self.until = now + LIMITS.1;
+    }
+}
+
+/// Whoever takes it first says what happens: the thread, that the system is asked,
+/// or the window, that it is too late for that.
+#[derive(Clone, Default)]
+struct Turn(Arc<AtomicBool>);
+
+impl Turn {
+    /// Whether nobody was first.
+    fn take(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
+
+    /// For the thread: whether to ask the system. If not, says `late`.
+    fn ask(&self, late: &str, tell: impl Fn(News)) -> bool {
+        let may_ask = self.take();
+        if !may_ask {
+            tell(News::Problem(late.to_owned()));
+        }
+        may_ask
+    }
+}
 
 /// Files on their way to an app, or to the Finder if there is none.
 struct HandOver {
@@ -157,9 +210,7 @@ pub(crate) struct OpenIn {
     pub problems: Vec<String>,
     /// The files for which the user is choosing an app.
     choosing: HashMap<usize, Vec<PathBuf>>,
-    /// When the app no longer waits for each of these to quit, or to move their
-    /// files.
-    flights: HashMap<Flight, (Instant, Arc<[PathBuf]>)>,
+    flights: HashMap<Number, Flight>,
     /// The last number of a flight or a choice.
     last_number: usize,
     /// The app quits because the user logs out or shuts the Mac down.
@@ -336,25 +387,31 @@ impl OpenIn {
     }
 
     fn send(&mut self, order: HandOver) {
-        let flight = self.new_number();
+        let number = self.new_number();
         let HandOver { app, files, .. } = order;
-        let until = Instant::now() + LIMITS.0;
-        let in_place = files.as_slice().into();
-        self.flights.insert(flight, (until, in_place));
+        let turn = Turn::default();
+        let flight = Flight {
+            until: Instant::now() + LIMITS.0,
+            files: files.as_slice().into(),
+            turn: turn.clone(),
+            is_asked: false,
+        };
+        self.flights.insert(number, flight);
         match app {
-            Some(app) => self.open(app, files, flight),
-            None => self.show(files, flight),
+            Some(app) => self.open(app, files, number, turn),
+            None => self.show(files, number, turn),
         }
     }
 
-    fn open(&self, app: PathBuf, files: Vec<PathBuf>, flight: Flight) {
+    fn open(&self, app: PathBuf, files: Vec<PathBuf>, flight: Number, turn: Turn) {
         let (open, is_gone) = (
             Arc::clone(&self.system.open),
             Arc::clone(&self.system.is_gone),
         );
         let tell = self.teller();
         thread::spawn(move || {
-            let Some(files) = remaining(files, &*is_gone, &tell) else {
+            let late = too_late(files.len(), "opened");
+            let Some(files) = remaining(files, &*is_gone, &turn, &late, &tell) else {
                 return tell(News::Answered(flight));
             };
             let what = if files.len() == 1 { "photo" } else { "photos" };
@@ -373,20 +430,21 @@ impl OpenIn {
                     tell_later(News::Answered(flight));
                 }
             };
-            open(&opened, &files, Box::new(done));
+            open(&opened, &files, &|| turn.ask(&late, &tell), Box::new(done));
             tell(News::Asked(flight));
         });
     }
 
-    fn show(&self, files: Vec<PathBuf>, flight: Flight) {
+    fn show(&self, files: Vec<PathBuf>, flight: Number, turn: Turn) {
         let (show, is_gone) = (
             Arc::clone(&self.system.show),
             Arc::clone(&self.system.is_gone),
         );
         let tell = self.teller();
         thread::spawn(move || {
-            if let Some(files) = remaining(files, &*is_gone, &tell) {
-                show(&files);
+            let late = too_late(files.len(), "shown");
+            if let Some(files) = remaining(files, &*is_gone, &turn, &late, &tell) {
+                show(&files, &|| turn.ask(&late, &tell));
             }
             tell(News::Answered(flight));
         });
@@ -399,11 +457,14 @@ impl OpenIn {
             Arc::clone(&self.system.is_gone),
         );
         let tell = self.teller();
-        thread::spawn(move || match remaining(files, &*is_gone, |_| ()) {
-            Some(files) => show(&files),
-            None => {
+        thread::spawn(move || {
+            let files: Vec<_> = files.into_iter().filter(|file| !is_gone(file)).collect();
+            if files.is_empty() {
                 let text = "These photos cannot be found now. Maybe their drive is disconnected.";
                 tell(News::Problem(text.into()));
+            } else {
+                // Nothing waits for this, so it is never too late.
+                show(&files, &|| true);
             }
         });
     }
@@ -427,15 +488,34 @@ impl OpenIn {
     }
 }
 
-/// Those of `files` that are still there. `None` if there are none. Says how many
-/// are not.
-fn remaining(files: Vec<PathBuf>, is_gone: &AskFile, tell: impl Fn(News)) -> Option<Vec<PathBuf>> {
+/// Those of `files` that are still there. `None` if there are none, or if it took
+/// too long to find out. Says how many are not, or that it is too `late`.
+fn remaining(
+    files: Vec<PathBuf>,
+    is_gone: &AskFile,
+    turn: &Turn,
+    late: &str,
+    tell: impl Fn(News),
+) -> Option<Vec<PathBuf>> {
     let count = files.len();
     let files: Vec<_> = files.into_iter().filter(|file| !is_gone(file)).collect();
+    // A photo that is not at its old path by now may only have been renamed.
+    if turn.0.load(Ordering::SeqCst) {
+        tell(News::Problem(late.to_owned()));
+        return None;
+    }
     if let Some(text) = left_out(count - files.len(), files.len()) {
         tell(News::Problem(text));
     }
     (!files.is_empty()).then_some(files)
+}
+
+/// What to say when so many photos were not `done` because of their drive.
+fn too_late(count: usize, done: &str) -> String {
+    match count {
+        1 => format!("The photo was not {done} because its drive took too long to answer."),
+        _ => format!("The photos were not {done} because their drive took too long to answer."),
+    }
 }
 
 /// What to say when so many photos are gone, and so many are not.
@@ -636,8 +716,8 @@ impl CullerApp {
                 News::Problem(text) => problems.push(text),
                 News::Asked(flight) => {
                     // Unless it has answered already.
-                    if let Some((until, _)) = self.open_in.flights.get_mut(&flight) {
-                        *until = Instant::now() + LIMITS.1;
+                    if let Some(flight) = self.open_in.flights.get_mut(&flight) {
+                        flight.ask(Instant::now());
                     }
                 }
                 News::Answered(flight) => drop(self.open_in.flights.remove(&flight)),
@@ -659,13 +739,13 @@ impl CullerApp {
         }
         // The window has to say that it can close.
         let now = Instant::now();
-        self.open_in.flights.retain(|_, (until, _)| *until > now);
+        self.open_in.flights.retain(|_, flight| flight.counts(now));
         let flights = self.open_in.flights.values();
-        let in_place = flights.clone().map(|(_, files)| Arc::clone(files));
+        let in_place = flights.clone().map(|flight| Arc::clone(&flight.files));
         let dragged = self.drag.handed_over();
         self.library
             .keep_in_place(in_place.chain(dragged).collect());
-        let ends = flights.map(|(until, _)| *until - now);
+        let ends = flights.map(|flight| flight.until - now);
         if let Some(next) = ends.chain(next).min() {
             ctx.request_repaint_after(next);
         }

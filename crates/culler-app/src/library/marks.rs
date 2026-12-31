@@ -60,6 +60,7 @@ impl Library {
             None => return Vec::new(),
         };
         let mut kept = Kept::default();
+        let mut gone = Kept::default();
         let mut changed = Vec::new();
         self.step_clocks(&edit.clocks, true);
         for Item {
@@ -69,6 +70,7 @@ impl Library {
         } in edit.items
         {
             let Some(&index) = self.index.get(&photo) else {
+                self.note_gone(&mut gone, photo, (rating.is_some(), label.is_some()));
                 continue;
             };
             let shown = self.marks_of(index);
@@ -90,7 +92,7 @@ impl Library {
                 changed.push(photo);
             }
         }
-        self.notice = kept.notice();
+        self.notice = joined(kept.notice(), gone.gone_notice());
         self.finish_marks();
         changed
     }
@@ -111,9 +113,14 @@ impl Library {
             }
             None => return Vec::new(),
         };
+        let mut gone = Kept::default();
         let mut changed = Vec::new();
         self.step_clocks(&edit.clocks, false);
         for item in edit.items {
+            if !self.index.contains_key(&item.photo) {
+                let what = (item.rating.is_some(), item.label.is_some());
+                self.note_gone(&mut gone, item.photo, what);
+            }
             if let Some(&index) = self.index.get(&item.photo) {
                 let after = Change {
                     rating: item.rating.map(|step| step.after),
@@ -126,8 +133,17 @@ impl Library {
                 }
             }
         }
+        self.notice = gone.gone_notice();
         self.finish_marks();
         changed
+    }
+
+    /// Notes a photo that undo or redo cannot reach, because it is not in the
+    /// list: it is gone from the folder, or was when that was last looked at.
+    fn note_gone(&self, gone: &mut Kept, photo: PhotoId, what: (bool, bool)) {
+        let primary = self.ids.iter().find(|(_, id)| **id == photo);
+        let primary = primary.map_or(Path::new(""), |(primary, _)| primary);
+        gone.add(primary, what);
     }
 
     fn marks_of(&self, index: usize) -> (Option<Rating>, Option<Label>) {
@@ -156,6 +172,13 @@ impl Library {
     }
 }
 
+fn joined(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(format!("{first} {second}")),
+        (first, second) => first.or(second),
+    }
+}
+
 /// The photos of which undo had to leave the rating or label.
 #[derive(Default)]
 struct Kept {
@@ -177,13 +200,35 @@ impl Kept {
         }
     }
 
-    fn notice(&self) -> Option<String> {
+    fn what(&self) -> String {
         let s = if self.count == 1 { "" } else { "s" };
-        let what = match (self.has_rating, self.has_label) {
+        match (self.has_rating, self.has_label) {
             (true, true) => format!("rating{s} or label{s}"),
             (_, true) => format!("label{s}"),
             _ => format!("rating{s}"),
-        };
+        }
+    }
+
+    /// If these are photos that are not in the list.
+    fn gone_notice(&self) -> Option<String> {
+        let what = self.what();
+        match self.count {
+            0 => None,
+            1 if self.name.is_empty() => Some(format!(
+                "A photo is not in the list any more, so its {what} was not changed."
+            )),
+            1 => Some(format!(
+                "“{}” is not in the list any more, so its {what} was not changed.",
+                self.name
+            )),
+            count => Some(format!(
+                "{count} photos are not in the list any more, so their {what} were not changed."
+            )),
+        }
+    }
+
+    fn notice(&self) -> Option<String> {
+        let what = self.what();
         match self.count {
             0 => None,
             1 => Some(format!(

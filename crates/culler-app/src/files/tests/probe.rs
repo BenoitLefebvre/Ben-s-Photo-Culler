@@ -3,6 +3,8 @@
 
 use super::left::crash_when;
 use super::*;
+use crate::files::repair::repair_noting;
+use crate::files::worker::placed;
 
 /// What a photo is called, and what it is to be called.
 type Names = &'static [(&'static str, &'static str)];
@@ -127,6 +129,61 @@ fn rate(desk: &Desk, which: usize, who: &str, ratings: &mut Vec<Rating>) {
             ratings.push((rating, owners(set)));
         }
     }
+}
+
+/// The photos that the app lists, and which it is of.
+fn mains(desk: &Desk) -> Vec<(Photo, String)> {
+    let photos = culler_core::scan(desk.path(), true).unwrap().into_iter();
+    let photos = photos.filter(|photo| !photo.primary.starts_with(desk.path().join(TRASH)));
+    photos
+        .map(|photo| {
+            let content = fs::read_to_string(&photo.primary).unwrap();
+            let name = content.rsplit_once(' ').unwrap().1.to_owned();
+            (photo, name)
+        })
+        .collect()
+}
+
+/// Saves the ratings given during the repair for those of `mains` whose bit is set
+/// in `which`, where the library does it once it has heard of `steps`. Returns how
+/// many it refuses.
+fn rate_after(
+    desk: &Desk,
+    which: usize,
+    mains: &[(Photo, String)],
+    steps: &[culler_core::files::Step],
+    ratings: &mut Vec<Rating>,
+    at: &str,
+) -> usize {
+    let photos: Vec<_> = mains.iter().map(|(photo, _)| photo.clone()).collect();
+    let is_marked = |number: usize| which & (1 << number) != 0;
+    let moved = placed(&HashMap::new(), steps);
+    let places = crate::library::places_of_marks(&photos, is_marked, moved);
+    // The store refuses to save for a photo that is gone.
+    let places = places.into_iter().filter(|(_, main, _)| main.exists());
+    let places: Vec<_> = places.collect();
+    for (number, main, sidecar) in &places {
+        let (photo, name) = &mains[*number];
+        let content = fs::read_to_string(main).unwrap();
+        let of = content.rsplit_once(' ').unwrap().1;
+        assert_eq!(of, name, "{photo:?} was rated, and {main:?} gets it, {at}");
+        let old = fs::read_to_string(sidecar).ok();
+        ratings.retain(|(rating, _)| old.as_ref() != Some(rating));
+        let rating = format!("a rating during the repair, number {number}");
+        let _ = fs::remove_file(sidecar);
+        fs::write(sidecar, &rating).unwrap();
+        ratings.push((rating, vec![name.clone()]));
+    }
+    // The next start finds them there.
+    let listed = culler_core::scan(desk.path(), true).unwrap();
+    for (_, main, sidecar) in &places {
+        let has_it = |photo: &Photo| photo.primary == *main && photo.sidecar.path == *sidecar;
+        assert!(
+            listed.iter().any(has_it),
+            "{main:?} has not {sidecar:?}, {at}"
+        );
+    }
+    which.count_ones() as usize - places.len()
 }
 
 fn listed(desk: &Desk) -> usize {
@@ -320,6 +377,8 @@ fn put_back(desk: &Desk, from: &Path) {
 /// with a message. With `is_quick`, not every choice of early ratings is tried.
 fn probe(case: Case, is_quick: bool) -> [usize; 2] {
     let mut ends = [0, 0];
+    // Ratings given during the repair: with their photo, and refused.
+    let mut during_ends = [0, 0];
     for step in 0.. {
         let (desk, plan) = desk(case);
         let count = AtomicUsize::new(0);
@@ -406,10 +465,38 @@ fn probe(case: Case, is_quick: bool) -> [usize; 2] {
                     assert!(!again.is_over && !again.lines.is_empty(), "{at}");
                     assert_eq!(desk.files(), before, "{at}");
                 }
+                // Once more, with photos rated during the repair: each, and all.
+                put_back(&desk, &repaired_at);
+                if !desk.journal().exists() || is_quick && which != 0 {
+                    continue;
+                }
+                let photos = mains(&desk);
+                let everyone = (1 << photos.len()) - 1;
+                let mut during: Vec<usize> = (0..photos.len()).map(|n| 1 << n).collect();
+                during.retain(|_| which == 0);
+                during.push(everyone);
+                during.dedup();
+                for during in during {
+                    put_back(&desk, &repaired_at);
+                    let at = format!("{at}, rated during the repair {during:b}");
+                    let mut ratings = early_ratings.clone();
+                    rate(&desk, which, "the app itself", &mut ratings);
+                    let mut steps = Vec::new();
+                    let repaired = repair_noting(&desk.journal(), &plain(), &mut steps);
+                    let refused = rate_after(&desk, during, &photos, &steps, &mut ratings, &at);
+                    during_ends[0] += during.count_ones() as usize - refused;
+                    during_ends[1] += refused;
+                    // What is said was found out before these were saved.
+                    let repaired = match repaired.is_over {
+                        true => repaired,
+                        false => repair_with(&desk.journal(), &plain()),
+                    };
+                    let _ = check(case, &desk, &repaired, &ratings, &at);
+                }
             }
         }
     }
-    println!("{case:?}: {ends:?}");
+    println!("{case:?}: {ends:?}, rated during the repair: {during_ends:?}");
     ends
 }
 

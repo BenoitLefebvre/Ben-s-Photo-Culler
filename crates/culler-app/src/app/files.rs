@@ -699,7 +699,7 @@ mod tests {
             std::fs::write(file, "photo").unwrap();
         }
         let mut config = config_in(folder.path());
-        config.other_apps.open = Arc::new(|_, _, _| panic!("nobody asked to open photos"));
+        config.other_apps.open = Arc::new(|_, _, _, _| panic!("nobody asked to open photos"));
         let mut harness = Harness::builder()
             .with_size([1200.0, 800.0])
             .build_eframe(|cc| CullerApp::new(&cc.egui_ctx, config));

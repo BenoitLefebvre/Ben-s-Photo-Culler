@@ -113,7 +113,10 @@ impl Mac {
                 };
                 names.map_or(Vec::new(), |(_, names)| names.iter().map(app).collect())
             }),
-            open: Arc::new(move |app, files, done| {
+            open: Arc::new(move |app, files, may_ask, done| {
+                if !may_ask() {
+                    return;
+                }
                 let app = app.file_stem().unwrap().to_str().unwrap().to_owned();
                 let ratings = files
                     .iter()
@@ -123,7 +126,11 @@ impl Mac {
                 asked.opened.push((app, file_names(files), ratings));
                 asked.done.push(done);
             }),
-            show: Arc::new(move |files| shown.lock().unwrap().shown.push(file_names(files))),
+            show: Arc::new(move |files, may_ask| {
+                if may_ask() {
+                    shown.lock().unwrap().shown.push(file_names(files));
+                }
+            }),
             choose: Arc::new(move |done| chosen.lock().unwrap().chosen.push(done)),
             is_gone: Arc::new(move |file| {
                 let name = file.file_name().unwrap().to_str().unwrap().to_owned();

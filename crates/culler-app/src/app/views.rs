@@ -126,3 +126,6 @@ impl CullerApp {
         self.change_selection(|selection| selection.move_by(by, 0, 1, extend));
     }
 }
+
+#[cfg(test)]
+mod tests;

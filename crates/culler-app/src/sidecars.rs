@@ -13,6 +13,8 @@ use crossbeam_channel::Sender;
 use culler_core::PhotoId;
 use culler_xmp::{Change, XmpData};
 
+#[cfg(test)]
+pub(crate) use disk::Step as SaveStep;
 use disk::{Content, Problem, Step};
 
 use crate::files::Seen;
@@ -184,6 +186,14 @@ impl SidecarStore {
     /// If `events` is a bounded channel: a full one would block the callers.
     pub fn new(events: Sender<SidecarEvent>) -> Self {
         Self::with_hook(events, LIMITS, |_, _| {})
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_pause(
+        events: Sender<SidecarEvent>,
+        pause: impl Fn(Step, &Path) + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_hook(events, LIMITS, pause)
     }
 
     fn with_hook(

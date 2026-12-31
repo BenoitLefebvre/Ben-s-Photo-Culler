@@ -224,7 +224,8 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
                     let text = |ui: &mut Ui| {
                         let end = if note.is_empty() { "." } else { ":" };
                         let heading =
-                            "Some ratings were not saved when the app was closed last time";
+                            "Some ratings were not saved, or are in another sidecar, since the app was \
+                             closed last time";
                         ui.add(Label::new(format!("{heading}{end}")).wrap());
                         list(ui, "note", note, note_rows);
                     };
@@ -463,7 +464,7 @@ fn files_left(files: &FileProgress) -> String {
     )
 }
 
-fn quit_buttons(ui: &mut Ui, app: &mut CullerApp) {
+pub(super) fn quit_buttons(ui: &mut Ui, app: &mut CullerApp) {
     if ui.button("Do not quit").clicked() {
         app.quit = Quit::No;
     }

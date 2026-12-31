@@ -45,6 +45,19 @@ impl Selection {
         self.visible = visible;
     }
 
+    /// `other` takes the place of `id`, which is part of it now. To be called right
+    /// before `set_visible` with a list that has only `other`.
+    pub fn replace(&mut self, id: PhotoId, other: PhotoId) {
+        if self.selected.remove(&id) {
+            self.selected.insert(other);
+        }
+        for at in [&mut self.focus, &mut self.anchor, &mut self.last_focus] {
+            if *at == Some(id) {
+                *at = Some(other);
+            }
+        }
+    }
+
     /// The list the grid shows.
     pub fn visible(&self) -> &[PhotoId] {
         &self.visible
@@ -212,6 +225,21 @@ mod tests {
     fn assert_is(selection: &Selection, focused: u32, selected: &[u32]) {
         assert_eq!(selection.focused(), Some(PhotoId(focused)));
         assert_eq!(selection.ids(), list(selected));
+    }
+
+    #[test]
+    fn a_photo_that_is_part_of_another_leaves_its_place_to_that() {
+        let mut s = ten();
+        s.click(PhotoId(4));
+        s.replace(PhotoId(4), PhotoId(12));
+        s.set_visible(list(&[0, 1, 2, 3, 5, 6, 12]));
+        assert_is(&s, 12, &[12]);
+        s.move_by(-1, 0, 1, true);
+        assert_is(&s, 6, &[6, 12]);
+        // One that is not selected gives nothing.
+        s.replace(PhotoId(2), PhotoId(3));
+        s.set_visible(list(&[0, 1, 3, 5, 6, 12]));
+        assert_is(&s, 6, &[6, 12]);
     }
 
     #[test]

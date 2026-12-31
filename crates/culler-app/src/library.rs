@@ -61,6 +61,9 @@ mod sharpness;
 mod shown;
 mod track;
 
+#[cfg(test)]
+pub(crate) use ratings::places_of_marks;
+
 use std::collections::{HashMap, HashSet};
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
@@ -165,8 +168,13 @@ pub struct Library {
     /// Frozen photos that a scan has found under another path since, by the path
     /// that their mover knows.
     respelled: HashMap<PathBuf, PathBuf>,
+    /// Photos that wait for their mover and belong to a RAW by now, with its path. If
+    /// they stay, their ratings are for that.
+    joined: HashMap<PathBuf, PathBuf>,
     /// Where photos have gone since that was last asked for.
     places: Vec<Places>,
+    /// Photos that are part of another one now, with that, since it was last asked for.
+    heirs: Vec<(PhotoId, PhotoId)>,
     /// Main files that other apps are getting now. They stay where they are.
     in_use: Vec<Arc<[PathBuf]>>,
     last_mover: u64,
@@ -208,6 +216,8 @@ pub struct Library {
     decoder_fault: Option<String>,
     shutdown_limits: (Duration, Duration),
     is_closed: bool,
+    /// Messages that came while it ended, for the next start.
+    told_at_end: Vec<String>,
     #[cfg(test)]
     history_updates: usize,
     #[cfg(test)]
@@ -266,7 +276,9 @@ impl Library {
             shared: Shared::default(),
             frozen: HashMap::new(),
             respelled: HashMap::new(),
+            joined: HashMap::new(),
             places: Vec::new(),
+            heirs: Vec::new(),
             in_use: Vec::new(),
             last_mover: 0,
             is_unsorted: false,
@@ -298,6 +310,7 @@ impl Library {
             decoder_fault: None,
             shutdown_limits: cfg.shutdown_limits,
             is_closed: false,
+            told_at_end: Vec::new(),
             #[cfg(test)]
             history_updates: 0,
             #[cfg(test)]
@@ -368,6 +381,10 @@ impl Library {
             self.tools.outbox.wake();
         }
         self.ratings.load_more();
+        if let Some(text) = self.ratings.take_differences() {
+            self.errors.push(text);
+            has_changed = true;
+        }
         has_changed
     }
 
@@ -561,8 +578,8 @@ impl Library {
         self.tools.cache.usage()
     }
 
-    /// Ends the work, that on files after the photo it is at, and waits for that
-    /// and until the changes are saved, for 5 to 60 seconds in all, depending on
+    /// Ends the work, that on files after the photo it is at, and waits for that and
+    /// until the changes are saved, and compared where a photo has another sidecar, for 5 to 60 seconds in all, depending on
     /// how many changes there are. Returns whether all of them were saved. If
     /// not, `errors` says why, unless the time ran out. Work on files that has
     /// not ended by then, since a drive does not answer, is left as it is: its
@@ -578,6 +595,12 @@ impl Library {
         let all_saved = self.save_all();
         self.ratings.store().stop_waiting();
         all_saved
+    }
+
+    /// What the user should know of but was told only by `shutdown`. A rating that
+    /// was not saved is in `unsaved` instead.
+    pub fn told_at_end(&self) -> &[String] {
+        &self.told_at_end
     }
 
     fn save_all(&mut self) -> bool {
@@ -602,7 +625,8 @@ impl Library {
                 all_saved &= self.apply_last(finished);
             }
             self.ratings.load_more();
-            if self.ratings.pending() == 0 && !is_working {
+            let is_saving = self.ratings.pending() > 0;
+            if !is_saving && !is_working && !self.ratings.is_comparing() {
                 break;
             }
             // The end of the work itself does not wake this.
@@ -618,6 +642,10 @@ impl Library {
         }
         self.leave_files();
         all_saved &= self.ratings.pending() == 0;
+        if let Some(text) = self.ratings.take_differences() {
+            self.errors.push(text.clone());
+            self.told_at_end.push(text);
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         self.ratings.store().flush(left) && all_saved
     }

@@ -682,6 +682,8 @@ fn a_click_right_when_the_question_appears_trashes_nothing() {
     window.harness.run_steps(40);
     assert_eq!(names(&desk.trash), [""; 0]);
     assert!(window.app().is_file_dialog_open());
+    // The files are looked at first, which can take longer than these frames.
+    until_button(&mut window, "Move to Trash");
     click_at(&mut window, at, PointerButton::Primary);
     until_done(&mut window);
     assert_eq!(names(&desk.trash), ["b.jpg"]);
@@ -986,6 +988,103 @@ fn what_failed_stays_on_screen_with_reasons_and_names_to_copy() {
     window.click("Undo");
     until_done(&mut window);
     assert_eq!(desk.names().len(), 6);
+}
+
+/// A pair is rated, and after some of its files the Trash neither takes nor gives
+/// anything. What is left of it is rated in the filmstrip, and then all is put right.
+#[test]
+fn half_a_pair_from_the_trash_keeps_its_rating_in_the_filmstrip() {
+    let mut halves = 0;
+    for count in 1..3 {
+        for is_rated_again in [false, true] {
+            let desk = four();
+            let before = desk.names();
+            let mut config = desk.config();
+            let (place, taken) = (desk.trash.clone(), AtomicUsize::new(0));
+            config.library.trash = TrashCan::new(move |file| {
+                if taken.fetch_add(1, Ordering::SeqCst) == count {
+                    fs::set_permissions(&place, fs::Permissions::from_mode(0o500)).unwrap();
+                    return Err("It is in use.".to_owned());
+                }
+                let to = place.join(file.file_name().unwrap());
+                fs::rename(file, &to).unwrap();
+                Ok(to)
+            });
+            let mut window = desk.window_with(config, 4);
+            window.click("Filmstrip");
+            select(&mut window, &["a"]);
+            window.press(Key::Num5);
+            trash(&mut window);
+            until_button(&mut window, "Move to Trash");
+            click_button(&mut window, "Move to Trash");
+            window.until("the leftover", |app| app.library.leftover().is_some());
+            let left = desk.names();
+            let is_half = left.contains(&"a.cr3".into()) != left.contains(&"a.jpg".into());
+            halves += usize::from(is_half);
+            let mut stars = 5;
+            if is_half {
+                window.app().library.refocused();
+                window.until("the half", |app| app.selection.visible().len() == 4);
+                // The user has gone on to the next photo.
+                assert_eq!(window.selected(), ["b"]);
+                if is_rated_again {
+                    window.press(Key::ArrowLeft);
+                    assert_eq!(window.selected(), ["a"]);
+                    window.press(Key::Num3);
+                    stars = 3;
+                }
+            }
+            fs::set_permissions(&desk.trash, fs::Permissions::from_mode(0o700)).unwrap();
+            // It is noticed without a click, too.
+            if window.app().library.leftover().is_some() {
+                window.app().library.repair_files();
+            }
+            window.until("the repair", |app| {
+                app.library.leftover().is_none() && app.library.pending_saves() == 0
+            });
+            let data = fs::read(desk.fixture.path("a.xmp")).unwrap();
+            let on_disk = culler_xmp::parse(&data).unwrap().rating;
+            assert_eq!(on_disk, Some(Rating::Stars(stars)), "{count}");
+            assert_eq!(desk.names(), before, "{count}");
+            window.until("the list", |app| app.selection.visible().len() == 4);
+            window.harness.run_steps(6);
+            assert_eq!(window.rating("a"), Some(Rating::Stars(stars)));
+            for name in ["b", "c", "d"] {
+                assert_eq!(window.rating(name), None);
+            }
+        }
+    }
+    assert!(halves > 0);
+}
+
+/// Rated in the filmstrip right before, and again when the next photo is on screen.
+#[test]
+fn a_pair_comes_back_from_the_trash_to_the_filmstrip_with_its_rating() {
+    let desk = four();
+    let before = desk.names();
+    let mut window = desk.window(4);
+    window.click("Filmstrip");
+    select(&mut window, &["a"]);
+    window.press(Key::Num5);
+    trash(&mut window);
+    until_button(&mut window, "Move to Trash");
+    click_button(&mut window, "Move to Trash");
+    until_done(&mut window);
+    assert_eq!(names(&desk.trash), ["a.cr3", "a.jpg", "a.xmp"]);
+    assert_eq!(window.selected(), ["b"]);
+    window.app().run(Command::Undo);
+    until_done(&mut window);
+    window.until("the photo", |app| app.selection.visible().len() == 4);
+    assert_eq!(desk.names(), before);
+    let data = fs::read(desk.fixture.path("a.xmp")).unwrap();
+    let on_disk = culler_xmp::parse(&data).unwrap().rating;
+    assert_eq!(on_disk, Some(Rating::Stars(5)));
+    window.until("the rating", |app| {
+        let mut photos = app.library.photos().iter();
+        photos.any(|photo| photo.xmp.rating == Some(Rating::Stars(5)))
+    });
+    assert_eq!(window.rating("a"), Some(Rating::Stars(5)));
+    assert_eq!(window.rating("b"), None);
 }
 
 /// `a`, and a burst of `b`, `c` and `d`.

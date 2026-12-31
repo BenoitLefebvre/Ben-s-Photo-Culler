@@ -133,11 +133,16 @@ mod other {
         Vec::new()
     }
 
-    pub fn open_in(_: &Path, _: &[PathBuf], done: Box<dyn Fn(Option<String>) + Send>) {
+    pub fn open_in(
+        _: &Path,
+        _: &[PathBuf],
+        _: &dyn Fn() -> bool,
+        done: Box<dyn Fn(Option<String>) + Send>,
+    ) {
         done(Some("The app cannot do this on this system.".into()));
     }
 
-    pub fn show_in_finder(_: &[PathBuf]) {}
+    pub fn show_in_finder(_: &[PathBuf], _: &dyn Fn() -> bool) {}
 
     pub fn start_drag(
         _: &eframe::Frame,

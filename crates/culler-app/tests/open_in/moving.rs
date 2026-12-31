@@ -301,6 +301,32 @@ fn the_app_can_quit_anyway_with_photos_on_their_way() {
     assert_eq!(window.app().quit, Quit::Now);
 }
 
+/// As when a repair hangs on a drive that does not answer.
+#[test]
+fn the_app_can_quit_anyway_with_only_photos_on_their_way() {
+    let mac = five();
+    let mut window = window(&mac, 5);
+    let _held = window.app().library.freeze(&[mac.fixture.path("a.jpg")]);
+    open_list(&mut window, "a");
+    window.click("Studio");
+    ask_to_close(&mut window);
+    assert!(sent(&window, &ViewportCommand::CancelClose));
+    window.harness.run_steps(2);
+    assert_asks(&window, "Opening photos…");
+    assert!(!has(&window, "Quit anyway"), "it has only begun to wait");
+    match &mut window.app().quit {
+        Quit::Saving { until, .. } => *until = Instant::now(),
+        other => panic!("{other:?}"),
+    }
+    window.harness.run_steps(2);
+    assert_asks(&window, "Opening photos…");
+    window.harness.get_by_label("Do not quit");
+    window.click("Quit anyway");
+    window.harness.run_steps(2);
+    assert_eq!(window.app().quit, Quit::Now);
+    assert_eq!(mac.opened(), []);
+}
+
 // From the menu to the end
 
 /// In the window for new names.
@@ -560,6 +586,60 @@ fn all_messages_fit_a_small_window_together() {
             ]);
         }
         assert_apart(&places(&window, &texts), screen);
+    }
+}
+
+#[test]
+fn all_messages_fit_a_small_filmstrip_together() {
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
+    for is_cut_off in [false, true] {
+        let mac = known_to_lightroom();
+        let mut window = with_messages(&mac, is_cut_off, (900.0, 600.0), 1.0);
+        window.click("Filmstrip");
+        window.harness.run_steps(10);
+        let mut texts = vec![
+            "Studio could not open the photo. It is damaged.",
+            "Darkroom could not open the photo.",
+            NOT_SAVED,
+        ];
+        texts.extend(match is_cut_off {
+            true => ["Dismissing this changes no file.", "Moving of 256 photos"],
+            false => [NOTICE, "2 photos renamed."],
+        });
+        let shown = places(&window, &texts);
+        assert_apart(&shown, screen);
+        for (button, count) in [("Repair", 1), ("Dismiss", 2)] {
+            let all = window.harness.query_all_by_label(button);
+            let seen = all.filter(|it| screen.contains_rect(it.rect())).count();
+            assert_eq!(seen, if is_cut_off { count } else { count - 1 }, "{button}");
+        }
+        // The large photo and the whole row are above them.
+        let top = shown.iter().map(Rect::top).fold(f32::MAX, f32::min);
+        let images = window.harness.get_all_by_role(Role::Image);
+        let named = images.filter_map(|it| Some((it.accesskit_node().label()?, it.rect())));
+        let large = named.filter(|(name, _)| name == "Photo IMG_2100.jpg");
+        let large: Vec<Rect> = large.map(|(_, rect)| rect).collect();
+        let cells = window.harness.get_all_by_role(Role::ListBoxOption);
+        let cells: Vec<Rect> = cells
+            .filter(|it| {
+                it.accesskit_node()
+                    .label()
+                    .is_some_and(|it| it.contains(".jpg"))
+            })
+            .map(|it| it.rect())
+            .collect();
+        assert!(large.len() == 1 && cells.len() >= 4, "{large:?} {cells:?}");
+        for cell in &cells {
+            assert!(
+                large[0].bottom() <= cell.top() && cell.bottom() <= top,
+                "{cell:?}"
+            );
+            assert!(
+                large[0].height() > 2.0 * cell.height(),
+                "{large:?} {cell:?}"
+            );
+        }
+        assert_eq!(window.selected(), ["IMG_2100"]);
     }
 }
 

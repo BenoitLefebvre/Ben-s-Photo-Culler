@@ -18,6 +18,7 @@ mod worker;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 use std::time::SystemTime;
 use std::{fmt, io};
 
@@ -136,8 +137,12 @@ pub enum FileEvent {
     /// Work that was cut off is looked for, or put right.
     Repairing {
         folders: Vec<PathBuf>,
-        /// The main files, before and after. Hold their ratings until `Repaired`.
+        /// The main files, before and after.
         photos: Vec<PathBuf>,
+        /// Nothing is moved before this gets what freezing the photos returned,
+        /// once no rating of theirs is still to be saved. If it is dropped although
+        /// there are photos, the repair waits for the next start.
+        go_on: Sender<Mover>,
     },
     /// `found` is what there was, one sentence or more each; nothing if all is
     /// well. `left` is what could not be put right. Unless that `is_over`, no

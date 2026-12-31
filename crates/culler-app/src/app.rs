@@ -882,6 +882,11 @@ impl CullerApp {
         let passes =
             |photo: &Photo| self.passing.contains(&photo.id) && self.search.shows(photo.id);
         let shown = visible(self.library.photos(), passes, self.sort, &self.held);
+        for (part, raw) in self.library.take_heirs() {
+            if shown.contains(&raw) {
+                self.selection.replace(part, raw);
+            }
+        }
         self.search.count_hidden(&shown);
         let shown = self.cells_of(shown);
         if shown != self.selection.visible() {
@@ -1134,7 +1139,9 @@ impl eframe::App for CullerApp {
         // Also what failed before, unless dismissed: it may have been on screen
         // for no more than a moment.
         let lost = self.library.unsaved();
-        let lines: Vec<_> = lost.iter().map(unsaved::line).collect();
+        let lines = lost.iter().map(unsaved::line);
+        let told = self.library.told_at_end().iter().cloned();
+        let lines: Vec<_> = lines.chain(told).collect();
         self.unsaved
             .close((!is_saved || !lines.is_empty()).then_some(&lines));
     }

@@ -235,6 +235,27 @@ fn a_sent_change_moves_along_when_a_pair_file_arrives() {
     assert!(fixture.ratings.take_news().errors.is_empty());
 }
 
+/// The sidecar has the new rating by then. That is not what was there before, or
+/// undo would find that nothing was changed.
+#[test]
+fn a_saved_change_is_not_taken_for_the_rating_before_when_a_pair_file_arrives() {
+    let mut fixture = pair(false);
+    fs::remove_file(fixture.folder.path().join("A.xmp")).unwrap();
+    fixture.list_again();
+    fixture.settle();
+    let primary = fixture.photos[0].clone();
+    fixture.ratings.embedded_is_unreadable(&primary);
+    fixture.rate(2);
+    assert!(fixture.ratings.get(&primary).unwrap().is_sent());
+    fs::write(fixture.folder.path().join("A.jpg"), "").unwrap();
+    fixture.list_again();
+    fixture.settle();
+    assert_eq!(fixture.on_disk("A.xmp"), Some(Rating::Stars(2)));
+    assert_eq!(fixture.ratings.take_news().learned, []);
+    let keeps = fixture.ratings.cancel(&primary, true, false);
+    assert_eq!(keeps, (true, false), "it was saved");
+}
+
 #[test]
 fn a_held_change_moves_along_when_a_pair_file_leaves() {
     let mut fixture = pair(true);
@@ -289,7 +310,7 @@ impl Fixture {
         fs::rename(&from, &to).unwrap();
         let mut photos = scan(self.folder.path(), false).unwrap().into_iter();
         let photo = photos.find(|photo| photo.primary == to);
-        self.ratings.relocate(&[Moved { from, to: photo }]);
+        self.ratings.relocate(&[Moved { from, to: photo }], true);
         self.photos[0] = to;
     }
 
@@ -476,7 +497,9 @@ fn photos_that_swap_their_names_keep_their_ratings() {
         from: from.clone(),
         to: photos.iter().find(|photo| photo.primary == *to).cloned(),
     };
-    fixture.ratings.relocate(&[moved(&a, &b), moved(&b, &a)]);
+    fixture
+        .ratings
+        .relocate(&[moved(&a, &b), moved(&b, &a)], true);
     for photo in [&a, &b] {
         fixture.ratings.thaw(photo);
     }
@@ -496,7 +519,7 @@ fn a_rating_of_a_photo_nobody_can_find_is_reported() {
     fixture.freeze();
     fixture.rate(4);
     let from = fixture.photos[0].clone();
-    fixture.ratings.relocate(&[Moved { from, to: None }]);
+    fixture.ratings.relocate(&[Moved { from, to: None }], true);
     assert_eq!(fixture.ratings.pending(), 0);
     let unsaved = fixture.ratings.unsaved();
     assert_eq!(unsaved.len(), 1);
