@@ -28,9 +28,9 @@ use eframe::egui::{self, ViewportCommand};
 use crate::command::{self, Command};
 use crate::exposure::Exposures;
 use crate::icons::{IconSource, Icons, system};
-use crate::library::{Library, LibraryConfig, Look};
+use crate::library::{Library, LibraryConfig, Look, UndoHint};
 use crate::platform;
-use crate::quit::Quit;
+use crate::quit::{self, Quit};
 use crate::settings::{Settings, SettingsFile};
 use crate::textures::Textures;
 use crate::theme;
@@ -102,7 +102,10 @@ impl Config {
         Self {
             unsaved: Unsaved::open(config_folder.join("unsaved.txt")),
             problem: missing_decoder(&decoder),
-            library: LibraryConfig::new(decoder),
+            library: LibraryConfig {
+                journal: Some(config_folder.join("file-work.jsonl")),
+                ..LibraryConfig::new(decoder)
+            },
             settings,
             settings_file,
             places,
@@ -191,6 +194,7 @@ pub struct CullerApp {
     settings_file: SettingsFile,
     pub(crate) unsaved: Unsaved,
     /// Something is not saved yet, for those who may end the app.
+    /// Also while files are being moved.
     pub(crate) is_unsaved: Arc<AtomicBool>,
     /// Photos that keep their place in the grid whatever changes about them, as
     /// they were when they got it: the focused and the selected ones, and until
@@ -413,9 +417,38 @@ impl CullerApp {
             Command::ToggleWarnings => {
                 self.inspection.shows_warnings = !self.inspection.shows_warnings;
             }
-            Command::Undo => self.step_history("Undone", Library::undo),
-            Command::Redo => self.step_history("Redone", Library::redo),
+            Command::Undo => {
+                let hint = self.library.next_undo();
+                if self.may_change_files(hint, "undo it", "Cmd+Z") {
+                    self.step_history("Undone", Library::undo);
+                }
+            }
+            Command::Redo => {
+                let hint = self.library.next_redo();
+                if self.may_change_files(hint, "do it again", "Shift+Cmd+Z") {
+                    self.step_history("Redone", Library::redo);
+                }
+            }
         }
+    }
+
+    /// Nobody would see files move that are not in the open folder. So the first
+    /// `keys` only tell what would happen. They count again once that message is
+    /// gone.
+    fn may_change_files(&mut self, hint: Option<UndoHint>, what: &str, keys: &str) -> bool {
+        let Some(UndoHint::Files {
+            text,
+            is_elsewhere: true,
+        }) = hint
+        else {
+            return true;
+        };
+        let question = format!("This was in another folder: {text}. Press {keys} again to {what}.");
+        if self.library.notice() == Some(&question) {
+            return true;
+        }
+        self.library.notify(question);
+        false
     }
 
     fn move_focus(&mut self, dx: isize, dy: isize, extend: bool) {
@@ -781,11 +814,14 @@ impl CullerApp {
     }
 
     fn update_quit(&mut self, ctx: &egui::Context) {
-        let pending = self.library.pending_saves();
-        let errors = self.library.errors().len();
+        let left = quit::Left {
+            is_moving_files: self.library.is_working_on_files(),
+            pending: self.library.pending_saves(),
+            errors: self.library.errors().len(),
+        };
         let now = Instant::now();
         if ctx.input(|input| input.viewport().close_requested()) && self.quit != Quit::Now {
-            self.quit.request(pending, errors, now);
+            self.quit.request(left, now);
             if self.quit != Quit::Now {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 // The message has to be seen.
@@ -793,7 +829,7 @@ impl CullerApp {
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
             }
         } else if self.quit.is_open() {
-            self.quit.update(pending, errors, now);
+            self.quit.update(left, now);
             if self.quit == Quit::Now {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
@@ -804,7 +840,7 @@ impl CullerApp {
     }
 
     fn note_unsaved(&self) {
-        let is_unsaved = self.library.pending_saves() > 0;
+        let is_unsaved = self.library.pending_saves() > 0 || self.library.is_working_on_files();
         self.is_unsaved.store(is_unsaved, Ordering::SeqCst);
     }
 
@@ -935,7 +971,12 @@ pub fn run(config: Config) -> eframe::Result {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use culler_core::files::OnClash;
+
     use super::*;
+    use crate::files::{How, Order};
 
     #[test]
     fn the_window_has_the_name_of_the_app() {
@@ -947,5 +988,66 @@ mod tests {
     fn the_icon_of_the_bundle_stays_in_the_dock() {
         let icon = window_options().viewport.icon;
         assert_eq!(icon.as_deref(), Some(&egui::IconData::default()));
+    }
+
+    /// A logout is called off by that.
+    #[test]
+    fn files_that_are_being_moved_count_as_not_saved() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        fs::create_dir(path("in")).unwrap();
+        fs::create_dir(path("out")).unwrap();
+        fs::write(path("in/a.jpg"), "a").unwrap();
+        let (settings, settings_file) = SettingsFile::open(path("settings.json"));
+        let config = Config {
+            library: LibraryConfig {
+                journal: Some(path("journal")),
+                ..LibraryConfig::new("/does/not/exist".into())
+            },
+            settings,
+            settings_file,
+            places: Vec::new(),
+            volumes: Arc::new(Vec::new),
+            icons: Arc::new(|_, _| None),
+            choose_folder: Arc::new(|_, _| ()),
+            problem: None,
+            unsaved: Unsaved::open(path("unsaved.txt")),
+        };
+        let mut app = CullerApp::new(&egui::Context::default(), config);
+        app.library.open(path("in"), false);
+        let start = Instant::now();
+        let wait = |library: &mut Library| {
+            library.poll();
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        while app.library.photos().is_empty() {
+            wait(&mut app.library);
+        }
+        let ids = [app.library.photos()[0].id];
+        let order = Order::Transfer {
+            to: path("out"),
+            how: How::Move,
+        };
+        app.library
+            .prepare_files(&ids, order, OnClash::Skip)
+            .unwrap();
+        let plan = loop {
+            wait(&mut app.library);
+            if let Some(prepared) = app.library.take_prepared() {
+                break prepared.plan;
+            }
+        };
+        app.note_unsaved();
+        assert!(!app.is_unsaved.load(Ordering::SeqCst));
+        app.library.run_files(plan);
+        app.note_unsaved();
+        assert!(app.is_unsaved.load(Ordering::SeqCst));
+        while app.library.is_working_on_files() {
+            wait(&mut app.library);
+        }
+        app.note_unsaved();
+        assert!(!app.is_unsaved.load(Ordering::SeqCst));
+        assert!(path("out/a.jpg").exists());
     }
 }
