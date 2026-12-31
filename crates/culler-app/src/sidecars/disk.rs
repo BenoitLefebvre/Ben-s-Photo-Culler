@@ -36,7 +36,7 @@ const LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// Moments at which the tests step in.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum Step {
+pub(crate) enum Step {
     /// A save has read the file but not used it.
     BeforeApply,
     /// A save has everything ready but the replacement of the file.

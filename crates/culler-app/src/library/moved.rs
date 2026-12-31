@@ -4,13 +4,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use culler_core::{Photo, PhotoId};
+use culler_core::{Photo, PhotoId, composed_path};
 
 use super::Library;
-use super::track::Track;
 use crate::cache;
 use crate::jobs::{Look, Size};
 use crate::moved::{Gate, Moved, Mover, lock};
+use crate::watch::Changes;
 
 /// The main files of photos before and after one lot of moves, in which they may
 /// have swapped their names. `None` for those that are gone.
@@ -121,13 +121,122 @@ impl Library {
             };
             movers.retain(|other| *other != mover);
             if movers.is_empty() {
-                self.ratings.thaw(primary);
                 self.frozen.remove(primary);
+                match self.joined.remove(primary) {
+                    Some(raw) => self.absorb(primary, &raw, primary),
+                    None => self.ratings.thaw(primary),
+                }
             }
         }
         if self.frozen.is_empty() {
             self.respelled.clear();
         }
+    }
+
+    /// These main files as they are listed: a drive can do that with accents in
+    /// another form. The mover may name them as they are given.
+    pub(super) fn as_listed(&mut self, photos: Vec<PathBuf>) -> Vec<PathBuf> {
+        let is_known = |path: &PathBuf| self.ratings.get(path).is_some();
+        if photos.iter().all(is_known) {
+            return photos;
+        }
+        let known = self.ratings.photos();
+        let known: HashMap<_, _> = known.map(|path| (composed_path(path), path)).collect();
+        let mut respelled = Vec::new();
+        let listed = photos
+            .into_iter()
+            .map(|path| match known.get(&composed_path(&path)) {
+                Some(&now) if *now != path && !is_known(&path) => {
+                    respelled.push((path, now.clone()));
+                    now.clone()
+                }
+                _ => path,
+            });
+        let listed = listed.collect();
+        self.respelled.extend(respelled);
+        listed
+    }
+
+    /// For what a scan found of JPEG and HEIF files that belong to a RAW now. If there
+    /// is only one, that is still the same photo for the user, and it keeps its id
+    /// and history. Returns the others, whose ratings are for the RAW once that is
+    /// listed. Those that wait for their mover may still leave without it.
+    pub(super) fn join_before(&mut self, changes: &mut Changes) -> Vec<(PathBuf, PathBuf)> {
+        let joined = std::mem::take(&mut changes.joined);
+        if joined.is_empty() {
+            return joined;
+        }
+        let mut counts: HashMap<&Path, usize> = HashMap::new();
+        for (_, raw) in &joined {
+            *counts.entry(raw).or_default() += 1;
+        }
+        let added: HashMap<_, _> = (changes.added.iter())
+            .map(|photo| (photo.primary.as_path(), photo))
+            .collect();
+        let mut left = Vec::new();
+        let mut followed = Vec::new();
+        for (part, raw) in &joined {
+            let id = self.ids.get(raw);
+            let is_new = !id.is_some_and(|id| self.states.contains_key(id));
+            let found = added.get(raw.as_path());
+            if self.frozen.contains_key(part) {
+                self.joined.insert(part.clone(), raw.clone());
+            } else if let Some(&photo) = found.filter(|_| is_new && counts[raw.as_path()] == 1) {
+                followed.push(Moved {
+                    from: part.clone(),
+                    to: Some(photo.clone()),
+                });
+            } else {
+                left.push((part.clone(), raw.clone()));
+            }
+        }
+        if !followed.is_empty() {
+            let parts: HashSet<_> = followed.iter().map(|moved| &moved.from).collect();
+            changes.removed.retain(|path| !parts.contains(path));
+            self.relocate(&followed);
+            for to in followed.iter().filter_map(|moved| moved.to.as_ref()) {
+                self.ratings.reload(&to.primary);
+            }
+        }
+        left
+    }
+
+    /// The rating of a pair is that of its RAW. If only that is deleted, the JPEG has
+    /// none, and the user is told, once for all of them.
+    pub(super) fn tell_parted(&mut self, parted: &[(PathBuf, PathBuf)]) {
+        let is_lost = |(raw, part): &&(PathBuf, PathBuf)| {
+            let track = self.ratings.get(raw);
+            track.is_some_and(|track| track.keeps_marks_from(part))
+        };
+        let mut lost = parted.iter().filter(is_lost);
+        let Some((raw, part)) = lost.next() else {
+            return;
+        };
+        let count = lost.count();
+        let name = |path: &Path| path.file_name().unwrap_or_default().display().to_string();
+        let others = match count {
+            0 => String::new(),
+            1 => " The same goes for one more photo.".to_owned(),
+            count => format!(
+                " The same goes for {} more photos.",
+                crate::numbers::count(count)
+            ),
+        };
+        self.errors.push(format!(
+            "“{}” is gone, and its rating with it: “{}” does not have that. It is still in \
+             the sidecar of “{}”.{others}",
+            name(raw),
+            name(part),
+            name(raw),
+        ));
+    }
+
+    /// Gives what is pending for a photo to the RAW that it belongs to now. If that is
+    /// not possible, the user is told. `now` is its own path by now.
+    pub(super) fn absorb(&mut self, part: &Path, raw: &Path, now: &Path) {
+        self.ids.remove(part);
+        self.ratings.absorb(part, raw, now);
+        self.apply_sidecar_news();
     }
 
     /// A scan has found photos that wait for their mover under other paths: a
@@ -158,8 +267,35 @@ impl Library {
                 *from = now;
             }
         }
-        self.refuse_doubles(&mut found);
+        let joining = self.ratings.sort_out(&mut found);
         self.relocate(&found);
+        let mut renewed = Vec::new();
+        for Moved { from, to } in joining {
+            match to {
+                Some(to) if self.ratings.get(&to.primary).is_some() => {
+                    let id = self.ids.get(&from).copied();
+                    self.drop_photos(&id.into_iter().collect());
+                    let movers = self.frozen.remove(&from).unwrap_or_default();
+                    if !movers.is_empty() {
+                        let known = self.frozen.entry(to.primary.clone()).or_default();
+                        known.extend(movers);
+                    }
+                    if let Some(&id) = self.ids.get(&to.primary) {
+                        // The folder watch knows the pair by now, and says nothing.
+                        self.update(id, to.clone());
+                        renewed.push(id);
+                    }
+                    let is_it = |now: &&PathBuf| now.extension() == from.extension();
+                    let now = to.paired.iter().find(is_it).unwrap_or(&from);
+                    self.absorb(&from, &to.primary, now);
+                }
+                to => self.relocate(&[Moved { from, to }]),
+            }
+        }
+        for id in renewed {
+            self.refresh(id);
+            self.fill(id);
+        }
         // The scan did not wait for a lot that was begun in another folder. And a
         // photo that was given up may still be there.
         let is_current = Arc::ptr_eq(gate, &lock(&self.shared).gate);
@@ -181,20 +317,6 @@ impl Library {
         self.ratings.load_more();
     }
 
-    /// A photo that was at two places before a repair can have been rated at both. It
-    /// is not certain which rating the user wants, so that of the original is given
-    /// up, which the user is told.
-    fn refuse_doubles(&self, moved: &mut [Moved]) {
-        let left: HashSet<PathBuf> = moved.iter().map(|moved| moved.from.clone()).collect();
-        let is_pending = |main: &Path| self.ratings.get(main).is_some_and(Track::is_pending);
-        for Moved { from, to } in moved {
-            to.take_if(|to| {
-                let was_there = !left.contains(&to.primary);
-                was_there && is_pending(from) && is_pending(&to.primary)
-            });
-        }
-    }
-
     /// Follows photos to where they are now. They keep their ids, revisions and
     /// images. One that left the open folder is dropped.
     pub(super) fn relocate(&mut self, moved: &[Moved]) {
@@ -203,6 +325,14 @@ impl Library {
             (from.clone(), to)
         });
         self.places.push(places.collect());
+        for Moved { from, to } in moved {
+            // It has left the RAW, or gone with it.
+            self.joined.remove(from);
+            if let Some(to) = to {
+                let raws = self.joined.values_mut().filter(|raw| *raw == from);
+                raws.for_each(|raw| raw.clone_from(&to.primary));
+            }
+        }
         // This goes by the old paths.
         self.apply_sidecar_news();
         self.ratings.relocate(moved);

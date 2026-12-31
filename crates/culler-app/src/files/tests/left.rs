@@ -1284,6 +1284,27 @@ fn until(library: &mut Library, is_so: impl Fn(&Library) -> bool) {
     }
 }
 
+/// The app has given up waiting for a rating that is being saved, and ends.
+#[test]
+fn without_a_mover_the_repair_waits_for_the_next_start() {
+    let desk = Desk::new(&["a"]);
+    crash(&desk, &desk.plan_across(), Moment::BeforeRemove, "in/a.cr3");
+    let before = desk.files();
+    let (send, events) = std::sync::mpsc::channel();
+    let send = Box::new(move |event| drop(send.send(event)));
+    let worker = FileWorker::with_tools(desk.journal(), send, plain());
+    worker.repair();
+    let is_over = events.iter().find_map(|event| match event {
+        // `go_on` is dropped.
+        FileEvent::Repaired { is_over, .. } => Some(is_over),
+        _ => None,
+    });
+    assert_eq!(is_over, Some(false));
+    assert_eq!(desk.files(), before);
+    assert!(repair_with(&desk.journal(), &plain()).is_over);
+    assert_ne!(desk.files(), before);
+}
+
 /// `a`, with one star, was copied to another drive, and the original is still
 /// there. The repair waits before it removes that, until `go_on` is dropped.
 struct Copied {

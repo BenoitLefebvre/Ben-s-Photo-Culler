@@ -29,7 +29,6 @@ use culler_core::files::{Done, FilePlan, OnClash, Role, Skipped, Step, Work};
 use culler_core::{Entry, Photo, PhotoId, composed_path};
 
 use super::Library;
-use super::track::Track;
 use crate::files::{FileEvent, FileWorker, Order, Outcome, Prepared, STOPPED, follow_steps, name};
 use crate::moved::{Moved, Mover};
 use crate::numbers::{count as count_of, plural};
@@ -162,7 +161,7 @@ struct Waiting {
     mains: Vec<PathBuf>,
 }
 
-/// A repair waits until no rating of these photos is being saved.
+/// A repair waits until no rating of these photos is still to be saved.
 struct Saving {
     photos: Vec<PathBuf>,
     /// `None` if there are no photos.
@@ -619,6 +618,7 @@ impl Library {
                 go_on,
             } => {
                 self.files.repair = Repair::In(folders);
+                let photos = self.as_listed(photos);
                 let mover = (!photos.is_empty()).then(|| self.freeze(&photos));
                 self.files.saving = Some(Saving {
                     photos,
@@ -658,10 +658,15 @@ impl Library {
         self.settle_files();
     }
 
-    /// Lets the repair go on once nothing is being saved beside its photos.
+    /// Lets the repair go on once nothing is still to be saved beside its photos.
+    /// That does not wait for good: a rating whose sidecar cannot be read is given
+    /// up.
     pub(super) fn settle_repair(&mut self) {
-        let is_sent = |main: &PathBuf| self.ratings.get(main).is_some_and(Track::is_sent);
-        let is_quiet = |saving: &mut Saving| !saving.photos.iter().any(is_sent);
+        let is_to_save = |main: &PathBuf| {
+            let track = self.ratings.get(main);
+            track.is_some_and(|track| track.is_sent() || track.is_held())
+        };
+        let is_quiet = |saving: &mut Saving| !saving.photos.iter().any(is_to_save);
         if let Some(saving) = self.files.saving.take_if(is_quiet)
             && let Some(mover) = saving.mover
         {

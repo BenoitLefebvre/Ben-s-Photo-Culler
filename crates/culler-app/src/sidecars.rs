@@ -13,6 +13,8 @@ use crossbeam_channel::Sender;
 use culler_core::PhotoId;
 use culler_xmp::{Change, XmpData};
 
+#[cfg(test)]
+pub(crate) use disk::Step as SaveStep;
 use disk::{Problem, Step};
 
 /// Time limits, shorter or longer in tests.
@@ -180,18 +182,12 @@ impl SidecarStore {
         Self::with_hook(events, LIMITS, |_, _| {})
     }
 
-    /// Calls `pause` whenever a save has read the file (false) or is about to
-    /// replace it (true).
     #[cfg(test)]
     pub(crate) fn with_pause(
         events: Sender<SidecarEvent>,
-        pause: impl Fn(bool, &Path) + Send + Sync + 'static,
+        pause: impl Fn(Step, &Path) + Send + Sync + 'static,
     ) -> Self {
-        Self::with_hook(events, LIMITS, move |step, path| match step {
-            Step::BeforeApply => pause(false, path),
-            Step::BeforeCommit => pause(true, path),
-            Step::AfterLoad => {}
-        })
+        Self::with_hook(events, LIMITS, pause)
     }
 
     fn with_hook(

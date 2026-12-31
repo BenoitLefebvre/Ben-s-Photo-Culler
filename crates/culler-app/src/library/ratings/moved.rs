@@ -5,9 +5,10 @@
 //! kept as `later`. What was changed before still goes to the old place, and the
 //! move has to wait for that.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
-use culler_core::Photo;
+use culler_core::{FileKind, Photo, kind_of};
 use culler_xmp::Change;
 
 use super::{Load, Ratings, Retry, Track, add, error_line, extensions, lose};
@@ -54,6 +55,30 @@ impl Ratings {
         self.tidy(primary);
     }
 
+    /// Prepares a lot for `relocate`.
+    ///
+    /// A photo that was at two places before a repair can have been rated at both. It
+    /// is not certain which rating the user wants, so that of the original is given
+    /// up, which the user is told.
+    ///
+    /// Returns the files that were listed beside their RAW and belong to it now. If
+    /// that has a track after `relocate`, they are for `absorb`.
+    pub fn sort_out(&self, moved: &mut Vec<Moved>) -> Vec<Moved> {
+        let left: HashSet<PathBuf> = moved.iter().map(|moved| moved.from.clone()).collect();
+        let is_pending = |main: &Path| self.get(main).is_some_and(Track::is_pending);
+        for Moved { from, to } in &mut *moved {
+            to.take_if(|to| {
+                let was_there = !left.contains(&to.primary);
+                was_there && is_pending(from) && is_pending(&to.primary)
+            });
+        }
+        let is_joining = |moved: &mut Moved| {
+            let raw = moved.to.as_ref().filter(|to| to.kind == FileKind::Raw);
+            raw.is_some() && kind_of(&moved.from) != Some(FileKind::Raw)
+        };
+        moved.extract_if(.., is_joining).collect()
+    }
+
     /// Follows photos to where they are now, with all that is known and held.
     /// They stay frozen. All moves of a lot have to come at once, since photos
     /// may have swapped their names.
@@ -76,11 +101,43 @@ impl Ratings {
                 lose(&mut self.lost, now, &change, &reason);
             }
             match (track, to) {
-                (Some(track), Some(to)) => self.settle(track, to),
+                (Some(mut track), Some(to)) => {
+                    if from.extension() != to.primary.extension() {
+                        track.parts.extend(track.as_part(from, from));
+                    }
+                    self.settle(track, to);
+                }
                 (Some(track), None) => self.give_up(from, &track),
                 (None, _) => {}
             }
         }
+    }
+
+    /// The photo `part` belongs to `raw` now, which has a track of its own. Its
+    /// pending changes go there, unless that has some too: then it is not certain
+    /// which the user wants.
+    pub fn absorb(&mut self, part: &Path, raw: &Path, now: &Path) {
+        let Some(track) = self.by_photo.remove(part) else {
+            return;
+        };
+        if self.by_sidecar.get(&track.path).is_some_and(|p| p == part) {
+            self.by_sidecar.remove(&track.path);
+        }
+        let known = self.by_photo.get_mut(raw);
+        let Some(known) = known.filter(|known| !(known.is_pending() && track.is_pending())) else {
+            self.give_up(part, &track);
+            return;
+        };
+        known.parts.extend(track.as_part(part, now));
+        let mut change = Change::default();
+        for part in [&track.sent, &track.held, &track.later] {
+            add(&mut change, part);
+        }
+        if change != Change::default() {
+            self.change(raw, &change);
+        }
+        // Its sidecar is read again, to compare them, and since it can have changed.
+        self.reload(raw);
     }
 
     fn settle(&mut self, mut track: Track, to: &Photo) {
@@ -133,4 +190,66 @@ impl Ratings {
             self.news.refused.push(primary.to_owned());
         }
     }
+}
+
+/// For the combinations of file work: where the marks of these photos, given during
+/// a repair, are saved after it has `moved` some. By the places in `listed`, the main
+/// file and the sidecar. The others are refused with a message.
+#[cfg(test)]
+pub(crate) fn places_of_marks(
+    listed: &[Photo],
+    is_marked: impl Fn(usize) -> bool,
+    moved: Vec<(PathBuf, Option<Photo>)>,
+) -> Vec<(usize, PathBuf, PathBuf)> {
+    use culler_core::PhotoId;
+    use culler_xmp::Label;
+
+    use crate::sidecars::SidecarStore;
+
+    let store = SidecarStore::new(crossbeam_channel::unbounded().0);
+    let mut ratings = Ratings::new(store, crossbeam_channel::unbounded().0);
+    let mut ids = 0..;
+    let mut id = || PhotoId(ids.next().unwrap());
+    for photo in listed {
+        ratings.list(id(), photo);
+        ratings.freeze(&photo.primary);
+    }
+    for (number, photo) in listed.iter().enumerate().filter(|(n, _)| is_marked(*n)) {
+        let label = Some(Some(Label::Other(number.to_string())));
+        ratings.change(
+            &photo.primary,
+            &Change {
+                rating: None,
+                label,
+            },
+        );
+    }
+    let moved = moved.into_iter().map(|(from, to)| Moved { from, to });
+    let mut moved: Vec<_> = moved.collect();
+    // As `Library::apply_moved`.
+    let joining = ratings.sort_out(&mut moved);
+    ratings.relocate(&moved);
+    for joined in joining {
+        match &joined.to {
+            Some(to) if ratings.get(&to.primary).is_some() => {
+                ratings.list(id(), to);
+                ratings.absorb(&joined.from, &to.primary, &joined.from);
+            }
+            _ => ratings.relocate(&[joined]),
+        }
+    }
+    let marked = ratings.by_photo.iter().filter_map(|(primary, track)| {
+        let label = track.later.label.clone().or(track.held.label.clone())?;
+        let Some(Label::Other(number)) = label else {
+            return None;
+        };
+        // One that is read again starts from what the scan has found.
+        let sidecar = if track.is_stale {
+            &track.scanned
+        } else {
+            &track.path
+        };
+        Some((number.parse().unwrap(), primary.clone(), sidecar.clone()))
+    });
+    marked.collect()
 }

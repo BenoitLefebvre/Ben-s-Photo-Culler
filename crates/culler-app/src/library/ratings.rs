@@ -18,6 +18,9 @@
 
 mod moved;
 
+#[cfg(test)]
+pub(crate) use moved::places_of_marks;
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -99,6 +102,11 @@ impl Ratings {
 
     pub fn get(&self, primary: &Path) -> Option<&Track> {
         self.by_photo.get(primary)
+    }
+
+    /// The main files of all, also of those that only have something to be saved.
+    pub fn photos(&self) -> impl Iterator<Item = &PathBuf> {
+        self.by_photo.keys()
     }
 
     pub fn take_news(&mut self) -> News {
@@ -448,6 +456,7 @@ impl Ratings {
                 track.exists |= data != XmpData::default();
                 track.confirmed = Some(data);
                 track.update_shown();
+                self.news.errors.extend(track.compare_parts(&primary));
                 if is_answer && matches!(track.load, Load::Asked | Load::Failed) {
                     track.load = Load::Loaded;
                     track.retry = Retry::Unused;

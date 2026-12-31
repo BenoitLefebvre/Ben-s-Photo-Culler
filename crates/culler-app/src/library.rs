@@ -58,6 +58,9 @@ mod ratings;
 mod shown;
 mod track;
 
+#[cfg(test)]
+pub(crate) use ratings::places_of_marks;
+
 use std::collections::{HashMap, HashSet};
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
@@ -159,6 +162,9 @@ pub struct Library {
     /// Frozen photos that a scan has found under another path since, by the path
     /// that their mover knows.
     respelled: HashMap<PathBuf, PathBuf>,
+    /// Photos that wait for their mover and belong to a RAW by now, with its path. If
+    /// they stay, their ratings are for that.
+    joined: HashMap<PathBuf, PathBuf>,
     /// Where photos have gone since that was last asked for.
     places: Vec<Places>,
     /// Main files that other apps are getting now. They stay where they are.
@@ -253,6 +259,7 @@ impl Library {
             shared: Shared::default(),
             frozen: HashMap::new(),
             respelled: HashMap::new(),
+            joined: HashMap::new(),
             places: Vec::new(),
             in_use: Vec::new(),
             last_mover: 0,

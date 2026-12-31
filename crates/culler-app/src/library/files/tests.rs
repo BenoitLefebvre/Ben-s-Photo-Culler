@@ -17,6 +17,8 @@ use crate::jobs::Finished;
 use crate::library::LibraryConfig;
 use crate::watch::Changes;
 
+mod edges;
+
 const LIMIT: Duration = Duration::from_secs(120);
 
 /// A folder of photos, open in a library, and another folder beside it.
@@ -1009,95 +1011,6 @@ fn all_follows_the_photos_that_a_repair_by_hand_moves() {
                 .then_some(())
         });
     }
-}
-
-/// A rating is just being written when the user starts the repair, which moves
-/// another photo to its place.
-#[test]
-fn a_repair_waits_for_a_rating_that_is_being_saved() {
-    let is_failing = Arc::new(AtomicBool::new(false));
-    let (fails, names) = (Arc::clone(&is_failing), AtomicUsize::new(0));
-    let has_begun = Arc::new(AtomicBool::new(false));
-    let begins = Arc::clone(&has_begun);
-    let hook = move |moment, _: &Path| {
-        if moment == Moment::BeforeName && names.fetch_add(1, Ordering::SeqCst) == 2 {
-            fails.store(true, Ordering::SeqCst);
-        }
-        if matches!(moment, Moment::BeforeName | Moment::Step) {
-            if fails.load(Ordering::SeqCst) {
-                return Err(io::Error::other("failed"));
-            }
-            begins.store(true, Ordering::SeqCst);
-        }
-        Ok(())
-    };
-    let mut desk = Desk::with(&["a.cr3", "b.cr3"], Box::new(hook));
-    let ids = desk.listed(2);
-    let order = Order::Rename(ids.iter().copied().zip(["b".into(), "a".into()]).collect());
-    desk.start(&ids, order, false);
-    desk.until(|library| library.leftover().map(|_| ()));
-    is_failing.store(false, Ordering::SeqCst);
-    has_begun.store(false, Ordering::SeqCst);
-
-    // The store is replaced, and an answer of the old one would be lost.
-    desk.listed(2);
-    desk.until(|library| {
-        let mut photos = library.photos.iter();
-        photos
-            .all(|photo| library.ratings.is_settled(&photo.primary))
-            .then_some(())
-    });
-    let saving = Stop::default();
-    desk.stops.push(saving.clone());
-    let (sender, events) = crossbeam_channel::unbounded();
-    let outbox = Arc::clone(&desk.library.tools.outbox);
-    std::thread::spawn(move || {
-        for event in events {
-            outbox.send(Finished::Sidecar(event));
-        }
-    });
-    let stop = saving.clone();
-    let pause = move |is_replacing, _: &Path| {
-        if is_replacing {
-            stop.wait();
-        }
-    };
-    *desk.library.ratings.store() = crate::sidecars::SidecarStore::with_pause(sender, pause);
-    let ids = desk.listed(2);
-    let photo = desk
-        .library
-        .photos()
-        .iter()
-        .find(|photo| photo.id == ids[0]);
-    let content = fs::read_to_string(&photo.unwrap().primary).unwrap();
-    desk.library.mark(&ids[..1], rate(4));
-    desk.until(|_| saving.is_reached().then_some(()));
-    desk.library.repair_files();
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(200) {
-        desk.library.poll();
-        assert!(!has_begun.load(Ordering::SeqCst), "it did not wait");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    saving.open();
-    desk.until(|library| (library.pending_saves() == 0).then_some(()));
-    desk.until(|library| matches!(library.files.repair, Repair::Over).then_some(()));
-    desk.until(|library| library.files.held.is_none().then_some(()));
-    // It is with its photo, wherever the repair has left that.
-    let mut found = 0;
-    for photo in fs::read_dir(desk.path("in")).unwrap() {
-        let photo = photo.unwrap().path();
-        if photo
-            .extension()
-            .is_some_and(|extension| extension == "cr3")
-        {
-            let is_rated = fs::read_to_string(&photo).unwrap() == content;
-            let rating = rating_in(&photo.with_extension("xmp"));
-            assert_eq!(rating.is_some(), is_rated, "{photo:?}");
-            found += usize::from(is_rated);
-        }
-    }
-    assert_eq!(found, 1);
 }
 
 /// The app is closed during the repair, and the ratings are still held.

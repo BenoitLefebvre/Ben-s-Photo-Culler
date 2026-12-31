@@ -111,7 +111,8 @@ pub enum FileEvent {
         /// The main files, before and after.
         photos: Vec<PathBuf>,
         /// Nothing is moved before this gets what freezing the photos returned,
-        /// once no rating of theirs is being saved, or is dropped.
+        /// once no rating of theirs is still to be saved. If it is dropped although
+        /// there are photos, the repair waits for the next start.
         go_on: Sender<Mover>,
     },
     /// `found` is what there was, one sentence or more each; nothing if all is

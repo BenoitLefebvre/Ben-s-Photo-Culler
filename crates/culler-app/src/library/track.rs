@@ -3,9 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use culler_core::{PhotoId, Values, file_name_key};
-use culler_xmp::{Change, Rating, XmpData, merge};
+use culler_xmp::{Change, Label, Rating, XmpData, merge};
 
 use crate::sidecars::Owner;
+use crate::theme::label_name;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Load {
@@ -115,6 +116,17 @@ pub(super) struct Track {
     pub is_stale: bool,
     /// Why the sidecar could not be read or saved.
     pub problem: Option<String>,
+    /// The JPEG and HEIF files that were photos of their own before. The user is told
+    /// if the sidecar of the pair says something else than theirs.
+    pub parts: Vec<Part>,
+}
+
+/// A photo that belongs to a RAW now, and what its own sidecar said.
+pub(super) struct Part {
+    pub photo: PathBuf,
+    pub sidecar: PathBuf,
+    pub rating: Option<Rating>,
+    pub label: Option<Label>,
 }
 
 impl Track {
@@ -146,7 +158,73 @@ impl Track {
             label_before: Source::Nobody,
             is_stale: false,
             problem: None,
+            parts: Vec::new(),
         }
+    }
+
+    /// What is saved for this photo, if it becomes a part of another, and is at `now`
+    /// by then. What is still
+    /// to be saved goes along, so it does not count.
+    pub fn as_part(&self, primary: &Path, now: &Path) -> Option<Part> {
+        let saved = self.confirmed.as_ref()?;
+        let changes = [&self.sent, &self.held, &self.later];
+        let has_rating = changes.iter().any(|change| change.rating.is_some());
+        let has_label = changes.iter().any(|change| change.label.is_some());
+        let named = |path: &Path| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(".xmp");
+            PathBuf::from(name)
+        };
+        let part = Part {
+            photo: now.to_owned(),
+            sidecar: if self.path == named(primary) {
+                named(now)
+            } else {
+                self.path.clone()
+            },
+            rating: saved.rating.filter(|_| !has_rating),
+            label: saved.label.clone().filter(|_| !has_label),
+        };
+        (part.rating.is_some() || part.label.is_some()).then_some(part)
+    }
+
+    /// Whether something is saved for this photo in a sidecar that is not for `part`.
+    pub fn keeps_marks_from(&self, part: &Path) -> bool {
+        self.confirmed.as_ref().is_some_and(|saved| {
+            let has_marks = saved.rating.is_some() || saved.label.is_some();
+            let is_for_part = saved.sidecar_for_extension.as_ref().is_none_or(|named| {
+                let extension = part.extension().unwrap_or_default();
+                named.is_empty() || extension.eq_ignore_ascii_case(named)
+            });
+            has_marks && !is_for_part
+        })
+    }
+
+    /// Sentences about parts whose own sidecar says something else than this one.
+    pub fn compare_parts(&mut self, primary: &Path) -> Vec<String> {
+        let name = |path: &Path| path.file_name().unwrap_or_default().display().to_string();
+        let parts = std::mem::take(&mut self.parts);
+        let differs = |part: &Part| {
+            let rating = self.shown.rating.unwrap_or(Rating::Stars(0));
+            part.rating.is_some_and(|before| before != rating)
+                || (part.label.is_some() && part.label != self.shown.label)
+        };
+        let parts = parts.into_iter().filter(|part| differs(part));
+        parts
+            .map(|part| {
+                format!(
+                    "“{}” and “{}” are one photo now, with {} from “{}”. “{}” had {}, still \
+                     to be found in “{}”.",
+                    name(primary),
+                    name(&part.photo),
+                    marks(self.shown.rating, self.shown.label.as_ref()),
+                    name(&self.path),
+                    name(&part.photo),
+                    marks(part.rating, part.label.as_ref()),
+                    name(&part.sidecar),
+                )
+            })
+            .collect()
     }
 
     pub fn is_held(&self) -> bool {
@@ -273,6 +351,19 @@ impl Track {
         self.held = std::mem::take(&mut self.sent);
         add(&mut self.held, &held);
         self.newest = 0;
+    }
+}
+
+fn marks(rating: Option<Rating>, label: Option<&Label>) -> String {
+    let rating = match rating {
+        Some(Rating::Stars(1)) => "1 star".to_owned(),
+        Some(Rating::Stars(stars)) if stars > 0 => format!("{stars} stars"),
+        Some(Rating::Rejected) => "the mark “rejected”".to_owned(),
+        _ => "no stars".to_owned(),
+    };
+    match label {
+        Some(label) => format!("{rating} and the label “{}”", label_name(label)),
+        None => rating,
     }
 }
 

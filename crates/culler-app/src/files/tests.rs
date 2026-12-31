@@ -922,7 +922,7 @@ fn trash_undo_and_redo() {
 /// The original can also have gone in a repair, which ends a move to another drive.
 #[test]
 fn to_undo_a_copy_leaves_one_that_can_be_the_only_one() {
-    let desk = Desk::new(&["a", "b", "c", "d"]);
+    let desk = Desk::new(&["a", "b", "c", "d", "e"]);
     let office = Office::new(&desk, plain());
     let order = Order::Transfer {
         how: How::Copy,
@@ -933,19 +933,25 @@ fn to_undo_a_copy_leaves_one_that_can_be_the_only_one() {
     fs::remove_file(desk.input().join("a.cr3")).unwrap();
     fs::write(desk.input().join("b.cr3"), "another photo").unwrap();
     fs::remove_file(desk.input().join("d.xmp")).unwrap();
+    // Another photo of the same size.
+    let other = fs::File::options()
+        .write(true)
+        .open(desk.input().join("e.cr3"));
+    let time = std::time::SystemTime::now() - Duration::from_secs(3600);
+    other.unwrap().set_modified(time).unwrap();
     let undo = Order::Undo {
         work: copied.work,
         done: copied.done,
     };
     let prepared = office.prepared(&[], undo.clone());
     let reasons: Vec<_> = prepared.plan.skipped.iter().map(|s| &s.reason).collect();
-    assert_eq!(reasons.len(), 2, "{reasons:?}");
+    assert_eq!(reasons.len(), 3, "{reasons:?}");
     let is_told = |reason: &&String| reason.contains("can be the only one");
     assert!(reasons.iter().all(is_told), "{reasons:?}");
     office.run(&[], undo);
     let mut left: Vec<String> = files(&desk.output()).into_keys().collect();
     left.retain(|name| name.ends_with(".cr3"));
-    assert_eq!(left, ["a.cr3", "b.cr3"]);
+    assert_eq!(left, ["a.cr3", "b.cr3", "e.cr3"]);
 }
 
 #[test]

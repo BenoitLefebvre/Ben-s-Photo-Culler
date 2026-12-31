@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use culler_core::files::{
     Done, Entry, FilePlan, Folder, Group, NEEDED, OnClash, Role, Skipped, Stamp, Step, Unit, Work,
@@ -445,7 +446,8 @@ fn undo(work: Work, done: &[Done]) -> Result<Prepared, String> {
         let files: Vec<&Path> = starts(unit).map(|step| step.from.as_path()).collect();
         if is_copied {
             for step in starts(unit).filter(|step| step.role == Role::Photo) {
-                check_original(originals.get(&composed_path(&step.from)).copied())?;
+                let original = originals.get(&composed_path(&step.from)).copied();
+                check_original(original, stamps.get(step.from.as_path()).copied())?;
             }
         }
         if work == Work::Trash {
@@ -471,11 +473,20 @@ pub(super) fn is_in_trash(path: &Path) -> bool {
     parts.any(|part| part.as_os_str() == ".Trash" || part.as_os_str() == ".Trashes")
 }
 
-/// A copy goes to the Trash only while its original is there.
-fn check_original(step: Option<&Step>) -> Result<(), String> {
-    let is_there = |step: &Step| disk::stamp(&step.from).is_ok_and(|now| now.size == step.size);
-    match step {
-        Some(step) if is_there(step) => Ok(()),
+/// A copy goes to the Trash only while its original is there: photos of one camera
+/// often have the same size, but not the same time. `copy` is as it was made.
+fn check_original(step: Option<&Step>, copy: Option<&Stamp>) -> Result<(), String> {
+    /// Some drives keep only every other second.
+    const TOLERANCE: Duration = Duration::from_secs(2);
+    let is_there = |step: &Step, copy: &Stamp| {
+        disk::stamp(&step.from).is_ok_and(|now| {
+            let apart = now.modified.duration_since(copy.modified);
+            let apart = apart.unwrap_or_else(|earlier| earlier.duration());
+            now.size == step.size && apart <= TOLERANCE
+        })
+    };
+    match step.zip(copy) {
+        Some((step, copy)) if is_there(step, copy) => Ok(()),
         _ => Err("its original is not where it was, so this can be the only one".to_owned()),
     }
 }

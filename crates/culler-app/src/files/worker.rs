@@ -278,6 +278,7 @@ impl Thread {
         };
         let (folders, photos) = caught(look).unwrap_or_default();
         let (go_on, is_quiet) = channel();
+        let has_photos = !photos.is_empty();
         (self.events)(FileEvent::Repairing {
             folders,
             photos,
@@ -301,6 +302,17 @@ impl Thread {
                 (lines, repaired.lines, repaired.is_over)
             }
         };
+        // The app ends, and something may still be on its way to where they are.
+        if has_photos && given.is_none() {
+            let left = caught(|| leftover(&self.journal)).flatten();
+            (self.events)(FileEvent::Repaired {
+                found: left.map(|left| left.lines).unwrap_or_default(),
+                left: Vec::new(),
+                is_over: false,
+                can_repair: true,
+            });
+            return;
+        }
         // That of the run before knows the photos better.
         let (held, given) = match self.held.take() {
             Some(held) => (Some(held), given),
@@ -417,15 +429,19 @@ impl Thread {
 }
 
 /// The photos that a repair has moved, by where their main files were before it.
-/// `None` for one that is not the main file of a photo now, as the JPEG of a pair
-/// that was listed alone. `photos` are as they were before the run.
+/// `None` for one that is not found. A JPEG that was listed alone belongs to its pair
+/// now. `photos` are as they were before the run.
 pub(super) fn placed(
     photos: &HashMap<PhotoId, Photo>,
     steps: &[Step],
 ) -> Vec<(PathBuf, Option<Photo>)> {
     let mut listed: HashMap<PathBuf, Vec<Photo>> = HashMap::new();
     let mut find = |to: &Path| {
-        if let Some(photo) = photos.values().find(|photo| photo.primary == to) {
+        let is_it = |path: &PathBuf| path == to;
+        let mut before = photos.values();
+        if let Some(photo) =
+            before.find(|photo| is_it(&photo.primary) || photo.paired.iter().any(is_it))
+        {
             return Some(photo.clone());
         }
         let folder = folder(to);
@@ -436,13 +452,24 @@ pub(super) fn placed(
         // A drive can list accents in another form.
         let name = composed_path(to);
         let mut there = there.iter();
+        let is_it = |path: &PathBuf| composed_path(path) == name;
         there
-            .find(|photo| composed_path(&photo.primary) == name)
+            .find(|photo| is_it(&photo.primary) || photo.paired.iter().any(is_it))
             .cloned()
     };
     let ends = ends(steps).into_iter();
     let ends = ends.filter(|(from, _)| kind_of(from).is_some());
-    ends.map(|(from, to)| (from, find(&to))).collect()
+    let mut placed: Vec<_> = ends.map(|(from, to)| (from, find(&to))).collect();
+    // The rest of a pair can have been listed alone where it is.
+    let moved: HashSet<PathBuf> = placed.iter().map(|(from, _)| from.clone()).collect();
+    let found = placed.iter().filter_map(|(_, photo)| photo.as_ref());
+    let rest = found.flat_map(|photo| photo.paired.iter().map(move |path| (path, photo)));
+    let rest = rest.filter(|(path, _)| !moved.contains(*path));
+    let rest: Vec<_> = rest
+        .map(|(path, photo)| (path.clone(), Some(photo.clone())))
+        .collect();
+    placed.extend(rest);
+    placed
 }
 
 /// Where the files that `steps` move were before all of them, and are after.

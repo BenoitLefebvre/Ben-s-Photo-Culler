@@ -8,7 +8,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::jobs::{Job, Made};
 use crate::moved::{Lot, Moved, Mover};
-use crate::sidecars::{SidecarEvent, SidecarStore};
+use crate::sidecars::{SaveStep, SidecarEvent, SidecarStore};
 use crate::watch::Changes;
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -851,7 +851,12 @@ fn undo_during_a_save(stopped: Stopped, seen: usize, is_read: bool, has_sidecar:
     });
     let (reached, moments) = crossbeam_channel::unbounded();
     let (go_on, orders) = crossbeam_channel::unbounded::<()>();
-    let pause = move |is_replacing, path: &Path| {
+    let pause = move |step, path: &Path| {
+        let is_replacing = match step {
+            SaveStep::BeforeApply => false,
+            SaveStep::BeforeCommit => true,
+            SaveStep::AfterLoad => return,
+        };
         for entry in fs::read_dir(path.parent().unwrap()).unwrap().flatten() {
             let name = entry.file_name();
             if is_replacing && name.to_string_lossy().ends_with(".culler-tmp") {
