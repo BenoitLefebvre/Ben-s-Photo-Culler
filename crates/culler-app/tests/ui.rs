@@ -957,12 +957,29 @@ fn folders_stay_in_view_and_focused_while_problems_come_and_go() {
     let mut problems = Problems::new(SIZES[0], 2, 40);
     // Two columns, so that the cell above both photos is a folder.
     problems.window.app().settings.thumbnail_size = 130.0;
+    problems.window.harness.run();
+    let focused = |window: &mut Window| {
+        let id = window.app().selection.focused().unwrap();
+        let photo = window.app().photo(id).unwrap();
+        let name = photo.primary.file_name().unwrap().to_string_lossy();
+        let name = name.into_owned();
+        let cells = window.harness.query_all_by_role(Role::ListBoxOption);
+        let is_it = |cell: &egui_kittest::Node| {
+            let label = cell.accesskit_node().label();
+            label.is_some_and(|label| label.starts_with(&name))
+        };
+        cells.into_iter().find(is_it).map(|cell| cell.rect().top())
+    };
+    let before = focused(&mut problems.window).unwrap();
     for number in 0..40 {
         let name = format!("Shoot {number}/In");
         fs::create_dir_all(problems.fixture.path(&name)).unwrap();
     }
     // The last one: the focused photo stays in view, below all folders.
     problems.window.until_text("Shoot 39, folder");
+    problems.window.harness.run();
+    let after = focused(&mut problems.window).expect("the photo is in view");
+    assert!((after - before).abs() < 1.0, "{before} {after}");
     problems.undo();
     problems.window.press(Key::ArrowUp);
     assert_folder_in_view(&mut problems.window);

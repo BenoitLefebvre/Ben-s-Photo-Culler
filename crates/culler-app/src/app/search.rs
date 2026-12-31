@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use culler_core::{NameIndex, NameMatches, Photo, PhotoId, copied_names};
 
 use super::{CullerApp, Mode, Said};
+use crate::ui::search::Line;
 use crate::ui::status::plural;
 
 #[derive(Default)]
@@ -15,6 +16,8 @@ pub(crate) struct NameSearch {
     /// The keyboard is to go to the field.
     pub wants_keyboard: bool,
     pub text: String,
+    /// `text` as the field shows it.
+    pub line: Line,
     /// What was found in the whole folder. `None` if nothing is typed.
     pub found: Option<NameMatches>,
     /// How many of these are not shown, because of the filter.
@@ -131,17 +134,14 @@ impl CullerApp {
         self.copy_names(&self.targets(), self.settings.copies_extensions);
     }
 
-    /// Copies the names of `photos`, in the order they are shown in.
+    /// Copies the names of `photos`, in the order given.
     pub(crate) fn copy_names(&mut self, photos: &[PhotoId], with_extensions: bool) {
         if photos.is_empty() {
             let text = "Select photos to copy their names.";
             return self.say(Said::Text(text.into()));
         }
-        let shown = self.selection.visible().iter();
-        let paths = shown
-            .filter(|id| photos.contains(id))
-            .filter_map(|&id| Some(self.photo(id)?.primary.as_path()));
-        let paths: Vec<_> = paths.collect();
+        let photos = photos.iter().filter_map(|&id| self.photo(id));
+        let paths: Vec<_> = photos.map(|photo| photo.primary.as_path()).collect();
         let end = if with_extensions {
             "."
         } else {

@@ -3,7 +3,7 @@
 use culler_core::{Photo, PhotoId, is_reviewed, next_unreviewed};
 
 use super::{CullerApp, Said, Summary};
-use crate::ui::status::count;
+use crate::ui::status::{count, plural};
 
 impl Summary {
     pub(super) fn count_reviewed(&mut self, photo: &Photo) {
@@ -34,36 +34,63 @@ impl CullerApp {
             Some(_) => None,
             None => self.selection.cursor().map(|at| shown[at]),
         };
-        // One that was deleted meanwhile is nothing to go to.
-        let is_done = |id| self.photo(id).is_none_or(is_done);
-        let Some(next) = next_unreviewed(shown, after, is_done) else {
-            return self.say(Said::Text(self.nothing_left()));
+        // One that was deleted meanwhile is nothing to go to, and one that is still
+        // read may have a rating, which a key would replace.
+        let is_open = |id| self.photo(id).is_some_and(|photo| !is_done(photo));
+        let is_known = |id| self.library.has_marks_answer(id);
+        let unread = shown.iter().filter(|&&id| is_open(id) && !is_known(id));
+        let unread = match unread.count() {
+            0 => None,
+            count => Some(format!("Still reading {}.", plural(count, "photo"))),
+        };
+        let is_passed = |id| !is_open(id) || !is_known(id);
+        let Some(next) = next_unreviewed(shown, after, is_passed) else {
+            let text = unread.unwrap_or_else(|| self.nothing_left());
+            return self.say(Said::Text(text));
         };
         let is_same = self.selection.focused() == Some(next.id);
         self.go_to_photo(next.id);
-        if is_same {
-            self.say(Said::Text("This is the only photo left to review.".into()));
+        let text = if is_same {
+            unread.unwrap_or_else(|| self.only_this_left())
         } else if next.wrapped {
             let text = "That was the last one. Went on from the start.";
-            self.say(Said::Text(text.into()));
-        }
+            [Some(text.to_owned()), unread]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            return;
+        };
+        self.say(Said::Text(text));
     }
 
     fn nothing_left(&self) -> String {
-        let left = self.library.photos().len() - self.summary.reviewed;
-        let (verb, reason) = match (self.search.is_on(), self.filter.is_on()) {
-            (true, true) => ("hide", "The search and the filter"),
-            (true, false) => ("hides", "The search"),
-            (false, true) => ("hides", "The filter"),
-            (false, false) => return "All photos are reviewed.".into(),
-        };
-        match left {
-            0 => "All photos are reviewed.".into(),
-            1 => format!("All photos shown are reviewed. {reason} {verb} 1 other."),
-            _ => {
-                let left = count(left);
-                format!("All photos shown are reviewed. {reason} {verb} {left} others.")
-            }
+        match self.others_hidden(0) {
+            Some(others) => format!("All photos shown are reviewed. {others}"),
+            None => "All photos are reviewed.".into(),
         }
+    }
+
+    fn only_this_left(&self) -> String {
+        match self.others_hidden(1) {
+            Some(others) => format!("This is the only photo shown left to review. {others}"),
+            None => "This is the only photo left to review.".into(),
+        }
+    }
+
+    /// What hides photos that are not reviewed, if that are more than the `shown`
+    /// ones.
+    fn others_hidden(&self, shown: usize) -> Option<String> {
+        let left = self.library.photos().len() - self.summary.reviewed;
+        let hidden = left.checked_sub(shown).filter(|&hidden| hidden > 0)?;
+        let (reason, verb) = match (self.search.is_on(), self.filter.is_on()) {
+            (true, true) => ("The search and the filter", "hide"),
+            (true, false) => ("The search", "hides"),
+            (false, true) => ("The filter", "hides"),
+            (false, false) => return None,
+        };
+        let ending = if hidden == 1 { "" } else { "s" };
+        Some(format!("{reason} {verb} {} other{ending}.", count(hidden)))
     }
 }

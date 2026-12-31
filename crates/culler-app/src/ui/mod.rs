@@ -13,7 +13,7 @@ mod marks;
 mod message;
 mod path_bar;
 mod rating;
-mod search;
+pub(crate) mod search;
 pub(crate) mod status;
 mod tile;
 mod toolbar;

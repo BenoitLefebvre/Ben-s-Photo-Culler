@@ -40,6 +40,16 @@ pub enum Command {
     CopyNames,
 }
 
+impl Command {
+    /// Whether it changes the rating or label of photos.
+    pub fn is_mark(&self) -> bool {
+        matches!(
+            self,
+            Self::Rate(_) | Self::ToggleReject | Self::ToggleLabel(_)
+        )
+    }
+}
+
 /// The command of a key, where `Cmd` is `mods.command`.
 ///
 /// For the digits of the top row, `key` has to be the physical key: on French

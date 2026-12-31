@@ -16,7 +16,11 @@ use crate::tree::PRIVACY_HINT;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(summary(app)).color(theme::WEAK_TEXT));
+        let text = RichText::new(summary(app)).color(theme::WEAK_TEXT);
+        ui.label(text).on_hover_text(
+            "Reviewed: rated, labeled or rejected. N goes to the next one that is not. \
+             It starts after the highlighted photo, also if Auto-advance has moved there.",
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let size = &mut app.settings.thumbnail_size;
             let slider = Slider::new(size, THUMBNAIL_SIZES).show_value(false);

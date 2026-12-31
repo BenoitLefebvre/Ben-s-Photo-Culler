@@ -36,7 +36,7 @@ use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
 use loupe::LoupeState;
 pub(crate) use loupe::{Around, Message, Said};
-use search::NameSearch;
+pub(crate) use search::NameSearch;
 
 /// How often the grid is sorted again while metadata arrives.
 const SORT_INTERVAL: Duration = Duration::from_millis(300);
@@ -801,7 +801,15 @@ impl eframe::App for CullerApp {
         // highlighted yet when the key was pressed.
         let is_replaced = self.focused_cell() != self.seen_focus;
         if !self.quit.is_open() && !is_replaced {
-            for command in command::pressed(ui.ctx(), self.was_typing) {
+            // The field opened by a click has the keyboard from this frame on.
+            let is_typing = self.was_typing || self.search.wants_keyboard;
+            let mut has_jumped = false;
+            for command in command::pressed(ui.ctx(), is_typing) {
+                // Where N leads to has not been seen yet.
+                if has_jumped && command.is_mark() {
+                    continue;
+                }
+                has_jumped |= command == Command::NextUnreviewed;
                 let is_search = command == Command::Search;
                 self.run(command);
                 if is_search {
