@@ -2,12 +2,13 @@
 
 use culler_core::PhotoId;
 use culler_develop::{Badge, badge};
+use culler_image::Metadata;
 use eframe::egui::{
     Align, CollapsingHeader, Frame, Label, Layout, Margin, RichText, ScrollArea, Sense, Ui, vec2,
 };
 
 use super::facts::{self, Row};
-use super::{grid, loupe_bar, marks, rating, status};
+use super::{display, grid, loupe_bar, marks, rating, status};
 use crate::app::{CullerApp, Mode};
 use crate::library::{Look, Size};
 use crate::theme;
@@ -67,6 +68,11 @@ fn contents(ui: &mut Ui, app: &mut CullerApp, id: PhotoId, selected: &[PhotoId])
     let framing = app.library.framing(id);
     let metadata = app.library.metadata(id);
     let is_read = app.library.has_metadata_answer(id);
+    let unknown = Metadata::default();
+    let shown = metadata.as_deref().or(is_read.then_some(&unknown));
+    ui.add_space(4.0);
+    display::show(ui, shown, selected.len() > 1);
+    ui.add_space(2.0);
     let Some(photo) = app.photo(id) else {
         return;
     };

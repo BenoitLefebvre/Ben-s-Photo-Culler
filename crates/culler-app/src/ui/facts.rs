@@ -15,7 +15,7 @@ pub type Row = (&'static str, String);
 
 const TIME: &str = "%-d %b %Y, %H:%M:%S";
 
-/// Tags that `about_photo` says in a better way.
+/// Tags that `about_photo` or the camera display say in a better way.
 const SAID: [&str; 14] = [
     "Make",
     "Model",
@@ -64,6 +64,8 @@ pub fn about_file(photo: &Photo, framing: Option<&Framing>) -> Vec<Row> {
     rows
 }
 
+/// All but the camera, the lens and the exposure, which are on the camera
+/// display.
 pub fn about_photo(metadata: &Metadata) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut add = |name, value: Option<String>| {
@@ -75,18 +77,6 @@ pub fn about_photo(metadata: &Metadata) -> Vec<Row> {
         .and_then(|seconds| DateTime::from_timestamp(seconds, 0));
     // The camera's own clock, whatever time zone that was in.
     add("Taken", captured.map(|time| time.format(TIME).to_string()));
-    add("Camera", Some(metadata.camera.clone()));
-    add("Lens", Some(metadata.lens.clone()));
-    add(
-        "Focal length",
-        metadata.focal.map(|mm| format!("{} mm", short(mm))),
-    );
-    add(
-        "Aperture",
-        metadata.aperture.map(|f| format!("f/{}", short(f))),
-    );
-    add("Shutter", metadata.shutter.map(shutter));
-    add("ISO", metadata.iso.map(short));
     add("Exposure comp.", metadata.exposure_bias.map(exposure));
     let flash = |fired| if fired { "Fired" } else { "Did not fire" };
     add("Flash", metadata.flash.map(|fired| flash(fired).to_owned()));
@@ -147,29 +137,6 @@ pub fn edits(develop: &Develop) -> (Vec<Row>, Vec<&'static str>) {
     (rows, not_shown(develop))
 }
 
-/// Without decimals that say nothing.
-fn short(value: f32) -> String {
-    let rounded = (value * 10.0).round() / 10.0;
-    rounded.to_string()
-}
-
-/// As cameras write it: fractions for short times.
-pub fn shutter(seconds: f32) -> String {
-    if seconds < 0.26 {
-        let part = 1.0 / seconds;
-        format!(
-            "1/{} s",
-            if part < 10.0 {
-                short(part)
-            } else {
-                short(part.round())
-            }
-        )
-    } else {
-        format!("{} s", short(seconds))
-    }
-}
-
 fn exposure(value: f32) -> String {
     match (value * 10.0).round() / 10.0 {
         0.0 => "0 EV".into(),
@@ -212,22 +179,6 @@ mod tests {
     use culler_xmp::Crop;
 
     use super::*;
-
-    #[test]
-    fn shutter_times_read_as_on_a_camera() {
-        for (seconds, text) in [
-            (0.004, "1/250 s"),
-            (2.0, "2 s"),
-            (1.0 / 8000.0, "1/8000 s"),
-            (0.25, "1/4 s"),
-            (0.4, "0.4 s"),
-            (1.3, "1.3 s"),
-            (1.0 / 6.3, "1/6.3 s"),
-            (30.0, "30 s"),
-        ] {
-            assert_eq!(shutter(seconds), text);
-        }
-    }
 
     #[test]
     fn numbers_are_short() {
@@ -275,13 +226,8 @@ mod tests {
             ..Metadata::default()
         };
         let rows = about_photo(&metadata);
-        let expected = [
-            ("Taken", "1 Jan 2026, 00:00:00"),
-            ("Camera", "Canon EOS R5"),
-            ("Aperture", "f/2.8"),
-            ("ISO", "12800"),
-            ("Flash", "Did not fire"),
-        ];
+        // The camera display has the others.
+        let expected = [("Taken", "1 Jan 2026, 00:00:00"), ("Flash", "Did not fire")];
         assert_eq!(rows, expected.map(|(name, value)| (name, value.to_owned())));
     }
 
