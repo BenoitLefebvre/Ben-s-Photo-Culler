@@ -78,10 +78,12 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp, state: &mut BarState, area: Rect) 
         .collect();
     let room = area.width() - END;
     let share = (room / shown.len().max(1) as f32).floor();
-    let width = match share < NARROWEST {
-        // They scroll. As many as fit take all of the room.
-        true => room / (room / NARROWEST).floor(),
-        false => share.min(WIDEST),
+    // Those that scroll take all of the room if only a sliver of the next one would
+    // be in view.
+    let whole = (room / NARROWEST).floor();
+    let width = match room - whole * NARROWEST < 8.0 {
+        true if share < NARROWEST => room / whole,
+        _ => share.clamp(NARROWEST, WIDEST),
     };
     let mut change = None;
     let (area, rest) = {
