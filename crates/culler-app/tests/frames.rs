@@ -13,7 +13,7 @@ use culler_app::app::CullerApp;
 use culler_app::icons;
 use culler_app::quit::Quit;
 use culler_app::tree::{ListVolumes, Root, Tab};
-use culler_core::{Name, Section, SortKey, Value};
+use culler_core::{Aperture, Name, Section, Shutter, SortKey, Value};
 use eframe::egui::{
     Event, HoveredFile, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase,
     accesskit::Role, pos2, vec2,
@@ -368,6 +368,81 @@ fn keyword_column() {
         window.harness.event(Event::Text("x".into()));
         window.app().filter = Default::default();
         save(&mut window, &format!("64-not-found-{name}"));
+    }
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn exposure_columns() {
+    let fixture = Fixture::new();
+    let shutters = [
+        (1, 4000),
+        (1, 1000),
+        (1, 500),
+        (1, 200),
+        (1, 60),
+        (8, 10),
+        (25, 10),
+        (30, 1),
+    ];
+    for number in 0..40_usize {
+        let (width, height) = [(600, 400), (400, 600)][usize::from(number % 5 == 1)];
+        let color = [60 + number as u8 * 3, 110, 190 - number as u8 * 3];
+        let image = RgbImage::from_pixel(width, height, Rgb(color));
+        let exposure = Exposure {
+            shutter: Some(shutters[number % 8]),
+            aperture: Some([(95, 100), (18, 10), (28, 10), (4, 1), (8, 1), (11, 1)][number % 6]),
+            focal: Some(
+                [
+                    (14, 1),
+                    (24, 1),
+                    (35, 1),
+                    (70, 1),
+                    (85, 1),
+                    (200, 1),
+                    (500, 1),
+                ][number % 7],
+            ),
+            program: None,
+        };
+        let exposure = if number == 39 {
+            Exposure {
+                program: Some(9),
+                ..Exposure::default()
+            }
+        } else {
+            exposure
+        };
+        let exif = exposure_exif("Camera 7", "Lens 24-70mm", 400, &exposure);
+        fixture.write(&format!("test_{number:02}.jpg"), jpeg(&image, Some(exif)));
+    }
+    let exposed = [Section::Aperture, Section::Shutter, Section::Focal];
+    let columns = [&[Section::Camera], &exposed[..]].concat();
+    let aperture = |number| Value::Aperture(Aperture::new(number).unwrap());
+    let shutter = |seconds| Value::Shutter(Shutter::new(seconds).unwrap());
+    let checks = [
+        (Section::Aperture, aperture(1.8)),
+        (Section::Aperture, aperture(2.8)),
+        (Section::Shutter, shutter(1.0 / 1000.0)),
+        (Section::Shutter, shutter(1.0 / 500.0)),
+        (Section::Shutter, shutter(0.8)),
+        (Section::Focal, Value::FocalRange(24, 49)),
+        (Section::Focal, Value::Focal(85)),
+    ];
+    for (size, scale, name) in [
+        ((900.0, 600.0), 1.0, "900-1x"),
+        ((1440.0, 900.0), 1.0, "1440-1x"),
+        ((1440.0, 900.0), 2.0, "1440-2x"),
+    ] {
+        let mut window = window(&fixture, size, scale);
+        window.until("everything", all_loaded);
+        show_filter(&mut window, &columns);
+        save(&mut window, &format!("70-exposure-{name}"));
+        window.filter_by(&checks);
+        window.press(Key::ArrowRight);
+        save(&mut window, &format!("71-exposure-checked-{name}"));
+        window.app().settings.shows_filter = false;
+        save(&mut window, &format!("72-exposure-hidden-{name}"));
     }
 }
 

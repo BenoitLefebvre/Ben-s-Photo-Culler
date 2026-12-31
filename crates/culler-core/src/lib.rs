@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod exposure;
 mod filter;
 mod kind;
 mod photo;
@@ -14,6 +15,7 @@ mod stack;
 mod undo;
 mod view;
 
+pub use exposure::{Aperture, Focal, Shutter};
 pub use filter::{
     ColorMode, Facts, Filter, Name, Options, ReadFacts, Section, Sidecar, Tally, Value,
 };

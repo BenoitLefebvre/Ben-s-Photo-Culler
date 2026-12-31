@@ -276,7 +276,7 @@ mod tests {
             pins_filter: true,
             shows_filter: true,
             filter_height: 300.0,
-            filter_columns: vec!["Lens".into(), "Something new".into()],
+            filter_columns: vec!["Shutter speed".into(), "Something new".into()],
             default_zoom: DefaultZoom::Fill,
             keeps_zoom: true,
             opens_full_screen: true,

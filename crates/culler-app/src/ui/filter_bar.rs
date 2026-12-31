@@ -25,11 +25,14 @@ use crate::theme;
 pub use button::{active, button};
 
 /// What can be a column. The others are in the top row.
-pub const COLUMNS: [Section; 11] = [
+pub const COLUMNS: [Section; 14] = [
     Section::FileType,
     Section::Camera,
     Section::Lens,
     Section::Iso,
+    Section::Aperture,
+    Section::Shutter,
+    Section::Focal,
     Section::Keywords,
     Section::Copyright,
     Section::DateCreated,

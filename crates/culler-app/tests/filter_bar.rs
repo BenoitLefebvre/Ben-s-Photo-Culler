@@ -1185,6 +1185,69 @@ fn cameras_lenses_and_iso_come_from_the_files() {
 }
 
 #[test]
+fn aperture_shutter_speed_and_focal_length_come_from_the_files() {
+    let fixture = Fixture::with(&["none.jpg"]);
+    let image = RgbImage::from_pixel(60, 40, Rgb(RED));
+    for (name, aperture, shutter, focal) in [
+        ("a", (28, 10), (1, 200), (235, 10)),
+        ("b", (28_284, 10_000), (10, 1998), (24, 1)),
+        ("c", (11, 1), (25, 10), (85, 1)),
+        ("d", (95, 100), (1, 8000), (600, 1)),
+        ("bulb", (0, 1), (0, 1), (0, 1)),
+    ] {
+        let exposure = Exposure {
+            shutter: Some(shutter),
+            aperture: Some(aperture),
+            focal: Some(focal),
+            program: (name == "bulb").then_some(9),
+        };
+        let exif = exposure_exif("Camera", "Lens", 100, &exposure);
+        fixture.write(&format!("{name}.jpg"), jpeg(&image, Some(exif)));
+    }
+    let mut window = wide(&fixture, 6);
+    window.click("Filter");
+    // They are offered, but not shown at first.
+    assert!(!has(&window, "Aperture"));
+    window.click("Add a column");
+    for title in ["Aperture", "Shutter speed", "Focal length"] {
+        assert!(has(&window, title), "{title}");
+    }
+    window.click("Aperture");
+    assert!(has(&window, "F2.8 (2)"));
+    let columns = &window.app().settings.filter_columns;
+    assert_eq!(columns.last().unwrap(), "Aperture");
+    let sections = [Section::Aperture, Section::Shutter, Section::Focal];
+    let expected = [
+        "F0.95 (1)",
+        "F2.8 (2)",
+        "F11 (1)",
+        "Unknown (2)",
+        "1/8000 (1)",
+        "1/200 (2)",
+        "2.5 s (1)",
+        "Bulb (1)",
+        "Unknown (1)",
+        "24 to 49 mm (2)",
+        "50 to 99 mm (1)",
+        "400 mm and longer (1)",
+        "24 mm (2)",
+        "85 mm (1)",
+        "600 mm (1)",
+        "Unknown (2)",
+    ];
+    assert_eq!(options_of(&mut window, &sections), expected);
+    window.click("24 to 49 mm (2)");
+    window.click("85 mm (1)");
+    assert_eq!(window.shown(), ["a", "b", "c"]);
+    window.click("1/200 (2)");
+    assert_eq!(window.shown(), ["a", "b"]);
+    window.click("F11 (1)");
+    assert!(window.shown().is_empty());
+    window.click("F2.8 (2)");
+    assert_eq!(window.shown(), ["a", "b"]);
+}
+
+#[test]
 fn keywords_and_copyright_come_from_the_sidecar_or_else_the_file() {
     let fixture = Fixture::with(&["a.jpg", "b.jpg", "none.jpg"]);
     let image = RgbImage::from_pixel(60, 40, Rgb(RED));
