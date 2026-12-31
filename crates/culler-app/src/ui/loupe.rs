@@ -1,50 +1,307 @@
-//! One photo in the space of the grid. For now without zoom.
+//! One large photo, which can be zoomed and moved.
+
+use std::sync::Arc;
 
 use culler_core::PhotoId;
-use eframe::egui::{Align2, Color32, Sense, Ui, vec2};
+use culler_image::PixelBuf;
+use eframe::egui::{
+    Color32, CursorIcon, Frame, Margin, Mesh, Panel, PointerButton, Pos2, Rect, Response, Role,
+    Sense, Ui, WidgetInfo, pos2, vec2,
+};
 
-use super::grid::{fit, paint_image};
-use crate::app::CullerApp;
-use crate::command::Command;
+use super::{loupe_bar, message};
+use crate::app::{Around, CullerApp, Said};
 use crate::library::{ImageState, Size};
 use crate::theme;
+use crate::zoom::{View, Zoom, full_size, is_same_shape};
+
+/// Scrolling this many points up doubles the zoom, about.
+const SCROLL: f32 = 150.0;
+/// How long a photo is shown before all of its pixels are decoded only to fit a
+/// large screen. While stepping through photos, that would be work for nothing.
+const REST: f64 = 0.3;
+/// Shorter waits are not worth a mark that flickers.
+const PATIENCE: f64 = 0.15;
+/// The most bytes of a photo of which the next and the previous are decoded
+/// completely ahead of time, so that all three stay well within the memory for
+/// images.
+const AHEAD: f32 = 350e6;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
-    let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::CLICK);
+    let bar = Frame::new()
+        .fill(theme::PANEL)
+        .inner_margin(Margin::symmetric(8, 4));
+    Panel::top("loupe bar")
+        .frame(bar)
+        .show(ui, |ui| loupe_bar::show(ui, app));
+    photo(ui, app);
+}
+
+/// The photo alone. The bar appears over it when the pointer is near the top.
+pub fn show_full_screen(ui: &mut Ui, app: &mut CullerApp) {
+    let rect = ui.max_rect();
+    ui.painter().rect_filled(rect, 0.0, theme::GRID);
+    photo(ui, app);
+    loupe_bar::show_at_edge(ui, app, rect);
+    message::errors(ui, app, rect);
+}
+
+/// What there is to draw, from the least to the most detailed.
+struct Images {
+    large: ImageState,
+    thumbnail: Option<eframe::egui::TextureHandle>,
+}
+
+fn photo(ui: &mut Ui, app: &mut CullerApp) {
+    let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
     let Some(id) = app.selection.focused() else {
         return;
     };
+    let now = ui.input(|input| input.time);
+    if app.loupe.photo != Some(id) {
+        app.loupe.change(id, app.settings.keeps_zoom, now);
+    }
+    if let Some(photo) = app.photo(id) {
+        let name = format!("Photo {}", crate::tree::name(&photo.primary));
+        response.widget_info(|| WidgetInfo::labeled(Role::Image, true, &name));
+    }
     let near = neighbours(app, id);
     app.library.set_priority(Some(id), &[], &near);
     for &neighbour in &near {
         app.library.image(neighbour, Size::Large, app.look);
     }
-    let mut get = |size| {
-        app.textures
-            .get(ui.ctx(), &mut app.library, id, size, app.look)
-    };
+
+    let large = app.library.image(id, Size::Large, app.look);
     // The thumbnail stands in until the large image is there.
-    if let Some(texture) = get(Size::Large).or_else(|| get(Size::Grid)) {
-        let image = fit(texture.resolution_vec2(), rect.shrink2(vec2(16.0, 16.0)));
-        paint_image(ui.painter(), &texture, image, Color32::WHITE);
-    } else {
-        let state = app.library.image(id, Size::Large, app.look);
-        let text = match state {
-            ImageState::Failed(reason) => reason,
-            _ => "Loading…".into(),
-        };
-        let center = rect.center();
-        let painter = ui.painter();
-        painter.text(
-            center,
-            Align2::CENTER_CENTER,
-            text,
-            theme::body(),
-            theme::WEAK_TEXT,
-        );
+    let thumbnail = match large {
+        ImageState::Ready(_) => None,
+        _ => app
+            .textures
+            .get(ui.ctx(), &mut app.library, id, Size::Grid, app.look),
+    };
+    let images = Images { large, thumbnail };
+    let Some((size, is_known)) = size_of(app, id, &images) else {
+        app.loupe.view = None;
+        nothing_to_show(ui, rect, images.large);
+        return;
+    };
+
+    let scale = ui.pixels_per_point();
+    let mut view = View::new(size, rect, scale, app.loupe.zoom);
+    if is_known && let Some(zoom) = interact(ui, app, &response, &view) {
+        app.loupe.zoom = zoom;
+        view = View::new(size, rect, scale, zoom);
     }
-    if response.double_clicked() {
-        app.run(Command::Back);
+    app.loupe.view = Some(view);
+    paint(ui, app, id, &images, &view, rect, &near);
+}
+
+/// The size that the photo has with every pixel, and whether that is certain.
+/// `None` if there is no image yet.
+fn size_of(app: &CullerApp, id: PhotoId, images: &Images) -> Option<(eframe::egui::Vec2, bool)> {
+    let (shape, most) = match (&images.large, &images.thumbnail) {
+        (ImageState::Ready(image), _) => ((image.width, image.height), Size::Large),
+        (_, Some(texture)) => {
+            let [width, height] = texture.resolution();
+            ((width as u32, height as u32), Size::Grid)
+        }
+        _ => return None,
+    };
+    let framing = app.library.framing(id);
+    let size = full_size(framing.as_ref(), shape);
+    let is_known = framing.is_some() || app.library.has_metadata_answer(id);
+    // The photo may be much larger than this image of it, and fills the space
+    // then. For a small one it is clear that this is all.
+    let may_be_larger = Some(shape.0.max(shape.1)) >= most.max_edge();
+    match is_known || !may_be_larger {
+        true => Some((size, is_known)),
+        false => Some((size * 16.0, false)),
+    }
+}
+
+fn nothing_to_show(ui: &Ui, rect: Rect, large: ImageState) {
+    let text = match large {
+        ImageState::Failed(reason) => format!("This photo cannot be shown: {reason}"),
+        ImageState::Missing => "This photo cannot be shown".into(),
+        _ => "Loading…".into(),
+    };
+    message::in_the_middle(ui, rect, &text);
+}
+
+/// What the pointer and the keys do to the zoom.
+fn interact(ui: &Ui, app: &mut CullerApp, response: &Response, view: &View) -> Option<Zoom> {
+    if response.contains_pointer() && view.rect().contains(ui.ctx().pointer_hover_pos()?) {
+        let icon = match (response.dragged(), view.is_fit()) {
+            (true, false) => CursorIcon::Grabbing,
+            (_, false) => CursorIcon::Grab,
+            (_, true) => CursorIcon::ZoomIn,
+        };
+        ui.ctx().set_cursor_icon(icon);
+    }
+    None.or_else(|| toggle(ui, app, response, view))
+        .or_else(|| drag(ui, response, view))
+        .or_else(|| scroll(ui, response, view))
+}
+
+fn toggle(ui: &Ui, app: &mut CullerApp, response: &Response, view: &View) -> Option<Zoom> {
+    if response.clicked() {
+        // The last of a quick series of clicks that began in the grid.
+        let is_left_over = app.loupe.is_opened_by_click
+            && (response.double_clicked() || response.triple_clicked());
+        if !is_left_over {
+            app.loupe.is_opened_by_click = false;
+            app.loupe.toggle = response.interact_pointer_pos().map(Around::Click);
+        }
+    }
+    let at = match app.loupe.toggle.take()? {
+        Around::Click(at) => at,
+        Around::Pointer => {
+            let pointer = ui.ctx().pointer_hover_pos();
+            let pointer = pointer.filter(|_| response.contains_pointer());
+            let on_photo = pointer.filter(|at| view.rect().contains(*at));
+            on_photo.unwrap_or(response.rect.center())
+        }
+    };
+    let zoom = view.toggled(app.settings.default_zoom, at);
+    if zoom.is_none() {
+        let percent = loupe_bar::percent(view.factor());
+        let text = format!("Already shown at {percent}. Choose a larger default zoom to zoom in.");
+        app.say(Said::Text(text));
+    }
+    zoom
+}
+
+fn drag(ui: &Ui, response: &Response, view: &View) -> Option<Zoom> {
+    if view.is_fit() || !response.dragged_by(PointerButton::Primary) {
+        return None;
+    }
+    let by = if response.drag_started() {
+        // It only counts as a drag after some way, which is made up for here.
+        let (from, to) = ui.input(|input| {
+            let pointer = &input.pointer;
+            (pointer.press_origin(), pointer.interact_pos())
+        });
+        to? - from?
+    } else {
+        response.drag_delta()
+    };
+    (by != vec2(0.0, 0.0)).then(|| view.panned(by))
+}
+
+fn scroll(ui: &Ui, response: &Response, view: &View) -> Option<Zoom> {
+    if !response.contains_pointer() {
+        return None;
+    }
+    let by = ui.input(|input| {
+        let turned = 2_f32.powf(input.smooth_scroll_delta.y / SCROLL);
+        turned * input.zoom_delta()
+    });
+    let at = ui.ctx().pointer_hover_pos()?;
+    (by != 1.0).then(|| view.zoomed(view.factor() * by, at))
+}
+
+fn paint(
+    ui: &Ui,
+    app: &mut CullerApp,
+    id: PhotoId,
+    images: &Images,
+    view: &View,
+    rect: Rect,
+    near: &[PhotoId],
+) {
+    let now = ui.input(|input| input.time);
+    let painter = ui.painter().with_clip_rect(rect);
+    let on_screen = view.rect().intersect(rect);
+    let part = |at: Pos2| ((at - view.rect().min) / view.rect().size()).to_pos2();
+    let visible = Rect::from_min_max(part(on_screen.min), part(on_screen.max));
+    // How many physical pixels there are for each of an image this wide.
+    let factor = |image: &PixelBuf| view.size().x * view.factor() / image.width as f32;
+
+    if let Some(texture) = &images.thumbnail {
+        let mut mesh = Mesh::with_texture(texture.id());
+        let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        mesh.add_rect_with_uv(view.rect(), whole, Color32::WHITE);
+        painter.add(mesh);
+    }
+    let mut is_waiting = images.large == ImageState::Loading;
+    let mut shortcoming = None;
+    match &images.large {
+        ImageState::Ready(image) => {
+            let tiles = &mut app.loupe.large;
+            tiles.update(ui.ctx(), image, factor(image), visible, true);
+            tiles.paint(&painter, image, view.rect());
+        }
+        ImageState::Failed(reason) => shortcoming = Some(reason.clone()),
+        _ => {}
+    }
+
+    let on_screen = view.size().max_elem() * view.factor();
+    let largest = Size::Large.max_edge().map_or(f32::MAX, |edge| edge as f32);
+    let wants_full = view.size().max_elem() > largest && on_screen > largest + 1.0;
+    let rest = REST - (now - app.loupe.since);
+    if !wants_full || images.large == ImageState::Loading {
+        app.loupe.full.clear();
+    } else if view.is_fit() && rest > 0.0 {
+        let rest = std::time::Duration::from_secs_f64(rest);
+        ui.ctx().request_repaint_after(rest);
+    } else {
+        match app.library.image(id, Size::Full, app.look) {
+            ImageState::Ready(image) if is_version_of(&image, view) => {
+                let tiles = &mut app.loupe.full;
+                is_waiting |= !tiles.update(ui.ctx(), &image, factor(&image), visible, false);
+                tiles.paint(&painter, &image, view.rect());
+                if (image.width as f32) < view.size().x - 1.0 {
+                    shortcoming = Some("the file has no more pixels that can be read".into());
+                }
+                prepare_neighbours(app, view, near);
+            }
+            ImageState::Failed(reason) => {
+                app.loupe.full.clear();
+                shortcoming = Some(reason);
+            }
+            ImageState::Missing => app.loupe.full.clear(),
+            _ => {
+                app.loupe.full.clear();
+                is_waiting = true;
+            }
+        }
+    }
+    mark(ui, app, rect, is_waiting, shortcoming.as_deref());
+}
+
+/// Whether an image shows the photo in the same shape. If not, it is from before
+/// a change of the crop.
+fn is_version_of(image: &Arc<PixelBuf>, view: &View) -> bool {
+    is_same_shape(view.size(), vec2(image.width as f32, image.height as f32))
+}
+
+/// With the zoom kept, the next photo needs all of its pixels too.
+fn prepare_neighbours(app: &mut CullerApp, view: &View, near: &[PhotoId]) {
+    let bytes = view.size().x * view.size().y * 3.0;
+    if app.settings.keeps_zoom && !view.is_fit() && bytes < AHEAD {
+        for &id in near {
+            app.library.image(id, Size::Full, app.look);
+        }
+    }
+}
+
+/// Says in a corner if the photo is not as sharp as it should be.
+fn mark(ui: &Ui, app: &mut CullerApp, rect: Rect, is_waiting: bool, shortcoming: Option<&str>) {
+    let now = ui.input(|input| input.time);
+    if !is_waiting {
+        app.loupe.waiting = None;
+        if let Some(reason) = shortcoming {
+            message::in_the_corner(ui, rect, &format!("Not at full sharpness: {reason}"));
+        }
+        return;
+    }
+    let since = *app.loupe.waiting.get_or_insert(now);
+    let left = PATIENCE - (now - since);
+    if left > 0.0 {
+        let left = std::time::Duration::from_secs_f64(left);
+        ui.ctx().request_repaint_after(left);
+    } else {
+        message::in_the_corner(ui, rect, "Loading…");
     }
 }
 

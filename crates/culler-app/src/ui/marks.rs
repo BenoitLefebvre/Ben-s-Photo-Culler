@@ -149,6 +149,16 @@ pub fn label(painter: &Painter, rect: Rect, label: &Label) {
     painter.rect_filled(rect, CornerRadius::same(2), theme::label_color(label));
 }
 
+/// Four corners that point outward, or inward while full screen is on.
+pub fn full_screen(painter: &Painter, center: Pos2, is_on: bool, stroke: Stroke) {
+    let (corner, end) = if is_on { (2.0, 6.0) } else { (6.0, 2.0) };
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let at = |far: f32, down: f32| center + vec2(x * far, y * down * 0.85);
+        let line = vec![at(end, corner), at(corner, corner), at(corner, end)];
+        painter.add(Shape::line(line, stroke));
+    }
+}
+
 /// Points to the right, or down if open.
 pub fn chevron(painter: &Painter, center: Pos2, is_open: bool, color: Color32) {
     let (a, b, c) = if is_open {

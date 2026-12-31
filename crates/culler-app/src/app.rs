@@ -6,6 +6,7 @@
 
 mod filter;
 mod folders;
+mod loupe;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -31,6 +32,8 @@ use crate::ui::filter::MenuState;
 use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
+use loupe::LoupeState;
+pub(crate) use loupe::{Around, Message, Said};
 
 /// How often the grid is sorted again while metadata arrives.
 const SORT_INTERVAL: Duration = Duration::from_millis(300);
@@ -149,6 +152,8 @@ pub struct CullerApp {
     pub(crate) grid: GridState,
     pub(crate) panel: PanelState,
     pub(crate) filter_menu: MenuState,
+    pub(crate) loupe: LoupeState,
+    pub(crate) message: Message,
     pub(crate) icons: Icons,
     pub(crate) choose_folder: ChooseFolder,
     /// The folders in the open one that the grid shows, before the photos.
@@ -227,6 +232,8 @@ impl CullerApp {
             grid: GridState::default(),
             panel: PanelState::default(),
             filter_menu: MenuState::default(),
+            loupe: LoupeState::default(),
+            message: Message::default(),
             icons,
             choose_folder: config.choose_folder,
             tiles: Arc::default(),
@@ -273,6 +280,7 @@ impl CullerApp {
         self.settings.last_folder = Some(folder);
         self.selection = Selection::default();
         self.mode = Mode::Grid;
+        self.message = Message::default();
         self.grid = GridState::default();
         self.grid.start_over(false);
         self.textures.clear();
@@ -290,10 +298,16 @@ impl CullerApp {
     pub fn run(&mut self, command: Command) {
         match command {
             Command::Move { dx, dy, extend } => self.move_focus(dx, dy, extend),
-            Command::Rate(stars) => self.rate_by_key(Rating::Stars(stars)),
+            Command::Rate(stars) => {
+                let focused = self.selection.focused();
+                self.rate_by_key(Rating::Stars(stars));
+                self.show_marks_of(focused);
+            }
             Command::ToggleReject => {
+                let focused = self.selection.focused();
                 let rating = self.or_clear(&self.targets(), Rating::Rejected);
                 self.rate_by_key(rating);
+                self.show_marks_of(focused);
             }
             Command::ToggleLabel(label) => {
                 let targets = self.targets();
@@ -306,16 +320,11 @@ impl CullerApp {
                 self.library.mark(&targets, change);
                 self.refresh();
                 self.grid.reveal_focus();
+                self.show_marks_of(self.selection.focused());
             }
-            Command::ToggleLoupe if self.mode == Mode::Grid => {
-                if self.selection.focused().is_some() {
-                    self.mode = Mode::Loupe;
-                }
-            }
-            Command::ToggleLoupe | Command::Back => {
-                self.mode = Mode::Grid;
-                self.grid.reveal_focus();
-            }
+            Command::ToggleLoupe if self.mode == Mode::Grid => self.open_loupe(),
+            Command::ToggleLoupe | Command::Back => self.step_back(),
+            Command::ToggleFullScreen => self.toggle_full_screen(),
             Command::OpenFolder => {
                 if let Some(folder) = self.tile.clone() {
                     self.go_to(folder);
@@ -334,21 +343,30 @@ impl CullerApp {
                     self.change_selection(Selection::select_all);
                 }
             }
-            // Zooming comes with the complete loupe.
-            Command::ToggleZoom => {}
+            Command::ToggleZoom => self.loupe.toggle = Some(Around::Pointer),
             Command::ToggleLook => {
                 self.look = match self.look {
                     Look::Edited => Look::Original,
                     Look::Original => Look::Edited,
                 };
+                // Elsewhere, a line above the photos says so.
+                if self.is_full_screen() {
+                    let text = match self.look {
+                        Look::Edited => "Edited look",
+                        Look::Original => "Original look, without edits",
+                    };
+                    self.say(Said::Text(text.into()));
+                }
             }
             Command::Undo => {
-                self.library.undo();
+                let changed = self.library.undo();
                 self.refresh();
+                self.tell_what_changed("Undone", &changed);
             }
             Command::Redo => {
-                self.library.redo();
+                let changed = self.library.redo();
                 self.refresh();
+                self.tell_what_changed("Redone", &changed);
             }
         }
     }
@@ -435,7 +453,15 @@ impl CullerApp {
         // Else it has been deleted since.
         if self.selection.focused() == Some(id) {
             self.run(Command::ToggleLoupe);
+            self.loupe.is_opened_by_click = true;
         }
+    }
+
+    /// Whether the click before the one in this frame was on `cell`, and not on
+    /// one of its marks. A quick click on a star before a double click makes
+    /// egui count three clicks.
+    pub(crate) fn was_clicked_before(&self, cell: &Cell) -> bool {
+        self.first_click.as_ref() == Some(cell)
     }
 
     /// Changes the selection. If that moves the focus, the photos that were held
@@ -525,7 +551,7 @@ impl CullerApp {
     }
 
     /// The photos that a key changes: the selected ones, or the one in the loupe.
-    fn targets(&self) -> Vec<PhotoId> {
+    pub(crate) fn targets(&self) -> Vec<PhotoId> {
         match self.mode {
             Mode::Grid => self.selection.ids(),
             Mode::Loupe => self.selection.focused().into_iter().collect(),
@@ -571,6 +597,8 @@ impl CullerApp {
             self.click(id, egui::Modifiers::NONE);
         }
         self.is_reveal_due |= self.rate(&targets, rating);
+        // A star is no first half of a double click.
+        self.last_click = None;
     }
 
     /// Returns whether that moved the focus to the next photo.
@@ -756,6 +784,7 @@ impl eframe::App for CullerApp {
                 self.run(command);
             }
         }
+        self.update_loupe(ui.ctx());
         self.note_drag(ui.ctx(), frame);
         self.icons.begin_frame(ui.ctx());
         self.textures.begin_frame(self.grid.image_pixels());

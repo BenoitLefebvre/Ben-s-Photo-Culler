@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::tree::Tab;
+use crate::zoom::DefaultZoom;
 
 pub const THUMBNAIL_SIZES: std::ops::RangeInclusive<f32> = 130.0..=420.0;
 pub const FOLDERS_WIDTHS: std::ops::RangeInclusive<f32> = 160.0..=420.0;
@@ -43,6 +44,12 @@ pub struct Settings {
     pub pins_filter: bool,
     /// The titles of the sections of the filter menu that are open.
     pub open_filter_sections: BTreeSet<String>,
+    /// How far a click on a photo zooms in.
+    pub default_zoom: DefaultZoom,
+    /// Keep the zoom and the position when going to another photo.
+    pub keeps_zoom: bool,
+    /// Space opens a photo in full screen at once.
+    pub opens_full_screen: bool,
 }
 
 impl Default for Settings {
@@ -63,6 +70,9 @@ impl Default for Settings {
             open_filter_sections: [Section::Labels, Section::Ratings, Section::FileType]
                 .map(|section| section.title().to_owned())
                 .into(),
+            default_zoom: DefaultZoom::default(),
+            keeps_zoom: false,
+            opens_full_screen: false,
         }
     }
 }
@@ -254,6 +264,9 @@ mod tests {
             auto_advance: true,
             pins_filter: true,
             open_filter_sections: ["Lens".into()].into(),
+            default_zoom: DefaultZoom::Fill,
+            keeps_zoom: true,
+            opens_full_screen: true,
         };
         file.save(&Settings::default());
         file.save(&changed);
@@ -322,6 +335,8 @@ mod tests {
         assert!(!settings.pins_filter);
         let open: Vec<_> = settings.open_filter_sections.iter().collect();
         assert_eq!(open, ["File type", "Labels", "Ratings"]);
+        assert_eq!(settings.default_zoom, DefaultZoom::Actual);
+        assert!(!settings.keeps_zoom && !settings.opens_full_screen);
         // A tab of a later version loses only itself.
         std::fs::write(&path, r#"{"tab": "Recent", "favorites": ["/a"]}"#).unwrap();
         let settings = Settings::read(&path);

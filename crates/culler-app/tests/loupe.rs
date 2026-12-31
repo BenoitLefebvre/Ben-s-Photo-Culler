@@ -1,0 +1,1048 @@
+//! The details of a photo, and one large photo: zoom, full screen, look.
+
+mod support;
+#[path = "support/window.rs"]
+mod window;
+
+use std::sync::OnceLock;
+
+use culler_app::app::Mode;
+use culler_app::library::Look;
+use culler_app::zoom::{DefaultZoom, View};
+use culler_core::{Section, Value};
+use eframe::egui::{
+    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, Rect, TouchPhase,
+    Vec2, ViewportCommand, pos2, vec2,
+};
+use egui_kittest::kittest::Queryable;
+use support::*;
+use window::{CMD, Window};
+
+/// Little more than the large image has, as decoding is slow in tests.
+const WIDE: u32 = 2600;
+const LOW: u32 = 1000;
+
+const STARS: fn(u8) -> Option<Rating> = |stars| Some(Rating::Stars(stars));
+
+fn five() -> Fixture {
+    Fixture::with(&["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"])
+}
+
+fn landscape() -> Vec2 {
+    vec2(WIDE as f32, LOW as f32)
+}
+
+fn photo_of(width: u32, height: u32) -> Vec<u8> {
+    let image = RgbImage::from_fn(width, height, |x, y| {
+        Rgb([(x / 16) as u8, (y / 16) as u8, 90])
+    });
+    jpeg(&image, None)
+}
+
+/// Photos with more pixels than the large image has: `a` and `c` are landscape,
+/// `b` is portrait.
+fn large() -> Fixture {
+    static PHOTOS: OnceLock<[Vec<u8>; 2]> = OnceLock::new();
+    let photos = PHOTOS.get_or_init(|| [photo_of(WIDE, LOW), photo_of(LOW, WIDE)]);
+    let fixture = Fixture::new();
+    fixture.write("a.jpg", &photos[0]);
+    fixture.write("b.jpg", &photos[1]);
+    fixture.write("c.jpg", &photos[0]);
+    fixture
+}
+
+/// The window with the first photo in the loupe.
+fn opened(fixture: &Fixture, count: usize) -> Window {
+    let mut window = fixture.loaded_window(count);
+    window.press(Key::ArrowRight);
+    window.press(Key::Space);
+    assert_eq!(window.app().mode, Mode::Loupe);
+    settled(&mut window);
+    window
+}
+
+/// Until the photo is there and its size is known.
+fn settled(window: &mut Window) {
+    window.until("the photo in the loupe", |app| {
+        let id = app.selection.focused().unwrap();
+        let look = app.look;
+        app.library.is_read(id)
+            && matches!(
+                app.library.image(id, Size::Large, look),
+                ImageState::Ready(_)
+            )
+    });
+    window.harness.run_steps(4);
+}
+
+fn view(window: &mut Window) -> View {
+    *window.app().loupe_view().expect("no photo is shown")
+}
+
+fn pointer(window: &Window, pos: Pos2, pressed: bool) {
+    window.harness.event(Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    });
+}
+
+/// Clicks long after the click before.
+fn click_at(window: &mut Window, pos: Pos2) {
+    window.harness.run_steps(8);
+    window.harness.hover_at(pos);
+    pointer(window, pos, true);
+    pointer(window, pos, false);
+    window.harness.run_steps(3);
+}
+
+fn scroll(window: &mut Window, points: f32) {
+    window.harness.event(Event::MouseWheel {
+        unit: MouseWheelUnit::Point,
+        delta: vec2(0.0, points),
+        phase: TouchPhase::Move,
+        source: MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    });
+    window.harness.run_steps(20);
+}
+
+/// What the window was told about full screen in the frames of `act`.
+fn told(window: &mut Window, act: impl FnOnce(&mut Window)) -> Vec<bool> {
+    // `press` draws several frames, and each has its own output.
+    act(window);
+    let mut told = Vec::new();
+    for _ in 0..3 {
+        let output = window.harness.output();
+        let commands = output.viewport_output.values().flat_map(|v| &v.commands);
+        told.extend(commands.filter_map(|command| match command {
+            ViewportCommand::Fullscreen(is_on) => Some(*is_on),
+            _ => None,
+        }));
+        window.harness.step();
+    }
+    told
+}
+
+/// Presses a key and draws only the frame with it.
+fn tap(window: &mut Window, key: Key) {
+    let event = |pressed| Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let events = &mut window.harness.input_mut().events;
+    events.extend([event(true), event(false)]);
+    window.harness.step();
+}
+
+#[track_caller]
+fn assert_near(a: Pos2, b: Pos2) {
+    assert!((a - b).length() < 1.0, "{a:?} {b:?}");
+}
+
+// Details
+
+#[test]
+fn a_photo_without_exif_has_facts_about_its_file_and_no_empty_rows() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.press(Key::ArrowRight);
+    let folder = fixture.folder.path().display().to_string();
+    for text in [
+        "Size",
+        "Dimensions",
+        "60 × 40",
+        "Modified",
+        "Folder",
+        &folder,
+    ] {
+        assert!(
+            window.harness.query_all_by_label(text).next().is_some(),
+            "{text}"
+        );
+    }
+    for text in [
+        "Camera", "Lens", "ISO", "Aperture", "Shutter", "GPS", "Edits",
+    ] {
+        assert!(window.harness.query_by_label(text).is_none(), "{text}");
+    }
+    assert!(
+        window
+            .harness
+            .query_by_label_contains("EXIF tags")
+            .is_none()
+    );
+}
+
+#[test]
+fn several_photos_have_their_number_and_total_size() {
+    let fixture = Fixture::new();
+    for (name, bytes) in [("a.jpg", 1_500_000), ("b.jpg", 2_000_000)] {
+        fixture.write(name, vec![0; bytes]);
+    }
+    let mut window = fixture.loaded_window(2);
+    window.press(Key::ArrowRight);
+    assert!(window.harness.query_by_label("Total size").is_none());
+    window.press_with(Modifiers::SHIFT, Key::ArrowRight);
+    window.harness.get_by_label("2 photos selected");
+    window.harness.get_by_label("3.5 MB");
+}
+
+#[test]
+fn stars_and_labels_in_the_details_count_for_what_is_selected() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.press(Key::ArrowRight);
+    window.click("4 stars (4) in the details");
+    assert_eq!(window.rating("a"), STARS(4));
+    window.press_with(Modifiers::SHIFT, Key::ArrowRight);
+    window.click("2 stars for 2 photos (2) in the details");
+    window.click("Red label for 2 photos (6) in the details");
+    for name in ["a", "b"] {
+        assert_eq!(window.rating(name), STARS(2));
+        let id = window.id(name);
+        let label = window.app().photo(id).unwrap().xmp.label.clone();
+        assert_eq!(label, Some(Label::Red));
+    }
+    assert_eq!(window.rating("c"), None);
+
+    // In the loupe, only for the photo that is shown.
+    window.press(Key::Space);
+    window.click("5 stars (5) in the details");
+    assert_eq!(window.rating("a"), STARS(2));
+    assert_eq!(window.rating("b"), STARS(5));
+}
+
+#[test]
+fn a_double_click_on_a_star_in_the_details_rates_one_photo_once() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.app().settings.auto_advance = true;
+    window.press(Key::ArrowRight);
+    window.harness.run_steps(8);
+    let pos = window
+        .harness
+        .get_by_label("4 stars (4) in the details")
+        .rect()
+        .center();
+    for _ in 0..2 {
+        pointer(&window, pos, true);
+        pointer(&window, pos, false);
+    }
+    // Time stands still, so this is a double click.
+    let now = window.harness.ctx.input(|input| input.time);
+    window.harness.input_mut().time = Some(now);
+    window.harness.step();
+    window.harness.input_mut().time = None;
+    window.harness.run();
+    assert_eq!(window.rating("a"), STARS(4));
+    assert_eq!(window.rating("b"), None);
+}
+
+#[test]
+fn text_in_the_details_can_be_selected_and_the_keys_still_work() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.press(Key::ArrowRight);
+    let text = window.harness.get_all_by_label("a.jpg");
+    let text = text
+        .map(|node| node.rect())
+        .max_by(|a, b| a.left().total_cmp(&b.left()));
+    let text = text.unwrap();
+    window.harness.hover_at(text.left_center() + vec2(1.0, 0.0));
+    pointer(&window, text.left_center() + vec2(1.0, 0.0), true);
+    window.harness.run_steps(2);
+    window.harness.hover_at(text.right_center());
+    pointer(&window, text.right_center(), false);
+    window.harness.run_steps(2);
+    window.harness.input_mut().events.push(Event::Copy);
+    window.harness.step();
+    let commands = &window.harness.output().platform_output.commands;
+    assert!(format!("{commands:?}").contains("a.jpg"), "{commands:?}");
+    window.press(Key::ArrowRight);
+    window.press(Key::Num3);
+    assert_eq!(window.selected(), ["b"]);
+    assert_eq!(window.rating("b"), STARS(3));
+}
+
+// The loupe
+
+#[test]
+fn space_enters_and_escape_returns_to_the_same_photo() {
+    let fixture = five();
+    let mut window = opened(&fixture, 5);
+    window.press(Key::ArrowRight);
+    window.harness.get_by_label("Photo b.jpg");
+    window.press(Key::Escape);
+    assert_eq!(window.app().mode, Mode::Grid);
+    assert_eq!(window.selected(), ["b"]);
+    assert!(window.app().loupe_view().is_none());
+}
+
+#[test]
+fn next_stops_at_the_last_photo() {
+    let fixture = five();
+    let mut window = opened(&fixture, 5);
+    for _ in 0..8 {
+        window.press(Key::ArrowRight);
+    }
+    assert_eq!(window.selected(), ["e"]);
+    assert_eq!(window.app().mode, Mode::Loupe);
+}
+
+#[test]
+fn the_key_z_goes_to_the_default_zoom_and_back() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    let whole = view(&mut window);
+    assert!(whole.is_fit());
+    assert_eq!(whole.size(), landscape());
+    // With the pointer somewhere else, around the center.
+    window.harness.hover_at(pos2(20.0, 780.0));
+    window.press(Key::Z);
+    let zoomed = view(&mut window);
+    assert_eq!(zoomed.factor(), 1.0);
+    let center = whole.rect().center();
+    assert_near(zoomed.to_shown(center), (landscape() / 2.0).to_pos2());
+    window.press(Key::Z);
+    assert_eq!(view(&mut window), whole);
+    // On the photo, around the pointer.
+    let at = whole.rect().lerp_inside(vec2(0.25, 0.25));
+    window.harness.hover_at(at);
+    window.press(Key::Z);
+    assert_near(view(&mut window).to_screen(whole.to_shown(at)), at);
+}
+
+#[test]
+fn a_click_zooms_in_at_that_point_and_another_one_out() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    let whole = view(&mut window);
+    for part in [vec2(0.1, 0.9), vec2(0.7, 0.3), vec2(0.02, 0.02)] {
+        let at = whole.rect().lerp_inside(part);
+        click_at(&mut window, at);
+        let zoomed = view(&mut window);
+        assert_eq!(zoomed.factor(), 1.0);
+        assert_near(zoomed.to_screen(whole.to_shown(at)), at);
+        click_at(&mut window, at);
+        assert_eq!(view(&mut window), whole);
+    }
+}
+
+#[test]
+fn a_drag_moves_the_photo_and_does_not_zoom() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    let whole = view(&mut window);
+    let from = whole.rect().center();
+    let drag = |window: &mut Window| {
+        window.harness.run_steps(8);
+        window.harness.hover_at(from);
+        pointer(window, from, true);
+        window.harness.run_steps(1);
+        for step in 1..=5 {
+            window
+                .harness
+                .hover_at(from + step as f32 * vec2(-20.0, 10.0));
+            window.harness.run_steps(1);
+        }
+        pointer(window, from + vec2(-100.0, 50.0), false);
+        window.harness.run_steps(3);
+    };
+    drag(&mut window);
+    assert_eq!(view(&mut window), whole, "all of it is shown already");
+    click_at(&mut window, from);
+    let before = view(&mut window);
+    drag(&mut window);
+    let after = view(&mut window);
+    assert_eq!(after.factor(), 1.0);
+    assert_near(after.rect().min, before.rect().min + vec2(-100.0, 50.0));
+}
+
+#[test]
+fn scrolling_zooms_around_the_pointer_within_its_limits() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    let whole = view(&mut window);
+    let at = whole.rect().lerp_inside(vec2(0.3, 0.6));
+    let point = whole.to_shown(at);
+    window.harness.hover_at(at);
+    window.harness.run_steps(2);
+    scroll(&mut window, 60.0);
+    let first = view(&mut window);
+    assert!(first.factor() > whole.factor() * 1.1);
+    assert!(first.factor() < 1.0);
+    assert_near(first.to_screen(point), at);
+    for _ in 0..15 {
+        scroll(&mut window, 100.0);
+    }
+    let last = view(&mut window);
+    assert_eq!(last.factor(), 8.0);
+    assert!((last.to_screen(point) - at).length() < 1.0);
+    for _ in 0..20 {
+        scroll(&mut window, -100.0);
+    }
+    assert_eq!(view(&mut window), whole);
+    // Pinching does the same.
+    window.harness.event(Event::Zoom(2.0));
+    window.harness.run_steps(2);
+    let pinched = view(&mut window).factor() / whole.factor();
+    assert!((pinched - 2.0).abs() < 0.01, "{pinched}");
+}
+
+#[test]
+fn each_default_zoom_works_and_is_remembered() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    let space = window.harness.get_by_label("Photo a.jpg").rect();
+    let fill = (space.width() / WIDE as f32).max(space.height() / LOW as f32);
+    window.app().settings.default_zoom = DefaultZoom::Fill;
+    window.harness.run_steps(2);
+    for (name, before, factor) in [
+        ("50%", "Fill", 0.5),
+        ("200%", "50%", 2.0),
+        ("300%", "200%", 3.0),
+        ("400%", "300%", 4.0),
+        ("Fill", "400%", fill),
+        ("100%", "Fill", 1.0),
+    ] {
+        window.harness.run_steps(8);
+        window.harness.get_by_value(before).click();
+        window.harness.run();
+        window.click(name);
+        window.press(Key::Z);
+        let now = view(&mut window).factor();
+        assert!((now - factor).abs() < 1e-4, "{name}: {now}");
+        window.press(Key::Z);
+    }
+    window.app().settings.default_zoom = DefaultZoom::Triple;
+    window.app().settings.keeps_zoom = true;
+    window.app().settings.opens_full_screen = true;
+    window.harness.run();
+    drop(window);
+    let settings = fixture.window_config().settings;
+    assert_eq!(settings.default_zoom, DefaultZoom::Triple);
+    assert!(settings.keeps_zoom && settings.opens_full_screen);
+}
+
+#[test]
+fn a_photo_no_smaller_than_the_default_zoom_says_so() {
+    let fixture = five();
+    let mut window = opened(&fixture, 5);
+    assert_eq!(view(&mut window).factor(), 1.0, "it is not enlarged");
+    window.press(Key::Z);
+    assert!(view(&mut window).is_fit());
+    window
+        .harness
+        .get_by_label_contains("Already shown at 100%");
+}
+
+#[test]
+fn another_photo_opens_whole_unless_the_zoom_is_kept() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    let whole = view(&mut window);
+    let at = whole.rect().lerp_inside(vec2(0.6, 0.4));
+    click_at(&mut window, at);
+    window.press(Key::ArrowRight);
+    settled(&mut window);
+    assert!(view(&mut window).is_fit());
+    window.press(Key::ArrowLeft);
+    settled(&mut window);
+    assert!(view(&mut window).is_fit());
+
+    window.click("Keep zoom");
+    click_at(&mut window, at);
+    let middle = |window: &mut Window| {
+        let view = view(window);
+        let space = window.harness.get_by_label_contains("Photo ").rect();
+        view.to_shown(space.center()).to_vec2() / view.size()
+    };
+    let before = middle(&mut window);
+    // From landscape to portrait and on to landscape.
+    for size in [vec2(LOW as f32, WIDE as f32), landscape()] {
+        window.press(Key::ArrowRight);
+        settled(&mut window);
+        let now = view(&mut window);
+        assert_eq!((now.factor(), now.size()), (1.0, size));
+        let far: Vec2 = middle(&mut window) - before;
+        assert!(far.length() < 2e-3, "{far:?}");
+    }
+}
+
+#[test]
+fn the_full_image_comes_when_the_zoom_needs_it_and_nothing_moves() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    let id = window.id("a");
+    assert!(!window.app().library.has_image(id, Size::Full, Look::Edited));
+    let few = window.app().loupe_textures();
+    assert!(few > 0);
+    let at = view(&mut window).rect().center();
+    window.harness.hover_at(at);
+    tap(&mut window, Key::Z);
+    let before = view(&mut window);
+    assert_eq!(before.factor(), 1.0);
+    window.until("every pixel", |app| {
+        app.library.has_image(id, Size::Full, Look::Edited)
+    });
+    window.harness.run_steps(20);
+    assert_eq!(view(&mut window), before);
+    assert!(window.app().loupe_textures() > few);
+    assert!(window.harness.query_by_label("Loading…").is_none());
+    // What is no longer needed is freed.
+    window.press(Key::Z);
+    assert_eq!(window.app().loupe_textures(), few);
+    window.press(Key::Escape);
+    assert_eq!(window.app().loupe_textures(), 0);
+}
+
+#[test]
+fn a_mark_shows_while_a_sharper_image_is_loading() {
+    let fixture = large();
+    let gate = Gate::new();
+    let mut config = fixture.window_config();
+    config.library.decoder = gate.decoder();
+    let mut window = fixture.window_with(config);
+    window.until("the list", |app| app.selection.visible().len() == 3);
+    window.press(Key::ArrowRight);
+    window.press(Key::Space);
+    window.harness.run_steps(4);
+    window.harness.get_by_label("Loading…");
+    // A click is not lost, but done when the size is known.
+    window.press(Key::Z);
+    assert!(window.app().loupe_view().is_none());
+    gate.open();
+    window.until("the zoom", |app| {
+        app.loupe_view().is_some_and(|view| view.factor() == 1.0)
+    });
+}
+
+#[test]
+fn the_look_is_switched_and_named() {
+    let fixture = five();
+    let edits = r#"crs:ProcessVersion="15.4" crs:Exposure2012="+1.00""#;
+    fixture.write("a.xmp", sidecar(edits));
+    let mut window = opened(&fixture, 5);
+    window.until("the edits", |app| {
+        let id = app.selection.focused().unwrap();
+        app.photo(id).unwrap().xmp.develop.is_some()
+    });
+    // Over the photo and in the details.
+    let named = window.harness.query_all_by_label("Edited (approx.)");
+    assert_eq!(named.count(), 2);
+    window.press(Key::O);
+    assert_eq!(window.app().look, Look::Original);
+    window.harness.get_by_label("Original look, without edits");
+    window.harness.get_by_label("Edits not shown");
+    window.click("Edited");
+    assert_eq!(window.app().look, Look::Edited);
+    // In full screen there is no bar to say so.
+    window.press(Key::F);
+    window.press(Key::O);
+    window.harness.get_by_label("Original look, without edits");
+    window.press(Key::O);
+    window.harness.get_by_label("Edited look");
+}
+
+#[test]
+fn the_two_looks_stay_side_by_side_in_a_narrow_window() {
+    let fixture = five();
+    let mut window = real_window(&fixture, 5, vec2(900.0, 600.0), 1.0);
+    window.press(Key::ArrowRight);
+    window.press(Key::Space);
+    let top = |name: &str| window.harness.get_by_label(name).rect().top();
+    assert_eq!(top("Edited"), top("Original"));
+}
+
+// Full screen
+
+#[test]
+fn full_screen_shows_only_the_photo_and_the_keys_work() {
+    let fixture = five();
+    let mut window = opened(&fixture, 5);
+    window.harness.hover_at(pos2(600.0, 500.0));
+    let on = told(&mut window, |window| tap(window, Key::F));
+    assert_eq!(on, [true]);
+    assert!(window.app().is_full_screen());
+    let photo = window.harness.get_by_label("Photo a.jpg").rect();
+    assert_eq!(photo, Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0)));
+    for text in [
+        "Default zoom",
+        "Hide the details",
+        "Auto-advance",
+        "Favorites",
+    ] {
+        assert!(window.harness.query_by_label(text).is_none(), "{text}");
+    }
+    window.press(Key::Num4);
+    assert_eq!(window.rating("a"), STARS(4));
+    window.harness.get_by_label("Now 4 stars");
+    window.harness.run_steps(8);
+    assert!(window.harness.query_by_label("Now 4 stars").is_none());
+    window.press(Key::ArrowRight);
+    window.press(Key::X);
+    assert_eq!(window.rating("b"), Some(Rating::Rejected));
+    window.harness.get_by_label("Rejected");
+
+    // Near the upper edge, the bar comes and goes.
+    window.harness.hover_at(pos2(600.0, 3.0));
+    window.harness.run_steps(3);
+    window.harness.get_by_label("b.jpg");
+    window.harness.get_by_label("Default zoom");
+    window.click("3 stars (3) in the details");
+    assert_eq!(window.rating("b"), STARS(3));
+    window.harness.hover_at(pos2(600.0, 500.0));
+    window.harness.run_steps(3);
+    assert!(window.harness.query_by_label("Default zoom").is_none());
+
+    let off = told(&mut window, |window| tap(window, Key::Escape));
+    assert_eq!(off, [false]);
+    assert_eq!(window.app().mode, Mode::Loupe);
+    window.harness.get_by_label("Default zoom");
+}
+
+#[test]
+fn escape_returns_to_where_full_screen_began() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.press(Key::F);
+    assert!(!window.app().is_full_screen(), "nothing is focused");
+    window.press(Key::ArrowRight);
+    for (leave, name) in [(Key::Escape, "Esc"), (Key::F, "F"), (Key::Space, "Space")] {
+        window.press(Key::F);
+        assert!(window.app().is_full_screen());
+        window.press(leave);
+        assert!(!window.app().is_full_screen());
+        assert_eq!(window.app().mode, Mode::Grid, "{name}");
+    }
+    window.press(Key::Space);
+    window.click("Full screen (F)");
+    assert!(window.app().is_full_screen());
+    window.press(Key::Escape);
+    assert_eq!(window.app().mode, Mode::Loupe);
+    window.press(Key::Escape);
+    assert_eq!(window.app().mode, Mode::Grid);
+}
+
+#[test]
+fn space_goes_to_full_screen_directly_if_wanted() {
+    let fixture = five();
+    let mut window = opened(&fixture, 5);
+    window.click("Open in full screen");
+    window.press(Key::Escape);
+    window.press(Key::Space);
+    assert!(window.app().is_full_screen());
+    window.press(Key::Escape);
+    assert_eq!(window.app().mode, Mode::Grid);
+}
+
+#[test]
+fn escape_leaves_full_screen_from_any_state() {
+    let fixture = Fixture::new();
+    fixture.write("a.jpg", "no photo");
+    fixture.photo("b.jpg", RED);
+    let mut window = fixture.loaded_window(2);
+    window.press(Key::ArrowRight);
+    window.press(Key::F);
+    window
+        .harness
+        .get_by_label_contains("This photo cannot be shown");
+    let off = told(&mut window, |window| tap(window, Key::Escape));
+    assert_eq!(off, [false]);
+    assert!(!window.app().is_full_screen());
+
+    // With a control in use.
+    window.press(Key::F);
+    window.harness.hover_at(pos2(600.0, 3.0));
+    window.harness.run_steps(3);
+    window.press(Key::Tab);
+    assert!(
+        window
+            .harness
+            .ctx
+            .memory(|memory| memory.focused())
+            .is_some()
+    );
+    window.press(Key::Escape);
+    assert!(!window.app().is_full_screen());
+
+    // With no photo left.
+    window.press(Key::F);
+    fs::remove_file(fixture.path("a.jpg")).unwrap();
+    fs::remove_file(fixture.path("b.jpg")).unwrap();
+    window.until("the empty folder", |app| app.selection.visible().is_empty());
+    window.harness.run_steps(3);
+    assert!(!window.app().is_full_screen());
+}
+
+#[test]
+fn full_screen_ends_with_that_of_the_window() {
+    let fixture = five();
+    let mut window = opened(&fixture, 5);
+    let report = |window: &mut Window, is_full: bool| {
+        let input = window.harness.input_mut();
+        let viewport = input.viewports.entry(input.viewport_id).or_default();
+        viewport.fullscreen = Some(is_full);
+        window.harness.run_steps(2);
+    };
+    report(&mut window, false);
+    window.press(Key::F);
+    // The window may take a moment.
+    assert!(window.app().is_full_screen());
+    report(&mut window, true);
+    assert!(window.app().is_full_screen());
+    report(&mut window, false);
+    assert!(!window.app().is_full_screen());
+    assert_eq!(window.app().mode, Mode::Loupe);
+
+    // A window that was in full screen before stays so.
+    report(&mut window, true);
+    let commands = told(&mut window, |window| tap(window, Key::F));
+    assert!(commands.is_empty(), "{commands:?}");
+    let commands = told(&mut window, |window| tap(window, Key::Escape));
+    assert!(commands.is_empty(), "{commands:?}");
+    assert!(!window.app().is_full_screen());
+}
+
+#[test]
+fn a_rating_that_is_not_saved_is_mentioned_in_full_screen() {
+    let fixture = five();
+    let mut window = opened(&fixture, 5);
+    window.press(Key::F);
+    let folder = fixture.folder.path();
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+    window.press(Key::Num3);
+    window.until("the error", |app| !app.library.errors().is_empty());
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    window.harness.run_steps(2);
+    window
+        .harness
+        .get_by_label_contains("1 rating or label change was not saved");
+}
+
+// Undo out of sight
+
+#[test]
+fn undo_of_a_photo_out_of_sight_names_it() {
+    let fixture = five();
+    let mut window = opened(&fixture, 5);
+    window.press(Key::Num3);
+    window.press_with(CMD, Key::Z);
+    window.harness.get_by_label("Now 0 stars");
+    assert!(window.harness.query_by_label_contains("Undone").is_none());
+    window.press_with(CMD | Modifiers::SHIFT, Key::Z);
+    window.press(Key::ArrowRight);
+    window.press_with(CMD, Key::Z);
+    let text = "Undone for “a.jpg”: now no rating";
+    window.harness.get_by_label(text);
+    window.press_with(CMD | Modifiers::SHIFT, Key::Z);
+    window
+        .harness
+        .get_by_label("Redone for “a.jpg”: now 3 stars");
+    // It goes away by itself.
+    window.harness.run_steps(30);
+    assert!(window.harness.query_by_label_contains("Redone").is_none());
+
+    // In the grid, only for one that the filter hides or that is scrolled away.
+    window.press(Key::Escape);
+    window.press_with(CMD, Key::Z);
+    assert_eq!(window.rating("a"), STARS(0));
+    assert!(window.harness.query_by_label_contains("Undone").is_none());
+    window.press_with(CMD | Modifiers::SHIFT, Key::Z);
+    window.filter_by(&[(Section::Ratings, Value::Missing)]);
+    window.press(Key::ArrowRight);
+    window.press(Key::ArrowRight);
+    assert!(!window.shown().contains(&"a".to_owned()));
+    window.press_with(CMD, Key::Z);
+    window.harness.get_by_label(text);
+}
+
+#[test]
+fn undo_of_several_photos_names_one_and_counts_the_others() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.press_with(CMD, Key::A);
+    window.press(Key::Num2);
+    window.press(Key::ArrowRight);
+    window.press(Key::Space);
+    let shown = window.selected();
+    window.press_with(CMD, Key::Z);
+    assert_eq!(shown.len(), 1);
+    window
+        .harness
+        .get_by_label_contains("and 3 other photos not shown here");
+}
+
+// From the grid
+
+/// Clicks at each place, `gap` seconds after the click before.
+fn quick_clicks(window: &mut Window, clicks: &[(Pos2, f64)]) {
+    window.harness.run_steps(8);
+    let mut now = window.harness.ctx.input(|input| input.time);
+    for &(pos, gap) in clicks {
+        now += gap;
+        // The stars are there once the pointer is on the photo.
+        window.harness.input_mut().time = Some(now);
+        window.harness.hover_at(pos);
+        window.harness.step();
+        window.harness.input_mut().time = Some(now);
+        let events = &mut window.harness.input_mut().events;
+        for pressed in [true, false] {
+            events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        window.harness.step();
+    }
+    window.harness.input_mut().time = None;
+}
+
+#[test]
+fn a_double_click_right_after_a_star_opens_the_photo() {
+    for selects_first in [false, true] {
+        let fixture = five();
+        let mut window = fixture.loaded_window(5);
+        if selects_first {
+            window.click_cell("b.jpg", Modifiers::NONE);
+        }
+        window.cell("b.jpg").hover();
+        window.harness.run();
+        let cell = window.cell("b.jpg").rect();
+        let star = window.harness.get_by_label("4 stars (4)");
+        let star = star.rect().center();
+        let photo = cell.center() - vec2(0.0, 30.0);
+        quick_clicks(&mut window, &[(star, 1.0), (photo, 0.2), (photo, 0.15)]);
+        assert_eq!(window.app().mode, Mode::Loupe, "{selects_first}");
+        assert_eq!(window.selected(), ["b"]);
+        assert_eq!(window.rating("b"), STARS(4));
+        for other in ["a", "c", "d", "e"] {
+            assert_eq!(window.rating(other), None);
+        }
+    }
+}
+
+#[test]
+fn a_star_and_one_click_do_not_open_the_photo() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.cell("b.jpg").hover();
+    window.harness.run();
+    let star = window.harness.get_by_label("4 stars (4)").rect().center();
+    let photo = window.cell("b.jpg").rect().center() - vec2(0.0, 30.0);
+    // The second click on the star is ignored.
+    quick_clicks(&mut window, &[(star, 1.0), (star, 0.1), (photo, 0.2)]);
+    assert_eq!(window.app().mode, Mode::Grid);
+    assert_eq!(window.rating("b"), STARS(4));
+
+    // Three quick clicks, but only the last one on this photo itself,
+    // right beside the star.
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    let other = window.cell("c.jpg").rect().center() - vec2(0.0, 30.0);
+    window.cell("b.jpg").hover();
+    window.harness.run();
+    let star = window.harness.get_by_label("2 stars (2)").rect();
+    let (star, beside) = (
+        star.center_top() + vec2(0.0, 1.0),
+        star.center_top() - vec2(0.0, 3.0),
+    );
+    quick_clicks(&mut window, &[(other, 1.0), (star, 0.1), (beside, 0.1)]);
+    assert_eq!(window.app().mode, Mode::Grid);
+    assert_eq!(window.rating("b"), STARS(2));
+}
+
+#[test]
+fn a_third_click_after_opening_does_not_zoom() {
+    let fixture = large();
+    let mut window = fixture.loaded_window(3);
+    let photo = window.cell("a.jpg").rect().center();
+    quick_clicks(&mut window, &[(photo, 1.0), (photo, 0.1)]);
+    assert_eq!(window.app().mode, Mode::Loupe);
+    quick_third(&mut window, photo);
+    settled(&mut window);
+    assert!(view(&mut window).is_fit());
+    // A later one does.
+    let at = view(&mut window).rect().center();
+    click_at(&mut window, at);
+    assert_eq!(view(&mut window).factor(), 1.0);
+}
+
+/// One more click, 0.1 seconds later.
+fn quick_third(window: &mut Window, pos: Pos2) {
+    let now = window.harness.ctx.input(|input| input.time) + 0.1;
+    // The loupe has to be there to be clicked.
+    window.harness.input_mut().time = Some(now - 0.05);
+    window.harness.step();
+    window.harness.input_mut().time = Some(now);
+    let events = &mut window.harness.input_mut().events;
+    for pressed in [true, false] {
+        events.push(Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+    }
+    window.harness.step();
+    window.harness.input_mut().time = None;
+}
+
+// To look at, and to measure
+
+fn folder_from(variable: &str) -> PathBuf {
+    let folder = std::env::var_os(variable);
+    PathBuf::from(folder.unwrap_or_else(|| panic!("{variable} is not set")))
+}
+
+/// Copies of the real photos with these endings, so that nothing can happen to
+/// the photos themselves.
+fn real(endings: &[&str], count: usize) -> (Fixture, usize) {
+    let fixture = Fixture::new();
+    let mut paths: Vec<_> = fs::read_dir(folder_from("CULLER_SAMPLES"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    paths.sort();
+    let mut copied = 0;
+    for ending in endings {
+        let of_kind = paths.iter().filter(|path| {
+            path.extension()
+                .is_some_and(|other| other.eq_ignore_ascii_case(ending))
+        });
+        for path in of_kind.take(count) {
+            for file in [path.clone(), path.with_extension("xmp")] {
+                let to = fixture.path(file.file_name().unwrap().to_str().unwrap());
+                if file.exists() {
+                    fs::copy(&file, to).unwrap();
+                }
+            }
+            copied += 1;
+        }
+    }
+    assert!(copied > 0, "no photos to copy");
+    (fixture, copied)
+}
+
+fn real_window(fixture: &Fixture, count: usize, size: Vec2, scale: f32) -> Window {
+    let mut config = fixture.window_config();
+    config.library.workers = 6;
+    let mut window = Window::new(config, size, scale);
+    let folder = fixture.folder.path().to_owned();
+    window.app().open(folder);
+    window.until("the photos", |app| {
+        app.library.progress() == (count, count) && app.selection.visible().len() == count
+    });
+    window
+}
+
+fn save(window: &mut Window, name: &str) {
+    window.harness.step();
+    let folder = folder_from("CULLER_FRAMES");
+    fs::create_dir_all(&folder).unwrap();
+    let image = window.harness.render().unwrap();
+    image.save(folder.join(format!("{name}.png"))).unwrap();
+}
+
+fn all_pixels(window: &mut Window) {
+    let id = window.app().selection.focused().unwrap();
+    let look = window.app().look;
+    window.until("every pixel", |app| {
+        app.library.has_image(id, Size::Full, look)
+    });
+    window.harness.run_steps(60);
+}
+
+#[test]
+#[ignore = "writes images of the photos in CULLER_SAMPLES to CULLER_FRAMES"]
+fn frames_of_real_photos() {
+    let (fixture, count) = real(&["cr3", "raf"], 2);
+    for (size, scale, name) in [
+        (vec2(1440.0, 900.0), 2.0, "large-2x"),
+        (vec2(1200.0, 800.0), 1.0, "middle-1x"),
+        (vec2(900.0, 600.0), 1.0, "small-1x"),
+        (vec2(900.0, 600.0), 2.0, "small-2x"),
+    ] {
+        let mut window = real_window(&fixture, count, size, scale);
+        let save = |window: &mut Window, what: &str| save(window, &format!("{name}-{what}"));
+        window.press(Key::ArrowRight);
+        save(&mut window, "01-details");
+        window.press_with(Modifiers::SHIFT, Key::ArrowRight);
+        save(&mut window, "02-details-of-two");
+        window.press(Key::ArrowLeft);
+        window.press(Key::Space);
+        settled(&mut window);
+        save(&mut window, "03-loupe");
+        tap(&mut window, Key::Num4);
+        save(&mut window, "04-rated");
+        window.press(Key::ArrowRight);
+        settled(&mut window);
+        window.press_with(CMD, Key::Z);
+        save(&mut window, "05-undone");
+        let at = view(&mut window).rect().center();
+        click_at(&mut window, at);
+        save(&mut window, "06-zoomed-loading");
+        all_pixels(&mut window);
+        save(&mut window, "07-zoomed");
+        window.press(Key::Z);
+        window.press(Key::F);
+        window.harness.hover_at(pos2(size.x / 2.0, size.y / 2.0));
+        tap(&mut window, Key::Num3);
+        save(&mut window, "08-full-screen");
+        window.harness.hover_at(pos2(size.x / 2.0, 20.0));
+        window.harness.run_steps(8);
+        save(&mut window, "09-full-screen-bar");
+    }
+}
+
+/// `CULLER_SAMPLES=<folder> cargo test --release -p culler-app --test loupe
+/// measure -- --ignored --nocapture`
+#[test]
+#[ignore = "measures with the photos in CULLER_SAMPLES"]
+fn measure() {
+    for ending in ["cr3", "raf"] {
+        let (fixture, count) = real(&[ending], 2);
+        let mut window = real_window(&fixture, count, vec2(1440.0, 900.0), 2.0);
+        window.press(Key::ArrowRight);
+        let start = Instant::now();
+        let mut slowest = Duration::ZERO;
+        let mut frames = |window: &mut Window, size: Size, start: Instant| {
+            let id = window.app().selection.focused().unwrap();
+            loop {
+                let frame = Instant::now();
+                window.harness.step();
+                slowest = slowest.max(frame.elapsed());
+                let textures = window.app().loupe_textures();
+                let look = window.app().look;
+                if window.app().library.has_image(id, size, look) && textures > 0 {
+                    return start.elapsed();
+                }
+                assert!(start.elapsed() < Duration::from_secs(60), "{size:?}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        tap(&mut window, Key::Space);
+        let large = frames(&mut window, Size::Large, start);
+        settled(&mut window);
+        let start = Instant::now();
+        tap(&mut window, Key::Z);
+        let full = frames(&mut window, Size::Full, start);
+        let start = Instant::now();
+        while window.harness.query_by_label("Loading…").is_some() {
+            window.harness.step();
+        }
+        let tiles = start.elapsed();
+        let size = view(&mut window).size();
+        println!(
+            "{ending} {size:?}: sharp after {large:?}, all pixels after {full:?} \
+             + {tiles:?} for the textures, slowest frame {slowest:?}"
+        );
+    }
+}
