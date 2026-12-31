@@ -37,7 +37,7 @@ use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
 use loupe::LoupeState;
 pub(crate) use loupe::{Around, Message, Said};
-use search::NameSearch;
+pub(crate) use search::NameSearch;
 pub(crate) use stacks::InStack;
 use stacks::StackState;
 
@@ -814,10 +814,18 @@ impl eframe::App for CullerApp {
         let is_replaced = self.focused_cell() != self.seen_focus;
         if !self.quit.is_open() && !is_replaced {
             let is_dragging = !self.is_full_screen() && self.panel.takes_escape(ui.ctx());
-            for command in command::pressed(ui.ctx(), self.was_typing) {
+            // The field opened by a click has the keyboard from this frame on.
+            let is_typing = self.was_typing || self.search.wants_keyboard;
+            let mut has_jumped = false;
+            for command in command::pressed(ui.ctx(), is_typing) {
                 if command == Command::Back && is_dragging {
                     continue;
                 }
+                // Where N leads to has not been seen yet.
+                if has_jumped && command.is_mark() {
+                    continue;
+                }
+                has_jumped |= command == Command::NextUnreviewed;
                 let is_search = command == Command::Search;
                 self.run(command);
                 if is_search {

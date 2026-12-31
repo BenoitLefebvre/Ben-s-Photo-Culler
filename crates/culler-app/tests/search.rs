@@ -6,7 +6,7 @@ mod window;
 
 use culler_app::app::Mode;
 use culler_core::{Section, SortKey, Value};
-use eframe::egui::{Event, Key, Modifiers, OutputCommand, accesskit::Role, vec2};
+use eframe::egui::{Event, Key, Modifiers, OutputCommand, PointerButton, accesskit::Role, vec2};
 use egui_kittest::kittest::Queryable;
 use support::*;
 use window::{CMD, Window};
@@ -456,6 +456,9 @@ fn n_stays_among_the_photos_shown() {
     window.press(Key::Num2);
     window.press(Key::N);
     assert_eq!(window.selected(), ["IMG_0414"]);
+    window.press(Key::N);
+    let text = "This is the only photo shown left to review. The search hides 4 others.";
+    assert!(has(&window, text));
     // Also with one photo in the window.
     window.press(Key::Space);
     window.press(Key::Num2);
@@ -595,7 +598,109 @@ fn a_long_list_in_the_field() {
             "{count} names: pasted in {pasted:?}, then {:?} a frame",
             start.elapsed() / 10
         );
+        window.press(Key::Escape);
+        let start = Instant::now();
+        window.harness.run_steps(10);
+        println!("  without the keyboard {:?} a frame", start.elapsed() / 10);
+        window.press_with(CMD, Key::F);
     }
+}
+
+#[test]
+fn n_does_not_stop_at_a_photo_whose_rating_is_not_read_yet() {
+    let fixture = numbered(410..413);
+    // In the photo itself, so that only the decoder can tell.
+    let rated = with_xmp(
+        &fs::read(fixture.path("IMG_0411.jpg")).unwrap(),
+        &sidecar(r#"xmp:Rating="5""#),
+    );
+    fixture.write("IMG_0411.jpg", rated);
+    let gate = Gate::new();
+    let mut config = fixture.window_config();
+    config.settings.sort.key = SortKey::Name;
+    config.library.decoder = gate.decoder();
+    let mut window = fixture.window_with(config);
+    window.until("the photos", |app| app.selection.visible().len() == 3);
+    window.press(Key::N);
+    assert_eq!(window.selected(), [""; 0]);
+    assert!(has(&window, "Still reading 3 photos."));
+    // One that the user has rated is no photo to wait for.
+    window.press(Key::ArrowRight);
+    window.press(Key::Num2);
+    window.press(Key::N);
+    assert_eq!(window.selected(), ["IMG_0410"]);
+    assert!(has(&window, "Still reading 2 photos."));
+    gate.open();
+    window.until("all", |app| app.library.progress() == (3, 3));
+    window.press(Key::N);
+    assert_eq!(window.selected(), ["IMG_0412"]);
+    assert_eq!(window.rating("IMG_0411"), Some(Rating::Stars(5)));
+}
+
+#[test]
+fn n_and_a_rating_within_a_frame_rate_no_photo_that_was_not_seen() {
+    let fixture = numbered(410..413);
+    let mut window = by_name(&fixture, 3);
+    window.click_cell("IMG_0410.jpg", Modifiers::NONE);
+    window.press(Key::Num1);
+    let none = Modifiers::NONE;
+    let mut keys = vec![key(Key::N, none)];
+    keys.extend(digit(3));
+    keys.extend([key(Key::Num6, none), key(Key::X, none)]);
+    send(&mut window, keys);
+    window.harness.run();
+    assert_eq!(window.selected(), ["IMG_0411"]);
+    let names = ["IMG_0410", "IMG_0411", "IMG_0412"];
+    let one = Some(Rating::Stars(1));
+    assert_eq!(ratings(&mut window, &names), [one, None, None]);
+    let id = window.id("IMG_0411");
+    assert_eq!(window.app().photo(id).unwrap().xmp.label, None);
+    window.press(Key::Num3);
+    let three = Some(Rating::Stars(3));
+    assert_eq!(ratings(&mut window, &names), [one, three, None]);
+}
+
+#[test]
+fn a_digit_right_after_the_click_on_the_magnifier_is_for_the_field() {
+    let fixture = numbered(410..413);
+    let mut window = by_name(&fixture, 3);
+    window.click_cell("IMG_0411.jpg", Modifiers::NONE);
+    window.harness.run_steps(30);
+    let button = window.harness.get_by_label("Find photos by name (Cmd+F)");
+    let pos = button.rect().center();
+    window.harness.hover_at(pos);
+    window.harness.run();
+    let click = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    send(&mut window, [click(true)]);
+    send(&mut window, [click(false)]);
+    send(&mut window, digit(2));
+    window.harness.run();
+    assert_eq!(window.rating("IMG_0411"), None);
+    assert_eq!(window.shown(), ["IMG_0412"]);
+}
+
+#[test]
+fn a_list_is_copied_out_of_the_field_line_by_line() {
+    let fixture = numbered(410..414);
+    let mut window = by_name(&fixture, 4);
+    window.press_with(CMD, Key::F);
+    send(
+        &mut window,
+        [Event::Paste("IMG_0410\nIMG_0412, 0413\n".into())],
+    );
+    for cut in [Event::Copy, Event::Cut] {
+        window.press_with(CMD, Key::A);
+        send(&mut window, [cut]);
+        let text = copied(&window);
+        assert_eq!(text.as_deref(), Some("IMG_0410\nIMG_0412, 0413"));
+    }
+    window.harness.run();
+    assert_eq!(window.shown().len(), 4, "nothing is left in the field");
 }
 
 #[test]

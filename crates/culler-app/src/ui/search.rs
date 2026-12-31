@@ -5,19 +5,21 @@ use eframe::egui::text::{CCursor, CCursorRange, LayoutJob};
 use eframe::egui::text_edit::TextEditState;
 use eframe::egui::{
     Align, Button, Color32, Context, Event, EventFilter, Frame, Id, Key, Label, Layout, Margin,
-    Painter, Panel, Popup, PopupCloseBehavior, Pos2, Response, RichText, ScrollArea, Stroke,
-    TextBuffer, TextEdit, TextStyle, Ui, Vec2, vec2,
+    OutputCommand, Painter, Panel, Popup, PopupCloseBehavior, Pos2, Response, RichText, ScrollArea,
+    Stroke, TextBuffer, TextEdit, TextStyle, Ui, Vec2, vec2,
 };
 
 use super::marks;
 use super::status::{count, plural};
-use crate::app::{CullerApp, Mode};
+use crate::app::{CullerApp, Mode, NameSearch};
 use crate::command;
 use crate::theme;
 
 /// Between the lines of a pasted list. The field has only one line, but a list
 /// is read line by line.
 const LINE_END: char = '\u{2028}';
+/// More letters than the field has room for.
+const LONGEST: usize = 200;
 /// Rows of the list of names not found.
 const ROWS: usize = 12;
 
@@ -89,14 +91,15 @@ fn field(ui: &mut Ui, app: &mut CullerApp, width: f32) {
     if has_keyboard {
         ui.input_mut(|input| input.events.iter_mut().for_each(keep_lines));
     }
-    let before = app.search.text.clone();
+    let NameSearch { text, line, .. } = &mut app.search;
     let mut layouter = |ui: &Ui, text: &dyn TextBuffer, _: f32| {
-        let text = text.as_str().replace(LINE_END, ",");
-        let mut job = LayoutJob::simple_singleline(text, theme::body(), theme::TEXT);
-        job.keep_trailing_whitespace = true;
+        let job = match has_keyboard {
+            true => line.whole(text.as_str()),
+            false => start_of(text.as_str()),
+        };
         ui.fonts_mut(|fonts| fonts.layout_job(job))
     };
-    let field = TextEdit::singleline(&mut app.search.text)
+    let field = TextEdit::singleline(text)
         .id(id)
         .hint_text("Part of a name, or a list of names")
         .desired_width(width)
@@ -112,12 +115,13 @@ fn field(ui: &mut Ui, app: &mut CullerApp, width: f32) {
     let response = ui.add(field);
     ui.ctx()
         .accesskit_node_builder(id, |node| node.set_label("Search by name"));
-    if app.search.text != before {
+    if response.changed() {
         app.search_changed();
     }
     if !has_keyboard {
         return;
     }
+    ui.output_mut(|output| output.commands.iter_mut().for_each(give_lines));
     let is_pressed = |key| ui.input(|input| input.key_pressed(key));
     if is_pressed(Key::Escape) {
         response.surrender_focus();
@@ -127,6 +131,40 @@ fn field(ui: &mut Ui, app: &mut CullerApp, width: f32) {
     } else if is_pressed(Key::Enter) {
         app.go_to_found();
     }
+}
+
+/// The text of the field, laid out in one line. It is kept because a pasted list
+/// can be long, and the field asks for it in every frame.
+#[derive(Default)]
+pub struct Line {
+    text: String,
+    job: LayoutJob,
+}
+
+impl Line {
+    fn whole(&mut self, text: &str) -> LayoutJob {
+        if self.text != text || self.job.sections.is_empty() {
+            self.text = text.to_owned();
+            self.job = layout(text.replace(LINE_END, ","));
+        }
+        self.job.clone()
+    }
+}
+
+/// As much as there can be room for, while nobody types.
+fn start_of(text: &str) -> LayoutJob {
+    let mut letters = text.chars();
+    let mut start: String = letters.by_ref().take(LONGEST).collect();
+    if letters.next().is_some() {
+        start.push('…');
+    }
+    layout(start.replace(LINE_END, ","))
+}
+
+fn layout(text: String) -> LayoutJob {
+    let mut job = LayoutJob::simple_singleline(text, theme::body(), theme::TEXT);
+    job.keep_trailing_whitespace = true;
+    job
 }
 
 fn select_all(ctx: &Context, id: Id, text: &str) {
@@ -144,6 +182,15 @@ fn keep_lines(event: &mut Event) {
         let lines = text.split(['\n', '\r']).map(str::trim);
         let lines: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
         *text = lines.join(&format!("{LINE_END} "));
+    }
+}
+
+/// Text copied out of the field gets back the lines it was pasted with.
+fn give_lines(command: &mut OutputCommand) {
+    if let OutputCommand::CopyText(text) = command {
+        *text = text
+            .replace(&format!("{LINE_END} "), "\n")
+            .replace(LINE_END, "\n");
     }
 }
 
