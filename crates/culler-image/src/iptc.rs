@@ -67,7 +67,7 @@ fn data_set(bytes: &[u8]) -> Option<(DataSet<'_>, &[u8])> {
 
 /// Files rarely say how their text is encoded. Text that is valid UTF-8 is
 /// hardly ever anything else.
-fn text(value: &[u8]) -> String {
+pub(crate) fn text(value: &[u8]) -> String {
     match std::str::from_utf8(value) {
         Ok(text) => text.to_owned(),
         Err(_) => value.iter().map(|&b| char::from(b)).collect(),

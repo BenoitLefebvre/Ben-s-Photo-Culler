@@ -219,12 +219,16 @@ fn color_mode_of_common_formats() {
 
 /// A DNG file of a few pixels, from a sensor with or without color filters.
 fn dng(photometric: u16) -> Vec<u8> {
+    dng_with(photometric, 1, &[])
+}
+
+fn dng_with(photometric: u16, compression: u16, further: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
     let mut entries = vec![
         (254, 4, vec![0; 4]),
         (256, 4, 64u32.to_le_bytes().to_vec()),
         (257, 4, 64u32.to_le_bytes().to_vec()),
         (258, 3, short(16)),
-        (259, 3, short(1)),
+        (259, 3, short(compression)),
         (262, 3, short(photometric)),
         (271, 2, text("Foo Cameras")),
         (272, 2, text("X-1")),
@@ -237,6 +241,7 @@ fn dng(photometric: u16) -> Vec<u8> {
         entries.push((33421, 3, [2, 0, 2, 0].to_vec()));
         entries.push((33422, 1, [0, 1, 1, 2].to_vec()));
     }
+    entries.extend_from_slice(further);
     entries.push((50706, 1, vec![1, 4, 0, 0]));
     entries.push((50708, 2, text("Foo X-1")));
     let mut out = tiff(&entries);
@@ -250,12 +255,7 @@ fn a_raw_file_is_rgb_unless_its_sensor_is_monochrome() {
     let gray = Some(ColorMode::Grayscale);
     assert_eq!(read("b.dng", dng(34892)).color_mode, gray);
     // The same when nothing can develop it.
-    let mut unreadable = dng(34892);
-    let compression = unreadable
-        .windows(4)
-        .position(|w| w == [0x03, 0x01, 3, 0])
-        .unwrap();
-    unreadable[compression + 8..compression + 10].copy_from_slice(&61234u16.to_le_bytes());
+    let unreadable = dng_with(34892, 61234, &[]);
     assert_eq!(read("c.dng", unreadable).color_mode, gray);
 }
 
@@ -339,9 +339,38 @@ fn a_blank_exif_copyright_is_none() {
         assert_eq!(read("a.jpg", jpeg_with(&[exif])).copyright, None);
     }
     // The photographer's, which the editor's may follow.
-    let exif = exif_segment(&tiff(&[(0x8298, 2, text("A\0B"))]));
-    let copyright = read("a.jpg", jpeg_with(&[exif])).copyright;
-    assert_eq!(copyright.as_deref(), Some("A"));
+    for (value, expected) in [
+        ("A\0B", Some("A")),
+        (" \0B", Some("B")),
+        (" \0 \u{e9}  ", Some("\u{e9}")),
+        (" \0 \0C", None),
+    ] {
+        let exif = tiff(&[(0x8298, 2, text(value))]);
+        let copyright = |name, bytes| read(name, bytes).copyright;
+        let jpeg = jpeg_with(&[exif_segment(&exif)]);
+        assert_eq!(copyright("a.jpg", jpeg).as_deref(), expected, "{value:?}");
+        let tiff = tiff_image(1, &[(0x8298, 2, text(value))]);
+        assert_eq!(copyright("a.tif", tiff).as_deref(), expected, "{value:?}");
+        let psd = psd(3, &resource(1058, &exif));
+        assert_eq!(copyright("a.psd", psd).as_deref(), expected, "{value:?}");
+    }
+}
+
+#[test]
+fn iptc_is_found_in_raw_files_built_like_tiff() {
+    let iptc = iptc_keywords(&["one", "two"]);
+    for (name, compression) in [("a.dng", 1), ("unreadable.dng", 61234)] {
+        let file = dng_with(32803, compression, &[(33723, 7, iptc.clone())]);
+        assert_eq!(read(name, file).keywords, ["one", "two"], "{name}");
+    }
+}
+
+#[test]
+fn a_serial_number_is_that_of_the_camera_and_not_of_the_lens() {
+    let exif = tiff(&[(0xA431, 2, text("12345 ")), (0xA435, 2, text("999"))]);
+    let metadata = read("a.jpg", jpeg_with(&[exif_segment(&exif)]));
+    assert_eq!(metadata.serial_number(), Some("12345"));
+    assert_eq!(read("b.jpg", jpeg_with(&[])).serial_number(), None);
 }
 
 #[test]

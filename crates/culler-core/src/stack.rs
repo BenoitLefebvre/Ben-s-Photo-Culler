@@ -1,6 +1,6 @@
 //! Bursts: photos taken in quick succession, shown as one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use culler_xmp::Rating;
@@ -14,13 +14,36 @@ pub struct Shot<'a> {
     /// When it was taken, in billionths of a second. `None` if the fraction of
     /// the second is not known.
     pub time: Option<i128>,
-    /// Must differ between any two cameras, also of the same model. Photos
-    /// whose camera is not known, which is "", never stack.
-    pub camera: &'a str,
+    pub camera: &'a CameraKey,
+}
+
+/// Tells cameras apart, also two of the same model.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct CameraKey(String);
+
+impl CameraKey {
+    /// Without a serial number, all cameras of a model count as one: phones
+    /// and many older cameras never give one, and their bursts should stack.
+    /// Such photos never stack with those of a camera that does give one.
+    /// Photos with neither a model nor a serial number never stack.
+    pub fn new(model: &str, serial: Option<&str>) -> Self {
+        // Some cameras write zeros for "none".
+        let serial = serial.map(str::trim);
+        let serial = serial.filter(|serial| serial.bytes().any(|b| b != b'0'));
+        let model = model.trim();
+        Self(match serial {
+            Some(serial) => format!("{model}\n{serial}"),
+            None => model.to_owned(),
+        })
+    }
+
+    fn is_unknown(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 impl<'a> Shot<'a> {
-    pub fn new(photo: &Photo, camera: &'a str) -> Self {
+    pub fn new(photo: &Photo, camera: &'a CameraKey) -> Self {
         let time = photo.captured.zip(photo.captured_nanos);
         Self {
             id: photo.id,
@@ -77,11 +100,13 @@ impl Stacks {
     /// stack, which stands where its first photo does.
     pub fn group(&mut self, shots: &[Shot], gap: Duration) -> Vec<Stack> {
         let gap = gap.as_nanos();
+        let coarse = coarse_cameras(shots);
         let mut stacks: Vec<Stack> = Vec::new();
         // The latest photo of each camera: its time and its stack.
-        let mut latest: HashMap<&str, (i128, usize)> = HashMap::new();
+        let mut latest: HashMap<&CameraKey, (i128, usize)> = HashMap::new();
         for shot in shots {
-            let time = shot.time.filter(|_| !shot.camera.is_empty());
+            let is_usable = !shot.camera.is_unknown() && !coarse.contains(shot.camera);
+            let time = shot.time.filter(|_| is_usable);
             if let Some(time) = time
                 && let Some((before, stack)) = latest.get_mut(shot.camera)
                 && before.abs_diff(time) <= gap
@@ -144,9 +169,34 @@ impl Stacks {
     }
 }
 
+/// Cameras that always write a fraction of zero, which then says nothing. Two
+/// shots are enough to tell. If a camera does measure fractions, two shots at
+/// exactly .000 are whole seconds apart, or closer than its clock can tell, so
+/// they are no burst as a rule; and any further shot of a burst has another
+/// fraction, which clears the camera.
+fn coarse_cameras<'a>(shots: &[Shot<'a>]) -> HashSet<&'a CameraKey> {
+    const ENOUGH: usize = 2;
+    let mut zeros: HashMap<&CameraKey, (usize, bool)> = HashMap::new();
+    for shot in shots {
+        if let Some(time) = shot.time {
+            let (count, are_all_zero) = zeros.entry(shot.camera).or_insert((0, true));
+            *count += 1;
+            *are_all_zero &= time % 1_000_000_000 == 0;
+        }
+    }
+    let coarse = zeros.into_iter();
+    let coarse = coarse.filter(|(_, (count, are_all_zero))| *are_all_zero && *count >= ENOUGH);
+    coarse.map(|(camera, _)| camera).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::LazyLock;
+
+    static A: LazyLock<CameraKey> = LazyLock::new(|| CameraKey::new("X-1", Some("1")));
+    static B: LazyLock<CameraKey> = LazyLock::new(|| CameraKey::new("X-1", Some("2")));
+    static C: LazyLock<CameraKey> = LazyLock::new(|| CameraKey::new("X-1", None));
 
     const GAP: Duration = Duration::from_millis(500);
 
@@ -157,7 +207,7 @@ mod tests {
             .map(|&(id, ms)| Shot {
                 id: PhotoId(id),
                 time: Some(ms * 1_000_000),
-                camera: "A",
+                camera: &A,
             })
             .collect()
     }
@@ -191,15 +241,59 @@ mod tests {
     #[test]
     fn cameras_never_share_a_stack_even_when_they_alternate() {
         let mut both = shots(&[(0, 0), (1, 10), (2, 300), (3, 310), (4, 600), (5, 1000)]);
-        both[1].camera = "B";
-        both[3].camera = "B";
-        both[5].camera = "B";
+        both[1].camera = &B;
+        both[3].camera = &B;
+        both[5].camera = &B;
         assert_eq!(grouped(&both), [vec![0, 2, 4], vec![1, 3], vec![5]]);
         let mut unknown = shots(&[(0, 0), (1, 10)]);
+        let nothing = CameraKey::new("", None);
         for shot in &mut unknown {
-            shot.camera = "";
+            shot.camera = &nothing;
         }
         assert_eq!(grouped(&unknown), [[0], [1]]);
+    }
+
+    #[test]
+    fn serial_numbers_tell_cameras_of_one_model_apart() {
+        let key = CameraKey::new;
+        assert_ne!(key("X-1", Some("1")), key("X-1", Some("2")));
+        assert_ne!(key("X-1", Some("1")), key("X-2", Some("1")));
+        assert_ne!(key("X-1", Some("1")), key("X-1", None));
+        assert_eq!(key("X-1 ", Some(" 1")), key("X-1", Some("1")));
+        // What cameras write when they have none to give.
+        for none in ["", "  ", "0", "0000000"] {
+            assert_eq!(key("X-1", Some(none)), key("X-1", None), "{none:?}");
+        }
+        assert!(key(" ", Some("0")).is_unknown());
+        assert!(!key("", Some("1")).is_unknown());
+        assert_ne!(key("", Some("1")), key("1", None));
+
+        let mut both = shots(&[(0, 0), (1, 10), (2, 300), (3, 310)]);
+        both[1].camera = &C;
+        both[3].camera = &C;
+        assert_eq!(grouped(&both), [[0, 2], [1, 3]]);
+    }
+
+    #[test]
+    fn a_camera_that_always_says_zero_has_no_fractions() {
+        // Three photos in one second, as such a camera gives them.
+        let zeros = shots(&[(0, 5000), (1, 5000), (2, 5000)]);
+        assert_eq!(grouped(&zeros), [[0], [1], [2]]);
+        assert_eq!(grouped(&zeros[..2]), [[0], [1]]);
+        let wide = Stacks::default().group(&shots(&[(0, 0), (1, 1000)]), Duration::from_secs(2));
+        assert_eq!(wide.len(), 2);
+
+        // Another camera with real fractions is judged on its own.
+        let mut both = shots(&[(0, 5000), (1, 5000), (2, 5000), (3, 5300)]);
+        both[0].camera = &B;
+        both[1].camera = &B;
+        assert_eq!(grouped(&both), [vec![0], vec![1], vec![2, 3]]);
+        // One real fraction anywhere proves the zeros right.
+        let real = shots(&[(0, 5000), (1, 5000), (2, 5400), (3, 90_000)]);
+        assert_eq!(grouped(&real), [vec![0, 1, 2], vec![3]]);
+        // Before 1970 too.
+        let early = shots(&[(0, -2000), (1, -1700)]);
+        assert_eq!(grouped(&early), [[0, 1]]);
     }
 
     #[test]
@@ -216,11 +310,11 @@ mod tests {
         std::fs::write(folder.path().join("a.jpg"), "x").unwrap();
         let scanned = crate::scan(folder.path(), false);
         let mut photo = scanned.unwrap().into_iter().next().unwrap();
-        assert_eq!(Shot::new(&photo, "A").time, None);
+        assert_eq!(Shot::new(&photo, &A).time, None);
         photo.captured = Some(-2);
-        assert_eq!(Shot::new(&photo, "A").time, None);
+        assert_eq!(Shot::new(&photo, &A).time, None);
         photo.captured_nanos = Some(250_000_000);
-        assert_eq!(Shot::new(&photo, "A").time, Some(-1_750_000_000));
+        assert_eq!(Shot::new(&photo, &A).time, Some(-1_750_000_000));
     }
 
     #[test]
@@ -280,7 +374,7 @@ mod tests {
     #[test]
     fn large_folders_are_grouped_in_linear_time() {
         let count = 300_000;
-        let cameras = ["A", "B", "C"];
+        let cameras = [&*A, &*B, &*C];
         let many: Vec<Shot> = (0..count)
             .map(|n| Shot {
                 id: PhotoId(n),
