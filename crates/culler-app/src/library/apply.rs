@@ -9,6 +9,7 @@ use culler_image::Metadata;
 use culler_xmp::{XmpData, merge};
 
 use super::Library;
+use crate::files::FileEvent;
 use crate::jobs::{Finished, Job, Look, Made, Problem, Recipe, Size, Source, Task};
 use crate::watch::Changes;
 
@@ -92,6 +93,13 @@ impl Library {
     /// Applies what still matters while shutting down. False if a change was
     /// given up.
     pub(super) fn apply_last(&mut self, finished: Finished) -> bool {
+        if let Finished::Files(event) = finished {
+            // How it ended is told. That is not about ratings.
+            if let FileEvent::Finished(_) = event {
+                self.apply_file_event(event);
+            }
+            return true;
+        }
         let before = self.errors.len();
         if matches!(
             finished,
@@ -130,6 +138,7 @@ impl Library {
                 true
             }
             Finished::Moved { mover, gate, moved } => {
+                self.note_moved(mover, &moved);
                 self.apply_moved(mover, &gate, &moved);
                 true
             }
@@ -137,6 +146,7 @@ impl Library {
                 self.thaw(mover);
                 false
             }
+            Finished::Files(event) => self.apply_file_event(event),
             Finished::Sidecar(event) => {
                 self.ratings.handle(event);
                 self.apply_sidecar_news()
@@ -332,6 +342,7 @@ impl Library {
         // A photo dropped a moment ago can be back.
         self.finish_list();
         if !changes.moved.is_empty() {
+            self.note_respelled(&changes.moved);
             self.relocate(&changes.moved);
             for to in changes.moved.iter().filter_map(|moved| moved.to.as_ref()) {
                 self.ratings.reload(&to.primary);

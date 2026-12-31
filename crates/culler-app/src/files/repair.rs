@@ -73,6 +73,28 @@ pub fn leftover(path: &Path) -> Option<Leftover> {
     })
 }
 
+/// The folders that earlier work is about.
+pub(super) fn folders(path: &Path) -> Vec<PathBuf> {
+    let Ok(Some(Left {
+        record: Some(record),
+        ..
+    })) = Left::open(path)
+    else {
+        return Vec::new();
+    };
+    let steps = record.lot.iter().flat_map(|s| &s.begun.unit.steps);
+    let ends = steps.flat_map(|step| [Some(step.from.as_path()), step.to.as_deref()]);
+    let folders: HashSet<PathBuf> = ends.flatten().map(|end| folder(end).to_owned()).collect();
+    folders.into_iter().collect()
+}
+
+/// Whether a folder that the repair needs is missing.
+pub(super) fn is_away(path: &Path) -> bool {
+    let left = Left::open(path).ok().flatten();
+    let record = left.and_then(|left| left.record);
+    record.is_some_and(|record| away(&record.lot).is_some())
+}
+
 /// Drops the note about earlier work, with the files left as they are. For a
 /// user who does not want the repair or has done it by hand. A note that cannot
 /// be read is only put aside, under another name in the same folder: it is the
@@ -274,16 +296,7 @@ impl<'a> View<'a> {
         let (verb, photos) = (self.record.verb(), photos(self.record.photos));
         let mut lines = vec![format!("{verb} of {photos} was cut off.")];
         if let Some(away) = &self.away {
-            let names = self
-                .record
-                .lot
-                .iter()
-                .map(|started| photo_of(&started.begun));
-            let mut names: Vec<String> = names.take(3).collect();
-            if self.record.lot.len() > names.len() {
-                names.push("others".to_owned());
-            }
-            lines.push(format!("{away} It is about {}.", names.join(", ")));
+            lines.push(away.clone());
         }
         let half: HashSet<usize> = temporaries(&self.record.lot)
             .map(|(started, ..)| started.begun.index)
@@ -377,9 +390,16 @@ fn away(lot: &[Started]) -> Option<String> {
     let mut missing: Vec<&Path> = folders.into_iter().filter(|f| !f.is_dir()).collect();
     missing.sort_unstable();
     let folder = missing.first()?;
+    let names = lot.iter().map(|started| photo_of(&started.begun));
+    let mut names: Vec<String> = names.take(3).collect();
+    if lot.len() > names.len() {
+        names.push("others".to_owned());
+    }
     Some(format!(
-        "The folder “{}” is missing. If it is on a drive, connect that and try again.",
-        folder.display()
+        "The folder “{}” is missing, and files of some photos may still be there. If it is on a \
+         drive, connect that; the app then puts them right. It is about {}.",
+        folder.display(),
+        names.join(", ")
     ))
 }
 

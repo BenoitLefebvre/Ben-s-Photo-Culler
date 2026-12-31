@@ -9,7 +9,6 @@
 
 mod disk;
 mod journal;
-mod mover;
 mod prepare;
 mod repair;
 mod run;
@@ -20,14 +19,14 @@ mod worker;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use culler_core::PhotoId;
 use culler_core::files::{Done, FilePlan, Skipped, Work};
+use culler_core::{Photo, PhotoId};
 
-pub use mover::{Lot, Mover, Moves};
+pub(crate) use crate::moved::{Lot, Mover};
 pub use repair::{Leftover, Repaired, forget_leftover, leftover, repair_leftover};
 pub use worker::FileWorker;
 
-use disk::Moment;
+pub(crate) use disk::Moment;
 
 /// What the user wants.
 #[derive(Debug, Clone)]
@@ -104,6 +103,16 @@ pub enum FileEvent {
     /// Comes once for each `run`, whatever happened, after the `Mover` was
     /// dropped.
     Finished(Outcome),
+    /// Work that was cut off is looked for, or put right, in these folders.
+    Repairing(Vec<PathBuf>),
+    /// `found` is what there was, one sentence or more each; nothing if all is
+    /// well. `left` is what could not be put right. Unless that `is_over`, no
+    /// other work can start.
+    Repaired {
+        found: Vec<String>,
+        left: Vec<String>,
+        is_over: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -124,14 +133,32 @@ pub struct Outcome {
     pub needs_repair: bool,
 }
 
-type Trash = dyn Fn(&Path) -> Result<PathBuf, String> + Send + Sync;
-type Step = dyn Fn(Moment, &Path) -> io::Result<()> + Send + Sync;
+impl Outcome {
+    /// Of work that has not done anything.
+    pub(crate) fn nothing(work: Work) -> Self {
+        Self {
+            work,
+            done: Vec::new(),
+            copied: Vec::new(),
+            failed: Vec::new(),
+            is_stopped: false,
+            needs_repair: false,
+        }
+    }
+}
+
+/// For each photo its main file before, and the photo now. `None` if it is not
+/// known where it is.
+type Moves = Vec<(PathBuf, Option<Photo>)>;
+
+pub(crate) type Trash = dyn Fn(&Path) -> Result<PathBuf, String> + Send + Sync;
+pub(crate) type Step = dyn Fn(Moment, &Path) -> io::Result<()> + Send + Sync;
 
 /// What the tests replace: they must not reach the user's Trash, and step in at
 /// certain moments.
-struct Tools {
-    trash: Box<Trash>,
-    hook: Box<Step>,
+pub(crate) struct Tools {
+    pub(crate) trash: Box<Trash>,
+    pub(crate) hook: Box<Step>,
 }
 
 impl Default for Tools {
@@ -143,16 +170,16 @@ impl Default for Tools {
     }
 }
 
-const STOPPED: &str = "it was stopped";
+pub(crate) const STOPPED: &str = "it was stopped";
 const CHANGED: &str = "its files have just changed; try again";
 const INTERNAL: &str = "this app made an internal error";
 
 /// The name of a file or folder, for a message.
-fn name(path: &Path) -> String {
+pub(crate) fn name(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     name.to_string_lossy().into_owned()
 }
 
-fn is_copy(work: Work) -> bool {
+pub(crate) fn is_copy(work: Work) -> bool {
     matches!(work, Work::Copy | Work::CopyThenRemove)
 }

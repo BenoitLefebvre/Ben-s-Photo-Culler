@@ -15,6 +15,7 @@ use culler_image::{Metadata, PixelBuf};
 use culler_xmp::{Develop, XmpData};
 
 use crate::clipping::Marks;
+use crate::files::FileEvent;
 use crate::moved::{Gate, Moved};
 use crate::sidecars::SidecarEvent;
 use crate::watch::Changes;
@@ -210,6 +211,8 @@ pub(crate) enum Finished {
     },
     /// This mover will move no more.
     Thaw(u64),
+    /// From the thread that works on files.
+    Files(FileEvent),
     Sidecar(SidecarEvent),
     /// It is time to load the sidecar of the photo at this path once more. With
     /// the number of this retry.

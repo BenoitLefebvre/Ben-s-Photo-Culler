@@ -1,12 +1,14 @@
 //! File work from outside: what the app sees of it.
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use culler_app::files::{FileEvent, FileWorker, How, Mover, Moves, Order, Outcome};
+use culler_app::files::{FileEvent, FileWorker, How, Order, Outcome};
+use culler_app::library::{Library, LibraryConfig};
 use culler_core::files::OnClash;
 use culler_core::{FileKind, Photo, PhotoId, SharedSidecar, SidecarPath};
 
@@ -15,7 +17,8 @@ struct Desk {
     photos: Vec<Photo>,
     worker: FileWorker,
     events: Receiver<FileEvent>,
-    moves: Arc<Mutex<Moves>>,
+    /// Gives leave to move photos.
+    library: RefCell<Library>,
 }
 
 impl Desk {
@@ -26,13 +29,14 @@ impl Desk {
         let worker = FileWorker::new(folder.path().join("support/journal"), send);
         fs::create_dir(folder.path().join("in")).unwrap();
         fs::create_dir(folder.path().join("out")).unwrap();
+        let config = LibraryConfig::new("/does/not/exist".into());
         let photos = (0..count).map(|id| photo(&folder.path().join("in"), id));
         Self {
             photos: photos.collect(),
             folder,
             worker,
             events,
-            moves: Arc::default(),
+            library: RefCell::new(Library::new(config, Arc::new(|| {}))),
         }
     }
 
@@ -55,9 +59,7 @@ impl Desk {
                 FileEvent::Settle(mover) => self.worker.settled(Vec::new(), mover),
                 FileEvent::Freeze(mains) => {
                     assert_eq!(mains.len(), self.photos.len());
-                    let moves = Arc::clone(&self.moves);
-                    let tell = move |new| moves.lock().unwrap().extend::<Moves>(new);
-                    let mover = Mover::new(Box::new(tell));
+                    let mover = self.library.borrow_mut().freeze(&mains);
                     self.worker.settled(self.photos.clone(), mover);
                 }
                 FileEvent::Finished(outcome) => return (events, outcome),
@@ -73,6 +75,10 @@ impl Desk {
             .collect();
         names.sort();
         names
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.folder.path().join(name)
     }
 
     fn out(&self) -> PathBuf {
@@ -122,15 +128,10 @@ fn renames_300_photos_and_reports_each_in_order() {
     assert_eq!((outcome.done.len(), outcome.failed.len()), (300, 0));
     assert_eq!(desk.names("in").len(), 600);
     assert_eq!(desk.names("in")[0], "new-000.jpg");
-    for (id, (from, to)) in (0..).zip(desk.moves.lock().unwrap().iter()) {
-        assert_eq!(*from, desk.photos[id].primary);
-        let to = to.as_ref().unwrap();
-        assert_eq!(
-            fs::read_to_string(&to.primary).unwrap(),
-            format!("photo {id}")
-        );
-        let sidecar = fs::read_to_string(&to.sidecar.path).unwrap();
-        assert_eq!(sidecar, format!("sidecar {id}"));
+    for id in 0..300 {
+        let read = |kind| fs::read_to_string(desk.path(&format!("in/new-{id:03}.{kind}")));
+        assert_eq!(read("jpg").unwrap(), format!("photo {id}"));
+        assert_eq!(read("xmp").unwrap(), format!("sidecar {id}"));
     }
     assert_eq!(desk.names("support"), Vec::<String>::new());
 

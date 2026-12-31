@@ -4,16 +4,21 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use culler_core::files::{FilePlan, OnClash, Skipped, Work};
 use culler_core::{Photo, PhotoId};
 
 use super::prepare::{photos_in, prepare};
+use super::repair::{Leftover, folders, forget_leftover, is_away, leftover, repair_with};
 use super::run::{Runner, mains};
 use super::{CHANGED, FileEvent, INTERNAL, Mover, Order, Outcome, Prepared, STOPPED, Tools};
+
+/// How often to look whether the drive is back that a repair needs.
+const LOOK: Duration = Duration::from_secs(2);
 
 /// Works on files on a thread of its own, one order after the other. Dropping it
 /// stops the work after the photo that it is at, and waits for that.
@@ -34,6 +39,8 @@ enum Command {
     Prepare(Vec<Photo>, Order, OnClash),
     Run(FilePlan, Arc<AtomicBool>),
     Settled(Vec<Photo>, Mover),
+    Repair,
+    Forget,
     /// Only wakes the thread.
     Stop,
 }
@@ -45,7 +52,7 @@ impl FileWorker {
         Self::with_tools(journal, events, Tools::default())
     }
 
-    pub(super) fn with_tools(
+    pub(crate) fn with_tools(
         journal: PathBuf,
         events: Box<dyn Fn(FileEvent) + Send>,
         tools: Tools,
@@ -59,6 +66,7 @@ impl FileWorker {
                 received,
                 waiting: VecDeque::new(),
                 last: None,
+                is_drive_away: false,
             }
             .work();
         };
@@ -100,6 +108,24 @@ impl FileWorker {
         self.send(Command::Stop);
     }
 
+    /// Looks for work that was cut off or not put back, and puts it right. The
+    /// answer is `FileEvent::Repairing`, then `Repaired`. If a drive is missing,
+    /// the same comes once more as soon as it is back.
+    pub fn repair(&self) {
+        self.send(Command::Repair);
+    }
+
+    /// Leaves the files as they are, see `forget_leftover`. The answer is that of
+    /// `repair`, with nothing found.
+    pub fn forget_leftover(&self) {
+        self.send(Command::Forget);
+    }
+
+    /// Whether it can answer at all.
+    pub fn is_alive(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
     fn send(&self, command: Command) {
         if let Some(commands) = &self.commands {
             let _ = commands.send(command);
@@ -126,6 +152,8 @@ struct Thread {
     waiting: VecDeque<Command>,
     /// What was prepared last.
     last: Option<Last>,
+    /// A repair waits for it.
+    is_drive_away: bool,
 }
 
 struct Last {
@@ -137,11 +165,7 @@ struct Last {
 
 impl Thread {
     fn work(&mut self) {
-        while let Some(command) = self
-            .waiting
-            .pop_front()
-            .or_else(|| self.received.recv().ok())
-        {
+        while let Some(command) = self.next() {
             match command {
                 Command::Prepare(photos, order, on_clash) => {
                     let prepared = plan(&photos, &order, on_clash);
@@ -154,12 +178,83 @@ impl Thread {
                     (self.events)(FileEvent::Prepared(prepared));
                 }
                 Command::Run(plan, stop) => {
-                    let outcome = self.run(&plan, &stop);
+                    let run = || self.run(&plan, &stop);
+                    let result = catch_unwind(AssertUnwindSafe(run));
+                    let outcome = result.unwrap_or_else(|_| self.lost(&plan));
                     (self.events)(FileEvent::Finished(outcome));
                 }
                 // Too late. Dropping the mover releases the photos.
                 Command::Settled(..) | Command::Stop => {}
+                Command::Repair => self.repair(),
+                Command::Forget => {
+                    forget_leftover(&self.journal);
+                    self.repair();
+                }
             }
+        }
+    }
+
+    /// The next command, or a repair once its drive is back.
+    fn next(&mut self) -> Option<Command> {
+        if let Some(command) = self.waiting.pop_front() {
+            return Some(command);
+        }
+        if !self.is_drive_away {
+            return self.received.recv().ok();
+        }
+        loop {
+            match self.received.recv_timeout(LOOK) {
+                Ok(command) => return Some(command),
+                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) if is_away(&self.journal) => {}
+                Err(RecvTimeoutError::Timeout) => return Some(Command::Repair),
+            }
+        }
+    }
+
+    fn repair(&mut self) {
+        (self.events)(FileEvent::Repairing(folders(&self.journal)));
+        let work = || match leftover(&self.journal) {
+            None => (Vec::new(), Vec::new(), true),
+            Some(Leftover {
+                lines,
+                is_whole: true,
+                ..
+            }) => {
+                // The user is told once.
+                forget_leftover(&self.journal);
+                (lines, Vec::new(), true)
+            }
+            Some(Leftover { lines, .. }) => {
+                let repaired = repair_with(&self.journal, &self.tools);
+                (lines, repaired.lines, repaired.is_over)
+            }
+        };
+        let result = catch_unwind(AssertUnwindSafe(work));
+        let (found, left, is_over) = result.unwrap_or_else(|_| {
+            let line = format!("Earlier file work could not be put right: {INTERNAL}.");
+            (vec![line], Vec::new(), false)
+        });
+        self.is_drive_away = !is_over && is_away(&self.journal);
+        (self.events)(FileEvent::Repaired {
+            found,
+            left,
+            is_over,
+        });
+    }
+
+    /// The outcome after a panic outside of all that is prepared for one.
+    fn lost(&self, plan: &FilePlan) -> Outcome {
+        let photos = plan.units.iter().flat_map(photos_in);
+        Outcome {
+            failed: photos
+                .map(|photo| Skipped {
+                    photo,
+                    reason: INTERNAL.to_owned(),
+                })
+                .collect(),
+            needs_repair: leftover(&self.journal).is_some_and(|left| !left.is_whole),
+            ..Outcome::nothing(plan.work)
         }
     }
 

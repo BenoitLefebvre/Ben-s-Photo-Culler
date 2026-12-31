@@ -105,14 +105,7 @@ impl<'a> Runner<'a> {
             photos: HashMap::new(),
             settle,
             events,
-            outcome: Outcome {
-                work,
-                done: Vec::new(),
-                copied: Vec::new(),
-                failed: Vec::new(),
-                is_stopped: false,
-                needs_repair: false,
-            },
+            outcome: Outcome::nothing(work),
             finished: Vec::new(),
             end: None,
         }
@@ -219,7 +212,7 @@ impl<'a> Runner<'a> {
     /// After a panic. Nobody knows how far it got; the journal does.
     pub fn give_up(&mut self, plan: &FilePlan, journal: &Path) {
         self.fail_rest(plan, INTERNAL);
-        self.outcome.needs_repair = repair::leftover(journal).is_some();
+        self.outcome.needs_repair = repair::leftover(journal).is_some_and(|left| !left.is_whole);
     }
 
     fn failed(&mut self, index: usize, unit: &Unit, reason: &str) {

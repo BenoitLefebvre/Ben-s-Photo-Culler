@@ -12,9 +12,10 @@
 //! just being opened, its first scan waits for the end of that lot, whichever
 //! folder the lot began in. The window's thread never waits for either.
 
+use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 
 use chrono::Local;
@@ -89,6 +90,13 @@ impl Gate {
         }
     }
 
+    /// Whether `wait_for_lots_before` would wait.
+    pub fn has_lots_before(&self) -> bool {
+        let is_running =
+            |running: &Running| matches!(running.try_lock(), Err(TryLockError::WouldBlock));
+        self.before.iter().any(is_running)
+    }
+
     pub fn hold(&self) -> MutexGuard<'_, Vec<Vec<Moved>>> {
         self.lots.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -161,6 +169,12 @@ impl Mover {
         let is_other = |(_, other): &(u64, Running)| !Arc::ptr_eq(other, &running);
         lock(&self.shared).running.retain(is_other);
         result
+    }
+}
+
+impl fmt::Debug for Mover {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Mover({})", self.number)
     }
 }
 

@@ -25,6 +25,8 @@ use super::prepare::prepare;
 use super::repair::repair_with;
 use super::run::Runner;
 use super::*;
+use crate::jobs::{Finished, Outbox};
+use crate::moved::Shared;
 
 const TRASH: &str = ".Trash";
 
@@ -176,24 +178,39 @@ fn files(folder: &Path) -> BTreeMap<String, String> {
     found
 }
 
-fn mover() -> (Mover, Arc<Mutex<Moves>>) {
-    let moves = Arc::<Mutex<Moves>>::default();
-    let told = Arc::clone(&moves);
-    let tell = move |new: Moves| told.lock().unwrap().extend(new);
-    (Mover::new(Box::new(tell)), moves)
+/// What the library would hear of moved photos.
+struct News(crossbeam_channel::Receiver<Finished>);
+
+impl News {
+    /// What is new since the last call.
+    fn moves(&self) -> Moves {
+        let news = self.0.try_iter().filter_map(|news| match news {
+            Finished::Moved { moved, .. } => Some(moved),
+            _ => None,
+        });
+        news.flatten().map(|moved| (moved.from, moved.to)).collect()
+    }
+}
+
+fn mover() -> (Mover, News) {
+    let (sender, news) = crossbeam_channel::unbounded();
+    let outbox = Outbox::new(sender, Arc::new(|| {}));
+    let mover = Mover::new(1, Shared::default(), Arc::new(outbox));
+    (mover, News(news))
 }
 
 fn carry_out(plan: &FilePlan, photos: &[Photo], journal: &Path, tools: &Tools) -> (Outcome, Moves) {
     let photos: HashMap<PhotoId, Photo> = photos.iter().map(|p| (p.id, p.clone())).collect();
-    let (mover, moves) = mover();
+    let (mover, news) = mover();
     let stop = AtomicBool::new(false);
     let mut settle = |mover| Some((Vec::new(), mover));
     let mut runner = Runner::new(plan.work, tools, &stop, &mut settle, &|_| {});
     runner.mover = Some(mover);
     runner.photos = photos;
     runner.carry_out(plan, journal);
+    drop(runner.mover);
     let outcome = runner.outcome;
-    (outcome, std::mem::take(&mut moves.lock().unwrap()))
+    (outcome, news.moves())
 }
 
 /// A Trash of its own in the folder that holds `in` and `out`.
@@ -233,7 +250,7 @@ fn failing(moment: Moment, name: &'static str, kind: ErrorKind) -> Tools {
 struct Office {
     worker: FileWorker,
     events: Receiver<FileEvent>,
-    moves: Arc<Mutex<Moves>>,
+    news: Mutex<News>,
 }
 
 impl Office {
@@ -243,7 +260,7 @@ impl Office {
         Self {
             worker: FileWorker::with_tools(desk.journal(), send, tools),
             events,
-            moves: Arc::default(),
+            news: Mutex::new(mover().1),
         }
     }
 
@@ -260,10 +277,14 @@ impl Office {
     }
 
     fn settle(&self, photos: &[Photo]) {
-        let told = Arc::clone(&self.moves);
-        let tell = move |new: Moves| told.lock().unwrap().extend(new);
-        self.worker
-            .settled(photos.to_vec(), Mover::new(Box::new(tell)));
+        let (mover, news) = mover();
+        *self.news.lock().unwrap() = news;
+        self.worker.settled(photos.to_vec(), mover);
+    }
+
+    /// Since the last call or `settle`.
+    fn moves(&self) -> Moves {
+        self.news.lock().unwrap().moves()
     }
 
     fn finish(&self) -> Outcome {
@@ -675,7 +696,7 @@ fn a_panic_is_reported_and_loses_nothing() {
     let expected = ["b.cr3", "c.cr3"].map(|name| (name.to_owned(), INTERNAL));
     assert_eq!(reasons(&outcome), expected);
     assert!(outcome.needs_repair);
-    let moves = office.moves.lock().unwrap();
+    let moves = office.moves();
     assert!(moves[0].1.is_some());
     assert_eq!(moves[1], (desk.photos[1].primary.clone(), None));
     let repaired = repair_with(&desk.journal(), &plain());
@@ -827,7 +848,7 @@ fn each_lot_waits_for_the_photos_and_looks_for_new_sidecars() {
     assert_eq!(outcome.done.len(), 299);
     assert_eq!(reasons(&outcome), [("280.cr3".to_owned(), CHANGED)]);
     assert!(desk.input().join("280.cr3").exists());
-    assert_eq!(office.moves.lock().unwrap().len(), 299);
+    assert_eq!(office.moves().len(), 299);
 }
 
 #[test]
@@ -874,7 +895,7 @@ fn trash_undo_and_redo() {
     assert_eq!(trashed.failed, []);
     assert_eq!(files(&desk.input()).len(), 0);
     {
-        let moves = office.moves.lock().unwrap();
+        let moves = office.moves();
         let place = &moves[0].1.as_ref().unwrap().primary;
         assert_eq!(*place, desk.path().join(TRASH).join("a.cr3"));
     }

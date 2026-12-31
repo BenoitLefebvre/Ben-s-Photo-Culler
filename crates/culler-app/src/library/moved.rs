@@ -89,11 +89,34 @@ impl Library {
                 self.frozen.remove(primary);
             }
         }
+        if self.frozen.is_empty() {
+            self.respelled.clear();
+        }
+    }
+
+    /// A scan has found photos that wait for their mover under other paths: a
+    /// drive can list accents in another form than the app has given them.
+    pub(super) fn note_respelled(&mut self, moved: &[Moved]) {
+        for Moved { from, to } in moved {
+            let Some(to) = to.as_ref().filter(|_| self.frozen.contains_key(from)) else {
+                continue;
+            };
+            let mut known = self.respelled.iter();
+            let first = known.find(|(_, now)| *now == from);
+            let first = first.map_or(from, |(first, _)| first).clone();
+            self.respelled.insert(first, to.primary.clone());
+        }
     }
 
     /// Applies a lot that is done.
     pub(super) fn apply_moved(&mut self, mover: u64, gate: &Arc<Gate>, moved: &[Moved]) {
-        self.relocate(moved);
+        let mut found = moved.to_vec();
+        for Moved { from, .. } in &mut found {
+            if let Some(now) = self.respelled.remove(from) {
+                *from = now;
+            }
+        }
+        self.relocate(&found);
         // The scan did not wait for a lot that was begun in another folder. And a
         // photo that was given up may still be there.
         let is_current = Arc::ptr_eq(gate, &lock(&self.shared).gate);

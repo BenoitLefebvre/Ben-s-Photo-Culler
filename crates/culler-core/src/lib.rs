@@ -32,5 +32,5 @@ pub use scan::{composed_path, decomposed_path, file_name_key, resolve_sidecar, s
 pub use search::{NameIndex, NameMatches, copied_names};
 pub use selection::{Selection, step};
 pub use stack::{CameraKey, Shot, Stack, StackId, Stacks};
-pub use undo::{Edit, Item, Step, UndoStack, Values};
+pub use undo::{Edit, Entry, Item, Step, UndoStack, Values};
 pub use view::{Sort, SortKey, visible};
