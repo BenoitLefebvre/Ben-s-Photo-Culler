@@ -17,6 +17,7 @@ mod loupe_bar;
 mod marks;
 mod message;
 mod name_bar;
+mod new_folder;
 mod open_in;
 mod part;
 mod path_bar;
@@ -177,6 +178,7 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
         return message(ui, "No folder is open", text);
     };
     let folder = crate::tree::name(folder);
+    new_folder::on_empty_space(ui, app, ui.max_rect());
     if app.library.photos().is_empty() && app.tiles.is_empty() {
         if let Some(fault) = app.folder_fault() {
             let text = status::with_hint(&fault);

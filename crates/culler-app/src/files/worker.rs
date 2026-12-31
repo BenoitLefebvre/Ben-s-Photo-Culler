@@ -73,6 +73,7 @@ impl FileWorker {
                 received,
                 waiting: VecDeque::new(),
                 last: None,
+                last_folder: None,
                 is_drive_away: false,
                 held: None,
             }
@@ -183,6 +184,8 @@ struct Thread {
     waiting: VecDeque<Command>,
     /// What was prepared last.
     last: Option<Last>,
+    /// The same for a new folder or its name, which can be asked for in between.
+    last_folder: Option<Last>,
     /// A repair waits for it.
     is_drive_away: bool,
     /// Holds the ratings of photos whose files are in two places. With all photos
@@ -203,7 +206,11 @@ impl Thread {
             match command {
                 Command::Prepare(photos, order, on_clash) => {
                     let prepared = plan(&photos, &order, on_clash);
-                    self.last = Some(Last {
+                    let last = match order {
+                        Order::NewFolder { .. } | Order::NameFolder { .. } => &mut self.last_folder,
+                        _ => &mut self.last,
+                    };
+                    *last = Some(Last {
                         photos,
                         order,
                         on_clash,
@@ -328,7 +335,9 @@ impl Thread {
             events(ask);
             wait(received, waiting, stop)
         };
-        let last = self.last.take().filter(|last| last.plan == *plan);
+        let is_it = |last: &mut Last| last.plan == *plan;
+        let last = self.last_folder.take_if(is_it);
+        let last = last.or_else(|| self.last.take().filter(|last| last.plan == *plan));
         let is_about_folders = matches!(plan.work, Work::NewFolder | Work::RemoveFolder);
         let is_about_photos = !is_about_folders && !plan.units.is_empty();
         let mut photos = HashMap::new();

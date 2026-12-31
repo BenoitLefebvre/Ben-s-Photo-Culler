@@ -50,6 +50,7 @@
 mod apply;
 mod clocks;
 mod files;
+mod folders;
 mod framing;
 mod marks;
 mod memory;
@@ -80,6 +81,7 @@ use apply::State;
 pub use clocks::{CameraPhotos, Forecast};
 use files::FileWork;
 pub use files::{FileProgress, STILL_MOVING, UndoHint};
+pub use folders::FolderChange;
 pub use framing::Focus;
 use memory::Memory;
 pub(crate) use moved::Places;

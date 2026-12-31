@@ -12,6 +12,7 @@ mod filter;
 mod folders;
 mod inspect;
 mod loupe;
+pub(crate) mod new_folder;
 pub mod open_in;
 mod progress;
 mod rename;
@@ -54,6 +55,7 @@ use inspect::Inspection;
 pub(crate) use inspect::why_no_focus;
 use loupe::LoupeState;
 pub(crate) use loupe::{Around, Message, Said};
+use new_folder::NewFolders;
 use open_in::{OpenIn, OtherApps};
 pub(crate) use rename::{About, Names, Refusal, RenameWindow, Stage};
 pub(crate) use search::NameSearch;
@@ -198,6 +200,7 @@ pub struct CullerApp {
     pub(crate) open_in: OpenIn,
     pub(crate) file_work: FileWorkState,
     pub(crate) files: FileWindow,
+    pub(crate) new_folder: NewFolders,
     pub(crate) inspection: Inspection,
     pub(crate) message: Message,
     pub(crate) icons: Icons,
@@ -311,6 +314,7 @@ impl CullerApp {
             open_in,
             file_work: FileWorkState::default(),
             files,
+            new_folder: NewFolders::default(),
             inspection: Inspection::new(exposures),
             message: Message::default(),
             icons,
@@ -363,6 +367,7 @@ impl CullerApp {
         self.leave_search(&folder);
         self.library
             .open(folder.clone(), self.settings.include_subfolders);
+        self.repeat_refusal();
         self.tiles = Arc::clone(self.library.folders());
         self.settings.last_folder = Some(folder);
         self.selection = Selection::default();
@@ -860,13 +865,14 @@ impl CullerApp {
         self.take_tree_news();
         self.is_stale |= self.library.poll();
         self.update_file_work();
+        self.update_new_folder(ctx);
         // Its drive may have been away for so short a time that nobody noticed.
         let has_fault = self.library.folder_fault().is_some();
         // And the panel is to say the same as the middle of the window.
         if std::mem::replace(&mut self.had_fault, has_fault) != has_fault {
             self.tree.refresh();
         }
-        if self.has_other_tiles() && !self.is_settling {
+        if self.has_other_tiles() && !self.is_settling && !self.has_waiting_folders() {
             self.update_tiles();
         }
         if !self.is_stale {
@@ -887,11 +893,16 @@ impl CullerApp {
     }
 
     fn update_quit(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            self.take_folder_name(true);
+        }
         let files = self.library.file_progress();
         let left = quit::Left {
             is_moving_files: files.is_some(),
             is_stopping: files.is_some_and(|files| files.is_stopping),
-            pending: self.library.pending_saves() + self.open_in.on_their_way(),
+            pending: self.library.pending_saves()
+                + self.open_in.on_their_way()
+                + usize::from(self.is_naming_folder()),
             errors: self.library.errors().len(),
         };
         let now = Instant::now();
@@ -953,8 +964,10 @@ impl eframe::App for CullerApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         platform::tag_display_p3(frame);
         self.drop_keys_before_question(ui.ctx());
+        self.guard_folder_name(ui.ctx());
         self.update_shortcuts(ui.ctx());
         self.notice_click(ui.ctx());
+        self.notice_click_beside_name(ui.ctx());
         self.settle(ui.ctx());
         self.update_stacks();
         // A photo that has just taken the place of a deleted one was not
@@ -1016,6 +1029,7 @@ impl eframe::App for CullerApp {
         self.textures.end_frame();
         // One that got the focus meanwhile may not be among the photos drawn.
         self.seen_focus = self.focused_cell().filter(|_| self.is_focus_compared());
+        self.end_folder_name(ui.ctx());
         self.was_typing = ui.ctx().text_edit_focused();
         if let Some(text) = self.copied.take() {
             ui.ctx().copy_text(text);
