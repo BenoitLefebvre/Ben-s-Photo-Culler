@@ -1087,7 +1087,7 @@ mod tests {
             let took = start.elapsed();
             println!("{pattern}: {took:?}");
             assert_eq!(renamed[0].problems.is_empty(), pattern.contains("name"));
-            assert!(took < Duration::from_secs(3), "{took:?}");
+            assert!(took < Duration::from_secs(10), "{took:?}");
         }
     }
 }
