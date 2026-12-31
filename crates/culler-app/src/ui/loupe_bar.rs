@@ -11,7 +11,7 @@ use crate::app::CullerApp;
 use crate::command::Command;
 use crate::library::Look;
 use crate::theme;
-use crate::zoom::DefaultZoom;
+use crate::zoom::{DefaultZoom, View};
 
 /// How near the pointer has to come to the upper edge in full screen. Little, as
 /// the bar covers a part of the photo.
@@ -22,6 +22,15 @@ const STAY: f32 = 70.0;
 
 pub fn percent(factor: f32) -> String {
     format!("{:.0}%", factor * 100.0)
+}
+
+/// How large the photo is shown.
+pub fn zoom_text(view: &View) -> String {
+    let percent = percent(view.factor());
+    match view.is_fit() {
+        true => format!("Fit, {percent}"),
+        false => percent,
+    }
 }
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
@@ -92,13 +101,7 @@ fn group(ui: &mut Ui, width: f32, contents: impl FnOnce(&mut Ui)) {
 }
 
 fn zoom(ui: &mut Ui, app: &mut CullerApp) {
-    let text = app.loupe_view().map_or(String::new(), |view| {
-        let percent = percent(view.factor());
-        match view.is_fit() {
-            true => format!("Fit, {percent}"),
-            false => percent,
-        }
-    });
+    let text = app.loupe_view().map_or(String::new(), zoom_text);
     // Always as wide, so that nothing beside it moves while zooming.
     let (rect, response) = ui.allocate_exact_size(vec2(62.0, 22.0), Sense::hover());
     response.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("Zoom: {text}")));

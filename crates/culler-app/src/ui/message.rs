@@ -6,7 +6,7 @@ use eframe::egui::{
     Sense, Stroke, Ui, WidgetInfo, pos2, vec2,
 };
 
-use super::{marks, status};
+use super::{loupe_bar, marks, status};
 use crate::app::{CullerApp, Message, Said};
 use crate::theme;
 
@@ -14,6 +14,10 @@ use crate::theme;
 const MARKS_TIME: f64 = 1.2;
 /// How long a sentence is shown.
 const TEXT_TIME: f64 = 6.0;
+/// The size of the text that says how large the photo is shown.
+const LARGE: f32 = 28.0;
+/// How wide that is at most.
+const ZOOM_WIDTH: f32 = 170.0;
 /// How wide a message may get.
 const WIDTH: f32 = 560.0;
 
@@ -27,6 +31,11 @@ fn frame() -> Frame {
 
 /// Shows what is to be said for a moment, at the lower end of `rect`.
 pub fn show(ui: &Ui, app: &mut CullerApp, rect: Rect) {
+    said(ui, app, rect);
+    zoom(ui, app, rect);
+}
+
+fn said(ui: &Ui, app: &mut CullerApp, rect: Rect) {
     let Some(said) = app.message.said.clone() else {
         return;
     };
@@ -85,9 +94,41 @@ pub fn show(ui: &Ui, app: &mut CullerApp, rect: Rect) {
             }
         });
     });
+    let place = shown.response.rect;
     if is_text && shown.response.clicked() {
         app.message = Message::default();
+    } else {
+        let taken = taken_by(rect, place, ZOOM_WIDTH);
+        app.loupe.zoom_raised = app.loupe.zoom_raised.max(taken);
     }
+}
+
+/// How large the photo is shown, for a moment after that has changed. Above all
+/// other messages, which are of more use later.
+fn zoom(ui: &Ui, app: &mut CullerApp, rect: Rect) {
+    let (Some(since), Some(view)) = (app.loupe.zoomed, app.loupe_view()) else {
+        return;
+    };
+    let text = loupe_bar::zoom_text(view);
+    let left = MARKS_TIME - (ui.input(|input| input.time) - since);
+    if left <= 0.0 {
+        app.loupe.zoomed = None;
+        return;
+    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_secs_f64(left));
+    Area::new(Id::unique("zoom"))
+        .order(Order::Middle)
+        .interactable(false)
+        .pivot(Align2::CENTER_BOTTOM)
+        .fixed_pos(rect.center_bottom() - vec2(0.0, app.loupe.zoom_raised + 22.0))
+        .constrain_to(rect)
+        .fade_in(false)
+        .show(ui.ctx(), |ui| {
+            frame().show(ui, |ui| {
+                ui.add(Label::new(RichText::new(text).size(LARGE)).extend());
+            });
+        });
 }
 
 /// Five stars, or that the photo is rejected.
@@ -165,14 +206,23 @@ pub fn errors(ui: &Ui, app: &mut CullerApp, rect: Rect) {
     make_room(app, rect, shown.response.rect);
 }
 
-/// Lets the message for a moment go above another one at `place`, if there is no
-/// room beside it.
+/// Lets what is shown for a moment go above another message at `place`, if there
+/// is no room beside it.
 fn make_room(app: &mut CullerApp, rect: Rect, place: Rect) {
-    let half = (WIDTH / 2.0).min(rect.width() / 2.0) + 12.0;
+    let raised = &mut app.message.raised;
+    *raised = raised.max(taken_by(rect, place, WIDTH));
+    let raised = &mut app.loupe.zoom_raised;
+    *raised = raised.max(taken_by(rect, place, ZOOM_WIDTH));
+}
+
+/// The height that something at `place` takes at the lower end of `rect`, from
+/// something in the middle that is `width` wide.
+fn taken_by(rect: Rect, place: Rect, width: f32) -> f32 {
+    let half = (width / 2.0).min(rect.width() / 2.0) + 12.0;
     let middle = rect.center().x - half..=rect.center().x + half;
-    if place.right() > *middle.start() && place.left() < *middle.end() {
-        let height = rect.bottom() - place.top();
-        app.message.raised = app.message.raised.max(height);
+    match place.right() > *middle.start() && place.left() < *middle.end() {
+        true => rect.bottom() - place.top(),
+        false => 0.0,
     }
 }
 

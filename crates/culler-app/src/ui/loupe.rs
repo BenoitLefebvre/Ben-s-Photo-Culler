@@ -3,8 +3,8 @@
 use culler_core::PhotoId;
 use culler_image::PixelBuf;
 use eframe::egui::{
-    Color32, CursorIcon, Frame, Margin, Mesh, Panel, PointerButton, Pos2, Rect, Response, Role,
-    Sense, Ui, WidgetInfo, pos2, vec2,
+    Color32, CursorIcon, Event, Frame, Margin, Mesh, Panel, PointerButton, Pos2, Rect, Response,
+    Role, Sense, Ui, WidgetInfo, pos2, vec2,
 };
 
 use super::{loupe_bar, message};
@@ -13,8 +13,6 @@ use crate::library::{ImageState, Size};
 use crate::theme;
 use crate::zoom::{View, Zoom, full_size};
 
-/// Scrolling this many points up doubles the zoom, about.
-const SCROLL: f32 = 150.0;
 /// How long a photo is shown before all of its pixels are decoded. While stepping
 /// through photos, that would be work for nothing.
 const REST: f64 = 0.3;
@@ -98,7 +96,12 @@ fn photo(ui: &mut Ui, app: &mut CullerApp) {
     let mut view = View::new(size, rect, scale, app.loupe.zoom);
     if is_known && let Some(zoom) = interact(ui, app, &response, &view) {
         app.loupe.zoom = zoom;
+        let before = (view.is_fit(), view.factor());
         view = View::new(size, rect, scale, zoom);
+        let has_changed = (view.is_fit(), view.factor()) != before;
+        if has_changed && app.loupe.zoomed.replace(now).is_none() {
+            app.loupe.zoom_raised = 0.0;
+        }
     }
     app.loupe.view = Some(view);
     paint(ui, app, id, &images, &view, rect, &near);
@@ -148,7 +151,7 @@ fn interact(ui: &Ui, app: &mut CullerApp, response: &Response, view: &View) -> O
     }
     None.or_else(|| toggle(ui, app, response, view))
         .or_else(|| drag(ui, response, view))
-        .or_else(|| scroll(ui, app.loupe.is_coasting, response, view))
+        .or_else(|| scroll(ui, app.loupe.steps, response, view))
 }
 
 fn toggle(ui: &Ui, app: &mut CullerApp, response: &Response, view: &View) -> Option<Zoom> {
@@ -196,22 +199,25 @@ fn drag(ui: &Ui, response: &Response, view: &View) -> Option<Zoom> {
     (by != vec2(0.0, 0.0)).then(|| view.panned(by))
 }
 
-fn scroll(ui: &Ui, is_coasting: bool, response: &Response, view: &View) -> Option<Zoom> {
+/// The wheel zooms in steps, a pinch smoothly with the fingers.
+fn scroll(ui: &Ui, steps: i32, response: &Response, view: &View) -> Option<Zoom> {
     if !response.contains_pointer() {
         return None;
     }
-    let by = ui.input(|input| {
-        // Trackpads go on for a while, which was meant for what was there before.
-        let turned = if is_coasting {
-            0.0
-        } else {
-            input.smooth_scroll_delta.y
-        };
-        let turned = 2_f32.powf(turned / SCROLL);
-        turned * input.zoom_delta()
-    });
     let at = ui.ctx().pointer_hover_pos()?;
-    (by != 1.0).then(|| view.zoomed(view.factor() * by, at))
+    // Not `zoom_delta`: with Cmd held, that has the wheel in it too.
+    let pinched = ui.input(|input| {
+        let factors = input.events.iter().filter_map(|event| match event {
+            Event::Zoom(factor) => Some(*factor),
+            _ => None,
+        });
+        let touched = input.multi_touch().map(|touch| touch.zoom_delta);
+        touched.unwrap_or_else(|| factors.product())
+    });
+    if pinched != 1.0 {
+        return Some(view.zoomed(view.factor() * pinched, at));
+    }
+    (steps != 0).then(|| view.stepped(steps, at))
 }
 
 fn paint(

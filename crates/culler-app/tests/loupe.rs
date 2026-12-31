@@ -100,15 +100,22 @@ fn click_at(window: &mut Window, pos: Pos2) {
     window.harness.run_steps(3);
 }
 
-fn scroll(window: &mut Window, points: f32) {
-    window.harness.event(Event::MouseWheel {
-        unit: MouseWheelUnit::Point,
-        delta: vec2(0.0, points),
-        phase: TouchPhase::Move,
-        source: MouseWheelSource::Unknown,
+fn wheel(unit: MouseWheelUnit, amount: f32, phase: TouchPhase, from: MouseWheelSource) -> Event {
+    Event::MouseWheel {
+        unit,
+        delta: vec2(0.0, amount),
+        phase,
+        source: from,
         modifiers: Modifiers::NONE,
-    });
-    window.harness.run_steps(20);
+    }
+}
+
+/// Turns the wheel of a mouse by one notch, up or down.
+fn notch(window: &mut Window, lines: f32) {
+    let from = MouseWheelSource::Wheel;
+    let event = wheel(MouseWheelUnit::Line, lines, TouchPhase::Move, from);
+    window.harness.event(event);
+    window.harness.run_steps(2);
 }
 
 /// What the window was told about full screen in the frames of `act`.
@@ -429,26 +436,108 @@ fn scrolling_zooms_around_the_pointer_within_its_limits() {
     let point = whole.to_shown(at);
     window.harness.hover_at(at);
     window.harness.run_steps(2);
-    scroll(&mut window, 60.0);
-    let first = view(&mut window);
-    assert!(first.factor() > whole.factor() * 1.1);
-    assert!(first.factor() < 1.0);
-    assert_near(first.to_screen(point), at);
-    for _ in 0..15 {
-        scroll(&mut window, 100.0);
+    // The system makes the notches of one turn unequal.
+    for (lines, factor) in [(1.0, 0.5), (0.1, 1.0), (6.0, 1.5), (1.0, 2.0), (1.0, 3.0)] {
+        notch(&mut window, lines);
+        let now = view(&mut window);
+        assert_eq!(now.factor(), factor);
+        assert_near(now.to_screen(point), at);
+    }
+    for _ in 0..6 {
+        notch(&mut window, 1.0);
     }
     let last = view(&mut window);
     assert_eq!(last.factor(), 8.0);
     assert!((last.to_screen(point) - at).length() < 1.0);
-    for _ in 0..20 {
-        scroll(&mut window, -100.0);
+    for _ in 0..11 {
+        notch(&mut window, -1.0);
     }
     assert_eq!(view(&mut window), whole);
-    // Pinching does the same.
+    // Pinching is smooth.
     window.harness.event(Event::Zoom(2.0));
     window.harness.run_steps(2);
     let pinched = view(&mut window).factor() / whole.factor();
     assert!((pinched - 2.0).abs() < 0.01, "{pinched}");
+}
+
+#[test]
+fn a_new_zoom_shows_its_percentage_for_a_moment() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    // In full screen, 50% is hardly more than the whole photo.
+    for (is_full, first, second) in [(false, "50%", "100%"), (true, "100%", "150%")] {
+        if is_full {
+            window.press(Key::F);
+            window.harness.run_steps(8);
+        }
+        let shown = |window: &Window, text: &str| {
+            let all = window.harness.query_all_by_label(text);
+            all.map(|node| node.rect()).next()
+        };
+        let at = view(&mut window).rect().center();
+        window.harness.hover_at(at);
+        window.harness.run_steps(2);
+        let fit = format!("Fit, {:.0}%", view(&mut window).factor() * 100.0);
+        assert_eq!(shown(&window, &fit), None);
+        notch(&mut window, 1.0);
+        notch(&mut window, 1.0);
+        let place = shown(&window, second).expect("the percentage");
+        assert!(place.height() > 20.0, "{place:?} is not large");
+        assert!(at.y < place.top(), "{place:?} is not near the bottom");
+        assert_eq!(shown(&window, first), None);
+        window.harness.run_steps(8);
+        assert_eq!(shown(&window, second), None, "{is_full}");
+
+        window.harness.event(Event::Zoom(1.3));
+        window.harness.run_steps(2);
+        let pinched = format!("{:.0}%", view(&mut window).factor() * 100.0);
+        assert!(!pinched.ends_with("00%"), "{pinched} is smooth");
+        assert!(shown(&window, &pinched).is_some());
+        tap(&mut window, Key::Z);
+        window.harness.run_steps(1);
+        assert!(shown(&window, &fit).is_some());
+        window.harness.run_steps(8);
+        assert_eq!(shown(&window, &fit), None);
+
+        // Neither moving the photo nor going on to the next one changes it.
+        notch(&mut window, 1.0);
+        tap(&mut window, Key::ArrowRight);
+        window.harness.run_steps(1);
+        assert_eq!(shown(&window, first), None);
+        assert_eq!(shown(&window, &fit), None);
+        window.press(Key::ArrowLeft);
+        window.harness.run_steps(8);
+    }
+}
+
+#[test]
+fn the_percentage_does_not_cover_what_was_not_saved() {
+    let fixture = five();
+    let mut window = opened(&fixture, 5);
+    window.press(Key::F);
+    window.harness.set_size(vec2(600.0, 500.0));
+    let folder = fixture.folder.path();
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+    window.press(Key::Num3);
+    window.until("the error", |app| !app.library.errors().is_empty());
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    let at = view(&mut window).rect().center();
+    window.harness.hover_at(at);
+    window.harness.run_steps(8);
+    let from = MouseWheelSource::Wheel;
+    let event = wheel(MouseWheelUnit::Line, 1.0, TouchPhase::Move, from);
+    window.harness.event(event);
+    // From the first frame that has it: egui measures it in the one before.
+    window.harness.step();
+    for _ in 0..3 {
+        window.harness.step();
+        let error = window
+            .harness
+            .get_by_label_contains("not saved. Esc")
+            .rect();
+        let zoom = window.harness.get_by_label("150%").rect();
+        assert!(!error.expand(6.0).intersects(zoom), "{error:?} {zoom:?}");
+    }
 }
 
 #[test]
@@ -963,15 +1052,10 @@ fn time(window: &Window) -> f64 {
     window.harness.ctx.input(|input| input.time)
 }
 
-/// Turns the wheel a little and draws a frame, 20 ms after the one before.
-fn coast(window: &mut Window) {
-    window.harness.event(Event::MouseWheel {
-        unit: MouseWheelUnit::Point,
-        delta: vec2(0.0, 12.0),
-        phase: TouchPhase::Move,
-        source: MouseWheelSource::Unknown,
-        modifiers: Modifiers::NONE,
-    });
+/// A trackpad tells something, and a frame is drawn 20 ms after the one before.
+fn glide(window: &mut Window, phase: TouchPhase, points: f32, from: MouseWheelSource) {
+    let event = wheel(MouseWheelUnit::Point, points, phase, from);
+    window.harness.event(event);
     let now = time(window) + 0.02;
     frame_at(window, now);
 }
@@ -1069,22 +1153,47 @@ fn scrolling_that_goes_on_from_before_does_not_zoom() {
     let at = view(&mut window).rect().center();
     window.harness.hover_at(at);
     window.harness.run_steps(8);
-    let middle = view(&mut window).factor();
-    coast(&mut window);
-    coast(&mut window);
-    assert!(view(&mut window).factor() > middle, "it is about zooming");
+    let fingers = MouseWheelSource::Trackpad;
+    glide(&mut window, TouchPhase::Start, 0.0, fingers);
+    glide(&mut window, TouchPhase::Move, 60.0, fingers);
+    assert_eq!(view(&mut window).factor(), 0.5, "it is about zooming");
     let now = time(&window) + 0.02;
     window.harness.input_mut().time = Some(now);
     tap(&mut window, Key::ArrowRight);
-    for _ in 0..40 {
-        coast(&mut window);
+    // The fingers still move, then the system goes on for them.
+    for _ in 0..30 {
+        glide(&mut window, TouchPhase::Move, 30.0, fingers);
+    }
+    glide(&mut window, TouchPhase::End, 0.0, fingers);
+    for _ in 0..30 {
+        glide(
+            &mut window,
+            TouchPhase::Move,
+            30.0,
+            MouseWheelSource::Momentum,
+        );
     }
     assert!(view(&mut window).is_fit());
-    // After a pause it is meant for this photo.
+    // Fingers put down again mean this photo.
+    glide(&mut window, TouchPhase::Start, 0.0, fingers);
+    glide(&mut window, TouchPhase::Move, 60.0, fingers);
+    assert_eq!(view(&mut window).factor(), 0.5);
+
+    // A wheel that is still turned needs a pause.
+    let now = time(&window) + 0.02;
+    window.harness.input_mut().time = Some(now);
+    tap(&mut window, Key::ArrowLeft);
+    let mouse = MouseWheelSource::Wheel;
+    for _ in 0..20 {
+        let event = wheel(MouseWheelUnit::Line, 1.0, TouchPhase::Move, mouse);
+        window.harness.event(event);
+        let now = time(&window) + 0.02;
+        frame_at(&mut window, now);
+    }
+    assert!(view(&mut window).is_fit());
     window.harness.run_steps(3);
-    coast(&mut window);
-    coast(&mut window);
-    assert!(!view(&mut window).is_fit());
+    notch(&mut window, 1.0);
+    assert_eq!(view(&mut window).factor(), 0.5);
 }
 
 #[test]
@@ -1163,6 +1272,8 @@ fn a_message_does_not_cover_that_the_photo_is_loading() {
     };
     let loading = loading.rect();
     let undone = window.harness.get_by_label_contains("Undone").rect();
+    let zoom = window.harness.get_by_label("100%").rect();
+    assert!(zoom.bottom() < undone.top(), "{zoom:?} {undone:?}");
     assert!(
         !loading.expand(4.0).intersects(undone.expand(6.0)),
         "{loading:?} {undone:?}"
@@ -1300,8 +1411,18 @@ fn frames_of_real_photos() {
         all_pixels(&mut window);
         save(&mut window, "07-zoomed");
         window.press(Key::Z);
+        window.harness.run_steps(8);
+        notch(&mut window, 1.0);
+        save(&mut window, "07-zoom-by-wheel");
+        window.press(Key::Z);
         window.press(Key::F);
         window.harness.hover_at(pos2(size.x / 2.0, size.y / 2.0));
+        window.harness.run_steps(8);
+        notch(&mut window, 1.0);
+        notch(&mut window, 1.0);
+        save(&mut window, "08-full-screen-zoom");
+        window.press(Key::Z);
+        window.harness.run_steps(8);
         tap(&mut window, Key::Num3);
         save(&mut window, "08-full-screen");
         window.harness.hover_at(pos2(size.x / 2.0, 20.0));
