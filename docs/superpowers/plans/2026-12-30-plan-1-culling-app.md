@@ -306,6 +306,15 @@ Requirements: "Filter bar" in the spec. Matching, counting, the pin and the keyw
 - [ ] **Step 2:** Implement. Only rows in view are laid out, so hundreds of options stay fast. Remove the menu and what only it used.
 - [ ] **Step 3:** Render frames at 1x and 2x, 900x600, 1440x900 and wider, with no filter, several checks, 400 keywords and while reading, and look at them. Tests pass. Commit.
 
+### Task 10h: Aperture, shutter speed and focal length in the filter bar
+
+**Files:** modify `crates/culler-core/src/filter.rs`, `crates/culler-app/src/{app/filter,library/shown}.rs`, `crates/culler-app/src/ui/filter_bar/{columns,names}.rs` as needed; tests beside them and in `crates/culler-app/tests/filter_bar.rs`.
+
+Requirements: the three rows in the spec's table under "Filter bar", and the point below it.
+
+- [ ] **Step 1:** Write failing tests: order and names of the options (F0.95, F2.8, F11; 1/8000, 1/200, 0.8 s, 2.5 s, 30 s, bulb; 23.5 mm counts as 24 mm); nearly equal values are one option; each range's limits, only ranges that occur, and a range together with a single length; zero, missing and not a number are unknown; combined with camera and ISO; the choice of columns is saved and loaded, and older settings load.
+- [ ] **Step 2:** Implement. Tests pass. Look at frames with the three columns at 1440 and 900 points. Commit.
+
 ### Task 11: Details and loupe
 
 **Files:** `crates/culler-app/src/ui/{details,loupe}.rs`, `src/{app,command,settings}.rs`, a zoom module without egui drawing in it; extend `tests/ui.rs`.

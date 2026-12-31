@@ -92,6 +92,7 @@ A virtualized grid with adjustable size. Each cell shows the image, name, stars,
 - **At the bottom right:** how many of the photos are shown, the pin, and Clear.
 - The bottom edge can be dragged to change the height, which is remembered. Each column scrolls by itself; when they do not fit side by side, the row of columns scrolls sideways.
 - Hiding the bar keeps the filter on. The Filter button always shows whether a filter is on and with how many checks.
+- Aperture, shutter speed and focal length were requested by the user after trying the bar. Calls: values that the camera display writes the same way are one option, so 1/199.8 and 1/200 are not listed twice; the focal length is the real one, without crop factor, as in the display; the ranges are there because a zoom lens leaves dozens of lengths, and like "All RAW photos" a range and single lengths can be checked together.
 - Builder's calls: the bar starts hidden, and the app remembers whether it is shown. Removing or changing a column clears its checks, so no check is ever out of sight in an open bar. In a small window the bar takes at most half of the height that is left for the photos. The bar is not shown in the loupe or in full screen.
 
 | Section | Options |
@@ -110,6 +111,9 @@ A virtualized grid with adjustable size. Each cell shows the image, name, stars,
 | Camera | each camera model, unknown |
 | Lens | each lens, unknown |
 | ISO | each value, lowest first, unknown |
+| Aperture | each f-number, such as F2.8, from wide open to closed, unknown |
+| Shutter speed | each speed as cameras write it, such as 1/200 or 2.5 s, from fast to slow, bulb without a time, unknown |
+| Focal length | ranges first (under 24, 24 to 49, 50 to 99, 100 to 199, 200 to 399, 400 mm and longer), then each length in whole millimeters, unknown |
 
 - Only values that occur in the open folder are listed.
 - Any combination can be checked, for example 3 and 5 stars without 4. Checks within a section add up; sections narrow each other. Nothing checked in a section means no limit.
