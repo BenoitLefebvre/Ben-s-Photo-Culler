@@ -340,7 +340,7 @@ fn the_focus_far_down_is_brought_into_view_on_the_way_up() {
     window.until("the folder", |app| app.focused_folder().is_some());
     window.harness.run();
     let cell = window.cell("Shoot 150, folder").rect();
-    assert!(cell.top() > 60.0 && cell.bottom() < 780.0, "{cell:?}");
+    assert!(cell.top() > 108.0 && cell.bottom() < 780.0, "{cell:?}");
     // Another folder begins at its top, not where this one was.
     for number in 0..200 {
         fs::create_dir(fixture.path(&format!("Shoot 7/{number}"))).unwrap();

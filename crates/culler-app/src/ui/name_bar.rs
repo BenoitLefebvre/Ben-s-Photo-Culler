@@ -25,16 +25,17 @@ pub fn show(ui: &mut Ui) {
     panel.show(ui, |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            let icon = Image::new(&icon(ui.ctx())).fit_to_exact_size(vec2(ICON_SIDE, ICON_SIDE));
+            let icon = Image::new(&icon(ui.ctx()))
+                .fit_to_exact_size(vec2(ICON_SIDE, ICON_SIDE))
+                .alt_text(TITLE);
             ui.add(icon);
             name(ui);
         });
     });
 }
 
-/// Painted only, with nothing for a screen reader to find: the title of the
-/// window says the same. egui has no bold font, so the name is painted three
-/// times, each a little further right.
+/// egui has no bold font, so the name is painted three times, each a little
+/// further right. A screen reader finds it as the text of the icon.
 fn name(ui: &mut Ui) {
     let font = FontId::proportional(NAME_SIZE);
     let text = ui

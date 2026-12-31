@@ -103,6 +103,14 @@ fn the_name_is_above_the_toolbar_in_the_grid_and_in_the_loupe() {
 }
 
 #[test]
+fn a_screen_reader_finds_the_name_in_the_bar() {
+    let fixture = photos();
+    let window = opened(&fixture, (900.0, 600.0), 1.0);
+    let found = window.harness.get_by_label(TITLE).rect();
+    assert!(found.bottom() <= 44.0, "{found:?}");
+}
+
+#[test]
 fn full_screen_has_no_name_bar() {
     let fixture = photos();
     let mut window = opened(&fixture, (1200.0, 800.0), 1.0);
@@ -110,6 +118,7 @@ fn full_screen_has_no_name_bar() {
     window.press(Key::F);
     assert!(window.app().is_full_screen());
     assert!(name(&window).is_none());
+    assert!(window.harness.query_by_label(TITLE).is_none());
     let bar = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 44.0));
     assert!(!black_bars(&window, 1200.0).contains(&bar));
 }
