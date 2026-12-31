@@ -7,15 +7,17 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::Local;
 use crossbeam_channel::{RecvTimeoutError, Sender, unbounded};
-use culler_core::{Photo, PhotoId, file_name_key, scan};
+use culler_core::{Photo, PhotoId, composed_path, file_name_key, scan};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::day::day_of;
+use crate::moved::{Gate, Moved};
 use crate::tree::folders_in;
 
 /// How long a folder must be quiet before it is scanned again.
@@ -28,6 +30,9 @@ const CHECK: Duration = Duration::from_secs(2);
 /// What is different from the last time. The photos have no ids yet.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Changes {
+    /// Photos whose path is listed in another form than the app gave it. They
+    /// come first: the rest names the paths as listed.
+    pub moved: Vec<Moved>,
     pub added: Vec<Photo>,
     pub changed: Vec<Photo>,
     pub removed: Vec<PathBuf>,
@@ -56,12 +61,25 @@ impl Watch {
     /// Scans `folder` and calls `report` with everything in it, then with each
     /// change. An error says that the folder cannot be read, which is reported
     /// once, until it can be read again.
-    pub fn start(folder: PathBuf, recursive: bool, report: Report) -> Self {
-        Self::with_events(folder, recursive, true, report)
+    ///
+    /// What the app itself moves in the folder is found in `gate`.
+    pub fn start(folder: PathBuf, recursive: bool, gate: Arc<Gate>, report: Report) -> Self {
+        Self::with_gate(folder, recursive, true, gate, report)
+    }
+
+    #[cfg(test)]
+    fn with_events(folder: PathBuf, recursive: bool, events: bool, report: Report) -> Self {
+        Self::with_gate(folder, recursive, events, Arc::default(), report)
     }
 
     /// Without `events`, changes are found only when asked to `rescan`.
-    fn with_events(folder: PathBuf, recursive: bool, events: bool, report: Report) -> Self {
+    fn with_gate(
+        folder: PathBuf,
+        recursive: bool,
+        events: bool,
+        gate: Arc<Gate>,
+        report: Report,
+    ) -> Self {
         let (messages, received) = unbounded();
         let mut watcher = FolderWatcher {
             real_folder: folder.clone(),
@@ -69,6 +87,7 @@ impl Watch {
             recursive,
             events: events.then(|| messages.clone()),
             watcher: None,
+            gate,
             report,
             is_listed: false,
             known: HashMap::new(),
@@ -198,6 +217,7 @@ struct FolderWatcher {
     events: Option<Sender<Message>>,
     /// Empty if the system cannot watch this folder.
     watcher: Option<RecommendedWatcher>,
+    gate: Arc<Gate>,
     report: Report,
     /// The first listing is reported even if it is empty.
     is_listed: bool,
@@ -211,6 +231,13 @@ struct FolderWatcher {
 
 impl FolderWatcher {
     fn scan(&mut self) {
+        // Until the end, also of the report: see `moved`.
+        let gate = Arc::clone(&self.gate);
+        gate.wait_for_lots_before();
+        let mut lots = gate.hold();
+        for lot in lots.drain(..) {
+            self.follow(lot);
+        }
         // Before the scan, so that nothing is missed in between.
         self.watch_if_needed();
         let mut listed = self.list();
@@ -239,6 +266,27 @@ impl FolderWatcher {
                     self.problem = Some(problem.clone());
                     (self.report)(Err(problem));
                 }
+            }
+        }
+    }
+
+    /// Applies what the app has moved to the last listing.
+    fn follow(&mut self, lot: Vec<Moved>) {
+        // First all out, then all in, since photos may have swapped their names.
+        let was_known = |Moved { from, to }| self.known.remove(&from).and(to);
+        let still_known: Vec<Photo> = lot.into_iter().filter_map(was_known).collect();
+        for photo in still_known {
+            // Elsewhere it is not listed, and need not be reported as removed.
+            let is_here = match self.recursive {
+                true => photo.primary.starts_with(&self.folder),
+                false => photo.primary.parent() == Some(&self.folder),
+            };
+            if is_here {
+                let photo = Photo {
+                    id: PhotoId(0),
+                    ..photo
+                };
+                self.known.insert(photo.primary.clone(), photo);
             }
         }
     }
@@ -290,12 +338,22 @@ impl FolderWatcher {
         };
         news.anything |= changes.returned;
         let mut old = std::mem::take(&mut self.known);
+        let other_forms = other_forms(&old, &photos);
         for photo in photos {
             let photo = Photo {
                 id: PhotoId(0),
                 ..photo
             };
-            let before = old.remove(&photo.primary);
+            let mut before = old.remove(&photo.primary);
+            if before.is_none()
+                && let Some(other) = other_forms.get(&photo.primary)
+            {
+                before = old.remove(other);
+                changes.moved.push(Moved {
+                    from: other.clone(),
+                    to: Some(photo.clone()),
+                });
+            }
             // A sidecar that is gone counts too.
             if before.as_ref().is_some_and(|before| news.concerns(before))
                 || (before.is_some() && news.concerns(&photo))
@@ -322,6 +380,29 @@ impl FolderWatcher {
             format!("The folder “{name}” is not available.")
         }
     }
+}
+
+/// For listed photos that are new, the path under which they are known. Some
+/// drives list accents in another form than the one in which a name was given.
+fn other_forms(known: &HashMap<PathBuf, Photo>, listed: &[Photo]) -> HashMap<PathBuf, PathBuf> {
+    let new = listed.iter().filter(|p| !known.contains_key(&p.primary));
+    let new: Vec<_> = new.collect();
+    if new.is_empty() {
+        return HashMap::new();
+    }
+    let paths: HashSet<_> = listed.iter().map(|photo| &photo.primary).collect();
+    let gone = known.values().filter(|p| !paths.contains(&p.primary));
+    let gone: HashMap<_, _> = gone.map(|p| (composed_path(&p.primary), p)).collect();
+    let mut forms = HashMap::new();
+    for photo in new {
+        // Another file with that name is a new photo.
+        if let Some(old) = gone.get(&composed_path(&photo.primary))
+            && (old.size, old.modified) == (photo.size, photo.modified)
+        {
+            forms.insert(photo.primary.clone(), old.primary.clone());
+        }
+    }
+    forms
 }
 
 #[cfg(test)]
@@ -529,5 +610,152 @@ mod tests {
         // The new watcher works.
         fixture.write("b.jpg", "1");
         while !photo_names(&fixture.changes().added).contains(&"b.jpg") {}
+    }
+
+    /// Like `watched`, without events, and with the gate for those who move
+    /// photos.
+    fn gated(files: &[&str]) -> (Fixture, Arc<Gate>) {
+        let folder = tempfile::tempdir().unwrap();
+        for name in files {
+            fs::write(folder.path().join(name), "1").unwrap();
+        }
+        let (sender, reports) = unbounded();
+        let gate = Arc::new(Gate::default());
+        let held = Arc::clone(&gate);
+        let report = Box::new(move |found| {
+            // Else a lot could begin between a listing and its report.
+            assert!(held.is_held(), "the scan let go too early");
+            let _ = sender.send(found);
+        });
+        let path = folder.path().to_owned();
+        let watch = Watch::with_gate(path, false, false, Arc::clone(&gate), report);
+        let fixture = Fixture {
+            folder,
+            watch,
+            reports,
+        };
+        fixture.changes();
+        (fixture, gate)
+    }
+
+    impl Fixture {
+        fn path(&self, name: &str) -> PathBuf {
+            self.folder.path().join(name)
+        }
+
+        fn rename(&self, from: &str, to: &str) {
+            fs::rename(self.path(from), self.path(to)).unwrap();
+        }
+
+        /// The move of a photo that is at `to` by now.
+        fn moved(&self, from: &str, to: &str) -> Moved {
+            let photos = scan(self.folder.path(), false).unwrap();
+            let path = self.path(to);
+            let mut to = photos.into_iter().find(|photo| photo.primary == path);
+            if let Some(to) = &mut to {
+                to.modified_day = day_of(to.modified, &Local);
+            }
+            Moved {
+                from: self.path(from),
+                to,
+            }
+        }
+
+        /// The next report, which has at least one new photo of another app.
+        fn rescan(&self) -> Changes {
+            self.write("other.jpg", "1");
+            self.watch.rescan();
+            self.changes()
+        }
+    }
+
+    #[test]
+    fn a_scan_waits_for_the_end_of_a_lot() {
+        let (fixture, gate) = gated(&["a.jpg", "a.xmp"]);
+        let mut moves = gate.hold();
+        fixture.rename("a.xmp", "b.xmp");
+        fixture.watch.rescan();
+        let early = fixture.reports.recv_timeout(Duration::from_millis(500));
+        assert!(early.is_err(), "{early:?}");
+        fixture.rename("a.jpg", "b.jpg");
+        moves.push(vec![fixture.moved("a.jpg", "b.jpg")]);
+        drop(moves);
+        let changes = fixture.changes();
+        let expected = Changes {
+            touched: vec![fixture.path("b.jpg")],
+            ..Changes::default()
+        };
+        assert_eq!(changes, expected);
+    }
+
+    #[test]
+    fn photos_the_app_has_moved_are_no_news() {
+        let (fixture, gate) = gated(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"]);
+        fixture.write("b.jpg", "longer");
+        fixture.rescan();
+        fs::remove_file(fixture.path("other.jpg")).unwrap();
+        fixture.watch.rescan();
+        fixture.changes();
+        // Two swap their names, then one of them gets a third.
+        fixture.rename("a.jpg", "aside");
+        fixture.rename("b.jpg", "a.jpg");
+        fixture.rename("aside", "b.jpg");
+        let swap = vec![
+            fixture.moved("a.jpg", "b.jpg"),
+            fixture.moved("b.jpg", "a.jpg"),
+        ];
+        fixture.rename("b.jpg", "e.jpg");
+        let after = vec![fixture.moved("b.jpg", "e.jpg")];
+        // Another leaves the folder.
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::rename(fixture.path("d.jpg"), elsewhere.path().join("d.jpg")).unwrap();
+        let mut out = fixture.moved("d.jpg", "c.jpg");
+        out.to.as_mut().unwrap().primary = elsewhere.path().join("d.jpg");
+        gate.hold().extend([swap, after, vec![out]]);
+        let changes = fixture.rescan();
+        assert_eq!(photo_names(&changes.added), ["other.jpg"]);
+        assert_eq!((changes.changed, changes.removed), (vec![], vec![]));
+        assert_eq!(changes.moved, []);
+    }
+
+    #[test]
+    fn a_photo_that_comes_from_elsewhere_is_new() {
+        let (fixture, gate) = gated(&["a.jpg"]);
+        fixture.write("b.jpg", "1");
+        gate.hold().push(vec![fixture.moved("/x/b.jpg", "b.jpg")]);
+        fixture.watch.rescan();
+        assert_eq!(photo_names(&fixture.changes().added), ["b.jpg"]);
+    }
+
+    #[test]
+    fn a_name_listed_with_other_accents_is_the_same_photo() {
+        let (composed, decomposed) = ("\u{e9}.jpg", "e\u{301}.jpg");
+        let (fixture, gate) = gated(&["a.jpg"]);
+        fixture.rename("a.jpg", decomposed);
+        let mut moved = fixture.moved("a.jpg", decomposed);
+        moved.to.as_mut().unwrap().primary = fixture.path(composed);
+        gate.hold().push(vec![moved]);
+        fixture.watch.rescan();
+        let changes = fixture.changes();
+        assert_eq!((changes.added, changes.removed), (vec![], vec![]));
+        assert_eq!(changes.moved.len(), 1);
+        assert_eq!(changes.moved[0].from, fixture.path(composed));
+        let to = changes.moved[0].to.as_ref().unwrap();
+        assert_eq!(to.primary, fixture.path(decomposed));
+        // From now on it is known as listed.
+        let changes = fixture.rescan();
+        assert_eq!(photo_names(&changes.added), ["other.jpg"]);
+        assert_eq!((changes.moved, changes.removed), (vec![], vec![]));
+    }
+
+    #[test]
+    fn what_another_app_renames_is_removed_and_added() {
+        let (fixture, _gate) = gated(&["a.jpg", "b.jpg"]);
+        fixture.rename("a.jpg", "A.jpg");
+        fixture.rename("b.jpg", "c.jpg");
+        fixture.watch.rescan();
+        let changes = fixture.changes();
+        assert_eq!(photo_names(&changes.added), ["A.jpg", "c.jpg"]);
+        assert_eq!(changes.removed.len(), 2);
     }
 }

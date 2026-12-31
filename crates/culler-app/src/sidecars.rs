@@ -82,6 +82,7 @@ const LIMITS: Limits = Limits {
 /// - Before anything is replaced, the owner is checked on the very content that
 ///   is replaced. If it is another photo, the result is one `Foreign`, unless a
 ///   newer change to the path is waiting: then both are tried together.
+/// - Nothing is written for a photo that is no longer there. That is a failure.
 /// - A failure is one `Failed`. If the file cannot be read any more but was
 ///   read or saved since the last result, a `Loaded` with that content, and
 ///   the same number, comes directly before it.
@@ -128,6 +129,8 @@ pub enum SidecarEvent {
 /// The photo that a sidecar is to be saved for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Owner {
+    /// The photo's main file. Once it is gone from there, nothing is saved.
+    pub photo: PathBuf,
     /// Of the photo's main file. A new sidecar is marked with it.
     pub extension: String,
     /// The extensions of all its files. A sidecar that names any other one is
@@ -609,6 +612,8 @@ mod tests {
 
     fn owner() -> Owner {
         Owner {
+            // Any file that is there. The folders of the tests stay easy to count.
+            photo: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into(),
             extension: "CR3".into(),
             accepted: vec!["CR3".into(), "jpg".into()],
         }

@@ -14,7 +14,7 @@ use crate::watch::Changes;
 
 /// What `Library` knows about a photo besides [`Photo`].
 pub(super) struct State {
-    source: Arc<Source>,
+    pub source: Arc<Source>,
     file_revision: u64,
     pub image_revision: u64,
     pub recipe: Arc<Recipe>,
@@ -36,7 +36,7 @@ pub(super) struct State {
     /// Some image of the current file could be made.
     is_shown: bool,
     /// The warning of the folder scan.
-    scan_warning: Option<String>,
+    pub scan_warning: Option<String>,
 }
 
 impl State {
@@ -54,6 +54,18 @@ impl State {
             Some(_) => look,
             None => Look::Original,
         }
+    }
+
+    /// The photo has to be read and decoded again. Until then, the earlier image
+    /// and metadata stay.
+    pub(super) fn start_over(&mut self, revision: u64) {
+        self.file_revision = revision;
+        self.image_revision = revision;
+        self.read = None;
+        self.retried.clear();
+        self.failed.clear();
+        self.is_filled = false;
+        self.is_shown = false;
     }
 
     /// Forgets failures that were not the photo's fault. With `passing`, also
@@ -81,7 +93,13 @@ impl Library {
     /// given up.
     pub(super) fn apply_last(&mut self, finished: Finished) -> bool {
         let before = self.errors.len();
-        if matches!(finished, Finished::Sidecar(_) | Finished::RetrySidecar(..)) {
+        if matches!(
+            finished,
+            Finished::Sidecar(_)
+                | Finished::RetrySidecar(..)
+                | Finished::Moved { .. }
+                | Finished::Thaw(_)
+        ) {
             self.apply(finished);
         }
         self.errors.len() == before
@@ -110,6 +128,14 @@ impl Library {
                     Err(problem) => self.folder_fault = Some(problem),
                 }
                 true
+            }
+            Finished::Moved { mover, gate, moved } => {
+                self.apply_moved(mover, &gate, &moved);
+                true
+            }
+            Finished::Thaw(mover) => {
+                self.thaw(mover);
+                false
             }
             Finished::Sidecar(event) => {
                 self.ratings.handle(event);
@@ -164,10 +190,18 @@ impl Library {
         result: Result<(Arc<Metadata>, Option<XmpData>), Problem>,
     ) -> bool {
         self.tools.queue.received(job);
+        let is_doubtful = self.is_doubtful(job.photo, result.is_err());
         let current = self.states.get_mut(&job.photo);
         let Some(state) = current.filter(|state| state.file_revision == job.revision) else {
             return false;
         };
+        if job.source.path != state.source.path {
+            return self.ask_again(job.photo);
+        }
+        // Its files may be on their way. Then this is asked for again.
+        if is_doubtful {
+            return false;
+        }
         let photo = &mut self.photos[self.index[&job.photo]];
         match &result {
             Ok((_, embedded)) => self.ratings.set_embedded(&photo.primary, embedded.clone()),
@@ -210,11 +244,15 @@ impl Library {
         let Task::Image(size, look) = job.task else {
             return false;
         };
+        let is_doubtful = self.is_doubtful(job.photo, result.is_err());
         let current = self.states.get_mut(&job.photo);
         let Some(state) = current.filter(|state| state.image_revision == job.revision) else {
             return false;
         };
-        if result == Err(Problem::Away) && self.folder_fault.is_none() {
+        if job.source.path != state.source.path {
+            return self.ask_again(job.photo);
+        }
+        if (result == Err(Problem::Away) && self.folder_fault.is_none()) || is_doubtful {
             // As for metadata.
             return false;
         }
@@ -250,6 +288,24 @@ impl Library {
         true
     }
 
+    /// Whether a result may be that of another file, or of none, because the app
+    /// is moving the photo.
+    fn is_doubtful(&self, id: PhotoId, has_failed: bool) -> bool {
+        let Some(&index) = self.index.get(&id) else {
+            return false;
+        };
+        self.frozen.contains_key(&self.photos[index].primary)
+            && (has_failed || self.tools.queue.is_doubtful(id))
+    }
+
+    /// For a result from where the photo was before the app moved it. By then,
+    /// another photo may have had that name.
+    fn ask_again(&mut self, id: PhotoId) -> bool {
+        self.fill(id);
+        // The window asks for what it shows.
+        true
+    }
+
     fn decoder_works(&mut self) {
         if self.decoder_fault.take().is_some() {
             self.retry_failed(false);
@@ -271,23 +327,34 @@ impl Library {
         }
     }
 
-    fn apply_changes(&mut self, changes: Changes) {
+    fn apply_changes(&mut self, mut changes: Changes) {
         self.folder_fault = None;
+        // A photo dropped a moment ago can be back.
+        self.finish_list();
+        if !changes.moved.is_empty() {
+            self.relocate(&changes.moved);
+            for to in changes.moved.iter().filter_map(|moved| moved.to.as_ref()) {
+                self.ratings.reload(&to.primary);
+            }
+        }
+        // The app may have moved a photo to where a scan then finds it anew.
+        let known = changes.added.extract_if(.., |photo| {
+            let id = self.ids.get(&photo.primary);
+            id.is_some_and(|id| self.states.contains_key(id))
+        });
+        changes.changed.extend(known);
         if !changes.removed.is_empty() {
             let removed: HashSet<_> = changes.removed.iter().collect();
-            self.photos.retain(|p| !removed.contains(&p.primary));
-            let ids: HashSet<_> = removed.iter().filter_map(|p| self.ids.get(*p)).collect();
-            for id in &ids {
-                self.states.remove(id);
-                self.tools.queue.forget(**id);
-            }
-            self.memory.retain(|(id, ..)| !ids.contains(&id));
+            let ids = removed.iter().filter_map(|p| self.ids.get(*p).copied());
+            self.drop_photos(&ids.collect());
             for primary in &changes.removed {
                 self.ratings.unlist(primary);
             }
+            // The indices are needed below, and an id can come back.
+            self.finish_list();
         }
         let mut refreshed: Vec<PhotoId> = Vec::new();
-        let is_reordered = !changes.added.is_empty() || !changes.removed.is_empty();
+        self.is_unsorted |= !changes.added.is_empty();
         for mut photo in changes.added {
             let next_id = &mut self.next_id;
             photo.id = *self.ids.entry(photo.primary.clone()).or_insert_with(|| {
@@ -312,15 +379,14 @@ impl Library {
             };
             self.states.insert(photo.id, state);
             self.ratings.list(photo.id, &photo);
+            if self.frozen.contains_key(&photo.primary) {
+                self.ratings.freeze(&photo.primary);
+            }
             self.ratings.await_embedded(&photo.primary);
             refreshed.push(photo.id);
             self.photos.push(photo);
         }
-        if is_reordered {
-            self.photos.sort_by(|a, b| a.primary.cmp(&b.primary));
-            let ids = self.photos.iter().map(|photo| photo.id);
-            self.index = ids.zip(0..).collect();
-        }
+        self.finish_list();
         for photo in changes.changed {
             if let Some(&id) = self.ids.get(&photo.primary) {
                 self.update(id, photo);
@@ -339,6 +405,34 @@ impl Library {
             self.ratings.reload_failed();
             self.retry_failed(false);
         }
+    }
+
+    /// Takes photos off the list. `finish_list` has to follow.
+    pub(super) fn drop_photos(&mut self, ids: &HashSet<PhotoId>) {
+        for id in ids {
+            self.states.remove(id);
+            self.tools.queue.forget(*id);
+        }
+        self.is_unsorted |= !ids.is_empty();
+    }
+
+    /// Puts the list in order after photos came, went or moved. Until then, those
+    /// without a state are still in it. That takes a walk through the whole list,
+    /// so it is done once for all of them.
+    pub(super) fn finish_list(&mut self) {
+        if !std::mem::take(&mut self.is_unsorted) {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.sorts += 1;
+        }
+        let states = &self.states;
+        self.photos.retain(|photo| states.contains_key(&photo.id));
+        self.memory.retain(|(id, ..)| states.contains_key(&id));
+        self.photos.sort_by(|a, b| a.primary.cmp(&b.primary));
+        let ids = self.photos.iter().map(|photo| photo.id);
+        self.index = ids.zip(0..).collect();
     }
 
     /// Applies what a scan found about a photo that is already listed.
@@ -361,18 +455,12 @@ impl Library {
             photo.modified = found.modified;
             photo.problem = found.problem;
             state.source = source;
-            state.file_revision = revision;
-            state.image_revision = revision;
-            state.read = None;
+            state.start_over(revision);
             self.ratings.await_embedded(&photo.primary);
-            state.retried.clear();
-            state.failed.clear();
-            state.is_filled = false;
-            state.is_shown = false;
         }
     }
 
-    fn source(&self, photo: &Photo) -> Arc<Source> {
+    pub(super) fn source(&self, photo: &Photo) -> Arc<Source> {
         Arc::new(Source {
             path: photo.primary.clone(),
             root: Arc::clone(&self.root),
@@ -382,7 +470,7 @@ impl Library {
         })
     }
 
-    fn new_revision(&mut self) -> u64 {
+    pub(super) fn new_revision(&mut self) -> u64 {
         self.last_revision += 1;
         self.last_revision
     }
@@ -420,7 +508,7 @@ impl Library {
 
     /// Queues what every photo needs, whether it is on screen or not: the
     /// metadata, and the thumbnail.
-    fn fill(&mut self, id: PhotoId) {
+    pub(super) fn fill(&mut self, id: PhotoId) {
         let (Some(&index), Some(state)) = (self.index.get(&id), self.states.get(&id)) else {
             return;
         };

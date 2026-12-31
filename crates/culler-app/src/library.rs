@@ -21,10 +21,13 @@
 //!   and reports differences.
 //! - The sidecar store has two threads. Another passes its events on, and one
 //!   more counts down to retries.
+//! - When the app moves photos, that thread and the scan take turns, see the
+//!   `moved` module of the crate.
 //!
 //! All of them report through one channel, which `poll` empties for a few
 //! milliseconds at most. The only locks shared with the window's thread are
-//! those of the queue and of the sidecar store, and neither is held during work.
+//! those of the queue, of the sidecar store and of the compressed images, and
+//! none is held during work.
 //!
 //! # Results that are out of date
 //!
@@ -48,6 +51,7 @@ mod apply;
 mod framing;
 mod marks;
 mod memory;
+mod moved;
 mod ratings;
 mod shown;
 mod track;
@@ -66,6 +70,7 @@ use culler_image::{DecoderPool, Metadata, PixelBuf};
 use crate::cache::Cache;
 use crate::jobs::{Finished, Outbox, Problem, Queue, Task, Tools, work};
 pub use crate::jobs::{Look, Size};
+use crate::moved::{Shared, lock};
 use crate::sidecars::SidecarStore;
 use crate::watch::Watch;
 use apply::State;
@@ -128,6 +133,16 @@ pub struct Library {
     tools: Arc<Tools>,
     finished: Receiver<Finished>,
     watch: Option<Watch>,
+    /// With the thread that moves photos.
+    shared: Shared,
+    /// The main files of photos that wait for being moved, and the numbers of the
+    /// movers, the one whose turn it is first. They may be of a folder that is no
+    /// longer open. When it is opened again, they get new ids, so this goes by
+    /// path.
+    frozen: HashMap<PathBuf, Vec<u64>>,
+    last_mover: u64,
+    /// The list has to be put in order, see `finish_list`.
+    is_unsorted: bool,
     /// How often a folder was opened.
     opened: u64,
     root: Arc<Path>,
@@ -161,6 +176,8 @@ pub struct Library {
     is_closed: bool,
     #[cfg(test)]
     history_updates: usize,
+    #[cfg(test)]
+    sorts: usize,
 }
 
 impl Library {
@@ -200,6 +217,10 @@ impl Library {
             tools,
             finished,
             watch: None,
+            shared: Shared::default(),
+            frozen: HashMap::new(),
+            last_mover: 0,
+            is_unsorted: false,
             opened: 0,
             root: Path::new("").into(),
             is_recursive: false,
@@ -227,6 +248,8 @@ impl Library {
             is_closed: false,
             #[cfg(test)]
             history_updates: 0,
+            #[cfg(test)]
+            sorts: 0,
         }
     }
 
@@ -257,7 +280,8 @@ impl Library {
         self.is_recursive = recursive;
         let (opened, outbox) = (self.opened, Arc::clone(&self.tools.outbox));
         let report = move |found| outbox.send(Finished::Folder { opened, found });
-        self.watch = Some(Watch::start(folder, recursive, Box::new(report)));
+        let gate = lock(&self.shared).open(|mover| self.moves_in(mover, &folder));
+        self.watch = Some(Watch::start(folder, recursive, gate, Box::new(report)));
     }
 
     /// Applies finished work, for a few milliseconds at most. If more is left,
@@ -275,6 +299,7 @@ impl Library {
                 break;
             }
         }
+        self.finish_list();
         self.update_history();
         if !self.finished.is_empty() {
             self.tools.outbox.wake();

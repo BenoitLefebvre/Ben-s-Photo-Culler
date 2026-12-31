@@ -14,6 +14,7 @@ use culler_develop::Params;
 use culler_image::{Metadata, PixelBuf};
 use culler_xmp::{Develop, XmpData};
 
+use crate::moved::{Gate, Moved};
 use crate::sidecars::SidecarEvent;
 use crate::watch::Changes;
 
@@ -180,6 +181,14 @@ pub(crate) enum Finished {
         opened: u64,
         found: Result<Changes, String>,
     },
+    /// Photos that the app has moved. Sent while the gate is held.
+    Moved {
+        mover: u64,
+        gate: Arc<Gate>,
+        moved: Vec<Moved>,
+    },
+    /// This mover will move no more.
+    Thaw(u64),
     Sidecar(SidecarEvent),
     /// It is time to load the sidecar of the photo at this path once more. With
     /// the number of this retry.

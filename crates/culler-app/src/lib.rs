@@ -11,6 +11,7 @@ pub mod files;
 pub mod icons;
 mod jobs;
 pub mod library;
+pub mod moved;
 mod platform;
 mod presence;
 pub mod quit;
