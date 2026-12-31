@@ -10,7 +10,7 @@
 //! Neither side trusts the other: every length is checked against a limit
 //! before anything is read into memory.
 
-use crate::{Decoded, ImageError, Metadata, PixelBuf, Want};
+use crate::{ColorMode, Decoded, ImageError, Metadata, PixelBuf, Want};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -277,7 +277,28 @@ fn put_metadata(out: &mut Vec<u8>, m: &Metadata) {
         put_bytes(out, value.as_bytes());
     }
     put_option(out, m.embedded_xmp.as_deref(), put_bytes);
+    put_option(out, m.color_mode, |out, mode| {
+        let place = COLOR_MODES.iter().position(|&known| known == mode);
+        out.push(place.expect("every mode is listed") as u8);
+    });
+    out.extend((m.keywords.len() as u32).to_le_bytes());
+    for keyword in &m.keywords {
+        put_bytes(out, keyword.as_bytes());
+    }
+    put_option(out, m.copyright.as_deref(), |out, v| {
+        put_bytes(out, v.as_bytes());
+    });
 }
+
+/// A mode's place in this list stands for it in messages.
+const COLOR_MODES: [ColorMode; 6] = [
+    ColorMode::Rgb,
+    ColorMode::Grayscale,
+    ColorMode::Cmyk,
+    ColorMode::Lab,
+    ColorMode::Indexed,
+    ColorMode::Other,
+];
 
 /// Kinds of I/O errors that can arise without the system giving a number. A
 /// kind's place in this list stands for it in messages.
@@ -409,6 +430,15 @@ impl<'a> Fields<'a> {
                     .collect::<io::Result<_>>()?
             },
             embedded_xmp: self.option(Self::bytes)?,
+            color_mode: self.option(|f| {
+                let mode = COLOR_MODES.get(usize::from(f.u8()?));
+                mode.copied().ok_or_else(|| malformed("message"))
+            })?,
+            keywords: {
+                let count = self.u32()?;
+                (0..count).map(|_| self.text()).collect::<io::Result<_>>()?
+            },
+            copyright: self.option(Self::text)?,
         })
     }
 
@@ -472,6 +502,9 @@ mod tests {
             dimensions: (8192, 5464),
             tags: vec![("A".into(), "1".into()), ("B".into(), String::new())],
             embedded_xmp: Some(vec![0, 1, 2]),
+            color_mode: Some(ColorMode::Other),
+            keywords: vec!["Été".into(), "b".into()],
+            copyright: Some("© C".into()),
         }
     }
 
@@ -524,6 +557,22 @@ mod tests {
             read_reply(&mut &sent(&Reply::Large)[..]),
             Ok((7, Reply::Large))
         ));
+    }
+
+    #[test]
+    fn every_color_mode_arrives_as_sent() {
+        use ColorMode::{Cmyk, Grayscale, Indexed, Lab, Other, Rgb};
+        for mode in [Rgb, Grayscale, Cmyk, Lab, Indexed, Other].map(Some) {
+            let sent_one = Metadata {
+                color_mode: mode,
+                ..metadata()
+            };
+            let reply = Reply::Metadata(Box::new(sent_one));
+            let Ok((7, Reply::Metadata(got))) = read_reply(&mut &sent(&reply)[..]) else {
+                panic!("expected metadata");
+            };
+            assert_eq!(got.color_mode, mode);
+        }
     }
 
     #[test]

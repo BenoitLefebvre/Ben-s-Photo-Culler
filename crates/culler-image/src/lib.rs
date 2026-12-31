@@ -9,6 +9,7 @@ mod decode;
 mod embedded;
 mod heif;
 mod helper;
+mod iptc;
 mod meta;
 mod protocol;
 mod psd;
@@ -77,6 +78,8 @@ pub struct RawInfo {
     pub adobe_rgb: bool,
     /// The part of the image that the camera calls the photo.
     pub frame: Frame,
+    /// The sensor has no color filters.
+    pub is_monochrome: bool,
 }
 
 /// A rectangle inside a decoded RAW image, in full-resolution pixels.
@@ -116,6 +119,20 @@ pub struct Decoded {
     pub from_preview: bool,
 }
 
+/// How the colors of a file are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ColorMode {
+    /// RAW files too, unless their sensor has no color filters.
+    Rgb,
+    Grayscale,
+    Cmyk,
+    Lab,
+    /// A palette, as in GIF files.
+    Indexed,
+    /// Bitmap, duotone, multichannel and anything unusual.
+    Other,
+}
+
 /// What a photo says about itself.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Metadata {
@@ -139,6 +156,13 @@ pub struct Metadata {
     /// Every named EXIF tag with its value as text.
     pub tags: Vec<(String, String)>,
     pub embedded_xmp: Option<Vec<u8>>,
+    /// `None` if the file is too damaged to tell.
+    pub color_mode: Option<ColorMode>,
+    /// The file's own, from its XMP or else its IPTC block. A sidecar's come
+    /// before these. Limited as [`culler_xmp::XmpData::keywords`].
+    pub keywords: Vec<String>,
+    /// The file's own, from its XMP or else its EXIF.
+    pub copyright: Option<String>,
 }
 
 #[derive(Debug)]

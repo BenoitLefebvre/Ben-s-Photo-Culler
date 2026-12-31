@@ -3,8 +3,8 @@
 
 use crate::decode::{self, Kind, LARGE, raster_decoder, raster_error};
 use crate::embedded::MAX_BLOCK;
-use crate::{ImageError, Metadata, RawInfo, tiff};
-use image::ImageDecoder;
+use crate::{ColorMode, ImageError, Metadata, RawInfo, embedded, iptc, tiff};
+use image::{ImageDecoder, ImageFormat};
 use nom_exif::{EntryValue, Exif, ExifTag, IfdIndex, IfdKind, MediaParser, MediaSource};
 use std::fs::File;
 use std::io::BufReader;
@@ -25,15 +25,28 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
     };
     let exif = read_exif(path, kind.as_ref());
     let mut metadata = exif.as_ref().map(from_exif).unwrap_or_default();
+    let mut color_mode = None;
+    let mut iptc_block = None;
+    let raw_color = |is_monochrome| {
+        Some(if is_monochrome {
+            ColorMode::Grayscale
+        } else {
+            ColorMode::Rgb
+        })
+    };
     let (size, xmp) = match &mut kind {
         None => (None, None),
         Some(Kind::Jpeg) => {
             let reader = BufReader::new(File::open(path)?);
             let header = decode::describe_jpeg(reader);
+            color_mode = header.color_mode;
+            let resources = header.resources.as_deref();
+            iptc_block = resources.and_then(iptc::in_resources).map(<[u8]>::to_vec);
             let size = header.size.map_err(|err| problem = Some(err)).ok();
             (size, header.xmp)
         }
         Some(Kind::Heif(file)) => {
+            color_mode = raw_color(file.is_grayscale());
             let (width, height) = file.size();
             // The size is that of the upright image.
             let is_turned = exif.as_ref().is_some_and(|e| orientation(e) >= 5);
@@ -44,22 +57,38 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
             };
             (Some(size), file.xmp())
         }
-        Some(Kind::Psd(psd)) => (Some((psd.width, psd.height)), psd.xmp.take()),
-        Some(Kind::Raster(format)) => match raster_decoder(path, *format, LARGE) {
-            Ok((decoder, embedded)) => (Some(decoder.dimensions()), embedded.xmp),
-            Err(err) => {
-                problem = Some(raster_error(err));
-                (None, None)
+        Some(Kind::Psd(psd)) => {
+            color_mode = Some(psd.color_mode());
+            iptc_block = psd.iptc.take();
+            (Some((psd.width, psd.height)), psd.xmp.take())
+        }
+        Some(Kind::Raster(format)) => {
+            let file = File::open(path)?;
+            let tiff = match format {
+                ImageFormat::Tiff => tiff::scan(&file).unwrap_or_default(),
+                _ => tiff::Contents::default(),
+            };
+            color_mode = Some(decode::raster_color_mode(*format, &file, &tiff));
+            let place = tiff.iptc;
+            iptc_block = place.and_then(|(at, len)| embedded::read_block(&file, at, len));
+            match raster_decoder(path, *format, LARGE) {
+                Ok((decoder, embedded)) => (Some(decoder.dimensions()), embedded.xmp),
+                Err(err) => {
+                    problem = Some(raster_error(err));
+                    (None, None)
+                }
             }
-        },
+        }
         Some(Kind::Raw(raw)) => {
             add_raw_info(&mut metadata, raw.info());
+            color_mode = raw_color(raw.info().is_monochrome);
             let frame = raw.info().frame;
             (Some((frame.width, frame.height)), raw.xmp().ok().flatten())
         }
         Some(Kind::RejectedRaw(err, contents)) => {
             let err = std::mem::replace(err, ImageError::NoPreview);
             problem = Some(err);
+            color_mode = raw_color(contents.is_monochrome);
             (decode::rejected_raw_size(path, contents), None)
         }
     };
@@ -69,6 +98,22 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
     metadata.embedded_xmp = xmp
         .map(trim_xmp)
         .filter(|x| !x.is_empty() && x.len() <= MAX_BLOCK);
+    metadata.color_mode = color_mode;
+    // Others are left to the app, which reads every packet anyway.
+    const MAX_PARSED: usize = 4 << 20;
+    let xmp = metadata.embedded_xmp.as_ref();
+    let xmp = xmp
+        .filter(|xmp| xmp.len() <= MAX_PARSED)
+        .and_then(|xmp| culler_xmp::parse(xmp).ok())
+        .unwrap_or_default();
+    metadata.keywords = xmp.keywords;
+    if metadata.keywords.is_empty() {
+        metadata.keywords = iptc_block
+            .as_deref()
+            .map(iptc::keywords)
+            .unwrap_or_default();
+    }
+    metadata.copyright = xmp.copyright.or(metadata.copyright);
     match problem {
         Some(err) if exif.is_none() && size.is_none() && metadata.embedded_xmp.is_none() => {
             Err(err)
@@ -190,6 +235,9 @@ fn from_exif(exif: &Exif) -> Metadata {
         dimensions: (0, 0),
         tags,
         embedded_xmp: None,
+        color_mode: None,
+        keywords: Vec::new(),
+        copyright: culler_xmp::copyright_notice(&text(ExifTag::Copyright)),
     }
 }
 

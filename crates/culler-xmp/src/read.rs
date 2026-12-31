@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use quick_xml::XmlVersion;
 use quick_xml::escape::resolve_predefined_entity;
@@ -11,6 +11,12 @@ use crate::{Crop, Develop, Label, Rating, XmpData, XmpError, ns};
 /// Real sidecars nest about a dozen elements. The limit keeps a hostile file
 /// from overflowing the stack.
 const MAX_DEPTH: usize = 64;
+
+/// Limits for what a hostile file can make the app keep and list. Real photos
+/// have a few dozen keywords.
+const MAX_KEYWORDS: usize = 1000;
+const MAX_KEYWORD_CHARS: usize = 256;
+const MAX_COPYRIGHT_CHARS: usize = 1000;
 
 const MASKS: [&str; 4] = [
     "MaskGroupBasedCorrections",
@@ -63,6 +69,17 @@ struct Property<'a> {
     element: Option<&'a Element>,
 }
 
+impl<'a> Property<'a> {
+    /// The items of a list, whichever kind of list it is.
+    fn items(&self) -> impl Iterator<Item = &'a Element> + use<'a> {
+        self.element
+            .into_iter()
+            .flat_map(|element| &element.children)
+            .flat_map(|list| &list.children)
+            .filter(|item| item.name.is(ns::RDF, "li"))
+    }
+}
+
 pub fn parse(bytes: &[u8]) -> Result<XmpData, XmpError> {
     parse_dated(bytes).map(|(data, _)| data)
 }
@@ -101,6 +118,8 @@ pub(crate) fn parse_dated(bytes: &[u8]) -> Result<(XmpData, Option<String>), Xmp
             Some(ns::PHOTOSHOP) if local == "SidecarForExtension" => {
                 data.sidecar_for_extension = value.map(str::to_owned);
             }
+            Some(ns::DC) if local == "subject" => data.keywords = keywords(&property),
+            Some(ns::DC) if local == "rights" => data.copyright = copyright(&property),
             Some(ns::CRS) => {
                 if let Some(value) = value {
                     develop.fields.insert(local.to_owned(), value.to_owned());
@@ -173,6 +192,12 @@ pub fn merge(sidecar: Option<XmpData>, embedded: Option<XmpData>) -> XmpData {
         sidecar_for_extension: sidecar
             .sidecar_for_extension
             .or(embedded.sidecar_for_extension),
+        keywords: if sidecar.keywords.is_empty() {
+            embedded.keywords
+        } else {
+            sidecar.keywords
+        },
+        copyright: sidecar.copyright.or(embedded.copyright),
     }
 }
 
@@ -214,6 +239,49 @@ fn properties(description: &Element) -> impl Iterator<Item = Property<'_>> {
         element: Some(element),
     });
     attributes.chain(elements)
+}
+
+fn keywords(property: &Property) -> Vec<String> {
+    keyword_list(
+        property
+            .items()
+            .map(|item| item.text.as_str())
+            .chain(property.value),
+    )
+}
+
+/// The different keywords among `found`, within the limits.
+pub fn keyword_list(found: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    found
+        .into_iter()
+        .filter_map(|keyword| cut(keyword.as_ref(), MAX_KEYWORD_CHARS).map(str::to_owned))
+        .filter(|keyword| seen.insert(keyword.clone()))
+        .take(MAX_KEYWORDS)
+        .collect()
+}
+
+fn copyright(property: &Property) -> Option<String> {
+    let is_default = |item: &&Element| {
+        let mut attributes = item.attributes.iter();
+        attributes.any(|(name, value)| name.is(ns::XML, "lang") && value == "x-default")
+    };
+    let item = property.items().find(is_default);
+    let item = item.or_else(|| property.items().next());
+    copyright_notice(item.map(|item| item.text.as_str()).or(property.value)?)
+}
+
+/// The notice without surrounding spaces, within the limit. `None` if blank.
+pub fn copyright_notice(text: &str) -> Option<String> {
+    cut(text, MAX_COPYRIGHT_CHARS).map(str::to_owned)
+}
+
+/// The start of `text` without surrounding spaces. `None` if it is blank.
+fn cut(text: &str, max_chars: usize) -> Option<&str> {
+    let text = text.trim();
+    let end = text.char_indices().nth(max_chars);
+    let text = &text[..end.map_or(text.len(), |(at, _)| at)];
+    Some(text.trim_end()).filter(|text| !text.is_empty())
 }
 
 /// Records a `crs:` property that is more than a single value.
