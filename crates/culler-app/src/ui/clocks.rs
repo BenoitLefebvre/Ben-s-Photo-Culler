@@ -77,6 +77,9 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     if let ClockWindow::Cameras(list) = &mut window {
         list.is_typing = ui.ctx().text_edit_focused();
     }
+    if shown.inner.is_some() {
+        app.note_closed(ui.ctx());
+    }
     let is_escape = ui.input(|input| input.key_pressed(Key::Escape));
     // While a number is typed, this key takes back only that.
     let is_cancelled = is_escape && !is_typing;

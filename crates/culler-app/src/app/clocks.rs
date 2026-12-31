@@ -350,6 +350,7 @@ impl CullerApp {
     /// in sight even if they no longer pass the filter: they may be selected.
     fn clocks_changed(&mut self) {
         self.settings.clocks = self.library.clocks().clone();
+        self.is_reordered = true;
         let mut held = std::mem::take(&mut self.held);
         for (&id, held) in &mut held {
             if let Some(photo) = self.photo(id) {

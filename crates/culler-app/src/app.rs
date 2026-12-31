@@ -207,6 +207,11 @@ pub struct CullerApp {
     /// does nothing to photos or folders. Whatever a click outside of menus does to
     /// them must check this first: `response.clicked() && !app.is_dismissing`.
     pub(crate) is_dismissing: bool,
+    /// When and where a click closed a window. Its second half, if it becomes a
+    /// double click, does nothing to what was behind.
+    closed_by_click: Option<(f64, egui::Pos2)>,
+    /// The photos are in another order than when they were last drawn.
+    is_reordered: bool,
     /// The pointer was used, and another click may follow. Until then nothing
     /// that a click causes may move the cells: see `settle`.
     is_settling: bool,
@@ -281,6 +286,8 @@ impl CullerApp {
             last_click: None,
             first_click: None,
             is_dismissing: false,
+            closed_by_click: None,
+            is_reordered: false,
             is_settling: false,
             is_release_due: false,
             is_reveal_due: false,
@@ -455,7 +462,8 @@ impl CullerApp {
         if let Some(at) = pressed {
             let layer = ctx.layer_id_at(at);
             let is_beside = layer.is_none_or(|layer| layer.order < egui::Order::Foreground);
-            self.is_dismissing = is_beside && egui::Popup::is_any_open(ctx);
+            self.is_dismissing =
+                (is_beside && egui::Popup::is_any_open(ctx)) || self.is_second_half(ctx, at);
         }
         let (is_click, count) = ctx.input(|input| {
             let is_release = |event: &&egui::Event| {
@@ -470,6 +478,28 @@ impl CullerApp {
             self.first_click = last.filter(|_| count == 1);
             self.stacks.notice_click();
         }
+    }
+
+    /// To be called when a window has closed. If that was by a click, a second one
+    /// right after it was meant for the window.
+    pub(crate) fn note_closed(&mut self, ctx: &egui::Context) {
+        self.closed_by_click = ctx.input(|input| {
+            let at = input.pointer.interact_pos();
+            at.filter(|_| input.pointer.any_click())
+                .map(|at| (input.time, at))
+        });
+    }
+
+    fn is_second_half(&mut self, ctx: &egui::Context, at: egui::Pos2) -> bool {
+        let Some((time, first)) = self.closed_by_click.take() else {
+            return false;
+        };
+        let now = ctx.input(|input| input.time);
+        ctx.options(|options| {
+            let options = &options.input_options;
+            now - time <= options.max_double_click_delay
+                && first.distance(at) <= options.max_click_dist
+        })
     }
 
     /// Opens what the first of the two clicks was on. `seen` is what is there
@@ -827,16 +857,21 @@ impl eframe::App for CullerApp {
             let is_dragging = !self.is_full_screen() && self.panel.takes_escape(ui.ctx());
             // The field opened by a click has the keyboard from this frame on.
             let is_typing = self.was_typing || self.search.wants_keyboard;
-            let mut has_jumped = false;
+            let mut is_unseen = false;
             for command in command::pressed(ui.ctx(), is_typing) {
                 if command == Command::Back && is_dragging {
                     continue;
                 }
-                // Where N leads to has not been seen yet.
-                if has_jumped && command.is_mark() {
+                // Where N leads to has not been seen yet, nor where an arrow does
+                // in a new order.
+                if is_unseen && command.is_mark() {
                     continue;
                 }
-                has_jumped |= command == Command::NextUnreviewed;
+                is_unseen |= match command {
+                    Command::NextUnreviewed => true,
+                    Command::Move { .. } => self.is_reordered,
+                    _ => false,
+                };
                 let is_search = command == Command::Search;
                 // The search changes no photo. Without it, the name typed next
                 // would be keys for the photos.
@@ -856,6 +891,8 @@ impl eframe::App for CullerApp {
         self.textures.begin_frame(self.grid.image_pixels());
         self.show_stacks();
         self.inspection.begin_frame();
+        // A window drawn over the photos may still change it for the next frame.
+        self.is_reordered = false;
         ui::show(ui, self);
         self.inspection.end_frame();
         self.textures.end_frame();
