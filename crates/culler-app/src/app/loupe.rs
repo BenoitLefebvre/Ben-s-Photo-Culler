@@ -77,6 +77,8 @@ impl LoupeState {
         self.photo = Some(photo);
         self.since = now;
         self.is_coasting = self.scrolled.is_some_and(|time| now - time < COASTING);
+        // What was turned in this frame was meant for what was there before.
+        self.steps = 0;
     }
 
     /// egui spreads a turn of the wheel over several frames, to scroll smoothly.

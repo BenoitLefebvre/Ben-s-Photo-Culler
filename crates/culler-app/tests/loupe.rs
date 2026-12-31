@@ -1197,6 +1197,26 @@ fn scrolling_that_goes_on_from_before_does_not_zoom() {
 }
 
 #[test]
+fn a_notch_in_the_frame_of_a_new_photo_does_not_zoom_it() {
+    let fixture = large();
+    let mut window = fixture.loaded_window(3);
+    window.press(Key::ArrowRight);
+    window.harness.hover_at(pos2(600.0, 400.0));
+    window.harness.run_steps(8);
+    for (key, name) in [(Key::Space, "a"), (Key::ArrowRight, "b")] {
+        let from = MouseWheelSource::Wheel;
+        let event = wheel(MouseWheelUnit::Line, 1.0, TouchPhase::Move, from);
+        window.harness.input_mut().events.push(event);
+        tap(&mut window, key);
+        settled(&mut window);
+        assert_eq!(window.selected(), [name]);
+        assert!(view(&mut window).is_fit(), "{name}");
+    }
+    notch(&mut window, 1.0);
+    assert!(!view(&mut window).is_fit());
+}
+
+#[test]
 fn the_upper_part_of_a_photo_in_full_screen_can_be_used() {
     let fixture = large();
     let mut window = opened(&fixture, 3);
