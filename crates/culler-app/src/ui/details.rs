@@ -20,22 +20,24 @@ const LEAST_VALUE: f32 = 110.0;
 const PREVIEW: f32 = 0.75;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
+    // As if the scroll bar was always there, so that nothing changes its size
+    // when it appears.
+    let width = ui.available_width() - ui.spacing().scroll.allocated_width();
+    let margin = Margin::symmetric(12, 10);
     ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        Frame::new()
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let selected = match app.mode {
-                    Mode::Grid => app.selection.ids(),
-                    Mode::Loupe => Vec::new(),
-                };
-                match app.selection.focused() {
-                    Some(id) if app.photo(id).is_some() => contents(ui, app, id, &selected),
-                    _ => {
-                        ui.label(RichText::new("No photo selected").color(theme::WEAK_TEXT));
-                    }
+        Frame::new().inner_margin(margin).show(ui, |ui| {
+            ui.set_width(width - margin.sum().x);
+            let selected = match app.mode {
+                Mode::Grid => app.selection.ids(),
+                Mode::Loupe => Vec::new(),
+            };
+            match app.selection.focused() {
+                Some(id) if app.photo(id).is_some() => contents(ui, app, id, &selected),
+                _ => {
+                    ui.label(RichText::new("No photo selected").color(theme::WEAK_TEXT));
                 }
-            });
+            }
+        });
     });
 }
 

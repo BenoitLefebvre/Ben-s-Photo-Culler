@@ -4,7 +4,7 @@
 use culler_image::Metadata;
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
-    Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Role, Sense, Shape, Stroke,
+    Align2, Color32, CornerRadius, FontId, Painter, Popup, Pos2, Rect, Role, Sense, Shape, Stroke,
     StrokeKind, Ui, WidgetInfo, pos2, vec2,
 };
 
@@ -52,10 +52,14 @@ fn short(value: f32) -> String {
     ((value * 10.0).round() / 10.0).to_string()
 }
 
+/// Longer times are written in seconds.
+const LONGEST_FRACTION: f32 = 0.26;
+const BULB: &str = "buLb";
+
 /// `1/200`, or `2"5` for two and a half seconds.
 fn shutter(seconds: Option<f32>) -> Option<String> {
     let seconds = known(seconds, 3.6e6)?;
-    if seconds < 0.26 {
+    if seconds < LONGEST_FRACTION {
         let part = (1.0 / seconds).round();
         return (part < 1e6).then(|| format!("1/{part}"));
     }
@@ -73,8 +77,7 @@ fn shutter(seconds: Option<f32>) -> Option<String> {
 fn shutter_of(metadata: &Metadata) -> Option<String> {
     // Not in the standard, but Canon writes 9 for bulb.
     let is_bulb = |(name, value): &(String, String)| name == "ExposureProgram" && value == "9";
-    shutter(metadata.shutter)
-        .or_else(|| metadata.tags.iter().any(is_bulb).then(|| "buLb".to_owned()))
+    shutter(metadata.shutter).or_else(|| metadata.tags.iter().any(is_bulb).then(|| BULB.to_owned()))
 }
 
 fn aperture(number: Option<f32>) -> Option<String> {
@@ -100,6 +103,61 @@ fn focal(millimeters: Option<f32>) -> Option<String> {
     })
 }
 
+/// The known values as they are in the file, not rounded as on a camera.
+fn exact(metadata: &Metadata) -> Vec<String> {
+    let rounded = |value: f32, steps: f64| (f64::from(value) * steps).round() / steps;
+    let known = |value: Option<f32>| value.filter(|v| *v > 0.0 && v.is_finite());
+    let shutter = known(metadata.shutter).map(|seconds| match seconds {
+        ..LONGEST_FRACTION => format!("1/{} s", rounded(1.0 / seconds, 10.0)),
+        _ => format!("{} s", rounded(seconds, 1e4)),
+    });
+    let is_bulb = shutter_of(metadata).is_some_and(|text| text == BULB);
+    [
+        shutter.or(is_bulb.then(|| "bulb".to_owned())),
+        known(metadata.aperture).map(|v| format!("f/{}", rounded(v, 1e4))),
+        known(metadata.iso).map(|v| format!("ISO {}", rounded(v, 1e4))),
+        known(metadata.focal).map(|v| format!("{} mm", rounded(v, 1e4))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn names(metadata: &Metadata) -> impl Iterator<Item = String> {
+    [metadata.camera.trim(), metadata.lens.trim()]
+        .into_iter()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+/// The whole names, the exact values, and what the file has where the display
+/// shows dashes.
+fn tooltip(metadata: &Metadata) -> String {
+    let mut lines: Vec<_> = names(metadata).collect();
+    let values = exact(metadata);
+    if !values.is_empty() {
+        lines.push(values.join(", "));
+    }
+    for (tag, what, value) in [
+        ("ExposureTime", "Shutter speed", metadata.shutter),
+        ("FNumber", "Aperture", metadata.aperture),
+        ("ISOSpeedRatings", "ISO", metadata.iso),
+        ("FocalLength", "Focal length", metadata.focal),
+    ] {
+        let stored = metadata.tags.iter().find(|(name, _)| name == tag);
+        if let (None, Some((_, text))) = (value, stored) {
+            lines.push(format!("{what} in the file: {text}"));
+        }
+    }
+    lines.join("\n")
+}
+
+/// All in one line, to be used elsewhere.
+fn copied(metadata: &Metadata) -> String {
+    let parts: Vec<_> = names(metadata).chain(exact(metadata)).collect();
+    parts.join(", ")
+}
+
 /// Everything on the display, for those who hear it.
 fn sentence(metadata: &Metadata) -> String {
     let name = |name: &str, what: &str| match name.trim() {
@@ -107,7 +165,7 @@ fn sentence(metadata: &Metadata) -> String {
         name => name.to_owned(),
     };
     let shutter = match (shutter_of(metadata), metadata.shutter) {
-        (Some(text), _) if text == "buLb" => "bulb, time unknown".to_owned(),
+        (Some(text), _) if text == BULB => "bulb, time unknown".to_owned(),
         (Some(text), _) if text.starts_with("1/") => format!("{text} second"),
         (Some(_), Some(seconds)) if short(seconds) == "1" => "1 second".to_owned(),
         (Some(_), Some(seconds)) => format!("{} seconds", short(seconds)),
@@ -163,7 +221,7 @@ pub fn show(ui: &mut Ui, metadata: Option<&Metadata>, is_one_of_many: bool) {
     let (camera_line, lens_line) = (camera_font.size * 1.3, lens_font.size * 1.3);
     let names = camera_line + lens_line + 8.0;
     let height = 2.0 * MARGIN + names + tall + tall * 0.36 + small;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, height.ceil()), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height.ceil()), Sense::CLICK);
 
     let of = if is_one_of_many {
         " of the focused photo"
@@ -175,10 +233,17 @@ pub fn show(ui: &mut Ui, metadata: Option<&Metadata>, is_one_of_many: bool) {
         WidgetInfo::labeled(Role::Label, true, format!("Camera display{of}: {said}"))
     });
     if let Some(metadata) = metadata {
-        let names = [metadata.camera.trim(), metadata.lens.trim()];
-        let names: Vec<_> = names.into_iter().filter(|name| !name.is_empty()).collect();
-        if !names.is_empty() {
-            response.on_hover_text(names.join("\n"));
+        let text = copied(metadata);
+        if !text.is_empty() {
+            Popup::context_menu(&response).show(|ui| {
+                if ui.button("Copy").clicked() {
+                    ui.copy_text(text);
+                }
+            });
+        }
+        let text = tooltip(metadata);
+        if !text.is_empty() {
+            response.on_hover_text(text);
         }
     }
     if !ui.is_rect_visible(rect) {
@@ -532,6 +597,49 @@ mod tests {
         metadata.shutter = None;
         metadata.tags[0].1 = "1".into();
         assert_eq!(shutter_of(&metadata), None);
+    }
+
+    #[test]
+    fn the_tooltip_has_the_exact_values() {
+        let mut metadata = Metadata {
+            camera: "Camera 7".into(),
+            lens: "Lens".into(),
+            shutter: Some(10.0 / 63.0),
+            aperture: Some(0.95),
+            iso: Some(102_400.0),
+            focal: Some(4.25),
+            ..Metadata::default()
+        };
+        let text = "Camera 7\nLens\n1/6.3 s, f/0.95, ISO 102400, 4.25 mm";
+        assert_eq!(tooltip(&metadata), text);
+        for (seconds, text) in [
+            (1.0 / 200.0, "1/200 s"),
+            (1.0 / 32_000.0, "1/32000 s"),
+            (1.0 / 3.0, "0.3333 s"),
+            (90.5, "90.5 s"),
+            (10_800.0, "10800 s"),
+        ] {
+            metadata.shutter = Some(seconds);
+            assert_eq!(exact(&metadata)[0], text);
+        }
+        assert_eq!(tooltip(&Metadata::default()), "");
+    }
+
+    #[test]
+    fn the_tooltip_has_what_the_file_says_where_the_display_has_dashes() {
+        let tag = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        let metadata = Metadata {
+            lens: "Lens".into(),
+            iso: Some(200.0),
+            tags: vec![
+                tag("FNumber", "0"),
+                tag("FocalLength", "unknown"),
+                tag("ISOSpeedRatings", "200"),
+            ],
+            ..Metadata::default()
+        };
+        let text = "Lens\nISO 200\nAperture in the file: 0\nFocal length in the file: unknown";
+        assert_eq!(tooltip(&metadata), text);
     }
 
     #[test]
