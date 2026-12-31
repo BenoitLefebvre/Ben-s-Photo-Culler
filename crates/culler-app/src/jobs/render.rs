@@ -125,7 +125,8 @@ impl Tools {
         Ok((Arc::new(metadata), embedded))
     }
 
-    /// `None` if this takes more memory than its `place` allows.
+    /// `None` if this takes more memory than its `place` allows, or if it gives
+    /// way to the photo being viewed.
     fn make(
         &self,
         job: &Job,
@@ -161,7 +162,7 @@ impl Tools {
             }
         }
         if look == Look::Developed {
-            return self.develop(job, size, used_decoder).map(Some);
+            return self.develop(job, size, used_decoder);
         }
         let decoded = self.decode(job, size, place);
         let Some(mut decoded) = decoded.map_err(|error| problem(source, &error))? else {
@@ -193,12 +194,17 @@ impl Tools {
         Ok(Some(Made::Pixels { image, look }))
     }
 
-    /// Develops the photo from its RAW.
-    fn develop(&self, job: &Job, size: Size, used_decoder: &mut bool) -> Result<Made, Problem> {
+    /// Develops the photo from its RAW. `None` if it gives way to another.
+    fn develop(
+        &self,
+        job: &Job,
+        size: Size,
+        used_decoder: &mut bool,
+    ) -> Result<Option<Made>, Problem> {
         let (source, recipe) = (&job.source, &*job.recipe);
         let Some(edge) = size.max_edge() else {
             // Not offered yet: it would take far more memory than is planned for.
-            return Ok(Made::NotDevelopable);
+            return Ok(Some(Made::NotDevelopable));
         };
         // So that the library makes room.
         self.outbox.wake();
@@ -211,26 +217,29 @@ impl Tools {
         let params = edits.map(Params::from_develop).unwrap_or_default();
         let sensor = self.read_sensor(job, edge, &params);
         let Some(sensor) = sensor.map_err(|error| problem(source, &error))? else {
-            return Ok(Made::NotDevelopable);
+            return Ok(Some(Made::NotDevelopable));
         };
         // Reading takes a second or so, in which the user may have gone on.
         if !job.fill && !self.queue.is_waited_for(job) {
-            return Ok(Made::Skipped);
+            return Ok(Some(Made::Skipped));
+        }
+        if self.queue.is_in_the_way(job) {
+            return Ok(None);
         }
         let geometry = geometry(recipe, sensor.orientation);
         let with_lens = edits.is_some_and(uses_lens_profile);
         let image = develop_raw(&sensor, &geometry, &params, Some(edge), with_lens);
         drop(sensor);
         let Some(image) = image else {
-            return Ok(Made::NotDevelopable);
+            return Ok(Some(Made::NotDevelopable));
         };
         if is_current(source) {
             self.keep_developed(job, size, &image);
         }
-        Ok(Made::Pixels {
+        Ok(Some(Made::Pixels {
             image: Arc::new(image),
             look: Look::Developed,
-        })
+        }))
     }
 
     /// Stores a developed image, and the thumbnail that comes with a large one.
@@ -819,7 +828,7 @@ mod tests {
             queue.put(Job { fill, ..job }, true);
             reading.recv_timeout(Duration::from_secs(60)).unwrap();
             // The library is told that memory is needed.
-            assert!(bench.wakes.try_recv().is_ok() && queue.is_developing());
+            assert!(bench.wakes.try_recv().is_ok() && queue.developing().is_some());
             bench.tools.outbox.rearm();
             queue.prioritize(Some(PhotoId(2)), &[], &[]);
             left.send(()).unwrap();
@@ -827,6 +836,63 @@ mod tests {
             bench.wakes.try_iter().for_each(drop);
             bench.tools.outbox.rearm();
         }
+    }
+
+    /// The photo that the user looks at does not wait for the development of
+    /// another one, which is still done in the end.
+    #[test]
+    fn developing_gives_way_to_the_photo_being_viewed() {
+        let (go, wait) = unbounded::<()>();
+        let (started, reading) = unbounded();
+        let bench = Bench::new(StandIn {
+            reading: Box::new(move || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+            }),
+            ..StandIn::default()
+        });
+        let limit = Duration::from_secs(60);
+        let queue = &bench.tools.queue;
+        let put = |photo: u32, size, look| {
+            // Each its own, or the first would serve them all.
+            let exposure = format!("+0.{photo}1");
+            let develop = edits(&[("Exposure2012", &exposure)]);
+            queue.put(bench.job(photo, size, look, &develop), true);
+        };
+        let next = || match bench.finished.recv_timeout(limit) {
+            Ok(Finished::Image { job, result, .. }) => {
+                assert!(matches!(result, Ok(Made::Pixels { .. })), "{result:?}");
+                queue.received(&job);
+                (job.photo.0, job.task)
+            }
+            _ => panic!("no image"),
+        };
+        let large = Task::Image(Size::Large, Look::Developed);
+        queue.prioritize(Some(PhotoId(1)), &[], &[]);
+        put(1, Size::Large, Look::Developed);
+        reading.recv_timeout(limit).unwrap();
+        // The user zooms into the next photo.
+        queue.prioritize(Some(PhotoId(2)), &[], &[PhotoId(1)]);
+        put(2, Size::Full, Look::Edited);
+        go.send(()).unwrap();
+        assert_eq!(next(), (2, Task::Image(Size::Full, Look::Edited)));
+        // Again and again, now to have others developed.
+        for photo in 3..6 {
+            reading.recv_timeout(limit).unwrap();
+            queue.prioritize(Some(PhotoId(photo)), &[], &[PhotoId(1)]);
+            put(photo, Size::Large, Look::Developed);
+            go.send(()).unwrap();
+            reading.recv_timeout(limit).unwrap();
+            go.send(()).unwrap();
+            assert_eq!(next(), (photo, large));
+        }
+        // The user rests, and what waits for the same photo does not count.
+        reading.recv_timeout(limit).unwrap();
+        queue.prioritize(Some(PhotoId(1)), &[], &[]);
+        put(1, Size::Full, Look::Edited);
+        go.send(()).unwrap();
+        assert_eq!(next(), (1, large));
+        assert_eq!(next(), (1, Task::Image(Size::Full, Look::Edited)));
     }
 
     #[test]

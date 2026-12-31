@@ -69,18 +69,16 @@ impl Memory {
     }
 
     /// Removes the least recently used images until all together are within
-    /// `limit`, but none of those with every pixel: they are few, on screen or
-    /// next to it, and take long to make again.
-    pub fn trim(&mut self, limit: usize) {
+    /// `limit`, but none that `keep` names, also if those alone are more.
+    pub fn trim(&mut self, limit: usize, keep: impl Fn(ImageKey) -> bool) {
         let mut left = self.used;
         let mut dropped = Vec::new();
-        for key in self
-            .by_age
-            .values()
-            .filter(|(_, size, _)| *size != Size::Full)
-        {
+        for key in self.by_age.values() {
             if left <= limit {
                 break;
+            }
+            if keep(*key) {
+                continue;
             }
             left -= self.images[key].image.rgb.len();
             dropped.push(*key);
@@ -145,20 +143,20 @@ mod tests {
     }
 
     #[test]
-    fn trimming_drops_the_oldest_but_nothing_with_every_pixel() {
+    fn trimming_drops_the_oldest_but_nothing_to_be_kept() {
         let mut memory = Memory::new(1000);
         let full = (PhotoId(0), Size::Full, Look::Edited);
         memory.insert(full, image(100), 1);
         for photo in 1..5 {
             memory.insert(key(photo), image(30), 1);
         }
-        memory.trim(220);
+        memory.trim(220, |key| key == full);
         assert_eq!(memory.used, 220);
         memory.get(key(1));
-        memory.trim(170);
+        memory.trim(170, |key| key == full);
         let kept = [1, 2, 3, 4].map(|photo| memory.get(key(photo)).is_some());
         assert_eq!(kept, [true, false, false, true]);
-        memory.trim(10);
+        memory.trim(10, |key| key == full);
         assert_eq!((memory.used, memory.get(full).is_some()), (100, true));
     }
 

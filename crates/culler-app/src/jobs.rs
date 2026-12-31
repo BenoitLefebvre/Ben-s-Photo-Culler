@@ -118,15 +118,16 @@ const TASKS: [Task; 10] = [
 ];
 
 impl Task {
-    /// Quick work of one photo comes first.
+    /// Quick work of one photo comes first. Every pixel comes before developing,
+    /// which would make somebody who zooms in wait for seconds.
     fn step(self) -> u8 {
         match self {
-            Self::Image(Size::Full, _) => 5,
-            Self::Image(Size::Grid, Look::Developed) => 3,
-            Self::Image(Size::Large, Look::Developed) => 4,
+            Self::Image(Size::Grid, Look::Developed) => 4,
+            Self::Image(_, Look::Developed) => 5,
             Self::Image(Size::Grid, _) => 0,
             Self::Image(Size::Large, _) => 1,
             Self::Metadata => 2,
+            Self::Image(Size::Full, _) => 3,
         }
     }
 

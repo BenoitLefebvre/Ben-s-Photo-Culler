@@ -61,8 +61,9 @@ struct State {
     busy: usize,
     /// How much of `LARGE_LIMIT` they use.
     large: usize,
-    /// Those that develop a RAW.
+    /// Those that develop a RAW, and whether one does so at `Size::Large`.
     developing: usize,
+    developing_large: bool,
     closed: bool,
 }
 
@@ -98,6 +99,11 @@ impl Place {
             Self::Now | Self::LargeNow => false,
             Self::Developing { is_ahead, .. } => is_ahead,
         }
+    }
+
+    /// Whether it develops a RAW at `Size::Large`, which is done alone.
+    fn develops_large(self) -> bool {
+        matches!(self, Self::Developing { share, .. } if share == LARGE_LIMIT)
     }
 
     /// What it uses of `LARGE_LIMIT`.
@@ -161,6 +167,7 @@ impl State {
         self.busy += 1;
         self.large += place.share();
         self.developing += usize::from(matches!(place, Place::Developing { .. }));
+        self.developing_large |= place.develops_large();
         self.ahead += usize::from(place.is_ahead());
         self.large_ahead |= place.is_ahead() && place.share() > 0;
     }
@@ -169,6 +176,7 @@ impl State {
         self.busy -= 1;
         self.large -= place.share();
         self.developing -= usize::from(matches!(place, Place::Developing { .. }));
+        self.developing_large &= !place.develops_large();
         self.ahead -= usize::from(place.is_ahead());
         self.large_ahead &= !(place.is_ahead() && place.share() > 0);
     }
@@ -284,7 +292,9 @@ impl Queue {
     ///
     /// Work ahead of the user leaves one worker free, if there are several, and
     /// only one worker at a time does such work on a photo that takes much
-    /// memory. Of those that take much, no more are given than the decoder does
+    /// memory. So one of two such photos can still be started for the user,
+    /// except while a RAW is developed at `Size::Large`, which is done alone. That
+    /// gives way to the photo being viewed once it is read. Of those that take much, no more are given than the decoder does
     /// at once. Developing a RAW leaves one worker free as well, even if the
     /// user waits for it.
     pub fn next(&self) -> Option<(Job, Place)> {
@@ -320,9 +330,11 @@ impl Queue {
         // The worker itself looks for more, and there is room for only one.
     }
 
-    /// Returns a job, given as `Place::Now` or `Place::Ahead`, that turned out to
-    /// take much memory. It is given again when there is room for that, unless
-    /// the user has gone on to other photos.
+    /// Returns a job that was not finished: one given as `Place::Now` or
+    /// `Place::Ahead` that turned out to take much memory, or one that develops
+    /// a RAW and `is_in_the_way`. It is given again when its turn comes and there
+    /// is room, unless the user has gone on to other photos. The photo being
+    /// viewed always goes before it, so it cannot come back without need.
     pub fn put_back(&self, job: Job, place: Place) {
         let mut state = self.lock();
         state.leave(place);
@@ -343,9 +355,23 @@ impl Queue {
         }
     }
 
-    /// Whether a RAW is being developed, which takes much memory.
-    pub fn is_developing(&self) -> bool {
-        self.lock().developing > 0
+    /// The largest size at which a RAW is being developed, which takes much
+    /// memory.
+    pub fn developing(&self) -> Option<Size> {
+        let state = self.lock();
+        match state.developing {
+            0 => None,
+            _ if state.developing_large => Some(Size::Large),
+            _ => Some(Size::Grid),
+        }
+    }
+
+    /// Whether the photo that the user looks at waits, and is another one than
+    /// that of `job`.
+    pub fn is_in_the_way(&self, job: &Job) -> bool {
+        let state = self.lock();
+        let first = state.waiting.first_key_value();
+        first.is_some_and(|(order, first)| order.0 == Rank::Focused && first.job.photo != job.photo)
     }
 
     /// Whether a job is waiting or being done, for any revision.
@@ -384,6 +410,9 @@ impl Queue {
         for task in TASKS {
             state.remove(&(photo, task));
         }
+        drop(state);
+        // Others may have waited for these to go first.
+        self.changed.notify_all();
     }
 
     /// Drops every waiting job.
@@ -397,8 +426,11 @@ impl Queue {
             busy: state.busy,
             large: state.large,
             developing: state.developing,
+            developing_large: state.developing_large,
             ..State::default()
         };
+        drop(state);
+        self.changed.notify_all();
     }
 
     /// Sends the workers home.
@@ -420,6 +452,7 @@ mod tests {
 
     const GRID: Task = Task::Image(Size::Grid, Look::Original);
     const LARGE: Task = Task::Image(Size::Large, Look::Original);
+    const FULL: Task = Task::Image(Size::Full, Look::Original);
     const RAW_GRID: Task = Task::Image(Size::Grid, Look::Developed);
     const RAW_LARGE: Task = Task::Image(Size::Large, Look::Developed);
 
@@ -607,7 +640,6 @@ mod tests {
 
     #[test]
     fn passing_large_photos_leaves_workers_for_the_last_one() {
-        const FULL: Task = Task::Image(Size::Full, Look::Original);
         let workers = 8;
         let queue = Queue::new(workers);
         let mut busy = Vec::new();
@@ -697,7 +729,7 @@ mod tests {
         let queue = Queue::new(3);
         queue.prioritize(Some(PhotoId(1)), &ids(&[2, 1, 3]), &ids(&[4]));
         for photo in 1..5 {
-            for task in [RAW_LARGE, RAW_GRID, Task::Metadata, LARGE, GRID] {
+            for task in [RAW_LARGE, RAW_GRID, FULL, Task::Metadata, LARGE, GRID] {
                 queue.put(job(photo, task), true);
             }
         }
@@ -706,14 +738,18 @@ mod tests {
             (1, GRID),
             (1, LARGE),
             (1, Task::Metadata),
+            // Zooming in does not wait until the photo is developed.
+            (1, FULL),
             (1, RAW_GRID),
             (1, RAW_LARGE),
             (2, GRID),
             (2, LARGE),
             (2, Task::Metadata),
+            (2, FULL),
             (3, GRID),
             (3, LARGE),
             (3, Task::Metadata),
+            (3, FULL),
             (2, RAW_GRID),
             (2, RAW_LARGE),
             (3, RAW_GRID),
@@ -721,6 +757,7 @@ mod tests {
             (4, GRID),
             (4, LARGE),
             (4, Task::Metadata),
+            (4, FULL),
             (4, RAW_GRID),
             (4, RAW_LARGE),
         ];
@@ -765,11 +802,13 @@ mod tests {
         queue.done(second);
         let (photo, task, large) = take(&queue).unwrap();
         assert_eq!((photo, task), (4, RAW_LARGE));
+        assert_eq!(queue.developing(), Some(Size::Large));
         assert_eq!(take(&queue), None);
         // Quick work goes on beside it.
         queue.put(job(5, LARGE), true);
         assert_eq!(take(&queue).unwrap(), (5, LARGE, Place::Now));
         queue.done(large);
+        assert_eq!(queue.developing(), None);
         assert_eq!(take(&queue).unwrap().0, 3);
         assert_eq!(take(&queue), None);
     }
@@ -777,7 +816,6 @@ mod tests {
     /// Together they would take too much memory.
     #[test]
     fn a_large_photo_is_not_developed_beside_every_pixel_of_another() {
-        const FULL: Task = Task::Image(Size::Full, Look::Edited);
         let queue = Queue::new(8);
         queue.prioritize(Some(PhotoId(1)), &ids(&[2]), &[]);
         queue.put(job(1, FULL), true);
@@ -800,10 +838,10 @@ mod tests {
         for photo in 1..4 {
             queue.put(job(photo, RAW_GRID), false);
         }
-        assert!(!queue.is_developing());
+        assert_eq!(queue.developing(), None);
         let (photo, _, place) = take(&queue).unwrap();
         assert_eq!(photo, 1);
-        assert!(queue.is_developing());
+        assert_eq!(queue.developing(), Some(Size::Grid));
         assert_eq!(take(&queue), None);
         queue.prioritize(None, &ids(&[3]), &[]);
         assert_eq!(take(&queue).unwrap().0, 3);
@@ -863,5 +901,44 @@ mod tests {
         queue.done(place);
         queue.received(&started);
         assert_eq!(order(&queue), []);
+    }
+
+    #[test]
+    fn a_photo_no_longer_developed_is_done_later_or_asked_for_again() {
+        let queue = Queue::new(8);
+        queue.prioritize(Some(PhotoId(2)), &[], &ids(&[1]));
+        queue.put(job(1, RAW_LARGE), true);
+        let (started, place) = queue.next().unwrap();
+        queue.put(job(2, FULL), true);
+        queue.put_back(started, place);
+        assert_eq!(order(&queue), [(2, FULL), (1, RAW_LARGE)]);
+
+        // Left just before it is put back.
+        queue.put(job(3, RAW_LARGE), true);
+        let (left, place) = queue.next().unwrap();
+        queue.prioritize(Some(PhotoId(4)), &[], &[]);
+        queue.put_back(left, place);
+        assert_eq!(order(&queue), []);
+        queue.prioritize(Some(PhotoId(3)), &[], &[]);
+        queue.put(job(3, RAW_LARGE), true);
+        assert_eq!(order(&queue), [(3, RAW_LARGE)]);
+    }
+
+    #[test]
+    fn a_worker_is_woken_when_what_held_it_up_is_forgotten() {
+        let queue = Arc::new(Queue::new(2));
+        queue.prioritize(Some(PhotoId(1)), &ids(&[2, 3]), &[]);
+        queue.put(job(3, GRID), true);
+        let _busy = take(&queue).unwrap();
+        // It may not take the last worker, and nothing may pass it.
+        queue.put(job(1, RAW_LARGE), true);
+        queue.put(job(2, GRID), true);
+        let (sender, found) = std::sync::mpsc::channel();
+        let idle = Arc::clone(&queue);
+        std::thread::spawn(move || sender.send(idle.next().map(|(job, _)| job.photo)));
+        let wait = std::time::Duration::from_millis;
+        assert!(found.recv_timeout(wait(200)).is_err());
+        queue.forget(PhotoId(1));
+        assert_eq!(found.recv_timeout(wait(20_000)), Ok(Some(PhotoId(2))));
     }
 }

@@ -78,7 +78,8 @@ const POLL_COUNT: usize = 500;
 const POLL_TIME: Duration = Duration::from_millis(4);
 
 /// The most bytes of pixels to hold while a RAW is developed, which itself takes
-/// about 1 GB. More than what is on screen. The rest is still there compressed.
+/// about 1 GB. What is on screen or next to it stays even if it is more. The rest
+/// is still there compressed.
 pub(crate) const DEVELOPING_LIMIT: usize = 600_000_000;
 
 /// How long `shutdown` waits for each save, within its limits.
@@ -279,8 +280,8 @@ impl Library {
                 break;
             }
         }
-        if self.tools.queue.is_developing() {
-            self.memory.trim(DEVELOPING_LIMIT);
+        if let Some(size) = self.tools.queue.developing() {
+            self.make_room(size);
         }
         self.update_history();
         if !self.finished.is_empty() {
@@ -288,6 +289,23 @@ impl Library {
         }
         self.ratings.load_more();
         has_changed
+    }
+
+    /// Drops images from memory while a RAW is developed at this size. Those of
+    /// photos on screen stay, or they would be loaded again at once.
+    fn make_room(&mut self, developing: Size) {
+        let (focused, visible, near) = (self.focused, &self.visible, &self.near);
+        let is_on_screen = |id| focused == Some(id) || visible.contains(&id);
+        if developing == Size::Large {
+            // Three could take more than the whole limit. They are asked for
+            // again, but wait until this is done, unlike beside a thumbnail.
+            self.memory
+                .retain(|(id, size, _)| size != Size::Full || is_on_screen(id));
+        }
+        // The large images of the photos next to it are asked for in every frame.
+        self.memory.trim(DEVELOPING_LIMIT, |(id, ..)| {
+            is_on_screen(id) || near.contains(&id)
+        });
     }
 
     /// The photos of the folder, sorted by path.

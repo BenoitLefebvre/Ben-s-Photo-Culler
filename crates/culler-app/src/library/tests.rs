@@ -1,11 +1,13 @@
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
 
 use culler_core::Sidecar;
 use culler_xmp::{Change, Rating, XmpData, parse};
 use tempfile::TempDir;
 
 use super::*;
+use crate::jobs::{Job, Source};
 use crate::sidecars::SidecarEvent;
 use crate::watch::Changes;
 
@@ -327,4 +329,82 @@ fn undo_writes_no_rating_that_nobody_gave() {
         assert_eq!(by_hand.on_disk("0000.jpg"), five, "{problem:?}");
         assert_eq!(by_hand.library.photos[0].xmp.rating, five);
     }
+}
+
+/// In a view with all three photos zoomed in, and with images of another one.
+#[test]
+fn room_for_developing_is_not_made_on_screen() {
+    let mut by_hand = ByHand::new(4);
+    let ids = by_hand.ids();
+    let library = &mut by_hand.library;
+    // No workers, so that the test says how long something is developed.
+    library.tools.queue.close();
+    library.tools = Arc::new(Tools {
+        queue: Queue::new(8),
+        decoder: Box::new(DecoderPool::new("/does/not/exist".into(), 1)),
+        cache: Cache::new(1),
+        outbox: Arc::clone(&library.tools.outbox),
+    });
+    library.set_priority(Some(ids[0]), &ids[1..2], &ids[2..3]);
+    // Each counts, but the test itself needs the memory only once.
+    let image = |megabytes: usize| {
+        Arc::new(PixelBuf {
+            rgb: vec![0; megabytes * 1_000_000],
+            ..PixelBuf::default()
+        })
+    };
+    let (big, small) = (image(300), image(10));
+    let images = [
+        (ids[0], Size::Full, &big),
+        (ids[0], Size::Large, &small),
+        (ids[1], Size::Grid, &small),
+        (ids[2], Size::Full, &big),
+        (ids[2], Size::Large, &small),
+        // Used last, but not to be seen.
+        (ids[3], Size::Large, &big),
+    ];
+    let mut kept_while = |developing: Option<Size>| {
+        for (id, size, image) in &images {
+            let key = (*id, *size, Look::Original);
+            library.memory.insert(key, Arc::clone(image), 1);
+        }
+        let place = developing.map(|size| {
+            let source = Source {
+                path: PathBuf::new(),
+                root: Path::new("").into(),
+                is_recursive: false,
+                size: 0,
+                modified: SystemTime::UNIX_EPOCH,
+            };
+            let job = Job {
+                photo: ids[0],
+                task: Task::Image(size, Look::Developed),
+                revision: 1,
+                fill: false,
+                source: Arc::new(source),
+                recipe: Arc::default(),
+                dimensions: None,
+            };
+            library.tools.queue.put(job, true);
+            let (job, place) = library.tools.queue.next().unwrap();
+            library.tools.queue.received(&job);
+            place
+        });
+        library.poll();
+        let kept = images.map(|(id, size, _)| {
+            let key = (id, size, Look::Original);
+            library.memory.get(key).is_some()
+        });
+        if let Some(place) = place {
+            library.tools.queue.done(place);
+        }
+        kept
+    };
+    // Every pixel of the neighbour is only a head start.
+    let large = [true, true, true, false, true, false];
+    assert_eq!(kept_while(Some(Size::Large)), large);
+    // Beside a thumbnail it would be decoded again at once.
+    let small = [true, true, true, true, true, false];
+    assert_eq!(kept_while(Some(Size::Grid)), small);
+    assert_eq!(kept_while(None), [true; 6]);
 }
