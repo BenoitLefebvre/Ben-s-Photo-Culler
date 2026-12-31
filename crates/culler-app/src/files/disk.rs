@@ -26,8 +26,8 @@ use std::time::{Duration, SystemTime};
 
 use blake3::{Hash, Hasher};
 use culler_core::file_name_key;
-use culler_core::files::Entry;
-use rustix::fs::{CWD, RenameFlags, renameat_with};
+use culler_core::files::{self, Entry};
+use rustix::fs::{Access, CWD, RenameFlags, renameat_with};
 use rustix::io::Errno;
 use tempfile::TempPath;
 
@@ -58,6 +58,11 @@ const MOST_HOURS: u32 = 14;
 /// Moments at which the tests step in.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Moment {
+    /// The worker is about to take the next step, or to take one back. The path
+    /// is that of the file as it is now.
+    Step,
+    /// The journal was written or flushed.
+    Noted,
     /// All is written to the temporary file, which is the path given.
     Copied,
     /// The temporary file has the right content.
@@ -182,11 +187,7 @@ fn is_missing(folder: &Path) -> bool {
 ///
 /// If the connection to a network drive breaks, an error can come although
 /// the file has its new name. Look for it at both places then.
-pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    rename_with(from, to, &|_, _| Ok(()))
-}
-
-fn rename_with(from: &Path, to: &Path, hook: Hook) -> io::Result<()> {
+pub(crate) fn rename_with(from: &Path, to: &Path, hook: Hook) -> io::Result<()> {
     if !fs::symlink_metadata(from)?.is_file() {
         return Err(NOT_A_FILE.into());
     }
@@ -205,7 +206,7 @@ fn rename_with(from: &Path, to: &Path, hook: Hook) -> io::Result<()> {
 /// then renames over that. Another app that writes into the empty file just
 /// between the last look at it and the rename would lose that. It would have
 /// to open, within microseconds, a file that it did not make. A crash before
-/// the rename leaves the empty file, see `rename_new`.
+/// the rename leaves the empty file, see `rename_with`.
 fn rename_in_two_steps(from: &Path, to: &Path, hook: Hook) -> io::Result<()> {
     // A change of case only: claiming the name would find the file itself.
     if is_other_spelling(from, to)? {
@@ -444,12 +445,18 @@ pub(crate) fn copy<'a>(
 }
 
 impl<'a> Copied<'a> {
+    /// The number of the file on its drive, which it keeps when it gets its name,
+    /// unless it is empty.
+    pub(crate) fn number(&self) -> u64 {
+        self.stamp.file
+    }
+
     /// Gives the copy its name, unless that is taken by now or one of the two
     /// files changed. On an error there is no copy, with one exception: a
     /// network drive can report an error although the file has its new name.
     /// The complete copy is there then, and the source as well.
     ///
-    /// What lasts: as for `rename_new`, the name survives a power cut only
+    /// What lasts: as for `rename_with`, the name survives a power cut only
     /// once the folder was flushed. `Placed::remove_source` does that itself.
     pub(crate) fn place(self) -> Result<Placed<'a>, Problem> {
         self.source.check(self.hash)?;
@@ -537,6 +544,36 @@ impl Placed<'_> {
     }
 }
 
+/// Takes the file `to` for a copy of `from` if both have the same content, after
+/// a crash. All that `copy` and `place` find out is found out here by reading
+/// both, so the source can be removed by the same checks.
+pub(crate) fn compare<'a>(from: &Path, to: &Path, hook: Hook<'a>) -> Result<Placed<'a>, Problem> {
+    let metadata = fs::symlink_metadata(from).map_err(|e| Problem::new(e, &[from]))?;
+    let copy = fs::symlink_metadata(to).map_err(|e| Problem::new(e, &[to]))?;
+    if !metadata.is_file() || !copy.is_file() {
+        return Err(Problem::Io(NOT_A_FILE.into()));
+    }
+    let source = Source::look(from, &metadata);
+    let stamp = Stamp::new(&copy);
+    let stop = AtomicBool::new(false);
+    if stamp.size != source.stamp.size {
+        return Err(Problem::Different);
+    }
+    let hash = hash_of(from, &stop)?;
+    if hash_of(to, &stop)? != hash {
+        return Err(Problem::Different);
+    }
+    source.check(hash)?;
+    check_copy(to, &stamp)?;
+    Ok(Placed {
+        source,
+        to: to.to_owned(),
+        stamp,
+        hash,
+        hook,
+    })
+}
+
 /// Fails unless the copy at `path` is as `stamp` says.
 fn check_copy(path: &Path, stamp: &Stamp) -> Result<(), Problem> {
     match Stamp::of(path).map_err(|error| Problem::new(error, &[path])) {
@@ -605,7 +642,7 @@ fn keep_out_of_cache(file: &File) {
 /// Has the drive itself write everything down. Where it cannot be told to, as
 /// on a network drive, at least everything is sent there. Returns whether one
 /// of the two was done: some drives can do neither.
-fn flush(file: &File) -> io::Result<bool> {
+pub(crate) fn flush(file: &File) -> io::Result<bool> {
     flush_with(file, &|| Ok(()))
 }
 
@@ -724,6 +761,82 @@ pub(crate) fn list(folder: &Path) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// What the file at `path` is recognized by later. Fails if it is not a regular
+/// file.
+pub(crate) fn stamp(path: &Path) -> io::Result<files::Stamp> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(NOT_A_FILE.into());
+    }
+    Ok(files::Stamp {
+        size: metadata.len(),
+        modified: metadata.modified()?,
+        number: metadata.ino(),
+    })
+}
+
+/// Whether a file looked up later is still the same one, unchanged. For an empty
+/// file the number does not count: some drives do not keep it.
+pub(crate) fn is_same_state(before: &files::Stamp, now: &files::Stamp) -> bool {
+    let is_file = before.number == now.number || before.size == 0;
+    is_file && before.size == now.size && before.modified == now.modified
+}
+
+/// Fails if the user has locked the file or folder in the Finder: it can then be
+/// neither renamed nor deleted.
+pub(crate) fn check_unlocked(path: &Path) -> Result<(), Problem> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| Problem::new(error, &[path]))?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        // UF_IMMUTABLE, UF_APPEND, and the same two set by the system.
+        const LOCKED: u32 = 0x2 | 0x4 | 0x2_0000 | 0x4_0000;
+        if metadata.st_flags() & LOCKED != 0 {
+            return Err(Problem::Locked);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = metadata;
+    Ok(())
+}
+
+/// Fails if files cannot be added to the folder or taken out of it.
+///
+/// What lasts: nothing, but a folder is seldom locked while work goes on.
+pub(crate) fn check_writable(folder: &Path) -> Result<(), Problem> {
+    let inside = folder.join("x");
+    let failed = |error: Errno| Problem::new(error.into(), &[&inside]);
+    rustix::fs::access(folder, Access::WRITE_OK | Access::EXEC_OK).map_err(failed)?;
+    check_unlocked(folder)
+}
+
+/// Gives a folder another name in the same place. Fails with `AlreadyExists` if
+/// the name is taken.
+pub(crate) fn rename_folder(from: &Path, to: &Path, hook: Hook) -> io::Result<()> {
+    let own = fs::symlink_metadata(from)?;
+    if !own.is_dir() {
+        return Err(ErrorKind::NotADirectory.into());
+    }
+    hook(Moment::BeforeName, to)?;
+    // The other name can be the same but for case or accents.
+    let is_free = || match fs::symlink_metadata(to) {
+        Ok(other) => is_same(&own, &other),
+        Err(error) => error.kind() == ErrorKind::NotFound,
+    };
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        // Some drives cannot do it in one step. All that a plain rename could
+        // replace, between the look and the rename, is an empty folder.
+        Err(Errno::EXIST | Errno::NOTSUP | Errno::OPNOTSUPP | Errno::INVAL) if is_free() => {
+            fs::rename(from, to)
+        }
+        Err(Errno::NOTSUP | Errno::OPNOTSUPP | Errno::INVAL) => {
+            Err(ErrorKind::AlreadyExists.into())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Whether both paths lead to the same folder, by whatever links and
 /// spellings. Fails if one is not a folder.
 ///
@@ -794,7 +907,7 @@ fn names_in(folder: &Path) -> HashMap<String, Vec<OsString>> {
     names
 }
 
-fn folder(path: &Path) -> &Path {
+pub(crate) fn folder(path: &Path) -> &Path {
     path.parent()
         .filter(|folder| !folder.as_os_str().is_empty())
         .unwrap_or(Path::new("."))

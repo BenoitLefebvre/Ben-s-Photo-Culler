@@ -16,6 +16,11 @@ mod drive;
 use drive::Drive;
 
 const NO_HOOK: Hook<'static> = &|_, _| Ok(());
+/// Without a hook.
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    rename_with(from, to, NO_HOOK)
+}
+
 const TAGS: &str = "com.apple.metadata:_kMDItemUserTags";
 
 /// Runs each check of the list as a test of its own on the Mac's drive.
