@@ -436,11 +436,11 @@ pub fn sharpness(gray: &GrayPicture, points: &[FocusArea]) -> Sharpness;
 ```
 
 The measure, for a picture `w` wide, with `px = 4096 / w`:
-1. Brightness only; 13 by 13 tiles of 64/px pixels around the focus point (the median of the areas).
+1. Brightness only; 13 by 13 tiles of 64/px pixels around the focus point (the focus area nearest to the median of all; between two groups there is only background).
 2. Gradients `m1` and `m2` (central differences) after a blur with sigma 1 and sigma 2. An edge pixel is a local maximum of `m1` across the edge, with `m1` above 5 gray levels (6 in a picture over 2,048 wide).
 3. `r = (m1/m2)^2`, kept within 1.0005 to 4.8; width = `sqrt(max(0, (4 - r) / (r - 1))) * px`.
 4. Per tile the median width, if it has at least 24/px edge pixels in a picture up to 2,048 wide, else 24; the same for each of 4 edge directions with half as many.
-5. Over the tiles within 5 tiles of the focus point, at least 5 of them: A = 30th percentile of the widths, D = the largest of the four directions' 30th percentiles. Score = (A + D) / 2.
+5. Over the tiles within 5 tiles of the focus point, at least 5 of them: A = 30th percentile of the widths, D = the largest of the four directions' 30th percentiles. Score = (A + D) / 2. If no direction has 5 tiles: sharp if A alone is within the sharp limit, blurred if A / 2 is above the blurred limit, else not sure.
 6. Over 2,048 wide with fewer than 5 usable tiles: halve the picture and try again, at most twice. Still too few: not sure.
 7. Up to 2,048 wide: sharp up to 1.9, blurred above 2.65. Wider: sharp up to 1.3, blurred above 1.9. Between: not sure.
 
