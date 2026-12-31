@@ -20,6 +20,12 @@ impl Library {
         })
     }
 
+    /// Whether the photo's sidecar was tried, but never could be read.
+    pub fn is_sidecar_unreadable(&self, id: PhotoId) -> bool {
+        let state = self.states.get(&id);
+        state.is_some_and(|state| state.is_answered && !state.is_sidecar_known)
+    }
+
     /// Like `metadata`, to look at only.
     pub fn known(&self, id: PhotoId) -> Option<&Metadata> {
         self.states.get(&id)?.metadata.as_deref()

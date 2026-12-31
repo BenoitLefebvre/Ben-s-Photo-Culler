@@ -181,7 +181,8 @@ pub struct CullerApp {
     /// this is a double click.
     first_click: Option<Cell>,
     /// The button went down beside an open menu, so the click closes that menu and
-    /// does nothing to photos or folders.
+    /// does nothing to photos or folders. Whatever a click outside of menus does to
+    /// them must check this first: `response.clicked() && !app.is_dismissing`.
     pub(crate) is_dismissing: bool,
     /// The pointer was used, and another click may follow. Until then nothing
     /// that a click causes may move the cells: see `settle`.

@@ -82,6 +82,7 @@ fn facts<'a>(library: &'a Library, photo: &'a Photo) -> Facts<'a> {
             color_mode: metadata.color_mode.map(color_mode),
             keywords: &metadata.keywords,
             copyright: metadata.copyright.as_deref().unwrap_or_default(),
+            is_sidecar_unreadable: false,
         });
     // From the sidecar, or if it has none, from the XMP in the file. EXIF and
     // IPTC come after these.
@@ -91,6 +92,7 @@ fn facts<'a>(library: &'a Library, photo: &'a Photo) -> Facts<'a> {
     if let Some(copyright) = &photo.xmp.copyright {
         read.copyright = copyright;
     }
+    read.is_sidecar_unreadable = library.is_sidecar_unreadable(photo.id);
     Facts { read: Some(read) }
 }
 

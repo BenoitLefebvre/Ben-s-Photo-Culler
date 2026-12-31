@@ -204,6 +204,7 @@ fn rows_do_not_move_under_the_pointer() {
     let is_new = |text: &&String| text.starts_with("Yellow") || text.starts_with("2 stars");
     assert_eq!(listed.iter().find(is_new), None);
     assert_eq!(window.harness.get_by_label("3 stars (1)").rect(), row);
+    window.harness.get_by_label("Ratings, more to list");
     window.click("3 stars (1)");
     assert_eq!(window.shown(), ["c"]);
 
@@ -222,6 +223,7 @@ fn rows_do_not_move_under_the_pointer() {
         "JPEG (5)",
     ];
     assert_eq!(options(&window), expected);
+    assert!(has(&window, "Ratings"), "nothing more to list");
     window.press(Key::Escape);
     window.click("Filter");
     assert!(!has(&window, "No rating (0)"));
@@ -394,6 +396,19 @@ fn the_click_that_closes_a_menu_does_nothing_else() {
     window.click("Open the folder Photos");
     assert!(has(&window, "Close the folder Photos"));
 
+    // Nor does it leave the folder by the path bar, which would clear the checks.
+    let folder = window.app().settings.last_folder.clone();
+    for part in ["var", "Go to the parent folder (Cmd+Up)"] {
+        window.filter_by(&[(Section::Ratings, Value::Missing)]);
+        window.right_click("sub, folder");
+        window.click(part);
+        assert!(!is_open(&window), "{part}");
+        assert_eq!(window.app().settings.last_folder, folder, "{part}");
+        assert!(window.app().filter.is_on(), "{part}");
+    }
+    window.app().set_filter(Default::default());
+    window.harness.run();
+
     // Both halves of the click in one frame.
     window.click("Filter");
     window.harness.run_steps(40);
@@ -499,6 +514,25 @@ fn photos_that_are_not_read_yet_wait_for_checks_that_need_it() {
 }
 
 #[test]
+fn a_section_opened_too_early_fills_under_the_pointer() {
+    let fixture = Fixture::with(&["a.jpg", "b.jpg"]);
+    let gate = Gate::new();
+    let mut config = fixture.window_config();
+    config.library.decoder = gate.decoder();
+    let mut window = fixture.window_with(config);
+    window.until("the list", |app| app.selection.visible().len() == 2);
+    window.click("Filter");
+    window.click("Orientation, 2 left to read");
+    let header = "Orientation, 2 left to read";
+    let header = window.harness.get_by_label(header).rect();
+    window.harness.hover_at(header.center());
+    window.harness.run();
+    gate.open();
+    window.until("the photos", |app| app.library.progress() == (2, 2));
+    window.until_text("Landscape (2)");
+}
+
+#[test]
 fn shapes_are_those_after_rotation_and_crop() {
     let fixture = Fixture::with(&["plain.jpg", "cropped.jpg", "turned.jpg", "both.jpg"]);
     let turned = RgbImage::from_pixel(60, 40, Rgb(RED));
@@ -596,6 +630,7 @@ fn keywords_and_copyright_come_from_the_sidecar_or_else_the_file() {
     assert_eq!(window.shown(), ["a", "b", "d"]);
     window.click("All keywords");
     assert_eq!(window.shown(), ["a"]);
+    window.harness.get_by_label_contains("1 of 5 photos");
     window.click("Dance (2)");
     assert_eq!(window.shown(), ["a", "d"]);
     window.click("Clear all checks");
@@ -606,6 +641,33 @@ fn keywords_and_copyright_come_from_the_sidecar_or_else_the_file() {
         ["a", "b", "d"],
         "any of them is enough again"
     );
+    window.click("Clear all checks");
+    window.click("All keywords");
+    window.harness.get_by_label_contains("5 photos  ·");
+    let of_all = window.harness.query_by_label_contains("of 5 photos");
+    assert!(of_all.is_none(), "that alone hides nothing");
+}
+
+#[test]
+fn an_unreadable_sidecar_does_not_mean_no_keywords() {
+    let fixture = Fixture::with(&["a.jpg", "b.jpg"]);
+    fixture.write("a.xmp", "<x:xmpmeta");
+    let mut window = wide(&fixture, 2);
+    window.click("Filter");
+    let sections = [Section::Keywords, Section::Copyright];
+    let expected = [
+        "No keywords (1)",
+        "Unknown (1)",
+        "No copyright (1)",
+        "Unknown (1)",
+    ];
+    assert_eq!(options_of(&mut window, &sections), expected);
+    window.click("No keywords (1)");
+    assert_eq!(window.shown(), ["b"]);
+    fixture.write("a.xmp", about(&["Cake"], "Someone"));
+    window.harness.hover_at(pos2(900.0, 500.0));
+    window.until_text("Cake (1)");
+    window.harness.get_by_label("Someone (1)");
 }
 
 #[test]

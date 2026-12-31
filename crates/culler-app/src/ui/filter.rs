@@ -1,6 +1,6 @@
 //! The filter button, its menu, and what the filter is set to.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::DateTime;
 use culler_core::{ColorMode, Filter, Options, Section, Value};
@@ -30,10 +30,12 @@ const GAP: f32 = 7.0;
 
 /// What the menu lists while it is open. A row must not move away from under the
 /// pointer, so none is taken out until the menu is shut, and new ones wait while
-/// the pointer is on the list.
+/// the pointer is on the list. Only a section without any takes them at once.
 #[derive(Default)]
 pub struct MenuState {
     rows: BTreeMap<Section, Options>,
+    /// The sections with rows that wait.
+    waiting: BTreeSet<Section>,
     /// Which count all of them are from.
     number: Option<usize>,
     /// Where the list was in the last frame.
@@ -48,12 +50,15 @@ impl MenuState {
         if self.number == Some(summary.number) {
             return;
         }
-        let mut is_complete = true;
+        self.waiting.clear();
         for (&section, options) in &summary.options {
             let rows = self.rows.entry(section).or_default();
-            is_complete &= rows.follow(options, may_add(section));
+            let may_add = may_add(section) || rows.values.is_empty();
+            if !rows.follow(options, may_add) {
+                self.waiting.insert(section);
+            }
         }
-        self.number = is_complete.then_some(summary.number);
+        self.number = self.waiting.is_empty().then_some(summary.number);
     }
 
     fn is_wanted(&self, value: &Value) -> bool {
@@ -206,7 +211,8 @@ fn all_keywords(ui: &Ui, row: Rect, is_checked: &mut bool) {
     );
     check_box(painter, square, *is_checked);
     painter.galley(at, text, theme::TEXT);
-    let tip = "Show only photos that have every checked keyword";
+    let tip = "Show only photos that have every checked keyword. If “No keywords” is \
+               checked too, photos without keywords are shown as well.";
     if response.on_hover_text(tip).clicked() {
         *is_checked = !*is_checked;
     }
@@ -221,7 +227,10 @@ fn show_section(ui: &mut Ui, app: &mut CullerApp, menu: &mut MenuState, section:
     if checked > 0 && !is_open {
         notes.push(format!("{} checked", count(checked)));
     }
-    if options.unread > 0 {
+    // Only one of these, or they would reach the title.
+    if menu.waiting.contains(&section) {
+        notes.push("more to list".to_owned());
+    } else if options.unread > 0 {
         notes.push(format!("{} left to read", count(options.unread)));
     }
     let has_search = section == Section::Keywords && options.values.len() > MANY;
@@ -481,6 +490,7 @@ fn name(section: Section, value: &Value) -> String {
         // A copyright notice can have several lines.
         Value::Name(name) => return name.text().split_whitespace().collect::<Vec<_>>().join(" "),
         Value::Iso(iso) => return iso.to_string(),
+        Value::Unknown => "Unknown",
         Value::Missing => match section {
             Section::Labels => "No label",
             Section::Ratings => "No rating",

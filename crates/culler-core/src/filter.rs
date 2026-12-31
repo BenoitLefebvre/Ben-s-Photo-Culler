@@ -104,6 +104,8 @@ pub enum Value {
     Iso(u32),
     /// The photo has none, or it is not known.
     Missing,
+    /// The photo may have some, but that cannot be read.
+    Unknown,
     // After `Missing`, because it is listed after "No rating".
     Rejected,
 }
@@ -200,6 +202,9 @@ pub struct ReadFacts<'a> {
     /// In any order and spelling, with repeats.
     pub keywords: &'a [String],
     pub copyright: &'a str,
+    /// The sidecar cannot be read, and it may have other keywords and another
+    /// copyright notice than these.
+    pub is_sidecar_unreadable: bool,
 }
 
 /// The checked values of each section. The default filters nothing out.
@@ -364,7 +369,7 @@ impl<'a> Tally<'a> {
         let mut passes = true;
         for (&section, count) in &mut self.counts {
             let mut found = 0;
-            let mut is_missing = false;
+            let mut has_none = false;
             let mut places = Vec::new();
             let is_read = each_value(section, photo, facts, |value| {
                 let known = match value {
@@ -373,7 +378,7 @@ impl<'a> Tally<'a> {
                         return;
                     }
                     Found::Value(value) => {
-                        is_missing = value == Value::Missing;
+                        has_none = matches!(value, Value::Missing | Value::Unknown);
                         count.values.entry(value).or_default()
                     }
                 };
@@ -391,7 +396,7 @@ impl<'a> Tally<'a> {
             count.unread += usize::from(!is_read);
             passes &= count.needed.is_none_or(|needed| {
                 // One without keywords is not asked for all of them.
-                found > 0 && (is_missing || found >= needed)
+                found > 0 && (has_none || found >= needed)
             });
         }
         passes
@@ -469,6 +474,9 @@ fn each_value<'a>(
                 text => Found::Name(text),
             };
             match section {
+                Section::Keywords | Section::Copyright if read.is_sidecar_unreadable => {
+                    one(Some(Value::Unknown));
+                }
                 Section::Keywords if read.keywords.is_empty() => visit(name("")),
                 Section::Keywords => read.keywords.iter().map(|text| name(text)).for_each(visit),
                 Section::Copyright => visit(name(read.copyright)),
@@ -881,6 +889,26 @@ mod tests {
             ..Filter::default()
         };
         assert!(!filter.is_on(), "that hides nothing by itself");
+    }
+
+    #[test]
+    fn what_an_unreadable_sidecar_says_is_unknown() {
+        let keywords = ["Cake".to_owned()];
+        let facts = ReadFacts {
+            keywords: &keywords,
+            copyright: "Someone",
+            is_sidecar_unreadable: true,
+            ..ReadFacts::default()
+        };
+        let photos = read(vec![facts, ReadFacts::default()]);
+        for section in [Section::Keywords, Section::Copyright] {
+            let listed = options(&photos, &Filter::default(), section);
+            assert_eq!(listed.values, [(Value::Missing, 1), (Value::Unknown, 1)]);
+            let mut filter = filter(&[(section, Value::Unknown), (section, name("Cake"))]);
+            filter.all_keywords = true;
+            assert!(passes(&filter, &photos[0].0, &photos[0].1));
+            assert!(!passes(&filter, &photos[1].0, &photos[1].1));
+        }
     }
 
     #[test]
