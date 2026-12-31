@@ -47,11 +47,13 @@ impl Library {
     pub fn undo(&mut self) -> Vec<PhotoId> {
         let mut kept = Kept::default();
         let mut changed = Vec::new();
+        let edit = self.undo.undo().unwrap_or_default();
+        self.step_clocks(&edit.clocks, true);
         for Item {
             photo,
             rating,
             label,
-        } in self.undo.undo().unwrap_or_default().items
+        } in edit.items
         {
             let Some(&index) = self.index.get(&photo) else {
                 continue;
@@ -85,7 +87,9 @@ impl Library {
     pub fn redo(&mut self) -> Vec<PhotoId> {
         self.notice = None;
         let mut changed = Vec::new();
-        for item in self.undo.redo().unwrap_or_default().items {
+        let edit = self.undo.redo().unwrap_or_default();
+        self.step_clocks(&edit.clocks, false);
+        for item in edit.items {
             if let Some(&index) = self.index.get(&item.photo) {
                 let after = Change {
                     rating: item.rating.map(|step| step.after),

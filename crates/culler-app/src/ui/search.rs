@@ -9,8 +9,8 @@ use eframe::egui::{
     Stroke, TextBuffer, TextEdit, TextStyle, Ui, Vec2, vec2,
 };
 
-use super::marks;
 use super::status::{count, plural};
+use super::{clocks, marks};
 use crate::app::{CullerApp, Mode, NameSearch};
 use crate::command;
 use crate::theme;
@@ -254,6 +254,12 @@ pub fn finds_nothing(app: &CullerApp) -> bool {
 
 /// The menu of a photo on right click.
 pub fn copy_menu(response: &Response, app: &mut CullerApp, id: PhotoId) {
+    let asked = response.id.with("highlighted at the click");
+    if response.secondary_clicked() {
+        let photos = app.targets_of_click(id);
+        let ctx = &response.ctx;
+        ctx.data_mut(|data| data.insert_temp(asked, photos));
+    }
     Popup::context_menu(response).show(|ui| {
         let photos = app.targets_of_click(id);
         let names = match photos.len() {
@@ -276,5 +282,8 @@ pub fn copy_menu(response: &Response, app: &mut CullerApp, id: PhotoId) {
                 app.copy_names(&photos, with_extensions);
             }
         }
+        ui.separator();
+        let asked: Option<Vec<PhotoId>> = ui.data(|data| data.get_temp(asked));
+        clocks::same_moment(ui, app, &asked.unwrap_or(photos));
     });
 }

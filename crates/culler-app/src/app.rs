@@ -4,6 +4,7 @@
 //! draws. Nothing here reads a file or waits. A new frame is asked for by
 //! `Library` and `Tree` when they have news, and by egui for input.
 
+mod clocks;
 mod filter;
 mod folders;
 mod inspect;
@@ -38,6 +39,7 @@ use crate::ui::filter_bar::{BarState, Choices};
 use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
+pub(crate) use clocks::{AROUND, Cameras, ClockWindow, Draft, Moment};
 use inspect::Inspection;
 pub(crate) use inspect::why_no_focus;
 use loupe::LoupeState;
@@ -166,6 +168,7 @@ pub struct CullerApp {
     pub(crate) filter_choices: Choices,
     pub(crate) loupe: LoupeState,
     pub(crate) stacks: StackState,
+    pub(crate) clocks: ClockWindow,
     pub(crate) inspection: Inspection,
     pub(crate) message: Message,
     pub(crate) icons: Icons,
@@ -236,7 +239,8 @@ impl CullerApp {
         theme::apply(ctx);
         let waker = ctx.clone();
         let wake = Arc::new(move || waker.request_repaint_after(WAKE_DELAY));
-        let library = Library::new(config.library, wake.clone());
+        let mut library = Library::new(config.library, wake.clone());
+        library.set_clocks(config.settings.clocks.clone());
         let tree = Tree::new(config.places, config.volumes, wake.clone());
         let waker = ctx.clone();
         let exposures = Exposures::new(move || waker.request_repaint());
@@ -258,6 +262,7 @@ impl CullerApp {
             filter_choices: Choices::default(),
             loupe: LoupeState::default(),
             stacks: StackState::default(),
+            clocks: ClockWindow::default(),
             inspection: Inspection::new(exposures),
             message: Message::default(),
             icons,
@@ -316,6 +321,7 @@ impl CullerApp {
         self.textures.clear();
         self.held.clear();
         self.stacks = StackState::default();
+        self.clocks = ClockWindow::default();
         self.clicked = None;
         self.last_click = None;
         self.first_click = None;
@@ -399,16 +405,8 @@ impl CullerApp {
             Command::ToggleWarnings => {
                 self.inspection.shows_warnings = !self.inspection.shows_warnings;
             }
-            Command::Undo => {
-                let changed = self.library.undo();
-                self.refresh();
-                self.tell_what_changed("Undone", &changed);
-            }
-            Command::Redo => {
-                let changed = self.library.redo();
-                self.refresh();
-                self.tell_what_changed("Redone", &changed);
-            }
+            Command::Undo => self.step_history("Undone", Library::undo),
+            Command::Redo => self.step_history("Redone", Library::redo),
         }
     }
 

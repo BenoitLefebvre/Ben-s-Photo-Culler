@@ -38,7 +38,8 @@ pub struct Photo {
     pub modified_day: i64,
     pub sidecar: SidecarPath,
     pub xmp: XmpData,
-    /// Capture time in seconds, once the metadata has been read.
+    /// Capture time in seconds, once the metadata has been read. This is the
+    /// right time: if the camera's clock has a correction, it is in here.
     pub captured: Option<i64>,
     /// How far into that second, in billionths. `None` if the file does not
     /// say, which is not the same as 0.

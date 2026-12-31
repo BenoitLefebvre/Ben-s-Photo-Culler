@@ -37,6 +37,28 @@ impl CameraKey {
         })
     }
 
+    /// The camera's model. Empty if only the serial number is known.
+    pub fn model(&self) -> &str {
+        self.0.split('\n').next().unwrap_or_default()
+    }
+
+    /// Whether other bodies of the model count as other cameras.
+    pub fn has_serial(&self) -> bool {
+        self.0.contains('\n')
+    }
+
+    /// All of it, to be remembered. `from_text` makes the same key of it.
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+
+    pub fn from_text(text: &str) -> Self {
+        match text.split_once('\n') {
+            Some((model, serial)) => Self::new(model, Some(serial)),
+            None => Self::new(text, None),
+        }
+    }
+
     fn is_unknown(&self) -> bool {
         self.0.is_empty()
     }
@@ -219,6 +241,21 @@ mod tests {
 
     fn grouped(shots: &[Shot]) -> Vec<Vec<u32>> {
         numbers(&Stacks::default().group(shots, GAP))
+    }
+
+    #[test]
+    fn a_camera_is_the_same_after_being_remembered() {
+        for (model, serial, has_serial) in [
+            ("X-1", Some(" 4711 "), true),
+            ("X-1", Some("000"), false),
+            ("X-1", None, false),
+            ("", Some("4711"), true),
+            ("", None, false),
+        ] {
+            let key = CameraKey::new(model, serial);
+            assert_eq!(CameraKey::from_text(key.text()), key);
+            assert_eq!((key.model(), key.has_serial()), (model, has_serial));
+        }
     }
 
     #[test]

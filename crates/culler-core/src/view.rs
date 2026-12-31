@@ -40,15 +40,18 @@ pub fn visible(
     sort: Sort,
     held: &HashMap<PhotoId, Photo>,
 ) -> Vec<PhotoId> {
-    let mut shown: Vec<(NameKey, &Photo)> = photos
+    let mut shown: Vec<(Taken, &Photo)> = photos
         .iter()
         .filter_map(|photo| {
             let held = held.get(&photo.id);
             held.or_else(|| is_match(photo).then_some(photo))
         })
-        .map(|photo| (name_key(&photo.primary), photo))
+        .map(|photo| {
+            let taken = Taken::new(photo, photo.captured, photo.captured_nanos);
+            (taken, photo)
+        })
         .collect();
-    shown.sort_unstable_by(|(a_name, a), (b_name, b)| {
+    shown.sort_unstable_by(|(a_taken, a), (b_taken, b)| {
         let directed = |order: Ordering| {
             if sort.descending {
                 order.reverse()
@@ -57,25 +60,57 @@ pub fn visible(
             }
         };
         let by_key = match sort.key {
-            SortKey::Captured => match (a.captured, b.captured) {
-                (Some(a_time), Some(b_time)) => {
-                    directed((a_time, a.captured_nanos).cmp(&(b_time, b.captured_nanos)))
-                }
-                // Known before unknown, whatever the direction.
-                (a, b) => b.is_some().cmp(&a.is_some()),
-            },
-            SortKey::Name => directed(a_name.cmp(b_name)),
+            SortKey::Captured => a_taken.by_time(b_taken, directed),
+            SortKey::Name => directed(a_taken.name.cmp(&b_taken.name)),
             SortKey::Rating => directed(rating(a).cmp(&rating(b))),
             SortKey::Size => directed(a.size.cmp(&b.size)),
             SortKey::Modified => directed(a.modified.cmp(&b.modified)),
         };
-        // The path settles names that differ only in case or leading zeros,
-        // and equal names of different folders.
-        by_key
-            .then_with(|| a_name.cmp(b_name))
-            .then_with(|| a.primary.cmp(&b.primary))
+        by_key.then_with(|| a_taken.by_name(b_taken))
     });
     shown.into_iter().map(|(_, photo)| photo.id).collect()
+}
+
+/// What decides where a photo stands among others in the order of time.
+pub struct Taken<'a> {
+    time: Option<i64>,
+    nanos: Option<u32>,
+    name: NameKey,
+    path: &'a Path,
+}
+
+impl<'a> Taken<'a> {
+    /// For a photo that was taken at `time`, which need not be the one it has.
+    pub fn new(photo: &'a Photo, time: Option<i64>, nanos: Option<u32>) -> Self {
+        Self {
+            time,
+            nanos,
+            name: name_key(&photo.primary),
+            path: &photo.primary,
+        }
+    }
+
+    /// The order of the grid, with the earliest first.
+    pub fn order(&self, other: &Self) -> Ordering {
+        self.by_time(other, |order| order)
+            .then_with(|| self.by_name(other))
+    }
+
+    fn by_time(&self, other: &Self, directed: impl Fn(Ordering) -> Ordering) -> Ordering {
+        match (self.time, other.time) {
+            (Some(time), Some(other_time)) => {
+                directed((time, self.nanos).cmp(&(other_time, other.nanos)))
+            }
+            // Known before unknown, whatever the direction.
+            (time, other_time) => other_time.is_some().cmp(&time.is_some()),
+        }
+    }
+
+    /// The path settles names that differ only in case or leading zeros, and
+    /// equal names of different folders.
+    fn by_name(&self, other: &Self) -> Ordering {
+        (&self.name, self.path).cmp(&(&other.name, other.path))
+    }
 }
 
 pub(crate) fn rating(photo: &Photo) -> Rating {

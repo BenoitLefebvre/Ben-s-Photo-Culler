@@ -1,5 +1,7 @@
 //! What the app remembers between runs.
 
+mod clocks;
+
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -7,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use culler_core::{Section, Sort, SortKey};
+use culler_core::{Clocks, Section, Sort, SortKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -62,6 +64,9 @@ pub struct Settings {
     pub stacks: bool,
     /// How long after the one before a photo still belongs to a stack.
     pub stack_gap: f32,
+    /// Corrections for cameras whose clock was wrong.
+    #[serde(with = "clocks")]
+    pub clocks: Clocks,
     /// Copy the names of photos with their extensions.
     pub copies_extensions: bool,
 }
@@ -98,6 +103,7 @@ impl Default for Settings {
             opens_full_screen: false,
             stacks: true,
             stack_gap: 0.5,
+            clocks: Clocks::default(),
             copies_extensions: true,
         }
     }
@@ -271,6 +277,8 @@ fn write_changes(file: &Path, changes: &Receiver<Settings>, report: impl Fn(Opti
 
 #[cfg(test)]
 mod tests {
+    use culler_core::{CameraKey, Correction};
+
     use super::*;
 
     #[test]
@@ -305,6 +313,19 @@ mod tests {
             opens_full_screen: true,
             stacks: false,
             stack_gap: 1.5,
+            clocks: {
+                let mut clocks = Clocks::default();
+                for (folder, serial, seconds) in [
+                    ("/photos", Some("4711"), 80),
+                    ("/photos/b", Some("4711"), 0),
+                    ("/photos", None, -86_400),
+                ] {
+                    let camera = CameraKey::new("X-T5", serial);
+                    let correction = Correction::from_seconds(seconds);
+                    clocks.put(Path::new(folder), &camera, correction);
+                }
+                clocks
+            },
             copies_extensions: false,
         };
         file.save(&Settings::default());
@@ -355,6 +376,25 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_correction_loses_only_itself() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        let text = r#"{"auto_advance": true, "clocks": [
+            {"folder": "/a", "model": "X-T5", "serial": "4711", "seconds": 80},
+            {"folder": "/b", "model": "X-T5", "seconds": "x"},
+            {"folder": "/c", "model": "X-T5", "seconds": 9999999999999},
+            {"folder": "/d", "model": "", "seconds": 80},
+            7]}"#;
+        std::fs::write(&path, text).unwrap();
+        let settings = Settings::read(&path);
+        assert!(settings.auto_advance);
+        let camera = CameraKey::new("X-T5", Some("4711"));
+        let correction = Correction::from_seconds(80).unwrap();
+        let expected = [(Path::new("/a"), &camera, correction)];
+        assert_eq!(settings.clocks.all(), expected);
+    }
+
+    #[test]
     fn settings_from_before_the_tabs_load_unchanged() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("settings.json");
@@ -383,6 +423,7 @@ mod tests {
         assert!(!settings.keeps_zoom && !settings.opens_full_screen);
         assert!(settings.stacks);
         assert_eq!(settings.stack_gap, 0.5);
+        assert_eq!(settings.clocks, Clocks::default());
         // A tab of a later version loses only itself.
         std::fs::write(&path, r#"{"tab": "Recent", "favorites": ["/a"]}"#).unwrap();
         let settings = Settings::read(&path);

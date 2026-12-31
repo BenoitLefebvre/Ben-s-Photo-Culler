@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod clocks;
 mod exposure;
 mod filter;
 mod kind;
@@ -15,6 +16,7 @@ mod stack;
 mod undo;
 mod view;
 
+pub use clocks::{ClockStep, Clocks, Correction, Mismatch, Reading, match_clock};
 pub use exposure::{Aperture, Focal, Shutter};
 pub use filter::{
     ColorMode, Facts, Filter, Name, Options, ReadFacts, Section, Sidecar, Tally, Value,
@@ -32,4 +34,4 @@ pub use search::{NameIndex, NameMatches, copied_names};
 pub use selection::{Selection, step};
 pub use stack::{CameraKey, Shot, Stack, StackId, Stacks};
 pub use undo::{Edit, Item, Step, UndoStack, Values};
-pub use view::{Sort, SortKey, visible};
+pub use view::{Sort, SortKey, Taken, visible};
