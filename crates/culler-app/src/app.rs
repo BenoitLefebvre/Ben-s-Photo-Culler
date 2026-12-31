@@ -203,6 +203,10 @@ pub struct CullerApp {
     pub(crate) unsaved: Unsaved,
     /// Something is not saved yet, for those who may end the app.
     pub(crate) is_unsaved: Arc<AtomicBool>,
+    /// Set by the system before it asks the window to close for a logout, a restart
+    /// or a shutdown.
+    #[doc(hidden)]
+    pub is_logout: Arc<AtomicBool>,
     /// Photos that keep their place in the grid whatever changes about them, as
     /// they were when they got it: the focused and the selected ones, and until
     /// the focus moves, those that were before. So what was just rated stays
@@ -302,6 +306,7 @@ impl CullerApp {
             settings_file: config.settings_file,
             unsaved: config.unsaved,
             is_unsaved: Arc::default(),
+            is_logout: Arc::default(),
             held: HashMap::new(),
             passing: HashSet::new(),
             counted_for: Filter::default(),
@@ -993,7 +998,7 @@ pub fn run(config: Config) -> eframe::Result {
         window_options(),
         Box::new(|cc| {
             let app = CullerApp::new(&cc.egui_ctx, config);
-            platform::prepare_window(cc, Arc::clone(&app.is_unsaved));
+            platform::prepare_window(cc, Arc::clone(&app.is_unsaved), Arc::clone(&app.is_logout));
             Ok(Box::new(app))
         }),
     )

@@ -55,17 +55,27 @@ pub fn name_app(name: &str) {
 }
 
 /// To be called once, when the window has been made. `is_unsaved` says whether
-/// something would be lost if the app ended now.
+/// something would be lost if the app ended now. `is_logout` is set before the
+/// window is asked to close because the user logs out or shuts the Mac down.
 ///
 /// macOS ends an app in two ways that the window is not asked about: with "Quit"
 /// in the menu, and with the event that the Dock, a logout and other programs
 /// send. Here both ask the window to close, so that it can save first.
-pub fn prepare_window(cc: &CreationContext<'_>, is_unsaved: Arc<AtomicBool>) {
+pub fn prepare_window(
+    cc: &CreationContext<'_>,
+    is_unsaved: Arc<AtomicBool>,
+    is_logout: Arc<AtomicBool>,
+) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
     let ctx = cc.egui_ctx.clone();
-    let handler = QuitHandler::new(mtm, Quitting { ctx, is_unsaved });
+    let quitting = Quitting {
+        ctx,
+        is_unsaved,
+        is_logout,
+    };
+    let handler = QuitHandler::new(mtm, quitting);
     if let Some(menu) = NSApplication::sharedApplication(mtm).mainMenu() {
         redirect_quit(&menu, &handler);
     }
@@ -87,6 +97,8 @@ pub fn prepare_window(cc: &CreationContext<'_>, is_unsaved: Arc<AtomicBool>) {
 
 const CORE_EVENT: u32 = u32::from_be_bytes(*b"aevt");
 const QUIT_EVENT: u32 = u32::from_be_bytes(*b"quit");
+/// Where a quit event says why it was sent. Only macOS does, when it ends all apps.
+const QUIT_REASON: u32 = u32::from_be_bytes(*b"why?");
 /// Where a reply says what went wrong, and what it says if the user objects.
 const ERROR_NUMBER: u32 = u32::from_be_bytes(*b"errn");
 const USER_CANCELED: i32 = -128;
@@ -96,6 +108,7 @@ const NO_REPLY: u32 = u32::from_be_bytes(*b"null");
 struct Quitting {
     ctx: egui::Context,
     is_unsaved: Arc<AtomicBool>,
+    is_logout: Arc<AtomicBool>,
 }
 
 impl Quitting {
@@ -123,16 +136,27 @@ define_class!(
         /// If something is not saved yet, the reply calls off a logout. The
         /// window then says what it waits for, and closes when it is done.
         #[unsafe(method(handleQuit:reply:))]
-        fn handle_quit(&self, _event: &NSAppleEventDescriptor, reply: &NSAppleEventDescriptor) {
+        fn handle_quit(&self, event: &NSAppleEventDescriptor, reply: &NSAppleEventDescriptor) {
             let is_unsaved = self.ivars().is_unsaved.load(Ordering::SeqCst);
             if is_unsaved && reply.descriptorType() != NO_REPLY {
                 let canceled = NSAppleEventDescriptor::descriptorWithInt32(USER_CANCELED);
                 reply.setParamDescriptor_forKeyword(&canceled, ERROR_NUMBER);
             }
+            if is_logout(event) {
+                self.ivars().is_logout.store(true, Ordering::SeqCst);
+            }
             self.ivars().ask_window();
         }
     }
 );
+
+/// Whether macOS ends all apps, and not somebody this one.
+fn is_logout(event: &NSAppleEventDescriptor) -> bool {
+    let reason = event.attributeDescriptorForKeyword(QUIT_REASON);
+    reason
+        .or_else(|| event.paramDescriptorForKeyword(QUIT_REASON))
+        .is_some()
+}
 
 impl QuitHandler {
     fn new(mtm: MainThreadMarker, quitting: Quitting) -> Retained<Self> {
@@ -362,7 +386,25 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    use objc2_foundation::NSAppleEventDescriptor;
+
     use crate::icons::IconSize;
+
+    #[test]
+    fn a_logout_is_told_from_quitting_in_the_dock() {
+        let event = NSAppleEventDescriptor::appleEventWithEventClass_eventID_targetDescriptor_returnID_transactionID(
+            super::CORE_EVENT,
+            super::QUIT_EVENT,
+            None,
+            -1,
+            0,
+        );
+        assert!(!super::is_logout(&event));
+        let reason = u32::from_be_bytes(*b"rlgo");
+        let reason = NSAppleEventDescriptor::descriptorWithTypeCode(reason);
+        event.setAttributeDescriptor_forKeyword(&reason, super::QUIT_REASON);
+        assert!(super::is_logout(&event));
+    }
 
     #[test]
     fn hidden_folders_and_packages_are_left_out() {

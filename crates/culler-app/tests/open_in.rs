@@ -7,6 +7,7 @@ mod window;
 
 use std::fs;
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 
 use culler_app::app::Mode;
 use culler_app::app::open_in::{App as OtherApp, Done, OtherApps, is_gone};
@@ -1200,6 +1201,74 @@ fn ratings_that_take_too_long_end_the_waiting_when_the_app_quits() {
     mac.until_opened(&mut window, 1);
     window.until_text("still being saved");
     slow.open();
+}
+
+/// Two photos are on their way to an app, and one of them is gone. The app quits,
+/// and only then is it found out what went wrong.
+fn quitting_with_problems(mac: &Mac, is_logout: bool) -> Window {
+    let mut window = mac.window(5);
+    let drive = Arc::clone(&mac.drive);
+    let silent = drive.lock().unwrap();
+    select(&mut window, &["a", "b"]);
+    open_list(&mut window, "a");
+    window.harness.get_by_label("Studio").click();
+    window.harness.run_steps(2);
+    fs::remove_file(mac.fixture.path("b.jpg")).unwrap();
+    window.app().is_logout.store(is_logout, Ordering::SeqCst);
+    ask_to_close(&mut window);
+    assert!(sent(&window, &ViewportCommand::CancelClose));
+    window.harness.run_steps(3);
+    assert!(window.app().quit.is_open());
+    drop(silent);
+    mac.until_opened(&mut window, 1);
+    window
+}
+
+#[test]
+fn a_problem_ends_the_quitting_so_that_it_can_be_read() {
+    let mac = five();
+    let mut window = quitting_with_problems(&mac, false);
+    window.until("staying", |app| app.quit == Quit::No);
+    window.until_text("1 photo was left out");
+    // Again, and now the app says no.
+    ask_to_close(&mut window);
+    window.harness.run_steps(3);
+    let done = mac.asked.lock().unwrap().done.pop().unwrap();
+    done(Some("It is damaged.".into()));
+    window.until("staying", |app| app.quit == Quit::No);
+    window.until_text("Studio could not open the photo. It is damaged.");
+    window.harness.run_steps(10);
+    assert_eq!(window.app().quit, Quit::No);
+    assert!(!sent(&window, &ViewportCommand::Close));
+    // What has been shown holds nothing up.
+    ask_to_close(&mut window);
+    assert!(!sent(&window, &ViewportCommand::CancelClose));
+    assert_eq!(window.app().quit, Quit::Now);
+}
+
+#[test]
+fn a_problem_does_not_hold_up_a_logout() {
+    let mac = five();
+    let mut window = quitting_with_problems(&mac, true);
+    window.harness.run_steps(10);
+    assert!(window.app().quit.is_open(), "it still waits for the answer");
+    let done = mac.asked.lock().unwrap().done.pop().unwrap();
+    done(Some("It is damaged.".into()));
+    window.until("the end", |app| app.quit == Quit::Now);
+    assert!(sent(&window, &ViewportCommand::Close));
+}
+
+#[test]
+fn a_logout_that_was_called_off_is_forgotten() {
+    let mac = five();
+    let mut window = quitting_with_problems(&mac, true);
+    window.click("Do not quit");
+    assert_eq!(window.app().quit, Quit::No);
+    ask_to_close(&mut window);
+    window.harness.run_steps(3);
+    let done = mac.asked.lock().unwrap().done.pop().unwrap();
+    done(Some("It is damaged.".into()));
+    window.until("staying", |app| app.quit == Quit::No);
 }
 
 #[test]

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -155,6 +156,8 @@ pub(crate) struct OpenIn {
     /// When the app no longer waits for each of these to quit.
     flights: HashMap<Flight, Instant>,
     last_flight: Flight,
+    /// The app quits because the user logs out or shuts the Mac down.
+    is_logout: bool,
     /// Apps of which it is not known yet whether they are gone.
     checking: HashSet<PathBuf>,
     sender: Sender<News>,
@@ -175,6 +178,7 @@ impl OpenIn {
             problems: Vec::new(),
             flights: HashMap::new(),
             last_flight: 0,
+            is_logout: false,
             checking: HashSet::new(),
             sender,
             news,
@@ -491,6 +495,11 @@ impl CullerApp {
 
     /// Takes in what other threads have found out, and hands over what is ready.
     pub(super) fn update_open_in(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            let is_logout = self.is_logout.swap(false, Ordering::SeqCst);
+            let was_logout = self.quit.is_open() && self.open_in.is_logout;
+            self.open_in.is_logout = is_logout || was_logout;
+        }
         while let Ok(news) = self.open_in.news.try_recv() {
             match news {
                 News::Apps(kind, apps) => {
@@ -507,7 +516,13 @@ impl CullerApp {
                     }
                 }
                 News::Chosen(app, files) => self.open_files_in(app, files),
-                News::Problem(text) => self.open_in.add_problem(text),
+                News::Problem(text) => {
+                    self.open_in.add_problem(text);
+                    // Else nobody would ever see it. A logout goes on all the same.
+                    if self.quit.is_open() && !self.open_in.is_logout {
+                        self.quit = Quit::No;
+                    }
+                }
                 News::Asked(flight) => {
                     // Unless it has answered already.
                     if let Some(until) = self.open_in.flights.get_mut(&flight) {
