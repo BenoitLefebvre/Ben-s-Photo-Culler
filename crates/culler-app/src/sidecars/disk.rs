@@ -12,10 +12,12 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use chrono::{Local, SecondsFormat};
+use culler_core::composed_path;
 use culler_xmp::{Change, XmpData, XmpError, apply, parse};
 use tempfile::{NamedTempFile, TempPath};
 
 use super::Owner;
+use crate::files::remove;
 
 /// How often to start again when another app keeps changing the file.
 const ATTEMPTS: u32 = 5;
@@ -56,6 +58,8 @@ pub(super) enum Problem {
     Emptied,
     /// The file belongs to another photo.
     Foreign,
+    /// The photo is no longer there, although its folder is.
+    PhotoGone,
     /// Something was not found, although the folder is there.
     TemporaryGone,
     /// A panic: a mistake in this app.
@@ -89,6 +93,7 @@ impl Problem {
             Self::Busy => "another app keeps changing the file",
             Self::Emptied => "the file was just emptied, and another app may be saving it",
             Self::Foreign => "it belongs to another photo",
+            Self::PhotoGone => "the photo was moved, renamed or deleted",
             Self::TemporaryGone => "another app removed the temporary file needed for it",
             Self::Internal => "this app made an internal error",
             Self::Io(error) => match error.kind() {
@@ -171,6 +176,7 @@ fn try_save(
     hook: &dyn Fn(Step),
 ) -> Result<XmpData, Problem> {
     let mut problem = Problem::Busy;
+    let mut was_gone = false;
     for attempt in 0..ATTEMPTS {
         thread::sleep(PAUSE * attempt);
         let existing = Existing::open(path)?;
@@ -203,6 +209,15 @@ fn try_save(
         let data = parse(&new)?;
         let temporary = write_temporary(path, &new, existing.as_ref())?;
         hook(Step::BeforeCommit);
+        match check_photo(&owner.photo) {
+            // An app that saves the photo in two steps leaves a short gap.
+            Err(gone @ Problem::PhotoGone) if !was_gone => {
+                was_gone = true;
+                problem = gone;
+                continue;
+            }
+            result => result?,
+        }
         let committed = match &existing {
             Some(existing) => replace(temporary, path, &existing.version)?,
             None => create(temporary, path)?,
@@ -220,6 +235,20 @@ fn try_save(
 fn check_owner(bytes: Option<&[u8]>, owner: &Owner) -> Result<(), Problem> {
     match bytes {
         Some(bytes) if !owner.owns(&parse(bytes)?) => Err(Problem::Foreign),
+        _ => Ok(()),
+    }
+}
+
+/// A sidecar beside no photo helps nobody, and the user would take the rating
+/// for saved. Whether the file has changed does not matter: another app may have
+/// written to it. If looking is not possible, nothing is known.
+fn check_photo(photo: &Path) -> Result<(), Problem> {
+    match fs::symlink_metadata(photo) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            // Without the folder, it is more likely that the drive is gone.
+            fs::metadata(folder(photo))?;
+            Err(Problem::PhotoGone)
+        }
         _ => Ok(()),
     }
 }
@@ -338,9 +367,15 @@ fn temporary_prefix(path: &Path) -> String {
 /// Deletes temporary files of this sidecar that an earlier crash left. Not
 /// being able to is harmless.
 fn remove_leftovers(path: &Path) {
-    let prefix = temporary_prefix(path);
+    // A drive can list accents in another form than they were given.
+    let composed = |name: &OsStr| {
+        composed_path(Path::new(name))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let prefix = composed(OsStr::new(&temporary_prefix(path)));
     let is_ours = |name: &OsStr| {
-        name.to_string_lossy()
+        composed(name)
             .strip_prefix(prefix.as_str())
             .and_then(|rest| rest.strip_suffix(SUFFIX))
             .is_some_and(|random| {
@@ -353,7 +388,7 @@ fn remove_leftovers(path: &Path) {
     };
     for entry in fs::read_dir(folder(path)).into_iter().flatten().flatten() {
         if is_ours(&entry.file_name()) && is_old(&entry) {
-            let _ = fs::remove_file(entry.path());
+            let _ = remove(&entry.path());
         }
     }
 }
@@ -448,10 +483,12 @@ fn folder(path: &Path) -> &Path {
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
+    use std::time::Instant;
 
     use culler_xmp::{Label, Rating};
 
     use super::*;
+    use crate::files::tests::drive::Drive;
 
     const FIVE: Change = Change {
         rating: Some(Rating::Stars(5)),
@@ -463,6 +500,8 @@ mod tests {
 
     fn owner() -> Owner {
         Owner {
+            // Any file that is there. The folders of the tests stay easy to count.
+            photo: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into(),
             extension: "CR3".into(),
             accepted: Vec::new(),
         }
@@ -691,6 +730,26 @@ mod tests {
         assert_eq!(count(folder.path()), 6);
     }
 
+    /// The drive lists one form of accents, whatever the file was named with.
+    #[test]
+    #[ignore = "attaches a disk image"]
+    fn removes_leftovers_with_accents_from_exfat() {
+        let drive = Drive::new("ExFAT", 16);
+        let old = SystemTime::now() - 2 * LEFTOVER_AGE;
+        let forms = ["\u{e9}", "e\u{301}"];
+        for (n, made) in forms.iter().enumerate() {
+            for (m, asked) in forms.iter().enumerate() {
+                let folder = drive.path().join(format!("{n}{m}"));
+                fs::create_dir(&folder).unwrap();
+                let leftover = folder.join(format!(".{made}.xmp.abc123.culler-tmp"));
+                fs::write(&leftover, "x").unwrap();
+                set_modified(&leftover, old);
+                remove_leftovers(&folder.join(format!("{asked}.xmp")));
+                assert!(!leftover.exists(), "{n}{m}");
+            }
+        }
+    }
+
     #[test]
     fn shortens_the_temporary_name_of_a_long_sidecar() {
         let folder = tempfile::tempdir().unwrap();
@@ -780,5 +839,106 @@ mod tests {
         fs::remove_file(&temporary).unwrap();
         assert!(create_in_two_steps(temporary, &path).is_err());
         assert_eq!(count(folder.path()), 0);
+    }
+
+    /// Saves five stars for `photo`, and runs `act` when all is first ready.
+    fn save_for(photo: &Path, act: impl Fn()) -> Result<XmpData, Problem> {
+        let owner = Owner {
+            photo: photo.to_owned(),
+            ..owner()
+        };
+        let path = photo.with_extension("xmp");
+        let acted = Cell::new(false);
+        save(&path, &owner, &FIVE, AGE, &|step| {
+            if step == Step::BeforeCommit && !acted.replace(true) {
+                act();
+            }
+        })
+    }
+
+    #[test]
+    fn a_photo_that_goes_at_the_last_moment_gets_no_sidecar() {
+        let folder = tempfile::tempdir().unwrap();
+        let photo = folder.path().join("A.CR3");
+        fs::write(&photo, "").unwrap();
+        let result = save_for(&photo, || fs::remove_file(&photo).unwrap());
+        assert!(matches!(result, Err(Problem::PhotoGone)), "{result:?}");
+        assert_eq!(count(folder.path()), 0);
+    }
+
+    /// As by an app that saves the photo in two steps.
+    #[test]
+    fn a_photo_that_is_gone_for_a_moment_is_rated() {
+        let folder = tempfile::tempdir().unwrap();
+        let photo = folder.path().join("A.CR3");
+        let aside = folder.path().join("aside");
+        fs::write(&photo, "").unwrap();
+        let owner = Owner {
+            photo: photo.clone(),
+            ..owner()
+        };
+        let gone_at = Cell::new(None);
+        let path = sidecar(folder.path());
+        let result = save(&path, &owner, &FIVE, AGE, &|step| match step {
+            Step::BeforeCommit if gone_at.get().is_none() => {
+                fs::rename(&photo, &aside).unwrap();
+                gone_at.set(Some(Instant::now()));
+            }
+            Step::BeforeApply if aside.exists() => {
+                assert!(gone_at.get().unwrap().elapsed() >= PAUSE);
+                fs::rename(&aside, &photo).unwrap();
+            }
+            _ => {}
+        });
+        assert_eq!(result.unwrap().rating, FIVE.rating);
+        assert_eq!(read(&path, AGE).unwrap().rating, FIVE.rating);
+        assert_eq!(count(folder.path()), 2);
+    }
+
+    #[test]
+    fn a_photo_that_another_app_has_changed_is_still_there() {
+        let folder = tempfile::tempdir().unwrap();
+        let photo = folder.path().join("A.CR3");
+        fs::write(&photo, "").unwrap();
+        save_for(&photo, || fs::write(&photo, "longer").unwrap()).unwrap();
+        assert_eq!(count(folder.path()), 2);
+    }
+
+    /// As when the drive is unplugged.
+    #[test]
+    fn a_folder_that_goes_is_not_taken_for_a_deleted_photo() {
+        let parent = tempfile::tempdir().unwrap();
+        let folder = parent.path().join("drive");
+        fs::create_dir(&folder).unwrap();
+        let photo = folder.join("A.CR3");
+        fs::write(&photo, "").unwrap();
+        let gone = parent.path().join("gone");
+        let problem = save_for(&photo, || fs::rename(&folder, &gone).unwrap()).unwrap_err();
+        assert!(
+            problem.reason().contains("drive was disconnected"),
+            "{problem:?}"
+        );
+        let problem = save_for(&photo, || {}).unwrap_err();
+        assert!(
+            problem.reason().contains("drive was disconnected"),
+            "{problem:?}"
+        );
+    }
+
+    #[test]
+    fn a_photo_that_cannot_be_looked_for_is_not_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let closed = folder.path().join("closed");
+        fs::create_dir(&closed).unwrap();
+        let allow = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o000);
+        let owner = Owner {
+            photo: closed.join("A.CR3"),
+            ..owner()
+        };
+        let result = save(&sidecar(folder.path()), &owner, &FIVE, AGE, &|_| {});
+        allow(0o755);
+        assert_eq!(result.unwrap().rating, FIVE.rating);
     }
 }

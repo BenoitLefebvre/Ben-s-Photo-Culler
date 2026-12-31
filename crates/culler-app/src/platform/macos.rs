@@ -5,7 +5,6 @@
 mod apps;
 #[allow(dead_code, reason = "for the work on files, which is still to come")]
 mod chooser;
-#[allow(dead_code, reason = "for the work on files, which is still to come")]
 mod trash;
 
 use std::os::unix::fs::MetadataExt;

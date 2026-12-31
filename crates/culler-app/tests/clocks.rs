@@ -425,6 +425,11 @@ fn a_photo_still_being_read_gets_a_correction_made_meanwhile() {
     });
     let last = window.id("f5");
     assert_eq!(unread(window.app()), [last]);
+    // The grid is sorted again a moment later. A click must not go to where a
+    // photo was before that.
+    window.until("the order", |app| {
+        app.selection.visible().last() == Some(&last)
+    });
     select(&mut window, &["f4", "z"]);
     choose(&mut window, SAME);
     assert!(has(&window, "Still reading 1 photo."));

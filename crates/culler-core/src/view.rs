@@ -166,7 +166,7 @@ pub(crate) mod tests {
     use culler_xmp::XmpData;
 
     use super::*;
-    use crate::{FileKind, SidecarPath};
+    use crate::{FileKind, SharedSidecar, SidecarPath};
 
     pub(crate) fn photo(id: u32, name: &str) -> Photo {
         Photo {
@@ -183,6 +183,7 @@ pub(crate) mod tests {
                 path: PathBuf::new(),
                 exists: false,
             },
+            shared_sidecar: SharedSidecar::None,
             xmp: XmpData::default(),
             captured: None,
             captured_nanos: None,

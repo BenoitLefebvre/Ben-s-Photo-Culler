@@ -8,7 +8,7 @@ use culler_xmp::XmpData;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::view::name_key;
-use crate::{FileKind, Photo, PhotoId, SidecarPath, kind_of};
+use crate::{FileKind, Photo, PhotoId, SharedSidecar, SidecarPath, kind_of};
 
 /// Lists the photos in `folder`, sorted by path, with `xmp` left at its
 /// default. Symbolic links to folders are not descended, so a recursive scan
@@ -95,6 +95,23 @@ fn key(name: &str) -> String {
 /// The file name of `path` in the form in which the scan compares names.
 pub fn file_name_key(path: &Path) -> String {
     key(&path.file_name().unwrap_or_default().to_string_lossy())
+}
+
+/// `path` with every accent in one form. Unlike in [`file_name_key`], letter case
+/// still counts.
+pub fn composed_path(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(path) => path.nfc().collect::<String>().into(),
+        None => path.to_owned(),
+    }
+}
+
+/// The same with every accent in the other form.
+pub fn decomposed_path(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(path) => path.nfd().collect::<String>().into(),
+        None => path.to_owned(),
+    }
 }
 
 /// The key of the name without its last extension.
@@ -196,11 +213,28 @@ pub(crate) fn arrange(
                 .cloned()
                 .collect();
             match shared_sidecar(&group, candidates(&stem), &long, &read) {
-                Ok(found) => found,
+                Ok((Some(path), None)) => {
+                    let name = path.file_name().unwrap_or_default().display();
+                    for photo in &mut group {
+                        photo.sidecar_problem =
+                            Some(format!("{name} is not used: it names another file type"));
+                        photo.shared_sidecar = SharedSidecar::Unclear;
+                    }
+                    (Some(path), None)
+                }
+                Ok(found) => {
+                    if found.0.is_some() {
+                        for photo in &mut group {
+                            photo.shared_sidecar = SharedSidecar::Known;
+                        }
+                    }
+                    found
+                }
                 Err(reason) => {
                     for photo in &mut group {
                         photo.sidecar_problem =
                             Some(format!("the shared sidecar could not be read: {reason}"));
+                        photo.shared_sidecar = SharedSidecar::Unclear;
                     }
                     (None, None)
                 }
@@ -286,6 +320,7 @@ fn unpaired(path: PathBuf, kind: FileKind, metadata: io::Result<fs::Metadata>) -
             path: PathBuf::new(),
             exists: false,
         },
+        shared_sidecar: SharedSidecar::None,
         primary: path,
         paired: Vec::new(),
         kind,

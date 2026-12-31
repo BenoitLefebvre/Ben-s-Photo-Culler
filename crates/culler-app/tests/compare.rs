@@ -1054,7 +1054,10 @@ fn no_key_gets_through_the_clocks() {
 #[test]
 fn the_second_half_of_a_double_click_that_closes_a_window_reaches_no_photo() {
     let fixture = five();
-    let mut window = fixture.loaded_window(5);
+    let mut config = fixture.window_config();
+    config.library.journal = Some(fixture.config.path().join("file-work.jsonl"));
+    let mut window = fixture.window_with(config);
+    window.until("the photos", |app| app.library.progress() == (5, 5));
     window.app().settings.shows_details = false;
     window.app().settings.shows_folders = false;
     window.app().settings.last_pattern = "new_{name}".into();
@@ -1104,9 +1107,23 @@ fn the_second_half_of_a_double_click_that_closes_a_window_reaches_no_photo() {
                 window.harness.run_steps(2);
             };
             click(&mut window);
+            if button_name == "Rename" {
+                // It closes once the files have been checked.
+                window.until("the end", |app| !app.is_renaming());
+            }
             assert_eq!(top_window(&window), None, "{what}");
             click(&mut window);
             window.harness.run_steps(4);
+            assert_eq!(window.app().selection.focused(), Some(id), "{what}");
+            if button_name == "Rename" {
+                window.until("the work", |app| !app.library.is_working_on_files());
+                assert!(fixture.path("new_b.jpg").exists());
+                window.app().library.undo();
+                window.until("the undo", |app| !app.library.is_working_on_files());
+                // It would lie over the place to click.
+                window.app().library.dismiss_notice();
+                window.harness.run_steps(4);
+            }
             assert_eq!(marked(&window), [other], "{what}");
             assert!(views(&mut window).iter().all(View::is_fit), "{what}");
             // A later one counts.

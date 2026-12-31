@@ -5,6 +5,7 @@ mod compare;
 pub mod details;
 mod display;
 mod facts;
+mod file_work;
 pub mod filter_bar;
 pub mod folders;
 pub mod grid;
@@ -35,7 +36,7 @@ use eframe::egui::{self, CentralPanel, Frame, IdSalt, Margin, Panel, RichText, U
 
 use crate::app::{CullerApp, Mode};
 use crate::command::Command;
-use crate::library::Look;
+use crate::library::{Look, STILL_MOVING};
 use crate::settings::{DETAILS_WIDTHS, FOLDERS_WIDTHS};
 use crate::theme;
 
@@ -177,6 +178,10 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
         if let Some(fault) = app.folder_fault() {
             let text = status::with_hint(&fault);
             return message(ui, "This folder cannot be shown", &text);
+        }
+        if app.library.waits_for_files() {
+            let text = format!("The photos in “{folder}” appear when that is done.");
+            return message(ui, STILL_MOVING, &text);
         }
         if !app.library.is_listed() {
             return message(

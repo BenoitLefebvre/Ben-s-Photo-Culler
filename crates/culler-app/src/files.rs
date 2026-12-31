@@ -1,0 +1,193 @@
+//! Moving, copying, renaming and trashing photos.
+//!
+//! `culler_core::files` decides what happens to which file. [`FileWorker`] looks
+//! at the disk for it and carries the plan out on a thread of its own, one photo
+//! with all its files at a time: all of them arrive, or all stay. Before it
+//! touches anything it notes in a journal what it is about to do. That file is
+//! there only while work is going on, so one found at the start of the app means
+//! that it was cut off: see [`leftover`] and [`repair_leftover`].
+
+mod disk;
+mod journal;
+mod prepare;
+mod repair;
+mod run;
+#[cfg(test)]
+pub(crate) mod tests;
+mod worker;
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use culler_core::files::{Done, FilePlan, Skipped, Work};
+use culler_core::{Photo, PhotoId};
+
+pub(crate) use crate::moved::{Lot, Mover};
+pub use repair::{Leftover, Repaired, forget_leftover, leftover, repair_leftover};
+pub use worker::FileWorker;
+
+pub(crate) use disk::{Moment, remove};
+pub(crate) use run::follow_steps;
+
+/// What the user wants.
+#[derive(Debug, Clone)]
+pub enum Order {
+    Transfer {
+        to: PathBuf,
+        how: How,
+    },
+    /// The new base names, without extension.
+    Rename(Vec<(PhotoId, String)>),
+    Trash,
+    /// Makes "New folder", with a number if there is one.
+    NewFolder {
+        parent: PathBuf,
+    },
+    /// Gives a folder that was just made its name. What it reports takes the
+    /// place of the new folder in the history: undoing it removes the folder.
+    NameFolder {
+        folder: PathBuf,
+        name: String,
+    },
+    /// Takes back what an earlier [`Outcome`] says was done, also that of an undo.
+    Undo {
+        work: Work,
+        done: Vec<Done>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// Moves within a drive and copies to another.
+    Auto,
+    Copy,
+    Move,
+}
+
+/// What an order would do.
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    pub plan: FilePlan,
+    /// Photos whose name is taken in the target folder.
+    pub clashes: usize,
+    /// The size of all files in the plan.
+    pub bytes: u64,
+    /// The free space on the drive of the target folder.
+    pub free: Option<u64>,
+    /// Why nothing can be done, as a sentence. The plan is not to be run then.
+    pub problem: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum FileEvent {
+    Prepared(Prepared),
+    /// The work begins. Freeze the photos with these main files, all at once,
+    /// and answer with `FileWorker::settled` as soon as they are settled.
+    Freeze(Vec<PathBuf>),
+    /// The next lot begins. Answer as before, also to give a scan that waits its
+    /// turn.
+    Settle(Mover),
+    /// So many more bytes were copied. Reading them back takes as long again.
+    Copied(u64),
+    /// Photos that take over each other's names are moved together, all or none,
+    /// so `stop` has to wait for the end. This many of all steps are done. Only
+    /// sent if there are so many that it takes long.
+    Together {
+        done: usize,
+        all: usize,
+    },
+    UnitDone(Done),
+    UnitFailed {
+        photos: Vec<PathBuf>,
+        reason: String,
+    },
+    /// Comes once for each `run`, whatever happened, after the `Mover` was
+    /// dropped. Only if it `needs_repair`, the mover is dropped after that.
+    Finished(Outcome),
+    /// Work that was cut off is looked for, or put right.
+    Repairing {
+        folders: Vec<PathBuf>,
+        /// The main files, before and after. Hold their ratings until `Repaired`.
+        photos: Vec<PathBuf>,
+    },
+    /// `found` is what there was, one sentence or more each; nothing if all is
+    /// well. `left` is what could not be put right. Unless that `is_over`, no
+    /// other work can start, and the same is told at each start, until it was
+    /// put right or `forget_leftover` is called.
+    Repaired {
+        found: Vec<String>,
+        left: Vec<String>,
+        is_over: bool,
+        /// If not over, trying again can help.
+        can_repair: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub work: Work,
+    /// In the order in which it was done.
+    pub done: Vec<Done>,
+    /// Photos that should have moved to another drive and are complete there,
+    /// but whose originals are not all gone. They are in `failed` as well. To
+    /// undo them is to undo a `Work::Copy`.
+    pub copied: Vec<Done>,
+    pub failed: Vec<Skipped>,
+    pub is_stopped: bool,
+    /// The files of a photo are in two places and could not be put together
+    /// again, or a drive went away in the middle of one, so that something may be
+    /// left there. The journal is still there: offer `leftover`. No other work
+    /// can start before that.
+    pub needs_repair: bool,
+}
+
+impl Outcome {
+    /// Of work that has not done anything.
+    pub(crate) fn nothing(work: Work) -> Self {
+        Self {
+            work,
+            done: Vec::new(),
+            copied: Vec::new(),
+            failed: Vec::new(),
+            is_stopped: false,
+            needs_repair: false,
+        }
+    }
+}
+
+/// For each photo its main file before, and the photo now. `None` if it is not
+/// known where it is.
+type Moves = Vec<(PathBuf, Option<Photo>)>;
+
+pub(crate) type Trash = dyn Fn(&Path) -> Result<PathBuf, String> + Send + Sync;
+pub(crate) type Step = dyn Fn(Moment, &Path) -> io::Result<()> + Send + Sync;
+
+/// What the tests replace: they must not reach the user's Trash, and step in at
+/// certain moments.
+pub(crate) struct Tools {
+    pub(crate) trash: Box<Trash>,
+    pub(crate) hook: Box<Step>,
+}
+
+impl Default for Tools {
+    fn default() -> Self {
+        Self {
+            trash: Box::new(crate::platform::trash),
+            hook: Box::new(|_, _| Ok(())),
+        }
+    }
+}
+
+pub(crate) const STOPPED: &str = "it was stopped";
+const CHANGED: &str = "its files have just changed; try again";
+const INTERNAL: &str = "this app made an internal error";
+
+/// The name of a file or folder, for a message.
+pub(crate) fn name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
+pub(crate) fn is_copy(work: Work) -> bool {
+    matches!(work, Work::Copy | Work::CopyThenRemove)
+}

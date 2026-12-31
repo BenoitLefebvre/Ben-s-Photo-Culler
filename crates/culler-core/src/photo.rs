@@ -16,6 +16,18 @@ pub struct SidecarPath {
     pub exists: bool,
 }
 
+/// What a scan found out about `NAME.xmp`, for the photos called NAME.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SharedSidecar {
+    /// There is none.
+    #[default]
+    None,
+    /// It belongs to one of them, or to the only one.
+    Known,
+    /// It cannot be read, or names a file type that none of them has.
+    Unclear,
+}
+
 /// One cell of the grid: a file, together with the files paired to it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Photo {
@@ -37,6 +49,7 @@ pub struct Photo {
     /// by the app, as this crate knows no time zones.
     pub modified_day: i64,
     pub sidecar: SidecarPath,
+    pub shared_sidecar: SharedSidecar,
     pub xmp: XmpData,
     /// Capture time in seconds, once the metadata has been read. This is the
     /// right time: if the camera's clock has a correction, it is in here.

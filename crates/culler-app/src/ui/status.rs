@@ -7,20 +7,29 @@ use eframe::egui::{
     TextStyle, Ui, vec2,
 };
 
-use super::marks;
+use super::{file_work, marks};
 use crate::app::CullerApp;
-use crate::quit::Quit;
+use crate::library::FileProgress;
+use crate::quit::{Left, Quit};
 use crate::settings::THUMBNAIL_SIZES;
 use crate::theme;
 use crate::tree::PRIVACY_HINT;
 
+/// The part of the bar that the numbers get beside work on files.
+const FILES_LEAVE: f32 = 0.3;
+
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     ui.horizontal(|ui| {
         let text = RichText::new(summary(app)).color(theme::WEAK_TEXT);
-        ui.label(text).on_hover_text(
-            "Reviewed: rated, labeled or rejected. N goes to the next one that is not. \
-             It starts after the highlighted photo, also if Auto-advance has moved there.",
-        );
+        let has_files = file_work::has_status(app);
+        let tip = "Reviewed: rated, labeled or rejected. N goes to the next one that is not. \
+                   It starts after the highlighted photo, also if Auto-advance has moved there.";
+        ui.scope(|ui| {
+            if has_files {
+                ui.set_max_width(ui.available_width() * FILES_LEAVE);
+            }
+            ui.add(Label::new(text).truncate()).on_hover_text(tip);
+        });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let size = &mut app.settings.thumbnail_size;
             let slider = Slider::new(size, THUMBNAIL_SIZES).show_value(false);
@@ -33,6 +42,10 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             ui.add_space(8.0);
             ui.checkbox(&mut app.settings.auto_advance, "Auto-advance")
                 .on_hover_text("Go on to the next photo after rating a single one");
+            if has_files {
+                ui.add_space(10.0);
+                file_work::status(ui, app);
+            }
         });
     });
 }
@@ -111,8 +124,18 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     }
     let notice = app.library.notice();
     let errors = app.library.errors();
+    let leftover = app.library.leftover();
+    let others: Vec<String>;
+    let errors = match leftover {
+        Some(_) => {
+            others = app.other_errors().cloned().collect();
+            &others[..]
+        }
+        None => errors,
+    };
     let note = app.unsaved.lines();
-    if lines.is_empty() && notice.is_none() && errors.is_empty() && note.is_none() {
+    let is_quiet = lines.is_empty() && notice.is_none() && leftover.is_none();
+    if is_quiet && errors.is_empty() && note.is_none() {
         return;
     }
     // The note keeps its height, so that it stays in place when the errors go.
@@ -122,6 +145,7 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     let mut closes_notice = false;
     let mut closes_errors = false;
     let mut closes_note = false;
+    let mut decision = None;
     let panel = Panel::bottom("problems").frame(frame).show(ui, |ui| {
         ui.horizontal_top(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(16.0, 18.0), egui::Sense::hover());
@@ -138,12 +162,20 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
                         closes_notice = is_clicked(&close_button(ui));
                     });
                 }
+                if let Some(leftover) = leftover {
+                    let text = |ui: &mut Ui| file_work::leftover(ui, app, leftover);
+                    beside(ui, "leftover", text, |ui| {
+                        decision = file_work::leftover_buttons(ui, app, leftover);
+                    });
+                }
                 if !errors.is_empty() {
                     let text = |ui: &mut Ui| list(ui, "errors", errors, error_rows);
                     beside(ui, "errors", text, |ui| {
-                        let button = ui
-                            .button("Dismiss")
-                            .on_hover_text("Clear these messages. The ratings stay unsaved.");
+                        let tip = match app.library.unsaved().iter().any(|it| it.reason.is_some()) {
+                            false => "Clear these messages",
+                            true => "Clear these messages. The ratings stay unsaved.",
+                        };
+                        let button = ui.button("Dismiss").on_hover_text(tip);
                         closes_errors = is_clicked(&button);
                         copy_button(ui, errors);
                     });
@@ -177,6 +209,11 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     }
     if closes_errors {
         app.library.dismiss_errors();
+    }
+    match decision {
+        Some(file_work::Leftover::Repair) => app.repair_files(),
+        Some(file_work::Leftover::Dismiss) => app.library.forget_leftover(),
+        None => {}
     }
     if closes_note {
         app.unsaved.dismiss();
@@ -213,7 +250,7 @@ fn beside(ui: &mut Ui, name: &str, text: impl FnOnce(&mut Ui), buttons: impl FnO
 
 /// Whether `button` was clicked, but not as the second click of a double-click:
 /// the first may have moved it under the pointer.
-fn is_clicked(button: &egui::Response) -> bool {
+pub fn is_clicked(button: &egui::Response) -> bool {
     button.clicked() && !button.double_clicked() && !button.triple_clicked()
 }
 
@@ -230,7 +267,7 @@ fn close_button(ui: &mut Ui) -> egui::Response {
     )
 }
 
-fn copy_button(ui: &mut Ui, lines: &[String]) {
+pub fn copy_button(ui: &mut Ui, lines: &[String]) {
     let button = ui.button("Copy list");
     if button
         .on_hover_text("Copy all lines of this list")
@@ -241,7 +278,7 @@ fn copy_button(ui: &mut Ui, lines: &[String]) {
 }
 
 /// There can be thousands of lines. More than `rows` scroll, and do not wrap.
-fn list(ui: &mut Ui, name: &str, lines: &[String], rows: usize) {
+pub fn list(ui: &mut Ui, name: &str, lines: &[String], rows: usize) {
     if lines.len() <= rows {
         for line in lines {
             ui.add(Label::new(line).wrap());
@@ -267,7 +304,7 @@ pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {
         return;
     }
     let pending = app.library.pending_saves();
-    let failed = app.library.errors().len();
+    let files = app.library.file_progress();
     let frame = Frame::popup(ui.style()).inner_margin(18);
     let modal = Modal::new(Id::unique("quit")).frame(frame);
     modal.show(ui.ctx(), |ui| {
@@ -278,6 +315,33 @@ pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {
             ui.add_space(8.0);
         };
         match app.quit {
+            Quit::AskFiles { .. } | Quit::Files { .. } => {
+                text(
+                    "Files are still being moved",
+                    &files.as_ref().map(files_left).unwrap_or_default(),
+                );
+                let is_late = app.quit.is_late(Instant::now());
+                if is_late {
+                    ui.add(Label::new(LATE).wrap());
+                    ui.add_space(8.0);
+                }
+                let is_asked = matches!(app.quit, Quit::AskFiles { .. });
+                let is_stopping = files.is_some_and(|files| files.is_stopping);
+                ui.horizontal(|ui| {
+                    if !is_stopping && ui.button("Stop after this photo").clicked() {
+                        app.library.stop_files();
+                        app.quit.wait_for_files();
+                    }
+                    if is_asked && ui.button("Wait").clicked() {
+                        app.quit.wait_for_files();
+                    }
+                    if is_late {
+                        quit_buttons(ui, app);
+                    } else if ui.button("Do not quit").clicked() {
+                        app.quit = Quit::No;
+                    }
+                });
+            }
             Quit::Saving { .. } => {
                 let left = plural(pending, "photo");
                 text(
@@ -299,10 +363,23 @@ pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {
                 );
                 ui.horizontal(|ui| {
                     if ui.button("Keep waiting").clicked() {
-                        app.quit.request(pending, failed, Instant::now());
+                        let left = Left {
+                            is_moving_files: false,
+                            is_stopping: false,
+                            pending,
+                            errors: app.library.errors().len(),
+                        };
+                        app.quit.request(left, Instant::now());
                     }
                     quit_buttons(ui, app);
                 });
+            }
+            Quit::AskFailed if app.library.unsaved().is_empty() => {
+                text(
+                    "Some files could not be moved",
+                    "They are listed at the bottom of the window.",
+                );
+                ui.horizontal(|ui| quit_buttons(ui, app));
             }
             Quit::AskFailed => {
                 text(
@@ -314,6 +391,34 @@ pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {
             Quit::No | Quit::Now => {}
         }
     });
+}
+
+/// Said when stopping takes too long.
+const LATE: &str = "This takes long. Maybe a drive does not answer. If you quit now, the files of \
+                    the photo that is being moved can be in two places, but none is lost. The app \
+                    puts it right at the next start. It then also lists the ratings that it could \
+                    not save.";
+
+fn files_left(files: &FileProgress) -> String {
+    let (done, all) = files.photos;
+    let end = match (files.is_stopping, files.can_stop) {
+        (false, true) => "The app closes when this is done.",
+        (true, true) => "It stops after this photo, and the app closes.",
+        (false, false) => {
+            "These photos take over each other's names, so this can only stop after the last of \
+             them. Then the app closes."
+        }
+        (true, false) => {
+            "These photos take over each other's names, so it stops after the last of them, and \
+             the app closes."
+        }
+    };
+    format!(
+        "{}: {} of {} done. {end}",
+        files.text,
+        count(done),
+        count(all)
+    )
 }
 
 fn quit_buttons(ui: &mut Ui, app: &mut CullerApp) {
