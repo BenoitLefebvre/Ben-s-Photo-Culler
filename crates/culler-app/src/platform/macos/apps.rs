@@ -1,0 +1,210 @@
+//! Handing photos to other apps, and to the Finder.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::thread;
+
+use block2::RcBlock;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+use objc2_foundation::{NSArray, NSError, NSFileManager, NSString, NSURL};
+
+use super::file_name;
+use crate::platform::App;
+
+/// The apps that open all of `files`, beginning with the one that opens the
+/// first of them when it is double-clicked in the Finder. None if a file is
+/// gone. Not for the window's thread, as this reads the disk.
+pub fn apps_for(files: &[PathBuf]) -> Vec<App> {
+    if missing(files).is_some() {
+        return Vec::new();
+    }
+    autoreleasepool(|_| {
+        // The answer is the same for all files of a kind.
+        let mut kinds = BTreeSet::new();
+        let kind = |file: &&PathBuf| file.extension().map(|kind| kind.to_ascii_lowercase());
+        let samples = files.iter().filter(|file| kinds.insert(kind(file)));
+        let mut lists = samples.map(|file| apps_for_one(file));
+        let mut apps = lists.next().unwrap_or_default();
+        for others in lists {
+            apps.retain(|app| others.contains(app));
+        }
+        let files = NSFileManager::defaultManager();
+        let name = |app: &PathBuf| {
+            let path = NSString::from_str(&app.to_string_lossy());
+            let name = files.displayNameAtPath(&path).to_string();
+            // It is there if the Finder is set to show it.
+            name.strip_suffix(".app").unwrap_or(&name).to_owned()
+        };
+        apps.into_iter()
+            .map(|path| App {
+                name: name(&path),
+                path,
+            })
+            .collect()
+    })
+}
+
+fn apps_for_one(file: &Path) -> Vec<PathBuf> {
+    let Some(url) = NSURL::from_file_path(file) else {
+        return Vec::new();
+    };
+    let workspace = NSWorkspace::sharedWorkspace();
+    let default = workspace.URLForApplicationToOpenURL(&url);
+    let all = workspace.URLsForApplicationsToOpenURL(&url);
+    let mut apps = Vec::new();
+    for app in default.into_iter().chain(all) {
+        if let Some(app) = app.to_file_path().filter(|app| !apps.contains(app)) {
+            apps.push(app);
+        }
+    }
+    apps
+}
+
+/// Opens all of `files` in `app`, as one request. Returns at once. `done` gets
+/// what went wrong, if anything did, on any thread.
+pub fn open_in(app: &Path, files: &[PathBuf], done: Box<dyn Fn(Option<String>) + Send>) {
+    let (app, files) = (app.to_owned(), files.to_vec());
+    thread::spawn(move || {
+        // Otherwise, macOS could open some of them, or show a message itself.
+        if let Some(gone) = missing(std::slice::from_ref(&app)).or_else(|| missing(&files)) {
+            return done(Some(format!("“{}” is no longer there.", file_name(gone))));
+        }
+        let Some((app, files)) = NSURL::from_file_path(&app).zip(urls(&files)) else {
+            return done(None);
+        };
+        let done = RcBlock::new(move |_: *mut NSRunningApplication, error: *mut NSError| {
+            // SAFETY: the error is none, or valid until this returns.
+            let error = unsafe { error.as_ref() };
+            done(error.map(|error| error.localizedDescription().to_string()));
+        });
+        autoreleasepool(|_| {
+            NSWorkspace::sharedWorkspace()
+                .openURLs_withApplicationAtURL_configuration_completionHandler(
+                    &files,
+                    &app,
+                    &NSWorkspaceOpenConfiguration::configuration(),
+                    Some(&done),
+                );
+        });
+    });
+}
+
+/// Shows `files` selected in the Finder. Returns at once. Those that are gone
+/// are left out.
+pub fn show_in_finder(files: &[PathBuf]) {
+    let files = files.to_vec();
+    thread::spawn(move || {
+        let files: Vec<_> = files.into_iter().filter(|file| is_there(file)).collect();
+        if let Some(files) = urls(&files) {
+            autoreleasepool(|_| {
+                NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&files);
+            });
+        }
+    });
+}
+
+/// `None` if there are none.
+fn urls(files: &[PathBuf]) -> Option<Retained<NSArray<NSURL>>> {
+    let urls: Vec<_> = files.iter().filter_map(NSURL::from_file_path).collect();
+    (!urls.is_empty()).then(|| NSArray::from_retained_slice(&urls))
+}
+
+fn missing(files: &[PathBuf]) -> Option<&PathBuf> {
+    files.iter().find(|file| !is_there(file))
+}
+
+fn is_there(file: &Path) -> bool {
+    file.symlink_metadata().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn files<const N: usize>(names: [&str; N]) -> (TempDir, [PathBuf; N]) {
+        let folder = tempfile::tempdir().unwrap();
+        let files = names.map(|name| {
+            let file = folder.path().join(name);
+            fs::write(&file, "").unwrap();
+            file
+        });
+        (folder, files)
+    }
+
+    fn paths(files: &[PathBuf]) -> Vec<PathBuf> {
+        apps_for(files).into_iter().map(|app| app.path).collect()
+    }
+
+    #[test]
+    fn a_photo_has_apps_with_plain_names_and_the_default_first() {
+        let (_folder, photos) = files(["a.png", "b.PNG"]);
+        let apps = apps_for(&photos);
+        assert!(!apps.is_empty());
+        for app in &apps {
+            assert!(app.path.is_dir(), "{:?}", app.path);
+            assert!(!app.path.to_str().unwrap().ends_with('/'));
+            assert!(!app.name.is_empty() && !app.name.ends_with(".app"));
+        }
+        let url = NSURL::from_file_path(&photos[0]).unwrap();
+        let default = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&url);
+        let default = default.unwrap().to_file_path().unwrap();
+        assert_eq!(apps[0].path, default);
+        let mut different = paths(&photos);
+        different.sort();
+        different.dedup();
+        assert_eq!(different.len(), apps.len());
+    }
+
+    #[test]
+    fn a_file_that_is_gone_has_no_apps() {
+        let (folder, [photo]) = files(["a.png"]);
+        let gone = folder.path().join("gone.png");
+        assert!(apps_for(std::slice::from_ref(&gone)).is_empty());
+        assert!(apps_for(&[photo, gone]).is_empty());
+        assert!(apps_for(&[]).is_empty());
+    }
+
+    #[test]
+    fn files_of_two_kinds_have_only_the_apps_that_open_both() {
+        let (_folder, both) = files(["a.png", "b.txt"]);
+        let [photo, text] = both
+            .each_ref()
+            .map(|file| paths(std::slice::from_ref(file)));
+        let expected: Vec<_> = photo.iter().filter(|app| text.contains(app)).collect();
+        assert!(
+            expected.len() < photo.len(),
+            "the test needs an app for photos only"
+        );
+        assert_eq!(paths(&both).iter().collect::<Vec<_>>(), expected);
+    }
+
+    /// What `open_in` says. Nothing must open here, so something is missing.
+    fn problem(app: &Path, files: &[PathBuf]) -> Option<String> {
+        let (sender, answers) = mpsc::channel();
+        open_in(
+            app,
+            files,
+            Box::new(move |problem| sender.send(problem).unwrap()),
+        );
+        answers.recv_timeout(Duration::from_secs(20)).unwrap()
+    }
+
+    #[test]
+    fn nothing_is_opened_if_the_app_or_a_file_is_gone() {
+        let (folder, [photo]) = files(["a.png"]);
+        let app = folder.path().join("Gone.app");
+        let said = problem(&app, std::slice::from_ref(&photo));
+        assert_eq!(said.unwrap(), "“Gone.app” is no longer there.");
+        fs::create_dir(&app).unwrap();
+        let said = problem(&app, &[photo, folder.path().join("b.png")]);
+        assert_eq!(said.unwrap(), "“b.png” is no longer there.");
+        assert_eq!(problem(&app, &[]), None);
+    }
+}

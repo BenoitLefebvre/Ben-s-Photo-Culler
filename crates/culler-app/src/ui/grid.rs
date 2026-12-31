@@ -153,12 +153,12 @@ impl GridState {
         })
     }
 
-    /// Whether all of `cell` is on screen.
-    pub fn shows_whole(&self, cell: &Cell) -> bool {
+    /// Whether any part of `cell` is on screen.
+    pub fn shows_part(&self, cell: &Cell) -> bool {
         let height = self.layout.map_or(0.0, |layout| layout.cell.y);
         self.on_screen
             .iter()
-            .any(|(other, y)| other == cell && *y >= 0.0 && *y + height <= self.height)
+            .any(|(other, y)| other == cell && *y + height > 0.0 && *y < self.height)
     }
 
     /// To be called when the visible list has changed.

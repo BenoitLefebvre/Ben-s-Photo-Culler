@@ -1,6 +1,7 @@
 //! The camera, the lens and the exposure of a photo, as on the display on top of
 //! a camera.
 
+use culler_core::{Aperture, Focal, Shutter};
 use culler_image::Metadata;
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
@@ -52,41 +53,26 @@ fn short(value: f32) -> String {
     ((value * 10.0).round() / 10.0).to_string()
 }
 
-/// Longer times are written in seconds.
-const LONGEST_FRACTION: f32 = 0.26;
 const BULB: &str = "buLb";
 
 /// `1/200`, or `2"5` for two and a half seconds.
-fn shutter(seconds: Option<f32>) -> Option<String> {
-    let seconds = known(seconds, 3.6e6)?;
-    if seconds < LONGEST_FRACTION {
-        let part = (1.0 / seconds).round();
-        return (part < 1e6).then(|| format!("1/{part}"));
-    }
-    let tenths = (seconds * 10.0).round();
-    Some(match tenths {
-        ..100.0 if tenths % 10.0 != 0.0 => {
-            format!("{}\"{}", (tenths / 10.0).floor(), tenths % 10.0)
-        }
-        ..99_995.0 => format!("{}\"", (tenths / 10.0).round()),
+fn written(shutter: Shutter) -> String {
+    match shutter {
+        Shutter::OneOver(part) => format!("1/{part}"),
+        Shutter::Tenths(tenths) if tenths % 10 == 0 => format!("{}\"", tenths / 10),
+        Shutter::Tenths(tenths) => format!("{}\"{}", tenths / 10, tenths % 10),
         // No camera shows this many seconds.
-        _ => format!("{}h", (seconds / 3600.0).round()),
-    })
+        Shutter::Hours(hours) => format!("{hours}h"),
+        Shutter::Bulb => BULB.to_owned(),
+    }
 }
 
 fn shutter_of(metadata: &Metadata) -> Option<String> {
-    // Not in the standard, but Canon writes 9 for bulb.
-    let is_bulb = |(name, value): &(String, String)| name == "ExposureProgram" && value == "9";
-    shutter(metadata.shutter).or_else(|| metadata.tags.iter().any(is_bulb).then(|| BULB.to_owned()))
+    Shutter::read(metadata.shutter, &metadata.tags).map(written)
 }
 
 fn aperture(number: Option<f32>) -> Option<String> {
-    let number = known(number, 999.0)?;
-    Some(match number {
-        ..0.995 => format!("F{}", (number * 100.0).round() / 100.0),
-        ..9.95 => format!("F{number:.1}"),
-        _ => format!("F{number:.0}"),
-    })
+    Some(Aperture::new(number?)?.to_string())
 }
 
 fn iso(value: Option<f32>) -> Option<String> {
@@ -95,12 +81,7 @@ fn iso(value: Option<f32>) -> Option<String> {
 }
 
 fn focal(millimeters: Option<f32>) -> Option<String> {
-    let millimeters = known(millimeters, 99_999.0)?;
-    Some(match millimeters {
-        ..0.05 => return None,
-        ..99.95 => short(millimeters),
-        _ => millimeters.round().to_string(),
-    })
+    Some(Focal::new(millimeters?)?.to_string())
 }
 
 /// The known values as they are in the file, not rounded as on a camera.
@@ -108,7 +89,7 @@ fn exact(metadata: &Metadata) -> Vec<String> {
     let rounded = |value: f32, steps: f64| (f64::from(value) * steps).round() / steps;
     let known = |value: Option<f32>| value.filter(|v| *v > 0.0 && v.is_finite());
     let shutter = known(metadata.shutter).map(|seconds| match seconds {
-        ..LONGEST_FRACTION => format!("1/{} s", rounded(1.0 / seconds, 10.0)),
+        ..Shutter::LONGEST_FRACTION => format!("1/{} s", rounded(1.0 / seconds, 10.0)),
         _ => format!("{} s", rounded(seconds, 1e4)),
     });
     let is_bulb = shutter_of(metadata).is_some_and(|text| text == BULB);
@@ -516,7 +497,7 @@ mod tests {
     #[test]
     fn shutter_times_are_written_as_on_a_camera() {
         check(
-            shutter,
+            |seconds| Shutter::new(seconds?).map(written),
             &[
                 (1.0 / 200.0, "1/200"),
                 (1.0 / 8000.0, "1/8000"),

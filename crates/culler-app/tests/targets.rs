@@ -116,9 +116,11 @@ fn a_control_reached_with_tab_gets_the_arrows_but_not_the_digits() {
     window.press(Key::Num3);
     assert_eq!(window.rating("a"), STARS(3));
     window.press(Key::ArrowRight);
-    window.press(Key::Space);
     assert_eq!(window.selected(), ["a"]);
+    window.press(Key::Space);
     assert_eq!(window.app().mode, Mode::Grid);
+    let checked = window.app().filter.checked(Section::Ratings).len();
+    assert_eq!(checked, 1, "that was the control beside the first one");
 }
 
 #[test]
@@ -581,18 +583,17 @@ fn a_double_click_that_began_on_a_button_does_not_open_an_earlier_photo() {
 }
 
 #[test]
-fn a_double_click_in_the_filter_bar_does_not_bring_back_a_hidden_photo() {
+fn a_double_click_on_a_filter_does_not_bring_back_a_hidden_photo() {
     for frames in [30, 0] {
         let fixture = rated(&[("b", -1), ("c", -1), ("d", -1), ("e", -1)]);
         let mut window = fixture.loaded_window(5);
-        window.click("Filter");
         // Counted again a moment after the last sidecar.
         std::thread::sleep(Duration::from_millis(350));
         window.harness.run();
         let pos = window.cell("a.jpg").rect().center();
         click_at(&mut window, pos, Modifiers::NONE);
         window.harness.run_steps(frames);
-        let pos = click_control(&mut window, "Rejected (4)");
+        let pos = click_control(&mut window, "Show rejected photos (4)");
         assert_eq!(window.shown(), ["b", "c", "d", "e"]);
         click_again(&mut window, pos);
         assert_eq!(window.shown().len(), 5, "it is unchecked again");
