@@ -33,10 +33,9 @@ pub fn develop_raw(
     max_edge: Option<u32>,
     with_lens: bool,
 ) -> Option<PixelBuf> {
-    let camera = camera(&s.model)?;
-    let white = chosen_white(p, camera, s.as_shot);
-    let color = CameraColor::new(camera, s.multipliers, s.cam_xyz, white, s.as_shot)?;
-    let framed = Framed::new(s, g, max_edge, color.balance())?;
+    let (camera, color) = camera_color(s, p)?;
+    let balance = color.balance().after(s.neutral_for);
+    let framed = Framed::new(s, g, max_edge, &balance)?;
     let stops = p.exposure.clamp(-5.0, 5.0) + camera.offset;
     let corner = if with_lens {
         corner_light(&s.model, &s.lens)
@@ -64,6 +63,19 @@ fn chosen_white(p: &Params, camera: &Camera, as_shot: Option<(f32, f32)>) -> Opt
         p.temperature.unwrap_or(kelvin),
         p.tint.unwrap_or(tint + camera.tint),
     ))
+}
+
+fn camera_color(s: &Sensor, p: &Params) -> Option<(&'static Camera, CameraColor)> {
+    let camera = camera(&s.model)?;
+    let white = chosen_white(p, camera, s.as_shot);
+    let color = CameraColor::new(camera, s.multipliers, s.cam_xyz, white, s.as_shot)?;
+    Some((camera, color))
+}
+
+/// The white balance that a photo will get, to be given to the reader. `s` may
+/// be without pixels. `None` if [`develop_raw`] would not develop it.
+pub fn white_balance(s: &Sensor, p: &Params) -> Option<[f32; 3]> {
+    camera_color(s, p).map(|(_, color)| color.balance().multipliers())
 }
 
 /// The part of a photo to show, in balanced camera color, not yet upright.

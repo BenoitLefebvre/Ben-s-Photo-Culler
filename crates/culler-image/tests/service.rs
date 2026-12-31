@@ -1852,6 +1852,88 @@ fn sensor_levels_go_past_black_and_white() {
     }
 }
 
+/// Clipped highlights, and what is close to them, end up as if each square of
+/// 2 x 2 sensor pixels had been made neutral on its own.
+#[test]
+fn clipped_highlights_are_neutral_before_they_are_averaged() {
+    let f = Fixture::new();
+    let mosaic = Mosaic {
+        active: (3, 5, 90, 70),
+        crop: (1, 2, 80, 64),
+        pattern: [1, 2, 0, 1],
+        // Differs within the squares.
+        black: (4, 2, vec![1000, 1010, 990, 1200, 1005, 1000, 1100, 1000]),
+        ..Mosaic::new(100, 80)
+    };
+    // Spots from dark to a little above full, many of them close to it.
+    let level = |c: u8, x: u32, y: u32| {
+        let spot = (x / 3 * 31 + y / 5 * 17) % 11;
+        match spot {
+            0..4 => 12_000 + spot as i32 * 100,
+            4..8 => 11_000 + spot as i32 * 120 - i32::from(c) * 300,
+            _ => spot as i32 * 200 + i32::from(c) * 90,
+        }
+    };
+    let path = f.write("a.dng", mosaic.dng(level));
+    let cells = f.pool.sensor(&path, 40).unwrap();
+    assert_eq!((cells.reduced, cells.neutral_for), (2, None));
+    for multipliers in [[2.0, 1.0, 1.5], [0.8, 1.0, 2.2], [0.3, 1.0, 3.0]] {
+        let limit = multipliers.iter().copied().fold(1.0, f64::min).max(0.5);
+        // By how much that changes a square.
+        let change = |pixel: &[u16; 3]| {
+            let raw = pixel.map(|v| (f64::from(v) - 2000.0) / 60_000.0);
+            let most = raw.iter().copied().fold(0.0, f64::max);
+            let full = ((most - 0.95) / 0.05).clamp(0.0, 1.0);
+            [0, 1, 2].map(|i| {
+                let balanced = raw[i] * multipliers[i];
+                (balanced.min(limit) - balanced) * full / multipliers[i]
+            })
+        };
+        let sensor = f
+            .pool
+            .sensor_for(&path, 20, multipliers.map(|m| m as f32))
+            .unwrap();
+        assert_eq!(sensor.reduced, 4);
+        assert_eq!(sensor.neutral_for, Some(multipliers.map(|m| m as f32)));
+        let plain = f.pool.sensor(&path, 20).unwrap();
+        assert_ne!(sensor.pixels.rgb, plain.pixels.rgb);
+        let from = cells.pixels.rgb.as_chunks::<3>().0;
+        let width = cells.pixels.width as usize;
+        for (i, pixel) in sensor.pixels.rgb.as_chunks::<3>().0.iter().enumerate() {
+            let across = sensor.pixels.width as usize;
+            let (x, y) = (i % across * 2, i / across * 2);
+            let four = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                .map(|(dx, dy)| change(&from[(y + dy) * width + x + dx]));
+            for c in 0..3 {
+                let mean = four.iter().map(|p| p[c]).sum::<f64>() / 4.0;
+                let expected = f64::from(plain.pixels.rgb[i * 3 + c]) + mean * 60_000.0;
+                let off = f64::from(pixel[c]) - expected;
+                // `cells` is rounded, and what is close to full depends on it
+                // twenty times as much.
+                assert!(off.abs() < 6.0, "{multipliers:?} {i} {c}: {off}");
+            }
+        }
+    }
+    for wrong in [0.0, -1.0, f32::NAN] {
+        assert!(f.pool.sensor_for(&path, 20, [1.0, wrong, 1.0]).is_err());
+    }
+}
+
+#[test]
+fn colors_come_without_pixels() {
+    let f = Fixture::new();
+    let mosaic = Mosaic::new(200, 120);
+    let path = f.write("a.dng", mosaic.dng(|_, _, _| 5));
+    let all = f.pool.sensor(&path, 50).unwrap();
+    let colors = f.pool.sensor_colors(&path).unwrap();
+    let expected = Sensor {
+        pixels: Default::default(),
+        reduced: 0,
+        ..all
+    };
+    assert_eq!(colors, expected);
+}
+
 /// The frame can start on any color, and the sensor on any other.
 #[test]
 fn sensor_colors_follow_the_pattern_and_the_frame() {

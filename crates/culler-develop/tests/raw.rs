@@ -2,7 +2,7 @@
 
 use culler_develop::{
     Geometry, Params, Sharpening, apply_geometry, corner_light, develop_raw, output_size,
-    sensor_edge, sensor_part, uses_lens_profile,
+    sensor_edge, sensor_part, uses_lens_profile, white_balance,
 };
 use culler_image::{PixelBuf, SENSOR_BLACK, SENSOR_RANGE, Sensor, SensorBuf};
 use culler_xmp::{Crop, Develop};
@@ -50,6 +50,7 @@ fn photo(
         pixels: SensorBuf { width, height, rgb },
         origin: (0, 0),
         reduced: 1,
+        neutral_for: None,
         full_size: (width, height),
         orientation: 1,
         multipliers,
@@ -587,4 +588,59 @@ fn the_lens_profile_is_read_from_the_settings() {
     };
     assert!(with(Some("1")));
     assert!(!with(Some("0")) && !with(Some("")) && !with(None));
+}
+
+/// Averages of clipped white and dark, as the reader gives them: not close to
+/// full, so that nobody can tell any more that they need to be neutral.
+#[test]
+fn small_dark_things_on_clipped_white_get_no_tint() {
+    let by_hand = Params {
+        temperature: Some(3200.0),
+        tint: Some(10.0),
+        ..Params::default()
+    };
+    for is_canon in [true, false] {
+        for params in [Params::default(), by_hand.clone()] {
+            let mut sensor = photo(is_canon, (64, 64), |_, _| [0.5; 3]);
+            let balance = white_balance(&sensor, &params).unwrap();
+            let limit = balance.iter().copied().fold(1.0, f32::min).max(0.5);
+            let develop = |sensor: &Sensor| {
+                let image = develop_raw(sensor, &UPRIGHT, &params, None, false).unwrap();
+                let pixel = image.rgb.as_chunks::<3>().0[64 * 32 + 32];
+                pixel.iter().max().unwrap() - pixel.iter().min().unwrap()
+            };
+            assert!(develop(&sensor) > 20, "clipped in all colors, as measured");
+            let half = balance.map(|m| (limit / m / 2.0 * SENSOR_RANGE + SENSOR_BLACK) as u16);
+            sensor.pixels.rgb = half.repeat(64 * 64);
+            sensor.neutral_for = Some(balance);
+            assert!(develop(&sensor) <= 1);
+        }
+    }
+}
+
+#[test]
+fn the_white_balance_is_known_without_pixels() {
+    let all = photo(true, (8, 8), |_, _| [0.5; 3]);
+    let nothing = Sensor {
+        pixels: SensorBuf::default(),
+        reduced: 0,
+        ..all.clone()
+    };
+    let as_shot = white_balance(&nothing, &Params::default());
+    assert_eq!(as_shot, Some(all.multipliers));
+    let warm = Params {
+        temperature: Some(9000.0),
+        ..Params::default()
+    };
+    let warm = white_balance(&nothing, &warm).unwrap();
+    assert!(warm[0] > all.multipliers[0] && warm[2] < all.multipliers[2]);
+    assert_eq!(
+        develop_raw(&nothing, &UPRIGHT, &Params::default(), None, false),
+        None
+    );
+    let unknown = Sensor {
+        model: "EOS 5D".into(),
+        ..nothing
+    };
+    assert_eq!(white_balance(&unknown, &Params::default()), None);
 }

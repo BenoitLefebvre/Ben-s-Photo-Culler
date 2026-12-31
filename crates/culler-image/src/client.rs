@@ -122,7 +122,29 @@ impl DecoderPool {
         self.read_sensor(path, Extent::Whole { min_edge })
     }
 
-    /// The same for every sensor pixel in a part of the photo, unrotated and
+    /// The same, but clipped highlights are made neutral for the white balance
+    /// that the photo will get, before they are averaged with what is around
+    /// them. Without that, small dark things on clipped white get its tint.
+    pub fn sensor_for(
+        &self,
+        path: &Path,
+        min_edge: u32,
+        multipliers: [f32; 3],
+    ) -> Result<Sensor, ImageError> {
+        let extent = Extent::WholeFor {
+            min_edge,
+            multipliers,
+        };
+        self.read_sensor(path, extent)
+    }
+
+    /// Everything that `sensor` says except for the pixels, which takes only a
+    /// moment. Whether there is a usual mosaic turns out when they are read.
+    pub fn sensor_colors(&self, path: &Path) -> Result<Sensor, ImageError> {
+        self.read_sensor(path, Extent::Nothing)
+    }
+
+    /// The same as `sensor` for every sensor pixel in a part of the photo, unrotated and
     /// counted from its corner. The colors that each pixel lacks are
     /// interpolated.
     ///

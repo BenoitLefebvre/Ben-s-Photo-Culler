@@ -21,7 +21,9 @@ mod tiff;
 
 pub use client::DecoderPool;
 pub use helper::helper_main;
-pub use sensor::{MAX_SENSOR_PART, SENSOR_BLACK, SENSOR_RANGE, Sensor, SensorBuf};
+pub use sensor::{
+    MAX_SENSOR_PART, NEARLY_FULL, SENSOR_BLACK, SENSOR_RANGE, Sensor, SensorBuf, clipped_level,
+};
 
 /// Tightly packed 8-bit RGB pixels.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

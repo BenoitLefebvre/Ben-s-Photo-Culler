@@ -22,6 +22,17 @@ pub const SENSOR_BLACK: f32 = 2000.0;
 /// From black to full in a [`SensorBuf`].
 pub const SENSOR_RANGE: f32 = 60000.0;
 
+/// From here on, as a part of [`SENSOR_RANGE`], a channel may have lost some of
+/// its light.
+pub const NEARLY_FULL: f32 = 0.95;
+
+/// Where clipped highlights end with this white balance. Full channels stop at
+/// different levels once balanced, which would tint white areas. So all of them
+/// end at the lowest of these levels, but never darker than half.
+pub fn clipped_level([red, green, blue]: [f32; 3]) -> f32 {
+    red.min(green).min(blue).clamp(0.5, 1.0)
+}
+
 /// The most pixels that can be asked for at once with every sensor pixel. A
 /// whole photo would be too much.
 pub const MAX_SENSOR_PART: u64 = 28_000_000;
@@ -31,8 +42,15 @@ pub const MAX_SENSOR_PART: u64 = 28_000_000;
 pub(crate) enum Extent {
     /// The whole photo, reduced as far as its long edge allows.
     Whole { min_edge: u32 },
+    /// The same, with clipped highlights made neutral for a white balance.
+    WholeFor {
+        min_edge: u32,
+        multipliers: [f32; 3],
+    },
     /// Every pixel in a part of the photo.
     Part(Frame),
+    /// No pixels, only what is said about them.
+    Nothing,
 }
 
 /// The sensor data of a RAW photo, and what is needed to develop it.
@@ -44,8 +62,12 @@ pub struct Sensor {
     /// Where the part starts in the photo. Even numbers, 0 for the whole.
     pub origin: (u32, u32),
     /// Sensor pixels per pixel along each edge, 1 or even. What does not fill
-    /// a pixel at the right and the bottom is left out.
+    /// a pixel at the right and the bottom is left out. 0 if there are no
+    /// pixels, because only the rest was asked for.
     pub reduced: u32,
+    /// The white balance for which clipped highlights are neutral already.
+    /// `None` if that is still to be done.
+    pub neutral_for: Option<[f32; 3]>,
     /// Size of the full-resolution photo, as [`crate::Decoded::full_size`].
     pub full_size: (u32, u32),
     /// EXIF orientation, 1 to 8, still to be applied.
@@ -107,7 +129,18 @@ pub(crate) fn sensor(path: &Path, extent: Extent, budget: &Budget) -> Result<Sen
     let multipliers = multipliers(info.as_shot_mul)
         .filter(|_| is_usable(&info.cam_xyz))
         .ok_or_else(|| ImageError::Unsupported("the camera's colors are not known".into()))?;
+    let mut neutral_for = None;
     let (pixels, origin, reduced) = match extent {
+        Extent::Nothing => (SensorBuf::default(), (0, 0), 0),
+        Extent::WholeFor {
+            min_edge,
+            multipliers,
+        } => {
+            let reduced = reduction(full_size, min_edge);
+            budget.check(working_bytes(&info, reduced))?;
+            neutral_for = Some(multipliers);
+            (raw.sensor_for(reduced, multipliers)?, (0, 0), reduced)
+        }
         Extent::Whole { min_edge } => {
             let reduced = reduction(full_size, min_edge);
             budget.check(working_bytes(&info, reduced))?;
@@ -125,6 +158,7 @@ pub(crate) fn sensor(path: &Path, extent: Extent, budget: &Budget) -> Result<Sen
         pixels,
         origin,
         reduced,
+        neutral_for,
         full_size,
         orientation: info.orientation,
         multipliers,

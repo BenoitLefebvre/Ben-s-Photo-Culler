@@ -1,6 +1,8 @@
 //! RAW files, read through LibRaw.
 
-use crate::{Frame, ImageError, LinearBuf, RawInfo, SensorBuf, ThumbInfo, color};
+use crate::{
+    Frame, ImageError, LinearBuf, NEARLY_FULL, RawInfo, SensorBuf, ThumbInfo, clipped_level, color,
+};
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -81,7 +83,13 @@ mod ffi {
         ) -> c_int;
         pub fn shim_decode_copy(raw: *mut Raw, dst: *mut u16, row_bytes: usize) -> c_int;
         pub fn shim_sensor(raw: *mut Raw, by: c_int, width: *mut u32, height: *mut u32) -> c_int;
-        pub fn shim_sensor_copy(raw: *mut Raw, dst: *mut u16) -> c_int;
+        pub fn shim_sensor_copy(
+            raw: *mut Raw,
+            multipliers: *const f32,
+            limit: f32,
+            nearly_full: f32,
+            dst: *mut u16,
+        ) -> c_int;
         pub fn shim_sensor_part(
             raw: *mut Raw,
             multipliers: *const f32,
@@ -95,6 +103,13 @@ mod ffi {
         pub fn shim_layout(out: *mut usize) -> usize;
         pub fn shim_error_text(code: c_int) -> *const c_char;
     }
+}
+
+fn check_multipliers(multipliers: [f32; 3]) -> Result<(), ImageError> {
+    if multipliers.iter().all(|m| m.is_finite() && *m > 0.0) {
+        return Ok(());
+    }
+    Err(ImageError::Unsupported("unusable white balance".into()))
 }
 
 /// An open RAW file.
@@ -165,7 +180,15 @@ impl RawFile {
     /// over squares of `by` pixels, which must be even. `Unsupported` for
     /// sensors without the usual mosaic of 2 x 2 colors.
     pub fn sensor(&mut self, by: u32) -> Result<SensorBuf, ImageError> {
-        self.attempt(|raw| raw.read_sensor(by))
+        self.attempt(|raw| raw.read_sensor(by, None))
+    }
+
+    /// The same, but clipped highlights are made neutral before they are
+    /// averaged with their surroundings. `multipliers` are the white balance
+    /// that red, green and blue will get.
+    pub fn sensor_for(&mut self, by: u32, multipliers: [f32; 3]) -> Result<SensorBuf, ImageError> {
+        check_multipliers(multipliers)?;
+        self.attempt(|raw| raw.read_sensor(by, Some(multipliers)))
     }
 
     /// What the sensor measured in a part of [`RawInfo::frame`], with a pixel
@@ -179,9 +202,7 @@ impl RawFile {
         if !part.is_inside((self.info.frame.width, self.info.frame.height)) {
             return Err(ImageError::Unsupported("not a part of the photo".into()));
         }
-        if !multipliers.iter().all(|m| m.is_finite() && *m > 0.0) {
-            return Err(ImageError::Unsupported("unusable white balance".into()));
-        }
+        check_multipliers(multipliers)?;
         self.attempt(|raw| raw.read_sensor_part(part, multipliers))
     }
 
@@ -210,15 +231,29 @@ impl RawFile {
         Ok(unsafe { std::slice::from_raw_parts(data, len) }.to_vec())
     }
 
-    fn read_sensor(&mut self, by: u32) -> Result<SensorBuf, ImageError> {
+    fn read_sensor(
+        &mut self,
+        by: u32,
+        multipliers: Option<[f32; 3]>,
+    ) -> Result<SensorBuf, ImageError> {
         let by = c_int::try_from(by).unwrap_or(c_int::MAX);
         let (mut width, mut height) = (0, 0);
         // SAFETY: the handle is open and both outputs are writable.
         check(unsafe { ffi::shim_sensor(self.handle.as_ptr(), by, &mut width, &mut height) })?;
         let mut rgb = vec![0u16; width as usize * height as usize * 3];
         // SAFETY: `rgb` holds three samples for each pixel of the size that
-        // shim_sensor just gave.
-        check(unsafe { ffi::shim_sensor_copy(self.handle.as_ptr(), rgb.as_mut_ptr()) })?;
+        // shim_sensor just gave, and the multipliers are three numbers or null.
+        check(unsafe {
+            ffi::shim_sensor_copy(
+                self.handle.as_ptr(),
+                multipliers
+                    .as_ref()
+                    .map_or(std::ptr::null(), |m| m.as_ptr()),
+                multipliers.map_or(1.0, clipped_level),
+                NEARLY_FULL,
+                rgb.as_mut_ptr(),
+            )
+        })?;
         Ok(SensorBuf { width, height, rgb })
     }
 

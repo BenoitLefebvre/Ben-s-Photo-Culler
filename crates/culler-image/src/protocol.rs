@@ -88,20 +88,28 @@ pub(crate) fn write_request(to: &mut impl Write, id: u64, request: &Request) -> 
         } => match extent {
             Extent::Whole { min_edge } => (4, *min_edge, *allow_large, path.as_path()),
             Extent::Part(_) => (5, 0, *allow_large, path.as_path()),
+            Extent::WholeFor { min_edge, .. } => (6, *min_edge, *allow_large, path.as_path()),
+            Extent::Nothing => (7, 0, *allow_large, path.as_path()),
         },
     };
     let mut body = id.to_le_bytes().to_vec();
     body.push(code);
     body.extend(min_edge.to_le_bytes());
     body.push(allow_large.into());
-    if let Request::Sensor {
-        extent: Extent::Part(part),
-        ..
-    } = request
-    {
-        for number in [part.left, part.top, part.width, part.height] {
-            body.extend(number.to_le_bytes());
+    match request {
+        Request::Sensor {
+            extent: Extent::Part(part),
+            ..
+        } => {
+            for number in [part.left, part.top, part.width, part.height] {
+                body.extend(number.to_le_bytes());
+            }
         }
+        Request::Sensor {
+            extent: Extent::WholeFor { multipliers, .. },
+            ..
+        } => put_three(&mut body, multipliers),
+        _ => {}
     }
     body.extend(path_bytes(path));
     if body.len() > MAX_REQUEST {
@@ -128,6 +136,11 @@ pub(crate) fn read_request(from: &mut impl Read) -> io::Result<Option<(u64, Requ
             width: f.u32()?,
             height: f.u32()?,
         }),
+        6 => Extent::WholeFor {
+            min_edge,
+            multipliers: f.three()?,
+        },
+        7 => Extent::Nothing,
         _ => Extent::Whole { min_edge },
     };
     let path = path_from_bytes(f.0);
@@ -141,7 +154,7 @@ pub(crate) fn read_request(from: &mut impl Read) -> io::Result<Option<(u64, Requ
         1 => image(Want::Full),
         2 => Request::Metadata(path),
         3 => Request::Ping,
-        4 | 5 => Request::Sensor {
+        4..=7 => Request::Sensor {
             path,
             extent,
             allow_large,
@@ -269,9 +282,11 @@ fn sensor_samples(sensor: &Sensor) -> Option<usize> {
         width,
         height,
     };
+    if sensor.reduced == 0 {
+        return ((width, height, left, top) == (0, 0, 0, 0)).then_some(0);
+    }
     let makes_sense = match sensor.reduced {
         1 => part.is_inside(full_size) && left.is_multiple_of(2) && top.is_multiple_of(2),
-        0 => false,
         by => {
             by.is_multiple_of(2)
                 && (left, top) == (0, 0)
@@ -368,6 +383,10 @@ fn put_option<T>(out: &mut Vec<u8>, value: Option<T>, put: impl Fn(&mut Vec<u8>,
     }
 }
 
+fn put_three(out: &mut Vec<u8>, numbers: &[f32; 3]) {
+    out.extend(numbers.iter().flat_map(|number| number.to_le_bytes()));
+}
+
 /// Everything but the samples.
 fn put_sensor(out: &mut Vec<u8>, sensor: &Sensor) {
     for number in [
@@ -389,6 +408,7 @@ fn put_sensor(out: &mut Vec<u8>, sensor: &Sensor) {
     {
         out.extend(number.to_le_bytes());
     }
+    put_option(out, sensor.neutral_for, |out, m| put_three(out, &m));
     put_option(out, sensor.as_shot, |out, (kelvin, tint)| {
         out.extend(kelvin.to_le_bytes());
         out.extend(tint.to_le_bytes());
@@ -560,6 +580,10 @@ impl<'a> Fields<'a> {
         }
     }
 
+    fn three(&mut self) -> io::Result<[f32; 3]> {
+        Ok([self.f32()?, self.f32()?, self.f32()?])
+    }
+
     /// Everything but the samples.
     fn sensor(&mut self) -> io::Result<Sensor> {
         let pixels = SensorBuf {
@@ -574,10 +598,12 @@ impl<'a> Fields<'a> {
         if !(1..=8).contains(&orientation) {
             return Err(malformed("reply"));
         }
-        let mut three = || Ok::<_, io::Error>([self.f32()?, self.f32()?, self.f32()?]);
-        let multipliers = three()?;
-        let cam_xyz = [three()?, three()?, three()?];
-        if !multipliers.iter().all(|m| m.is_finite() && *m > 0.0)
+        let multipliers = self.three()?;
+        let cam_xyz = [self.three()?, self.three()?, self.three()?];
+        let neutral_for = self.option(Self::three)?;
+        let is_usable = |m: &[f32; 3]| m.iter().all(|m| m.is_finite() && *m > 0.0);
+        if !is_usable(&multipliers)
+            || neutral_for.is_some_and(|m| !is_usable(&m))
             || !cam_xyz.as_flattened().iter().all(|v| v.is_finite())
         {
             return Err(malformed("colors"));
@@ -589,6 +615,7 @@ impl<'a> Fields<'a> {
             full_size,
             orientation,
             multipliers,
+            neutral_for,
             cam_xyz,
             as_shot: self.option(|f| Ok((f.f32()?, f.f32()?)))?,
             model: self.text()?,
@@ -751,6 +778,19 @@ mod tests {
                 }),
                 allow_large: false,
             },
+            Request::Sensor {
+                path: "e".into(),
+                extent: Extent::WholeFor {
+                    min_edge: 512,
+                    multipliers: [1.9, 1.0, 0.7],
+                },
+                allow_large: false,
+            },
+            Request::Sensor {
+                path: "f".into(),
+                extent: Extent::Nothing,
+                allow_large: false,
+            },
             Request::Ping,
         ];
         let mut bytes = Vec::new();
@@ -802,6 +842,7 @@ mod tests {
             full_size: (width, height),
             orientation: 8,
             multipliers: [1.9, 1.0, 1.5],
+            neutral_for: Some([1.7, 1.0, 1.6]),
             cam_xyz: [[0.9, -0.2, -0.1], [-0.4, 1.2, 0.2], [0.0, 0.1, 0.6]],
             as_shot: Some((5200.0, 4.5)),
             model: "Caméra".into(),
@@ -838,6 +879,23 @@ mod tests {
         });
         // Longer than is sent at once.
         assert_arrives(sensor(301, 211));
+    }
+
+    #[test]
+    fn sensor_data_may_have_no_pixels_if_it_says_so() {
+        let nothing = Sensor {
+            pixels: SensorBuf::default(),
+            reduced: 0,
+            neutral_for: None,
+            ..sensor(5, 3)
+        };
+        assert_arrives(nothing.clone());
+        let wrong = Sensor {
+            reduced: 0,
+            ..sensor(5, 3)
+        };
+        let reply = Reply::Sensor(Box::new(wrong));
+        assert!(write_reply(&mut Vec::new(), 7, &reply).is_err());
     }
 
     #[test]
@@ -895,6 +953,11 @@ mod tests {
             for channel in 0..3 {
                 let mut sensor = sensor(2, 2);
                 sensor.multipliers[channel] = wrong;
+                colors.push(sensor.clone());
+                sensor.multipliers[channel] = 1.0;
+                let mut neutral_for = [1.0; 3];
+                neutral_for[channel] = wrong;
+                sensor.neutral_for = Some(neutral_for);
                 colors.push(sensor);
             }
         }

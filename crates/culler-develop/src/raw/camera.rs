@@ -1,6 +1,7 @@
 //! What is known about each camera, and the way from its colors to ProPhoto.
 
 use crate::cpu::light_xz;
+use culler_image::{NEARLY_FULL, clipped_level};
 
 /// How a camera's photos differ from what LibRaw knows about it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -101,24 +102,40 @@ pub(crate) struct Balance {
     multipliers: [f32; 3],
     /// The level at which clipped areas end.
     white: f32,
+    /// The reader has seen to clipped areas.
+    is_neutral: bool,
 }
 
 impl Balance {
     /// Multipliers that make no sense count as 1.
     pub fn new(multipliers: [f32; 3]) -> Balance {
         let multipliers = multipliers.map(|m| if m.is_finite() && m > 0.0 { m } else { 1.0 });
-        let [r, g, b] = multipliers;
         Balance {
             multipliers,
-            white: r.min(g).min(b).clamp(LOWEST_WHITE, 1.0),
+            white: clipped_level(multipliers),
+            is_neutral: false,
+        }
+    }
+
+    pub fn multipliers(&self) -> [f32; 3] {
+        self.multipliers
+    }
+
+    /// For pixels whose clipped highlights were made neutral for these
+    /// multipliers. Doing it again would change those that were nearly full.
+    pub fn after(self, neutral_for: Option<[f32; 3]>) -> Balance {
+        Balance {
+            is_neutral: neutral_for == Some(self.multipliers),
+            ..self
         }
     }
 
     /// Balances a pixel, 0 for black and 1 for a full sensor.
     pub fn apply(&self, raw: [f32; 3]) -> [f32; 3] {
-        // Full channels stop at different levels once balanced, which would
-        // tint white areas. Close to full, all of them end at the lowest of
-        // these levels.
+        if self.is_neutral {
+            return [0, 1, 2].map(|i| raw[i] * self.multipliers[i]);
+        }
+        // See `clipped_level`.
         let max = raw[0].max(raw[1]).max(raw[2]);
         let full = ((max - NEARLY_FULL) / (1.0 - NEARLY_FULL)).clamp(0.0, 1.0);
         [0, 1, 2].map(|i| {
@@ -208,12 +225,6 @@ fn convert(matrix: &[[f32; 3]; 3], balanced: [f32; 3]) -> [f32; 3] {
     });
     matrix.map(|row| (row[0] * r + row[1] * g + row[2] * b).max(0.0))
 }
-
-/// From here on, a channel may have lost some of its light.
-const NEARLY_FULL: f32 = 0.95;
-
-/// White never gets darker than this, however extreme the white balance.
-const LOWEST_WHITE: f32 = 0.5;
 
 /// Temperatures that Lightroom offers.
 const KELVIN: (f32, f32) = (2000.0, 50000.0);
@@ -458,6 +469,23 @@ mod tests {
             assert_gray(develop(&color, [1.0; 3]), 1.0, shot.camera.model);
             // A little above, as sensors measure it.
             assert_gray(develop(&color, [1.03, 1.01, 1.05]), 1.0, shot.camera.model);
+        }
+    }
+
+    #[test]
+    fn highlights_are_made_neutral_only_once() {
+        let balance = Balance::new([1.9, 1.0, 1.5]);
+        let nearly = [0.97, 0.9, 0.8];
+        let as_measured = [0.97 * 1.9, 0.9, 0.8 * 1.5];
+        assert_eq!(
+            balance.after(Some([1.9, 1.0, 1.5])).apply(nearly),
+            as_measured
+        );
+        // Not done, or for another white balance.
+        for other in [None, Some([1.8, 1.0, 1.5])] {
+            let after = balance.after(other);
+            assert_eq!(after, balance);
+            assert_ne!(after.apply(nearly), as_measured);
         }
     }
 

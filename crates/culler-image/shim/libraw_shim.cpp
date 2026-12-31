@@ -356,7 +356,8 @@ int shim_sensor(shim_raw *raw, int by, uint32_t *width, uint32_t *height) {
   });
 }
 
-int shim_sensor_copy(shim_raw *raw, uint16_t *dst) {
+int shim_sensor_copy(shim_raw *raw, const float *multipliers, float limit, float nearly_full,
+                     uint16_t *dst) {
   return guarded([&]() -> int {
     if (!raw->sensor_by)
       return LIBRAW_OUT_OF_ORDER_CALL;
@@ -378,6 +379,29 @@ int shim_sensor_copy(shim_raw *raw, uint16_t *dst) {
     }
     std::vector<uint64_t> sums(size_t(width) * 4);
     std::vector<uint64_t> pattern(mosaic.has_black_pattern() ? sums.size() : 0);
+
+    // What making full squares of 2 x 2 neutral adds to each color.
+    std::vector<double> neutral(multipliers ? size_t(width) * 3 : 0);
+    const auto make_neutral = [&](uint32_t row, uint32_t column, double *sum) {
+      double level[3] = {};
+      for (int place = 0; place < 4; place++) {
+        const uint32_t y = row + (place >> 1), x = column + (place & 1);
+        const double dark = black[place] + (pattern.empty() ? 0 : mosaic.black_pattern(y, x));
+        if (!(white > dark))
+          return; // found again below
+        level[color[place]] += (mosaic.row(y)[x] - dark) / (white - dark);
+      }
+      level[1] /= 2;
+      const double most = std::max({level[0], level[1], level[2]});
+      const double full = std::clamp((most - nearly_full) / (1.0 - nearly_full), 0.0, 1.0);
+      for (int c = 0; c < 3; c++) {
+        const double balanced = level[c] * multipliers[c];
+        sum[c] += (std::min<double>(balanced, limit) - balanced) * full / multipliers[c];
+      }
+    };
+    // No square is nearly full unless one of its pixels reads this much.
+    const double darkest = *std::min_element(black, black + 4);
+    const double bright = darkest + nearly_full * (white - darkest);
     for (uint32_t y = 0; y < height; y++) {
       std::fill(sums.begin(), sums.end(), 0);
       std::fill(pattern.begin(), pattern.end(), 0);
@@ -396,6 +420,22 @@ int shim_sensor_copy(shim_raw *raw, uint16_t *dst) {
         if (!pattern.empty())
           mosaic.add_black_pattern(row, by, pattern);
       }
+      if (multipliers) {
+        std::fill(neutral.begin(), neutral.end(), 0);
+        const uint32_t columns = width * by;
+        for (uint32_t row = y * by; row < (y + 1) * by; row += 2) {
+          const uint16_t *upper = mosaic.row(row), *lower = mosaic.row(row + 1);
+          // Quick to find out, and true for few rows.
+          uint16_t most = 0;
+          for (uint32_t x = 0; x < columns; x++)
+            most = std::max({most, upper[x], lower[x]});
+          if (most < bright)
+            continue;
+          for (uint32_t x = 0; x < columns; x += 2)
+            if (std::max({upper[x], upper[x + 1], lower[x], lower[x + 1]}) >= bright)
+              make_neutral(row, x, &neutral[size_t(x / by) * 3]);
+        }
+      }
       for (size_t x = 0; x < width; x++, dst += 3) {
         double value[3] = {};
         for (int place = 0; place < 4; place++) {
@@ -406,8 +446,11 @@ int shim_sensor_copy(shim_raw *raw, uint16_t *dst) {
           value[color[place]] += (sums[at] / count - dark) / (white - dark);
         }
         value[1] /= 2;
-        for (int c = 0; c < 3; c++)
+        for (int c = 0; c < 3; c++) {
+          if (multipliers)
+            value[c] += neutral[x * 3 + c] / count;
           dst[c] = static_cast<uint16_t>(std::clamp(value[c] * 60000 + 2000.5, 0.0, 65535.0));
+        }
       }
     }
     return 0;

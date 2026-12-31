@@ -2,7 +2,7 @@
 
 use culler_develop::{
     Geometry, Params, WhitePoint, apply_geometry, develop_preview, develop_raw, sensor_edge,
-    sensor_part, uses_lens_profile,
+    sensor_part, uses_lens_profile, white_balance,
 };
 use culler_image::{DecoderPool, PixelBuf, Sensor, Want};
 use culler_xmp::Develop;
@@ -106,7 +106,11 @@ impl Shot {
         let geometry = self.geometry(1);
         match sensor_part(full_size, &geometry, edge) {
             Some(part) => pool.sensor_part(&self.raw, part),
-            None => pool.sensor(&self.raw, sensor_edge(full_size, &geometry, edge)),
+            None => {
+                let colors = pool.sensor_colors(&self.raw).unwrap();
+                let balance = white_balance(&colors, &self.params()).unwrap();
+                pool.sensor_for(&self.raw, sensor_edge(full_size, &geometry, edge), balance)
+            }
         }
         .unwrap()
     }

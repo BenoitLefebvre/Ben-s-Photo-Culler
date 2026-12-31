@@ -9,7 +9,7 @@ use std::sync::Arc;
 use culler_core::{FileKind, kind_of};
 use culler_develop::{
     Geometry, Params, WhitePoint, apply_geometry, develop_preview, develop_raw, match_tones,
-    output_size, sensor_edge, sensor_part, uses_lens_profile,
+    output_size, sensor_edge, sensor_part, uses_lens_profile, white_balance,
 };
 use culler_image::{Decoded, DecoderPool, Frame, ImageError, Metadata, PixelBuf, Sensor, Want};
 use culler_xmp::XmpData;
@@ -22,7 +22,13 @@ pub(crate) trait Decoder: Send + Sync {
     fn metadata(&self, path: &Path) -> Result<Metadata, ImageError>;
     fn image(&self, path: &Path, want: Want) -> Result<Decoded, ImageError>;
     fn modest_image(&self, path: &Path, want: Want) -> Result<Option<Decoded>, ImageError>;
-    fn sensor(&self, path: &Path, min_edge: u32) -> Result<Sensor, ImageError>;
+    fn sensor_colors(&self, path: &Path) -> Result<Sensor, ImageError>;
+    fn sensor_for(
+        &self,
+        path: &Path,
+        min_edge: u32,
+        multipliers: [f32; 3],
+    ) -> Result<Sensor, ImageError>;
     fn sensor_part(&self, path: &Path, part: Frame) -> Result<Sensor, ImageError>;
 }
 
@@ -39,8 +45,17 @@ impl Decoder for DecoderPool {
         self.modest_image(path, want)
     }
 
-    fn sensor(&self, path: &Path, min_edge: u32) -> Result<Sensor, ImageError> {
-        self.sensor(path, min_edge)
+    fn sensor_colors(&self, path: &Path) -> Result<Sensor, ImageError> {
+        self.sensor_colors(path)
+    }
+
+    fn sensor_for(
+        &self,
+        path: &Path,
+        min_edge: u32,
+        multipliers: [f32; 3],
+    ) -> Result<Sensor, ImageError> {
+        self.sensor_for(path, min_edge, multipliers)
     }
 
     fn sensor_part(&self, path: &Path, part: Frame) -> Result<Sensor, ImageError> {
@@ -190,16 +205,18 @@ impl Tools {
         // Also if it fails: that this cannot be developed is a result as well,
         // which is worth nothing if the file was not the photo.
         *used_decoder = true;
-        let sensor = self.read_sensor(job, edge);
-        let sensor = sensor.map_err(|error| problem(source, &error))?;
-        // Reading takes a second or so, in which the user may have gone on.
-        if !job.fill && !self.queue.is_waited_for(job) {
-            return Ok(Made::Skipped);
-        }
         let edits = recipe.develop.as_ref();
         // Not those of the recipe: without any other edit, it has none, but the
         // sharpening of the sidecar counts here.
         let params = edits.map(Params::from_develop).unwrap_or_default();
+        let sensor = self.read_sensor(job, edge, &params);
+        let Some(sensor) = sensor.map_err(|error| problem(source, &error))? else {
+            return Ok(Made::NotDevelopable);
+        };
+        // Reading takes a second or so, in which the user may have gone on.
+        if !job.fill && !self.queue.is_waited_for(job) {
+            return Ok(Made::Skipped);
+        }
         let geometry = geometry(recipe, sensor.orientation);
         let with_lens = edits.is_some_and(uses_lens_profile);
         let image = develop_raw(&sensor, &geometry, &params, Some(edge), with_lens);
@@ -233,22 +250,28 @@ impl Tools {
     }
 
     /// Reads as much of the sensor data as an image of this `edge` needs. Every
-    /// pixel of a small crop, else the whole photo, reduced.
-    fn read_sensor(&self, job: &Job, edge: u32) -> Result<Sensor, ImageError> {
+    /// pixel of a small crop, else the whole photo, reduced. `None` if there are
+    /// no values for the camera.
+    fn read_sensor(
+        &self,
+        job: &Job,
+        edge: u32,
+        params: &Params,
+    ) -> Result<Option<Sensor>, ImageError> {
         let path = &job.source.path;
-        let full_size = match job.dimensions {
-            Some(size) => size,
-            None => self.decoder.metadata(path)?.dimensions,
+        let colors = self.decoder.sensor_colors(path)?;
+        let Some(multipliers) = white_balance(&colors, params) else {
+            return Ok(None);
         };
-        // The orientation does not matter for this.
-        let geometry = geometry(&job.recipe, 1);
-        match sensor_part(full_size, &geometry, edge) {
+        let geometry = geometry(&job.recipe, colors.orientation);
+        let sensor = match sensor_part(colors.full_size, &geometry, edge) {
             Some(part) => self.decoder.sensor_part(path, part),
             None => {
-                let edge = sensor_edge(full_size, &geometry, edge);
-                self.decoder.sensor(path, edge)
+                let edge = sensor_edge(colors.full_size, &geometry, edge);
+                self.decoder.sensor_for(path, edge, multipliers)
             }
-        }
+        };
+        sensor.map(Some)
     }
 
     /// A photo developed from the RAW is darker and paler than the camera's own
@@ -360,8 +383,8 @@ mod tests {
 
     #[derive(Debug, PartialEq)]
     enum Asked {
-        Metadata,
         Preview,
+        Colors,
         Sensor(u32),
         Part(Frame),
     }
@@ -404,14 +427,20 @@ mod tests {
                 let level = if x < SIZE.0 / 2 { 1000 } else { 9000 };
                 [2000 + level / 2, 2000 + level, 2000 + level / 2]
             });
-            Ok(Sensor {
-                pixels: SensorBuf {
-                    width,
-                    height,
-                    rgb: rgb.collect(),
-                },
-                origin: (part.left, part.top),
+            let pixels = SensorBuf {
+                width,
+                height,
+                rgb: rgb.collect(),
+            };
+            Ok(self.sensor(pixels, (part.left, part.top), reduced))
+        }
+
+        fn sensor(&self, pixels: SensorBuf, origin: (u32, u32), reduced: u32) -> Sensor {
+            Sensor {
+                pixels,
+                origin,
                 reduced,
+                neutral_for: None,
                 full_size: SIZE,
                 orientation: 1,
                 multipliers: [1.89, 1.0, 1.535],
@@ -423,7 +452,7 @@ mod tests {
                 as_shot: Some((5355.0, 4.8)),
                 model: self.model.into(),
                 lens: String::new(),
-            })
+            }
         }
     }
 
@@ -436,11 +465,7 @@ mod tests {
 
     impl Decoder for Arc<StandIn> {
         fn metadata(&self, _: &Path) -> Result<Metadata, ImageError> {
-            self.note(Asked::Metadata);
-            Ok(Metadata {
-                dimensions: SIZE,
-                ..Metadata::default()
-            })
+            Ok(Metadata::default())
         }
 
         fn image(&self, _: &Path, _: Want) -> Result<Decoded, ImageError> {
@@ -463,9 +488,22 @@ mod tests {
             self.image(path, want).map(Some)
         }
 
-        fn sensor(&self, _: &Path, min_edge: u32) -> Result<Sensor, ImageError> {
+        fn sensor_colors(&self, _: &Path) -> Result<Sensor, ImageError> {
+            self.note(Asked::Colors);
+            Ok(self.sensor(SensorBuf::default(), (0, 0), 0))
+        }
+
+        fn sensor_for(
+            &self,
+            _: &Path,
+            min_edge: u32,
+            multipliers: [f32; 3],
+        ) -> Result<Sensor, ImageError> {
             self.note(Asked::Sensor(min_edge));
-            self.read(WHOLE, 2)
+            Ok(Sensor {
+                neutral_for: Some(multipliers),
+                ..self.read(WHOLE, 2)?
+            })
         }
 
         fn sensor_part(&self, _: &Path, part: Frame) -> Result<Sensor, ImageError> {
@@ -593,7 +631,10 @@ mod tests {
         assert_eq!((quick.width, look), (60, Look::Edited));
         let (developed, look) = bench.pixels(Size::Grid, Look::Developed, &bright());
         assert_eq!((developed.width, look), (512, Look::Developed));
-        assert_eq!(bench.asked(), [Asked::Preview, Asked::Sensor(512)]);
+        assert_eq!(
+            bench.asked(),
+            [Asked::Preview, Asked::Colors, Asked::Sensor(512)]
+        );
 
         let (found, look) = bench.pixels(Size::Grid, Look::Edited, &bright());
         assert_eq!(look, Look::Developed);
@@ -612,7 +653,7 @@ mod tests {
         let bench = Bench::new(StandIn::default());
         let (large, _) = bench.pixels(Size::Large, Look::Developed, &bright());
         assert_eq!((large.width, large.height), SIZE);
-        assert_eq!(bench.asked(), [Asked::Part(WHOLE)]);
+        assert_eq!(bench.asked(), [Asked::Colors, Asked::Part(WHOLE)]);
         let (grid, _) = bench.pixels(Size::Grid, Look::Developed, &bright());
         assert_eq!((grid.width, grid.height), (512, 341));
         assert_eq!(bench.asked(), []);
@@ -724,14 +765,19 @@ mod tests {
             width: 380,
             height: 280,
         };
-        assert_eq!(bench.asked(), [Asked::Part(part)]);
-        // Before the metadata is there, the size has to be asked for.
-        let job = Job {
-            dimensions: None,
-            ..bench.job(1, Size::Large, Look::Developed, &develop)
-        };
-        assert!(matches!(bench.run(job), Ok(Made::Pixels { .. })));
-        assert_eq!(bench.asked(), [Asked::Metadata, Asked::Part(part)]);
+        assert_eq!(bench.asked(), [Asked::Colors, Asked::Part(part)]);
+    }
+
+    /// Reading takes a second, so it is not done in vain.
+    #[test]
+    fn a_photo_of_an_unknown_camera_is_not_read() {
+        let bench = Bench::new(StandIn {
+            model: "EOS 5D",
+            ..StandIn::default()
+        });
+        let made = bench.make(Size::Grid, Look::Developed, &bright());
+        assert_eq!(made, Ok(Made::NotDevelopable));
+        assert_eq!(bench.asked(), [Asked::Colors]);
     }
 
     /// Also when the recipe has no edits but the crop.
