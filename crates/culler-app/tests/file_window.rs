@@ -682,6 +682,8 @@ fn a_click_right_when_the_question_appears_trashes_nothing() {
     window.harness.run_steps(40);
     assert_eq!(names(&desk.trash), [""; 0]);
     assert!(window.app().is_file_dialog_open());
+    // The files are looked at first, which can take longer than these frames.
+    until_button(&mut window, "Move to Trash");
     click_at(&mut window, at, PointerButton::Primary);
     until_done(&mut window);
     assert_eq!(names(&desk.trash), ["b.jpg"]);
