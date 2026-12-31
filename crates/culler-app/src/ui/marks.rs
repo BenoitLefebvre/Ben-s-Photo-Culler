@@ -159,6 +159,16 @@ pub fn full_screen(painter: &Painter, center: Pos2, is_on: bool, stroke: Stroke)
     }
 }
 
+/// The corners of a frame around a point.
+pub fn focus_frame(painter: &Painter, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let at = |far: f32, down: f32| center + vec2(x * far, y * down);
+        painter.line(vec![at(3.0, 5.5), at(6.5, 5.5), at(6.5, 2.5)], stroke);
+    }
+    painter.circle_filled(center, 1.6, color);
+}
+
 /// A box that something leaves.
 pub fn hand_over(painter: &Painter, center: Pos2, stroke: Stroke) {
     let at = |x: f32, y: f32| center + vec2(x, y);

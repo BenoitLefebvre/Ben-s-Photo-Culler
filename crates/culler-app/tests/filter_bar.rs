@@ -213,11 +213,11 @@ fn the_smallest_window_has_room_for_every_button_in_the_toolbar() {
             (Section::Ratings, Value::Stars(5)),
         ]);
         let after = toolbar(&window);
-        // Two panels, 13 ratings and labels, the bar, the search, the stacks, the
-        // order and its menu, and the X that has just come.
+        // Two panels, 13 ratings and labels, the bar, the focus point, the search,
+        // the stacks, the order and its menu, and the X that has just come.
         let stacks = if width < 1000.0 { 1 } else { 2 };
-        assert_eq!(before.len(), 19 + stacks + others, "{before:?}");
-        assert_eq!(after.len(), 20 + stacks + others, "{after:?}");
+        assert_eq!(before.len(), 20 + stacks + others, "{before:?}");
+        assert_eq!(after.len(), 21 + stacks + others, "{after:?}");
         for buttons in [&before, &after] {
             for pair in buttons.windows(2) {
                 let is_apart = pair[0].1.right() <= pair[1].1.left() + 0.1;

@@ -138,9 +138,9 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp, room: f32) {
     let label = |fit: Fit| 2.0 * fit.padding + PICTURE + fit.number;
     let number = (SPACE + width_of("0,000".to_owned(), theme::small())).ceil();
     let (roomy, plain, tight) = (
-        fit(number, 6.0, 13.0),
+        fit(number, 4.5, 13.0),
         fit(0.0, 6.0, 13.0),
-        fit(0.0, 4.0, 9.0),
+        fit(0.0, 3.5, 9.0),
     );
     // There is always a place for a label of another app, or for two without
     // their numbers.

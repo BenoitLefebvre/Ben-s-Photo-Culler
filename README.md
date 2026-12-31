@@ -59,7 +59,9 @@ favorites included.
 - **Middle:** the folders inside the open one, then its photos. "Include
   subfolders", on the left, shows the photos of all folders inside as well.
 - **Top:** which photos to show, by stars, label, rejects, file type or edits,
-  and in what order.
+  and in what order. The button with the small frame marks in green where the
+  camera focused, on the thumbnails and on large photos. This works for Canon EOS
+  and Fujifilm cameras.
 - **Bottom:** the size of the thumbnails, and "Auto-advance", which goes on to
   the next photo after you rate one.
 
@@ -78,6 +80,7 @@ favorites included.
 | `6` `7` `8` `9` | Red, yellow, green or blue label. Again removes it |
 | Space | Show the photo large, and go back |
 | Esc | Go back to the thumbnails |
+| `A` | Mark where the camera focused, or stop marking it |
 | `O` | Switch between the edited look and the camera's original |
 | Enter | Open the folder that has the focus |
 | Cmd + Up | Go to the folder above |

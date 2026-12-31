@@ -14,7 +14,7 @@ use crate::theme;
 const TITLE: &str = "More filters";
 const CLEAR: f32 = 22.0;
 /// Room for the right end of the toolbar without the stacks, until it is known.
-const RIGHT: f32 = 228.0;
+const RIGHT: f32 = 260.0;
 /// Less room than this is not worth a text.
 const SHORTEST: f32 = 60.0;
 
