@@ -204,8 +204,13 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
         0 if app.search.is_on() => "The filter hides what was found".to_owned(),
         0 => "No photos match the filter".to_owned(),
         left => format!(
-            "No matches yet, {} left to read",
-            status::plural(left, "photo")
+            "No matches yet, {} left to {}",
+            status::plural(left, "photo"),
+            if app.awaits_measuring() {
+                "measure"
+            } else {
+                "read"
+            }
         ),
     };
     let clear = match is_not_found {

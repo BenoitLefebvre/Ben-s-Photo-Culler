@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use culler_core::{
-    Aperture, ColorMode, Facts, Filter, Focal, Photo, PhotoId, ReadFacts, Section, Shutter,
-    Sidecar, Tally,
+    Aperture, ColorMode, Facts, Filter, Focal, Photo, PhotoId, ReadFacts, Section, Sharpness,
+    Shutter, Sidecar, Tally,
 };
 
 use super::{CullerApp, Mode, Summary};
@@ -60,6 +60,23 @@ impl CullerApp {
             .filter(|section| !self.filter.checked(*section).is_empty());
         let unread = checked.filter_map(|section| Some(self.summary.options.get(&section)?.unread));
         unread.max().unwrap_or(0)
+    }
+
+    /// Whether the photos that `undecided` counts have to be measured, and not
+    /// only read.
+    pub(crate) fn awaits_measuring(&self) -> bool {
+        !self.filter.checked(Section::Sharpness).is_empty() && self.undecided() > 0
+    }
+
+    /// Has the sharpness measured only while it is of use: it takes minutes in a
+    /// large folder.
+    pub(super) fn update_measuring(&mut self) {
+        const SHARPNESS: Section = Section::Sharpness;
+        let mut columns = self.settings.filter_columns.iter();
+        let is_listed =
+            self.settings.shows_filter && columns.any(|title| title == SHARPNESS.title());
+        let is_checked = !self.filter.checked(SHARPNESS).is_empty();
+        self.library.measure_sharpness(is_listed || is_checked);
     }
 
     /// Whether the filter bar is on screen. It is for the grid only.
@@ -157,7 +174,19 @@ fn facts<'a>(library: &'a Library, photo: &'a Photo) -> Facts<'a> {
         read.copyright = copyright;
     }
     read.sidecar = library.sidecar(photo.id);
-    Facts { read: Some(read) }
+    Facts {
+        read: Some(read),
+        sharpness: library.sharpness(photo.id).map(sharpness),
+    }
+}
+
+fn sharpness(sharpness: culler_image::Sharpness) -> Sharpness {
+    use culler_image::Sharpness as Measured;
+    match sharpness {
+        Measured::Sharp => Sharpness::Sharp,
+        Measured::Blurred => Sharpness::Blurred,
+        Measured::NotSure => Sharpness::NotSure,
+    }
 }
 
 fn color_mode(mode: culler_image::ColorMode) -> ColorMode {

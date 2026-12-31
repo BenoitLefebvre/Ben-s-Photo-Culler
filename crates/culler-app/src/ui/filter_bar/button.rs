@@ -85,7 +85,11 @@ pub fn active(ui: &mut Ui, app: &mut CullerApp) {
         Mode::Loupe | Mode::Compare => app.filter.clone(),
     };
     if filter.is_on() && !app.shows_filter_bar() && ui.available_width() >= SHORTEST {
-        let text = RichText::new(names::summary(&filter)).color(theme::TEXT);
+        let mut text = names::summary(&filter);
+        if app.awaits_measuring() {
+            text += &format!(", {} left to measure", status::count(app.undecided()));
+        }
+        let text = RichText::new(text).color(theme::TEXT);
         // It shows all of the text under the pointer if that was cut off.
         ui.add(Label::new(text).truncate());
     }

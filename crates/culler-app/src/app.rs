@@ -999,6 +999,7 @@ impl eframe::App for CullerApp {
         // A window drawn over the photos may still change it for the next frame.
         self.is_reordered = false;
         ui::show(ui, self);
+        self.update_measuring();
         self.inspection.end_frame();
         self.textures.end_frame();
         // One that got the focus meanwhile may not be among the photos drawn.

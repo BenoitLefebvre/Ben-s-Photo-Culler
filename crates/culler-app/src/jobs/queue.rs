@@ -56,6 +56,8 @@ struct State {
     large_ahead: bool,
     /// Those that somebody waits for and that take much memory.
     large_now: usize,
+    /// All that are being done, except as `Place::Spare`.
+    others: usize,
     closed: bool,
 }
 
@@ -77,6 +79,14 @@ pub(crate) enum Place {
     LargeAhead,
     /// The user is waiting for it, and it takes much memory.
     LargeNow,
+    /// Like `Ahead`, but only while there is nothing else to do.
+    Spare,
+}
+
+impl Place {
+    fn is_ahead(self) -> bool {
+        matches!(self, Self::Ahead | Self::LargeAhead | Self::Spare)
+    }
 }
 
 impl State {
@@ -86,6 +96,8 @@ impl State {
         for (&order, waiting) in &self.waiting {
             let is_large = waiting.large || matches!(waiting.job.task, Task::Image(Size::Full, _));
             match order.0 {
+                // It would slow down what is being done.
+                _ if waiting.job.task == Task::Sharpness && self.others > 0 => {}
                 Rank::Focused | Rank::Visible | Rank::Asked if !is_large => {
                     return Some((order, Place::Now));
                 }
@@ -94,6 +106,9 @@ impl State {
                 }
                 Rank::Focused | Rank::Visible | Rank::Asked => {}
                 Rank::Near | Rank::Background if self.ahead >= ahead_limit => {}
+                Rank::Background if waiting.job.task == Task::Sharpness && !is_large => {
+                    return Some((order, Place::Spare));
+                }
                 Rank::Near | Rank::Background if !is_large => return Some((order, Place::Ahead)),
                 Rank::Near | Rank::Background if has_room && !self.large_ahead => {
                     return Some((order, Place::LargeAhead));
@@ -105,13 +120,15 @@ impl State {
     }
 
     fn enter(&mut self, place: Place) {
-        self.ahead += usize::from(matches!(place, Place::Ahead | Place::LargeAhead));
+        self.ahead += usize::from(place.is_ahead());
+        self.others += usize::from(place != Place::Spare);
         self.large_ahead |= place == Place::LargeAhead;
         self.large_now += usize::from(place == Place::LargeNow);
     }
 
     fn leave(&mut self, place: Place) {
-        self.ahead -= usize::from(matches!(place, Place::Ahead | Place::LargeAhead));
+        self.ahead -= usize::from(place.is_ahead());
+        self.others -= usize::from(place != Place::Spare);
         self.large_ahead &= place != Place::LargeAhead;
         self.large_now -= usize::from(place == Place::LargeNow);
     }
@@ -120,6 +137,8 @@ impl State {
         let Waiting { job, wanted, .. } = &new;
         let wanted = *wanted;
         let (rank, position) = match self.ranks.get(&job.photo) {
+            // Not even of the photo on screen before anything else.
+            _ if job.task == Task::Sharpness => (Rank::Background, 2),
             Some(&place) => place,
             None if wanted => (Rank::Asked, 0),
             // All metadata first, since sorting needs the capture times.
@@ -248,11 +267,17 @@ impl Queue {
 
     /// Ends a job that `next` gave.
     pub fn done(&self, place: Place) {
-        self.lock().leave(place);
-        // The worker itself looks for more, and there is room for only one.
+        let mut state = self.lock();
+        state.leave(place);
+        // The worker itself looks for more, and there is room for only one, unless
+        // all were waiting for this to end.
+        if place != Place::Spare && state.others == 0 {
+            drop(state);
+            self.changed.notify_all();
+        }
     }
 
-    /// Returns a job, given as `Place::Now` or `Place::Ahead`, that turned out to
+    /// Returns a job, given as `Place::Now`, `Ahead` or `Spare`, that turned out to
     /// take much memory. It is given again when there is room for that, unless
     /// the user has gone on to other photos.
     pub fn put_back(&self, job: Job, place: Place) {
@@ -272,6 +297,10 @@ impl Queue {
                 wanted,
                 large: true,
             });
+        }
+        if place != Place::Spare && state.others == 0 {
+            drop(state);
+            self.changed.notify_all();
         }
     }
 
@@ -340,6 +369,16 @@ impl Queue {
         state.doubtful.remove(&photo);
     }
 
+    /// Drops the waiting jobs of this kind.
+    pub fn drop_task(&self, task: Task) {
+        let mut state = self.lock();
+        let keys = state.orders.keys().copied();
+        let keys: Vec<_> = keys.filter(|(_, other)| *other == task).collect();
+        for key in keys {
+            state.remove(&key);
+        }
+    }
+
     /// Drops every waiting job.
     pub fn clear(&self) {
         let mut state = self.lock();
@@ -349,6 +388,7 @@ impl Queue {
             ahead: state.ahead,
             large_ahead: state.large_ahead,
             large_now: state.large_now,
+            others: state.others,
             ..State::default()
         };
     }
@@ -378,7 +418,7 @@ mod tests {
             photo: PhotoId(photo),
             task,
             revision: 1,
-            fill: matches!(task, GRID | Task::Metadata),
+            fill: matches!(task, GRID | Task::Metadata | Task::Sharpness),
             source: Arc::new(Source {
                 path: PathBuf::new(),
                 root: Path::new("").into(),
@@ -436,6 +476,66 @@ mod tests {
             (0, GRID),
             (1, GRID),
         ];
+        assert_eq!(order(&queue), expected);
+    }
+
+    #[test]
+    fn the_sharpness_is_measured_when_all_else_is_done() {
+        let queue = Queue::new(3);
+        for photo in 0..3 {
+            queue.put(job(photo, Task::Sharpness), false);
+        }
+        queue.prioritize(Some(PhotoId(2)), &ids(&[2, 1]), &[]);
+        for photo in 0..3 {
+            queue.put(job(photo, GRID), false);
+        }
+        queue.put(job(0, Task::Metadata), false);
+        queue.put(job(2, LARGE), true);
+        let mut order = order(&queue);
+        let last = order.split_off(5);
+        assert!(order.iter().all(|(_, task)| *task != Task::Sharpness));
+        assert!(last.iter().all(|(_, task)| *task == Task::Sharpness));
+        assert_eq!(last.len(), 3);
+    }
+
+    #[test]
+    fn nothing_is_measured_while_other_work_is_being_done() {
+        let queue = Queue::new(3);
+        for photo in 0..5 {
+            queue.put(job(photo, Task::Sharpness), false);
+        }
+        let next = |queue: &Queue| queue.lock().first_allowed(queue.ahead_limit);
+        let (_, first) = queue.next().unwrap();
+        assert_eq!(first, Place::Spare);
+        queue.put(job(7, GRID), true);
+        let (grid, now) = queue.next().unwrap();
+        assert_eq!((grid.task, now), (GRID, Place::Now));
+        assert_eq!(next(&queue), None, "it would slow that down");
+        // All workers go on once it is done, and not only the one that did it.
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| queue.next().unwrap().1);
+            queue.done(now);
+            assert_eq!(other.join().unwrap(), Place::Spare);
+        });
+        // One worker stays free for what comes next.
+        assert_eq!(next(&queue), None);
+        queue.done(first);
+        let (large, place) = queue.next().unwrap();
+        queue.put_back(large, place);
+        assert_eq!(queue.next().unwrap().1, Place::Spare);
+        queue.clear();
+        assert_eq!(queue.lock().ahead, 2);
+    }
+
+    #[test]
+    fn one_kind_of_work_can_be_dropped() {
+        let queue = Queue::new(3);
+        for photo in 0..3 {
+            queue.put(job(photo, Task::Sharpness), false);
+            queue.put(job(photo, Task::Metadata), false);
+        }
+        queue.drop_task(Task::Sharpness);
+        let expected = [0, 1, 2].map(|photo| (photo, Task::Metadata));
         assert_eq!(order(&queue), expected);
     }
 

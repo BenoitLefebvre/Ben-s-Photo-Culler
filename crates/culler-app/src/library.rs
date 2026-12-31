@@ -55,6 +55,7 @@ mod marks;
 mod memory;
 mod moved;
 mod ratings;
+mod sharpness;
 mod shown;
 mod track;
 
@@ -179,6 +180,8 @@ pub struct Library {
     next_id: u32,
     last_revision: u64,
     memory: Memory,
+    /// See `measure_sharpness`.
+    measures_sharpness: bool,
     ratings: Ratings,
     undo: UndoStack,
     /// Corrections for cameras, of all folders.
@@ -267,6 +270,7 @@ impl Library {
             next_id: 0,
             last_revision: 0,
             memory: Memory::new(cfg.memory_limit),
+            measures_sharpness: false,
             ratings: Ratings::new(store, retries),
             undo: UndoStack::default(),
             clocks: Clocks::default(),
