@@ -189,6 +189,7 @@ Requested by the user from a list of suggestions. The details are the builder's 
 | `1`-`5`, `0` | rate, clear rating or rejection |
 | `X` | toggle reject |
 | `6`-`9` | red, yellow, green, blue label; pressing again clears it |
+| Cmd+A, Cmd+D | select all photos, unselect all (requested by the user); in the grid only |
 | Space, `F`, `Z`, `C`, Esc | loupe, full screen, default zoom, compare, back |
 | `G`, `Shift+X` | open or close a stack; keep the selected and reject the rest of it |
 | `?` | all shortcuts |
