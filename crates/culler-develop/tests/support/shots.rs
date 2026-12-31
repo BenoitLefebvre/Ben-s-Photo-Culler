@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 pub struct Shot {
     pub is_canon: bool,
     raw: PathBuf,
-    export: PathBuf,
+    export_path: PathBuf,
     settings: Develop,
     orientation: Option<u8>,
 }
@@ -43,7 +43,7 @@ pub fn shots() -> Vec<Shot> {
             Some(Shot {
                 is_canon: extension == "cr3",
                 raw: raw.clone(),
-                export: find(format!("{stem}.lightroom.jpg")),
+                export_path: find(format!("{stem}.lightroom.jpg")),
                 settings: xmp.develop.expect("a sidecar has settings"),
                 orientation: xmp.orientation,
             })
@@ -78,13 +78,27 @@ impl Shot {
         }
     }
 
+    /// In sRGB, which everything that compares relies on.
     pub fn export(&self) -> PixelBuf {
-        let image = image::open(&self.export).unwrap().into_rgb8();
+        let profile = self.export_profile();
+        assert!(
+            profile.windows(4).any(|name| name == b"sRGB"),
+            "an export is not sRGB"
+        );
+        let image = image::open(&self.export_path).unwrap().into_rgb8();
         PixelBuf {
             width: image.width(),
             height: image.height(),
             rgb: image.into_raw(),
         }
+    }
+
+    /// The ICC profile stored in the export.
+    pub fn export_profile(&self) -> Vec<u8> {
+        let reader = image::ImageReader::open(&self.export_path).unwrap();
+        let mut decoder = reader.into_decoder().unwrap();
+        let profile = image::ImageDecoder::icc_profile(&mut decoder).unwrap();
+        profile.expect("an export has a color profile")
     }
 
     /// As much as the app reads for a picture of this size.
@@ -110,10 +124,8 @@ impl Shot {
 
     /// The camera's JPEG with the edits, as shown first. Also gives the full
     /// size of the photo.
-    pub fn quick(&self, pool: &DecoderPool, edge: u32) -> (PixelBuf, (u32, u32)) {
-        let decoded = pool
-            .image(&self.raw, Want::Preview { min_edge: 4000 })
-            .unwrap();
+    pub fn quick(&self, pool: &DecoderPool, want: Want, edge: u32) -> (PixelBuf, (u32, u32)) {
+        let decoded = pool.image(&self.raw, want).unwrap();
         let geometry = self.geometry(decoded.orientation);
         let image = apply_geometry(&decoded.pixels, &geometry, Some(edge));
         let white = decoded.as_shot_kelvin.map(|kelvin| WhitePoint {

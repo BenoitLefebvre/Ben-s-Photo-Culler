@@ -7,7 +7,7 @@ mod shots;
 
 use compare::{Score, ciede2000, compare};
 use culler_develop::corner_light;
-use culler_image::{DecoderPool, PixelBuf};
+use culler_image::{DecoderPool, PixelBuf, Want};
 
 fn pool() -> DecoderPool {
     DecoderPool::new(env!("CARGO_BIN_EXE_culler-decoder-develop").into(), 1)
@@ -112,7 +112,7 @@ fn developed_photos_are_close_to_lightroom() {
     };
     for (shot, label) in shots.iter().zip(shots::labels(&shots)) {
         let export = shot.export();
-        let (quick, full_size) = shot.quick(&pool, 2500);
+        let (quick, full_size) = shot.quick(&pool, Want::Preview { min_edge: 4000 }, 2500);
         let sensor = shot.sensor(&pool, full_size, 2500);
         let has_lens = corner_light(&sensor.model, &sensor.lens) > 0.0;
         let new = compare(&shot.develop(&sensor, 2500), &export);
