@@ -7,14 +7,15 @@ use eframe::egui::{
 };
 
 use super::super::{marks, status::count, status::plural};
-use super::{BarState, COLUMNS, List, check_box, hover_plate, is_clicked, names::name};
+use super::{BarState, COLUMNS, List, check_box, hover_plate, is_clicked, names::name, push_pin};
 use crate::app::CullerApp;
 use crate::theme;
 
 /// Five fit into the smallest window. More scroll there.
 const NARROWEST: f32 = 170.0;
 const WIDEST: f32 = 260.0;
-const PLUS: f32 = 30.0;
+/// For the buttons at the right end.
+const END: f32 = 30.0;
 const HEADER: f32 = 25.0;
 const ROW: f32 = 22.0;
 const SEARCH: f32 = 28.0;
@@ -51,16 +52,20 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp, state: &mut BarState, area: Rect) 
         .into_iter()
         .filter(|section| !shown.contains(section))
         .collect();
-    let plus = if others.is_empty() { 0.0 } else { PLUS };
-    let share = (area.width() - plus) / shown.len().max(1) as f32;
+    let room = area.width() - END;
+    let share = room / shown.len().max(1) as f32;
     let width = share.floor().clamp(NARROWEST, WIDEST);
     let mut change = None;
+    let (area, rest) = {
+        let all = shown.len() as f32 * width;
+        area.split_left_right_at_x(area.left() + all.min(room))
+    };
     let mut child = ui.new_child(UiBuilder::new().max_rect(area));
     let scroll = ScrollArea::horizontal()
         .id_salt("columns")
         .auto_shrink(false);
     scroll.show(&mut child, |ui| {
-        let size = vec2(shown.len() as f32 * width + plus, ui.available_height());
+        let size = vec2(shown.len() as f32 * width, ui.available_height());
         let (all, _) = ui.allocate_exact_size(size, Sense::hover());
         for (index, section) in shown.iter().enumerate() {
             let left = all.left() + index as f32 * width;
@@ -76,17 +81,36 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp, state: &mut BarState, area: Rect) 
             };
             column(ui, app, state, inside, &menu, &mut change);
         }
-        if !others.is_empty() {
-            let corner = pos2(all.right() - PLUS + 2.0, all.top() + 2.0);
-            let rect = Rect::from_min_size(corner, vec2(PLUS - 4.0, HEADER - 3.0));
-            add_button(ui, rect, &others, &mut change);
-        }
         if std::mem::take(&mut state.wants_last) {
-            let last = all.with_min_x(all.right() - width - plus);
+            let last = all.with_min_x(all.right() - width);
             ui.scroll_to_rect(last, None);
         }
     });
+    // Also where a column goes on behind them.
+    let line = Stroke::new(1.0, theme::SELECTED);
+    ui.painter().vline(rest.left() - 0.5, rest.y_range(), line);
+    let size = vec2(END - 4.0, HEADER - 3.0);
+    let plus = Rect::from_min_size(rest.min + vec2(2.0, 2.0), size);
+    ui.add_enabled_ui(!others.is_empty(), |ui| {
+        add_button(ui, plus, &others, &mut change);
+    });
+    pin(ui, app, plus.translate(vec2(0.0, HEADER)));
     change
+}
+
+fn pin(ui: &Ui, app: &mut CullerApp, rect: Rect) {
+    let is_pinned = app.settings.pins_filter;
+    let name = match is_pinned {
+        true => "Clear the filter when another folder is opened",
+        false => "Keep the filter when another folder is opened",
+    };
+    let pin = ui.interact(rect, ui.scope_id().with("pin"), Sense::click());
+    marks::finish_button(ui, rect, &pin, name, is_pinned, |painter, at, color| {
+        push_pin(painter, at, is_pinned, color);
+    });
+    if is_clicked(app, &pin.on_hover_text(name)) {
+        app.settings.pins_filter = !is_pinned;
+    }
 }
 
 fn add_button(ui: &mut Ui, rect: Rect, others: &[Section], change: &mut Option<Change>) {
@@ -105,9 +129,6 @@ fn add_button(ui: &mut Ui, rect: Rect, others: &[Section], change: &mut Option<C
             painter.vline(x, y - 5.0..=y + 5.0, stroke);
         },
     );
-    if response.gained_focus() {
-        ui.scroll_to_rect(rect, None);
-    }
     give_back_keyboard(&response);
     Popup::menu(&response).show(|ui| {
         if let Some(section) = pick(ui, others) {
@@ -115,7 +136,9 @@ fn add_button(ui: &mut Ui, rect: Rect, others: &[Section], change: &mut Option<C
         }
     });
     if !Popup::is_any_open(ui.ctx()) {
-        response.on_hover_text(name);
+        response
+            .on_hover_text(name)
+            .on_disabled_hover_text("All columns are shown");
     }
 }
 

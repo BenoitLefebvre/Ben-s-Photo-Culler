@@ -629,7 +629,7 @@ fn the_filter_bar_counts_photos_not_cells() {
     window.app().settings.shows_filter = true;
     let unrated = (Section::Ratings, Value::Missing);
     window.filter_by(&[unrated]);
-    window.until_text("Showing 7 of 7");
+    window.until_text("7 of 7 photos");
 }
 
 #[test]
@@ -993,7 +993,6 @@ fn the_filters_count_photos_also_in_closed_stacks() {
     assert_eq!(window.shown(), ["b", "g"]);
     window.harness.get_by_label_contains("4 of 7 photos");
     window.click("More filters");
-    window.until_text("Showing 4 of 7");
     window.until_text("JPEG (7)");
 }
 

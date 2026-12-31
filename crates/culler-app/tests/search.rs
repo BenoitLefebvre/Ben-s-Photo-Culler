@@ -353,7 +353,7 @@ fn a_search_and_the_filter_work_together_and_say_what_hides_photos() {
     assert!(has(&window, "1 photo found"));
     window.app().settings.shows_filter = true;
     window.harness.run();
-    assert!(has(&window, "Showing 1 of 6"), "though the filter is off");
+    window.harness.get_by_label_contains("1 of 6 photos");
     window.app().settings.shows_filter = false;
 
     window.filter_by(&[(Section::Ratings, Value::Stars(5))]);

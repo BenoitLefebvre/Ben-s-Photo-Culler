@@ -18,8 +18,8 @@ const RIGHT: f32 = 260.0;
 /// Less room than this is not worth a text.
 const SHORTEST: f32 = 60.0;
 
-/// The ratings and labels, the button that shows and hides the bar, and while a
-/// filter is on, one to clear it.
+/// The ratings and labels, the button that shows and hides the bar, and while anything
+/// is checked, one to clear it.
 pub fn button(ui: &mut Ui, app: &mut CullerApp) {
     let start = ui.cursor().min;
     let is_grid = app.mode == Mode::Grid;
@@ -37,7 +37,8 @@ pub fn button(ui: &mut Ui, app: &mut CullerApp) {
     if is_clicked(app, &button.inner) {
         app.toggle_filter_bar();
     }
-    if app.filter.is_on() {
+    // “All keywords” is a check too, though it hides nothing by itself.
+    if app.filter != Filter::default() {
         let room = end - ui.cursor().left();
         if is_clicked(app, &clear_button(ui, room)) {
             app.filter = Filter::default();

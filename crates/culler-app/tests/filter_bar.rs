@@ -131,13 +131,12 @@ fn ratings_and_labels_are_one_click_away_with_and_without_the_bar() {
     for is_shown in [false, true] {
         assert_eq!(in_toolbar(&window), expected);
         assert_eq!(options(&window).is_empty(), !is_shown);
-        assert_eq!(has(&window, "Showing all 5"), is_shown);
+        window.harness.get_by_label_contains("5 photos  ·");
         window.click(expected[5]);
         assert_eq!(window.shown(), ["a"]);
         window.click(expected[3]);
         assert_eq!(window.shown(), ["a", "c"]);
         assert_eq!(in_toolbar(&window), expected, "of the whole folder");
-        assert_eq!(has(&window, "Showing 2 of 5"), is_shown);
         window.harness.get_by_label_contains("2 of 5 photos");
         window.click(expected[4]);
         assert_eq!(window.shown(), ["a", "b", "c"]);
@@ -349,7 +348,7 @@ fn a_column_and_the_toolbar_narrow_each_other() {
 }
 
 #[test]
-fn every_x_shows_all_photos_again() {
+fn the_x_shows_all_photos_again() {
     let fixture = five();
     let mut window = wide(&fixture, 5);
     assert!(!has(&window, "Clear all filters"));
@@ -359,14 +358,12 @@ fn every_x_shows_all_photos_again() {
     assert_eq!(window.shown().len(), 5);
     assert!(!has(&window, "Clear all filters"));
     window.click("More filters");
-    for name in ["Clear all filters", "Clear all checks"] {
-        window.click("Show rejected photos (1)");
-        window.click("Not edited (5)");
-        assert_eq!(window.shown(), ["d"]);
-        window.click(name);
-        assert!(!window.app().filter.is_on(), "{name}");
-        assert_eq!(window.shown().len(), 5);
-    }
+    window.click("Show rejected photos (1)");
+    window.click("Not edited (5)");
+    assert_eq!(window.shown(), ["d"]);
+    window.click("Clear all filters");
+    assert!(!window.app().filter.is_on());
+    assert_eq!(window.shown().len(), 5);
 }
 
 #[test]
@@ -569,7 +566,7 @@ fn after_a_click_in_the_bar_the_keys_are_for_the_photos() {
         "JPEG (5)",
         "Not edited (5)",
         "Keep the filter when another folder is opened",
-        "Clear all checks",
+        "Clear all filters",
     ];
     for (index, name) in clicks.into_iter().enumerate() {
         window.click(name);
@@ -743,8 +740,8 @@ fn tab_reaches_every_check_box() {
         let nodes = window.harness.query_all_by_role(Role::CheckBox);
         let focused = nodes.filter(|node| node.accesskit_node().is_focused());
         for node in focused {
-            let bar = window.harness.get_by_label("Clear all checks").rect();
-            assert!(node.rect().bottom() <= bar.top() + 1.0, "it is in view");
+            let bottom = edge(&window).y;
+            assert!(node.rect().bottom() <= bottom, "it is in view");
             reached.extend(node.accesskit_node().label());
         }
     }
@@ -856,7 +853,7 @@ fn scrolling_in_the_bar_does_not_move_the_photos() {
         "Camera",
         "JPEG (60)",
         "Show photos with 3 stars (0)",
-        "Showing all 60",
+        "Keep the filter when another folder is opened",
     ] {
         let at = window.harness.get_by_label(name).rect().center();
         scroll(&mut window, at, -400.0);
@@ -864,10 +861,12 @@ fn scrolling_in_the_bar_does_not_move_the_photos() {
     }
 }
 
+/// Between the bar and the photos.
+const PATH_BAR: f32 = 29.0;
+
 /// On the lower edge of the bar.
 fn edge(window: &Window) -> Pos2 {
-    let clear = window.harness.get_by_label("Clear all checks").rect();
-    pos2(300.0, clear.bottom() + 6.0)
+    pos2(300.0, grid_top(window) - PATH_BAR - 2.0)
 }
 
 fn press_at(window: &mut Window, pos: Pos2, pressed: bool) {
@@ -1235,7 +1234,6 @@ fn the_click_that_closes_a_menu_does_nothing_else() {
     for name in [
         "Show photos without a label (4)",
         "JPEG (4)",
-        "Clear all checks",
         "Clear all filters",
         "More filters",
     ] {
@@ -1245,7 +1243,7 @@ fn the_click_that_closes_a_menu_does_nothing_else() {
         assert_eq!(window.app().filter.count(), 1, "{name}");
         assert!(window.app().settings.shows_filter, "{name}");
     }
-    window.click("Clear all checks");
+    window.click("Clear all filters");
 
     // Both halves of the click in one frame.
     window.click("Camera");
@@ -1516,7 +1514,7 @@ fn keywords_and_copyright_come_from_the_sidecar_or_else_the_file() {
     window.harness.get_by_label_contains("1 of 5 photos");
     window.click("Dance (2)");
     assert_eq!(window.shown(), ["a", "d"]);
-    window.click("Clear all checks");
+    window.click("Clear all filters");
     window.click("Cake (2)");
     window.click("Dance (2)");
     assert_eq!(
@@ -1524,7 +1522,7 @@ fn keywords_and_copyright_come_from_the_sidecar_or_else_the_file() {
         ["a", "b", "d"],
         "any of them is enough again"
     );
-    window.click("Clear all checks");
+    window.click("Clear all filters");
     window.click("All keywords");
     window.harness.get_by_label_contains("5 photos  ·");
     let of_all = window.harness.query_by_label_contains("of 5 photos");

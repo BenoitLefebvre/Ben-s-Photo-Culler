@@ -20,6 +20,8 @@ use crate::tree::PRIVACY_HINT;
 /// but at least this part.
 const FILES: f32 = 740.0;
 const FILES_LEAVE: f32 = 0.18;
+/// The part of that for the controls.
+const CONTROLS: f32 = 290.0;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     ui.horizontal(|ui| {
@@ -28,15 +30,16 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         let tip = "Reviewed: rated, labeled or rejected. N goes to the next one that is not. \
                    It starts after the highlighted photo, also if Auto-advance has moved there.";
         ui.scope(|ui| {
-            if has_files {
-                let width = ui.available_width();
-                ui.set_max_width((width - FILES).max(width * FILES_LEAVE));
-                let all = text.clone();
-                let all = ui.painter().layout_no_wrap(all, theme::body(), theme::TEXT);
-                // The end is cut off. What the next key is for must not be there.
-                if all.size().x > ui.available_width() {
-                    text = summary(app, true);
-                }
+            let width = ui.available_width();
+            ui.set_max_width(match has_files {
+                true => (width - FILES).max(width * FILES_LEAVE),
+                false => width - CONTROLS,
+            });
+            let all = text.clone();
+            let all = ui.painter().layout_no_wrap(all, theme::body(), theme::TEXT);
+            // The end is cut off. What the next key is for must not be there.
+            if all.size().x > ui.available_width() {
+                text = summary(app, true);
             }
             let text = RichText::new(text).color(theme::WEAK_TEXT);
             ui.add(Label::new(text).truncate()).on_hover_text(tip);
@@ -72,6 +75,12 @@ fn summary(app: &CullerApp, has_selection_first: bool) -> String {
     } else {
         plural(total, "photo")
     };
+    let left = match (app.left_to_measure(), app.undecided()) {
+        (0, 0) => String::new(),
+        (0, left) => format!(", {} left to read", count(left)),
+        (left, _) => format!(", {} left to measure", count(left)),
+    };
+    let photos = photos + &left;
     let reviewed = count(app.summary.reviewed);
     let reviewed = format!("{reviewed} of {} reviewed", count(total));
     let mut parts = vec![photos, reviewed];

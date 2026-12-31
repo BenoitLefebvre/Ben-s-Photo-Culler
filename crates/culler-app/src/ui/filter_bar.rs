@@ -13,13 +13,11 @@ use std::collections::BTreeMap;
 
 use culler_core::{Filter, Name, Options, Section, Value};
 use eframe::egui::{
-    Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Painter, Panel,
-    PointerButton, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder,
-    pos2, vec2,
+    Color32, CornerRadius, CursorIcon, Frame, Margin, Painter, Panel, PointerButton, Pos2, Rect,
+    Response, Sense, Shape, Stroke, StrokeKind, Ui, vec2,
 };
 
 use super::marks;
-use super::status::count;
 use crate::app::CullerApp;
 use crate::settings::FILTER_HEIGHTS;
 use crate::theme;
@@ -46,7 +44,6 @@ pub const COLUMNS: [Section; 16] = [
     Section::ColorMode,
 ];
 
-const FOOTER: f32 = 28.0;
 /// The part of the lower edge that can be dragged.
 const HANDLE: f32 = 6.0;
 /// The path bar and the status bar.
@@ -161,13 +158,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     panel.show(ui, |ui| {
         let all = ui.max_rect();
         let (rest, handle) = all.split_top_bottom_at_y(all.bottom() - HANDLE);
-        let (middle, footer) = rest.split_top_bottom_at_y(rest.bottom() - FOOTER);
-        let line = Stroke::new(1.0, theme::SELECTED);
-        ui.painter()
-            .hline(all.x_range().expand(8.0), middle.bottom(), line);
-        let middle = middle.with_max_y(middle.bottom() - 1.0);
-        let change = columns::show(ui, app, &mut state, middle);
-        show_footer(ui, app, footer);
+        let change = columns::show(ui, app, &mut state, rest);
         resize(
             ui,
             app,
@@ -221,69 +212,6 @@ fn resize(ui: &Ui, app: &mut CullerApp, state: &mut BarState, edge: Rect, greate
         ui.painter()
             .hline(edge.x_range(), y, Stroke::new(2.0, theme::FAINT));
     }
-}
-
-/// How many photos are shown, the pin, and the button to clear, from the right.
-fn show_footer(ui: &mut Ui, app: &mut CullerApp, row: Rect) {
-    // In the middle between the two lines.
-    let row = row.translate(vec2(0.0, HANDLE / 2.0));
-    let mut right = row.right();
-    let mut place = |width: f32| {
-        let size = vec2(width, 22.0);
-        right -= width;
-        let rect = Rect::from_min_size(pos2(right, row.center().y - size.y / 2.0), size);
-        right -= 4.0;
-        rect
-    };
-    let id = ui.scope_id();
-    let rect = place(50.0);
-    ui.add_enabled_ui(app.filter != Filter::default(), |ui| {
-        let clear = ui.interact(rect, id.with("clear"), Sense::click());
-        let name = "Clear all checks";
-        marks::finish_button(ui, rect, &clear, name, false, |painter, at, color| {
-            write(painter, at, "Clear", color);
-        });
-        if is_clicked(app, &clear.on_hover_text(name)) {
-            app.filter = Filter::default();
-        }
-    });
-
-    let is_pinned = app.settings.pins_filter;
-    let name = match is_pinned {
-        true => "Clear the filter when another folder is opened",
-        false => "Keep the filter when another folder is opened",
-    };
-    let rect = place(54.0);
-    let pin = ui.interact(rect, id.with("pin"), Sense::click());
-    marks::finish_button(ui, rect, &pin, name, is_pinned, |painter, at, color| {
-        push_pin(painter, at - vec2(15.0, 0.0), is_pinned, color);
-        write(painter, at + vec2(8.0, 0.0), "Pin", color);
-    });
-    if is_clicked(app, &pin.on_hover_text(name)) {
-        app.settings.pins_filter = !is_pinned;
-    }
-
-    let total = app.library.photos().len();
-    if total == 0 {
-        return;
-    }
-    let text = match app.filter.is_on() || app.search.is_on() {
-        true => {
-            let shown = app.stacks.photo_count();
-            format!("Showing {} of {}", count(shown), count(total))
-        }
-        false => format!("Showing all {}", count(total)),
-    };
-    let area = Rect::from_min_max(row.min, pos2(right - 8.0, row.bottom()));
-    let layout = Layout::right_to_left(Align::Center);
-    let builder = UiBuilder::new().max_rect(area).layout(layout);
-    let mut child = ui.new_child(builder);
-    child.label(RichText::new(text).color(theme::WEAK_TEXT));
-}
-
-fn write(painter: &Painter, center: Pos2, text: &str, color: Color32) {
-    let align = Align2::CENTER_CENTER;
-    painter.text(center, align, text, theme::body(), color);
 }
 
 fn hover_plate(ui: &Ui, rect: Rect, response: &Response) {
