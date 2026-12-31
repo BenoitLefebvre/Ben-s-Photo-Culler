@@ -553,6 +553,12 @@ impl CullerApp {
             ctx.request_repaint_after(LOOK_AGAIN);
             return;
         }
+        // In the frame in which photos are let go, the button is up already. They go
+        // to the folder that was drawn, and what is ordered then follows its name.
+        if self.drag.is_on() {
+            ctx.request_repaint_after(LOOK_AGAIN);
+            return;
+        }
         self.new_folder.waits_for_click = false;
         for change in std::mem::take(&mut self.new_folder.changes) {
             self.follow_folder_change(&change);

@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use culler_app::app::drag::{DragDone, DragResult, DragSystem};
 use culler_app::app::{Config, Mode};
+use culler_app::command::Command;
 use culler_app::files::How;
 use culler_app::tree::{Root, Tab};
 use culler_core::{Section, Sharpness, Value};
@@ -1312,23 +1313,7 @@ fn a_drag_ends_the_name_of_a_new_folder_and_both_are_done() {
     let desk = Desk::new();
     let mut window = desk.window();
     let to = tile(&window, "Out");
-    let empty = pos2(700.0, 660.0);
-    move_to(&mut window, empty);
-    for pressed in [true, false] {
-        window.harness.event(Event::PointerButton {
-            pos: empty,
-            button: PointerButton::Secondary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        });
-        window.harness.step();
-    }
-    window.harness.run_steps(2);
-    window.click("New folder");
-    window.until_text("Name of the new folder");
-    window.harness.run_steps(2);
-    window.harness.event(Event::Text("Mine".into()));
-    window.harness.run_steps(2);
+    new_folder(&mut window, pos2(700.0, 660.0));
     drag(&mut window, "b", to);
     let at = tile(&window, "Out");
     move_to(&mut window, at);
@@ -1344,5 +1329,86 @@ fn a_drag_ends_the_name_of_a_new_folder_and_both_are_done() {
     assert_eq!(names(&desk.path("Out")), ["b.jpg"]);
     for name in ["c", "d", "e", "f"] {
         assert_eq!(window.rating(name), None);
+    }
+}
+
+/// Makes a folder from the menu at this place, and types its name without ending
+/// that. Returns where the name is typed.
+#[track_caller]
+fn new_folder(window: &mut Window, at: Pos2) -> Pos2 {
+    const FIELD: &str = "Name of the new folder";
+    window.harness.run_steps(30);
+    move_to(window, at);
+    for pressed in [true, false] {
+        window.harness.event(Event::PointerButton {
+            pos: at,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        window.harness.step();
+    }
+    window.harness.run_steps(2);
+    window.click("New folder");
+    window.until_text(FIELD);
+    window.harness.run_steps(2);
+    window.harness.event(Event::Text("Mine".into()));
+    window.harness.run_steps(2);
+    let field = window.harness.get_by_role_and_label(Role::TextInput, FIELD);
+    field.rect().center()
+}
+
+/// The press that begins the drag also ends the name. The tile and the row keep
+/// their place, and what is dropped there goes to the folder under its new name.
+#[test]
+fn photos_go_to_a_folder_whose_name_was_just_typed_and_undo_takes_both_back() {
+    for is_in_row in [false, true] {
+        for waits_for_name in [false, true] {
+            let when = format!("row: {is_in_row}, waits: {waits_for_name}");
+            let desk = Desk::new();
+            let mut window = desk.window();
+            let parent = if is_in_row { "Picks" } else { "" };
+            let menu = if is_in_row {
+                // Its parent has to be open for that.
+                window.click("Open the folder Photos");
+                let start = Instant::now();
+                while !has_row(&window, "Picks") {
+                    assert!(start.elapsed() < LIMIT);
+                    window.harness.step();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                row(&window, "Picks")
+            } else {
+                pos2(700.0, 660.0)
+            };
+            let to = new_folder(&mut window, menu);
+            let mine = desk.path(parent).join("Mine");
+            drag(&mut window, "b", to);
+            if waits_for_name {
+                window.until("the name", |_| mine.is_dir());
+                window.harness.run_steps(2);
+            }
+            assert_plate(&window, "Move 1 photo");
+            drop_photos(&mut window, to);
+            window.until("the end", |app| {
+                !app.is_naming_folder()
+                    && !app.is_file_dialog_open()
+                    && !app.library.is_working_on_files()
+            });
+            window.harness.run_steps(6);
+            assert!(!has(&window, "is missing"), "{when}");
+            assert_eq!(names(&mine), ["b.jpg"], "{when}");
+            // The photo comes back first, then the folder goes.
+            window.app().run(Command::Undo);
+            until_done(&mut window);
+            assert!(desk.path("b.jpg").exists() && mine.is_dir(), "{when}");
+            assert_eq!(names(&mine), [""; 0], "{when}");
+            window.app().run(Command::Undo);
+            until_done(&mut window);
+            assert!(!mine.exists(), "{when}");
+            assert!(!desk.path(parent).join("New folder").exists(), "{when}");
+            assert_eq!(desk.names().len(), 8, "{when}");
+            assert_eq!(window.app().library.errors(), [""; 0], "{when}");
+        }
     }
 }

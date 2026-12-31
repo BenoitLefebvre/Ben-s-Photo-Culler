@@ -3,9 +3,9 @@
 use eframe::egui::text::{CCursor, CCursorRange, LayoutJob};
 use eframe::egui::text_edit::TextEditState;
 use eframe::egui::{
-    Align, Button, Color32, Context, Event, EventFilter, Frame, Id, Key, Label, Layout, Margin,
-    OutputCommand, Painter, Panel, Popup, PopupCloseBehavior, Pos2, RichText, ScrollArea, Stroke,
-    TextBuffer, TextEdit, TextStyle, Ui, Vec2, vec2,
+    Align, Button, Color32, Context, Event, EventFilter, FocusDirection, Frame, Id, Key, Label,
+    Layout, Margin, OutputCommand, Painter, Panel, Popup, PopupCloseBehavior, Pos2, RichText,
+    ScrollArea, Stroke, TextBuffer, TextEdit, TextStyle, Ui, Vec2, vec2,
 };
 
 use super::marks;
@@ -76,15 +76,32 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     });
 }
 
+fn field_id() -> Id {
+    Id::unique("search by name")
+}
+
+/// Tab stays in the field: digits typed after it would rate photos. The field itself
+/// only sees to that from the second frame on. To be called before anything is drawn.
+pub fn keep_tab(ctx: &Context) {
+    ctx.memory_mut(|memory| {
+        if memory.has_focus(field_id()) {
+            memory.move_focus(FocusDirection::None);
+        }
+    });
+}
+
 fn field(ui: &mut Ui, app: &mut CullerApp, width: f32) {
-    let id = Id::unique("search by name");
+    let id = field_id();
     if app.search.wants_keyboard && ui.input(|input| input.pointer.any_click()) {
         // The click on the button would take the keyboard away again.
         ui.ctx().request_repaint();
     } else if std::mem::take(&mut app.search.wants_keyboard) {
         // What was typed before is for the photos, what follows for the field.
         ui.input_mut(|input| command::drop_until_search(&mut input.events));
-        ui.memory_mut(|memory| memory.request_focus(id));
+        ui.memory_mut(|memory| {
+            memory.request_focus(id);
+            memory.move_focus(FocusDirection::None);
+        });
         select_all(ui.ctx(), id, &app.search.text);
     }
     let frame = ui.ctx().cumulative_frame_nr();
@@ -119,7 +136,7 @@ fn field(ui: &mut Ui, app: &mut CullerApp, width: f32) {
         .event_filter(EventFilter {
             horizontal_arrows: true,
             vertical_arrows: true,
-            tab: false,
+            tab: true,
             escape: true,
         });
     let response = ui.add(field);

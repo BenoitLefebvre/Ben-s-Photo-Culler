@@ -202,21 +202,31 @@ fn an_arrow_leaves_the_keyboard_to_the_numbers_of_the_counter() {
     }
 }
 
-/// Away from the field, as for every control, the letters are for the photos that
-/// are highlighted. None that the search hides is.
+/// Digits typed after it would rate the highlighted photos.
 #[test]
-fn tab_leaves_the_search_and_the_letters_after_it_are_for_what_is_highlighted() {
-    let fixture = three();
-    let mut window = loaded(&fixture);
-    send(&mut window, key(Key::F, CMD, None));
-    send(&mut window, vec![Event::Text("b".into())]);
-    window.harness.run_steps(3);
-    assert_eq!(window.selected(), ["b"]);
-    send(&mut window, key(Key::Tab, NONE, None));
-    send(&mut window, key(Key::Num3, NONE, Some("3")));
-    window.harness.run_steps(2);
-    assert_eq!(typed(&window)[0], "b");
-    assert_eq!(ratings(&mut window), [None, Some(Rating::Stars(3)), None]);
+fn tab_stays_in_the_search() {
+    // In the frame that opens it, in the next, and once it has been there.
+    for frames in [None, Some(0), Some(3)] {
+        for modifiers in [NONE, SHIFT] {
+            let when = format!("{frames:?} {modifiers:?}");
+            let fixture = three();
+            let mut window = loaded(&fixture);
+            let (mut open, tab) = (key(Key::F, CMD, None), key(Key::Tab, modifiers, None));
+            if let Some(frames) = frames {
+                send(&mut window, open);
+                window.harness.run_steps(frames);
+                send(&mut window, tab);
+            } else {
+                open.extend(tab);
+                send(&mut window, open);
+            }
+            send(&mut window, key(Key::Num3, NONE, Some("3")));
+            send(&mut window, key(Key::X, NONE, Some("x")));
+            window.harness.run_steps(2);
+            assert_eq!(ratings(&mut window), [None; 3], "{when}");
+            assert_eq!(typed(&window)[0], "3x", "{when}");
+        }
+    }
 }
 
 fn ratings(window: &mut Window) -> [Option<Rating>; 3] {
@@ -270,8 +280,8 @@ fn escape_right_after_the_search_opens_ends_it() {
         let (mut open, escape) = (key(Key::F, CMD, None), key(Key::Escape, NONE, None));
         if is_clicked {
             window.press_with(CMD, Key::F);
-            send(&mut window, key(Key::Tab, NONE, None));
-            window.harness.run_steps(2);
+            window.click_cell("a.jpg", NONE);
+            window.press_with(CMD, Key::A);
             open = click(place(&mut window, Role::TextInput, Some("Search by name")));
         }
         if is_together {

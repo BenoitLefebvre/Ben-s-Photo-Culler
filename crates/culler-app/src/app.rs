@@ -985,6 +985,7 @@ impl eframe::App for CullerApp {
         self.follow_drag(ui.ctx(), frame);
         self.drop_keys_before_question(ui.ctx());
         self.guard_folder_name(ui.ctx());
+        ui::search::keep_tab(ui.ctx());
         self.update_shortcuts(ui.ctx());
         self.notice_click(ui.ctx());
         self.notice_click_beside_name(ui.ctx());
