@@ -48,6 +48,7 @@ mod apply;
 mod marks;
 mod memory;
 mod ratings;
+mod shown;
 mod track;
 
 use std::collections::{HashMap, HashSet};

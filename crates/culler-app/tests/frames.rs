@@ -11,8 +11,10 @@ use culler_app::app::CullerApp;
 use culler_app::icons;
 use culler_app::quit::Quit;
 use culler_app::tree::{Root, Tab};
-use culler_core::{RejectFilter, SortKey};
-use eframe::egui::{HoveredFile, Key, Modifiers, pos2, vec2};
+use culler_core::{Section, SortKey, Value};
+use eframe::egui::{
+    Event, HoveredFile, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, pos2, vec2,
+};
 use egui_kittest::kittest::Queryable;
 use support::*;
 use window::{CMD, Window};
@@ -151,9 +153,10 @@ fn made_up_photos() {
     small.press(Key::ArrowRight);
     small.press(Key::ArrowRight);
     save(&mut small, "09-small-1x");
-    small.app().filter.edited = Some(false);
-    small.app().filter.reject = RejectFilter::Hide;
-    small.app().filter.labels.insert("Red".into());
+    small.filter_by(&[
+        (Section::Edits, Value::NotEdited),
+        (Section::Labels, Value::Label(Label::Red)),
+    ]);
     small.press(Key::Num5);
     small.app().settings.folders_width = 420.0;
     small.app().settings.details_width = 520.0;
@@ -179,6 +182,117 @@ fn made_up_photos() {
         save(&mut window, name);
     }
     all_problems(&lost);
+}
+
+/// Photos of many cameras, days and shapes.
+fn varied() -> Fixture {
+    let fixture = mixed(30);
+    let cameras = [
+        "Canon EOS R5",
+        "Canon EOS R6 Mark II",
+        "Camera with quite a long name, Special Edition",
+        "NIKON Z 9",
+    ];
+    let lenses = [
+        "RF24-105mm F4 L IS USM",
+        "RF100-500mm F4.5-7.1 L IS USM",
+        "NIKKOR Z 24-120mm f/4 S",
+    ];
+    for number in 0..40_usize {
+        let (width, height) =
+            [(600, 400), (400, 600), (500, 500), (640, 360), (600, 200)][number % 5];
+        let image = RgbImage::from_pixel(width, height, Rgb([90, 120, number as u8 * 5]));
+        let iso = [100, 200, 400, 800, 1600, 3200, 6400, 12_800][number % 8];
+        let exif = camera_exif(cameras[number % 4], lenses[number % 3], iso);
+        let name = format!("varied_{number:02}.jpg");
+        let path = fixture.write(&name, jpeg(&image, Some(exif)));
+        let age = Duration::from_secs(number as u64 / 3 * 86_400);
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+    fixture
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn filter_menu() {
+    let few = Fixture::with(&["a.jpg", "b.jpg", "c.jpg"]);
+    let mut small = window(&few, (900.0, 600.0), 1.0);
+    small.until("everything", all_loaded);
+    save(&mut small, "50-filter-off-1x");
+    small.click("Filter");
+    save(&mut small, "51-few-options-1x");
+    drop(small);
+
+    let fixture = varied();
+    let all = || {
+        Section::ALL
+            .map(|section| section.title().to_owned())
+            .into()
+    };
+    let checks = [
+        (Section::Ratings, Value::Stars(5)),
+        (Section::Ratings, Value::Stars(3)),
+        (Section::Ratings, Value::Missing),
+        (Section::Labels, Value::Missing),
+        (Section::Labels, Value::Label(Label::Green)),
+        (Section::FileType, Value::Type("JPEG".into())),
+        (Section::Edits, Value::NotEdited),
+        (Section::Iso, Value::Iso(400)),
+        (Section::Iso, Value::Iso(1600)),
+        (Section::Iso, Value::Iso(6400)),
+        (Section::Orientation, Value::Landscape),
+        (Section::Orientation, Value::Portrait),
+    ];
+    let mut small = window(&fixture, (900.0, 600.0), 1.0);
+    small.until("everything", all_loaded);
+    small.filter_by(&checks);
+    save(&mut small, "52-filter-on-1x");
+    small.click("Filter");
+    save(&mut small, "53-shut-sections-1x");
+    small.app().settings.open_filter_sections = all();
+    save(&mut small, "54-all-sections-1x");
+    drop(small);
+
+    let mut large = window(&fixture, (1440.0, 900.0), 2.0);
+    large.until("everything", all_loaded);
+    large.press(Key::ArrowRight);
+    large.filter_by(&checks[..5]);
+    large.app().settings.pins_filter = true;
+    large.app().settings.open_filter_sections = all();
+    large.click("Filter");
+    large.harness.hover_at(pos2(200.0, 200.0));
+    save(&mut large, "55-all-sections-2x");
+    // The last options, which are further down.
+    let wheel = Event::MouseWheel {
+        source: MouseWheelSource::Unknown,
+        unit: MouseWheelUnit::Point,
+        delta: vec2(0.0, -5000.0),
+        phase: TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    };
+    large.harness.event(wheel);
+    save(&mut large, "56-scrolled-2x");
+    drop(large);
+
+    let mut huge = window(&fixture, (2560.0, 1400.0), 1.0);
+    huge.until("everything", all_loaded);
+    huge.filter_by(&checks[..5]);
+    huge.click("Filter");
+    save(&mut huge, "57-large-1x");
+    drop(huge);
+
+    let gate = Gate::new();
+    let mut config = fixture.window_config();
+    config.library.decoder = gate.decoder();
+    config.settings.open_filter_sections = ["Ratings".to_owned()].into();
+    let mut loading = Window::new(config, vec2(900.0, 600.0), 1.0);
+    loading.app().open(fixture.folder.path().to_owned());
+    loading.until("the list", |app| app.selection.visible().len() > 60);
+    loading.filter_by(&[(Section::Camera, Value::Missing)]);
+    loading.click("Filter");
+    save(&mut loading, "58-not-read-yet-1x");
 }
 
 /// Lost ratings of this run and the last one, and a message about undo.
@@ -304,7 +418,7 @@ fn folders_and_paths() {
     window.harness.hover_at(pos2(120.0, 500.0));
     save(&mut window, "36-dragging-in-2x");
     window.harness.input_mut().hovered_files.clear();
-    window.click("Show 5 stars");
+    window.filter_by(&[(Section::Ratings, Value::Stars(5))]);
     window.app().settings.thumbnail_size = 420.0;
     save(&mut window, "37-large-tiles-2x");
     window.app().go_to(path(deep));

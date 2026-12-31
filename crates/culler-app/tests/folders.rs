@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use culler_app::app::{Config, Mode};
 use culler_app::icons::IconSize;
 use culler_app::tree::{Root, Tab};
-use culler_core::SortKey;
+use culler_core::{Section, SortKey, Value};
 use eframe::egui::accesskit::{Role, Toggled};
 use eframe::egui::{
     self, Color32, ColorImage, DroppedFile, Event, HoveredFile, Key, Modifiers, PointerButton,
@@ -223,15 +223,16 @@ fn folders_come_first_in_name_order_whatever_the_photos_do() {
             }
         }
     }
-    window.click("Show 5 stars");
+    window.filter_by(&[(Section::Ratings, Value::Stars(5))]);
+    window.harness.run();
     assert_eq!(
         (window.shown(), window.tiles()),
         (vec!["a".into()], TILES.map(String::from).to_vec())
     );
     window.harness.get_by_label_contains("1 of 3 photos");
     // With no photo left, the folders are still there.
-    window.click("≥");
-    window.click("Show exactly 4 stars");
+    window.filter_by(&[(Section::Ratings, Value::Stars(4))]);
+    window.harness.run();
     assert!(window.shown().is_empty());
     assert_eq!(window.tiles(), TILES);
     window.harness.get_by_label("No photos match the filter");

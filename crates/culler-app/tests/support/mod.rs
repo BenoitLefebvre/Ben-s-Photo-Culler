@@ -264,6 +264,42 @@ pub fn exif(orientation: u8) -> Vec<u8> {
     exif
 }
 
+/// EXIF with a camera model, a lens and an ISO value.
+pub fn camera_exif(camera: &str, lens: &str, iso: u16) -> Vec<u8> {
+    const TEXT: u16 = 2;
+    const SHORT: u16 = 3;
+    const LONG: u16 = 4;
+    let texts = [camera, lens].map(|text| format!("{text}\0\0\0\0").into_bytes());
+    // Two tables, then the texts.
+    let exif_at = 8 + 2 + 2 * 12 + 4;
+    let camera_at = exif_at + 2 + 2 * 12 + 4;
+    let lens_at = camera_at + texts[0].len();
+    let mut bytes = b"II*\0\x08\0\0\0".to_vec();
+    let entry = |tag: u16, kind: u16, count: usize, value: usize| {
+        let mut entry = tag.to_le_bytes().to_vec();
+        entry.extend(kind.to_le_bytes());
+        entry.extend((count as u32).to_le_bytes());
+        entry.extend((value as u32).to_le_bytes());
+        entry
+    };
+    for table in [
+        [
+            entry(0x0110, TEXT, texts[0].len(), camera_at),
+            entry(0x8769, LONG, 1, exif_at),
+        ],
+        [
+            entry(0x8827, SHORT, 1, iso.into()),
+            entry(0xA434, TEXT, texts[1].len(), lens_at),
+        ],
+    ] {
+        bytes.extend(2_u16.to_le_bytes());
+        bytes.extend(table.concat());
+        bytes.extend([0; 4]);
+    }
+    bytes.extend(texts.concat());
+    bytes
+}
+
 pub fn jpeg(image: &RgbImage, exif: Option<Vec<u8>>) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut encoder = JpegEncoder::new_with_quality(&mut bytes, 95);

@@ -1,6 +1,7 @@
 //! What the window shows. Each part draws from [`CullerApp`] and changes it.
 
 pub mod details;
+mod filter;
 pub mod folders;
 pub mod grid;
 mod icon;

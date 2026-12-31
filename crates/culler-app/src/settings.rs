@@ -1,5 +1,6 @@
 //! What the app remembers between runs.
 
+use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -7,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use culler_core::{Sort, SortKey};
+use culler_core::{Section, Sort, SortKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -38,6 +39,10 @@ pub struct Settings {
     pub sort: Sort,
     /// Go on to the next photo after rating a single one.
     pub auto_advance: bool,
+    /// Keep the filter when another folder is opened.
+    pub pins_filter: bool,
+    /// The titles of the sections of the filter menu that are open.
+    pub open_filter_sections: BTreeSet<String>,
 }
 
 impl Default for Settings {
@@ -54,6 +59,10 @@ impl Default for Settings {
             thumbnail_size: 200.0,
             sort: Sort::default(),
             auto_advance: false,
+            pins_filter: false,
+            open_filter_sections: [Section::Labels, Section::Ratings, Section::FileType]
+                .map(|section| section.title().to_owned())
+                .into(),
         }
     }
 }
@@ -243,6 +252,8 @@ mod tests {
                 descending: true,
             },
             auto_advance: true,
+            pins_filter: true,
+            open_filter_sections: ["Lens".into()].into(),
         };
         file.save(&Settings::default());
         file.save(&changed);
@@ -308,6 +319,9 @@ mod tests {
         assert_eq!(settings.last_folder, Some("/p/2026".into()));
         assert_eq!(settings.thumbnail_size, 180.0);
         assert!(settings.auto_advance && settings.sort.descending);
+        assert!(!settings.pins_filter);
+        let open: Vec<_> = settings.open_filter_sections.iter().collect();
+        assert_eq!(open, ["File type", "Labels", "Ratings"]);
         // A tab of a later version loses only itself.
         std::fs::write(&path, r#"{"tab": "Recent", "favorites": ["/a"]}"#).unwrap();
         let settings = Settings::read(&path);

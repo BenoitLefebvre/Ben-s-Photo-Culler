@@ -4,16 +4,17 @@
 //! draws. Nothing here reads a file or waits. A new frame is asked for by
 //! `Library` and `Tree` when they have news, and by egui for input.
 
+mod filter;
 mod folders;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use culler_core::{FileKind, Filter, Photo, PhotoId, Selection, Sort, visible};
-use culler_xmp::{Change, Label, Rating};
+use culler_core::{Filter, Options, Photo, PhotoId, Section, Selection, Sort, visible};
+use culler_xmp::{Change, Rating};
 use eframe::egui::{self, ViewportCommand};
 
 use crate::command::{self, Command};
@@ -120,9 +121,14 @@ pub(crate) enum Cell {
 #[derive(Default)]
 pub(crate) struct Summary {
     pub rated: usize,
-    /// Labels in use that the app has no color for.
-    pub other_labels: BTreeSet<String>,
-    pub kinds: BTreeSet<FileKind>,
+    /// What the filter menu lists.
+    pub options: BTreeMap<Section, Options>,
+}
+
+impl Summary {
+    fn count_rated(&mut self, photo: &Photo) {
+        self.rated += usize::from(matches!(photo.xmp.rating, Some(Rating::Stars(1..))));
+    }
 }
 
 pub struct CullerApp {
@@ -149,8 +155,6 @@ pub struct CullerApp {
     pub(crate) tree: Tree,
     pub(crate) summary: Summary,
     pub(crate) problem: Option<String>,
-    /// Whether the stars of the filter mean exactly that many.
-    pub(crate) is_exact: bool,
     settings_file: SettingsFile,
     pub(crate) unsaved: Unsaved,
     /// Something is not saved yet, for those who may end the app.
@@ -216,7 +220,6 @@ impl CullerApp {
             tree,
             summary: Summary::default(),
             problem: config.problem,
-            is_exact: false,
             settings_file: config.settings_file,
             unsaved: config.unsaved,
             is_unsaved: Arc::default(),
@@ -244,6 +247,7 @@ impl CullerApp {
     /// Shows the photos of another folder, or of the same one from the start.
     pub fn open(&mut self, folder: PathBuf) {
         self.leave(&folder);
+        self.leave_filter(&folder);
         self.library
             .open(folder.clone(), self.settings.include_subfolders);
         self.tiles = Arc::clone(self.library.folders());
@@ -572,23 +576,19 @@ impl CullerApp {
 
     /// Shows the photos that pass the filter now, in the order of now.
     fn refresh(&mut self) {
+        let (summary, passing) = self.sift();
+        self.summary = summary;
+        let passing: HashSet<_> = passing.into_iter().collect();
         let photos = self.library.photos();
         self.index = photos.iter().map(|photo| photo.id).zip(0..).collect();
-        self.summary = Summary::default();
-        for photo in photos {
-            self.summary.kinds.insert(photo.kind);
-            self.summary.rated += usize::from(matches!(photo.xmp.rating, Some(Rating::Stars(1..))));
-            if let Some(Label::Other(name)) = &photo.xmp.label {
-                self.summary.other_labels.insert(name.clone());
-            }
-        }
         self.held.retain(|id, held| {
             let photo = self.index.get(id).map(|&index| &photos[index]);
             // One that was not known yet is no place to keep.
             held.captured = held.captured.or(photo.and_then(|photo| photo.captured));
             photo.is_some()
         });
-        let shown = visible(photos, &self.filter, self.sort, &self.held);
+        let passes = |photo: &Photo| passing.contains(&photo.id);
+        let shown = visible(photos, passes, self.sort, &self.held);
         if shown != self.selection.visible() {
             self.selection.set_visible(shown);
             self.grid.list_changed();
