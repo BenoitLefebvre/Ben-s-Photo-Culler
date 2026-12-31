@@ -11,8 +11,9 @@ use eframe::egui::{
 
 use eframe::egui::style::ScrollAnimation;
 
-use super::{icon, marks, new_folder};
+use super::{drag, icon, marks, new_folder};
 use crate::app::CullerApp;
+use crate::app::drag::first_release;
 use crate::app::new_folder::{NewFolders, Place};
 use crate::theme;
 use crate::tree::{Absence, Row, Tab};
@@ -22,7 +23,7 @@ const INDENT: f32 = 14.0;
 /// How far a favorite has to be pulled to be moved. As far as for egui a press
 /// can move and still be a click.
 const PULL: f32 = 6.0;
-/// How near to its top and bottom the list scrolls while a favorite is held
+/// How near to its top and bottom the list scrolls while something is held
 /// there, and by how much in a second.
 const EDGE: f32 = 1.5 * ROW;
 const SPEED: f32 = 16.0 * ROW;
@@ -240,6 +241,9 @@ fn tree(ui: &mut Ui, app: &mut CullerApp) {
             show_row(ui, app, root, row, &mut action);
         }
         move_favorite(ui, app, &rows, top);
+        if let Some(at) = app.drag.at() {
+            scroll_near_edge(ui, at);
+        }
     });
     let offset = output.state.clamped_offset().y;
     app.panel.offsets.insert(tab, offset);
@@ -280,14 +284,15 @@ fn move_favorite(ui: &mut Ui, app: &mut CullerApp, rows: &[Row], top: f32) {
     }
     let (pointer, is_down, is_canceled) = ui.input(|input| {
         let is_canceled = input.key_pressed(Key::Escape);
-        (
-            input.pointer.latest_pos(),
-            input.pointer.any_down(),
-            is_canceled,
-        )
+        let pointer = &input.pointer;
+        match first_release(input) {
+            Some((at, _)) => (Some(at), false, is_canceled),
+            None => (pointer.latest_pos(), pointer.any_down(), is_canceled),
+        }
     });
     let room = ui.clip_rect();
-    moving.is_pulled |= pointer.is_some_and(|at| at.distance(moving.pressed) > PULL);
+    // Else the favorite would go somewhere without ever having been seen there.
+    moving.is_pulled |= is_down && pointer.is_some_and(|at| at.distance(moving.pressed) > PULL);
     if !moving.is_pulled {
         app.panel.moving = (is_down && !is_canceled).then_some(moving);
         return;
@@ -328,13 +333,22 @@ fn move_favorite(ui: &mut Ui, app: &mut CullerApp, rows: &[Row], top: f32) {
         above.painter().hline(line, y, stroke);
     }
     if let Some(at) = pointer {
-        let part = pull_at(at.y, room.top(), room.bottom());
-        if part != 0.0 {
-            let time = ui.input(|input| input.stable_dt.min(0.1));
-            let delta = vec2(0.0, -part * SPEED * time);
-            ui.scroll_with_delta_animation(delta, ScrollAnimation::none());
-            ui.ctx().request_repaint();
-        }
+        scroll_near_edge(ui, at);
+    }
+}
+
+/// Scrolls the list while something is held at its top or bottom.
+fn scroll_near_edge(ui: &Ui, at: Pos2) {
+    let room = ui.clip_rect();
+    if !room.expand2(vec2(0.0, ROW)).contains(at) {
+        return;
+    }
+    let part = pull_at(at.y, room.top(), room.bottom());
+    if part != 0.0 {
+        let time = ui.input(|input| input.stable_dt.min(0.1));
+        let delta = vec2(0.0, -part * SPEED * time);
+        ui.scroll_with_delta_animation(delta, ScrollAnimation::none());
+        ui.ctx().request_repaint();
     }
 }
 
@@ -605,7 +619,7 @@ fn show_folder(
     let is_pinned = app.is_favorite(path);
     let moving = app.panel.moving.as_ref().filter(|moving| moving.is_pulled);
     let is_moving = moving.is_some_and(|moving| moving.favorite == path) && folder.is_top;
-    let is_hovered = ui.rect_contains_pointer(rect) && moving.is_none();
+    let is_hovered = ui.rect_contains_pointer(rect) && moving.is_none() && !app.drag.is_on();
     let can_move = folder.is_top && app.settings.tab == Tab::Favorites;
 
     let sense = match can_move {
@@ -649,6 +663,19 @@ fn show_folder(
             .rect_filled(bar, CornerRadius::ZERO, theme::ACCENT);
     }
     marks::focus_ring(ui, rect, &response);
+    let is_target = app.drag_over(ui, rect, path, folder.absence);
+    if is_target == Some(true) {
+        drag::mark_target(ui.painter(), rect);
+    }
+    // Also the one that the photos are in, for what is below it.
+    if is_target.is_some()
+        && folder.can_open
+        && !folder.is_open
+        && folder.absence.is_none()
+        && app.drag.has_rested(ui.ctx(), folder.root, path)
+    {
+        app.tree.set_open(path, true);
+    }
 
     show_icon(ui, app, rect, folder);
     if let Some(root) = folder.root

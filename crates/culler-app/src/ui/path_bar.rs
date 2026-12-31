@@ -8,7 +8,7 @@ use eframe::egui::{
     WidgetInfo, pos2, vec2,
 };
 
-use super::{folders, icon, marks, photo_menu};
+use super::{drag, folders, icon, marks, photo_menu};
 use crate::app::{CullerApp, Mode};
 use crate::theme;
 use crate::tree::Root;
@@ -158,10 +158,14 @@ fn show_part(
         ui.painter().rect_filled(rect, radius, theme::SELECTED);
     }
     marks::focus_ring(ui, rect, &response);
+    let absence = app.tree.absence(&part.path);
+    if app.drag_over(ui, rect, &part.path, absence) == Some(true) {
+        drag::mark_target(ui.painter(), rect);
+    }
     let mut left = rect.left() + PADDING;
     if is_volume {
         let center = pos2(left + icon::SMALL / 2.0, rect.center().y);
-        let is_gone = app.tree.absence(&part.path).is_some();
+        let is_gone = absence.is_some();
         icon::show(ui, app, &part.path, center, icon::SMALL, is_gone);
         left += ICON;
     }

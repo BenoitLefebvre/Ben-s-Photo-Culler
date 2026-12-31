@@ -662,7 +662,9 @@ impl CullerApp {
         self.open_in.flights.retain(|_, (until, _)| *until > now);
         let flights = self.open_in.flights.values();
         let in_place = flights.clone().map(|(_, files)| Arc::clone(files));
-        self.library.keep_in_place(in_place.collect());
+        let dragged = self.drag.handed_over();
+        self.library
+            .keep_in_place(in_place.chain(dragged).collect());
         let ends = flights.map(|(until, _)| *until - now);
         if let Some(next) = ends.chain(next).min() {
             ctx.request_repaint_after(next);

@@ -8,7 +8,6 @@ use culler_core::{Selection, step};
 use eframe::egui;
 
 use super::{Cell, CullerApp, Mode};
-use crate::platform;
 use crate::tree::Tab;
 
 /// How often to look where the pointer is while something is dragged over the
@@ -232,7 +231,7 @@ impl CullerApp {
         });
         self.panel.drag_at = None;
         if is_over || !dropped.is_empty() {
-            let pointer = platform::pointer(frame).map(|at| at / ctx.zoom_factor());
+            let pointer = (self.drag.system.pointer)(frame).map(|at| at / ctx.zoom_factor());
             self.panel.drag_at = pointer.or(latest);
         }
         self.panel.dropped = dropped;

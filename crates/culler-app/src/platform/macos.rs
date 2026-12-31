@@ -5,6 +5,7 @@
 mod apps;
 #[allow(dead_code, reason = "for the work on files, which is still to come")]
 mod chooser;
+mod drag;
 mod trash;
 
 use std::os::unix::fs::MetadataExt;
@@ -36,6 +37,7 @@ use crate::tree::Root;
 
 pub use apps::{apps_for, open_in, show_in_finder};
 pub use chooser::{choose_app, choose_folder};
+pub use drag::{end_drag_input, modifiers, start_drag};
 pub use trash::trash;
 
 /// `None` if the home folder is not known.
@@ -350,13 +352,18 @@ pub fn icon(folder: &Path, size: IconSize) -> Option<ColorImage> {
 pub fn pointer(frame: &eframe::Frame) -> Option<Pos2> {
     let view = view(frame)?;
     let at = view.window()?.mouseLocationOutsideOfEventStream();
+    Some(in_view(&view, at))
+}
+
+/// A point of the window of `view`, from the top left of `view`.
+fn in_view(view: &NSView, at: NSPoint) -> Pos2 {
     let at = view.convertPoint_fromView(at, None);
     let y = if view.isFlipped() {
         at.y
     } else {
         view.bounds().size.height - at.y
     };
-    Some(pos2(at.x as f32, y as f32))
+    pos2(at.x as f32, y as f32)
 }
 
 /// The processes that this one has started and that still run.
