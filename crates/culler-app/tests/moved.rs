@@ -4,35 +4,59 @@ mod support;
 
 use std::thread;
 
+use culler_app::moved::{Lot, Mover};
 use culler_core::scan;
 use support::*;
 
 /// Moves the photos `from` to `to`, each with its sidecar, as the app does.
 fn move_all(app: &mut App, ids: &[PhotoId], places: Vec<(PathBuf, PathBuf)>) {
-    freeze(app, ids);
-    run(app, move || {
-        for (from, to) in &places {
-            for extension in ["xmp", "jpg"] {
-                let (from, to) = (from.with_extension(extension), to.with_extension(extension));
-                if from.exists() {
-                    fs::rename(from, to).unwrap();
-                }
-            }
+    let mover = freeze(app, ids);
+    move_with(mover, places);
+}
+
+fn move_with(mover: Mover, places: Vec<(PathBuf, PathBuf)>) {
+    run(mover, move |lot| {
+        for (from, to) in places {
+            lot.unit(&[&from], || {
+                rename(&from, &to);
+                vec![(from.clone(), found(&to))]
+            });
         }
-        let now = |(from, to): (PathBuf, PathBuf)| (from, found(&to));
-        places.into_iter().map(now).collect()
     });
 }
 
-fn freeze(app: &mut App, ids: &[PhotoId]) {
-    app.library.freeze(ids);
-    app.until("the saves", |library| library.settled(ids).then_some(()));
+/// With all files of the photo.
+fn rename(from: &Path, to: &Path) {
+    for extension in ["xmp", "jpg", "CR3"] {
+        let (from, to) = (from.with_extension(extension), to.with_extension(extension));
+        if from.exists() {
+            fs::rename(from, to).unwrap();
+        }
+    }
 }
 
-/// On another thread, but the library has not heard of it yet.
-fn run(app: &App, work: impl FnOnce() -> Vec<(PathBuf, Option<Photo>)> + Send + 'static) {
-    let mover = app.library.mover();
-    thread::spawn(move || mover.run(work)).join().unwrap();
+/// Two photos swap their names.
+fn swap(a: &Path, b: &Path) -> Vec<(PathBuf, Option<Photo>)> {
+    let aside = a.with_file_name("aside.jpg");
+    rename(a, &aside);
+    rename(b, a);
+    rename(&aside, b);
+    vec![(a.to_owned(), found(b)), (b.to_owned(), found(a))]
+}
+
+fn freeze(app: &mut App, ids: &[PhotoId]) -> Mover {
+    let mover = app.library.freeze(ids);
+    app.until("the saves", |library| library.settled(&mover).then_some(()));
+    mover
+}
+
+/// On another thread, which has ended after this, but the library has not heard
+/// of it yet.
+fn run(mover: Mover, work: impl FnOnce(&mut Lot) + Send + 'static) {
+    let _ = thread::spawn(move || {
+        let _ = mover.run(work);
+    })
+    .join();
 }
 
 fn found(path: &Path) -> Option<Photo> {
@@ -124,10 +148,10 @@ fn a_photo_moved_out_is_gone_at_once_and_still_gets_its_rating() {
     let elsewhere = Fixture::new();
     let mut app = fixture.open();
     let ids = app.loaded(2);
-    freeze(&mut app, &ids[..1]);
+    let mover = freeze(&mut app, &ids[..1]);
     app.library.mark(&ids[..1], rate(4));
     let places = vec![(fixture.path("a.jpg"), elsewhere.path("a.jpg"))];
-    move_all(&mut app, &ids[..1], places);
+    move_with(mover, places);
     app.library.poll();
     let listed: Vec<_> = app.library.photos().iter().map(|p| p.id).collect();
     assert_eq!(listed, ids[1..]);
@@ -163,16 +187,18 @@ fn a_name_listed_in_another_form_is_the_same_photo() {
     let fixture = Fixture::with(&["a.jpg"]);
     let mut app = fixture.open();
     let ids = app.loaded(1);
-    freeze(&mut app, &ids);
+    let mover = freeze(&mut app, &ids);
     app.library.mark(&ids, rate(4));
     let [from, to, listed] = ["a.jpg", composed, decomposed].map(|name| fixture.path(name));
     let expected = listed.clone();
-    run(&app, move || {
-        fs::rename(&from, &listed).unwrap();
-        let mut photo = found(&listed).unwrap();
-        photo.sidecar.path = to.with_extension("xmp");
-        photo.primary = to;
-        vec![(from, Some(photo))]
+    run(mover, move |lot| {
+        lot.unit(&[&from], || {
+            fs::rename(&from, &listed).unwrap();
+            let mut photo = found(&listed).unwrap();
+            photo.sidecar.path = to.with_extension("xmp");
+            photo.primary = to;
+            vec![(from.clone(), Some(photo))]
+        });
     });
     scanned(&mut app, &fixture, 1);
     assert_eq!(app.photo(ids[0]).primary, expected);
@@ -192,16 +218,14 @@ fn a_photo_that_was_being_read_when_it_moved_is_read_again() {
     config.decoder = gate.decoder();
     let mut app = fixture.open_with(config);
     let ids = app.listed(3);
-    freeze(&mut app, &ids);
+    let mover = freeze(&mut app, &ids);
     let [a, b, c, d] = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"].map(|name| fixture.path(name));
-    let aside = fixture.path("aside");
-    run(&app, move || {
-        fs::rename(&a, &aside).unwrap();
-        fs::rename(&b, &a).unwrap();
-        fs::rename(&aside, &b).unwrap();
-        fs::rename(&c, &d).unwrap();
-        let moves = [(&a, &b), (&b, &a), (&c, &d)];
-        moves.map(|(from, to)| (from.clone(), found(to))).into()
+    run(mover, move |lot| {
+        lot.unit(&[&a, &b], || swap(&a, &b));
+        lot.unit(&[&c], || {
+            rename(&c, &d);
+            vec![(c.clone(), found(&d))]
+        });
     });
     app.library.poll();
     gate.open();
@@ -221,19 +245,19 @@ fn a_photo_on_its_way_is_not_shown_as_damaged() {
     config.decoder = gate.decoder();
     let mut app = fixture.open_with(config);
     let ids = app.listed(1);
-    freeze(&mut app, &ids);
+    let mover = freeze(&mut app, &ids);
     let [from, to] = ["a.jpg", "b.jpg"].map(|name| fixture.path(name));
     // The gate of the folder is held from here on, as the worker does.
     let (end, ended) = unbounded::<()>();
     let (begin, begun) = unbounded();
-    let mover = app.library.mover();
     let work = thread::spawn(move || {
-        mover.run(|| {
+        let work = || {
             fs::rename(&from, &to).unwrap();
             begin.send(()).unwrap();
             ended.recv().unwrap();
-            vec![(from, found(&to))]
-        });
+            vec![(from.clone(), found(&to))]
+        };
+        mover.run(|lot| lot.unit(&[&from], work)).unwrap();
     });
     begun.recv().unwrap();
     gate.open();
@@ -258,13 +282,13 @@ fn a_move_goes_on_when_another_folder_is_opened() {
     let elsewhere = Fixture::with(&["b.jpg"]);
     let mut app = fixture.open();
     let ids = app.loaded(1);
-    freeze(&mut app, &ids);
+    let mover = freeze(&mut app, &ids);
     app.library.mark(&ids, rate(4));
     app.library.open(elsewhere.folder.path().to_owned(), false);
     app.loaded(1);
-    assert!(app.library.settled(&ids));
+    assert!(app.library.settled(&mover));
     let places = vec![(fixture.path("a.jpg"), elsewhere.path("a.jpg"))];
-    move_all(&mut app, &[], places);
+    move_with(mover, places);
     let now = app.loaded(2);
     app.until_on_disk(&elsewhere.path("a.xmp"), 4);
     app.until_rating(now[0], Some(4));
@@ -276,14 +300,14 @@ fn a_photo_that_was_not_moved_is_saved_where_it_is() {
     let fixture = Fixture::with(&["a.jpg"]);
     let mut app = fixture.open();
     let ids = app.loaded(1);
-    freeze(&mut app, &ids);
+    let mover = freeze(&mut app, &ids);
     app.library.mark(&ids, rate(4));
-    app.library.thaw(&ids);
+    drop(mover);
     app.until_on_disk(&fixture.path("a.xmp"), 4);
 }
 
 #[test]
-fn what_was_read_from_a_wrong_file_during_a_move_is_read_again() {
+fn what_is_read_from_a_wrong_file_during_a_move_is_never_shown() {
     let fixture = Fixture::new();
     fixture.photo("a.jpg", RED);
     fixture.photo("b.jpg", BLUE);
@@ -292,26 +316,190 @@ fn what_was_read_from_a_wrong_file_during_a_move_is_read_again() {
     config.decoder = gate.decoder();
     let mut app = fixture.open_with(config);
     let ids = app.listed(2);
-    freeze(&mut app, &ids);
-    let [a, b, aside] = ["a.jpg", "b.jpg", "aside"].map(|name| fixture.path(name));
-    fs::rename(&a, &aside).unwrap();
-    fs::rename(&b, &a).unwrap();
-    fs::rename(&aside, &b).unwrap();
+    let mover = freeze(&mut app, &ids);
+    let [a, b] = ["a.jpg", "b.jpg"].map(|name| fixture.path(name));
+    let now = swap(&a, &b);
+    let colors = |library: &mut Library| {
+        let mut color = |id| match library.image(id, Size::Grid, Look::Edited) {
+            ImageState::Ready(image) => Some(is_red(&image)),
+            _ => None,
+        };
+        [color(ids[0]), color(ids[1])]
+    };
     // The library does not know yet, and reads the wrong files without an error.
     gate.open();
-    app.loaded(2);
-    assert!(!is_red(&app.grid(ids[0])));
-    run(&app, move || {
-        let moves = [(&a, &b), (&b, &a)];
-        moves.map(|(from, to)| (from.clone(), found(to))).into()
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        app.library.poll();
+        assert_eq!(colors(&mut app.library), [None, None]);
+        thread::sleep(Duration::from_millis(10));
+    }
+    run(mover, move |lot| lot.unit(&[&a, &b], || now));
+    app.until("the right photos", |library| {
+        (colors(library) == [Some(true), Some(false)]).then_some(())
+    });
+}
+
+/// Two photos rated 1 and 2, then with 4 and 5 held for the move.
+fn two_rated(fixture: &Fixture) -> (App, Vec<PhotoId>, Mover, [PathBuf; 2]) {
+    let mut app = fixture.open();
+    let ids = app.loaded(2);
+    app.library.mark(&ids[..1], rate(1));
+    app.library.mark(&ids[1..], rate(2));
+    let mover = freeze(&mut app, &ids);
+    app.library.mark(&ids[..1], rate(4));
+    app.library.mark(&ids[1..], rate(5));
+    let paths = ["a.jpg", "b.jpg"].map(|name| fixture.path(name));
+    (app, ids, mover, paths)
+}
+
+fn until_saved(app: &mut App) {
+    app.until("the end", |library| {
+        (library.pending_saves() == 0).then_some(())
+    });
+}
+
+#[test]
+fn a_panic_after_the_first_of_two_moves_loses_no_rating() {
+    let fixture = Fixture::with(&["a.jpg", "b.jpg"]);
+    let (mut app, ids, mover, [a, b]) = two_rated(&fixture);
+    let c = fixture.path("c.jpg");
+    run(mover, move |lot| {
+        lot.unit(&[&a], || {
+            rename(&a, &c);
+            vec![(a.clone(), found(&c))]
+        });
+        panic!("on purpose, before {}", b.display());
+    });
+    until_saved(&mut app);
+    let stars = |name| rating_in(&fixture.path(name));
+    assert_eq!(stars("c.xmp"), Some(Rating::Stars(4)));
+    assert_eq!(stars("b.xmp"), Some(Rating::Stars(5)));
+    assert_eq!(stars("a.xmp"), None);
+    assert_eq!(app.photo(ids[0]).primary, fixture.path("c.jpg"));
+    assert!(app.library.errors().is_empty());
+}
+
+#[test]
+fn a_swap_that_panics_after_its_files_moved_writes_no_rating_to_the_other_photo() {
+    let fixture = Fixture::new();
+    fixture.photo("a.jpg", RED);
+    fixture.photo("b.jpg", BLUE);
+    let (mut app, _, mover, [a, b]) = two_rated(&fixture);
+    run(mover, move |lot| {
+        lot.unit(&[&a, &b], || {
+            swap(&a, &b);
+            panic!("on purpose, with nothing noted");
+        });
+    });
+    until_saved(&mut app);
+    // The photo rated 1 is at `b` now, the other one at `a`. Where they are is
+    // not known, so the user is told of what was held.
+    let stars = |name| rating_in(&fixture.path(name));
+    assert_eq!(stars("b.xmp"), Some(Rating::Stars(1)));
+    assert_eq!(stars("a.xmp"), Some(Rating::Stars(2)));
+    assert_eq!(app.library.unsaved().len(), 2);
+    assert_eq!(app.library.errors().len(), 2);
+    // They are listed again as what they are.
+    let ids = app.loaded(2);
+    app.until_rating(ids[0], Some(2));
+    app.until_rating(ids[1], Some(1));
+    assert!(!is_red(&app.grid(ids[0])) && is_red(&app.grid(ids[1])));
+    // Undo knows the photos by what they were, and must not mix them up.
+    app.library.undo();
+    app.library.undo();
+    assert_eq!(app.library.pending_saves(), 0);
+}
+
+#[test]
+fn a_photo_that_cannot_be_followed_is_reported_and_listed_anew() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let mut app = fixture.open();
+    let ids = app.loaded(1);
+    let mover = freeze(&mut app, &ids);
+    app.library.mark(&ids, rate(4));
+    let a = fixture.path("a.jpg");
+    run(mover, move |lot| {
+        lot.unit(&[&a], || vec![(a.clone(), None)]);
     });
     app.library.poll();
-    app.loaded(2);
-    app.until("the right photos", |library| {
-        let mut is_red = |id| match library.image(id, Size::Grid, Look::Edited) {
-            ImageState::Ready(image) => is_red(&image),
-            _ => false,
+    assert!(app.library.photos().is_empty());
+    assert_eq!(app.library.errors().len(), 1);
+    assert_eq!(app.library.unsaved().len(), 1);
+    // The file is still there.
+    app.loaded(1);
+    assert!(!fixture.path("a.xmp").exists());
+}
+
+#[test]
+fn a_photo_moves_with_its_pair_and_the_sidecar() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    fixture.write("a.CR3", "raw");
+    let mut app = fixture.open();
+    let ids = app.listed(1);
+    app.library.mark(&ids, rate(2));
+    let mover = freeze(&mut app, &ids);
+    app.library.mark(&ids, rate(4));
+    let [from, to] = ["a", "b"].map(|name| fixture.path(name).with_extension("CR3"));
+    move_with(mover, vec![(from, to.clone())]);
+    app.until_on_disk(&fixture.path("b.xmp"), 4);
+    fixture.photo("zzz.jpg", BLUE);
+    assert_eq!(app.listed(2)[0], ids[0]);
+    assert_eq!(app.photo(ids[0]).primary, to);
+    assert_eq!(app.photo(ids[0]).paired, [fixture.path("b.jpg")]);
+    assert!(!fixture.path("a.xmp").exists());
+}
+
+#[test]
+fn redo_reaches_a_photo_that_was_moved_since() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let mut app = fixture.open();
+    let ids = app.loaded(1);
+    app.library.mark(&ids, rate(2));
+    app.library.mark(&ids, rate(3));
+    app.library.undo();
+    let places = vec![(fixture.path("a.jpg"), fixture.path("b.jpg"))];
+    move_all(&mut app, &ids, places);
+    app.library.poll();
+    assert_eq!(app.library.redo(), ids);
+    app.until_on_disk(&fixture.path("b.xmp"), 3);
+    app.until_rating(ids[0], Some(3));
+    assert!(!fixture.path("a.xmp").exists());
+}
+
+#[test]
+fn a_folder_opened_during_a_lot_is_listed_after_it() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    fixture.write("a.CR3", "raw");
+    let mut app = fixture.open();
+    let ids = app.listed(1);
+    let mover = freeze(&mut app, &ids);
+    let (end, ended) = unbounded::<()>();
+    let (begin, begun) = unbounded();
+    let [from, to] = ["a.CR3", "b.CR3"].map(|name| fixture.path(name));
+    let work = thread::spawn(move || {
+        let work = || {
+            // Only one file of two is there.
+            fs::rename(from.with_extension("jpg"), to.with_extension("jpg")).unwrap();
+            begin.send(()).unwrap();
+            ended.recv().unwrap();
+            fs::rename(&from, &to).unwrap();
+            vec![(from.clone(), found(&to))]
         };
-        (is_red(ids[0]) && !is_red(ids[1])).then_some(())
+        mover.run(|lot| lot.unit(&[&from], work)).unwrap();
     });
+    begun.recv().unwrap();
+    // Twice, so that one waits behind another.
+    app.library.open(fixture.folder.path().to_owned(), true);
+    app.library.open(fixture.folder.path().to_owned(), false);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        app.library.poll();
+        assert!(app.library.photos().is_empty());
+        thread::sleep(Duration::from_millis(10));
+    }
+    end.send(()).unwrap();
+    work.join().unwrap();
+    let id = app.listed(1)[0];
+    assert_eq!(app.photo(id).primary, fixture.path("b.CR3"));
 }

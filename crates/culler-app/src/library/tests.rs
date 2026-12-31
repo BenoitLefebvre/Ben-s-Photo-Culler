@@ -7,7 +7,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::jobs::{Job, Made};
-use crate::moved::Moved;
+use crate::moved::{Lot, Moved};
 use crate::sidecars::SidecarEvent;
 use crate::watch::Changes;
 
@@ -342,8 +342,27 @@ fn swap(by_hand: &mut ByHand) {
             ..from.clone()
         }),
     };
-    let lot = vec![moved(&a, &b), moved(&b, &a)];
-    by_hand.library.apply(Finished::Moved(lot));
+    by_hand.lot(vec![moved(&a, &b), moved(&b, &a)]);
+}
+
+impl ByHand {
+    /// Tells the library of a lot in the open folder.
+    fn lot(&mut self, moved: Vec<Moved>) {
+        let gate = Arc::clone(&self.library.gate.lock().unwrap());
+        let mover = self.library.last_mover;
+        self.library.apply(Finished::Moved { mover, gate, moved });
+    }
+
+    /// The first photo with another name.
+    fn renamed(&self, name: &str) -> Moved {
+        let photo = self.library.photos[0].clone();
+        let from = photo.primary.clone();
+        let to = Photo {
+            primary: self.folder.path().join(name),
+            ..photo
+        };
+        Moved { from, to: Some(to) }
+    }
 }
 
 #[test]
@@ -395,15 +414,126 @@ fn results_from_where_a_photo_was_do_not_count() {
 fn a_photo_that_was_not_moved_after_all_is_read_again_if_in_doubt() {
     let mut by_hand = ByHand::new(2);
     let ids = by_hand.ids();
-    by_hand.library.freeze(&ids);
+    let mover = by_hand.library.freeze(&ids);
     for result in by_hand.metadata(&Ok((Arc::default(), None))) {
         by_hand.library.apply(result);
     }
     by_hand.library.tools.queue.doubt(ids[0]);
-    by_hand.library.thaw(&ids);
+    drop(mover);
+    by_hand.until(|library| library.frozen.is_empty());
     // Until then, the earlier metadata stays.
     let is_current = ids
         .iter()
         .map(|id| by_hand.library.states[id].read.is_some());
     assert_eq!(is_current.collect::<Vec<_>>(), [false, true]);
+}
+
+#[test]
+fn what_was_read_in_doubt_does_not_count_while_a_photo_moves() {
+    let mut by_hand = ByHand::new(1);
+    let ids = by_hand.ids();
+    let mover = by_hand.library.freeze(&ids);
+    by_hand.library.tools.queue.doubt(ids[0]);
+    // It has the rating of the photo that took the name.
+    let embedded = XmpData {
+        rating: Some(Rating::Stars(1)),
+        ..XmpData::default()
+    };
+    for result in by_hand.metadata(&Ok((Arc::default(), Some(embedded)))) {
+        by_hand.library.apply(result);
+    }
+    assert!(!by_hand.library.is_read(ids[0]));
+    assert_eq!(by_hand.library.photos[0].xmp.rating, None);
+    // It is read again when the moves are over.
+    drop(mover);
+    by_hand.until_kept(1);
+}
+
+#[test]
+fn a_photo_that_changed_just_before_it_moved_is_read_again() {
+    let mut by_hand = ByHand::new(1);
+    let id = by_hand.ids()[0];
+    for result in by_hand.metadata(&Ok((Arc::default(), None))) {
+        by_hand.library.apply(result);
+    }
+    let same = by_hand.renamed("b.jpg");
+    by_hand.lot(vec![same]);
+    assert!(by_hand.library.states[&id].read.is_some());
+    let mut changed = by_hand.renamed("c.jpg");
+    changed.to.as_mut().unwrap().size += 1;
+    by_hand.lot(vec![changed]);
+    assert!(by_hand.library.states[&id].read.is_none());
+}
+
+#[test]
+fn many_lots_are_sorted_once() {
+    let mut by_hand = ByHand::new(3);
+    let ids = by_hand.ids();
+    let sorts = by_hand.library.sorts;
+    let mover = by_hand.library.freeze(&[]);
+    for (n, name) in ["z.jpg", "y.jpg"].into_iter().enumerate() {
+        let photo = by_hand.library.photos[n].clone();
+        let to = Photo {
+            primary: by_hand.folder.path().join(name),
+            ..photo.clone()
+        };
+        let unit = |lot: &mut Lot| lot.unit(&[], || vec![(photo.primary, Some(to))]);
+        mover.run(unit).unwrap();
+    }
+    // One leaves the folder.
+    let photo = by_hand.library.photos[2].clone();
+    let to = Photo {
+        primary: "/elsewhere/a.jpg".into(),
+        ..photo.clone()
+    };
+    let unit = |lot: &mut Lot| lot.unit(&[], || vec![(photo.primary, Some(to))]);
+    mover.run(unit).unwrap();
+    by_hand.library.poll();
+    assert_eq!(by_hand.ids(), [ids[1], ids[0]]);
+    assert_eq!(by_hand.library.index.len(), 2);
+    assert_eq!(by_hand.library.index[&ids[0]], 1);
+    assert_eq!(by_hand.library.sorts, sorts + 1);
+}
+
+#[test]
+fn a_lot_from_before_the_folder_was_opened_makes_it_scan_again() {
+    let mut by_hand = ByHand::with(1, |folder| {
+        fs::write(folder.join("0000.xmp"), "").unwrap();
+    });
+    by_hand.library.apply(Finished::Moved {
+        mover: 1,
+        gate: Arc::default(),
+        moved: Vec::new(),
+    });
+    // A scan that was asked for reads all sidecars again. Nothing else has
+    // happened in the folder.
+    loop {
+        let news = by_hand.library.finished.recv_timeout(LIMIT);
+        if let Finished::Folder { found, .. } = news.expect("no scan") {
+            assert_eq!(found.unwrap().touched.len(), 1);
+            return;
+        }
+    }
+}
+
+#[test]
+fn a_photo_waits_for_the_mover_before() {
+    let mut by_hand = ByHand::new(1);
+    let ids = by_hand.ids();
+    for result in by_hand.metadata(&Ok((Arc::default(), None))) {
+        by_hand.library.apply(result);
+    }
+    let first = by_hand.library.freeze(&ids);
+    let second = by_hand.library.freeze(&ids);
+    assert!(by_hand.library.settled(&first));
+    assert!(!by_hand.library.settled(&second));
+    by_hand.library.mark(&ids, rate(4));
+    drop(first);
+    by_hand.until(|library| library.settled(&second));
+    // What was changed since waits for the second one too.
+    assert_eq!(by_hand.on_disk("0000.jpg"), None);
+    assert_eq!(by_hand.library.pending_saves(), 1);
+    drop(second);
+    by_hand.until(|library| library.pending_saves() == 0);
+    assert_eq!(by_hand.on_disk("0000.jpg"), Some(Rating::Stars(4)));
 }

@@ -1,78 +1,113 @@
 //! Following photos that the app moves.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, PoisonError};
 
 use culler_core::{Photo, PhotoId};
 
 use super::Library;
 use crate::cache;
 use crate::jobs::{Look, Size};
-use crate::moved::{Moved, Mover};
+use crate::moved::{Gate, Moved, Mover};
+
+/// A photo that is held for one or more movers.
+pub(super) struct Frozen {
+    /// Where it is. The folder may no longer be open.
+    primary: PathBuf,
+    /// The one whose turn it is comes first.
+    movers: Vec<u64>,
+}
 
 impl Library {
     /// Gets photos ready to be moved: from now on, ratings and labels are shown
-    /// but not saved. Wait with the move until they are `settled`, and take the
-    /// place of each sidecar from `photos` only then.
+    /// but not saved, until each was moved or the mover is dropped. Wait with the
+    /// move until they are `settled`, and take the place of each photo and
+    /// sidecar from `photos` only then.
     #[doc(hidden)]
-    pub fn freeze(&mut self, ids: &[PhotoId]) {
+    pub fn freeze(&mut self, ids: &[PhotoId]) -> Mover {
+        self.last_mover += 1;
+        let number = self.last_mover;
         for id in ids {
             if let Some(&index) = self.index.get(id) {
                 let primary = &self.photos[index].primary;
-                self.frozen.insert(*id, primary.clone());
+                let frozen = self.frozen.entry(*id).or_insert_with(|| Frozen {
+                    primary: primary.clone(),
+                    movers: Vec::new(),
+                });
+                frozen.movers.push(number);
                 self.ratings.freeze(primary);
             }
         }
         self.apply_sidecar_news();
         self.ratings.load_more();
+        Mover::new(number, self.gate.clone(), self.tools.outbox.clone())
     }
 
-    /// Whether nothing given to these frozen photos before is still to be saved.
-    /// Also answers after another folder was opened.
+    /// Whether the photos of this mover can be moved: nothing given to them
+    /// before is still to be saved, and no other mover comes first. Also answers
+    /// after another folder was opened.
     #[doc(hidden)]
-    pub fn settled(&self, ids: &[PhotoId]) -> bool {
-        let mut frozen = ids.iter().filter_map(|id| self.frozen.get(id));
-        frozen.all(|primary| self.ratings.is_settled(primary))
+    pub fn settled(&self, mover: &Mover) -> bool {
+        let mut frozen = self.frozen.values();
+        frozen.all(|frozen| {
+            !frozen.movers.contains(&mover.number())
+                || frozen.movers.first() == Some(&mover.number())
+                    && self.ratings.is_settled(&frozen.primary)
+        })
     }
 
-    /// For photos that were not moved after all. Those that were are thawed when
-    /// the library hears of it.
-    #[doc(hidden)]
-    pub fn thaw(&mut self, ids: &[PhotoId]) {
-        for id in ids {
-            if let Some(primary) = self.frozen.remove(id) {
-                self.ratings.thaw(&primary);
-            }
-        }
+    /// The photos that this mover has not moved are saved again.
+    pub(super) fn thaw(&mut self, mover: u64) {
+        let is_of = |frozen: &Frozen| frozen.movers.contains(&mover);
+        let ids = self.frozen.iter().filter(|(_, frozen)| is_of(frozen));
+        let ids: Vec<_> = ids.map(|(id, _)| *id).collect();
+        self.release(mover, &ids);
         self.apply_sidecar_news();
         for id in ids {
             let revision = self.new_revision();
             // What was read in between may be of another file, see `follow`.
-            if let (Some(state), Some(&index)) = (self.states.get_mut(id), self.index.get(id))
-                && self.tools.queue.take_doubt(*id)
+            if let (Some(state), Some(&index)) = (self.states.get_mut(&id), self.index.get(&id))
+                && self.tools.queue.take_doubt(id)
             {
                 state.start_over(revision);
                 self.ratings.await_embedded(&self.photos[index].primary);
             }
-            self.fill(*id);
+            self.fill(id);
         }
         self.ratings.load_more();
     }
 
-    /// For the thread that moves photos.
-    #[doc(hidden)]
-    pub fn mover(&self) -> Mover {
-        Mover::new(self.gate.clone(), self.tools.outbox.clone())
+    /// Thaws those of these photos that no other mover waits for.
+    fn release(&mut self, mover: u64, ids: &[PhotoId]) {
+        for id in ids {
+            let Some(frozen) = self.frozen.get_mut(id) else {
+                continue;
+            };
+            frozen.movers.retain(|other| *other != mover);
+            if frozen.movers.is_empty() {
+                self.ratings.thaw(&frozen.primary);
+                self.frozen.remove(id);
+            }
+        }
     }
 
     /// Applies a lot that is done.
-    pub(super) fn apply_moved(&mut self, moved: &[Moved]) {
+    pub(super) fn apply_moved(&mut self, mover: u64, gate: &Arc<Gate>, moved: &[Moved]) {
         self.relocate(moved);
+        // The scan did not wait for a lot that was begun in another folder. And a
+        // photo that was given up may still be there.
+        let current = Arc::clone(&self.gate.lock().unwrap_or_else(PoisonError::into_inner));
+        let is_unsure = !Arc::ptr_eq(gate, &current) || moved.iter().any(|m| m.to.is_none());
+        if let Some(watch) = self.watch.as_ref().filter(|_| is_unsure) {
+            watch.rescan();
+        }
         let arrived = moved.iter().filter_map(|moved| moved.to.as_ref());
         let arrived: HashSet<_> = arrived.map(|to| &to.primary).collect();
-        for primary in &arrived {
-            self.ratings.thaw(primary);
-        }
-        self.frozen.retain(|_, primary| !arrived.contains(primary));
+        let ids = self.frozen.iter();
+        let ids = ids.filter(|(_, frozen)| arrived.contains(&frozen.primary));
+        let ids: Vec<_> = ids.map(|(id, _)| *id).collect();
+        self.release(mover, &ids);
         self.apply_sidecar_news();
         self.ratings.load_more();
     }
@@ -85,25 +120,25 @@ impl Library {
         self.ratings.relocate(moved);
         self.apply_sidecar_news();
         let places: HashMap<_, _> = moved.iter().map(|m| (&m.from, &m.to)).collect();
-        self.frozen.retain(|_, primary| match places.get(primary) {
-            Some(Some(to)) => {
-                primary.clone_from(&to.primary);
-                true
-            }
-            Some(None) => false,
-            None => true,
-        });
+        self.frozen
+            .retain(|_, frozen| match places.get(&frozen.primary) {
+                Some(Some(to)) => {
+                    frozen.primary.clone_from(&to.primary);
+                    true
+                }
+                Some(None) => false,
+                None => true,
+            });
         // First all out, then all in, since photos may have swapped their names.
         let ids: Vec<_> = moved.iter().map(|m| self.ids.remove(&m.from)).collect();
         let mut gone = HashSet::new();
         let mut followed = Vec::new();
         let mut renamed = Vec::new();
-        for (Moved { from, to }, id) in moved.iter().zip(ids) {
+        for (Moved { to, .. }, id) in moved.iter().zip(ids) {
             let Some(id) = id else { continue };
             let Some(to) = to else {
+                // What is there later may be another photo, so it gets a new id.
                 gone.insert(id);
-                // In case it comes back, as for any photo that is removed.
-                self.ids.entry(from.clone()).or_insert(id);
                 continue;
             };
             // Also elsewhere, in case it comes back.
@@ -127,7 +162,7 @@ impl Library {
         }
         self.tools.cache.rename(&renamed);
         self.drop_photos(&gone);
-        self.sort_photos();
+        self.is_unsorted = true;
         for id in followed {
             self.refresh(id);
             self.fill(id);
@@ -153,8 +188,14 @@ impl Library {
             ..to.clone()
         };
         state.scan_warning.clone_from(&to.sidecar_problem);
+        // Another app may have changed it just before the move. The folder watch
+        // will not notice, since it is told of the photo as it is now.
+        let is_same = (old.size, old.modified) == (to.size, to.modified);
         for size in [Size::Grid, Size::Large] {
             for look in [Look::Edited, Look::Original] {
+                if !is_same {
+                    continue;
+                }
                 let key = |source| cache::key(source, &state.recipe, size, look);
                 renamed.push(cache::Rename {
                     from: key(&state.source),
@@ -167,7 +208,7 @@ impl Library {
         state.source = source;
         // What was read since the file left may be of another one that took its
         // name, or an error because there was none.
-        if self.tools.queue.take_doubt(id) {
+        if self.tools.queue.take_doubt(id) || !is_same {
             photo.problem = None;
             state.start_over(revision);
             self.ratings.await_embedded(&to.primary);

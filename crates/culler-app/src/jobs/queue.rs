@@ -322,6 +322,10 @@ impl Queue {
         self.lock().doubtful.insert(photo);
     }
 
+    pub fn is_doubtful(&self, photo: PhotoId) -> bool {
+        self.lock().doubtful.contains(&photo)
+    }
+
     /// Whether there was a `doubt` since the last time.
     pub fn take_doubt(&self, photo: PhotoId) -> bool {
         self.lock().doubtful.remove(&photo)

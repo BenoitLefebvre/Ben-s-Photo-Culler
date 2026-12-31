@@ -24,11 +24,13 @@ impl Ratings {
     }
 
     /// Whether the files of a frozen photo can be moved: nothing from before is
-    /// still to be saved, and its sidecar is not being read.
+    /// still to be saved, and its sidecar has been read, or cannot be. Only then
+    /// is it known which one is its own.
     pub fn is_settled(&self, primary: &Path) -> bool {
-        self.by_photo
-            .get(primary)
-            .is_none_or(|track| !track.is_held() && !track.is_sent() && track.load != Load::Asked)
+        self.by_photo.get(primary).is_none_or(|track| {
+            let is_read = matches!(track.load, Load::Loaded | Load::Failed);
+            is_read && !track.is_held() && !track.is_sent()
+        })
     }
 
     /// Saves what was held, where the sidecar is now.
@@ -41,8 +43,9 @@ impl Ratings {
         add(&mut track.held, &later);
         if track.is_held() {
             self.save_soon(primary);
-        } else if track.load == Load::Queued {
-            self.to_load.push_back(primary.to_owned());
+        } else if track.load == Load::Failed {
+            // A retry may have come and gone.
+            self.load_again(primary);
         }
         self.tidy(primary);
     }
@@ -120,7 +123,7 @@ impl Ratings {
             add(&mut change, part);
         }
         if change != Change::default() {
-            let reason = "The change was not saved, because the photo is gone.";
+            let reason = "The change was not saved, because the photo is not where it was.";
             lose(&mut self.lost, primary, &change, reason);
             self.news.errors.push(error_line(primary, reason));
             self.news.refused.push(primary.to_owned());

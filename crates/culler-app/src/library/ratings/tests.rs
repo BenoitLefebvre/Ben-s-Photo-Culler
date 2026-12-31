@@ -521,3 +521,33 @@ fn the_sidecar_in_use_stays_known_while_a_photo_waits_to_move() {
     assert_eq!(fixture.on_disk("A.CR3.xmp"), Some(Rating::Stars(3)));
     assert_eq!(fixture.on_disk("A.xmp"), Some(Rating::Stars(5)));
 }
+
+#[test]
+fn a_photo_whose_sidecar_was_never_read_waits_for_that() {
+    let mut fixture = pair(false);
+    fixture.freeze();
+    assert!(!fixture.is_settled(), "whose sidecar is it?");
+    fixture.until_settled();
+    let track = fixture.ratings.get(&fixture.photos[0]).unwrap();
+    assert!(track.is_answered);
+    assert_eq!(track.path, fixture.folder.path().join("A.CR3.xmp"));
+}
+
+#[test]
+fn a_retry_waits_until_the_photo_has_moved() {
+    let mut fixture = listed(1);
+    let sidecar = fixture.photos[0].with_extension("xmp");
+    fs::write(&sidecar, "<x:xmpmeta").unwrap();
+    fixture.settle();
+    let (photo, number, _) = fixture.retries.try_recv().unwrap();
+    fixture.freeze();
+    assert!(fixture.is_settled());
+    fixture.ratings.retry(&photo, number);
+    fixture.ratings.load_more();
+    assert!(fixture.is_settled());
+    fs::remove_file(&sidecar).unwrap();
+    fixture.thaw();
+    fixture.settle();
+    let track = fixture.ratings.get(&photo).unwrap();
+    assert_eq!(track.problem, None);
+}

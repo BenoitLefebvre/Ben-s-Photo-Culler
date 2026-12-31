@@ -286,10 +286,6 @@ impl Ratings {
                 && track.load == Load::Queued
             {
                 track.is_urgent = false;
-                if track.is_frozen && !track.is_held() {
-                    // `thaw` asks again.
-                    continue;
-                }
                 track.load = Load::Asked;
                 self.loading += 1;
                 self.store.load(track.id, track.path.clone());
@@ -408,7 +404,8 @@ impl Ratings {
             && track.retry == Retry::Scheduled(number)
         {
             track.retry = Retry::Used;
-            if track.load == Load::Failed {
+            // Else its files may be on their way, and `thaw` tries again.
+            if track.load == Load::Failed && (!track.is_frozen || track.is_held()) {
                 self.load_again(primary);
             }
         }

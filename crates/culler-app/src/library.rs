@@ -137,7 +137,10 @@ pub struct Library {
     gate: SharedGate,
     /// Where the photos are that wait for being moved. They may be of a folder
     /// that is no longer open.
-    frozen: HashMap<PhotoId, PathBuf>,
+    frozen: HashMap<PhotoId, moved::Frozen>,
+    last_mover: u64,
+    /// The list has to be put in order, see `finish_list`.
+    is_unsorted: bool,
     /// How often a folder was opened.
     opened: u64,
     root: Arc<Path>,
@@ -171,6 +174,8 @@ pub struct Library {
     is_closed: bool,
     #[cfg(test)]
     history_updates: usize,
+    #[cfg(test)]
+    sorts: usize,
 }
 
 impl Library {
@@ -212,6 +217,8 @@ impl Library {
             watch: None,
             gate: SharedGate::default(),
             frozen: HashMap::new(),
+            last_mover: 0,
+            is_unsorted: false,
             opened: 0,
             root: Path::new("").into(),
             is_recursive: false,
@@ -239,6 +246,8 @@ impl Library {
             is_closed: false,
             #[cfg(test)]
             history_updates: 0,
+            #[cfg(test)]
+            sorts: 0,
         }
     }
 
@@ -269,9 +278,11 @@ impl Library {
         self.is_recursive = recursive;
         let (opened, outbox) = (self.opened, Arc::clone(&self.tools.outbox));
         let report = move |found| outbox.send(Finished::Folder { opened, found });
-        let gate = Arc::new(Gate::default());
         // This lock is held only to read or replace what is in it.
-        *self.gate.lock().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&gate);
+        let mut shared = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let gate = Arc::new(Gate::after(&shared, folder.clone()));
+        *shared = Arc::clone(&gate);
+        drop(shared);
         self.watch = Some(Watch::start(folder, recursive, gate, Box::new(report)));
     }
 
@@ -290,6 +301,7 @@ impl Library {
                 break;
             }
         }
+        self.finish_list();
         self.update_history();
         if !self.finished.is_empty() {
             self.tools.outbox.wake();
