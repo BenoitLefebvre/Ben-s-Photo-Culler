@@ -89,7 +89,11 @@ impl CullerApp {
             let Some(at) = typed_at else {
                 return false;
             };
-            let opens_field = |event| matches!(command::command_of(event), Some(Command::Search));
+            // The keys after these are for what they open.
+            let opens_field = |event| {
+                let command = command::command_of(event);
+                matches!(command, Some(Command::Search | Command::Rename))
+            };
             // What is being dragged would go on below the sheet.
             if input.pointer.any_down() || input.events[..at].iter().any(opens_field) {
                 return false;

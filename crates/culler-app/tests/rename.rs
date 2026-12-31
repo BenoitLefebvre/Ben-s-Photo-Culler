@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use culler_app::app::CullerApp;
 use culler_core::SortKey;
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Event, Key, Modifiers, Shape, vec2};
+use eframe::egui::{Event, Id, Key, Modifiers, Shape, vec2};
 use egui_kittest::Node;
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::exif::Exif;
@@ -656,6 +656,139 @@ fn no_key_rates_while_the_window_is_open() {
     assert!(!is_open(&window));
     window.press(Key::Num2);
     assert_eq!(window.rating("a"), Some(Rating::Stars(2)));
+}
+
+const SHEET: &str = "Keyboard shortcuts";
+
+/// Everything that a key for the photos, or for the sheet, would do. All of it
+/// comes in one frame. Keys that are not let go would only repeat.
+fn press_all(window: &mut Window) {
+    let events = &mut window.harness.input_mut().events;
+    let keys = [Key::Num3, Key::X, Key::Num6, Key::F, Key::Space].map(|key| (key, None));
+    let question_mark = (Key::Questionmark, Some(Event::Text("?".into())));
+    for (key, text) in keys.into_iter().chain([question_mark]) {
+        let event = |pressed| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        events.push(event(true));
+        events.extend(text);
+        events.push(event(false));
+    }
+}
+
+/// Presses them in each of the next frames.
+#[track_caller]
+fn check_no_key_gets_through(window: &mut Window, when: &str) {
+    for frame in 0..6 {
+        press_all(window);
+        window.harness.step();
+        // In its first frame, a window is only measured and nothing is painted.
+        let top = window.harness.ctx.memory(|memory| memory.top_modal_layer());
+        let sheet = Id::unique("shortcuts");
+        assert!(
+            top.is_none_or(|top| top.id != sheet),
+            "{when}, frame {frame}"
+        );
+    }
+    let photos = window.app().library.photos().iter();
+    let mut marks = photos.map(|photo| (photo.xmp.rating, photo.xmp.label.clone()));
+    assert!(marks.all(|mark| mark == (None, None)), "{when}");
+    assert!(!window.app().is_full_screen(), "{when}");
+}
+
+/// Presses the mouse button on this and lets it go, in one frame.
+#[track_caller]
+fn click_in_one_frame(window: &mut Window, label: &str) {
+    window.harness.run_steps(30);
+    let pos = window.harness.get_by_label(label).rect().center();
+    window.harness.hover_at(pos);
+    window.harness.run_steps(2);
+    let click = [true, false].map(|pressed| Event::PointerButton {
+        pos,
+        button: eframe::egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    });
+    window.harness.input_mut().events.extend(click);
+}
+
+#[test]
+fn no_key_gets_through_between_the_windows() {
+    let fixture = event();
+    let mut window = loaded(&fixture, 6);
+    window.press_with(CMD, Key::A);
+    let shortcut = |key| Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers: CMD | SHIFT,
+    };
+    let events = &mut window.harness.input_mut().events;
+    events.push(shortcut(Key::R));
+    check_no_key_gets_through(&mut window, "opened");
+    assert!(is_open(&window));
+    // As soon as the field is there, they are text.
+    assert!(pattern(&window).ends_with("??"), "{}", pattern(&window));
+    type_valid(&mut window, USUAL);
+
+    // The typing ends, and the window stays.
+    window.press(Key::Escape);
+    check_no_key_gets_through(&mut window, "not typing");
+    assert!(is_open(&window));
+
+    click_in_one_frame(&mut window, "Camera clocks…");
+    check_no_key_gets_through(&mut window, "to the clocks");
+    assert!(!is_open(&window));
+    window.harness.get_by_label("Apply");
+    click_in_one_frame(&mut window, "Cancel");
+    check_no_key_gets_through(&mut window, "back");
+    assert!(is_open(&window));
+
+    // To the clocks again, and back with Escape.
+    click_in_one_frame(&mut window, "Camera clocks…");
+    window.harness.run();
+    let escape = Event::Key {
+        key: Key::Escape,
+        physical_key: Some(Key::Escape),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    window.harness.input_mut().events.push(escape);
+    check_no_key_gets_through(&mut window, "back with Escape");
+    assert!(is_open(&window));
+
+    // Over both comes only the question on quitting.
+    window.app().quit = culler_app::quit::Quit::AskFailed;
+    check_no_key_gets_through(&mut window, "quitting");
+    click_in_one_frame(&mut window, "Do not quit");
+    check_no_key_gets_through(&mut window, "not quitting");
+    assert!(is_open(&window));
+}
+
+#[test]
+fn the_sheet_and_the_window_are_never_open_together() {
+    let fixture = four();
+    let mut window = loaded(&fixture, 4);
+    window.press_with(CMD, Key::A);
+    window.harness.event(Event::Text("?".into()));
+    window.harness.run();
+    window.harness.get_by_label(SHEET);
+    // The keys that close the sheet are not for the window either.
+    window.press_with(CMD | SHIFT, Key::R);
+    window.press(Key::Escape);
+    assert!(window.harness.query_by_label(SHEET).is_none());
+    assert!(!is_open(&window));
+    open(&mut window);
+    window.harness.event(Event::Text("?".into()));
+    window.harness.run();
+    assert!(window.harness.query_by_label(SHEET).is_none());
+    assert_eq!(pattern(&window), format!("{USUAL}?"), "it is text there");
 }
 
 #[test]
