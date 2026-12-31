@@ -8,6 +8,7 @@
 #include <ctime>
 #include <memory>
 #include <new>
+#include <vector>
 
 static_assert(SHIM_MAX_THUMBS == LIBRAW_THUMBNAIL_MAXCOUNT, "thumbnail list size changed");
 
@@ -51,7 +52,9 @@ struct Reader : LibRaw {
 
 struct shim_raw {
   Reader lib;
+  shim_info info{}; // as the file was opened
   bool unpacked = false;
+  int sensor_by = 0; // set once shim_sensor has checked everything
 };
 
 namespace {
@@ -136,8 +139,90 @@ void fill_info(const Reader &lib, shim_info &info) {
         info.cam_xyz[i][j] = data.color.cam_xyz[i][j];
   info.adobe_rgb = data.makernotes.common.ColorSpace == LIBRAW_COLORSPACE_AdobeRGB;
   info.monochrome = data.idata.colors == 1;
+  info.raw_width = data.sizes.raw_width;
+  info.raw_height = data.sizes.raw_height;
   fill_frame(lib, info);
 }
+
+int unpack(shim_raw *raw) {
+  if (raw->unpacked)
+    return 0;
+  // LibRaw fills damaged or missing sensor data with garbage and still
+  // reports success; its error count is the only sign.
+  const int errors_before = raw->lib.error_count();
+  if (int err = raw->lib.unpack())
+    return err;
+  if (raw->lib.error_count() != errors_before)
+    return LIBRAW_DATA_ERROR;
+  raw->unpacked = true;
+  return 0;
+}
+
+// Whether the color filters repeat every 2 x 2 pixels and are one red, one blue
+// and two green ones. LibRaw calls the second green 3.
+bool has_plain_mosaic(const libraw_iparams_t &idata) {
+  const unsigned filters = idata.filters;
+  if (idata.colors != 3 || filters < 1000 || filters != (filters & 0xff) * 0x01010101u)
+    return false;
+  int count[4] = {};
+  for (int i = 0; i < 4; i++)
+    count[filters >> (2 * i) & 3]++;
+  return count[0] == 1 && count[2] == 1;
+}
+
+// The levels of the mosaic. Everything is taken from the copies that LibRaw
+// makes of its values right after unpacking: developing subtracts black from
+// its own data and changes `color` to match.
+struct Mosaic {
+  const libraw_rawdata_t &data;
+  // The photo's frame, from the corner of the visible image and of the data.
+  uint32_t left, top, raw_left, raw_top;
+
+  explicit Mosaic(const shim_raw &raw)
+      : data(raw.lib.imgdata.rawdata), left(raw.info.frame_left), top(raw.info.frame_top),
+        raw_left(left + data.sizes.left_margin), raw_top(top + data.sizes.top_margin) {}
+
+  // Whether the frame is inside the data and the pattern of black inside its
+  // table.
+  bool is_sound(const shim_info &info) const {
+    const auto &sizes = data.sizes;
+    const uint64_t rows = data.color.cblack[4], columns = data.color.cblack[5];
+    const bool pattern_fits =
+        rows <= LIBRAW_CBLACK_SIZE && columns <= LIBRAW_CBLACK_SIZE &&
+        rows * columns <= LIBRAW_CBLACK_SIZE - 6;
+    return pattern_fits && sizes.raw_pitch / 2 >= sizes.raw_width &&
+           uint64_t(raw_left) + info.frame_width <= sizes.raw_width &&
+           uint64_t(raw_top) + info.frame_height <= sizes.raw_height;
+  }
+
+  // The place is counted from the corner of the frame.
+  int color(uint32_t row, uint32_t column) const {
+    row += top;
+    column += left;
+    return data.iparams.filters >> (((row << 1 & 14) | (column & 1)) << 1) & 3;
+  }
+
+  const uint16_t *row(uint32_t row) const {
+    return data.raw_image + size_t(raw_top + row) * (data.sizes.raw_pitch / 2) + raw_left;
+  }
+
+  bool has_black_pattern() const { return data.color.cblack[4] && data.color.cblack[5]; }
+
+  // The part of black that a pattern adds, for the pixels of one row.
+  void add_black_pattern(uint32_t row, uint32_t by, std::vector<uint64_t> &sums) const {
+    const unsigned *cblack = data.color.cblack;
+    const unsigned columns = cblack[5];
+    const unsigned *line = cblack + 6 + size_t((top + row) % cblack[4]) * columns;
+    uint64_t *sum = sums.data() + (row & 1) * 2;
+    uint32_t at = left % columns;
+    for (size_t x = 0; x < sums.size() / 4; x++, sum += 4)
+      for (uint32_t i = 0; i < by; i++) {
+        sum[i & 1] += line[at];
+        if (++at == columns)
+          at = 0;
+      }
+  }
+};
 
 } // namespace
 
@@ -147,6 +232,7 @@ int shim_open(const char *path, shim_raw **out, shim_info *info) {
     if (int err = raw->lib.open_file(path))
       return err;
     fill_info(raw->lib, *info);
+    raw->info = *info;
     *out = raw.release();
     return 0;
   });
@@ -197,16 +283,8 @@ int shim_decode(shim_raw *raw, int half, uint32_t *width, uint32_t *height,
     params.user_flip = 0;
     params.half_size = half;
 
-    if (!raw->unpacked) {
-      // LibRaw fills damaged or missing sensor data with garbage and still
-      // reports success; its error count is the only sign.
-      const int errors_before = raw->lib.error_count();
-      if (int err = raw->lib.unpack())
-        return err;
-      if (raw->lib.error_count() != errors_before)
-        return static_cast<int>(LIBRAW_DATA_ERROR);
-      raw->unpacked = true;
-    }
+    if (int err = unpack(raw))
+      return err;
     if (int err = raw->lib.dcraw_process())
       return err;
     int w, h, colors, bits;
@@ -223,6 +301,94 @@ int shim_decode_copy(shim_raw *raw, uint16_t *dst, size_t row_bytes) {
     int err = raw->lib.copy_mem_image(dst, static_cast<int>(row_bytes), 0);
     raw->lib.free_image();
     return err;
+  });
+}
+
+int shim_sensor(shim_raw *raw, int by, uint32_t *width, uint32_t *height) {
+  return guarded([&]() -> int {
+    raw->sensor_by = 0;
+    const shim_info &info = raw->info;
+    if (by < 2 || by % 2)
+      return LIBRAW_NOT_IMPLEMENTED;
+    // Known before the slow part, unless something was developed already.
+    if (!raw->unpacked && (!has_plain_mosaic(raw->lib.imgdata.idata) || raw->lib.reshapes()))
+      return LIBRAW_NOT_IMPLEMENTED;
+    if (int err = unpack(raw))
+      return err;
+
+    const auto &data = raw->lib.imgdata.rawdata;
+    // Phase One's compressed data needs corrections that LibRaw makes only when
+    // it develops. Some data has the white balance in it already.
+    if (!data.raw_image || !has_plain_mosaic(data.iparams) || data.ioparams.fuji_width ||
+        data.sizes.pixel_aspect != 1 || data.ph1_cblack || data.ph1_rblack ||
+        data.color.as_shot_wb_applied & LIBRAW_ASWB_APPLIED)
+      return LIBRAW_NOT_IMPLEMENTED;
+    if (!Mosaic(*raw).is_sound(info))
+      return LIBRAW_DATA_ERROR;
+    *width = info.frame_width / by;
+    *height = info.frame_height / by;
+    if (!*width || !*height)
+      return LIBRAW_NOT_IMPLEMENTED;
+    raw->sensor_by = by;
+    return 0;
+  });
+}
+
+int shim_sensor_copy(shim_raw *raw, uint16_t *dst) {
+  return guarded([&]() -> int {
+    if (!raw->sensor_by)
+      return LIBRAW_OUT_OF_ORDER_CALL;
+    const Mosaic mosaic(*raw);
+    const auto &levels = mosaic.data.color;
+    const uint32_t by = raw->sensor_by;
+    const uint32_t width = raw->info.frame_width / by;
+    const uint32_t height = raw->info.frame_height / by;
+    const double count = double(by / 2) * (by / 2);
+    const double white = levels.maximum;
+
+    // One sum for each place of the 2 x 2 pattern.
+    int color[4];
+    double black[4];
+    for (int place = 0; place < 4; place++) {
+      const int filter = mosaic.color(place >> 1, place & 1);
+      color[place] = filter == 3 ? 1 : filter;
+      black[place] = double(levels.black) + levels.cblack[filter];
+    }
+    std::vector<uint64_t> sums(size_t(width) * 4);
+    std::vector<uint64_t> pattern(mosaic.has_black_pattern() ? sums.size() : 0);
+    for (uint32_t y = 0; y < height; y++) {
+      std::fill(sums.begin(), sums.end(), 0);
+      std::fill(pattern.begin(), pattern.end(), 0);
+      for (uint32_t row = y * by; row < (y + 1) * by; row++) {
+        const uint16_t *from = mosaic.row(row);
+        uint64_t *sum = sums.data() + (row & 1) * 2;
+        for (uint32_t x = 0; x < width; x++, sum += 4) {
+          uint64_t even = 0, odd = 0;
+          for (uint32_t i = 0; i < by; i += 2, from += 2) {
+            even += from[0];
+            odd += from[1];
+          }
+          sum[0] += even;
+          sum[1] += odd;
+        }
+        if (!pattern.empty())
+          mosaic.add_black_pattern(row, by, pattern);
+      }
+      for (size_t x = 0; x < width; x++, dst += 3) {
+        double value[3] = {};
+        for (int place = 0; place < 4; place++) {
+          const size_t at = x * 4 + place;
+          const double dark = black[place] + (pattern.empty() ? 0 : pattern[at] / count);
+          if (!(white > dark))
+            return LIBRAW_DATA_ERROR;
+          value[color[place]] += (sums[at] / count - dark) / (white - dark);
+        }
+        value[1] /= 2;
+        for (int c = 0; c < 3; c++)
+          dst[c] = static_cast<uint16_t>(std::clamp(value[c] * 60000 + 2000.5, 0.0, 65535.0));
+      }
+    }
+    return 0;
   });
 }
 
@@ -261,6 +427,8 @@ size_t shim_layout(size_t *out) {
       offsetof(shim_info, frame_width),
       offsetof(shim_info, frame_height),
       offsetof(shim_info, monochrome),
+      offsetof(shim_info, raw_width),
+      offsetof(shim_info, raw_height),
   };
   memcpy(out, values, sizeof(values));
   return sizeof(values) / sizeof(values[0]);

@@ -3,14 +3,16 @@
 //! A request is its length (u32), its number (u64), what is wanted (u8), the
 //! smallest long edge (u32), whether the image may be large (u8) and the path.
 //! A reply is its length (u32), the number of the request it answers (u64),
-//! perhaps with `SPENT`, and its content; the pixels of an image come after
-//! that, uncounted, because their number follows from the size of the image.
+//! perhaps with `SPENT`, and its content; the pixels of an image or of sensor
+//! data come after that, uncounted, because their number follows from its size.
 //! All numbers are little-endian.
 //!
 //! Neither side trusts the other: every length is checked against a limit
 //! before anything is read into memory.
 
-use crate::{ColorMode, Decoded, FocusArea, ImageError, Metadata, PixelBuf, Want};
+use crate::{
+    ColorMode, Decoded, FocusArea, ImageError, Metadata, PixelBuf, Sensor, SensorBuf, Want,
+};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -30,6 +32,12 @@ pub(crate) enum Request {
         allow_large: bool,
     },
     Metadata(PathBuf),
+    Sensor {
+        path: PathBuf,
+        min_edge: u32,
+        /// Read it even if that takes a lot of memory.
+        allow_large: bool,
+    },
     /// Only to see whether the helper works.
     Ping,
 }
@@ -38,6 +46,7 @@ pub(crate) enum Request {
 pub(crate) enum Reply {
     Image(Decoded),
     Metadata(Box<Metadata>),
+    Sensor(Box<Sensor>),
     Failed(ImageError),
     Pong,
     /// The image is large, and the request did not allow that.
@@ -71,6 +80,11 @@ pub(crate) fn write_request(to: &mut impl Write, id: u64, request: &Request) -> 
         },
         Request::Metadata(path) => (2, 0, false, path.as_path()),
         Request::Ping => (3, 0, false, nowhere),
+        Request::Sensor {
+            path,
+            min_edge,
+            allow_large,
+        } => (4, *min_edge, *allow_large, path.as_path()),
     };
     let mut body = id.to_le_bytes().to_vec();
     body.push(code);
@@ -105,6 +119,11 @@ pub(crate) fn read_request(from: &mut impl Read) -> io::Result<Option<(u64, Requ
         1 => image(Want::Full),
         2 => Request::Metadata(path),
         3 => Request::Ping,
+        4 => Request::Sensor {
+            path,
+            min_edge,
+            allow_large,
+        },
         _ => return Err(malformed("request")),
     };
     Ok(Some((id, request)))
@@ -113,6 +132,7 @@ pub(crate) fn read_request(from: &mut impl Read) -> io::Result<Option<(u64, Requ
 pub(crate) fn write_reply(to: &mut impl Write, id: u64, reply: &Reply) -> io::Result<()> {
     let mut body = id.to_le_bytes().to_vec();
     let mut pixels: &[u8] = &[];
+    let mut samples: &[u16] = &[];
     match reply {
         Reply::Image(image) => {
             body.push(0);
@@ -141,9 +161,21 @@ pub(crate) fn write_reply(to: &mut impl Write, id: u64, reply: &Reply) -> io::Re
         }
         Reply::Pong => body.push(3),
         Reply::Large => body.push(4),
+        Reply::Sensor(sensor) => {
+            let SensorBuf { width, height, rgb } = &sensor.pixels;
+            if sensor_samples(sensor.full_size, sensor.reduced, (*width, *height))
+                != Some(rgb.len())
+            {
+                return Err(malformed("sensor data"));
+            }
+            body.push(5);
+            put_sensor(&mut body, sensor);
+            samples = rgb;
+        }
     }
     write_block(to, &body)?;
     to.write_all(pixels)?;
+    write_samples(to, samples)?;
     to.flush()
 }
 
@@ -195,9 +227,57 @@ pub(crate) fn read_reply(from: &mut impl Read) -> io::Result<(u64, Reply)> {
                 Reply::Large
             }
         }
+        5 => {
+            let mut sensor = f.sensor()?;
+            f.end()?;
+            let SensorBuf { width, height, .. } = sensor.pixels;
+            let count = sensor_samples(sensor.full_size, sensor.reduced, (width, height))
+                .ok_or_else(|| malformed("reply"))?;
+            sensor.pixels.rgb = read_samples(from, count)?;
+            Reply::Sensor(Box::new(sensor))
+        }
         _ => return Err(malformed("reply")),
     };
     Ok((id, reply))
+}
+
+/// How many samples sensor data of this size has, if its size makes sense.
+fn sensor_samples(full_size: (u32, u32), reduced: u32, size: (u32, u32)) -> Option<usize> {
+    let is_known = reduced == 1 || (reduced > 0 && reduced.is_multiple_of(2));
+    if !is_known || size != (full_size.0 / reduced, full_size.1 / reduced) {
+        return None;
+    }
+    let count = (u64::from(size.0) * u64::from(size.1)).checked_mul(3)?;
+    (1..=MAX_PIXEL_BYTES / 2)
+        .contains(&count)
+        .then_some(count as usize)
+}
+
+/// How many samples are turned into bytes, or back, at one time. There can be
+/// hundreds of megabytes, so no second copy is made.
+const SAMPLES_AT_ONCE: usize = 32 << 10;
+
+fn write_samples(to: &mut impl Write, samples: &[u16]) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    for part in samples.chunks(SAMPLES_AT_ONCE) {
+        bytes.clear();
+        bytes.extend(part.iter().flat_map(|v| v.to_le_bytes()));
+        to.write_all(&bytes)?;
+    }
+    Ok(())
+}
+
+fn read_samples(from: &mut impl Read, count: usize) -> io::Result<Vec<u16>> {
+    let mut samples = Vec::new();
+    samples.try_reserve_exact(count)?;
+    let mut bytes = vec![0; count.min(SAMPLES_AT_ONCE) * 2];
+    while samples.len() < count {
+        let part = &mut bytes[..(count - samples.len()).min(SAMPLES_AT_ONCE) * 2];
+        from.read_exact(part)?;
+        let pairs = part.as_chunks::<2>().0;
+        samples.extend(pairs.iter().map(|&pair| u16::from_le_bytes(pair)));
+    }
+    Ok(samples)
 }
 
 fn write_block(to: &mut impl Write, body: &[u8]) -> io::Result<()> {
@@ -252,6 +332,33 @@ fn put_option<T>(out: &mut Vec<u8>, value: Option<T>, put: impl Fn(&mut Vec<u8>,
     if let Some(value) = value {
         put(out, value);
     }
+}
+
+/// Everything but the samples.
+fn put_sensor(out: &mut Vec<u8>, sensor: &Sensor) {
+    for number in [
+        sensor.pixels.width,
+        sensor.pixels.height,
+        sensor.reduced,
+        sensor.full_size.0,
+        sensor.full_size.1,
+    ] {
+        out.extend(number.to_le_bytes());
+    }
+    out.push(sensor.orientation);
+    for number in sensor
+        .multipliers
+        .iter()
+        .chain(sensor.cam_xyz.as_flattened())
+    {
+        out.extend(number.to_le_bytes());
+    }
+    put_option(out, sensor.as_shot, |out, (kelvin, tint)| {
+        out.extend(kelvin.to_le_bytes());
+        out.extend(tint.to_le_bytes());
+    });
+    put_bytes(out, sensor.model.as_bytes());
+    put_bytes(out, sensor.lens.as_bytes());
 }
 
 fn put_metadata(out: &mut Vec<u8>, m: &Metadata) {
@@ -416,6 +523,33 @@ impl<'a> Fields<'a> {
         }
     }
 
+    /// Everything but the samples.
+    fn sensor(&mut self) -> io::Result<Sensor> {
+        let pixels = SensorBuf {
+            width: self.u32()?,
+            height: self.u32()?,
+            rgb: Vec::new(),
+        };
+        let reduced = self.u32()?;
+        let full_size = (self.u32()?, self.u32()?);
+        let orientation = self.u8()?;
+        if !(1..=8).contains(&orientation) {
+            return Err(malformed("reply"));
+        }
+        let mut three = || Ok::<_, io::Error>([self.f32()?, self.f32()?, self.f32()?]);
+        Ok(Sensor {
+            pixels,
+            reduced,
+            full_size,
+            orientation,
+            multipliers: three()?,
+            cam_xyz: [three()?, three()?, three()?],
+            as_shot: self.option(|f| Ok((f.f32()?, f.f32()?)))?,
+            model: self.text()?,
+            lens: self.text()?,
+        })
+    }
+
     fn metadata(&mut self) -> io::Result<Metadata> {
         Ok(Metadata {
             captured: self.option(Self::i64)?,
@@ -554,6 +688,11 @@ mod tests {
                 allow_large: true,
             },
             Request::Metadata("c".into()),
+            Request::Sensor {
+                path: "d".into(),
+                min_edge: 2560,
+                allow_large: true,
+            },
             Request::Ping,
         ];
         let mut bytes = Vec::new();
@@ -589,6 +728,108 @@ mod tests {
             read_reply(&mut &sent(&Reply::Large)[..]),
             Ok((7, Reply::Large))
         ));
+    }
+
+    /// Sensor data of a photo of this size, not reduced.
+    fn sensor(width: u32, height: u32) -> Sensor {
+        let count = width as usize * height as usize * 3;
+        Sensor {
+            pixels: SensorBuf {
+                width,
+                height,
+                rgb: (0..count).map(|i| (i * 7919) as u16).collect(),
+            },
+            reduced: 1,
+            full_size: (width, height),
+            orientation: 8,
+            multipliers: [1.9, 1.0, 1.5],
+            cam_xyz: [[0.9, -0.2, -0.1], [-0.4, 1.2, 0.2], [0.0, 0.1, 0.6]],
+            as_shot: Some((5200.0, 4.5)),
+            model: "Caméra".into(),
+            lens: "Lens".into(),
+        }
+    }
+
+    #[track_caller]
+    fn assert_arrives(sensor: Sensor) {
+        let mut bytes = sent(&Reply::Sensor(Box::new(sensor.clone())));
+        // Nothing of the next message is taken.
+        bytes.extend(sent(&Reply::Pong));
+        let mut from = &bytes[..];
+        let Ok((7, Reply::Sensor(got))) = read_reply(&mut from) else {
+            panic!("expected sensor data");
+        };
+        assert!(*got == sensor);
+        assert!(matches!(read_reply(&mut from), Ok((7, Reply::Pong))));
+    }
+
+    #[test]
+    fn sensor_data_arrives_as_sent() {
+        assert_arrives(sensor(5, 3));
+        assert_arrives(Sensor {
+            reduced: 4,
+            full_size: (21, 15),
+            as_shot: None,
+            ..sensor(5, 3)
+        });
+        // Longer than one part.
+        assert_arrives(sensor(301, 211));
+    }
+
+    #[test]
+    fn the_pixels_of_sensor_data_may_exceed_the_reply_limit() {
+        let large = sensor(4000, 3000);
+        assert!(large.pixels.rgb.len() * 2 > MAX_REPLY);
+        assert_arrives(large);
+    }
+
+    #[test]
+    fn sensor_data_of_a_wrong_size_is_refused() {
+        let good = sensor(4, 4);
+        let mut short = good.clone();
+        short.pixels.rgb.pop();
+        let odd = Sensor {
+            reduced: 3,
+            full_size: (12, 12),
+            ..good.clone()
+        };
+        for wrong in [short, odd] {
+            let reply = Reply::Sensor(Box::new(wrong));
+            assert!(write_reply(&mut Vec::new(), 7, &reply).is_err());
+        }
+        let bytes = sent(&Reply::Sensor(Box::new(good)));
+        let refused = |changes: &[(usize, u32)]| {
+            let mut bytes = bytes.clone();
+            for &(number, value) in changes {
+                let at = 13 + number * 4;
+                bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            let err = read_reply(&mut &bytes[..]).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{changes:?}");
+        };
+        // The size alone, and one that does not go with the photo's.
+        refused(&[(0, 3)]);
+        refused(&[(1, 5)]);
+        refused(&[(2, 2)]);
+        refused(&[(2, 0)]);
+        refused(&[(3, 9)]);
+        // Consistent, but nothing or more than any image.
+        refused(&[(0, 0), (3, 0)]);
+        refused(&[(0, 20_000), (3, 20_000), (1, 20_000), (4, 20_000)]);
+        refused(&[(0, u32::MAX), (3, u32::MAX), (1, u32::MAX), (4, u32::MAX)]);
+    }
+
+    /// Only sensor data and images have pixels beyond the counted part.
+    #[test]
+    fn other_replies_keep_their_limit() {
+        let mut bytes = (MAX_REPLY as u32 + 1).to_le_bytes().to_vec();
+        bytes.extend(7u64.to_le_bytes());
+        for code in 0..6 {
+            bytes.truncate(12);
+            bytes.push(code);
+            let err = read_reply(&mut (&bytes[..]).chain(io::repeat(0))).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]
@@ -641,6 +882,7 @@ mod tests {
             Reply::Image(image()),
             Reply::Metadata(Box::new(metadata())),
             Reply::Failed(ImageError::Corrupt("c".into())),
+            Reply::Sensor(Box::new(sensor(3, 2))),
         ] {
             let bytes = sent(&reply);
             for len in 0..bytes.len() {

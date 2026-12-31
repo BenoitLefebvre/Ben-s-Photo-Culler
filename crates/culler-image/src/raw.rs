@@ -1,6 +1,6 @@
 //! RAW files, read through LibRaw.
 
-use crate::{Frame, ImageError, LinearBuf, RawInfo, ThumbInfo, color};
+use crate::{Frame, ImageError, LinearBuf, RawInfo, SensorBuf, ThumbInfo, color};
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -58,6 +58,8 @@ mod ffi {
         pub frame_width: u32,
         pub frame_height: u32,
         pub monochrome: i32,
+        pub raw_width: u32,
+        pub raw_height: u32,
     }
 
     unsafe extern "C" {
@@ -78,6 +80,8 @@ mod ffi {
             channels: *mut u32,
         ) -> c_int;
         pub fn shim_decode_copy(raw: *mut Raw, dst: *mut u16, row_bytes: usize) -> c_int;
+        pub fn shim_sensor(raw: *mut Raw, by: c_int, width: *mut u32, height: *mut u32) -> c_int;
+        pub fn shim_sensor_copy(raw: *mut Raw, dst: *mut u16) -> c_int;
         #[cfg(test)]
         pub fn shim_layout(out: *mut usize) -> usize;
         pub fn shim_error_text(code: c_int) -> *const c_char;
@@ -148,6 +152,13 @@ impl RawFile {
         self.attempt(|raw| raw.develop(half))
     }
 
+    /// What the sensor measured inside [`RawInfo::frame`], unrotated, averaged
+    /// over squares of `by` pixels, which must be even. `Unsupported` for
+    /// sensors without the usual mosaic of 2 x 2 colors.
+    pub fn sensor(&mut self, by: u32) -> Result<SensorBuf, ImageError> {
+        self.attempt(|raw| raw.read_sensor(by))
+    }
+
     fn attempt<T>(
         &mut self,
         call: impl FnOnce(&mut Self) -> Result<T, ImageError>,
@@ -171,6 +182,18 @@ impl RawFile {
         // SAFETY: on success `data` is non-null and holds `len` bytes, valid
         // until the next call on this handle.
         Ok(unsafe { std::slice::from_raw_parts(data, len) }.to_vec())
+    }
+
+    fn read_sensor(&mut self, by: u32) -> Result<SensorBuf, ImageError> {
+        let by = c_int::try_from(by).unwrap_or(c_int::MAX);
+        let (mut width, mut height) = (0, 0);
+        // SAFETY: the handle is open and both outputs are writable.
+        check(unsafe { ffi::shim_sensor(self.handle.as_ptr(), by, &mut width, &mut height) })?;
+        let mut rgb = vec![0u16; width as usize * height as usize * 3];
+        // SAFETY: `rgb` holds three samples for each pixel of the size that
+        // shim_sensor just gave.
+        check(unsafe { ffi::shim_sensor_copy(self.handle.as_ptr(), rgb.as_mut_ptr()) })?;
+        Ok(SensorBuf { width, height, rgb })
     }
 
     fn develop(&mut self, half: bool) -> Result<LinearBuf, ImageError> {
@@ -273,6 +296,7 @@ fn convert_info(info: &ffi::Info) -> RawInfo {
         as_shot_mul: info.as_shot_mul,
         as_shot_kelvin: white_balance.map(|(kelvin, _)| kelvin),
         as_shot_tint: white_balance.map(|(_, tint)| tint),
+        cam_xyz: info.cam_xyz,
         adobe_rgb: info.adobe_rgb != 0,
         frame: Frame {
             left: info.frame_left,
@@ -281,6 +305,8 @@ fn convert_info(info: &ffi::Info) -> RawInfo {
             height: info.frame_height,
         },
         is_monochrome: info.monochrome != 0,
+        raw_width: info.raw_width,
+        raw_height: info.raw_height,
     }
 }
 
@@ -369,9 +395,11 @@ mod tests {
             offset_of!(ffi::Info, frame_width),
             offset_of!(ffi::Info, frame_height),
             offset_of!(ffi::Info, monochrome),
+            offset_of!(ffi::Info, raw_width),
+            offset_of!(ffi::Info, raw_height),
         ];
-        let mut cpp = [0; 24];
-        // SAFETY: the shim writes as many values as it returns, and has 24.
+        let mut cpp = [0; 26];
+        // SAFETY: the shim writes as many values as it returns, and has 26.
         assert_eq!(unsafe { ffi::shim_layout(cpp.as_mut_ptr()) }, cpp.len());
         assert_eq!(rust, cpp);
     }

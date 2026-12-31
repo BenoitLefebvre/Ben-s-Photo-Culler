@@ -16,10 +16,12 @@ mod meta;
 mod protocol;
 mod psd;
 pub mod raw;
+mod sensor;
 mod tiff;
 
 pub use client::DecoderPool;
 pub use helper::helper_main;
+pub use sensor::{SENSOR_BLACK, SENSOR_RANGE, Sensor, SensorBuf};
 
 /// Tightly packed 8-bit RGB pixels.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -76,12 +78,17 @@ pub struct RawInfo {
     pub as_shot_kelvin: Option<f32>,
     /// The tint, on Adobe's scale.
     pub as_shot_tint: Option<f32>,
+    /// XYZ (D65) to the sensor's colors; zeros if unknown.
+    pub cam_xyz: [[f32; 3]; 3],
     /// Previews without a color profile are in Adobe RGB, not sRGB.
     pub adobe_rgb: bool,
     /// The part of the image that the camera calls the photo.
     pub frame: Frame,
     /// The sensor has no color filters.
     pub is_monochrome: bool,
+    /// Size of the stored sensor data, with the parts that see no light.
+    pub raw_width: u32,
+    pub raw_height: u32,
 }
 
 /// A rectangle inside a decoded RAW image, in full-resolution pixels.

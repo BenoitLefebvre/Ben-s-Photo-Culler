@@ -46,6 +46,9 @@ typedef struct {
   uint32_t frame_width;
   uint32_t frame_height;
   int32_t monochrome; // the sensor has no color filters
+  // The stored sensor data, with the parts that see no light.
+  uint32_t raw_width;
+  uint32_t raw_height;
 } shim_info;
 
 // On success *out owns the open file and must be given to shim_close.
@@ -63,6 +66,13 @@ int shim_thumb_jpeg(shim_raw *raw, int index, const uint8_t **data, size_t *len)
 int shim_decode(shim_raw *raw, int half, uint32_t *width, uint32_t *height,
                 uint32_t *channels);
 int shim_decode_copy(shim_raw *raw, uint16_t *dst, size_t row_bytes);
+
+// Reads the sensor data and gives the size of the photo's frame, averaged over
+// squares of `by` x `by` pixels; `by` must be even. shim_sensor_copy then writes
+// width * height * 3 samples to `dst`: the sensor's own red, green and blue, with
+// black at 2000 and the level at which it is full at 62000.
+int shim_sensor(shim_raw *raw, int by, uint32_t *width, uint32_t *height);
+int shim_sensor_copy(shim_raw *raw, uint16_t *dst);
 
 // Writes the sizes and field offsets of the structs above, in the order that the
 // test in src/raw.rs lists them, and returns how many there are.
