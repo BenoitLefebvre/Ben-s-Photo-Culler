@@ -62,6 +62,8 @@ pub(crate) struct Naming {
     pub is_new: bool,
     /// Where the field is, and when it was last drawn.
     field: Option<(Rect, f64)>,
+    /// The first frame without it. There can be a long pause before that.
+    hidden_since: Option<f64>,
     /// Since when it could be.
     since: Option<f64>,
     /// The user has gone on to something else: the keys are for that.
@@ -80,6 +82,9 @@ pub(crate) struct NewFolders {
     /// Until another click could not be the second half of a double click, no
     /// row or tile may move.
     waits_for_click: bool,
+    /// Why the last name was refused, as long as the click that left the field may
+    /// still open another folder, which clears the notice.
+    refusal: Option<String>,
     check: Option<WriteCheck>,
 }
 
@@ -147,6 +152,7 @@ impl Naming {
     /// To be called by the field when it is drawn.
     pub fn is_drawn(&mut self, rect: Rect, now: f64) {
         self.field = Some((rect, now));
+        self.hidden_since = None;
     }
 
     pub fn can_type(&self) -> bool {
@@ -238,6 +244,7 @@ impl CullerApp {
             wants_focus: true,
             is_new: true,
             field: None,
+            hidden_since: None,
             since: None,
             is_leaving: false,
             is_leaving_due: false,
@@ -246,6 +253,9 @@ impl CullerApp {
 
     /// To be called after each `poll` of the library.
     pub(super) fn update_new_folder(&mut self, ctx: &egui::Context) {
+        if self.new_folder.refusal.is_some() && is_at_rest(ctx) {
+            self.new_folder.refusal = None;
+        }
         let changes = self.library.take_folder_changes();
         let made = changes.iter().find_map(|change| match change {
             FolderChange::Made(folder) => Some(folder.clone()),
@@ -388,7 +398,10 @@ impl CullerApp {
         let now = ctx.input(|input| input.time);
         let is_lost = match (naming.field, naming.since) {
             _ if !naming.can_type() => false,
-            (Some((_, seen)), _) => now - seen > OUT_OF_SIGHT,
+            (Some((_, seen)), _) if seen < now => {
+                now - *naming.hidden_since.get_or_insert(now) > OUT_OF_SIGHT
+            }
+            (Some(_), _) => false,
             (None, Some(since)) => now - since > LATEST,
             (None, None) => false,
         };
@@ -437,12 +450,20 @@ impl CullerApp {
         if naming.is_leaving {
             let name = tree::name(&naming.folder);
             let text = format!("{problem} The new folder is called “{name}”.");
-            self.library.notify(text);
+            self.library.notify(text.clone());
+            self.new_folder.refusal = Some(text);
             self.new_folder.naming = None;
         } else {
             naming.step = Step::Naming;
             naming.problem = Some(problem);
             naming.wants_focus = true;
+        }
+    }
+
+    /// To be called after another folder was opened.
+    pub(super) fn repeat_refusal(&mut self) {
+        if let Some(text) = self.new_folder.refusal.clone() {
+            self.library.notify(text);
         }
     }
 

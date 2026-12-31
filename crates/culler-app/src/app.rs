@@ -356,6 +356,7 @@ impl CullerApp {
         self.leave_search(&folder);
         self.library
             .open(folder.clone(), self.settings.include_subfolders);
+        self.repeat_refusal();
         self.tiles = Arc::clone(self.library.folders());
         self.settings.last_folder = Some(folder);
         self.selection = Selection::default();
