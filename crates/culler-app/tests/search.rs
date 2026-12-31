@@ -385,7 +385,7 @@ fn the_focused_photo_is_in_view_after_a_search() {
     let visible = |window: &mut Window| {
         let name = format!("{}.jpg", window.selected()[0]);
         let cell = window.cell(&name).rect();
-        cell.top() > 108.0 && cell.bottom() < 780.0
+        cell.top() > 118.0 && cell.bottom() < 780.0
     };
     window.click_cell("IMG_0002.jpg", Modifiers::NONE);
     find(&mut window, "11");
@@ -579,7 +579,7 @@ fn n_brings_the_photo_into_view() {
     window.click_cell("IMG_0000.jpg", Modifiers::NONE);
     window.press(Key::N);
     let cell = window.cell("IMG_0119.jpg").rect();
-    assert!(cell.top() > 108.0 && cell.bottom() < 780.0, "{cell:?}");
+    assert!(cell.top() > 118.0 && cell.bottom() < 780.0, "{cell:?}");
 }
 
 #[test]

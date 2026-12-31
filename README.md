@@ -59,7 +59,9 @@ favorites included.
 - **Middle:** the folders inside the open one, then its photos. "Include
   subfolders", on the left, shows the photos of all folders inside as well.
 - **Top:** which photos to show, by stars, label, rejects, file type or edits,
-  and in what order. The button with the small frame marks in green where the
+  and in what order. Below each star and label is how many photos have it. In a
+  narrow window, large numbers are short, such as 12k; point at one for the
+  exact number. The button with the small frame marks in green where the
   camera focused, on the thumbnails and on large photos. This works for Canon EOS
   and Fujifilm cameras.
 - **Bottom:** the size of the thumbnails, and "Auto-advance", which goes on to

@@ -8,7 +8,11 @@ use crate::app::CullerApp;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     let (filter, sort) = (app.filter.clone(), app.sort);
-    ui.horizontal(|ui| {
+    // As high while there are no ratings in it, in the loupe.
+    let size = vec2(ui.available_width(), filter_bar::ROW_HEIGHT);
+    let row = Layout::left_to_right(Align::Center);
+    ui.allocate_ui_with_layout(size, row, |ui| {
+        ui.set_min_height(size.y);
         ui.spacing_mut().item_spacing.x = 6.0;
         panel_button(ui, "folders", true, &mut app.settings.shows_folders);
         gap(ui);
@@ -33,8 +37,11 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     }
 }
 
+/// Between groups, on top of the space between all buttons. A narrow window has no
+/// more than a hint of it, as the labels need the room.
 fn gap(ui: &mut Ui) {
-    ui.add_space(4.0);
+    let is_wide = stacks::has_two(ui.ctx());
+    ui.add_space(if is_wide { 4.0 } else { 1.0 });
 }
 
 fn panel_button(ui: &mut Ui, name: &str, is_left: bool, is_shown: &mut bool) {

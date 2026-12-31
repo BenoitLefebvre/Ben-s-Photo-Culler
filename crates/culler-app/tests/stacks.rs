@@ -339,7 +339,7 @@ fn a_long_stack_closed_from_its_end_stays_in_view() {
     assert_eq!(window.shown().len(), 61);
     let label = cell_label(&window, "p000");
     let place = window.cell(&label).rect();
-    assert!(place.top() > 108.0 && place.bottom() < 780.0, "{place:?}");
+    assert!(place.top() > 118.0 && place.bottom() < 780.0, "{place:?}");
 }
 
 #[test]
@@ -942,9 +942,9 @@ fn nothing_in_the_toolbar_moves_for_the_stacks() {
         window.app().settings.stacks = false;
         window.harness.run_steps(3);
         assert_eq!(toolbar(&window), empty, "at {width}, off");
-        // The second of all: without its number, a star has 34 points.
-        let has_numbers = empty[1].width() > 50.0;
-        assert_eq!(has_numbers, width == 1440.0, "{:?}", empty[1]);
+        // The second of all: wider where there is room for five digits below it.
+        let has_room = empty[1].width() > 30.0;
+        assert_eq!(has_room, width == 1440.0, "{:?}", empty[1]);
     }
 }
 

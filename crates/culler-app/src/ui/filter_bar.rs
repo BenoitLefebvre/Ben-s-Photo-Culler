@@ -24,7 +24,7 @@ use crate::app::CullerApp;
 use crate::settings::FILTER_HEIGHTS;
 use crate::theme;
 pub use button::{active, button};
-pub use choices::Choices;
+pub use choices::{Choices, HEIGHT as ROW_HEIGHT};
 
 /// What can be a column. The others are in the toolbar.
 pub const COLUMNS: [Section; 16] = [
