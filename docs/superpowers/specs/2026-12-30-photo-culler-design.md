@@ -152,6 +152,7 @@ Preview; file name, folder, size, dimensions, file dates; camera, lens, focal le
 **Camera display** (requested by the user: the basic facts, read like the LCD on the top of a camera): directly below the preview image and the rating, before all other details, stands a block that looks like the top display of a camera: a slightly sunken dark panel with rounded corners and light characters.
 
 - It shows shutter speed and aperture large, ISO and focal length below them, all numbers in the segment shapes of a camera display, and the camera and the lens as plain text above.
+- It is always as wide as the details panel (requested by the user). In a wide panel it grows no taller: the numbers keep their size, those at the right stay at its right edge, and long camera and lens names get the room.
 - Values are written as cameras do: 1/200, 2"5 for two and a half seconds, F4.0, ISO 200, 50 mm.
 - A value that is not known shows dashes, as a camera does without a lens. While the photo is being read, the display is there but empty, so nothing below it jumps. With several photos selected it shows the focused one's values and says so.
 - Builder's calls: neutral grays only, since a tinted display would sway how colors are judged; unlit segments are faintly visible; it fits the narrowest panel, long lens names end in dots and are complete in the tooltip; the list below no longer repeats these six values; the whole display can be read by VoiceOver as one sentence.
