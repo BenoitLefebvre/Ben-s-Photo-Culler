@@ -188,6 +188,89 @@ fn a_photo_without_exif_has_facts_about_its_file_and_no_empty_rows() {
     );
 }
 
+/// A photo from a camera with a very long lens name.
+fn with_camera(iso: u16) -> Vec<u8> {
+    let lens = "Lens AF 70-200mm F2.8 with a name that is longer than any panel is wide, II USM";
+    let image = RgbImage::from_pixel(60, 40, Rgb(RED));
+    jpeg(&image, Some(camera_exif("Camera 7", lens, iso)))
+}
+
+#[test]
+fn the_camera_display_is_there_while_the_photo_is_read_and_after() {
+    let fixture = Fixture::new();
+    fixture.write("a.jpg", with_camera(200));
+    fixture.photo("b.jpg", RED);
+    let gate = Gate::new();
+    let mut config = fixture.window_config();
+    config.library.decoder = gate.decoder();
+    let mut window = fixture.window_with(config);
+    window.until("the list", |app| app.selection.visible().len() == 2);
+    window.press(Key::ArrowRight);
+    let display = |window: &Window, text: &str| {
+        let text = format!("Camera display: {text}");
+        window.harness.get_by_label_contains(&text).rect()
+    };
+    let empty = display(&window, "the photo is being read");
+    gate.open();
+    window.until("the photos", |app| app.library.progress() == (2, 2));
+    window.harness.run_steps(4);
+    let read = display(&window, "Camera 7, Lens AF 70-200mm");
+    assert_eq!(read, empty, "nothing below it moves");
+    window
+        .harness
+        .get_by_label_contains("ISO 200, focal length unknown");
+    // Not said again below.
+    for text in ["Camera", "Lens", "ISO", "200", "Camera 7"] {
+        assert!(window.harness.query_by_label(text).is_none(), "{text}");
+    }
+    window.press(Key::ArrowRight);
+    let unknown = display(
+        &window,
+        "camera unknown, lens unknown, shutter speed unknown",
+    );
+    assert_eq!(unknown, read);
+}
+
+#[test]
+fn the_camera_display_shows_the_focused_one_of_several_photos() {
+    let fixture = Fixture::new();
+    fixture.write("a.jpg", with_camera(200));
+    fixture.write("b.jpg", with_camera(6400));
+    let mut window = fixture.loaded_window(2);
+    window.press(Key::ArrowRight);
+    let label = "Camera display of the focused photo: Camera 7";
+    assert!(window.harness.query_by_label_contains(label).is_none());
+    window.press_with(Modifiers::SHIFT, Key::ArrowRight);
+    window.harness.get_by_label_contains(label);
+    window.harness.get_by_label_contains("ISO 6400");
+}
+
+#[test]
+fn the_camera_display_fits_any_panel_and_its_tooltip_has_the_whole_names() {
+    for width in [200.0, 260.0, 520.0] {
+        let fixture = Fixture::new();
+        fixture.write("a.jpg", with_camera(200));
+        let mut config = fixture.window_config();
+        config.settings.details_width = width;
+        let mut window = fixture.window_with(config);
+        window.until("the photo", |app| app.selection.visible().len() == 1);
+        window.until("its facts", |app| app.library.progress() == (1, 1));
+        window.press(Key::ArrowRight);
+        window.harness.run_steps(4);
+        let display = window
+            .harness
+            .get_by_label_contains("Camera display: ")
+            .rect();
+        assert!(display.width() <= width, "{display:?}");
+        assert!(display.width() > (width - 60.0).min(270.0), "{display:?}");
+        window.harness.hover_at(display.center());
+        window.harness.run_steps(8);
+        let name = "than any panel is wide, II USM";
+        let all = window.harness.query_all_by_label_contains(name);
+        assert_eq!(all.count(), 2, "the display and its tooltip");
+    }
+}
+
 #[test]
 fn several_photos_have_their_number_and_total_size() {
     let fixture = Fixture::new();
@@ -1197,6 +1280,26 @@ fn scrolling_that_goes_on_from_before_does_not_zoom() {
 }
 
 #[test]
+fn a_notch_in_the_frame_of_a_new_photo_does_not_zoom_it() {
+    let fixture = large();
+    let mut window = fixture.loaded_window(3);
+    window.press(Key::ArrowRight);
+    window.harness.hover_at(pos2(600.0, 400.0));
+    window.harness.run_steps(8);
+    for (key, name) in [(Key::Space, "a"), (Key::ArrowRight, "b")] {
+        let from = MouseWheelSource::Wheel;
+        let event = wheel(MouseWheelUnit::Line, 1.0, TouchPhase::Move, from);
+        window.harness.input_mut().events.push(event);
+        tap(&mut window, key);
+        settled(&mut window);
+        assert_eq!(window.selected(), [name]);
+        assert!(view(&mut window).is_fit(), "{name}");
+    }
+    notch(&mut window, 1.0);
+    assert!(!view(&mut window).is_fit());
+}
+
+#[test]
 fn the_upper_part_of_a_photo_in_full_screen_can_be_used() {
     let fixture = large();
     let mut window = opened(&fixture, 3);
@@ -1440,6 +1543,69 @@ fn frames_of_real_photos() {
         window.press_with(CMD, Key::Z);
         save(&mut window, "10-full-screen-problem");
     }
+}
+
+/// The camera display at each width of the panel, and once alone and enlarged.
+#[test]
+#[ignore = "writes images of the photos in CULLER_SAMPLES to CULLER_FRAMES"]
+fn frames_of_the_camera_display() {
+    let (fixture, count) = real(&["cr3", "raf"], 1);
+    fixture.write("x-long-name.jpg", with_camera(409));
+    fixture.write("y-unknown.jpg", photo_of(600, 400));
+    let count = count + 2;
+    let open_at = |config, scale| {
+        let mut window = Window::new(config, vec2(1100.0, 760.0), scale);
+        window.app().open(fixture.folder.path().to_owned());
+        window
+    };
+    for (width, scale) in [
+        (200.0, 1.0),
+        (200.0, 2.0),
+        (260.0, 1.0),
+        (260.0, 2.0),
+        (520.0, 2.0),
+    ] {
+        for is_read in [true, false] {
+            let gate = Gate::new();
+            let mut config = fixture.window_config();
+            config.settings.details_width = width;
+            if !is_read {
+                config.library.decoder = gate.decoder();
+            }
+            let mut window = open_at(config, scale);
+            window.until("the list", |app| app.selection.visible().len() == count);
+            if is_read {
+                window.until("the photos", |app| app.library.progress() == (count, count));
+            }
+            for photo in 0..if is_read { count } else { 1 } {
+                window.press(Key::ArrowRight);
+                window.harness.run_steps(8);
+                let what = if is_read {
+                    photo.to_string()
+                } else {
+                    "reading".into()
+                };
+                save(&mut window, &format!("display-{width}-{scale}x-{what}"));
+            }
+        }
+    }
+    let mut config = fixture.window_config();
+    config.settings.details_width = 260.0;
+    let mut window = open_at(config, 5.0);
+    window.until("the photos", |app| app.library.progress() == (count, count));
+    window.press(Key::ArrowRight);
+    window.harness.run_steps(8);
+    let place = window
+        .harness
+        .get_by_label_contains("Camera display")
+        .rect();
+    let place = place.expand(6.0);
+    let image = window.harness.render().unwrap();
+    let at = |points: f32| (points * 5.0) as u32;
+    let (left, top) = (at(place.left()), at(place.top()));
+    let part = image::imageops::crop_imm(&image, left, top, at(place.width()), at(place.height()));
+    let file = folder_from("CULLER_FRAMES").join("display-alone.png");
+    part.to_image().save(file).unwrap();
 }
 
 /// `CULLER_SAMPLES=<folder> cargo test --release -p culler-app --test loupe
