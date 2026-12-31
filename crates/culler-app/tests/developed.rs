@@ -140,7 +140,8 @@ fn only_edited_raws_of_known_cameras_are_developed() {
     }
 }
 
-/// Its sensor data is cut off, but the camera's picture is there.
+/// It does not say what the colors of its sensor data mean, but the camera's picture
+/// is there.
 #[test]
 fn a_raw_that_cannot_be_developed_stays_as_it_is_and_is_not_tried_again() {
     let recorder = Recorder::new();
@@ -223,13 +224,6 @@ fn other_edits_keep_the_picture_until_the_new_one_is_there() {
     let shown = shown_until_developed_again(&mut app, id, &before);
     assert!(Arc::ptr_eq(&shown[0], &before));
     assert_eq!(shown.len(), 3, "the old one, a quick one, the new one");
-    println!(
-        "TMP {:?}",
-        shown
-            .iter()
-            .map(|i| i.rgb[..3].to_vec())
-            .collect::<Vec<_>>()
-    );
     assert!(is_reddish(&shown[1]) && !is_reddish(&shown[2]));
     assert!(shown[2].rgb[0] < before.rgb[0]);
     assert_ne!(shown[1], shown[2]);

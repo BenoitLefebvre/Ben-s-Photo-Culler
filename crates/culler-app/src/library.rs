@@ -75,7 +75,7 @@ use culler_image::{DecoderPool, Metadata, PixelBuf};
 
 use crate::cache::Cache;
 use crate::files::FileWorker;
-use crate::jobs::{Finished, Outbox, Problem, Queue, Task, Tools, work};
+use crate::jobs::{Decoder, Finished, Outbox, Problem, Queue, Task, Tools, work};
 pub use crate::jobs::{Look, Origin, Size};
 use crate::moved::{Shared, lock};
 use crate::sidecars::SidecarStore;
@@ -215,12 +215,21 @@ pub struct Library {
 
 impl Library {
     pub fn new(cfg: LibraryConfig, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let decoder = DecoderPool::new(cfg.decoder.clone(), cfg.workers.max(1));
+        Self::with_decoder(cfg, wake, Box::new(decoder))
+    }
+
+    fn with_decoder(
+        cfg: LibraryConfig,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        decoder: Box<dyn Decoder>,
+    ) -> Self {
         let (sender, finished) = unbounded();
         let outbox = Arc::new(Outbox::new(sender, wake));
         let workers = cfg.workers.max(1);
         let tools = Arc::new(Tools {
             queue: Queue::new(workers),
-            decoder: Box::new(DecoderPool::new(cfg.decoder, workers)),
+            decoder,
             cache: Cache::new(cfg.compressed_limit),
             images: Mutex::new(Memory::new(cfg.memory_limit)),
             outbox: Arc::clone(&outbox),
@@ -472,7 +481,10 @@ impl Library {
         visible: &[PhotoId],
         near: &[PhotoId],
     ) {
-        self.show(focused, visible, near, near);
+        // Among thumbnails, only the details of the focused photo may need it.
+        if self.show(focused, visible, near, near) && !visible.is_empty() {
+            self.tools.queue.drop_large_developing(focused);
+        }
     }
 
     /// The same for photos that are on screen together. Those that are `sharp`,
@@ -486,13 +498,14 @@ impl Library {
         self.show(focused, others, &[], sharp);
     }
 
+    /// Whether this is news.
     fn show(
         &mut self,
         focused: Option<PhotoId>,
         visible: &[PhotoId],
         near: &[PhotoId],
         with_full: &[PhotoId],
-    ) {
+    ) -> bool {
         let is_same = (focused, visible, near) == (self.focused, &self.visible[..], &self.near[..]);
         // Before the queue learns of it, so that it knows how much room there is.
         self.change_images(|images| {
@@ -506,7 +519,7 @@ impl Library {
             }
         });
         if is_same {
-            return;
+            return false;
         }
         self.focused = focused;
         self.visible = visible.to_vec();
@@ -524,6 +537,7 @@ impl Library {
             }
         }
         self.ratings.load_more();
+        true
     }
 
     /// How many bytes of images are kept in memory.

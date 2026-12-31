@@ -23,7 +23,7 @@ use crate::watch::Changes;
 
 pub(crate) use estimate::FULL_RAW;
 pub(crate) use queue::{MOST_FOR_FULL, Place, Queue};
-pub(crate) use render::{Tools, work};
+pub(crate) use render::{Decoder, Tools, work};
 
 /// How large an image is. The number of pixels is that of the longer side,
 /// which is less only if the photo, once cropped, has no more.

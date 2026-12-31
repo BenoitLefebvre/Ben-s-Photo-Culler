@@ -573,13 +573,22 @@ impl Queue {
         self.changed.notify_all();
     }
 
-    /// Drops the waiting jobs that develop a RAW at `Size::Large`. One that is
-    /// begun holds up every image with all pixels until it is done.
-    pub fn drop_large_developing(&self) {
+    /// Drops the waiting jobs that develop a RAW at `Size::Large`, but not that of
+    /// `kept`. One that has begun ends once the RAW is read, unless it is `put`
+    /// again before. It would hold up every image with all pixels.
+    pub fn drop_large_developing(&self, kept: Option<PhotoId>) {
         let mut state = self.lock();
         let task = Task::Image(Size::Large, Look::Developed);
-        let is_it = |(_, other): &&JobKey| *other == task;
-        let keys: Vec<_> = state.orders.keys().filter(is_it).copied().collect();
+        let is_it = |(photo, other): &JobKey| *other == task && Some(*photo) != kept;
+        for ((key, _), is_wanted) in &mut state.started {
+            *is_wanted &= !is_it(key);
+        }
+        let keys: Vec<_> = state
+            .orders
+            .keys()
+            .filter(|key| is_it(key))
+            .copied()
+            .collect();
         for key in &keys {
             state.remove(key);
         }

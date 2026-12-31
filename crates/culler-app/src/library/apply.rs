@@ -312,13 +312,16 @@ impl Library {
             self.change_images(|images| {
                 images.arrived(facts.bytes_with(image));
                 let key = |look| (job.photo, size, look);
+                let developed = images.revision(key(Look::Developed));
                 // The better one takes the place of the other, or that would be
                 // shown again if this one had to go.
-                let is_late = *look == Look::Edited
-                    && images.revision(key(Look::Developed)) == Some(job.revision);
+                let is_late = *look == Look::Edited && developed == Some(job.revision);
                 if is_right && !is_late {
-                    if *look == Look::Developed {
-                        images.remove(key(Look::Edited));
+                    match look {
+                        Look::Developed => images.remove(key(Look::Edited)),
+                        // That one is of older edits.
+                        Look::Edited => images.remove(key(Look::Developed)),
+                        Look::Original => {}
                     }
                     images.insert(key(*look), Arc::clone(image), facts.clone(), job.revision);
                 }

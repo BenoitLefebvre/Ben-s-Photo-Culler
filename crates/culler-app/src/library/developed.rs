@@ -64,13 +64,13 @@ impl Library {
 
     /// Says whether the user waits for every pixel of a photo, or may do so soon.
     /// No large image is developed meanwhile, since that would hold it up for
-    /// seconds. When this begins with another photo, it has to be called before
+    /// seconds, and one that has begun is given up. When this begins with another photo, it has to be called before
     /// `set_priority`. Gives whether this is news, after which images have to be
     /// asked for again.
     pub fn await_full(&mut self, awaits: bool) -> bool {
         let is_new = awaits != self.awaits_full;
         if awaits && is_new {
-            self.tools.queue.drop_large_developing();
+            self.tools.queue.drop_large_developing(None);
         }
         self.awaits_full = awaits;
         is_new
@@ -113,3 +113,6 @@ impl Library {
         self.tools.queue.is_busy()
     }
 }
+
+#[cfg(test)]
+mod tests;
