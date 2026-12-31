@@ -516,6 +516,15 @@ fn cut_off_work_is_told_in_full_screen() {
     // The user has seen it, and it would cover the photo all the time.
     window.press(Key::F);
     assert!(!has(&window, CUT_OFF));
+    // Other work that is cut off later is news again.
+    window.app().library.forget_leftover();
+    window.until("the end", |app| app.library.leftover().is_none());
+    window.harness.run_ok();
+    fs::remove_file(other.path().join("n.xmp")).unwrap();
+    fixture.write("a.jpg", "another size");
+    leave_unsolved(&fixture, other.path());
+    window.app().library.repair_files();
+    window.until_text(CUT_OFF);
     window.press(Key::Escape);
     window.click("Dismiss");
     window.until("the end", |app| app.library.leftover().is_none());

@@ -10,6 +10,7 @@ use eframe::egui::{
 use super::{file_work, marks};
 use crate::app::CullerApp;
 use crate::library::FileProgress;
+pub use crate::numbers::{count, plural};
 use crate::quit::{Left, Quit};
 use crate::settings::THUMBNAIL_SIZES;
 use crate::theme;
@@ -77,24 +78,6 @@ fn summary(app: &CullerApp) -> String {
         parts.push(format!("loading {}", count(total - done)));
     }
     parts.join("  ·  ")
-}
-
-/// With commas between thousands.
-pub fn count(number: usize) -> String {
-    let digits = number.to_string();
-    let mut text = String::new();
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            text.push(',');
-        }
-        text.push(digit);
-    }
-    text
-}
-
-pub fn plural(number: usize, noun: &str) -> String {
-    let ending = if number == 1 { "" } else { "s" };
-    format!("{} {noun}{ending}", count(number))
 }
 
 /// Adds what the user can do if macOS has refused access.

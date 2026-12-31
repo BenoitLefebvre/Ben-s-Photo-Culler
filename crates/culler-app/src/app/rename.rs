@@ -51,6 +51,8 @@ pub(crate) struct RenameWindow {
     pub stage: Stage,
 }
 
+const OTHER_NAMES: &str = "some names have changed meanwhile. Look at them again.";
+
 /// How far the user is.
 pub(crate) enum Stage {
     /// Still at the pattern.
@@ -60,8 +62,15 @@ pub(crate) enum Stage {
     Saving(Vec<(PhotoId, String)>),
     /// The library looks at the files, which can have changed since they were
     /// listed.
-    Checking,
+    Checking(Checking),
     Refused(Refusal),
+}
+
+pub(crate) struct Checking {
+    /// What the button was clicked for.
+    names: Vec<(PhotoId, String)>,
+    /// The answer, if there is one.
+    plan: Option<FilePlan>,
 }
 
 /// Why the library will not rename all of them. Nothing has changed then.
@@ -73,6 +82,8 @@ pub(crate) struct Refusal {
     reasons: HashMap<PathBuf, String>,
     /// What can be done without those.
     rest: Option<FilePlan>,
+    /// The names that this is about.
+    names: Vec<(PhotoId, String)>,
 }
 
 impl Refusal {
@@ -106,6 +117,7 @@ impl Refusal {
             problem: prepared.problem.filter(|_| reasons.is_empty()),
             rest: is_possible.then_some(prepared.plan),
             reasons,
+            names: Vec::new(),
         }))
     }
 
@@ -201,6 +213,24 @@ impl RenameWindow {
         }
     }
 
+    /// To be called when the button for the photos that nothing is wrong with is
+    /// clicked.
+    pub fn confirm_rest(&mut self) {
+        if let Stage::Refused(refusal) = &mut self.stage
+            && let Some(plan) = refusal.rest.take()
+        {
+            let names = std::mem::take(&mut refusal.names);
+            let plan = Some(plan);
+            self.stage = Stage::Checking(Checking { names, plan });
+        }
+    }
+
+    /// Whether the list still has these names.
+    fn has_still(&self, names: &[(PhotoId, String)]) -> bool {
+        let now = self.ready_names().map(new_names);
+        now.is_some_and(|now| now == names)
+    }
+
     pub fn refusal(&self) -> Option<&Refusal> {
         match &self.stage {
             Stage::Refused(refusal) => Some(refusal),
@@ -210,7 +240,7 @@ impl RenameWindow {
 
     /// Whether the button was clicked and there is no answer yet.
     pub fn is_waiting(&self) -> bool {
-        matches!(self.stage, Stage::Saving(_) | Stage::Checking)
+        matches!(self.stage, Stage::Saving(_) | Stage::Checking(_))
     }
 
     fn order_names(&mut self) {
@@ -385,51 +415,52 @@ impl CullerApp {
     /// Goes on after a click on the button, as soon as that is possible. Returns
     /// whether the photos are being renamed, so that the window can close.
     pub(crate) fn advance_rename(&mut self, window: &mut RenameWindow) -> bool {
-        if let Stage::Saving(names) = &window.stage
-            && self.library.pending_saves() == 0
-            // The list of photos has the last news, and the names go by it.
-            && !self.is_stale
-            && window.is_current()
-        {
-            let names = names.clone();
-            if window.ready_names().map(new_names).as_ref() != Some(&names) {
-                let text = "some names have changed while the ratings were saved. \
-                            Look at them again.";
-                window.stage = Stage::Refused(Refusal::of_all(text));
-                return false;
+        // The names go by the list of photos, which has to have the last news.
+        let is_known = !self.is_stale && window.is_current();
+        match std::mem::replace(&mut window.stage, Stage::Editing) {
+            Stage::Saving(names) if is_known && self.library.pending_saves() == 0 => {
+                window.stage = self.check_files(window, names);
             }
-            let ids: Vec<PhotoId> = names.iter().map(|(id, _)| *id).collect();
-            let order = Order::Rename(names);
-            window.stage = match self.library.prepare_files(&ids, order, OnClash::Skip) {
-                Ok(()) => Stage::Checking,
-                Err(problem) => Stage::Refused(Refusal::of_all(problem)),
-            };
-        }
-        if let Stage::Checking = window.stage
-            && let Some(prepared) = self.library.take_prepared()
-        {
-            match Refusal::check(prepared) {
-                Ok(plan) => {
-                    self.start_rename(window, plan);
-                    return true;
+            Stage::Checking(mut checking) => {
+                if checking.plan.is_none()
+                    && let Some(prepared) = self.library.take_prepared()
+                {
+                    match Refusal::check(prepared) {
+                        Ok(plan) => checking.plan = Some(plan),
+                        Err(mut refusal) => {
+                            refusal.names = checking.names;
+                            window.stage = Stage::Refused(*refusal);
+                            return false;
+                        }
+                    }
                 }
-                Err(refusal) => window.stage = Stage::Refused(*refusal),
+                match checking.plan {
+                    Some(plan) if is_known => {
+                        if !window.has_still(&checking.names) {
+                            window.stage = Stage::Refused(Refusal::of_all(OTHER_NAMES));
+                            return false;
+                        }
+                        self.start_rename(window, plan);
+                        return true;
+                    }
+                    _ => window.stage = Stage::Checking(checking),
+                }
             }
+            stage => window.stage = stage,
         }
         false
     }
 
-    /// Renames the photos that nothing is wrong with. Returns whether there were
-    /// any.
-    pub(crate) fn rename_rest(&mut self, window: &mut RenameWindow) -> bool {
-        let Stage::Refused(Refusal { rest, .. }) = &mut window.stage else {
-            return false;
-        };
-        let Some(plan) = rest.take() else {
-            return false;
-        };
-        self.start_rename(window, plan);
-        true
+    fn check_files(&mut self, window: &RenameWindow, names: Vec<(PhotoId, String)>) -> Stage {
+        if !window.has_still(&names) {
+            return Stage::Refused(Refusal::of_all(OTHER_NAMES));
+        }
+        let ids: Vec<PhotoId> = names.iter().map(|(id, _)| *id).collect();
+        let order = Order::Rename(names.clone());
+        match self.library.prepare_files(&ids, order, OnClash::Skip) {
+            Ok(()) => Stage::Checking(Checking { names, plan: None }),
+            Err(problem) => Stage::Refused(Refusal::of_all(problem)),
+        }
     }
 
     fn start_rename(&mut self, window: &RenameWindow, plan: FilePlan) {
@@ -456,9 +487,13 @@ impl CullerApp {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use culler_core::files::Work;
+    use egui_kittest::Harness;
 
     use super::*;
+    use crate::app::tests::config_in;
 
     #[test]
     fn a_plan_without_photos_is_no_success() {
@@ -479,5 +514,99 @@ mod tests {
         let problem = refusal.problem.as_deref();
         assert_eq!(problem, Some("no photo needs a new name."));
         assert_eq!((refusal.count(), refusal.rest()), (0, 0));
+    }
+
+    #[test]
+    fn only_the_names_in_the_list_are_given() {
+        let folder = tempfile::tempdir().unwrap();
+        let inside = folder.path().join("in");
+        std::fs::create_dir(&inside).unwrap();
+        for name in ["a.jpg", "b.jpg"] {
+            std::fs::write(inside.join(name), name).unwrap();
+        }
+        let config = config_in(folder.path());
+        let mut harness = Harness::builder()
+            .with_size([1200.0, 800.0])
+            .build_eframe(|cc| CullerApp::new(&cc.egui_ctx, config));
+        harness.state_mut().open(inside.clone());
+        let start = Instant::now();
+        let until = |harness: &mut Harness<'_, CullerApp>,
+                     what: &mut dyn FnMut(&mut CullerApp) -> bool| {
+            while !what(harness.state_mut()) {
+                assert!(start.elapsed() < Duration::from_secs(60));
+                harness.step();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        until(&mut harness, &mut |app| app.library.photos().len() == 2);
+        let app = harness.state_mut();
+        let ids: Vec<_> = app.library.photos().iter().map(|it| it.id).collect();
+        app.settings.last_pattern = "x-{name}".into();
+        app.open_rename(ids.clone());
+        until(&mut harness, &mut |app| {
+            let window = app.rename.as_ref().unwrap();
+            window.names().is_some() && window.is_current() && !app.is_stale
+        });
+        let mut window = harness.state_mut().rename.take().unwrap();
+        // Without the decoder nothing is read.
+        window.about.unread = Arc::default();
+        window.order_names();
+        until(&mut harness, &mut |_| {
+            window.maker.as_mut().unwrap().poll();
+            window.is_current()
+        });
+        let names = window.ready_names().map(new_names).unwrap();
+        let mut plan_for = |names: &[(PhotoId, String)]| {
+            let order = Order::Rename(names.to_vec());
+            let library = &mut harness.state_mut().library;
+            library.prepare_files(&ids, order, OnClash::Skip).unwrap();
+            let mut plan = None;
+            until(&mut harness, &mut |app| {
+                plan = app.library.take_prepared().map(|it| it.plan);
+                plan.is_some()
+            });
+            plan
+        };
+
+        // The list has other names since the click.
+        let mut earlier = names.clone();
+        earlier[1].1 = "y-b".into();
+        let plan = plan_for(&earlier);
+        let again = plan_for(&names);
+        let app = harness.state_mut();
+        app.is_stale = false;
+        window.stage = Stage::Checking(Checking {
+            names: earlier.clone(),
+            plan: plan.clone(),
+        });
+        assert!(!app.advance_rename(&mut window));
+        let problem = window.refusal().unwrap().problem.as_deref();
+        assert_eq!(problem, Some(OTHER_NAMES));
+
+        // The same for those that are left after a refusal.
+        window.stage = Stage::Refused(Refusal {
+            rest: plan,
+            names: earlier,
+            ..Refusal::default()
+        });
+        window.confirm_rest();
+        assert!(!app.advance_rename(&mut window));
+        assert!(window.refusal().unwrap().problem.is_some());
+        assert!(!app.library.is_working_on_files());
+
+        // It waits for news that is not in the list yet.
+        window.stage = Stage::Refused(Refusal {
+            rest: again,
+            names,
+            ..Refusal::default()
+        });
+        window.confirm_rest();
+        app.is_stale = true;
+        assert!(!app.advance_rename(&mut window));
+        assert!(window.is_waiting() && !app.library.is_working_on_files());
+        app.is_stale = false;
+        assert!(app.advance_rename(&mut window));
+        until(&mut harness, &mut |app| !app.library.is_working_on_files());
+        assert!(inside.join("x-a.jpg").exists() && inside.join("x-b.jpg").exists());
     }
 }

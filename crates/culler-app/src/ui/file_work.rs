@@ -40,7 +40,7 @@ pub fn status(ui: &mut Ui, app: &mut CullerApp) {
 
 fn going_on(ui: &mut Ui, app: &mut CullerApp, progress: &FileProgress) {
     let (tip, now) = match progress.can_stop {
-        true => ("Stop after this photo", "Stopping…"),
+        true => ("Stop after the photos being worked on now", "Stopping…"),
         false => (
             "These photos take over each other's names, so it can only stop after the last of them",
             "Stops after the last…",
