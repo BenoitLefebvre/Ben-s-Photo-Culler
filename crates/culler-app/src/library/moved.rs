@@ -323,7 +323,7 @@ impl Library {
             }
             if !self.source(to).is_with(&to.primary) {
                 gone.insert(id);
-                self.ratings.unlist(&to.primary);
+                self.ratings.unlist(&to.primary, false);
             }
         }
         self.tools.cache.rename(&renamed);

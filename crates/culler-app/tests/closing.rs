@@ -303,3 +303,33 @@ fn photos_that_were_not_moved_are_told_before_the_window_closes() {
     press_button(&mut window, "Quit anyway");
     assert_eq!(window.app().quit, Quit::Now);
 }
+
+/// The app closes between the news that the JPEG of a pair is gone and the look into
+/// the other sidecar that the RAW has now.
+#[test]
+fn a_rating_left_behind_on_the_way_out_is_told_at_the_next_start() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    fixture.write("a.cr3", "raw");
+    let marks = culler_xmp::Change {
+        rating: Some(culler_xmp::Rating::Stars(4)),
+        label: None,
+    };
+    let sidecar = culler_xmp::apply(None, &marks, "2026", "JPG").unwrap();
+    fs::write(fixture.path("a.xmp"), sidecar).unwrap();
+    let mut window = fixture.window();
+    window.until("the rating", |app| {
+        let photo = app.library.photos().first();
+        photo.is_some_and(|photo| photo.xmp.rating == marks.rating)
+    });
+    fs::remove_file(fixture.path("a.jpg")).unwrap();
+    window.app().library.refocused();
+    window.until("the RAW alone", |app| {
+        app.library.photos()[0].paired.is_empty()
+    });
+    assert!(window.app().library.errors().is_empty());
+    window.app().on_exit();
+    drop(window);
+
+    let mut window = fixture.window();
+    window.until_text("still to be found in “a.xmp”");
+}

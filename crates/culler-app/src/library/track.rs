@@ -66,6 +66,10 @@ pub(super) struct Track {
     pub id: PhotoId,
     /// False once the photo is gone from the open folder.
     pub is_listed: bool,
+    /// Its files have changed, so its sidecar may be another's by now.
+    pub is_regrouped: bool,
+    /// Its main file is not there any more.
+    pub is_gone: bool,
     /// Of the primary file.
     pub extension: String,
     /// Of all its files.
@@ -136,8 +140,9 @@ pub(super) struct Before {
     /// Whether the sidecar is known to still have them.
     pub is_there: bool,
     pub rating: Option<Rating>,
-    pub label: Option<Label>,
-    /// Newer marks, which were still to be saved and go along.
+    /// `Some(None)` if the user has removed the label.
+    pub label: Option<Option<Label>>,
+    /// Newer marks, which were still to be saved and go along, or were given since then.
     pub pending: Change,
     pub reason: Reason,
 }
@@ -160,6 +165,8 @@ impl Track {
         Self {
             id,
             is_listed: true,
+            is_regrouped: false,
+            is_gone: false,
             extension,
             extensions,
             scanned,
@@ -192,6 +199,7 @@ impl Track {
 
     /// Remembers what is saved for `photo`, this one, before it gets another sidecar.
     pub fn note_before(&mut self, photo: &Path) {
+        self.is_regrouped = false;
         let before = self.as_before(photo, Reason::Itself);
         self.add_before(before);
     }
@@ -203,13 +211,14 @@ impl Track {
         for change in [&self.sent, &self.held, &self.later] {
             add(&mut pending, change);
         }
-        (saved.rating.is_some() || saved.label.is_some()).then(|| Before {
+        let label = label_in(saved);
+        (saved.rating.is_some() || label.is_some()).then(|| Before {
             photo: photo.to_owned(),
             sidecar: self.path.clone(),
             // What was sent may have replaced it by now.
             is_there: !self.is_sent(),
             rating: saved.rating,
-            label: saved.label.clone(),
+            label,
             pending,
             reason,
         })
@@ -263,7 +272,11 @@ impl Track {
             let has_newer = before.pending.rating == Some(rating);
             let has_newer_label = before.pending.label.as_ref() == Some(&now.label);
             before.rating.is_some_and(|before| before != rating) && !has_newer
-                || before.label.is_some() && before.label != now.label && !has_newer_label
+                || before
+                    .label
+                    .as_ref()
+                    .is_some_and(|before| *before != now.label)
+                    && !has_newer_label
         };
         let name = |path: &Path| path.file_name().unwrap_or_default().display().to_string();
         let mut has = marks(now.rating, now.label.as_ref());
@@ -272,7 +285,13 @@ impl Track {
         }
         let sentence = |before: &Before| {
             let (photo, part) = (name(primary), name(&before.photo));
-            let had = marks(before.rating, before.label.as_ref());
+            let mut had = marks(
+                before.rating,
+                before.label.as_ref().and_then(Option::as_ref),
+            );
+            if before.label == Some(None) && now.label.is_some() {
+                had += " and no label";
+            }
             let sidecar = name(&before.sidecar);
             let place = if before.is_there && before.sidecar != self.path {
                 format!("still to be found in “{sidecar}”")
@@ -300,6 +319,25 @@ impl Track {
         let before = std::mem::take(&mut self.before);
         let different = before.iter().filter(|before| differs(before));
         different.map(sentence).collect()
+    }
+
+    /// The user has given `change`, so it is no news that this is not what was saved
+    /// before.
+    pub fn note_change(&mut self, change: &Change) {
+        for before in &mut self.before {
+            if !matches!(before.reason, Reason::Replaced(_)) {
+                add(&mut before.pending, change);
+            }
+        }
+    }
+
+    /// Whether what was saved before cannot be compared yet, but will be.
+    pub fn is_comparing(&self) -> bool {
+        let is_coming = self.is_stale
+            || matches!(self.load, Load::Queued | Load::Asked)
+            || self.load == Load::Loaded && self.is_pending();
+        let has_before = self.is_regrouped || !self.before.is_empty();
+        !self.is_gone && has_before && !self.is_frozen && is_coming
     }
 
     pub fn is_held(&self) -> bool {
@@ -427,6 +465,12 @@ impl Track {
         add(&mut self.held, &held);
         self.newest = 0;
     }
+}
+
+/// The label in a sidecar, `Some(None)` if it says that there is none.
+pub(super) fn label_in(data: &XmpData) -> Option<Option<Label>> {
+    let is_known = data.label.is_some() || data.label_cleared;
+    is_known.then(|| data.label.clone())
 }
 
 fn marks(rating: Option<Rating>, label: Option<&Label>) -> String {

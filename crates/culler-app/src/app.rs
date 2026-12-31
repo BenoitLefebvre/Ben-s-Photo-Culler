@@ -1019,7 +1019,9 @@ impl eframe::App for CullerApp {
         // Also what failed before, unless dismissed: it may have been on screen
         // for no more than a moment.
         let lost = self.library.unsaved();
-        let lines: Vec<_> = lost.iter().map(unsaved::line).collect();
+        let lines = lost.iter().map(unsaved::line);
+        let told = self.library.told_at_end().iter().cloned();
+        let lines: Vec<_> = lines.chain(told).collect();
         self.unsaved
             .close((!is_saved || !lines.is_empty()).then_some(&lines));
     }

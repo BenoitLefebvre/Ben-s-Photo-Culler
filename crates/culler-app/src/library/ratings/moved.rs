@@ -157,7 +157,7 @@ impl Ratings {
             if known.load == Load::Loaded {
                 known.note_replaced(raw);
             }
-            self.change(raw, &change);
+            self.add_change(raw, &change);
         }
         // Its sidecar is read again, to compare them, and since it can have changed.
         self.reload(raw);
@@ -366,5 +366,16 @@ pub(crate) fn places_of_marks(
         };
         Some((number.parse().unwrap(), primary.clone(), sidecar.clone()))
     });
-    marked.collect()
+    let marked: Vec<(usize, PathBuf, PathBuf)> = marked.collect();
+    for number in (0..listed.len()).filter(|number| is_marked(*number)) {
+        let label = Some(Some(Label::Other(number.to_string())));
+        let is_saved = marked.iter().any(|(saved, ..)| *saved == number);
+        let is_refused = ratings
+            .lost
+            .values()
+            .any(|(change, _)| change.label == label);
+        assert!(is_saved != is_refused, "{number}: {is_saved}, {is_refused}");
+    }
+    assert!(ratings.news.errors.len() >= ratings.lost.len());
+    marked
 }

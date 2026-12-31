@@ -399,7 +399,7 @@ impl Library {
             let parts: HashSet<_> = joined.iter().map(|(part, _)| part).collect();
             for primary in &changes.removed {
                 if !parts.contains(primary) {
-                    self.ratings.unlist(primary);
+                    self.ratings.unlist(primary, true);
                 }
             }
             // The indices are needed below, and an id can come back.

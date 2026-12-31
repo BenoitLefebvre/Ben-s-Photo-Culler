@@ -2,6 +2,8 @@
 //! or a RAW comes beside a JPEG.
 
 use super::*;
+use culler_xmp::Label;
+
 use crate::library::track::Track;
 use crate::sidecars::{SaveStep, SidecarStore};
 
@@ -648,12 +650,25 @@ impl Desk {
             || library
                 .errors()
                 .iter()
-                .any(|line| line.contains("4 stars") && line.contains("still to be found in"))
+                .any(|line| self.finds_four_stars(line))
             || (library.photos().iter()).any(|photo| photo.sidecar_problem.is_some());
         match is_told && is_right {
             true => End::Told,
             false => End::Silent,
         }
+    }
+
+    /// Whether a message says of a sidecar that 4 stars are still in it, and they are.
+    fn finds_four_stars(&self, line: &str) -> bool {
+        line.split("had ").skip(1).any(|had| {
+            let Some((marks, place)) = had.split_once(", still to be found in “") else {
+                return false;
+            };
+            let name = place.split('”').next().unwrap();
+            let paths = [self.path("in").join(name), self.path("out").join(name)];
+            let is_there = paths.iter().any(|path| rating_in(path) == rate(4).rating);
+            marks.starts_with("4 stars") && is_there
+        })
     }
 
     /// Takes back the 4 stars, and gives them again. Work on files done since then
@@ -886,4 +901,100 @@ fn a_raw_that_gets_the_newer_rating_of_its_jpeg_says_what_it_had() {
     let error = desk.only_error(rate(4).rating);
     assert_eq!(rating_in(&desk.path("in/a.xmp")), rate(4).rating);
     names_all(&error, &["“a.cr3”", "4 stars", "2 stars", "“a.jpg”"]);
+}
+
+impl Desk {
+    /// A pair with 4 stars in a sidecar that names the JPEG, which goes. Returns when
+    /// the list has that, but the other sidecar of the RAW is not read yet.
+    fn jpeg_has_gone(&mut self) -> PhotoId {
+        fs::write(self.path("in/a.xmp"), sidecar(4, "JPG")).unwrap();
+        self.library.refocused();
+        self.quiet();
+        assert_eq!(self.library.photos()[0].xmp.rating, rate(4).rating);
+        fs::remove_file(self.path("in/a.jpg")).unwrap();
+        self.library.refocused();
+        self.until(|library| library.photos()[0].paired.is_empty().then_some(()));
+        assert_eq!(self.library.errors(), [""; 0]);
+        self.library.photos()[0].id
+    }
+}
+
+const LEFT_BEHIND: [&str; 4] = [
+    "“a.cr3”",
+    "no stars",
+    "4 stars",
+    "still to be found in “a.xmp”",
+];
+
+#[test]
+fn a_rating_left_behind_is_told_also_in_another_folder() {
+    let mut desk = Desk::new(&["a.cr3", "a.jpg"]);
+    desk.jpeg_has_gone();
+    let out = desk.path("out");
+    desk.library.open(out, false);
+    let error = desk.until(|library| library.errors().first().cloned());
+    names_all(&error, &LEFT_BEHIND);
+    // Nothing of the folder before stays.
+    desk.until(|library| library.ratings.photos().next().is_none().then_some(()));
+}
+
+#[test]
+fn a_photo_that_is_gone_is_not_compared() {
+    let mut desk = Desk::new(&["a.cr3", "a.jpg"]);
+    desk.jpeg_has_gone();
+    fs::remove_file(desk.path("in/a.cr3")).unwrap();
+    desk.library.ratings.unlist(&desk.path("in/a.cr3"), true);
+    desk.library.refocused();
+    desk.is_listed(&[]);
+    desk.quiet();
+    assert_eq!(desk.library.errors(), [""; 0]);
+    assert!(desk.library.ratings.photos().next().is_none());
+}
+
+#[test]
+fn a_rating_left_behind_is_told_also_when_the_app_closes() {
+    let mut desk = Desk::new(&["a.cr3", "a.jpg"]);
+    desk.jpeg_has_gone();
+    assert!(desk.library.shutdown());
+    let told = desk.library.told_at_end().to_vec();
+    assert_eq!(told.len(), 1, "{told:?}");
+    names_all(&told[0], &LEFT_BEHIND);
+}
+
+/// The user has changed the rating, so a message would tell nothing new.
+#[test]
+fn a_rating_given_before_the_other_sidecar_is_read_gives_no_message() {
+    let mut desk = Desk::new(&["a.cr3", "a.jpg"]);
+    let id = desk.jpeg_has_gone();
+    let (photo, own) = (desk.path("in/a.cr3"), desk.path("in/a.cr3.xmp"));
+    desk.until(|library| (library.ratings.get(&photo)?.path == own).then_some(()));
+    desk.library.mark(&[id], rate(2));
+    desk.quiet();
+    assert_eq!(rating_in(&desk.path("in/a.cr3.xmp")), rate(2).rating);
+    assert_eq!(desk.library.errors(), [""; 0]);
+}
+
+#[test]
+fn a_label_that_was_removed_and_is_back_says_so() {
+    let label = |label: Option<Label>| Change {
+        rating: None,
+        label: Some(label),
+    };
+    let mut desk = Desk::new(&["a.cr3", "a.jpg"]);
+    let red = culler_xmp::apply(None, &label(Some(Label::Red)), "2026", "CR3").unwrap();
+    fs::write(desk.path("in/a.cr3.xmp"), red).unwrap();
+    fs::write(desk.path("in/a.xmp"), sidecar(4, "JPG")).unwrap();
+    desk.library.refocused();
+    desk.quiet();
+    let id = desk.id_of("in/a.cr3");
+    desk.library.mark(&[id], rate(0));
+    desk.library.mark(&[id], label(Some(Label::Blue)));
+    desk.all_saved();
+    desk.library.mark(&[id], label(None));
+    desk.all_saved();
+    fs::remove_file(desk.path("in/a.jpg")).unwrap();
+    desk.library.refocused();
+    let error = desk.only_error(None);
+    assert_eq!(desk.library.photos()[0].xmp.label, Some(Label::Red));
+    names_all(&error, &["“a.cr3”", "Red", "no label", "“a.xmp”"]);
 }

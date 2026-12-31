@@ -30,7 +30,7 @@ use crossbeam_channel::Sender;
 use culler_core::{Photo, PhotoId, Values};
 use culler_xmp::{Change, XmpData};
 
-use super::track::{Before, Embedded, Load, Retry, Source, Track, add, remove_settled};
+use super::track::{Before, Embedded, Load, Retry, Source, Track, add, label_in, remove_settled};
 use crate::sidecars::{SidecarEvent, SidecarStore};
 
 /// How many loads the store has at a time. Few enough that a photo the user is
@@ -128,6 +128,7 @@ impl Ratings {
         if let Some(track) = self.by_photo.get_mut(primary) {
             track.id = id;
             track.is_listed = true;
+            track.is_gone = false;
             track.heirs.clear();
             if track.path == scanned {
                 track.exists = photo.sidecar.exists;
@@ -137,6 +138,7 @@ impl Ratings {
                 track.hold_all(&scanned);
                 track.scanned = scanned;
                 track.extensions = extensions;
+                track.is_regrouped = true;
                 self.reload(primary);
             }
             return;
@@ -152,9 +154,11 @@ impl Ratings {
     }
 
     /// Forgets a photo, once its changes are settled.
-    pub fn unlist(&mut self, primary: &Path) {
+    /// `is_gone` if it is not in its folder any more.
+    pub fn unlist(&mut self, primary: &Path, is_gone: bool) {
         if let Some(track) = self.by_photo.get_mut(primary) {
             track.is_listed = false;
+            track.is_gone = is_gone;
             self.send(primary);
             self.tidy(primary);
         }
@@ -163,7 +167,7 @@ impl Ratings {
     pub fn unlist_all(&mut self) {
         let photos: Vec<_> = self.by_photo.keys().cloned().collect();
         for primary in photos {
-            self.unlist(&primary);
+            self.unlist(&primary, false);
         }
         self.inherited.clear();
     }
@@ -219,7 +223,8 @@ impl Ratings {
             return;
         }
         let is_held = track.is_held();
-        if !track.is_listed && !is_held && !track.is_frozen {
+        // One of a folder that is not open any more is still compared.
+        if !track.is_listed && !is_held && !track.is_frozen && !track.is_comparing() {
             let path = track.path.clone();
             if self.by_sidecar.get(&path).is_some_and(|p| p == primary) {
                 self.by_sidecar.remove(&path);
@@ -320,6 +325,13 @@ impl Ratings {
 
     /// Shows a change by the user, and saves it as soon as that is allowed.
     pub fn change(&mut self, primary: &Path, change: &Change) {
+        if let Some(track) = self.by_photo.get_mut(primary) {
+            track.note_change(change);
+        }
+        self.add_change(primary, change);
+    }
+
+    fn add_change(&mut self, primary: &Path, change: &Change) {
         let Some(track) = self.by_photo.get_mut(primary) else {
             return;
         };
@@ -470,6 +482,7 @@ impl Ratings {
                 }
                 track.is_answered = true;
                 track.is_unreadable = false;
+                track.is_regrouped = false;
                 track.problem = None;
                 track.exists |= data != XmpData::default();
                 track.confirmed = Some(data);
@@ -581,8 +594,9 @@ impl Ratings {
         if let Some(track) = self.by_photo.get_mut(primary) {
             let all = track.before.iter_mut();
             for before in all.filter(|before| before.sidecar == path) {
-                before.is_there = data
-                    .is_some_and(|data| data.rating == before.rating && data.label == before.label);
+                before.is_there = data.is_some_and(|data| {
+                    data.rating == before.rating && label_in(data) == before.label
+                });
             }
         }
     }
@@ -591,7 +605,7 @@ impl Ratings {
     /// are certain.
     fn compare(&mut self, primary: &Path) {
         if let Some(track) = self.by_photo.get_mut(primary)
-            && track.is_listed
+            && !track.is_gone
             && !track.before.is_empty()
             && track.load == Load::Loaded
             && !track.is_frozen
@@ -604,16 +618,16 @@ impl Ratings {
         }
     }
 
+    /// Whether there may soon be something for `take_differences`.
+    pub fn is_comparing(&self) -> bool {
+        self.by_photo.values().any(Track::is_comparing)
+    }
+
     /// One text about all photos that have other marks than before, once there is
     /// nothing more to be compared soon.
     pub fn take_differences(&mut self) -> Option<String> {
         let (first, _) = self.differences.first()?;
-        let is_comparing = |track: &Track| {
-            let is_coming = matches!(track.load, Load::Queued | Load::Asked)
-                || track.load == Load::Loaded && track.is_pending();
-            track.is_listed && !track.before.is_empty() && !track.is_frozen && is_coming
-        };
-        if self.by_photo.values().any(is_comparing) {
+        if self.is_comparing() {
             return None;
         }
         let (own, others): (Vec<_>, Vec<_>) =
