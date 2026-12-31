@@ -275,7 +275,7 @@ impl Library {
                     state.image_revision == job.revision && state.source.path == job.source.path
                 });
             // At once, so that nobody takes its room in between.
-            self.tools.change_images(|images| {
+            self.change_images(|images| {
                 images.arrived(facts.bytes_with(image));
                 if is_right {
                     let key = (job.photo, size, *look);
@@ -465,8 +465,7 @@ impl Library {
         }
         let states = &self.states;
         self.photos.retain(|photo| states.contains_key(&photo.id));
-        self.tools
-            .change_images(|images| images.retain(|(id, ..)| states.contains_key(&id)));
+        self.change_images(|images| images.retain(|(id, ..)| states.contains_key(&id)));
         self.photos.sort_by(|a, b| a.primary.cmp(&b.primary));
         let ids = self.photos.iter().map(|photo| photo.id);
         self.index = ids.zip(0..).collect();

@@ -65,7 +65,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use culler_core::{Clocks, Photo, PhotoId, UndoStack, Values};
 use culler_image::{DecoderPool, Metadata, PixelBuf};
 
@@ -148,6 +148,8 @@ pub enum ImageState {
 pub struct Library {
     tools: Arc<Tools>,
     finished: Receiver<Finished>,
+    /// Images to be freed.
+    trash: Sender<Vec<Arc<PixelBuf>>>,
     watch: Option<Watch>,
     /// With the thread that moves photos.
     shared: Shared,
@@ -237,6 +239,8 @@ impl Library {
                 to.send(Finished::Sidecar(event));
             }
         });
+        let (trash, dropped) = unbounded();
+        thread::spawn(move || dropped.iter().for_each(drop::<Vec<Arc<PixelBuf>>>));
         let (retries, due) = unbounded::<DueRetry>();
         thread::spawn(move || {
             // All wait equally long, so they are due in the order they come.
@@ -249,6 +253,7 @@ impl Library {
         Self {
             tools,
             finished,
+            trash,
             watch: None,
             shared: Shared::default(),
             frozen: HashMap::new(),
@@ -299,7 +304,7 @@ impl Library {
         self.index.clear();
         self.states.clear();
         self.ids.clear();
-        self.tools.change_images(|images| images.retain(|_| false));
+        self.change_images(|images| images.retain(|_| false));
         self.undo.forget_marks();
         self.ratings.take_news();
         self.learned.clear();
@@ -414,6 +419,15 @@ impl Library {
         image.map_or(missing, |(image, _)| ImageState::Ready(image))
     }
 
+    /// Adds or removes images. Another thread frees them: that takes milliseconds,
+    /// and this one draws.
+    fn change_images(&self, change: impl FnOnce(&mut Memory)) {
+        let dropped = self.tools.exchange_images(change);
+        if !dropped.is_empty() {
+            let _ = self.trash.send(dropped);
+        }
+    }
+
     /// An image from memory, which then stays there for now.
     fn shown_image(&self, key: ImageKey) -> Option<(Arc<PixelBuf>, u64)> {
         let mut images = self.tools.images();
@@ -436,7 +450,7 @@ impl Library {
     ) {
         let is_same = (focused, visible, near) == (self.focused, &self.visible[..], &self.near[..]);
         // Before the queue learns of it, so that it knows how much room there is.
-        self.tools.change_images(|images| {
+        self.change_images(|images| {
             images.begin_frame();
             images.retain(|(id, size, _)| {
                 size != Size::Full || focused == Some(id) || near.contains(&id)

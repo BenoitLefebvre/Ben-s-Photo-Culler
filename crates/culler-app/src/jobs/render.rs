@@ -175,13 +175,16 @@ impl Tools {
 
     /// To add or remove some.
     pub fn change_images(&self, change: impl FnOnce(&mut Memory)) {
+        // This may free hundreds of megabytes, but not under the lock.
+        drop(self.exchange_images(change));
+    }
+
+    /// The same, but the caller has to free the images removed, which takes time.
+    pub fn exchange_images(&self, change: impl FnOnce(&mut Memory)) -> Vec<Arc<PixelBuf>> {
         let mut images = self.images();
         change(&mut images);
         self.queue.set_held(images.held());
-        let dropped = images.take_dropped();
-        drop(images);
-        // Freeing hundreds of megabytes takes time.
-        drop(dropped);
+        images.take_dropped()
     }
 
     /// Notes it if the file just read was perhaps not the photo. That matters if
@@ -203,7 +206,8 @@ impl Tools {
         Ok((Arc::new(metadata), embedded))
     }
 
-    /// `None` if this takes more memory than planned, which `needs` then says, or if it gives
+    /// `None` if this takes more memory than planned, which `needs` then says, or
+    /// if it gives
     /// way to the photo being viewed.
     fn make(
         &self,
