@@ -501,6 +501,11 @@ fn a_key_is_for_the_photo_that_was_marked_when_it_was_pressed() {
     window.harness.run_steps(3);
     assert_eq!(marked(&window), ["b"]);
     assert_eq!(rated(&mut window), []);
+    window.until_text("A key came too early for this photo and was not used.");
+    // What follows is not used either, or that photo would lose the focus.
+    at_once(&mut window, &[Key::ArrowRight, Key::Num5, Key::ArrowLeft]);
+    assert_eq!(marked(&window), ["c"]);
+    window.press(Key::ArrowLeft);
     at_once(&mut window, &[Key::Num2, Key::ArrowLeft]);
     assert_eq!(rated(&mut window), [("b".into(), STARS(2))]);
     let at = place(&window, "c").center();
@@ -540,6 +545,7 @@ fn n_closes_it_and_goes_to_the_next_photo_not_reviewed() {
     assert_eq!(window.app().mode, Mode::Grid);
     assert_eq!(window.selected(), ["d"]);
     assert_eq!(rated(&mut window), [("c".into(), STARS(1))]);
+    window.until_text("A key came too early for this photo and was not used.");
     // Also if that is one of those compared.
     select(&mut window, &["a", "b"]);
     window.press(Key::C);
@@ -1061,8 +1067,10 @@ fn the_second_half_of_a_double_click_that_closes_a_window_reaches_no_photo() {
     window.app().settings.shows_details = false;
     window.app().settings.shows_folders = false;
     window.app().settings.last_pattern = "new_{name}".into();
+    // Each frame counts as 0.25 s here, and renaming can wait up to 0.3 s of real
+    // time for the list, which is many frames.
     let slowly = |options: &mut eframe::egui::Options| {
-        options.input_options.max_double_click_delay = 1.0;
+        options.input_options.max_double_click_delay = 20.0;
     };
     window.harness.ctx.options_mut(slowly);
     select(&mut window, &["b", "c"]);
@@ -1081,8 +1089,13 @@ fn the_second_half_of_a_double_click_that_closes_a_window_reaches_no_photo() {
                     window.until("the names", |app| app.has_names());
                 }
             }
-            window.harness.run_steps(80);
-            let at = window.harness.get_by_label(button_name).rect().center();
+            window.harness.run_steps(100);
+            // The title of the sheet is not over a photo.
+            let clicked = match button_name {
+                "Keyboard shortcuts" => "Go through photos",
+                _ => button_name,
+            };
+            let at = window.harness.get_by_label(clicked).rect().center();
             window.harness.hover_at(at);
             window.harness.run_steps(2);
             // The one that is not under the pointer has the focus.
@@ -1127,7 +1140,7 @@ fn the_second_half_of_a_double_click_that_closes_a_window_reaches_no_photo() {
             assert_eq!(marked(&window), [other], "{what}");
             assert!(views(&mut window).iter().all(View::is_fit), "{what}");
             // A later one counts.
-            window.harness.run_steps(60);
+            window.harness.run_steps(100);
             click(&mut window);
             window.harness.run_steps(2);
             assert_eq!(marked(&window), [under], "{what}");

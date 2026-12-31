@@ -180,6 +180,8 @@ impl Question {
 pub(crate) struct PhotoMenu {
     /// Those that were highlighted, or the one clicked, when it was opened.
     pub photos: Vec<PhotoId>,
+    /// There were none, so it is for what needs no selection.
+    pub is_without: bool,
     /// Stays as it is while the menu is open, so that no other app gets under the
     /// pointer. `None` until the apps are known.
     pub apps: Option<Apps>,
@@ -448,6 +450,25 @@ impl OpenIn {
         });
     }
 
+    /// Shows those of `files` that are there in the Finder.
+    pub fn show_any(&self, files: Vec<PathBuf>) {
+        let (show, is_gone) = (
+            Arc::clone(&self.system.show),
+            Arc::clone(&self.system.is_gone),
+        );
+        let tell = self.teller();
+        thread::spawn(move || {
+            let files: Vec<_> = files.into_iter().filter(|file| !is_gone(file)).collect();
+            if files.is_empty() {
+                let text = "These photos cannot be found now. Maybe their drive is disconnected.";
+                tell(News::Problem(text.into()));
+            } else {
+                // Nothing waits for this, so it is never too late.
+                show(&files, &|| true);
+            }
+        });
+    }
+
     fn add_problem(&mut self, text: String) {
         self.problems.retain(|other| *other != text);
         self.problems.push(text);
@@ -541,9 +562,13 @@ impl CullerApp {
     /// To be called when a menu about `photos` opens.
     pub(crate) fn begin_photo_menu(&mut self, photos: Vec<PhotoId>) {
         self.open_in.menu = PhotoMenu {
+            is_without: photos.is_empty(),
             photos,
             ..PhotoMenu::default()
         };
+        if self.open_in.menu.is_without {
+            return;
+        }
         let mut samples = BTreeMap::new();
         for file in self.files_in_menu() {
             samples.entry(kind(&file)).or_insert(file);
@@ -614,6 +639,10 @@ impl CullerApp {
 
     fn open_files_in(&mut self, app: PathBuf, files: Vec<PathBuf>) {
         if files.len() > MANY {
+            // What was ordered may still wait, without a window.
+            if self.is_file_dialog_open() {
+                return;
+            }
             self.open_in.question = Some(Question {
                 app,
                 files,
@@ -713,7 +742,9 @@ impl CullerApp {
         self.open_in.flights.retain(|_, flight| flight.counts(now));
         let flights = self.open_in.flights.values();
         let in_place = flights.clone().map(|flight| Arc::clone(&flight.files));
-        self.library.keep_in_place(in_place.collect());
+        let dragged = self.drag.handed_over();
+        self.library
+            .keep_in_place(in_place.chain(dragged).collect());
         let ends = flights.map(|flight| flight.until - now);
         if let Some(next) = ends.chain(next).min() {
             ctx.request_repaint_after(next);

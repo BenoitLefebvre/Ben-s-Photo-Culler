@@ -41,8 +41,13 @@ pub fn subfolders(folder: &Path) -> io::Result<Vec<PathBuf>> {
             found.push(entry.path());
         }
     }
-    found.sort_by_cached_key(|path| (name_key(path), path.clone()));
+    sort_folders(&mut found);
     Ok(found)
+}
+
+/// Puts folders in the order that photos have when sorted by name.
+pub fn sort_folders(folders: &mut [PathBuf]) {
+    folders.sort_by_cached_key(|path| (name_key(path), path.clone()));
 }
 
 /// Chooses the sidecar of `primary` from `siblings`, files of the same folder.

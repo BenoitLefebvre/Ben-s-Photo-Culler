@@ -11,7 +11,7 @@ use super::{BarState, COLUMNS, List, check_box, hover_plate, is_clicked, names::
 use crate::app::CullerApp;
 use crate::theme;
 
-/// The five that are shown at first fit into the smallest window.
+/// Five fit into the smallest window. More scroll there.
 const NARROWEST: f32 = 170.0;
 const WIDEST: f32 = 260.0;
 const PLUS: f32 = 30.0;
@@ -201,6 +201,9 @@ fn column(
         let row = take(SEARCH);
         search_field(ui, section, list, row);
     }
+    if section == Section::Sharpness {
+        rest = above_note(ui, rest);
+    }
     list.area = Some(rest);
     let title = header(ui, title, section, list);
     give_back_keyboard(&title);
@@ -215,6 +218,8 @@ fn header(ui: &Ui, rect: Rect, section: Section, list: &List) -> Response {
     let note = match (list.is_waiting, list.options.unread) {
         (true, _) => Some("more to list".to_owned()),
         (false, 0) => None,
+        // The title is long, and so is the number.
+        (false, left) if section == Section::Sharpness => Some(format!("{} left", count(left))),
         (false, unread) => Some(format!("{} to read", count(unread))),
     };
     let response = ui.interact(rect, ui.scope_id().with(("title", section)), Sense::click());
@@ -249,11 +254,29 @@ fn header(ui: &Ui, rect: Rect, section: Section, list: &List) -> Response {
         (false, 0) => "Move, change or remove this column",
         (false, unread) => {
             let unread = plural(unread, "photo");
-            let tip = format!("{unread} still to be read. Until then they are not counted here.");
+            let work = match section {
+                Section::Sharpness => "measured",
+                _ => "read",
+            };
+            let tip = format!("{unread} still to be {work}. Until then they are not counted here.");
             return response.on_hover_text(tip);
         }
     };
     response.on_hover_text(tip)
+}
+
+/// Draws a note below the three rows, or at the bottom if they need to scroll.
+/// Returns the part above it.
+fn above_note(ui: &mut Ui, area: Rect) -> Rect {
+    const NOTE: &str = "Measured at the focus point. Slight blur can be missed.";
+    let width = area.width() - 2.0 * PADDING;
+    let painter = ui.painter();
+    let text = painter.layout(NOTE.to_owned(), theme::small(), theme::WEAK_TEXT, width);
+    let top = (area.top() + 3.0 * ROW + 5.0).min(area.bottom() - text.size().y - 1.0);
+    let place = Rect::from_min_size(pos2(area.left() + PADDING, top), text.size());
+    let mut child = ui.new_child(UiBuilder::new().max_rect(place.with_max_x(area.right())));
+    child.add(Label::new(text));
+    area.with_max_y(top - 1.0)
 }
 
 /// The check box above the keywords.

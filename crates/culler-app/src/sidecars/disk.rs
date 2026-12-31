@@ -17,7 +17,7 @@ use culler_xmp::{Change, XmpData, XmpError, apply, parse};
 use tempfile::{NamedTempFile, TempPath};
 
 use super::Owner;
-use crate::files::remove;
+use crate::files::{Seen, remove};
 
 /// How often to start again when another app keeps changing the file.
 const ATTEMPTS: u32 = 5;
@@ -107,13 +107,17 @@ impl Problem {
     }
 }
 
+/// The content of a sidecar, and in which state the file has it. `None` if there
+/// is no file, or the drive has no times.
+pub(super) type Content = (XmpData, Option<Seen>);
+
 /// Reads a sidecar for display. Waits a little if another app seems to be
 /// writing it.
 pub(super) fn load(
     path: &Path,
     empty_age: Duration,
     hook: &dyn Fn(Step),
-) -> Result<XmpData, Problem> {
+) -> Result<Content, Problem> {
     for attempt in 0..ATTEMPTS {
         thread::sleep(PAUSE * attempt);
         let result = read(path, empty_age);
@@ -128,18 +132,19 @@ pub(super) fn load(
 /// Reads a sidecar once. A missing one is empty, unless its folder is missing
 /// too: then nothing is known about it. One without a single byte is empty if
 /// it has been so for `empty_age`.
-pub(super) fn read(path: &Path, empty_age: Duration) -> Result<XmpData, Problem> {
+pub(super) fn read(path: &Path, empty_age: Duration) -> Result<Content, Problem> {
     let version = match read_version(path) {
         Err(Problem::Io(error)) if error.kind() == ErrorKind::NotFound => {
             fs::metadata(folder(path))?;
-            return Ok(XmpData::default());
+            return Ok((XmpData::default(), None));
         }
         result => result?,
     };
-    match version.content(empty_age)? {
-        Some(bytes) => Ok(parse(bytes)?),
-        None => Ok(XmpData::default()),
-    }
+    let data = match version.content(empty_age)? {
+        Some(bytes) => parse(bytes)?,
+        None => XmpData::default(),
+    };
+    Ok((data, version.stamp.seen()))
 }
 
 fn read_version(path: &Path) -> Result<Version, Problem> {
@@ -157,15 +162,16 @@ pub(super) fn save(
     change: &Change,
     empty_age: Duration,
     hook: &dyn Fn(Step),
-) -> Result<XmpData, Problem> {
-    let data = try_save(path, owner, change, empty_age, hook).map_err(|problem| match problem {
-        Problem::Io(error) if error.kind() == ErrorKind::NotFound && folder(path).is_dir() => {
-            Problem::TemporaryGone
-        }
-        other => other,
-    })?;
+) -> Result<Content, Problem> {
+    let content =
+        try_save(path, owner, change, empty_age, hook).map_err(|problem| match problem {
+            Problem::Io(error) if error.kind() == ErrorKind::NotFound && folder(path).is_dir() => {
+                Problem::TemporaryGone
+            }
+            other => other,
+        })?;
     remove_leftovers(path);
-    Ok(data)
+    Ok(content)
 }
 
 fn try_save(
@@ -174,7 +180,7 @@ fn try_save(
     change: &Change,
     empty_age: Duration,
     hook: &dyn Fn(Step),
-) -> Result<XmpData, Problem> {
+) -> Result<Content, Problem> {
     let mut problem = Problem::Busy;
     let mut was_gone = false;
     for attempt in 0..ATTEMPTS {
@@ -208,6 +214,8 @@ fn try_save(
         };
         let data = parse(&new)?;
         let temporary = write_temporary(path, &new, existing.as_ref())?;
+        // The name it gets changes neither. Later, the file may be another one.
+        let stamp = Stamp::of(&temporary)?;
         hook(Step::BeforeCommit);
         match check_photo(&owner.photo) {
             // An app that saves the photo in two steps leaves a short gap.
@@ -226,7 +234,7 @@ fn try_save(
             // Makes the new name survive a power cut. The file is complete
             // either way, and some drives do not offer this.
             let _ = File::open(folder(path)).and_then(|folder| folder.sync_all());
-            return Ok(data);
+            return Ok((data, stamp.and_then(|stamp| stamp.seen())));
         }
     }
     Err(problem)
@@ -272,6 +280,11 @@ impl Stamp {
             #[cfg(unix)]
             inode: (metadata.dev(), metadata.ino()),
         }
+    }
+
+    fn seen(&self) -> Option<Seen> {
+        let size = self.size;
+        self.modified.map(|modified| Seen { size, modified })
     }
 
     /// The stamp of the file at `path` itself, not of a link's target.
@@ -538,6 +551,42 @@ mod tests {
             }
         });
         (result, commits.get())
+    }
+
+    // Most tests here are about the content alone.
+    fn read(path: &Path, empty_age: Duration) -> Result<XmpData, Problem> {
+        super::read(path, empty_age).map(|(data, _)| data)
+    }
+
+    fn load(path: &Path, age: Duration, hook: &dyn Fn(Step)) -> Result<XmpData, Problem> {
+        super::load(path, age, hook).map(|(data, _)| data)
+    }
+
+    fn save(
+        path: &Path,
+        owner: &Owner,
+        change: &Change,
+        age: Duration,
+        hook: &dyn Fn(Step),
+    ) -> Result<XmpData, Problem> {
+        super::save(path, owner, change, age, hook).map(|(data, _)| data)
+    }
+
+    #[test]
+    fn a_save_and_a_read_tell_the_same_state_of_the_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = sidecar(folder.path());
+        assert_eq!(super::read(&path, AGE).unwrap().1, None);
+        for _ in 0..2 {
+            let (_, saved) = super::save(&path, &owner(), &FIVE, AGE, &|_| {}).unwrap();
+            let now = fs::metadata(&path).unwrap();
+            let seen = saved.unwrap();
+            assert_eq!(
+                (seen.size, seen.modified),
+                (now.len(), now.modified().unwrap())
+            );
+            assert_eq!(super::load(&path, AGE, &|_| {}).unwrap().1, saved);
+        }
     }
 
     fn set_modified(path: &Path, time: SystemTime) {

@@ -1,10 +1,14 @@
 //! How work on files ended, as the status bar shows it.
 
+use std::path::Path;
+
 use culler_core::files::Work;
 
+use super::new_folder::is_for_folder;
 use super::{CullerApp, Said};
 use crate::command::Command;
-use crate::files::{Outcome, STOPPED};
+use crate::files::{HAS_NO_TRASH, NO_TRASH, Outcome, STOPPED};
+use crate::tree::name;
 use crate::ui::status::{count, plural};
 
 #[derive(Default)]
@@ -18,6 +22,8 @@ pub(crate) struct FileWorkState {
     pub shown_at: Option<f64>,
     /// Of the photos being renamed, how many have been in Lightroom.
     from_lightroom: usize,
+    /// The names of the photos that it has not done.
+    pub not_done: Vec<String>,
     /// The user has asked for a repair and is to be told if it does not help.
     is_repairing: bool,
 }
@@ -46,14 +52,24 @@ impl CullerApp {
                 self.say(Said::Text("It could not be repaired yet.".into()));
             }
         }
-        if self.library.is_working_on_files() {
+        if let Some(progress) = self.library.file_progress() {
             self.file_work.ended = None;
+            // The photos that stayed are still among the errors.
+            if !is_for_folder(progress.work) {
+                self.file_work.not_done.clear();
+            }
         }
         let Some(outcome) = self.library.take_outcome() else {
             return;
         };
+        if is_for_folder(outcome.work) {
+            self.file_work.ended = None;
+            return;
+        }
         let from_lightroom = std::mem::take(&mut self.file_work.from_lightroom);
         self.file_work.ended = ended(&outcome);
+        let failed = outcome.failed.iter();
+        self.file_work.not_done = failed.map(|failed| name(&failed.photo)).collect();
         self.file_work.number = self.library.last_done();
         self.file_work.shown_at = None;
         if self.is_full_screen()
@@ -78,6 +94,15 @@ impl CullerApp {
                 "{number} been in Lightroom. It does not find {find}. Undo repairs that."
             ));
         }
+    }
+
+    /// Shows the photos of the work that was cut off, or else the note about it.
+    pub(crate) fn show_leftover(&mut self) {
+        let mut files = self.library.leftover_photos().to_vec();
+        if files.is_empty() {
+            files.extend(self.library.note_folder().map(Path::to_owned));
+        }
+        self.open_in.show_any(files);
     }
 
     pub(crate) fn repair_files(&mut self) {
@@ -115,6 +140,10 @@ fn ended(outcome: &Outcome) -> Option<String> {
         Work::Trash => "moved to the Trash",
         Work::NewFolder | Work::RemoveFolder => return None,
     };
+    let has_no_trash = outcome.failed.iter().any(|it| it.reason == HAS_NO_TRASH);
+    if outcome.done.is_empty() && has_no_trash {
+        return Some(format!("{NO_TRASH} Nothing was deleted."));
+    }
     let done: usize = outcome.done.iter().map(|done| done.unit.photos.len()).sum();
     let (waiting, failed): (Vec<_>, Vec<_>) =
         (outcome.failed.iter()).partition(|failed| outcome.is_stopped && failed.reason == STOPPED);
@@ -128,12 +157,19 @@ fn ended(outcome: &Outcome) -> Option<String> {
             )
         }
         false if done + failed.len() == 0 => format!("Nothing had to be {verb}"),
-        false => format!("{} {verb}", plural(done, "photo")),
+        false if failed.is_empty() => format!("{} {verb}", plural(done, "photo")),
+        false => {
+            let all = plural(done + failed.len(), "photo");
+            format!("{} of {all} {verb}", count(done))
+        }
     };
-    if !failed.is_empty() {
-        text += &format!(", {} not", count(failed.len()));
+    text += match failed.len() {
+        0 => ".".to_owned(),
+        1 => ". 1 was not.".to_owned(),
+        many => format!(". {} were not.", count(many)),
     }
-    Some(text + ".")
+    .as_str();
+    Some(text)
 }
 
 #[cfg(test)]

@@ -133,6 +133,8 @@ pub struct GridState {
     is_other_list: bool,
     wants_top: bool,
     wants_focus: bool,
+    /// A cell to bring into view as soon as it is there.
+    wanted: Option<Cell>,
 }
 
 impl GridState {
@@ -187,6 +189,11 @@ impl GridState {
         self.wants_focus = true;
     }
 
+    /// Scrolls no further than needed to show `cell`, once it is in the grid.
+    pub fn reveal(&mut self, cell: Cell) {
+        self.wanted = Some(cell);
+    }
+
     /// After a new filter or order: shows the focused cell, or the first ones.
     pub fn start_over(&mut self, has_focus: bool) {
         match has_focus {
@@ -226,9 +233,13 @@ impl GridState {
         if wants_top {
             offset = 0.0;
         }
-        if std::mem::take(&mut self.wants_focus)
-            && let Some(top) = focused.and_then(row_top)
-        {
+        let wants_focus = std::mem::take(&mut self.wants_focus);
+        let focused = focused.filter(|_| wants_focus).and_then(row_top);
+        let wanted = self.wanted.as_ref().and_then(row_top);
+        if wanted.is_some() {
+            self.wanted = None;
+        }
+        if let Some(top) = wanted.or(focused) {
             let lowest = top + layout.row_height() - height;
             offset = offset.max(lowest).min(top - GAP);
         }
@@ -363,7 +374,7 @@ fn show_cell(
     };
     let is_selected = app.selection.contains(id);
     let is_focused = app.selection.focused() == Some(id);
-    let is_hovered = ui.rect_contains_pointer(rect);
+    let is_hovered = ui.rect_contains_pointer(rect) && !app.drag.is_on();
     let is_rejected = photo.xmp.rating == Some(Rating::Rejected);
     let name = crate::tree::name(&photo.primary);
     let stack = app.stacks.about(id);
@@ -431,6 +442,7 @@ fn show_cell(
     } else if response.clicked() {
         *action = Some(Action::Select(id, ui.input(|input| input.modifiers)));
     }
+    app.note_press(&response, id);
     photo_menu::on_right_click(&response, app, |app| app.targets_of_click(id));
 }
 

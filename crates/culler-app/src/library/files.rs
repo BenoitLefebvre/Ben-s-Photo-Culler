@@ -27,14 +27,22 @@ use std::sync::mpsc::Sender;
 
 use culler_core::files::{Done, FilePlan, OnClash, Role, Skipped, Step, Work};
 use culler_core::{Entry, Photo, PhotoId, composed_path};
+use culler_xmp::Rating;
 
-use super::Library;
-use crate::files::{FileEvent, FileWorker, Order, Outcome, Prepared, STOPPED, follow_steps, name};
+use super::{FolderChange, Library};
+use crate::files::{
+    CHANGED_ELSEWHERE, FileEvent, FileWorker, Order, Outcome, Prepared, Rejected, STOPPED,
+    follow_steps, name,
+};
 use crate::moved::{Moved, Mover};
 use crate::numbers::{count as count_of, plural};
 
 /// While work runs, for everything that has to wait for it.
 pub const STILL_MOVING: &str = "Files are still being moved.";
+
+/// Begins what is said when new work has to wait for `leftover`. The rest says
+/// where in the window that is.
+pub const PUT_RIGHT_FIRST: &str = "Earlier file work has to be put right first.";
 
 /// Names in one message, before it only counts.
 const NAMES: usize = 5;
@@ -72,12 +80,17 @@ pub enum UndoHint {
 
 pub(super) struct FileWork {
     /// `None` if the library was made without a journal, and after `shutdown`.
-    worker: Option<FileWorker>,
+    pub(super) worker: Option<FileWorker>,
     /// Who asked for each plan that is still being made, the oldest first.
-    asked: VecDeque<Asked>,
+    pub(super) asked: VecDeque<Asked>,
     /// What the user asked for last.
     photos: Vec<Photo>,
+    /// Those are to go only while they are rejected.
+    is_about_rejects: bool,
     prepared: Option<Prepared>,
+    /// The same for `prepare_folder`.
+    pub(super) prepared_folder: Option<Prepared>,
+    pub(super) folder_changes: Vec<FolderChange>,
     job: Option<Job>,
     outcome: Option<Outcome>,
     /// What undo has to be about to take back the last work of the user. `None`
@@ -92,6 +105,8 @@ pub(super) struct FileWork {
     saving: Option<Saving>,
     /// What could not be repaired yet.
     leftover: Option<Vec<String>>,
+    /// The photos that this is about, before and after.
+    leftover_photos: Vec<PathBuf>,
     /// Trying again can put it right.
     is_repairable: bool,
     /// The user has asked for that, and there is no answer yet.
@@ -103,8 +118,10 @@ pub(super) struct FileWork {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Asked {
+pub(super) enum Asked {
     User,
+    /// For a new folder.
+    Folder,
     /// To undo or redo.
     History,
 }
@@ -126,7 +143,7 @@ enum Purpose {
 }
 
 /// The work going on, from the order until its end.
-struct Job {
+pub(super) struct Job {
     number: u64,
     purpose: Purpose,
     work: Work,
@@ -144,6 +161,9 @@ struct Job {
     planned: HashSet<PhotoId>,
     /// Those that the plan leaves out.
     skipped: Vec<Skipped>,
+    /// If they are to go only while they are rejected: what is known of that,
+    /// from the last time that they were in the list.
+    rejected: Option<HashMap<PhotoId, Rejected>>,
     /// Those that wait to be moved have the number of a mover.
     mover: Option<u64>,
     waiting: Option<Waiting>,
@@ -204,13 +224,17 @@ impl FileWork {
             worker,
             asked: VecDeque::new(),
             photos: Vec::new(),
+            is_about_rejects: false,
             prepared: None,
+            prepared_folder: None,
+            folder_changes: Vec::new(),
             job: None,
             outcome: None,
             last_done: None,
             past: HashMap::new(),
             last_work: 0,
             leftover: None,
+            leftover_photos: Vec::new(),
             is_repairable: false,
             is_repair_asked: false,
             note,
@@ -265,6 +289,7 @@ impl Library {
         let files = &mut self.files;
         files.prepared = None;
         files.photos.clone_from(&photos);
+        files.is_about_rejects = matches!(order, Order::TrashRejects);
         files.asked.push_back(Asked::User);
         if let Some(worker) = &files.worker {
             worker.prepare(photos, order, on_clash);
@@ -273,15 +298,17 @@ impl Library {
     }
 
     /// Fails with a sentence for the user if no file work can start now.
-    fn check_files(&self) -> Result<(), String> {
+    pub(super) fn check_files(&self) -> Result<(), String> {
         if self.files.job.is_some() {
             return Err(STILL_MOVING.to_owned());
         }
         if let Some(lines) = &self.files.leftover {
-            return Err(format!(
-                "Earlier file work has to be put right first. {}",
-                lines.join(" ")
-            ));
+            // They can be longer than the window that shows this.
+            let below = match lines.len() {
+                0 | 1 => "See the message below.".to_owned(),
+                many => format!("See the {} messages below.", count_of(many)),
+            };
+            return Err(format!("{PUT_RIGHT_FIRST} {below}"));
         }
         match &self.files.worker {
             Some(worker) if worker.is_alive() => Ok(()),
@@ -302,7 +329,11 @@ impl Library {
             self.notice = Some(reason);
             return;
         }
-        let photos = std::mem::take(&mut self.files.photos);
+        let photos = match plan.work {
+            // Those may be for an order that is still being decided.
+            Work::NewFolder | Work::RemoveFolder => Vec::new(),
+            _ => std::mem::take(&mut self.files.photos),
+        };
         let photos = photos.into_iter().map(|photo| (photo.id, photo)).collect();
         // Naming a folder that was just made belongs to that, as one step.
         let renamed = self.new_folder_of(&plan);
@@ -312,6 +343,16 @@ impl Library {
         let mut job = Job::new(number, Purpose::Do, plan.work, photos, &label);
         job.start(&plan);
         job.text = label.text(job.progress.1);
+        if plan.work == Work::Trash && self.files.is_about_rejects {
+            job.rejected = Some(self.rejected(&job));
+        }
+        // For renaming, the user has been told which photos cannot.
+        if matches!(
+            plan.work,
+            Work::Move | Work::CopyThenRemove | Work::Copy | Work::Trash
+        ) {
+            job.skipped.clone_from(&plan.skipped);
+        }
         if is_new && !plan.units.is_empty() {
             self.undo.push_files(number);
         }
@@ -409,12 +450,15 @@ impl Library {
         };
         Some(UndoHint::Files {
             text: past.label.text(past.count()),
-            is_elsewhere: !past.folders.iter().any(|folder| self.shows(folder)),
+            // No photo moves for a folder, and only an empty one is removed.
+            is_elsewhere: past.work != Work::NewFolder
+                && past.work != Work::RemoveFolder
+                && !past.folders.iter().any(|folder| self.shows(folder)),
         })
     }
 
     /// Whether photos in this folder are in the list.
-    fn shows(&self, folder: &Path) -> bool {
+    pub(super) fn shows(&self, folder: &Path) -> bool {
         let (folder, root) = (path_key(folder), path_key(&self.root));
         folder == root || self.is_recursive && folder.starts_with(root)
     }
@@ -424,6 +468,12 @@ impl Library {
     /// missing, it is put right as soon as that is back.
     pub fn leftover(&self) -> Option<&[String]> {
         self.files.leftover.as_deref()
+    }
+
+    /// Where the photos of `leftover` can be: each at its place before the work or
+    /// at the one after.
+    pub fn leftover_photos(&self) -> &[PathBuf] {
+        &self.files.leftover_photos
     }
 
     /// Whether `repair_files` can put `leftover` right. If not, there is only
@@ -577,6 +627,8 @@ impl Library {
         match event {
             FileEvent::Prepared(prepared) => match self.files.asked.pop_front() {
                 Some(Asked::History) => self.go_back(prepared),
+                Some(Asked::Folder) if self.files.asked.contains(&Asked::Folder) => return false,
+                Some(Asked::Folder) => self.files.prepared_folder = Some(prepared),
                 // Only the last question counts.
                 _ if self.files.asked.contains(&Asked::User) => return false,
                 _ => self.files.prepared = Some(prepared),
@@ -618,6 +670,7 @@ impl Library {
                 go_on,
             } => {
                 self.files.repair = Repair::In(folders);
+                self.files.leftover_photos.clone_from(&photos);
                 let photos = self.as_listed(photos);
                 let mover = (!photos.is_empty()).then(|| self.freeze(&photos));
                 self.files.saving = Some(Saving {
@@ -658,7 +711,8 @@ impl Library {
         self.settle_files();
     }
 
-    /// Lets the repair go on once nothing is still to be saved beside its photos.
+    /// Lets the repair go on once nothing is still to be saved beside its photos, and
+    /// no other app is getting them.
     /// That does not wait for good: a rating whose sidecar cannot be read is given
     /// up.
     pub(super) fn settle_repair(&mut self) {
@@ -666,8 +720,19 @@ impl Library {
             let track = self.ratings.get(main);
             track.is_some_and(|track| track.is_sent() || track.is_held())
         };
-        let is_quiet = |saving: &mut Saving| !saving.photos.iter().any(is_to_save);
-        if let Some(saving) = self.files.saving.take_if(is_quiet)
+        let is_in_use = |saving: &Saving| {
+            let mover = saving.mover.as_ref();
+            mover.is_some_and(|mover| self.is_in_use(mover))
+        };
+        if self.is_closed && self.files.saving.as_ref().is_some_and(is_in_use) {
+            // Nobody will say any more that they have it. The next start repairs.
+            self.files.saving = None;
+            return;
+        }
+        let is_quiet =
+            |saving: &Saving| !saving.photos.iter().any(is_to_save) && !is_in_use(saving);
+        let is_quiet = self.files.saving.as_ref().is_some_and(is_quiet);
+        if let Some(saving) = self.files.saving.take_if(|_| is_quiet)
             && let Some(mover) = saving.mover
         {
             let _ = saving.go_on.send(mover);
@@ -683,6 +748,7 @@ impl Library {
         if !job.waiting.as_ref().is_some_and(is_settled) {
             return;
         }
+        let rejected = job.rejected.is_some().then(|| self.rejected(job));
         let mut now = Vec::new();
         for main in job.waiting.iter().flat_map(|waiting| &waiting.mains) {
             let listed = self.ids.get(main).and_then(|id| self.index.get(id));
@@ -694,9 +760,13 @@ impl Library {
             }
         }
         let files = &mut self.files;
-        let waiting = files.job.as_mut().and_then(|job| job.waiting.take());
-        if let (Some(waiting), Some(worker)) = (waiting, &files.worker) {
-            worker.settled(now, waiting.mover);
+        let Some(job) = &mut files.job else { return };
+        if let (Some(known), Some(rejected)) = (&mut job.rejected, rejected) {
+            known.extend(rejected);
+        }
+        let known = job.rejected.clone().unwrap_or_default();
+        if let (Some(waiting), Some(worker)) = (job.waiting.take(), &files.worker) {
+            worker.settled_rejects(now, known, waiting.mover);
         }
     }
 
@@ -707,6 +777,23 @@ impl Library {
         };
         let id = job.ids.get(primary).filter(|id| job.planned.contains(id));
         job.work != Work::Copy && id.is_some_and(|id| !job.moved.contains_key(id))
+    }
+
+    /// Of rejects that are about to go, one that the user has given another rating
+    /// stays, though that is saved only after they went.
+    pub(super) fn spare_unrejected(&self, id: PhotoId) {
+        let is_about_rejects = |job: &&Job| job.rejected.is_some();
+        let Some(job) = self.files.job.as_ref().filter(is_about_rejects) else {
+            return;
+        };
+        let Some(&index) = self.index.get(&id) else {
+            return;
+        };
+        let photo = &self.photos[index];
+        let of_job = job.ids.get(&photo.primary);
+        if let (Some(&of_job), Some(worker)) = (of_job, &self.files.worker) {
+            worker.spare(of_job, photo.xmp.rating != Some(Rating::Rejected));
+        }
     }
 
     /// Remembers where the photos of the work going on are now.
@@ -768,12 +855,20 @@ impl Library {
         };
         // What it still holds is released.
         job.waiting = None;
+        for failed in &outcome.failed {
+            // What the app knows of it is not true any more.
+            if failed.reason == CHANGED_ELSEWHERE {
+                self.ratings.reload(&failed.photo);
+            }
+        }
         self.tell_outcome(&job, &outcome);
+        self.note_folders(&outcome);
         let last_done = self.remember(&mut job, &mut outcome);
         if outcome.needs_repair {
             self.repair_files();
         }
         if job.purpose == Purpose::Do {
+            outcome.failed.splice(..0, std::mem::take(&mut job.skipped));
             self.files.last_done = last_done;
             self.files.outcome = Some(outcome);
         }
@@ -846,7 +941,8 @@ impl Library {
         // The user has just said so.
         let is_told = |failed: &&Skipped| !(outcome.is_stopped && failed.reason == STOPPED);
         let failed = outcome.failed.iter().filter(is_told);
-        let verb = job.verb();
+        let is_named = job.purpose == Purpose::Do && self.files.past.contains_key(&job.number);
+        let verb = if is_named { "named" } else { job.verb() };
         let failed: Vec<&Skipped> = job.skipped.iter().chain(failed).collect();
         self.errors.extend(failures(&failed, verb));
         let done: usize = outcome.done.iter().map(count).sum();
@@ -940,6 +1036,11 @@ impl Library {
 }
 
 impl Job {
+    /// The photos by their main files before.
+    pub(super) fn ids(&self) -> impl Iterator<Item = (&PathBuf, PhotoId)> {
+        self.ids.iter().map(|(main, id)| (main, *id))
+    }
+
     fn new(
         number: u64,
         purpose: Purpose,
@@ -964,6 +1065,7 @@ impl Job {
             skipped: Vec::new(),
             mover: None,
             waiting: None,
+            rejected: None,
             progress: (0, 0),
             bytes: (0, 0),
             together: None,

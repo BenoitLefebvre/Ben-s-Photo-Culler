@@ -60,6 +60,7 @@ const LEFT: &[Group] = &[
             (Keys::Arrows(NONE), "Go to another photo"),
             (Keys::Arrows(SHIFT), "Select more photos"),
             (Keys::One(CMD, Key::A), "Select all photos"),
+            (Keys::One(CMD, Key::D), "Unselect all photos"),
             (Keys::One(NONE, Key::N), "Next photo not reviewed"),
             (Keys::One(NONE, Key::G), "Open or close a stack"),
             (
@@ -76,6 +77,10 @@ const LEFT: &[Group] = &[
             (Keys::One(CMD, Key::F), "Find photos by name"),
             (Keys::One(SHIFT_CMD, Key::R), "Rename the selected photos"),
             (Keys::One(SHIFT_CMD, Key::C), "Copy the names"),
+            (
+                Keys::One(CMD, Key::Backspace),
+                "Move the selected photos to the Trash",
+            ),
         ],
     },
 ];
@@ -138,7 +143,7 @@ pub fn show(ui: &Ui, app: &CullerApp) {
                     let size = vec2(COLUMN, 0.0);
                     ui.allocate_ui_with_layout(size, Layout::default(), |ui| {
                         ui.set_width(COLUMN);
-                        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+                        ui.spacing_mut().item_spacing = vec2(4.0, 1.0);
                         groups.iter().for_each(|group| show_group(ui, group));
                     });
                 }

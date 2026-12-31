@@ -7,15 +7,17 @@ use std::ops::Range;
 use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use culler_core::files::{Done, FilePlan, NEEDED, Role, Skipped, Stamp, Step, Unit, Work};
 use culler_core::{Photo, PhotoId};
 
 use super::disk::{self, Copied, Moment, Placed, Problem, folder};
 use super::journal::Journal;
-use super::prepare::{before, has_new_sidecar, is_simple, photos_in};
+use super::prepare::{before, has_new_sidecar, is_simple, photos_in, why_kept};
 use super::{
-    CHANGED, FileEvent, INTERNAL, Lot, Mover, Moves, Outcome, STOPPED, Tools, is_copy, name, repair,
+    CHANGED, FileEvent, HAS_NO_TRASH, INTERNAL, Lot, Mover, Moves, NO_TRASH, NOT_REJECTED, Outcome,
+    Rejected, STOPPED, Tools, is_copy, name, repair,
 };
 
 /// How many photos the journal is flushed for at once. A copy is slow enough to
@@ -40,6 +42,9 @@ pub(super) struct Runner<'a> {
     pub mover: Option<Mover>,
     /// As they were when they were last asked for.
     pub photos: HashMap<PhotoId, Photo>,
+    /// If only photos that are still rejected may go: what is known of that.
+    pub rejected: Option<HashMap<PhotoId, Rejected>>,
+    pub spared: Spared,
     settle: Settle<'a>,
     pub events: &'a dyn Fn(FileEvent),
     pub outcome: Outcome,
@@ -49,8 +54,19 @@ pub(super) struct Runner<'a> {
     end: Option<String>,
 }
 
+/// Rejects that the user has given another rating since they were asked for last.
+/// Locked only to look or to change it, never while a file is worked on.
+pub(super) type Spared = Arc<Mutex<HashSet<PhotoId>>>;
+
 /// Waits until the photos can be moved. `None` if that was stopped.
-pub(super) type Settle<'a> = &'a mut dyn FnMut(Mover) -> Option<(Vec<Photo>, Mover)>;
+pub(super) type Settle<'a> = &'a mut dyn FnMut(Mover) -> Option<Settled>;
+
+/// The answer to `FileEvent::Freeze` and `FileEvent::Settle`.
+pub(super) struct Settled {
+    pub photos: Vec<Photo>,
+    pub rejected: HashMap<PhotoId, Rejected>,
+    pub mover: Mover,
+}
 
 /// Why a unit was not done.
 struct Failure {
@@ -103,6 +119,8 @@ impl<'a> Runner<'a> {
             stop,
             mover: None,
             photos: HashMap::new(),
+            rejected: None,
+            spared: Spared::default(),
             settle,
             events,
             outcome: Outcome::nothing(work),
@@ -159,11 +177,15 @@ impl<'a> Runner<'a> {
 
     fn settle(&mut self) {
         let settled = self.mover.take().and_then(|mover| (self.settle)(mover));
-        let Some((photos, mover)) = settled else {
+        let Some(settled) = settled else {
             return self.stopped();
         };
-        self.photos.extend(photos.into_iter().map(|p| (p.id, p)));
-        self.mover = Some(mover);
+        let photos = settled.photos.into_iter();
+        self.photos.extend(photos.map(|p| (p.id, p)));
+        if let Some(rejected) = &mut self.rejected {
+            rejected.extend(settled.rejected);
+        }
+        self.mover = Some(settled.mover);
     }
 
     fn begin(&self, plan: &FilePlan, path: &Path) -> Result<Journal<'a>, &'static str> {
@@ -322,6 +344,15 @@ impl<'a> Runner<'a> {
                     self.report(index, unit, Err(Failure::new(CHANGED, false)));
                     continue;
                 }
+                let why_kept =
+                    (self.rejected.as_ref()).and_then(|rejected| why_kept(unit, rejected));
+                // Last, since the user can change it at any time.
+                let why_kept = why_kept.or_else(|| self.why_spared(unit));
+                if let Some(reason) = why_kept {
+                    self.pass(journal, index);
+                    self.report(index, unit, Err(Failure::new(reason, false)));
+                    continue;
+                }
                 let mut result = None;
                 let mut kept = Vec::new();
                 self.unit(moved, unit, || {
@@ -338,6 +369,12 @@ impl<'a> Runner<'a> {
         });
         let indices: Vec<usize> = begun.iter().map(|(index, _)| *index).collect();
         self.end_lot(journal, plan, &indices);
+    }
+
+    fn why_spared(&self, unit: &Unit) -> Option<&'static str> {
+        let spared = self.spared.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_spared = unit.photos.iter().any(|id| spared.contains(id));
+        is_spared.then_some(NOT_REJECTED)
     }
 
     fn pass(&mut self, journal: &mut Journal, index: usize) {
@@ -422,6 +459,7 @@ impl<'a> Runner<'a> {
         };
         // It can have gone there all the same.
         match fs::symlink_metadata(&step.from) {
+            Ok(_) if reason == NO_TRASH => Err(Failure::new(HAS_NO_TRASH, true)),
             Ok(_) => Err(Failure::new(reason.trim_end_matches('.'), false)),
             Err(error) => match failed(error) {
                 Problem::Io(error) if error.kind() == ErrorKind::NotFound => Ok(None),

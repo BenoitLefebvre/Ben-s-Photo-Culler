@@ -3,7 +3,7 @@
 
 use culler_core::PhotoId;
 use culler_xmp::{Label, Rating};
-use eframe::egui::{self, MouseWheelSource, Pos2, TouchPhase, Vec2, ViewportCommand};
+use eframe::egui::{self, MouseWheelSource, Pos2, Rect, TouchPhase, Vec2, ViewportCommand};
 
 use super::{CullerApp, Mode};
 use crate::theme;
@@ -30,6 +30,8 @@ pub(crate) struct LoupeState {
     pub zoom: Zoom,
     /// The photo shown, and since when.
     pub photo: Option<PhotoId>,
+    /// The one drawn in this frame. What is drawn after it can move the focus.
+    pub drawn: Option<PhotoId>,
     pub since: f64,
     wheel: Wheel,
     /// How many steps up, or down if negative, it was turned in this frame.
@@ -48,6 +50,8 @@ pub(crate) struct LoupeState {
     /// space below that is taken. See `Message::raised`.
     pub zoomed: Option<f64>,
     pub zoom_raised: f32,
+    /// Where it says which photo of its burst this is.
+    pub count: Option<Rect>,
     /// The large image and the one with every pixel.
     pub large: Tiles,
     pub full: Tiles,
@@ -124,6 +128,7 @@ impl LoupeState {
         self.view = None;
         self.grabbed = None;
         self.zoomed = None;
+        self.count = None;
         self.waiting = None;
         self.large.clear();
         self.full.clear();
@@ -192,12 +197,16 @@ impl CullerApp {
     /// One step back: from full screen or the compare view to where it was opened
     /// from, or from the loupe to the grid.
     pub(super) fn step_back(&mut self) {
+        let was_alone = self.mode == Mode::Loupe;
         self.mode = match self.loupe.full_screen.take() {
             Some(before) => before,
             None if self.mode == Mode::Compare => self.before_compare(),
             None => Mode::Grid,
         };
         if self.mode == Mode::Grid {
+            if was_alone {
+                self.show_best_of_burst();
+            }
             self.grid.reveal_focus();
         }
     }
@@ -274,6 +283,14 @@ impl CullerApp {
     /// not, a click was meant for something else.
     pub(crate) fn is_focus_seen(&self) -> bool {
         self.focused_cell() == self.seen_focus
+    }
+
+    /// Says that something was not used which was meant for the photo now on screen,
+    /// or for the one before.
+    pub(crate) fn say_too_early(&mut self, what: &str, again: &str) {
+        self.say(Said::Text(format!(
+            "{what} came too early for this photo and was not used. {again} again."
+        )));
     }
 
     fn marks_of(&self, id: PhotoId, name: bool) -> Option<Said> {

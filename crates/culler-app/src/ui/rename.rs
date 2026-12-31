@@ -14,7 +14,7 @@ use eframe::egui::{
 use super::status::{count, plural};
 use super::{marks, photo_menu};
 use crate::app::{About, CullerApp, Names, Refusal, RenameWindow, Stage};
-use crate::command::Command;
+use crate::command::{self, Command};
 use crate::theme;
 use crate::tree::name;
 
@@ -47,7 +47,7 @@ enum Decision {
 /// The entry in the menu of a photo.
 pub fn entry(ui: &mut Ui, app: &mut CullerApp, photos: &[PhotoId]) {
     let text = match photos.len() {
-        1 => "Rename…".to_owned(),
+        0 | 1 => "Rename…".to_owned(),
         many => format!("Rename {} photos…", count(many)),
     };
     if ui
@@ -370,6 +370,8 @@ fn counter(ui: &mut Ui, window: &mut RenameWindow) {
         ui.add(DragValue::new(digits).range(1..=8))
             .labelled_by(label);
     });
+    // Before the menu around it goes to another entry.
+    command::leave_arrows_to_text(ui.ctx());
     let format = format!("{start:0digits$}", digits = *digits);
     if ui.button(format!("Use {format}")).clicked() {
         use_format(ui.ctx(), window, Variable::Counter, &format);

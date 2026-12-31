@@ -6,11 +6,14 @@
 
 mod clocks;
 mod compare;
+pub mod drag;
 mod file_work;
+pub(crate) mod files;
 mod filter;
 mod folders;
 mod inspect;
 mod loupe;
+pub(crate) mod new_folder;
 pub mod open_in;
 mod progress;
 mod rename;
@@ -46,11 +49,15 @@ use crate::unsaved::{self, Unsaved};
 pub(crate) use clocks::{AROUND, Cameras, ClockWindow, Draft, Moment};
 use compare::CompareState;
 pub(crate) use compare::Pane;
+use drag::{DragSystem, PhotoDrag};
 use file_work::FileWorkState;
+pub use files::ChooseTarget;
+use files::FileWindow;
 use inspect::Inspection;
 pub(crate) use inspect::why_no_focus;
 use loupe::LoupeState;
 pub(crate) use loupe::{Around, Message, Said};
+use new_folder::NewFolders;
 use open_in::{OpenIn, OtherApps};
 pub(crate) use rename::{About, Names, Refusal, RenameWindow, Stage};
 pub(crate) use search::NameSearch;
@@ -74,7 +81,11 @@ pub struct Config {
     pub volumes: ListVolumes,
     pub icons: IconSource,
     pub choose_folder: ChooseFolder,
+    /// For photos that are moved or copied.
+    pub choose_target: ChooseTarget,
     pub other_apps: OtherApps,
+    /// For photos that are dragged out of the window.
+    pub drag: DragSystem,
     /// What is wrong with the app as installed.
     pub problem: Option<String>,
     pub unsaved: Unsaved,
@@ -122,8 +133,12 @@ impl Config {
                 let message = "Choose the folder that takes the place of this favorite.";
                 platform::choose_folder(&start, message, chosen);
             }),
+            choose_target: Arc::new(|start, message, chosen| {
+                platform::choose_folder(&start, message, chosen);
+            }),
             icons: system(),
             other_apps: open_in::system(),
+            drag: drag::system(),
         }
     }
 }
@@ -189,6 +204,9 @@ pub struct CullerApp {
     pub(crate) rename: Option<RenameWindow>,
     pub(crate) open_in: OpenIn,
     pub(crate) file_work: FileWorkState,
+    pub(crate) files: FileWindow,
+    pub(crate) new_folder: NewFolders,
+    pub(crate) drag: PhotoDrag,
     pub(crate) inspection: Inspection,
     pub(crate) message: Message,
     pub(crate) icons: Icons,
@@ -198,6 +216,9 @@ pub struct CullerApp {
     /// The focused one of them. A folder is never selected: while one has the
     /// focus, no photo is.
     tile: Option<PathBuf>,
+    /// The one that had the focus when that was given up. The arrow keys go on from
+    /// there.
+    last_tile: Option<PathBuf>,
     /// The folder to focus once those in the open one are known.
     arriving: Option<PathBuf>,
     pub(crate) textures: Textures,
@@ -278,6 +299,7 @@ impl CullerApp {
         let exposures = Exposures::new(move || waker.request_repaint());
         let icons = Icons::new(config.icons, wake.clone());
         let open_in = OpenIn::new(config.other_apps, wake.clone());
+        let files = FileWindow::new(config.choose_target, wake.clone());
         config.settings_file.when_it_fails(wake);
         let mut app = Self {
             library,
@@ -300,12 +322,16 @@ impl CullerApp {
             rename: None,
             open_in,
             file_work: FileWorkState::default(),
+            files,
+            new_folder: NewFolders::default(),
+            drag: PhotoDrag::new(config.drag),
             inspection: Inspection::new(exposures),
             message: Message::default(),
             icons,
             choose_folder: config.choose_folder,
             tiles: Arc::default(),
             tile: None,
+            last_tile: None,
             arriving: None,
             textures: Textures::default(),
             tree,
@@ -352,6 +378,7 @@ impl CullerApp {
         self.leave_search(&folder);
         self.library
             .open(folder.clone(), self.settings.include_subfolders);
+        self.repeat_refusal();
         self.tiles = Arc::clone(self.library.folders());
         self.settings.last_folder = Some(folder);
         self.selection = Selection::default();
@@ -364,6 +391,7 @@ impl CullerApp {
         self.stacks = StackState::default();
         self.clocks = ClockWindow::default();
         self.rename = None;
+        self.files.close();
         self.open_in.question = None;
         self.clicked = None;
         self.last_click = None;
@@ -426,10 +454,12 @@ impl CullerApp {
                     self.change_selection(Selection::select_all);
                 }
             }
+            Command::UnselectAll => self.unselect_all(),
             Command::Search => self.open_search(),
             Command::NextUnreviewed => self.go_to_unreviewed(),
             Command::CopyNames => self.copy_names_by_key(),
             Command::Rename => self.open_rename(self.compared_or_targets()),
+            Command::Trash => self.open_trash(self.compared_or_targets()),
             Command::ToggleZoom => self.loupe.toggle = Some(Around::Pointer),
             Command::ToggleLook => {
                 self.look = match self.look {
@@ -489,7 +519,7 @@ impl CullerApp {
             Mode::Grid => self.move_in_grid(dx, dy, extend),
             // Here up and down are the previous and next photo too.
             Mode::Loupe if !self.is_comparing() => {
-                self.change_selection(|selection| selection.move_by(dx + dy, 0, 1, false));
+                self.step_in_loupe(dx + dy);
             }
             Mode::Loupe | Mode::Compare => self.move_in_compare(dx + dy),
         }
@@ -611,6 +641,7 @@ impl CullerApp {
         change(&mut self.selection);
         if self.selection.focused().is_some() {
             self.tile = None;
+            self.last_tile = None;
         }
         self.hold(&self.selection.ids());
         if self.selection.focused() != before {
@@ -756,14 +787,14 @@ impl CullerApp {
         self.library.mark(targets, change);
         self.refresh();
         if let Some(next) = next {
-            self.change_selection(|selection| selection.click(next));
+            self.turn_to(next);
         }
         next.is_some()
     }
 
     /// The next photo on screen that has not been deleted meanwhile.
     fn after(&self, id: PhotoId) -> Option<PhotoId> {
-        let shown = self.selection.visible();
+        let shown = self.lineup();
         let at = shown.iter().position(|&other| other == id)?;
         let mut others = shown[at + 1..].iter().copied();
         others.find(|&id| self.photo(id).is_some())
@@ -847,13 +878,14 @@ impl CullerApp {
         self.take_tree_news();
         self.is_stale |= self.library.poll();
         self.update_file_work();
+        self.update_new_folder(ctx);
         // Its drive may have been away for so short a time that nobody noticed.
         let has_fault = self.library.folder_fault().is_some();
         // And the panel is to say the same as the middle of the window.
         if std::mem::replace(&mut self.had_fault, has_fault) != has_fault {
             self.tree.refresh();
         }
-        if self.has_other_tiles() && !self.is_settling {
+        if self.has_other_tiles() && !self.is_settling && !self.has_waiting_folders() {
             self.update_tiles();
         }
         if !self.is_stale {
@@ -874,11 +906,16 @@ impl CullerApp {
     }
 
     fn update_quit(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            self.take_folder_name(true);
+        }
         let files = self.library.file_progress();
         let left = quit::Left {
             is_moving_files: files.is_some(),
             is_stopping: files.is_some_and(|files| files.is_stopping),
-            pending: self.library.pending_saves() + self.open_in.on_their_way(),
+            pending: self.library.pending_saves()
+                + self.open_in.on_their_way()
+                + usize::from(self.is_naming_folder()),
             errors: self.library.errors().len(),
         };
         let now = Instant::now();
@@ -937,11 +974,21 @@ impl eframe::App for CullerApp {
         self.settings_file.save(&self.settings);
     }
 
+    /// eframe calls it before each frame.
+    fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
+        (self.drag.system.end_input)(raw);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         platform::tag_display_p3(frame);
+        self.note_drag(ui.ctx(), frame);
+        self.follow_drag(ui.ctx(), frame);
         self.drop_keys_before_question(ui.ctx());
+        self.guard_folder_name(ui.ctx());
+        ui::search::keep_tab(ui.ctx());
         self.update_shortcuts(ui.ctx());
         self.notice_click(ui.ctx());
+        self.notice_click_beside_name(ui.ctx());
         self.settle(ui.ctx());
         self.update_stacks();
         // A photo that has just taken the place of a deleted one was not
@@ -951,14 +998,25 @@ impl eframe::App for CullerApp {
             let is_dragging = !self.is_full_screen() && self.panel.takes_escape(ui.ctx());
             // The field opened by a click has the keyboard from this frame on.
             let is_typing = self.was_typing || self.search.wants_keyboard;
+            let typed_from = command::click_into_text(ui.ctx(), self.search.opener);
             let mut is_unseen = false;
-            for command in command::pressed(ui.ctx(), is_typing) {
+            let mut is_too_early = false;
+            for command in command::pressed(ui.ctx(), is_typing, typed_from) {
                 if command == Command::Back && is_dragging {
                     continue;
                 }
                 // Where N leads to has not been seen yet, nor where an arrow does
                 // in a new order.
-                if is_unseen && command.is_mark() {
+                // Neither changes a photo, and what is typed next is for a text field.
+                // Without that, it would be keys for the photos.
+                let opens_field = matches!(command, Command::Search | Command::Rename);
+                // With nothing selected, the keys after it can only do less.
+                let is_always_used = opens_field || command == Command::UnselectAll;
+                let is_for_photo = command.is_mark() || command == Command::Trash;
+                is_too_early |= (is_unseen || is_replaced) && is_for_photo;
+                // Nothing after it is used either: its photo stays on screen, so that
+                // the key can be pressed again.
+                if is_too_early && !is_always_used {
                     continue;
                 }
                 is_unseen |= match command {
@@ -967,9 +1025,7 @@ impl eframe::App for CullerApp {
                     _ => false,
                 };
                 let is_search = command == Command::Search;
-                // The search changes no photo. Without it, the name typed next
-                // would be keys for the photos.
-                if is_replaced && !is_search {
+                if is_replaced && !is_always_used {
                     continue;
                 }
                 let of = |app: &Self| (app.is_comparing(), app.mode, app.selection.focused());
@@ -979,19 +1035,24 @@ impl eframe::App for CullerApp {
                 // Which photos the keys are for changes with the compare view, and
                 // in it with the focus.
                 is_unseen |= before != after && (before.0 || after.0);
+                // Nor is the next photo on screen yet while one is alone there, and
+                // back in the grid a stack may show another one.
+                is_unseen |= before.1 == Mode::Loupe && before.2 != after.2;
                 if is_search {
                     // The keys after it are for the field.
                     break;
                 }
-                if self.rename.is_some() {
+                if self.rename.is_some() || self.files.is_asking() {
                     // From here on, no key is for the photos.
                     break;
                 }
             }
+            if is_too_early && self.selection.focused().is_some() {
+                self.say_too_early("A key", "Press it");
+            }
         }
         self.update_loupe(ui.ctx());
         self.update_compare();
-        self.note_drag(ui.ctx(), frame);
         self.icons.begin_frame(ui.ctx());
         self.textures.begin_frame(self.grid.image_pixels());
         self.show_stacks();
@@ -999,11 +1060,20 @@ impl eframe::App for CullerApp {
         // A window drawn over the photos may still change it for the next frame.
         self.is_reordered = false;
         ui::show(ui, self);
+        self.finish_drag(ui.ctx());
+        self.update_measuring();
         self.inspection.end_frame();
         self.textures.end_frame();
         // One that got the focus meanwhile may not be among the photos drawn.
-        self.seen_focus = self.focused_cell().filter(|_| self.is_focus_compared());
+        let drawn = self.loupe.drawn.take().map(Cell::Photo);
+        let focused = || self.focused_cell().filter(|_| self.is_focus_compared());
+        self.seen_focus = drawn.or_else(focused);
+        if self.seen_focus != self.focused_cell() {
+            ui.ctx().request_repaint();
+        }
+        self.end_folder_name(ui.ctx());
         self.was_typing = ui.ctx().text_edit_focused();
+        command::leave_arrows_to_text(ui.ctx());
         if let Some(text) = self.copied.take() {
             ui.ctx().copy_text(text);
         }
@@ -1104,7 +1174,9 @@ pub(crate) mod tests {
             volumes: Arc::new(Vec::new),
             icons: Arc::new(|_, _| None),
             choose_folder: Arc::new(|_, _| ()),
+            choose_target: Arc::new(|_, _, _| ()),
             other_apps: open_in::system(),
+            drag: drag::system(),
             problem: None,
             unsaved: Unsaved::open(path("unsaved.txt")),
         }

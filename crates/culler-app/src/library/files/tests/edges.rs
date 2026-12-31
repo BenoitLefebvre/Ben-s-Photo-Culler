@@ -998,3 +998,344 @@ fn a_label_that_was_removed_and_is_back_says_so() {
     assert_eq!(desk.library.photos()[0].xmp.label, Some(Label::Red));
     names_all(&error, &["“a.cr3”", "Red", "no label", "“a.xmp”"]);
 }
+
+/// Fails from the step with this number on.
+struct Steps {
+    /// `usize::MAX` for none.
+    failing: AtomicUsize,
+    count: AtomicUsize,
+}
+
+impl Steps {
+    fn new() -> (Arc<Self>, Box<Hook>) {
+        let steps = Arc::new(Self {
+            failing: AtomicUsize::new(usize::MAX),
+            count: AtomicUsize::new(0),
+        });
+        let now = Arc::clone(&steps);
+        let hook = move |moment, _: &Path| {
+            if moment != Moment::Step {
+                return Ok(());
+            }
+            let number = now.count.fetch_add(1, Ordering::SeqCst);
+            match number >= now.failing.load(Ordering::SeqCst) {
+                true => Err(io::Error::other("failed")),
+                false => Ok(()),
+            }
+        };
+        (steps, Box::new(hook))
+    }
+
+    fn fail_from(&self, number: usize) {
+        self.count.store(0, Ordering::SeqCst);
+        self.failing.store(number, Ordering::SeqCst);
+    }
+}
+
+impl Desk {
+    /// Where the 4 stars are is not certain while files are in two places. But then
+    /// they are at a photo in the list, or beside one in the Trash, or told.
+    fn check_four(&mut self, case: &str) {
+        self.quiet();
+        // With files in two places, the sidecar can be the only one that is back.
+        let is_half = self.library.leftover().is_some();
+        let folders = [".Trash", "in"].iter().take(1 + usize::from(is_half));
+        let mut files = folders.flat_map(|folder| {
+            let names = self.names(folder).into_iter();
+            names.map(|name| self.path(folder).join(name))
+        });
+        let is_there = files.any(|file| rating_in(&file) == rate(4).rating);
+        let library = &self.library;
+        let is_unsaved = library.unsaved().iter().any(|lost| lost.change == rate(4));
+        let is_told = library
+            .errors()
+            .iter()
+            .any(|line| self.finds_four_stars(line));
+        assert!(
+            self.has(rate(4).rating) || is_there || is_unsaved || is_told,
+            "{case}: {:?}, {:?}, {:?}, {:?}",
+            self.names("in"),
+            self.names(".Trash"),
+            library.errors(),
+            library.notice()
+        );
+    }
+}
+
+/// The Trash and its undo fail after some of the files, and the repair follows. The
+/// photo is rated before all that, or what is left of it in between.
+fn check_halves(first: First) {
+    let mut halves = 0;
+    for failing in 0..4 {
+        for (is_undo, is_between) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("{first:?}, {failing}, {is_undo}, {is_between}");
+            let (steps, hook) = Steps::new();
+            let mut desk = Desk::with(&["a.cr3", "a.jpg"], hook);
+            if first != First::Nothing {
+                let extension = if first == First::Jpeg { "JPG" } else { "CR3" };
+                fs::write(desk.path("in/a.xmp"), sidecar(1, extension)).unwrap();
+            }
+            desk.library.refocused();
+            desk.listed(1);
+            desk.quiet();
+            let ids = desk.listed(1);
+            if !is_between {
+                desk.library.mark(&ids, rate(4));
+            }
+            if is_undo {
+                desk.run(&ids, Order::Trash);
+                assert_eq!(desk.names("in"), [""; 0], "{case}");
+            }
+            steps.fail_from(failing);
+            if is_undo {
+                desk.undo();
+            } else {
+                desk.run(&ids, Order::Trash);
+            }
+            desk.library.refocused();
+            desk.quiet();
+            let left = desk
+                .names("in")
+                .iter()
+                .filter(|name| !name.ends_with("xmp"))
+                .count();
+            halves += usize::from(left == 1);
+            let photos: Vec<_> = desk.library.photos().iter().map(|photo| photo.id).collect();
+            let is_rated = !is_between || !photos.is_empty();
+            if is_between {
+                desk.library.mark(&photos, rate(4));
+                desk.all_saved();
+            }
+            if is_rated {
+                desk.check_four(&case);
+            }
+            steps.fail_from(usize::MAX);
+            desk.library.refocused();
+            desk.library.repair_files();
+            desk.quiet();
+            if is_rated {
+                desk.check_four(&format!("{case}, repaired"));
+            }
+            if !is_undo && desk.names("in").is_empty() {
+                desk.undo();
+                desk.library.refocused();
+                desk.quiet();
+                desk.listed(1);
+                if is_rated {
+                    desk.check_four(&format!("{case}, undone"));
+                }
+            }
+        }
+    }
+    assert!(halves > 0);
+}
+
+#[test]
+fn a_pair_that_goes_half_to_the_trash_or_half_back_keeps_its_rating() {
+    check_halves(First::Nothing);
+}
+
+#[test]
+fn a_pair_whose_sidecar_names_the_jpeg_keeps_its_rating_in_the_trash() {
+    check_halves(First::Jpeg);
+}
+
+#[test]
+fn a_pair_whose_sidecar_names_the_raw_keeps_its_rating_in_the_trash() {
+    check_halves(First::Raw);
+}
+
+/// The photo is rated while its files are on the way to the Trash and back.
+#[test]
+fn a_rating_given_on_the_way_to_the_trash_or_back_is_kept_or_told() {
+    for is_undo in [false, true] {
+        for is_half in [false, true] {
+            let stop = Stop::default();
+            let is_on = Arc::new(AtomicBool::new(false));
+            let (waits, on) = (stop.clone(), Arc::clone(&is_on));
+            let steps = AtomicUsize::new(0);
+            let hook = move |moment, _: &Path| {
+                if moment == Moment::Step && on.load(Ordering::SeqCst) {
+                    let number = steps.fetch_add(1, Ordering::SeqCst);
+                    if number == 1 {
+                        waits.wait();
+                        if is_half {
+                            return Err(io::Error::other("failed"));
+                        }
+                    }
+                }
+                Ok(())
+            };
+            let mut desk = Desk::with(&["a.cr3", "a.jpg"], Box::new(hook));
+            desk.stops.push(stop.clone());
+            let ids = desk.listed(1);
+            if is_undo {
+                desk.run(&ids, Order::Trash);
+            }
+            is_on.store(true, Ordering::SeqCst);
+            if is_undo {
+                desk.library.undo();
+            } else {
+                desk.start(&ids, Order::Trash, false);
+            }
+            desk.until(|_| stop.is_reached().then_some(()));
+            let listed: Vec<_> = desk.library.photos().iter().map(|photo| photo.id).collect();
+            desk.library.mark(&listed, rate(4));
+            stop.open();
+            desk.idle();
+            desk.library.refocused();
+            if !listed.is_empty() {
+                desk.check_four(&format!("{is_undo}, {is_half}"));
+            }
+        }
+    }
+}
+
+/// An order to move photos comes while the repair waits for a rating or goes on.
+#[test]
+fn a_photo_that_is_dropped_on_a_folder_during_a_repair_keeps_its_rating() {
+    for is_early in [false, true] {
+        let (hook, is_failing, repairing) = fails_from(1);
+        let mut desk = Desk::with(&["a.cr3", "a.jpg", "c.cr3"], hook);
+        desk.stops.push(repairing.clone());
+        let ids = desk.listed(2);
+        desk.start(
+            &ids[..1],
+            Order::Rename([(ids[0], "b".into())].into()),
+            false,
+        );
+        desk.until(|library| library.leftover().map(|_| ()));
+        desk.library.refocused();
+        desk.until(|library| (library.photos().len() == 3).then_some(()));
+        desk.quiet();
+        is_failing.store(false, Ordering::SeqCst);
+        let ids: Vec<_> = desk.library.photos().iter().map(|photo| photo.id).collect();
+        if is_early {
+            desk.library.mark(&ids, rate(4));
+        }
+        desk.library.repair_files();
+        if !is_early {
+            desk.until(|_| repairing.is_reached().then_some(()));
+            desk.library.mark(&ids, rate(4));
+        }
+        let out = desk.to_out(How::Move);
+        let refused = desk.library.prepare_files(&ids, out, OnClash::Skip);
+        assert!(
+            refused
+                .unwrap_err()
+                .starts_with(crate::library::PUT_RIGHT_FIRST)
+        );
+        repairing.open();
+        desk.quiet();
+        let is_solved = desk.library.leftover().is_none();
+        if is_solved {
+            let ids: Vec<_> = desk.library.photos().iter().map(|photo| photo.id).collect();
+            assert_eq!(ids.len(), 2);
+            let outcome = desk.run(&ids, desk.to_out(How::Move));
+            assert_eq!(outcome.failed, []);
+            desk.quiet();
+        }
+        let folder = desk.path(if is_solved { "out" } else { "in" });
+        for photo in culler_core::scan(&folder, false).unwrap() {
+            let rating = rating_after_start(&photo);
+            let is_told = desk
+                .library
+                .unsaved()
+                .iter()
+                .any(|lost| lost.change == rate(4));
+            assert!(
+                rating == rate(4).rating || is_told,
+                "{is_early}, {photo:?}: {:?}",
+                desk.library.errors()
+            );
+        }
+    }
+}
+
+/// The Finder or another app has the files.
+#[test]
+fn a_repair_waits_for_photos_that_are_dragged_out() {
+    let (hook, is_failing, repairing) = fails_from(1);
+    let mut desk = Desk::with(&["a.cr3", "a.jpg"], hook);
+    desk.stops.push(repairing.clone());
+    let ids = desk.listed(1);
+    desk.start(&ids, Order::Rename([(ids[0], "b".into())].into()), false);
+    desk.until(|library| library.leftover().map(|_| ()));
+    desk.library.refocused();
+    desk.listed(2);
+    desk.quiet();
+    is_failing.store(false, Ordering::SeqCst);
+    let file = desk.library.photos()[0].primary.clone();
+    desk.library.keep_in_place(vec![[file].into()]);
+    desk.library.repair_files();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(300) {
+        desk.library.poll();
+        assert!(!repairing.is_reached(), "it did not wait");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    desk.library.keep_in_place(Vec::new());
+    repairing.open();
+    desk.until(|library| library.leftover().is_none().then_some(()));
+    desk.listed(1);
+}
+
+/// A folder that was just made gets its name while a rating of a photo that was put
+/// into it is still to be saved. Then both are undone.
+#[test]
+fn a_rating_in_a_folder_that_gets_its_name_is_kept_or_told() {
+    for step in [
+        None,
+        Some(SaveStep::BeforeCommit),
+        Some(SaveStep::AfterLoad),
+    ] {
+        let mut desk = Desk::new(&[]);
+        let folder = desk.path("in/New folder");
+        let made = Order::NewFolder {
+            parent: desk.path("in"),
+        };
+        desk.library.prepare_folder(made).unwrap();
+        let prepared = desk.until(Library::take_prepared_folder);
+        desk.library.run_files(prepared.plan);
+        desk.until(Library::take_outcome);
+        fs::write(folder.join("a.cr3"), "photo").unwrap();
+        desk.library.open(desk.path("in"), true);
+        let ids = desk.listed(1);
+        desk.quiet();
+        let saving = step.map(|step| desk.stop_store(step));
+        if step == Some(SaveStep::AfterLoad) {
+            let photo = desk.library.photos()[0].primary.clone();
+            desk.library.ratings.reload(&photo);
+            desk.library.ratings.load_more();
+        }
+        desk.library.mark(&ids, rate(4));
+        let named = Order::NameFolder {
+            folder: folder.clone(),
+            name: "Web".into(),
+        };
+        desk.library.prepare_folder(named).unwrap();
+        let prepared = desk.until(Library::take_prepared_folder);
+        desk.library.run_files(prepared.plan);
+        desk.until(Library::take_outcome);
+        for change in desk.library.take_folder_changes() {
+            desk.library.follow_folder(&change);
+        }
+        if let Some(saving) = saving {
+            saving.open();
+        }
+        desk.library.refocused();
+        desk.is_listed(&["in/Web/a.cr3"]);
+        desk.quiet();
+        let is_told = |desk: &Desk| desk.library.unsaved().iter().any(|it| it.change == rate(4));
+        let rating = desk.rating_of("in/Web/a.cr3");
+        println!("{step:?}: {rating:?}, {:?}", desk.library.errors());
+        assert!(rating == rate(4).rating || is_told(&desk), "{step:?}");
+        assert_eq!(desk.library.photos()[0].xmp.rating, rating, "{step:?}");
+        let is_in_folder =
+            |desk: &Desk| desk.path("in/Web/a.cr3").exists() || folder.join("a.cr3").exists();
+        desk.undo();
+        desk.library.refocused();
+        desk.listed(1);
+        assert!(is_in_folder(&desk), "{step:?}");
+    }
+}

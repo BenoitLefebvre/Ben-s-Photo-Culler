@@ -1048,15 +1048,12 @@ fn in_the_loupe_an_open_stack_is_gone_through() {
     let mut window = loaded(&fixture, 7);
     click(&mut window, "b", Modifiers::NONE);
     window.press(Key::Space);
-    window.press(Key::ArrowRight);
-    assert_eq!(focused(&mut window).as_deref(), Some("e"));
-    window.press(Key::ArrowLeft);
     window.press(Key::G);
-    window.until_text("Stack opened: the arrow keys go through its 3 photos");
+    window.until_text("The grid now shows all 3 photos of this stack.");
     window.press(Key::ArrowRight);
     assert_eq!(focused(&mut window).as_deref(), Some("c"));
     window.press(Key::G);
-    window.until_text("Stack closed: only this one of its 3 photos is shown");
+    window.until_text("The grid now shows one of the 3 photos of this stack.");
     assert_eq!(window.app().mode, Mode::Loupe);
     assert_eq!(focused(&mut window).as_deref(), Some("c"));
 }
@@ -1128,7 +1125,7 @@ fn n_leaves_a_stack_closed_that_shows_the_next_photo() {
 }
 
 #[test]
-fn n_in_the_loupe_says_that_it_opened_a_stack() {
+fn n_in_the_loupe_says_that_it_went_on_from_the_start() {
     let fixture = two_bursts();
     for name in ["a", "b", "e", "f", "g"] {
         rated(&fixture, name, 3);
@@ -1139,7 +1136,7 @@ fn n_in_the_loupe_says_that_it_opened_a_stack() {
     window.press(Key::N);
     assert_eq!(window.app().mode, Mode::Loupe);
     assert_eq!(focused(&mut window).as_deref(), Some("c"));
-    window.until_text("That was the last one. Went on from the start. Opened a stack of 3 photos.");
+    window.until_text("That was the last one. Went on from the start.");
     window.press(Key::ArrowRight);
     assert_eq!(focused(&mut window).as_deref(), Some("d"));
 }

@@ -269,6 +269,7 @@ impl Ratings {
         track.exists = false;
         track.is_unreadable = false;
         track.confirmed = None;
+        track.seen = None;
         if self.by_sidecar.get(&old).is_some_and(|p| p == primary) {
             self.by_sidecar.remove(&old);
         }
@@ -474,7 +475,7 @@ impl Ratings {
         let is_newest = change == track.newest;
         let is_moot = change > track.newest;
         match event {
-            SidecarEvent::Loaded { data, .. } => {
+            SidecarEvent::Loaded { data, seen, .. } => {
                 if !owner.owns(&data) {
                     self.use_own_sidecar(&primary);
                     self.note_foreign(&primary, &path, Some(&data));
@@ -486,6 +487,7 @@ impl Ratings {
                 track.problem = None;
                 track.exists |= data != XmpData::default();
                 track.confirmed = Some(data);
+                track.seen = seen;
                 track.update_shown();
                 track.note_replaced(&primary);
                 if is_answer && matches!(track.load, Load::Asked | Load::Failed) {
@@ -527,7 +529,10 @@ impl Ratings {
                 return;
             }
             SidecarEvent::Failed {
-                message, on_disk, ..
+                message,
+                on_disk,
+                seen,
+                ..
             } if !is_answer => {
                 if !is_moot {
                     self.news.errors.push(error_line(&primary, &message));
@@ -549,6 +554,7 @@ impl Ratings {
                         return;
                     }
                     track.confirmed = Some(data);
+                    track.seen = seen;
                 }
                 track.update_shown();
             }

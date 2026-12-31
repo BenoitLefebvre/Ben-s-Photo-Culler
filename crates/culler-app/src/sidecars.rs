@@ -15,7 +15,9 @@ use culler_xmp::{Change, XmpData};
 
 #[cfg(test)]
 pub(crate) use disk::Step as SaveStep;
-use disk::{Problem, Step};
+use disk::{Content, Problem, Step};
+
+use crate::files::Seen;
 
 /// Time limits, shorter or longer in tests.
 #[derive(Clone, Copy)]
@@ -102,6 +104,8 @@ pub enum SidecarEvent {
         /// The content of the sidecar. It is empty if the file is missing, or
         /// has been without a byte for 10 seconds.
         data: XmpData,
+        /// The state of the file with this content, if there is one.
+        seen: Option<Seen>,
     },
     /// Everything asked for is in the file.
     Saved {
@@ -125,6 +129,8 @@ pub enum SidecarEvent {
         /// The content of the sidecar after the failure, or `None` if it
         /// cannot be read.
         on_disk: Option<XmpData>,
+        /// As for `Loaded`.
+        seen: Option<Seen>,
     },
 }
 
@@ -374,7 +380,7 @@ struct Save {
     change: Change,
     failed: Option<Failed>,
     /// The content of the file after the previous save, not yet reported.
-    unreported: Option<XmpData>,
+    unreported: Option<Content>,
 }
 
 /// Earlier changes to the path that could not be saved, not yet reported.
@@ -490,16 +496,17 @@ impl Shared {
         path: &Path,
         id: PhotoId,
         change: u64,
-        on_disk: Option<XmpData>,
-        unreported: Option<XmpData>,
+        on_disk: Option<Content>,
+        unreported: Option<Content>,
         failed: Option<Failed>,
     ) {
         let path = path.to_owned();
-        let loaded = |data| SidecarEvent::Loaded {
+        let loaded = |(data, seen)| SidecarEvent::Loaded {
             path: path.clone(),
             id,
             change,
             data,
+            seen,
         };
         if let Some(Failed { message, .. }) = failed {
             if on_disk.is_none()
@@ -507,12 +514,14 @@ impl Shared {
             {
                 self.send(loaded(data));
             }
+            let (on_disk, seen) = on_disk.unzip();
             self.send(SidecarEvent::Failed {
                 path,
                 id,
                 change,
                 message,
                 on_disk,
+                seen: seen.flatten(),
             });
         } else {
             if let Some(data) = on_disk {
@@ -550,11 +559,12 @@ impl Shared {
             }
             let change = state.settled_change(&path);
             self.send(match result {
-                Ok(data) => SidecarEvent::Loaded {
+                Ok((data, seen)) => SidecarEvent::Loaded {
                     path,
                     id,
                     change,
                     data,
+                    seen,
                 },
                 Err(problem) => SidecarEvent::Failed {
                     message: message("", &path, "could not be read", &problem),
@@ -562,6 +572,7 @@ impl Shared {
                     id,
                     change,
                     on_disk: None,
+                    seen: None,
                 },
             });
         }
@@ -720,6 +731,7 @@ mod tests {
                     id,
                     change,
                     data,
+                    ..
                 } => {
                     assert_eq!((id, change), (expected_id, expected_change));
                     assert_eq!(path.parent(), Some(self.folder.as_path()));
@@ -854,17 +866,17 @@ mod tests {
             one.go_on();
             let data = one.saved(1);
             assert_eq!((data.rating, &data.label), (Some(Rating::Stars(3)), &None));
-            assert_eq!(disk::read(&path, LIMIT).unwrap(), data);
+            assert_eq!(disk::read(&path, LIMIT).unwrap().0, data);
 
             // The second finds the file changed and starts again.
             two.go_on();
             two.await_step();
-            assert_eq!(disk::read(&path, LIMIT).unwrap(), data);
+            assert_eq!(disk::read(&path, LIMIT).unwrap().0, data);
             two.go_on();
             let data = two.saved(1);
             assert_eq!(data.rating, Some(Rating::Stars(3)));
             assert_eq!(data.label, Some(Label::Red));
-            assert_eq!(disk::read(&path, LIMIT).unwrap(), data);
+            assert_eq!(disk::read(&path, LIMIT).unwrap().0, data);
             assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
         }
     }

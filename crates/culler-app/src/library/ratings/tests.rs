@@ -111,6 +111,7 @@ fn an_outdated_failure_still_shows_its_message() {
         change: 1,
         message: "Why.".into(),
         on_disk: None,
+        seen: None,
     });
     assert_eq!(fixture.shown(), Some(Rating::Stars(4)));
     let news = fixture.ratings.take_news();
@@ -290,6 +291,7 @@ fn a_result_for_a_sidecar_no_longer_used_changes_nothing() {
         change: change + 1,
         message: "Why.".into(),
         on_disk: None,
+        seen: None,
     });
     assert_eq!(fixture.shown(), Some(Rating::Stars(2)));
     assert_eq!(fixture.ratings.pending(), 1);

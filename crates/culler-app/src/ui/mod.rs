@@ -1,11 +1,14 @@
 //! What the window shows. Each part draws from [`CullerApp`] and changes it.
 
+mod burst;
 mod clocks;
 mod compare;
 pub mod details;
 mod display;
+mod drag;
 mod facts;
 mod file_work;
+mod files;
 pub mod filter_bar;
 pub mod folders;
 pub mod grid;
@@ -16,6 +19,7 @@ mod loupe_bar;
 mod marks;
 mod message;
 mod name_bar;
+mod new_folder;
 mod open_in;
 mod part;
 mod path_bar;
@@ -46,6 +50,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         loupe::show_full_screen(ui, app);
         open_in::problems_over(ui, app, rect);
         message::show(ui, app, rect);
+        files::show(ui, app);
         photo_menu::question(ui, app);
         shortcuts::show(ui, app);
         open_in::quit_dialog(ui, app);
@@ -79,9 +84,11 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     // Before the clocks, which can be opened from there: Escape is for them.
     rename::show(ui, app);
     clocks::show(ui, app);
+    files::show(ui, app);
     photo_menu::question(ui, app);
     shortcuts::show(ui, app);
     open_in::quit_dialog(ui, app);
+    drag::show(ui, app);
 }
 
 /// The folders and the details, no wider than leaves room for the photos. If
@@ -174,6 +181,7 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
         return message(ui, "No folder is open", text);
     };
     let folder = crate::tree::name(folder);
+    new_folder::on_empty_space(ui, app, ui.max_rect());
     if app.library.photos().is_empty() && app.tiles.is_empty() {
         if let Some(fault) = app.folder_fault() {
             let text = status::with_hint(&fault);
@@ -199,12 +207,16 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
     }
     let has_match = app.library.photos().is_empty() || !app.selection.visible().is_empty();
     let is_not_found = search::finds_nothing(app);
-    let no_match = match app.undecided() {
+    let no_match = match (app.left_to_measure(), app.undecided()) {
         _ if is_not_found => "No photo has this in its name".to_owned(),
-        0 if app.search.is_on() => "The filter hides what was found".to_owned(),
-        0 => "No photos match the filter".to_owned(),
-        left => format!(
+        (0, 0) if app.search.is_on() => "The filter hides what was found".to_owned(),
+        (0, 0) => "No photos match the filter".to_owned(),
+        (0, left) => format!(
             "No matches yet, {} left to read",
+            status::plural(left, "photo")
+        ),
+        (left, _) => format!(
+            "No matches yet, {} left to measure",
             status::plural(left, "photo")
         ),
     };

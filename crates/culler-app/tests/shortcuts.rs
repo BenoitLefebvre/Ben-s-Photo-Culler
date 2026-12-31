@@ -8,7 +8,10 @@ use culler_app::app::Mode;
 use culler_app::quit::Quit;
 use culler_xmp::Label;
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Event, Key, Modifiers, Options, PointerButton, Pos2, Rect, vec2};
+use eframe::egui::{
+    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Options, PointerButton, Pos2, Rect,
+    TouchPhase, vec2,
+};
 use egui_kittest::kittest::Queryable;
 use support::*;
 use window::{CMD, Window};
@@ -420,6 +423,20 @@ fn all_of_it_fits_the_smallest_window() {
         let rect = window.harness.get_by_label(last).rect();
         assert!(inside.contains_rect(rect), "{last} {rect:?}");
     }
+    // Not even a part of a key is out of sight: there is nothing to scroll to.
+    let title = window.harness.get_by_label(TITLE).rect();
+    let middle = Pos2::new(450.0, 300.0);
+    window.harness.event(Event::PointerMoved(middle));
+    window.harness.step();
+    window.harness.event(Event::MouseWheel {
+        unit: MouseWheelUnit::Point,
+        delta: vec2(0.0, -200.0),
+        phase: TouchPhase::Move,
+        source: MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    });
+    window.harness.run_steps(10);
+    assert_eq!(window.harness.get_by_label(TITLE).rect(), title);
 }
 
 #[test]

@@ -5,7 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -17,8 +17,10 @@ use super::prepare::{photos_in, prepare};
 use super::repair::{
     Leftover, contents, forget_leftover, is_away, is_readable, leftover, repair_noting,
 };
-use super::run::{Runner, mains};
-use super::{CHANGED, FileEvent, INTERNAL, Mover, Order, Outcome, Prepared, STOPPED, Tools};
+use super::run::{Runner, Settled, Spared, mains};
+use super::{
+    CHANGED, FileEvent, INTERNAL, Mover, Order, Outcome, Prepared, Rejected, STOPPED, Tools,
+};
 
 /// How often to look whether the drive is back that a repair needs.
 const LOOK: Duration = Duration::from_secs(2);
@@ -39,13 +41,14 @@ pub struct FileWorker {
     commands: Option<Sender<Command>>,
     /// Of the run that was asked for last.
     stop: Mutex<Arc<AtomicBool>>,
+    spared: Spared,
     thread: Option<JoinHandle<()>>,
 }
 
 enum Command {
     Prepare(Vec<Photo>, Order, OnClash),
     Run(FilePlan, Arc<AtomicBool>),
-    Settled(Vec<Photo>, Mover),
+    Settled(Settled),
     Repair,
     Forget,
     /// Only wakes the thread.
@@ -85,14 +88,18 @@ impl FileWorker {
         held: Option<(Mover, HashMap<PhotoId, Photo>)>,
     ) -> Self {
         let (commands, received) = channel();
+        let spared = Spared::default();
+        let same = Arc::clone(&spared);
         let work = move || {
             Thread {
                 journal,
                 events,
                 tools,
+                spared: same,
                 received,
                 waiting: VecDeque::new(),
                 last: None,
+                last_folder: None,
                 is_drive_away: false,
                 held,
             }
@@ -102,6 +109,7 @@ impl FileWorker {
         Self {
             commands: Some(commands),
             stop: Mutex::default(),
+            spared,
             // Without a thread, each command says so by a missing answer.
             thread: thread.ok(),
         }
@@ -113,6 +121,7 @@ impl FileWorker {
         Self {
             commands: Some(channel().0),
             stop: Mutex::default(),
+            spared: Spared::default(),
             thread: None,
         }
     }
@@ -126,6 +135,7 @@ impl FileWorker {
     /// Carries out the plan of the last `Prepared`. If it is about photos, that
     /// begins only after `settled`, since saving a rating can make a new sidecar.
     pub fn run(&self, plan: FilePlan) {
+        self.spared().clear();
         let stop = Arc::<AtomicBool>::default();
         *self.stop.lock().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&stop);
         self.send(Command::Run(plan, stop));
@@ -135,7 +145,36 @@ impl FileWorker {
     /// they are now, with their sidecars, and what freezing them returned. Those
     /// that are not listed any more can be left out.
     pub fn settled(&self, photos: Vec<Photo>, mover: Mover) {
-        self.send(Command::Settled(photos, mover));
+        self.settled_rejects(photos, HashMap::new(), mover);
+    }
+
+    /// The same for `Order::TrashRejects`, with what is known now of each of the
+    /// photos. One about which nothing was ever told here stays.
+    pub fn settled_rejects(
+        &self,
+        photos: Vec<Photo>,
+        rejected: HashMap<PhotoId, Rejected>,
+        mover: Mover,
+    ) {
+        self.send(Command::Settled(Settled {
+            photos,
+            rejected,
+            mover,
+        }));
+    }
+
+    /// Whether this photo of a run of `Order::TrashRejects` is to stay after all.
+    /// Unlike `settled_rejects`, this counts at once, for all that is not on its
+    /// way yet.
+    pub fn spare(&self, id: PhotoId, is_spared: bool) {
+        match is_spared {
+            true => self.spared().insert(id),
+            false => self.spared().remove(&id),
+        };
+    }
+
+    fn spared(&self) -> MutexGuard<'_, HashSet<PhotoId>> {
+        self.spared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Ends the last run after the photo that it is at. A photo that is only
@@ -198,11 +237,14 @@ struct Thread {
     journal: PathBuf,
     events: Box<dyn Fn(FileEvent) + Send>,
     tools: Tools,
+    spared: Spared,
     received: Receiver<Command>,
     /// What came while a run waited for its photos.
     waiting: VecDeque<Command>,
     /// What was prepared last.
     last: Option<Last>,
+    /// The same for a new folder or its name, which can be asked for in between.
+    last_folder: Option<Last>,
     /// A repair waits for it.
     is_drive_away: bool,
     /// Holds the ratings of photos whose files are in two places. With all photos
@@ -223,7 +265,11 @@ impl Thread {
             match command {
                 Command::Prepare(photos, order, on_clash) => {
                     let prepared = plan(&photos, &order, on_clash);
-                    self.last = Some(Last {
+                    let last = match order {
+                        Order::NewFolder { .. } | Order::NameFolder { .. } => &mut self.last_folder,
+                        _ => &mut self.last,
+                    };
+                    *last = Some(Last {
                         photos,
                         order,
                         on_clash,
@@ -372,7 +418,9 @@ impl Thread {
             events(ask);
             wait(received, waiting, stop)
         };
-        let last = self.last.take().filter(|last| last.plan == *plan);
+        let is_it = |last: &mut Last| last.plan == *plan;
+        let last = self.last_folder.take_if(is_it);
+        let last = last.or_else(|| self.last.take().filter(|last| last.plan == *plan));
         let is_about_folders = matches!(plan.work, Work::NewFolder | Work::RemoveFolder);
         let is_about_photos = !is_about_folders && !plan.units.is_empty();
         let mut photos = HashMap::new();
@@ -393,17 +441,22 @@ impl Thread {
         };
         let mut now = plan.clone();
         if is_about_photos {
-            let Some((fresh, mover)) = settled else {
+            let Some(settled) = settled else {
                 runner.photos = photos;
                 runner.stopped();
                 runner.fail_rest(plan, STOPPED);
                 return runner.outcome;
             };
             // The folder may not be open any more. Then the photos are as they were.
-            photos.extend(fresh.into_iter().map(|photo| (photo.id, photo)));
+            let fresh = settled.photos.into_iter();
+            photos.extend(fresh.map(|photo| (photo.id, photo)));
             let again = again(plan, &photos, &last.order, last.on_clash);
             runner.photos = photos;
-            runner.mover = Some(mover);
+            runner.mover = Some(settled.mover);
+            if let Order::TrashRejects = last.order {
+                runner.rejected = Some(settled.rejected);
+                runner.spared = Arc::clone(&self.spared);
+            }
             match again {
                 Ok((plan, lost)) => {
                     now = plan;
@@ -496,10 +549,10 @@ fn wait(
     received: &Receiver<Command>,
     waiting: &mut VecDeque<Command>,
     stop: &AtomicBool,
-) -> Option<(Vec<Photo>, Mover)> {
+) -> Option<Settled> {
     while !stop.load(Ordering::Relaxed) {
         match received.recv() {
-            Ok(Command::Settled(photos, mover)) => return Some((photos, mover)),
+            Ok(Command::Settled(settled)) => return Some(settled),
             Ok(Command::Stop) => {}
             Ok(command) => waiting.push_back(command),
             Err(_) => return None,

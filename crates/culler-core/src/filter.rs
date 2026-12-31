@@ -28,6 +28,7 @@ pub enum Section {
     Ratings,
     FileType,
     Edits,
+    Sharpness,
     ColorMode,
     Keywords,
     Copyright,
@@ -44,11 +45,12 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Labels,
         Self::Ratings,
         Self::FileType,
         Self::Edits,
+        Self::Sharpness,
         Self::ColorMode,
         Self::Keywords,
         Self::Copyright,
@@ -71,6 +73,7 @@ impl Section {
             Self::Ratings => "Ratings",
             Self::FileType => "File type",
             Self::Edits => "Edits",
+            Self::Sharpness => "Sharpness",
             Self::ColorMode => "Color mode",
             Self::Keywords => "Keywords",
             Self::Copyright => "Copyright",
@@ -100,6 +103,7 @@ pub enum Value {
     Type(String),
     Edited,
     NotEdited,
+    Sharpness(Sharpness),
     /// Days since the start of 1970.
     Day(i64),
     Landscape,
@@ -134,6 +138,16 @@ pub enum ColorMode {
     Lab,
     Indexed,
     Other,
+}
+
+/// How sharp a photo is where the camera focused. In the order in which they are
+/// listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Sharpness {
+    Sharp,
+    Blurred,
+    /// In between, or the photo does not tell.
+    NotSure,
 }
 
 /// The name of a camera or lens, a keyword or a copyright notice. Case does not
@@ -203,6 +217,8 @@ impl Eq for Name {}
 pub struct Facts<'a> {
     /// `None` until the photo has been read.
     pub read: Option<ReadFacts<'a>>,
+    /// `None` until it has been measured.
+    pub sharpness: Option<Sharpness>,
 }
 
 /// What a photo says about itself. All of it can be missing.
@@ -379,6 +395,14 @@ impl<'a> Tally<'a> {
             let mut count = Count::default();
             let checked = filter.checked(section);
             count.needed = (!checked.is_empty()).then(|| filter.needed(section));
+            if section == Section::Sharpness {
+                // The same three everywhere, so that they can be checked before
+                // the first photo is measured.
+                let all = [Sharpness::Sharp, Sharpness::Blurred, Sharpness::NotSure];
+                count.values = all
+                    .map(|it| (Value::Sharpness(it), Known::default()))
+                    .into();
+            }
             for value in checked {
                 let known = match value {
                     Value::Name(name) => {
@@ -486,6 +510,10 @@ fn each_value<'a>(
             types.into_iter().map(Value::Type).map(Some).for_each(one);
         }
         Section::DateModified => one(Some(Value::Day(photo.modified_day))),
+        Section::Sharpness => match facts.sharpness {
+            Some(sharpness) => one(Some(Value::Sharpness(sharpness))),
+            None => return false,
+        },
         Section::Edits
         | Section::ColorMode
         | Section::Keywords
@@ -670,6 +698,7 @@ mod tests {
     fn matching(photos: &[Photo], filter: &Filter) -> Vec<u32> {
         let read = Facts {
             read: Some(ReadFacts::default()),
+            sharpness: None,
         };
         let matches = photos.iter().filter(|photo| passes(filter, photo, &read));
         matches.map(|photo| photo.id.0).collect()
@@ -690,7 +719,10 @@ mod tests {
 
     fn read(facts: Vec<ReadFacts>) -> Vec<(Photo, Facts)> {
         let photos = (0..).zip(facts).map(|(id, facts)| {
-            let facts = Facts { read: Some(facts) };
+            let facts = Facts {
+                read: Some(facts),
+                sharpness: Some(Sharpness::NotSure),
+            };
             (photo(id, &format!("{id}.jpg")), facts)
         });
         photos.collect()
@@ -731,6 +763,48 @@ mod tests {
         ];
         assert_eq!(listed.values, expected);
         assert_eq!(listed.unread, 0);
+    }
+
+    #[test]
+    fn photos_wait_for_checks_of_their_sharpness_until_it_is_measured() {
+        const SHARP: Value = Value::Sharpness(Sharpness::Sharp);
+        const BLURRED: Value = Value::Sharpness(Sharpness::Blurred);
+        const NOT_SURE: Value = Value::Sharpness(Sharpness::NotSure);
+        let measured = [
+            Some(Sharpness::Blurred),
+            None,
+            Some(Sharpness::NotSure),
+            Some(Sharpness::Sharp),
+            Some(Sharpness::Sharp),
+        ];
+        let photos: Vec<_> = rated(&[None; 5])
+            .into_iter()
+            .zip(measured)
+            .map(|(photo, sharpness)| {
+                let facts = Facts {
+                    sharpness,
+                    ..Facts::default()
+                };
+                (photo, facts)
+            })
+            .collect();
+        let shown = |values: &[Value]| -> Vec<u32> {
+            let checks = values.iter().map(|v| (Section::Sharpness, v.clone()));
+            let filter = filter(&checks.collect::<Vec<_>>());
+            let shown = photos
+                .iter()
+                .filter(|(photo, facts)| passes(&filter, photo, facts));
+            shown.map(|(photo, _)| photo.id.0).collect()
+        };
+        assert_eq!(shown(&[]), [0, 1, 2, 3, 4]);
+        assert_eq!(shown(&[BLURRED]), [0]);
+        assert_eq!(shown(&[SHARP, NOT_SURE]), [2, 3, 4]);
+        let listed = options(&photos, &Filter::default(), Section::Sharpness);
+        assert_eq!(listed.values, [(SHARP, 2), (BLURRED, 1), (NOT_SURE, 1)]);
+        assert_eq!(listed.unread, 1);
+        // All answers can be checked before there is any.
+        let listed = options(&photos[1..2], &Filter::default(), Section::Sharpness);
+        assert_eq!(listed.values, [(SHARP, 0), (BLURRED, 0), (NOT_SURE, 0)]);
     }
 
     #[test]
@@ -1226,6 +1300,7 @@ mod tests {
         let photos = unread(rated(&[Some(Rating::Stars(3)), None]));
         let needs_reading = [
             Section::Edits,
+            Section::Sharpness,
             Section::ColorMode,
             Section::Keywords,
             Section::Copyright,
@@ -1243,7 +1318,8 @@ mod tests {
             let options = options(&photos, &Filter::default(), section);
             let is_needed = needs_reading.contains(&section);
             assert_eq!(options.unread, if is_needed { 2 } else { 0 }, "{section:?}");
-            assert_eq!(options.values.is_empty(), is_needed, "{section:?}");
+            let is_uncounted = options.values.iter().all(|(_, photos)| *photos == 0);
+            assert_eq!(is_uncounted, is_needed, "{section:?}");
             if is_needed {
                 let filter = filter(&[(section, Value::Missing)]);
                 assert!(!passes(&filter, &photos[0].0, &photos[0].1));

@@ -385,6 +385,7 @@ fn a_photo_or_sidecar_with_the_same_base_name_takes_the_name() {
                 "a photo or sidecar named A is already there"
             )]
         );
+        assert!(plan.skipped[0].is_clash());
     }
     for free in ["t/._A.CR3", "t/A.txt", "t/AB.CR3", "t/A"] {
         assert_eq!(

@@ -1,7 +1,7 @@
 //! What the values of the filter are called.
 
 use chrono::DateTime;
-use culler_core::{ColorMode, Filter, Section, Value};
+use culler_core::{ColorMode, Filter, Section, Sharpness, Value};
 
 use crate::theme;
 
@@ -16,6 +16,11 @@ pub fn name(section: Section, value: &Value) -> String {
         Value::Type(kind) => kind,
         Value::Edited => "Edited",
         Value::NotEdited => "Not edited",
+        Value::Sharpness(sharpness) => match sharpness {
+            Sharpness::Sharp => "Sharp",
+            Sharpness::Blurred => "Blurred",
+            Sharpness::NotSure => "Not sure",
+        },
         Value::Day(day) => return date(*day),
         Value::Landscape => "Landscape",
         Value::Portrait => "Portrait",
@@ -76,6 +81,7 @@ pub fn summary(filter: &Filter) -> String {
             Section::Keywords | Section::Copyright => !(has_missing && checked.len() == 1),
             Section::Iso | Section::DateCreated | Section::DateModified => true,
             Section::Labels | Section::Ratings => false,
+            Section::Sharpness => checked.contains(&&Value::Sharpness(Sharpness::NotSure)),
             _ => has_missing || has_other,
         };
         let title = match section == Section::Keywords && filter.all_keywords && checked.len() > 1 {
@@ -238,10 +244,13 @@ mod tests {
         filter.toggle(Section::Copyright, Value::Missing);
         filter.toggle(Section::ColorMode, Value::Color(ColorMode::Rgb));
         assert_eq!(summary(&filter), "RGB  ·  Keywords: cake  ·  No copyright");
+        for sharpness in [Sharpness::Sharp, Sharpness::NotSure] {
+            filter.toggle(Section::Sharpness, Value::Sharpness(sharpness));
+        }
         filter.toggle(Section::Keywords, keyword("Dance"));
         filter.toggle(Section::Copyright, keyword("(c) 2026\nSomeone"));
         filter.toggle(Section::ColorMode, Value::Color(ColorMode::Other));
-        let expected = "Color mode: RGB, Other  ·  All keywords: cake, Dance  ·  \
+        let expected = "Sharpness: Sharp, Not sure  ·  Color mode: RGB, Other  ·  All keywords: cake, Dance  ·  \
                         Copyright: (c) 2026 Someone, No copyright";
         assert_eq!(summary(&filter), expected);
     }

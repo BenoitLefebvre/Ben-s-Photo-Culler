@@ -131,6 +131,10 @@ impl CullerApp {
     }
 
     pub(crate) fn open_clocks(&mut self) {
+        // One that was ordered may still wait, without a window.
+        if self.is_file_dialog_open() {
+            return;
+        }
         self.clocks = ClockWindow::Cameras(self.list_cameras(HashMap::new()));
     }
 
@@ -183,6 +187,10 @@ impl CullerApp {
     /// Asks which of two photos of the same moment has the right time. If that
     /// cannot tell anything, says why.
     pub(crate) fn ask_same_moment(&mut self, photos: &[PhotoId]) {
+        // As for `open_clocks`.
+        if self.is_file_dialog_open() {
+            return;
+        }
         let refusal = match *photos {
             [a, b] => match self.compare(a, b) {
                 Ok(_) => {

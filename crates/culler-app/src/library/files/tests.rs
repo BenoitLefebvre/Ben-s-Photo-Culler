@@ -3,8 +3,8 @@
 
 use std::fs;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use culler_core::files::OnClash;
@@ -137,6 +137,17 @@ impl Desk {
             let is_answered = library.states.values().all(|state| state.is_answered);
             (photos.len() == count && is_answered)
                 .then(|| photos.iter().map(|photo| photo.id).collect())
+        })
+    }
+
+    /// Until all are known to be rejected.
+    #[track_caller]
+    fn rejected(&mut self, count: usize) -> Vec<PhotoId> {
+        self.until(|library| {
+            let photos = library.photos().iter();
+            let rejected = photos.filter(|photo| photo.xmp.rating == Some(Rating::Rejected));
+            let ids: Vec<PhotoId> = rejected.map(|photo| photo.id).collect();
+            (ids.len() == count).then_some(ids)
         })
     }
 
@@ -1141,4 +1152,228 @@ fn the_steps_alone_say_where_all_files_of_a_photo_are() {
 fn large_numbers_are_written_as_everywhere() {
     assert_eq!(photos(1_500), "1,500 photos");
     assert_eq!(photos(1), "1 photo");
+}
+
+#[test]
+fn a_folder_and_photos_can_be_asked_about_at_once() {
+    let mut desk = Desk::new(&["a.nef"]);
+    let ids = desk.listed(1);
+    let rename = Order::Rename(vec![(ids[0], "b".into())]);
+    let new = Order::NewFolder {
+        parent: desk.path("in"),
+    };
+    desk.library
+        .prepare_files(&ids, rename, OnClash::Skip)
+        .unwrap();
+    desk.library.prepare_folder(new).unwrap();
+    let folder = desk.until(Library::take_prepared_folder);
+    let photos = desk.until(Library::take_prepared);
+    desk.library.run_files(folder.plan);
+    desk.until(|library| library.take_outcome());
+    let made = desk.path("in/New folder");
+    let changes = desk.library.take_folder_changes();
+    assert_eq!(changes, [FolderChange::Made(made.clone())]);
+    // The photos asked about are still known.
+    desk.library.run_files(photos.plan);
+    let outcome = desk.until(|library| library.take_outcome());
+    assert_eq!(outcome.done.len(), 1, "{:?}", outcome.failed);
+    assert!(desk.path("in/b.nef").exists() && made.is_dir());
+    assert_eq!(desk.library.photos()[0].id, ids[0]);
+}
+
+#[test]
+fn a_name_that_was_taken_meanwhile_leaves_the_folder_as_it_is() {
+    let hook = |moment, to: &Path| match moment {
+        Moment::BeforeName => fs::create_dir(to),
+        _ => Ok(()),
+    };
+    let mut desk = Desk::with(&[], Box::new(hook));
+    let folder = desk.path("in/New folder");
+    let new = Order::NewFolder {
+        parent: desk.path("in"),
+    };
+    let named = Order::NameFolder {
+        folder: folder.clone(),
+        name: "Web".into(),
+    };
+    for order in [new, named] {
+        desk.library.prepare_folder(order).unwrap();
+        let prepared = desk.until(Library::take_prepared_folder);
+        desk.library.run_files(prepared.plan);
+        desk.until(|library| library.take_outcome());
+    }
+    let line = "“New folder” was not named: the name is taken.";
+    assert_eq!(desk.library.errors(), [line]);
+    let changes = desk.library.take_folder_changes();
+    assert_eq!(changes, [FolderChange::Made(folder.clone())]);
+    // It can still be taken back.
+    desk.library.undo();
+    desk.until(|library| (!library.is_working_on_files()).then_some(()));
+    assert!(!folder.exists() && desk.path("in/Web").is_dir());
+    let changes = desk.library.take_folder_changes();
+    assert_eq!(changes, [FolderChange::Removed(folder)]);
+}
+
+/// The app cannot know of a change by another app at once. As soon as it does,
+/// none of these is needed.
+#[test]
+fn a_reject_that_another_app_has_just_changed_stays() {
+    for (is_after, name) in [(false, "b"), (true, "b"), (false, "a"), (true, "a")] {
+        let changed = Arc::<Mutex<Option<PathBuf>>>::default();
+        let now = Arc::clone(&changed);
+        let hook = move |moment, path: &Path| {
+            if moment == Moment::Step
+                && path.ends_with("0.cr3")
+                && let Some(sidecar) = now.lock().unwrap().take()
+            {
+                unreject(&sidecar);
+            }
+            Ok(())
+        };
+        let mut desk = Desk::with(&["0.cr3", "a.cr3", "a.jpg", "b.cr3"], Box::new(hook));
+        for name in ["0", "a", "b"] {
+            fs::write(desk.path(&format!("in/{name}.xmp")), REJECTED).unwrap();
+        }
+        let ids = desk.rejected(3);
+        let sidecar = desk.path(&format!("in/{name}.xmp"));
+        desk.library
+            .prepare_files(&ids, Order::TrashRejects, OnClash::Skip)
+            .unwrap();
+        let prepared = desk.until(Library::take_prepared);
+        match is_after {
+            true => *changed.lock().unwrap() = Some(sidecar.clone()),
+            false => unreject(&sidecar),
+        }
+        desk.library.run_files(prepared.plan);
+        let outcome = desk.until(Library::take_outcome);
+        assert_eq!(outcome.done.len(), 2, "{:?}", outcome.failed);
+        let main = desk.path(&format!("in/{name}.cr3"));
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].photo, main);
+        assert!(main.exists() && sidecar.exists());
+        assert_eq!(desk.path("in/a.jpg").exists(), name == "a");
+        let line =
+            format!("“{name}.cr3” was not moved to the Trash: it was changed by another app.");
+        assert_eq!(desk.library.errors(), [line]);
+        // The app looks at it again without being told.
+        desk.until(|library| {
+            let photo = &library.photos().first()?;
+            (photo.xmp.rating == Some(Rating::Stars(3))).then_some(())
+        });
+    }
+}
+
+#[test]
+fn rejects_that_the_app_has_saved_or_moved_itself_go() {
+    let mut desk = Desk::new(&["a.cr3", "b.cr3"]);
+    let ids = desk.listed(2);
+    let reject = Change {
+        rating: Some(Rating::Rejected),
+        label: None,
+    };
+    desk.library.mark(&ids, reject.clone());
+    desk.until(|library| (library.pending_saves() == 0).then_some(()));
+    let names = vec![(ids[0], "c".to_owned())];
+    assert_eq!(desk.run(&ids, Order::Rename(names)).failed, []);
+    assert_eq!(desk.run(&ids, Order::TrashRejects).failed, []);
+    assert_eq!(desk.names("in"), [""; 0]);
+    // And again after they came back.
+    desk.undo();
+    let ids = desk.rejected(2);
+    assert_eq!(desk.run(&ids, Order::TrashRejects).failed, []);
+}
+
+#[test]
+fn a_reject_that_is_rated_after_the_order_stays() {
+    let mut desk = Desk::new(&["a.cr3", "b.cr3"]);
+    for name in ["a", "b"] {
+        fs::write(desk.path(&format!("in/{name}.xmp")), REJECTED).unwrap();
+    }
+    let ids = desk.rejected(2);
+    desk.library
+        .prepare_files(&ids, Order::TrashRejects, OnClash::Skip)
+        .unwrap();
+    let plan = desk.until(Library::take_prepared).plan;
+    desk.library.run_files(plan);
+    let main = desk.library.photos()[0].primary.clone();
+    desk.library.mark(&ids[..1], rate(4));
+    let outcome = desk.until(Library::take_outcome);
+    assert_eq!((outcome.done.len(), outcome.failed.len()), (1, 1));
+    assert_eq!(outcome.failed[0].photo, main);
+    assert!(main.exists());
+}
+
+/// All of them are in the lot that is being moved, and the ratings are not saved
+/// before that ends.
+#[test]
+fn a_reject_that_is_rated_while_others_go_stays_until_its_turn() {
+    let stop = Stop::default();
+    let wait = stop.clone();
+    let hook = move |moment, path: &Path| {
+        if moment == Moment::Step && path.ends_with("0.cr3") {
+            wait.wait();
+        }
+        Ok(())
+    };
+    let names = ["0.cr3", "a.cr3", "b.cr3", "c.cr3", "d.cr3"];
+    let mut desk = Desk::with(&names, Box::new(hook));
+    desk.stops.push(stop.clone());
+    for name in ["0", "a", "b", "c", "d"] {
+        fs::write(desk.path(&format!("in/{name}.xmp")), REJECTED).unwrap();
+    }
+    let ids = desk.rejected(5);
+    desk.library
+        .prepare_files(&ids, Order::TrashRejects, OnClash::Skip)
+        .unwrap();
+    let plan = desk.until(Library::take_prepared).plan;
+    desk.library.run_files(plan);
+    desk.until(|_| stop.is_reached().then_some(()));
+    let reject = Change {
+        rating: Some(Rating::Rejected),
+        label: None,
+    };
+    let label = Change {
+        rating: None,
+        label: Some(Some(culler_xmp::Label::Red)),
+    };
+    // The first one has begun to go.
+    desk.library.mark(&[ids[0], ids[1], ids[2]], rate(4));
+    desk.library.mark(&[ids[2]], reject);
+    desk.library.mark(&[ids[3]], label);
+    stop.open();
+    let outcome = desk.until(Library::take_outcome);
+    assert_eq!(outcome.done.len(), 4, "{:?}", outcome.failed);
+    assert_eq!(outcome.failed.len(), 1);
+    assert_eq!(outcome.failed[0].photo, desk.path("in/a.cr3"));
+    assert_eq!(outcome.failed[0].reason, "it is not rejected any more");
+    desk.until(|library| (library.pending_saves() == 0).then_some(()));
+    assert_eq!(desk.names("in"), ["a.cr3", "a.xmp"]);
+    let saved = fs::read_to_string(desk.path("in/a.xmp")).unwrap();
+    assert!(saved.contains("Rating=\"4\""), "{saved}");
+}
+
+/// Who goes on to another folder has still said yes to these.
+#[test]
+fn rejects_go_when_their_folder_was_closed() {
+    let mut desk = Desk::new(&["a.cr3"]);
+    fs::write(desk.path("in/a.xmp"), REJECTED).unwrap();
+    let ids = desk.rejected(1);
+    desk.library
+        .prepare_files(&ids, Order::TrashRejects, OnClash::Skip)
+        .unwrap();
+    let plan = desk.until(Library::take_prepared).plan;
+    desk.library.run_files(plan);
+    desk.library.open(desk.path("out"), false);
+    let outcome = desk.until(Library::take_outcome);
+    assert_eq!(outcome.failed, []);
+    assert_eq!(desk.names("in"), [""; 0]);
+}
+
+const REJECTED: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="-1"/></rdf:RDF></x:xmpmeta>"#;
+
+/// In place, and with the same size.
+fn unreject(sidecar: &Path) {
+    let after = REJECTED.replace("\"-1\"", "\" 3\"");
+    assert_eq!(after.len(), REJECTED.len());
+    fs::write(sidecar, after).unwrap();
 }

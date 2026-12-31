@@ -1,3 +1,5 @@
+mod sharpness;
+
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

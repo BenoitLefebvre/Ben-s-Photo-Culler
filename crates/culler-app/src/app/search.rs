@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use culler_core::{NameIndex, NameMatches, Photo, PhotoId, copied_names};
+use eframe::egui::Id;
 
 use super::{CullerApp, Mode, Said};
 use crate::ui::search::Line;
@@ -15,6 +16,10 @@ pub(crate) struct NameSearch {
     pub is_open: bool,
     /// The keyboard is to go to the field.
     pub wants_keyboard: bool,
+    /// The last frame in which it was there.
+    pub typed_in: Option<u64>,
+    /// The button that opens the field, while it does.
+    pub opener: Option<Id>,
     pub text: String,
     /// `text` as the field shows it.
     pub line: Line,
@@ -140,7 +145,7 @@ impl CullerApp {
             let text = "Select photos to copy their names.";
             return self.say(Said::Text(text.into()));
         }
-        let left_out = self.stacks.left_out(photos);
+        let left_out = self.left_out(photos);
         let photos = photos.iter().filter_map(|&id| self.photo(id));
         let paths: Vec<_> = photos.map(|photo| photo.primary.as_path()).collect();
         let how = if with_extensions {

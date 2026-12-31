@@ -18,13 +18,14 @@ fn is_done(photo: &Photo) -> bool {
 impl CullerApp {
     /// Moves the focus to `id` alone, as a key does.
     pub(super) fn go_to_photo(&mut self, id: PhotoId) {
-        self.change_selection(|selection| selection.click(id));
+        self.turn_to(id);
         self.release();
         self.grid.reveal_focus();
     }
 
     /// Goes to the next photo that is not rated, labeled or rejected, among those
-    /// that pass the filter and the search. If a closed stack hides it, opens that.
+    /// that pass the filter and the search. If a closed stack hides it, opens that,
+    /// unless one photo has the screen.
     pub(super) fn go_to_unreviewed(&mut self) {
         let shown = self.selection.visible();
         if shown.is_empty() {
@@ -52,7 +53,9 @@ impl CullerApp {
         };
         let is_same = self.selection.focused() == Some(next.id);
         self.leave_compare();
-        let opened = self.uncover(next.id);
+        if self.mode == Mode::Grid {
+            self.uncover(next.id);
+        }
         self.go_to_photo(next.id);
         let mut said = Vec::new();
         if is_same {
@@ -65,10 +68,6 @@ impl CullerApp {
             };
             said.push(format!("{end}Went on from the start."));
             said.extend(unread);
-        }
-        // In the grid, that can be seen.
-        if let Some(count) = opened.filter(|_| self.mode == Mode::Loupe) {
-            said.push(format!("Opened a stack of {}.", plural(count, "photo")));
         }
         if !said.is_empty() {
             self.say(Said::Text(said.join(" ")));

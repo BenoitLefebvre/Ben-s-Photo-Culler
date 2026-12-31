@@ -60,7 +60,10 @@ impl CullerApp {
     /// To be called in each frame before anything reads the keys. While the sheet
     /// is open, and in the frames where it opens or closes, it takes them out.
     pub(super) fn update_shortcuts(&mut self, ctx: &egui::Context) {
-        let is_for_field = self.was_typing || self.search.wants_keyboard || ctx.text_edit_focused();
+        let is_for_field = self.was_typing
+            || self.search.wants_keyboard
+            || ctx.text_edit_focused()
+            || command::click_into_text(ctx, self.search.opener).is_some();
         let typed_at = ctx.input_mut(|input| {
             let shortcuts = &mut self.shortcuts;
             shortcuts.question_mark(&mut input.events, is_for_field)
@@ -84,7 +87,9 @@ impl CullerApp {
             }
             return;
         }
-        let has_dialog = ctx.memory(|memory| memory.top_modal_layer().is_some());
+        // One about files may wait, still without a window.
+        let has_dialog =
+            self.is_file_dialog_open() || ctx.memory(|memory| memory.top_modal_layer().is_some());
         if is_for_field || has_dialog || Popup::is_any_open(ctx) {
             return;
         }
@@ -93,12 +98,15 @@ impl CullerApp {
                 return false;
             };
             // The keys after these are for what they open.
-            let opens_field = |event| {
+            let opens_window = |event| {
                 let command = command::command_of(event);
-                matches!(command, Some(Command::Search | Command::Rename))
+                matches!(
+                    command,
+                    Some(Command::Search | Command::Rename | Command::Trash)
+                )
             };
             // What is being dragged would go on below the sheet.
-            if input.pointer.any_down() || input.events[..at].iter().any(opens_field) {
+            if input.pointer.any_down() || input.events[..at].iter().any(opens_window) {
                 return false;
             }
             let mut index = 0;

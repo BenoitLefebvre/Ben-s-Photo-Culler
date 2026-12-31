@@ -50,11 +50,14 @@
 mod apply;
 mod clocks;
 mod files;
+mod folders;
 mod framing;
 mod marks;
 mod memory;
 mod moved;
 mod ratings;
+mod rejects;
+mod sharpness;
 mod shown;
 mod track;
 
@@ -73,7 +76,7 @@ use culler_core::{Clocks, Photo, PhotoId, UndoStack, Values};
 use culler_image::{DecoderPool, Metadata, PixelBuf};
 
 use crate::cache::Cache;
-use crate::files::FileWorker;
+use crate::files::{FileWorker, TrashCan};
 use crate::jobs::{Finished, Outbox, Problem, Queue, Task, Tools, work};
 pub use crate::jobs::{Look, Origin, Size};
 use crate::moved::{Shared, lock};
@@ -82,7 +85,8 @@ use crate::watch::Watch;
 use apply::State;
 pub use clocks::{CameraPhotos, Forecast};
 use files::FileWork;
-pub use files::{FileProgress, STILL_MOVING, UndoHint};
+pub use files::{FileProgress, PUT_RIGHT_FIRST, STILL_MOVING, UndoHint};
+pub use folders::FolderChange;
 pub use framing::Focus;
 use memory::Memory;
 pub(crate) use moved::Places;
@@ -120,6 +124,7 @@ pub struct LibraryConfig {
     /// after a crash: always the same one. `None` by default, and then no file is
     /// ever moved.
     pub journal: Option<PathBuf>,
+    pub trash: TrashCan,
 }
 
 impl LibraryConfig {
@@ -133,6 +138,7 @@ impl LibraryConfig {
             sidecar_retry: Duration::from_secs(10),
             shutdown_limits: (Duration::from_secs(5), Duration::from_secs(60)),
             journal: None,
+            trash: TrashCan::default(),
         }
     }
 }
@@ -185,6 +191,8 @@ pub struct Library {
     next_id: u32,
     last_revision: u64,
     memory: Memory,
+    /// See `measure_sharpness`.
+    measures_sharpness: bool,
     ratings: Ratings,
     undo: UndoStack,
     /// Corrections for cameras, of all folders.
@@ -232,9 +240,14 @@ impl Library {
 
         let to = Arc::clone(&outbox);
         let note = cfg.journal.clone();
+        let trash = cfg.trash;
         let worker = cfg.journal.map(|journal| {
             let events = move |event| to.send(Finished::Files(event));
-            FileWorker::new(journal, Box::new(events))
+            FileWorker::with_tools(
+                journal,
+                Box::new(events),
+                crate::files::Tools::with_trash(trash),
+            )
         });
 
         let (sender, events) = unbounded();
@@ -276,6 +289,7 @@ impl Library {
             next_id: 0,
             last_revision: 0,
             memory: Memory::new(cfg.memory_limit),
+            measures_sharpness: false,
             ratings: Ratings::new(store, retries),
             undo: UndoStack::default(),
             clocks: Clocks::default(),

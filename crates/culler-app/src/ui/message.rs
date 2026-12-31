@@ -1,5 +1,7 @@
 //! Short messages over the photos. None of them asks for anything.
 
+use std::borrow::Cow;
+
 use culler_xmp::Rating;
 use eframe::egui::{
     Align2, Area, Color32, CornerRadius, Frame, Id, Label, Margin, Order, Rect, RichText, Role,
@@ -8,6 +10,7 @@ use eframe::egui::{
 
 use super::{loupe_bar, marks, status};
 use crate::app::{CullerApp, Message, Said};
+use crate::library::PUT_RIGHT_FIRST;
 use crate::theme;
 
 /// How long the rating just given is shown.
@@ -182,7 +185,7 @@ pub fn errors(ui: &Ui, app: &mut CullerApp, rect: Rect) {
             format!("{what} with files. Esc shows more.")
         });
     }
-    lines.extend(app.library.notice().map(str::to_owned));
+    lines.extend((app.library.notice()).map(|it| in_place(app, it).into_owned()));
     lines.extend(app.library.folder_fault().map(str::to_owned));
     if app.problem.is_none() {
         lines.extend(app.library.decoder_fault().map(str::to_owned));
@@ -214,9 +217,17 @@ pub fn errors(ui: &Ui, app: &mut CullerApp, rect: Rect) {
     make_room(app, rect, shown.response.rect);
 }
 
+/// `text`, which may say where a message is. In full screen it is nowhere.
+pub fn in_place<'a>(app: &CullerApp, text: &'a str) -> Cow<'a, str> {
+    match app.is_full_screen() && text.starts_with(PUT_RIGHT_FIRST) {
+        true => format!("{PUT_RIGHT_FIRST} Leave full screen to see what to do.").into(),
+        false => text.into(),
+    }
+}
+
 /// Lets what is shown for a moment go above another message at `place`, if there
 /// is no room beside it.
-fn make_room(app: &mut CullerApp, rect: Rect, place: Rect) {
+pub fn make_room(app: &mut CullerApp, rect: Rect, place: Rect) {
     let raised = &mut app.message.raised;
     *raised = raised.max(taken_by(rect, place, WIDTH));
     let raised = &mut app.loupe.zoom_raised;
@@ -253,9 +264,16 @@ pub fn in_the_corner(ui: &Ui, app: &mut CullerApp, rect: Rect, text: &str) {
         .painter()
         .layout(text.to_owned(), font, theme::TEXT, width);
     let corner = rect.right_bottom() - vec2(18.0, 14.0);
-    let place = Align2::RIGHT_BOTTOM.anchor_size(corner, galley.size());
+    let margin = vec2(8.0, 4.0);
+    let mut place = Align2::RIGHT_BOTTOM.anchor_size(corner, galley.size());
+    // The count stays where it is.
+    if let Some(count) = app.loupe.count
+        && place.expand2(margin).intersects(count)
+    {
+        place = place.translate(vec2(0.0, count.top() - 6.0 - margin.y - place.bottom()));
+    }
     announce(ui, place, text);
-    let plate = place.expand2(vec2(8.0, 4.0));
+    let plate = place.expand2(margin);
     make_room(app, rect, plate);
     let fill = theme::PANEL.gamma_multiply(0.9);
     ui.painter().rect_filled(plate, CornerRadius::same(4), fill);
@@ -263,7 +281,7 @@ pub fn in_the_corner(ui: &Ui, app: &mut CullerApp, rect: Rect, text: &str) {
 }
 
 /// For assistive technology.
-fn announce(ui: &Ui, rect: Rect, text: &str) {
+pub fn announce(ui: &Ui, rect: Rect, text: &str) {
     let response = ui.interact(
         rect,
         Id::unique(("state of the photo", text, rect.min.round().to_string())),

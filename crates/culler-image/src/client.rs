@@ -3,7 +3,7 @@
 use crate::protocol::{
     Reply, Request, SPENT, TOO_LARGE_STATUS, check_request, read_reply, write_request,
 };
-use crate::{Decoded, ImageError, Metadata, Want};
+use crate::{Decoded, ImageError, Metadata, Sharpness, Want};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -101,6 +101,38 @@ impl DecoderPool {
     pub fn metadata(&self, path: &Path) -> Result<Metadata, ImageError> {
         match self.ask(&Request::Metadata(path.into()))? {
             Reply::Metadata(metadata) => Ok(*metadata),
+            Reply::Failed(err) => Err(err),
+            _ => Err(wrong_reply()),
+        }
+    }
+
+    /// Measures how sharp the photo is where the camera focused. Blocks, so call
+    /// it from worker threads.
+    pub fn sharpness(&self, path: &Path) -> Result<Sharpness, ImageError> {
+        if let Some(sharpness) = self.modest_sharpness(path)? {
+            return Ok(sharpness);
+        }
+        let _permit = self.large_permit();
+        self.try_sharpness(path, true)?.ok_or_else(wrong_reply)
+    }
+
+    /// Like `sharpness`, but gives `None` where `modest_image` does.
+    pub fn modest_sharpness(&self, path: &Path) -> Result<Option<Sharpness>, ImageError> {
+        self.try_sharpness(path, false)
+    }
+
+    fn try_sharpness(
+        &self,
+        path: &Path,
+        allow_large: bool,
+    ) -> Result<Option<Sharpness>, ImageError> {
+        let request = Request::Sharpness {
+            path: path.into(),
+            allow_large,
+        };
+        match self.ask(&request)? {
+            Reply::Sharpness(sharpness) => Ok(Some(sharpness)),
+            Reply::Large => Ok(None),
             Reply::Failed(err) => Err(err),
             _ => Err(wrong_reply()),
         }

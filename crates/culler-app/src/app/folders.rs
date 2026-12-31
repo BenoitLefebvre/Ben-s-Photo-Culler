@@ -4,11 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use culler_core::step;
+use culler_core::{Selection, step};
 use eframe::egui;
 
-use super::{Cell, CullerApp};
-use crate::platform;
+use super::{Cell, CullerApp, Mode};
 use crate::tree::Tab;
 
 /// How often to look where the pointer is while something is dragged over the
@@ -35,7 +34,7 @@ impl CullerApp {
 
     /// Shows `folder` in the left panel: in the tab in use if it is there, or
     /// else in one that has it.
-    fn follow(&mut self, folder: &Path) {
+    pub(super) fn follow(&mut self, folder: &Path) {
         let current = self.settings.tab;
         let favorites = &self.settings.favorites;
         let has_it = |tab: &Tab| self.tree.root_of(*tab, favorites, folder).is_some();
@@ -60,6 +59,7 @@ impl CullerApp {
         let child = below.and_then(|below| below.components().next());
         self.arriving = child.map(|child| next.join(child));
         self.tile = None;
+        self.last_tile = None;
     }
 
     pub(super) fn has_other_tiles(&self) -> bool {
@@ -76,14 +76,14 @@ impl CullerApp {
         {
             self.tree.set_listing(open, &self.tiles);
         }
-        if let Some(tile) = &self.tile
-            && !self.tiles.contains(tile)
-        {
-            // The one that took its place.
-            let at = before.iter().position(|other| other == tile);
-            let last = self.tiles.len().checked_sub(1);
-            let nearest = at.zip(last).map(|(at, last)| at.min(last));
-            self.tile = nearest.map(|at| self.tiles[at].clone());
+        for tile in [&mut self.tile, &mut self.last_tile] {
+            if let Some(gone) = tile.as_ref().filter(|tile| !self.tiles.contains(tile)) {
+                // The one that took its place.
+                let at = before.iter().position(|other| other == gone);
+                let last = self.tiles.len().checked_sub(1);
+                let nearest = at.zip(last).map(|(at, last)| at.min(last));
+                *tile = nearest.map(|at| self.tiles[at].clone());
+            }
         }
         if let Some(folder) = self.arriving.take()
             && self.focused_cell().is_none()
@@ -108,6 +108,21 @@ impl CullerApp {
     fn focus_folder(&mut self, folder: PathBuf) {
         self.change_selection(|selection| selection.clear());
         self.tile = Some(folder);
+        self.last_tile = None;
+    }
+
+    /// Takes the focus from what has it in the grid, and selects no photo. The view
+    /// stays where it is.
+    pub(super) fn unselect_all(&mut self) {
+        if self.mode != Mode::Grid {
+            // The photo on screen is what the keys are for.
+            return;
+        }
+        if let Some(tile) = self.tile.take() {
+            self.last_tile = Some(tile);
+        }
+        self.change_selection(Selection::unselect_all);
+        self.release();
     }
 
     pub(crate) fn click_folder(&mut self, folder: PathBuf, modifiers: egui::Modifiers) {
@@ -126,7 +141,7 @@ impl CullerApp {
         if count == 0 {
             return;
         }
-        let tile = self.tile.as_ref();
+        let tile = self.tile.as_ref().or(self.last_tile.as_ref());
         let tile = tile.and_then(|tile| self.tiles.iter().position(|other| other == tile));
         let photo = self.selection.cursor().map(|at| folders + at);
         let to = match tile.or(photo) {
@@ -216,7 +231,7 @@ impl CullerApp {
         });
         self.panel.drag_at = None;
         if is_over || !dropped.is_empty() {
-            let pointer = platform::pointer(frame).map(|at| at / ctx.zoom_factor());
+            let pointer = (self.drag.system.pointer)(frame).map(|at| at / ctx.zoom_factor());
             self.panel.drag_at = pointer.or(latest);
         }
         self.panel.dropped = dropped;

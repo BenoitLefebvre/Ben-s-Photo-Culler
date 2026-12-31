@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use culler_core::{CameraKey, Correction, FileKind, Photo, PhotoId, Reading, Sidecar};
-use culler_image::Metadata;
+use culler_image::{Metadata, Sharpness};
 use culler_xmp::{XmpData, merge};
 
 use super::Library;
@@ -17,7 +17,7 @@ use crate::watch::Changes;
 /// What `Library` knows about a photo besides [`Photo`].
 pub(super) struct State {
     pub source: Arc<Source>,
-    file_revision: u64,
+    pub(super) file_revision: u64,
     pub image_revision: u64,
     pub recipe: Arc<Recipe>,
     /// The sidecar has been loaded, or could not be.
@@ -31,6 +31,8 @@ pub(super) struct State {
     pub reading: Reading,
     /// Whether the metadata of the current file has been read, or why not.
     pub read: Option<Result<(), Problem>>,
+    /// The same for the sharpness.
+    pub sharpness: Option<Result<Sharpness, Problem>>,
     /// Images of the current revision that could not be made.
     pub failed: HashMap<(Size, Look), Problem>,
     /// What was tried again after a passing problem with the current file.
@@ -66,6 +68,7 @@ impl State {
         self.file_revision = revision;
         self.image_revision = revision;
         self.read = None;
+        self.sharpness = None;
         self.retried.clear();
         self.failed.clear();
         self.is_filled = false;
@@ -83,6 +86,8 @@ impl State {
         };
         self.read
             .take_if(|r| r.as_ref().is_err_and(|p| !is_final(Task::Metadata, p)));
+        self.sharpness
+            .take_if(|s| s.as_ref().is_err_and(|p| !is_final(Task::Sharpness, p)));
         let count = self.failed.len();
         self.failed
             .retain(|&(size, look), problem| is_final(Task::Image(size, look), problem));
@@ -137,6 +142,7 @@ impl Library {
                 result,
                 decoded,
             } => self.apply_image(&job, result, decoded),
+            Finished::Sharpness { job, result } => self.apply_sharpness(&job, result),
             Finished::Folder { opened, found } => {
                 if opened != self.opened {
                     return false;
@@ -326,7 +332,7 @@ impl Library {
 
     /// Whether a result may be that of another file, or of none, because the app
     /// is moving the photo.
-    fn is_doubtful(&self, id: PhotoId, has_failed: bool) -> bool {
+    pub(super) fn is_doubtful(&self, id: PhotoId, has_failed: bool) -> bool {
         let Some(&index) = self.index.get(&id) else {
             return false;
         };
@@ -336,13 +342,13 @@ impl Library {
 
     /// For a result from where the photo was before the app moved it. By then,
     /// another photo may have had that name.
-    fn ask_again(&mut self, id: PhotoId) -> bool {
+    pub(super) fn ask_again(&mut self, id: PhotoId) -> bool {
         self.fill(id);
         // The window asks for what it shows.
         true
     }
 
-    fn decoder_works(&mut self) {
+    pub(super) fn decoder_works(&mut self) {
         if self.decoder_fault.take().is_some() {
             self.retry_failed(false);
         }
@@ -424,6 +430,7 @@ impl Library {
                 metadata: None,
                 reading: Reading::default(),
                 read: None,
+                sharpness: None,
                 failed: HashMap::new(),
                 retried: HashSet::new(),
                 is_filled: false,
@@ -562,10 +569,11 @@ impl Library {
             state.failed.clear();
             state.is_filled = false;
         }
+        self.spare_unrejected(id);
     }
 
     /// Queues what every photo needs, whether it is on screen or not: the
-    /// metadata, and the thumbnail.
+    /// metadata, the thumbnail and, if somebody wants to know, the sharpness.
     pub(super) fn fill(&mut self, id: PhotoId) {
         let (Some(&index), Some(state)) = (self.index.get(&id), self.states.get(&id)) else {
             return;
@@ -578,6 +586,7 @@ impl Library {
         if !is_filled {
             self.request(id, index, Task::Image(Size::Grid, look), false);
         }
+        self.measure(id);
     }
 
     /// Queues a job. An image that is not ready to be made gets its sidecar or
@@ -603,11 +612,11 @@ impl Library {
             photo: id,
             task,
             revision: match task {
-                Task::Metadata => state.file_revision,
+                Task::Metadata | Task::Sharpness => state.file_revision,
                 Task::Image(..) => state.image_revision,
             },
             fill: match task {
-                Task::Metadata => true,
+                Task::Metadata | Task::Sharpness => true,
                 Task::Image(size, look) => size == Size::Grid && look == state.look(Look::Edited),
             },
             source: Arc::clone(&state.source),
