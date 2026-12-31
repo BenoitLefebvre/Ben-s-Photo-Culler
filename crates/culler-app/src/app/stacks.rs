@@ -378,6 +378,11 @@ impl CullerApp {
     fn fronts(&self, renews: bool) -> Vec<Option<PhotoId>> {
         let focused = self.selection.focused();
         let keeps_all = !renews && focused.is_some();
+        // With nothing selected, the arrow keys go on from here, so it stays.
+        let focused = focused.or_else(|| {
+            let at = self.selection.cursor()?;
+            self.selection.visible().get(at).copied()
+        });
         let rating = |id: PhotoId| self.photo(id).and_then(|photo| photo.xmp.rating);
         let front = |pile: &Pile| {
             let photos = &pile.stack.photos;
