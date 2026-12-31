@@ -23,7 +23,6 @@ const BUTTON: f32 = 22.0;
 pub struct Choices {
     /// Only for the labels of other apps.
     labels: List,
-    fit: Option<Fit>,
     /// Where they were in the last frame, with the button after them.
     pub(super) area: Option<Rect>,
     /// How much room the right end of the toolbar needs.
@@ -37,7 +36,8 @@ impl Choices {
     }
 }
 
-/// How far apart the buttons are.
+/// How far apart the buttons are. Only the width of the window decides that, so
+/// that each has the same place in every folder.
 #[derive(Clone, Copy)]
 struct Fit {
     /// How much wider each is for its number of photos, or 0 without numbers.
@@ -47,9 +47,8 @@ struct Fit {
     apart: f32,
 }
 
-/// The same ones are always there, so that each keeps its place: those without
-/// photos are gray. Labels of other apps come after the usual ones.
-fn choices(labels: &List) -> [(Section, Vec<Value>); 2] {
+/// The same ones are always there: those without photos are gray.
+fn usual() -> [(Section, Vec<Value>); 2] {
     let mut ratings = vec![Value::Missing];
     ratings.extend((1..=5).map(Value::Stars));
     ratings.push(Value::Rejected);
@@ -60,12 +59,25 @@ fn choices(labels: &List) -> [(Section, Vec<Value>); 2] {
         Label::Blue,
         Label::Purple,
     ];
-    let mut all = vec![Value::Missing];
-    all.extend(usual.map(Value::Label));
+    let mut labels = vec![Value::Missing];
+    labels.extend(usual.map(Value::Label));
+    [(Section::Ratings, ratings), (Section::Labels, labels)]
+}
+
+/// The labels of other apps, which come after the usual ones.
+fn others(labels: &List) -> Vec<Value> {
     let listed = labels.options.values.iter().map(|(value, _)| value);
     let others = listed.filter(|value| matches!(value, Value::Label(Label::Other(_))));
-    all.extend(others.cloned());
-    [(Section::Ratings, ratings), (Section::Labels, all)]
+    others.cloned().collect()
+}
+
+/// `number` in no more room than `9,999` needs.
+fn short(number: usize) -> String {
+    match number {
+        ..10_000 => count(number),
+        10_000..1_000_000 => format!("{}k", number / 1000),
+        _ => format!("{}M", number / 1_000_000),
+    }
 }
 
 /// What is written beside the picture.
@@ -98,7 +110,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp, room: f32) {
     if let Some(options) = app.summary.options.get(&Section::Labels) {
         state.labels.follow(options, app.summary.number, is_held);
     }
-    let groups = choices(&state.labels);
+    let (usual, others) = (usual(), others(&state.labels));
     let painter = ui.painter().clone();
     let width_of = |text: String, font| {
         let text = painter.layout_no_wrap(text, font, theme::TEXT);
@@ -109,65 +121,82 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp, room: f32) {
             text if text.is_empty() => 0.0,
             text => SPACE + width_of(text, theme::body()),
         };
-        2.0 * fit.padding + PICTURE + text + fit.number
+        (2.0 * fit.padding + PICTURE + text + fit.number).ceil()
     };
     let whole = |fit: Fit| {
-        let each = groups
+        let each = usual
             .iter()
             .flat_map(|(section, values)| values.iter().map(|value| (*section, value)));
-        fit.apart
-            + each
-                .map(|(section, value)| width(fit, section, value))
-                .sum::<f32>()
+        let each = each.map(|(section, value)| width(fit, section, value));
+        fit.apart + each.sum::<f32>()
     };
-    let fit = state.fit.filter(|_| is_held).unwrap_or_else(|| {
-        // As wide as the largest number there can be, so that nothing moves when
-        // the numbers change, nor between folders of the usual size.
-        let digits = count(app.library.photos().len()).len().max(3);
-        let fit = |number, padding, apart| Fit {
-            number,
-            padding,
-            apart,
-        };
-        let number = SPACE + width_of("0".repeat(digits), theme::small());
-        let fits = [
-            fit(number, 6.0, 13.0),
-            fit(0.0, 6.0, 13.0),
-            fit(0.0, 4.0, 9.0),
-        ];
-        let fitting = fits.into_iter().find(|fit| whole(*fit) <= room);
-        fitting.unwrap_or(fit(0.0, 2.0, 7.0))
-    });
-    state.fit = Some(fit);
+    let fit = |number, padding, apart| Fit {
+        number,
+        padding,
+        apart,
+    };
+    let label = |fit: Fit| 2.0 * fit.padding + PICTURE + fit.number;
+    let number = (SPACE + width_of("0,000".to_owned(), theme::small())).ceil();
+    let (roomy, plain, tight) = (
+        fit(number, 6.0, 13.0),
+        fit(0.0, 6.0, 13.0),
+        fit(0.0, 4.0, 9.0),
+    );
+    // There is always a place for a label of another app, or for two without
+    // their numbers.
+    let fit = match room {
+        _ if whole(roomy) + label(roomy) <= room => roomy,
+        _ if whole(plain) + 2.0 * label(plain) <= room => plain,
+        _ => tight,
+    };
+    let fixed = whole(fit);
+    let left = (room - fixed).max(0.0);
+    let all = |fit: Fit| others.len() as f32 * label(fit);
+    let other_fit = match all(fit) <= left {
+        true => fit,
+        false => Fit { number: 0.0, ..fit },
+    };
+    // Kept free, so that the first one moves nothing.
+    let free = if fit.number > 0.0 { label(fit) } else { 0.0 };
+    let taken = all(other_fit).clamp(free, left.max(free));
 
-    let all = whole(fit);
-    let (row, _) = ui.allocate_exact_size(vec2(all.min(room), BUTTON), Sense::hover());
-    let mut child = ui.new_child(UiBuilder::new().max_rect(row));
+    let (row, _) = ui.allocate_exact_size(vec2(fixed + taken, BUTTON), Sense::hover());
+    let mut place = |ui: &Ui, left: &mut f32, fit: Fit, section: Section, value: &Value| {
+        let size = vec2(width(fit, section, value), BUTTON);
+        let rect = Rect::from_min_size(pos2(*left, row.top()), size);
+        *left += size.x;
+        let response = choice(ui, app, rect, section, value, fit);
+        if is_clicked(app, &response) {
+            app.filter.toggle(section, value.clone());
+        }
+    };
+    let mut left = row.left();
+    for (index, (section, values)) in usual.iter().enumerate() {
+        if index > 0 {
+            let stroke = Stroke::new(1.0, theme::SELECTED);
+            let line = left + fit.apart / 2.0;
+            ui.painter().vline(line, row.y_range().shrink(2.0), stroke);
+            left += fit.apart;
+        }
+        for value in values {
+            place(ui, &mut left, fit, *section, value);
+        }
+    }
+    if others.is_empty() {
+        return;
+    }
+    let mut child = ui.new_child(UiBuilder::new().max_rect(row.with_min_x(left)));
     let area = ScrollArea::horizontal()
-        .id_salt("choices")
+        .id_salt("labels of other apps")
         .auto_shrink(false)
-        // It would cover the buttons. There is more than fits only with many
-        // labels of other apps in a small window.
+        // It would cover the buttons.
         .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
     area.show(&mut child, |ui| {
-        let (all, _) = ui.allocate_exact_size(vec2(all, BUTTON), Sense::hover());
-        let mut left = all.left();
-        for (index, (section, values)) in groups.iter().enumerate() {
-            if index > 0 {
-                let stroke = Stroke::new(1.0, theme::SELECTED);
-                let line = left + fit.apart / 2.0;
-                ui.painter().vline(line, all.y_range().shrink(2.0), stroke);
-                left += fit.apart;
-            }
-            for value in values {
-                let size = vec2(width(fit, *section, value), BUTTON);
-                let rect = Rect::from_min_size(pos2(left, all.top()), size);
-                left += size.x;
-                let response = choice(ui, app, rect, *section, value, fit);
-                if is_clicked(app, &response) {
-                    app.filter.toggle(*section, value.clone());
-                }
-            }
+        let size = vec2(all(other_fit), BUTTON);
+        let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+        let mut left = area.left();
+        for value in &others {
+            place(ui, &mut left, other_fit, Section::Labels, value);
         }
     });
 }
@@ -236,7 +265,7 @@ fn choice(
         let left = if is_empty { after } else { after + SPACE };
         let align = Align2::LEFT_CENTER;
         let at = pos2(left, middle);
-        painter.text(at, align, count(photos), theme::small(), theme::WEAK_TEXT);
+        painter.text(at, align, short(photos), theme::small(), theme::WEAK_TEXT);
     }
     response.on_hover_text(format!("{purpose}\n{}", plural(photos, "photo")))
 }
@@ -265,5 +294,17 @@ fn picture(
             let square = square.shrink(0.5);
             painter.rect_stroke(square, CornerRadius::same(2), stroke, StrokeKind::Inside);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_numbers_are_shortened() {
+        let numbers = [0, 999, 1000, 9999, 10_000, 12_999, 999_999, 2_500_000];
+        let expected = ["0", "999", "1,000", "9,999", "10k", "12k", "999k", "2M"];
+        assert_eq!(numbers.map(short), expected);
     }
 }

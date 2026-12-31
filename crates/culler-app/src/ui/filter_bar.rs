@@ -306,10 +306,6 @@ fn check_box(painter: &Painter, rect: Rect, is_checked: bool) {
     painter.add(Shape::line(points.into(), Stroke::new(1.8, theme::LINE)));
 }
 
-fn draw_cross(painter: &Painter, center: Pos2, color: Color32) {
-    marks::cross(painter, center, 6.0, Stroke::new(1.4, color));
-}
-
 fn push_pin(painter: &Painter, center: Pos2, is_set: bool, color: Color32) {
     let at = |x: f32, y: f32| center + vec2(x, y);
     let stroke = Stroke::new(1.3, color);

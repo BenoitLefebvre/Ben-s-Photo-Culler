@@ -485,12 +485,9 @@ fn each_value<'a>(
             types.dedup();
             types.into_iter().map(Value::Type).map(Some).for_each(one);
         }
-        Section::Edits => one(Some(match photo.xmp.develop {
-            Some(_) => Value::Edited,
-            None => Value::NotEdited,
-        })),
         Section::DateModified => one(Some(Value::Day(photo.modified_day))),
-        Section::ColorMode
+        Section::Edits
+        | Section::ColorMode
         | Section::Keywords
         | Section::Copyright
         | Section::DateCreated
@@ -511,6 +508,7 @@ fn each_value<'a>(
                     | Section::Copyright
                     | Section::Orientation
                     | Section::AspectRatio
+                    | Section::Edits
             );
             if needs_sidecar && read.sidecar == Sidecar::Awaited {
                 return false;
@@ -552,6 +550,10 @@ fn read_value(section: Section, photo: &Photo, read: &ReadFacts) -> Option<Value
             let day = photo.captured?.div_euclid(SECONDS_PER_DAY);
             Some(Value::Day(day))
         }
+        Section::Edits => Some(match photo.xmp.develop {
+            Some(_) => Value::Edited,
+            None => Value::NotEdited,
+        }),
         Section::Orientation => Some(match aspect_ratio(read.size)? {
             Value::Ratio(1, 1) => Value::Square,
             _ if read.size.0 > read.size.1 => Value::Landscape,
@@ -778,6 +780,10 @@ mod tests {
             (Value::Missing, 1),
         ];
         assert_eq!(listed.values, expected);
+        let mut photos = photos;
+        for (_, facts) in &mut photos {
+            facts.read = Some(ReadFacts::default());
+        }
         let listed = options(&photos, &Filter::default(), Section::Edits);
         assert_eq!(listed.values, [(Value::Edited, 1), (Value::NotEdited, 3)]);
     }
@@ -996,6 +1002,7 @@ mod tests {
                 Section::Copyright,
                 Section::Orientation,
                 Section::AspectRatio,
+                Section::Edits,
             ]
             .contains(&section);
             assert_eq!(listed.unread, usize::from(waits), "{section:?}");
@@ -1218,6 +1225,7 @@ mod tests {
     fn a_photo_that_is_not_read_matches_nothing_that_needs_it() {
         let photos = unread(rated(&[Some(Rating::Stars(3)), None]));
         let needs_reading = [
+            Section::Edits,
             Section::ColorMode,
             Section::Keywords,
             Section::Copyright,

@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 
 use super::super::{marks, status};
-use super::{choices, draw_cross, is_clicked, names};
+use super::{choices, is_clicked, names};
 use crate::app::{CullerApp, Mode};
 use crate::theme;
 
@@ -23,10 +23,10 @@ const SHORTEST: f32 = 60.0;
 pub fn button(ui: &mut Ui, app: &mut CullerApp) {
     let start = ui.cursor().min;
     let is_grid = app.mode == Mode::Grid;
+    let end = ui.ctx().content_rect().right() - app.filter_choices.right.unwrap_or(RIGHT);
     // In the loupe, a star is always the rating of the photo.
     if is_grid {
         let after = size_of(ui, 2).x + CLEAR + 3.0 * ui.spacing().item_spacing.x;
-        let end = ui.ctx().content_rect().right() - app.filter_choices.right.unwrap_or(RIGHT);
         choices::show(ui, app, end - start.x - after);
     }
     let checks = in_bar(&app.filter).count();
@@ -36,13 +36,35 @@ pub fn button(ui: &mut Ui, app: &mut CullerApp) {
         app.toggle_filter_bar();
     }
     if app.filter.is_on() {
-        let name = "Clear all filters";
-        let clear = marks::button(ui, vec2(CLEAR, 22.0), name, false, draw_cross);
-        if is_clicked(app, &clear) {
+        let room = end - ui.cursor().left();
+        if is_clicked(app, &clear_button(ui, room)) {
             app.filter = Filter::default();
         }
     }
     app.filter_choices.area = Some(Rect::from_min_max(start, ui.min_rect().max));
+}
+
+/// A cross in a circle, since a plain one stands for rejected photos. With its
+/// word where there is room.
+fn clear_button(ui: &mut Ui, room: f32) -> Response {
+    const WORD: &str = "Clear";
+    let word = ui
+        .painter()
+        .layout_no_wrap(WORD.to_owned(), theme::body(), theme::TEXT);
+    let width = CLEAR + word.size().x + 5.0;
+    let has_word = width <= room;
+    let size = vec2(if has_word { width } else { CLEAR }, 22.0);
+    let name = "Clear all filters";
+    marks::button(ui, size, name, false, |painter, center, color| {
+        let left = center.x - size.x / 2.0;
+        let mark = pos2(left + CLEAR / 2.0, center.y);
+        painter.circle_stroke(mark, 7.0, Stroke::new(1.2, color));
+        marks::cross(painter, mark, 2.8, Stroke::new(1.3, color));
+        if has_word {
+            let at = pos2(left + CLEAR, center.y);
+            painter.text(at, Align2::LEFT_CENTER, WORD, theme::body(), color);
+        }
+    })
 }
 
 /// The checks of the bar, without those in the toolbar.

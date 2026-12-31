@@ -1,7 +1,7 @@
 //! Aperture, shutter speed and focal length as they are written: two values that
 //! look the same are the same.
 //!
-//! The camera display in the app writes them by the same rules.
+//! The filter and the camera display of the app both use these.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -55,10 +55,21 @@ pub enum Shutter {
 }
 
 impl Shutter {
+    /// Longer times are written in seconds.
+    pub const LONGEST_FRACTION: f32 = 0.26;
+
+    /// From the time, or if there is none, from the EXIF `tags`.
+    pub fn read(seconds: Option<f32>, tags: &[(String, String)]) -> Option<Self> {
+        // Not in the standard, but Canon writes 9 for bulb.
+        let is_bulb = |(name, value): &(String, String)| name == "ExposureProgram" && value == "9";
+        let time = seconds.and_then(Self::new);
+        time.or_else(|| tags.iter().any(is_bulb).then_some(Self::Bulb))
+    }
+
     /// As cameras do, fractions only below 0.3 s, and tenths only below 10 s.
     pub fn new(seconds: f32) -> Option<Self> {
         let seconds = known(seconds, 3.6e6)?;
-        if seconds < 0.26 {
+        if seconds < Self::LONGEST_FRACTION {
             let part = (1.0 / seconds).round();
             return (part < 1e6).then_some(Self::OneOver(part as u32));
         }

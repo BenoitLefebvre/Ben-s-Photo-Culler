@@ -6,7 +6,6 @@ use culler_core::{
     Aperture, ColorMode, Facts, Filter, Focal, Photo, PhotoId, ReadFacts, Section, Shutter,
     Sidecar, Tally,
 };
-use culler_image::Metadata;
 
 use super::{CullerApp, Mode, Summary};
 use crate::library::Library;
@@ -143,7 +142,7 @@ fn facts<'a>(library: &'a Library, photo: &'a Photo) -> Facts<'a> {
             lens: &metadata.lens,
             iso: metadata.iso,
             aperture: metadata.aperture.and_then(Aperture::new),
-            shutter: shutter(metadata),
+            shutter: Shutter::read(metadata.shutter, &metadata.tags),
             focal: metadata.focal.and_then(Focal::new),
             color_mode: metadata.color_mode.map(color_mode),
             keywords: &metadata.keywords,
@@ -160,13 +159,6 @@ fn facts<'a>(library: &'a Library, photo: &'a Photo) -> Facts<'a> {
     }
     read.sidecar = library.sidecar(photo.id);
     Facts { read: Some(read) }
-}
-
-fn shutter(metadata: &Metadata) -> Option<Shutter> {
-    // As the camera display says it. Not in the standard, but Canon writes 9.
-    let is_bulb = |(name, value): &(String, String)| name == "ExposureProgram" && value == "9";
-    let time = metadata.shutter.and_then(Shutter::new);
-    time.or_else(|| metadata.tags.iter().any(is_bulb).then_some(Shutter::Bulb))
 }
 
 fn color_mode(mode: culler_image::ColorMode) -> ColorMode {

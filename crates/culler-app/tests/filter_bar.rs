@@ -231,6 +231,70 @@ fn the_smallest_window_has_room_for_every_button_in_the_toolbar() {
     }
 }
 
+/// The window at this width, with nothing decoded.
+fn undecoded(fixture: &Fixture, width: f32) -> (Window, Gate) {
+    let gate = Gate::new();
+    let mut config = fixture.window_config();
+    config.library.decoder = gate.decoder();
+    let mut window = Window::new(config, vec2(width, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    (window, gate)
+}
+
+/// The first button of the toolbar, and the ratings and usual labels.
+fn fixed(window: &Window) -> Vec<(String, Rect)> {
+    let name = |label: String| label.split(" (").next().unwrap().to_owned();
+    let buttons = toolbar(window).into_iter().take(14);
+    buttons.map(|(label, rect)| (name(label), rect)).collect()
+}
+
+#[test]
+fn ratings_and_labels_have_the_same_place_in_every_folder() {
+    let fixture = five();
+    fs::create_dir(fixture.path("many")).unwrap();
+    let photo = fs::read(fixture.path("a.jpg")).unwrap();
+    for number in 0..1001 {
+        fixture.write(&format!("many/{number:04}.jpg"), &photo);
+    }
+    for width in [900.0, 1200.0, 1440.0] {
+        let (mut window, _gate) = undecoded(&fixture, width);
+        let before = fixed(&window);
+        assert_eq!(before.len(), 14);
+        window.until("the photos", |app| app.selection.visible().len() == 5);
+        window.until_text("Show photos with 5 stars (1)");
+        assert_eq!(fixed(&window), before, "at {width}");
+        window.app().go_to(fixture.path("many"));
+        window.until("the photos", |app| app.selection.visible().len() == 1001);
+        window.harness.run();
+        assert!(has(&window, "Show photos without a rating (1,001)"));
+        assert_eq!(fixed(&window), before, "at {width}");
+    }
+}
+
+#[test]
+fn a_label_of_another_app_moves_no_rating_and_no_usual_label() {
+    let fixture = five();
+    let mut width = 900.0;
+    while width <= 1500.0 {
+        let _ = fs::remove_file(fixture.path("e.xmp"));
+        let (mut window, _gate) = undecoded(&fixture, width);
+        window.until_text("Show photos with 5 stars (1)");
+        let before = fixed(&window);
+        let bar = window.harness.get_by_label("More filters").rect();
+        fixture.write("e.xmp", sidecar(r#"xmp:Label="To print""#));
+        window.until_text("Show photos with the label To print (1)");
+        window.harness.run();
+        assert_eq!(fixed(&window), before, "at {width}");
+        if width >= 1440.0 {
+            let now = window.harness.get_by_label("More filters").rect();
+            assert_eq!(now, bar, "there is a place for one");
+        }
+        window.click("Show photos with the label To print (1)");
+        assert_eq!(window.shown(), ["e"], "at {width}");
+        width += 60.0;
+    }
+}
+
 #[test]
 fn no_button_of_the_toolbar_moves_while_a_folder_is_read() {
     let fixture = Fixture::with(&["a.jpg", "b.jpg", "c.jpg"]);
@@ -1067,9 +1131,18 @@ fn click_star(window: &mut Window, photo: &str, star: &str) {
 
 #[test]
 fn the_click_that_closes_a_menu_does_nothing_else() {
-    let fixture = Fixture::with(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"]);
-    fs::create_dir(fixture.path("sub")).unwrap();
-    let mut window = fixture.loaded_window(4);
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.path("shoot/sub")).unwrap();
+    for name in ["a", "b", "c", "d"] {
+        fixture.photo(&format!("shoot/{name}.jpg"), RED);
+    }
+    // The first part of the path that is surely in view, wherever the computer
+    // has its temporary files.
+    let parent = fixture.folder.path().file_name().unwrap();
+    let parent = parent.to_str().unwrap().to_owned();
+    let mut window = fixture.window();
+    window.app().open(fixture.path("shoot"));
+    window.until("the photos", |app| app.library.progress() == (4, 4));
     window.until("the folder", |app| app.library.folders().len() == 1);
     // Counted again a moment after the last photo.
     std::thread::sleep(Duration::from_millis(350));
@@ -1080,25 +1153,27 @@ fn the_click_that_closes_a_menu_does_nothing_else() {
     window.click("More filters");
     window.app().settings.filter_height = 170.0;
     let is_open = |window: &Window| Popup::is_any_open(&window.harness.ctx);
-    type Open = fn(&mut Window);
-    let menus: [(&str, Open); 6] = [
-        ("column", |window| window.click("ISO")),
-        ("new column", |window| window.click("Add a column")),
-        ("sort", |window| {
+    type Open<'a> = &'a dyn Fn(&mut Window);
+    let menus: [(&str, Open<'_>); 6] = [
+        ("column", &|window: &mut Window| window.click("ISO")),
+        ("new column", &|window: &mut Window| {
+            window.click("Add a column")
+        }),
+        ("sort", &|window: &mut Window| {
             window.harness.run_steps(40);
             window.harness.get_by_role(Role::ComboBox).click();
             window.harness.run();
         }),
-        ("folder in the grid", |window| {
+        ("folder in the grid", &|window: &mut Window| {
             window.right_click("sub, folder");
         }),
-        ("folder in the tree", |window| {
+        ("folder in the tree", &|window: &mut Window| {
             window.harness.run_steps(40);
             let folder = window.cell("Photos");
             folder.click_secondary();
             window.harness.run();
         }),
-        ("path", |window| window.right_click("var")),
+        ("path", &|window: &mut Window| window.right_click(&parent)),
     ];
     for (name, open) in menus {
         open(&mut window);
@@ -1127,7 +1202,7 @@ fn the_click_that_closes_a_menu_does_nothing_else() {
 
     // Nor does it leave the folder by the path bar, which would clear the checks.
     let folder = window.app().settings.last_folder.clone();
-    for part in ["var", "Go to the parent folder (Cmd+Up)"] {
+    for part in [parent.as_str(), "Go to the parent folder (Cmd+Up)"] {
         window.filter_by(&[(Section::Ratings, Value::Missing)]);
         window.right_click("sub, folder");
         window.click(part);
