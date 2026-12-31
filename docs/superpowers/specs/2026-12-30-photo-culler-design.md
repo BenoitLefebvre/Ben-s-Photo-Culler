@@ -105,6 +105,7 @@ A virtualized grid with adjustable size. Each cell shows the image, name, stars,
 | Ratings | each star rating, no rating, rejected |
 | File type | all RAW photos, then each type by extension, such as CR3 or JPEG |
 | Edits | edited, not edited |
+| Sharpness | sharp, blurred, not sure |
 | Color mode | RGB, grayscale, CMYK, Lab and others; RAW photos count as RGB, or grayscale for a monochrome sensor |
 | Keywords | each keyword, no keywords |
 | Copyright | each copyright notice, no copyright |
@@ -122,6 +123,7 @@ A virtualized grid with adjustable size. Each cell shows the image, name, stars,
 - Only values that occur in the open folder are listed.
 - Any combination can be checked, for example 3 and 5 stars without 4. Checks within a section add up; sections narrow each other. Nothing checked in a section means no limit.
 - "All keywords", in the Keywords column, shows only photos that have every checked keyword instead of any of them.
+- **Sharpness** (requested by the user: see only blurred photos, or leave them out): measured at the focus point, without AI, from the picture the camera put in the file. Blurred alone shows the blurred photos; Sharp and Not sure together leave them out. Limits, found in a trial: strong blur is mostly found, slight blur is not; a photo whose focus point lies on something else than the subject can be judged wrongly. So "not sure" is an answer of its own, also for photos without a recorded focus point, the column says that it is measured at the focus point, and nothing is ever rated, rejected or deleted because of it. Calls: photos are measured in the background, after the thumbnails, and only while the column is in an open bar or one of its options is checked, since a large folder takes minutes; the results are kept in memory only, until another folder is opened.
 - The pin keeps the checks when another folder is opened. Without it, opening another folder clears them. Clear removes all checks.
 - Builder's calls: Counts cover the whole open folder and follow new ratings. A checked option stays listed even when its count falls to 0, so it can be unchecked. The active choices are named beside the Filter button while the bar is hidden and there is room. A column with many options has a search field.
 - Orientation and aspect ratio are those of the photo as shown, after rotation and crop. A RAW+JPEG pair counts under both of its types. Keywords and copyright come from the sidecar, or from the file when the sidecar has none.

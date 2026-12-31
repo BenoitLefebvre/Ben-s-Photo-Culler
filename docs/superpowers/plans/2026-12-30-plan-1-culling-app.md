@@ -424,6 +424,34 @@ Requirements: "Bursts in the loupe and in full screen" in the spec. The grid's o
 - [ ] **Step 2:** Implement. The neighbors loaded ahead are those the arrows lead to. The count does not cover the zoom percentage, the rating shown briefly, or a message.
 - [ ] **Step 3:** Look at frames at 900 by 600 and 1440 by 900, in the loupe and in full screen, fit and zoomed. Tests pass. Commit.
 
+### Task 11l: Filter by sharpness
+
+**Files:** create `crates/culler-image/src/sharpness.rs`, `crates/culler-app/src/library/sharpness.rs`; modify `culler-image/src/{lib,protocol,client}.rs`, `culler-app/src/{jobs,library}.rs`, `app/filter.rs`, `ui/filter_bar.rs`; tests beside them and `crates/culler-app/tests/sharpness.rs`.
+
+**Interfaces — Produces:**
+```rust
+pub enum Sharpness { Sharp, Blurred, NotSure }
+/// `points`: the focus areas, in parts of the picture as stored. None of them: NotSure.
+pub fn sharpness(gray: &GrayPicture, points: &[FocusArea]) -> Sharpness;
+```
+
+The measure, for a picture `w` wide, with `px = 4096 / w`:
+1. Brightness only; 13 by 13 tiles of 64/px pixels around the focus point (the median of the areas).
+2. Gradients `m1` and `m2` (central differences) after a blur with sigma 1 and sigma 2. An edge pixel is a local maximum of `m1` across the edge, with `m1` above 5 gray levels (6 in a picture over 2,048 wide).
+3. `r = (m1/m2)^2`, kept within 1.0005 to 4.8; width = `sqrt(max(0, (4 - r) / (r - 1))) * px`.
+4. Per tile the median width, if it has at least 24/px edge pixels in a picture up to 2,048 wide, else 24; the same for each of 4 edge directions with half as many.
+5. Over the tiles within 5 tiles of the focus point, at least 5 of them: A = 30th percentile of the widths, D = the largest of the four directions' 30th percentiles. Score = (A + D) / 2.
+6. Over 2,048 wide with fewer than 5 usable tiles: halve the picture and try again, at most twice. Still too few: not sure.
+7. Up to 2,048 wide: sharp up to 1.9, blurred above 2.65. Wider: sharp up to 1.3, blurred above 1.9. Between: not sure.
+
+The picture: the smallest one in the file that is at least 1,600 wide (1,620 by 1,080 in a CR3), else the largest, decoded to about 4,000 wide.
+
+- [ ] **Step 1:** Write failing tests for the measure on made-up pictures: a sharp edge pattern; the same blurred by a known width, by defocus and by motion; a sharp subject on a soft ground and the reverse, with the focus point on each; low contrast; noise alone; a plain surface; no focus point; a focus point at the border.
+- [ ] **Step 2:** Implement it. The results equal those of the trial program on the sample RAWs.
+- [ ] **Step 3:** Write failing tests for the app: only Blurred, and Sharp with Not sure, show the right photos; the number of photos still to measure is shown, and they stay hidden while a check is on; nothing is measured while the column is absent or the bar closed without a check; thumbnails, the loupe and metadata go first; another folder stops the work; a changed or replaced file is measured again, a rating does not cause it, and a renamed or moved photo keeps its result; a photo that cannot be read is not sure; in a RAW+JPEG pair the RAW decides. The column is added once for users who have saved columns.
+- [ ] **Step 4:** Implement. Every option has its count; the note in the column reads "Measured at the focus point. Slight blur can be missed."
+- [ ] **Step 5:** Measure 6,000 photos made of copies of the samples: time in all, and that opening a photo and scrolling are not slower meanwhile. Look at frames of the bar at 900 by 600 and 1440 by 900. Tests pass. Commit.
+
 ### Task 11d: Search, copy names and progress
 
 **Files:** `crates/culler-core/src/view.rs`, `crates/culler-app/src/{app,command}.rs`, `src/ui/{toolbar,status}.rs`; tests beside each.
