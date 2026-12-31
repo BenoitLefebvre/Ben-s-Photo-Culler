@@ -1559,6 +1559,7 @@ fn every_sample_gives_a_preview_and_metadata() {
         assert!(metadata.focal.is_some(), "{name}");
         assert!(metadata.flash.is_some(), "{name}");
         assert_eq!(metadata.dimensions, decoded.full_size, "{name}");
+        assert_eq!(metadata.orientation, decoded.orientation, "{name}");
         assert!(metadata.embedded_xmp.is_some(), "{name}");
         assert!(metadata.tags.len() > 20, "{name}");
 

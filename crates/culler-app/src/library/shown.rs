@@ -27,14 +27,8 @@ impl Library {
         let Some(metadata) = &state.metadata else {
             return (0, 0);
         };
-        // The tags are sorted. There is no other place for it in the metadata.
-        let tag = |name: &str| {
-            let at = metadata.tags.binary_search_by(|(tag, _)| (**tag).cmp(name));
-            Some(&metadata.tags[at.ok()?].1)
-        };
-        let of_file = || tag("Orientation").and_then(|value| value.parse().ok());
         let geometry = Geometry {
-            orientation: state.recipe.orientation.or_else(of_file).unwrap_or(1),
+            orientation: state.recipe.orientation.unwrap_or(metadata.orientation),
             crop: state.recipe.develop.as_ref().and_then(|all| all.crop),
         };
         output_size(metadata.dimensions, &geometry)

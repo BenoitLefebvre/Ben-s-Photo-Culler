@@ -272,6 +272,7 @@ fn put_metadata(out: &mut Vec<u8>, m: &Metadata) {
     });
     out.extend(m.dimensions.0.to_le_bytes());
     out.extend(m.dimensions.1.to_le_bytes());
+    out.push(m.orientation);
     out.extend((m.tags.len() as u32).to_le_bytes());
     for (name, value) in &m.tags {
         put_bytes(out, name.as_bytes());
@@ -431,6 +432,7 @@ impl<'a> Fields<'a> {
             white_balance: self.option(Self::text)?,
             gps: self.option(|f| Ok((f.f64()?, f.f64()?)))?,
             dimensions: (self.u32()?, self.u32()?),
+            orientation: self.u8()?,
             tags: {
                 let count = self.u32()?;
                 (0..count)
@@ -531,6 +533,7 @@ mod tests {
             white_balance: Some("Auto".into()),
             gps: Some((45.5, -73.6)),
             dimensions: (8192, 5464),
+            orientation: 6,
             tags: vec![("A".into(), "1".into()), ("B".into(), String::new())],
             embedded_xmp: Some(vec![0, 1, 2]),
             color_mode: Some(ColorMode::Other),
