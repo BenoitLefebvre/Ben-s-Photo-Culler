@@ -1,16 +1,15 @@
 //! The field to search by name, what it found, and the menu to copy names.
 
-use culler_core::PhotoId;
 use eframe::egui::text::{CCursor, CCursorRange, LayoutJob};
 use eframe::egui::text_edit::TextEditState;
 use eframe::egui::{
     Align, Button, Color32, Context, Event, EventFilter, Frame, Id, Key, Label, Layout, Margin,
-    OutputCommand, Painter, Panel, Popup, PopupCloseBehavior, Pos2, Response, RichText, ScrollArea,
-    Stroke, TextBuffer, TextEdit, TextStyle, Ui, Vec2, vec2,
+    OutputCommand, Painter, Panel, Popup, PopupCloseBehavior, Pos2, RichText, ScrollArea, Stroke,
+    TextBuffer, TextEdit, TextStyle, Ui, Vec2, vec2,
 };
 
+use super::marks;
 use super::status::{count, plural};
-use super::{clocks, compare, marks, rename};
 use crate::app::{CullerApp, Mode, NameSearch};
 use crate::command;
 use crate::theme;
@@ -250,43 +249,4 @@ fn list(ui: &mut Ui, names: &[String]) {
 pub fn finds_nothing(app: &CullerApp) -> bool {
     let found = app.search.found.as_ref();
     found.is_some_and(|found| found.photos.is_empty())
-}
-
-/// The menu of a photo on right click.
-pub fn copy_menu(response: &Response, app: &mut CullerApp, id: PhotoId) {
-    let asked = response.id.with("highlighted at the click");
-    if response.secondary_clicked() {
-        let photos = app.targets_of_click(id);
-        let ctx = &response.ctx;
-        ctx.data_mut(|data| data.insert_temp(asked, photos));
-    }
-    Popup::context_menu(response).show(|ui| {
-        let photos = app.targets_of_click(id);
-        let names = match photos.len() {
-            1 => "Copy name".to_owned(),
-            many => format!("Copy {} names", count(many)),
-        };
-        let without = match photos.len() {
-            1 => "Copy name without extension".to_owned(),
-            _ => format!("{names} without extensions"),
-        };
-        for (text, with_extensions) in [(names, true), (without, false)] {
-            let is_usual = app.settings.copies_extensions == with_extensions;
-            let mut button = Button::new(text);
-            if is_usual {
-                button = button.shortcut_text("Shift+Cmd+C");
-            }
-            if ui.add(button).clicked() {
-                // For the next time with the keys.
-                app.settings.copies_extensions = with_extensions;
-                app.copy_names(&photos, with_extensions);
-            }
-        }
-        ui.separator();
-        let asked: Option<Vec<PhotoId>> = ui.data(|data| data.get_temp(asked));
-        let photos = asked.unwrap_or(photos);
-        compare::entry(ui, app, &photos);
-        rename::entry(ui, app, &photos);
-        clocks::same_moment(ui, app, &photos);
-    });
 }

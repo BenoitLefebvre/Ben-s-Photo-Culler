@@ -12,7 +12,6 @@ pub struct Folders {
 
 /// An app that opens photos.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code, reason = "for the menu of a photo, which is still to come")]
 pub struct App {
     pub path: PathBuf,
     pub name: String,

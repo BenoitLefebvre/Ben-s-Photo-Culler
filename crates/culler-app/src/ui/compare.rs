@@ -8,8 +8,9 @@ use eframe::egui::{
 };
 
 use super::loupe::{self, Images};
-use super::{inspect, loupe_bar, marks, status};
+use super::{inspect, loupe_bar, marks, photo_menu, status};
 use crate::app::{Around, CullerApp, Pane};
+use crate::command::Command;
 use crate::compare::{COUNTS, FRAME, Widths, arrange, fit_line, image_area};
 use crate::library::Size;
 use crate::theme;
@@ -21,6 +22,16 @@ const STAR: f32 = 13.0;
 
 /// The entry in the menu of a photo.
 pub fn entry(ui: &mut Ui, app: &mut CullerApp, photos: &[PhotoId]) {
+    if app.is_comparing() {
+        let text = match app.is_full_screen() {
+            true => "Back to comparing",
+            false => "Stop comparing",
+        };
+        if ui.add(Button::new(text).shortcut_text("C")).clicked() {
+            app.run(Command::ToggleCompare);
+        }
+        return;
+    }
     let button = Button::new("Compare").shortcut_text("C");
     let button = ui.add_enabled(COUNTS.contains(&photos.len()), button);
     let button = button.on_disabled_hover_text("Select 2 to 4 photos first.");
@@ -84,6 +95,11 @@ fn show_panes(ui: &mut Ui, app: &mut CullerApp, area: Rect, panes: &mut [Pane]) 
         })
         .collect();
 
+    // The menu is about all of them, whichever was clicked.
+    let all: Vec<_> = panes.iter().map(|pane| pane.id).collect();
+    for shown in &shown {
+        photo_menu::on_right_click(&shown.response, app, all.clone());
+    }
     for (pane, shown) in panes.iter().zip(&shown) {
         let is_clicked = shown.response.clicked() && !app.is_dismissing;
         if is_clicked && before != Some(pane.id) {

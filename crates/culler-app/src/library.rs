@@ -463,6 +463,12 @@ impl Library {
         self.ratings.pending()
     }
 
+    /// Whether the last changes of this photo are not on disk yet.
+    pub(crate) fn is_saving(&self, primary: &Path) -> bool {
+        let track = self.ratings.get(primary);
+        track.is_some_and(|track| track.is_pending())
+    }
+
     /// How many images are kept compressed, and their bytes. For tests and
     /// measurements.
     #[doc(hidden)]

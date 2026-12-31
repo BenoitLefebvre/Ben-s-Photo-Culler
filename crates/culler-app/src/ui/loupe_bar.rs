@@ -6,7 +6,7 @@ use eframe::egui::{
     Sense, Stroke, Ui, WidgetInfo, vec2,
 };
 
-use super::{marks, rating};
+use super::{marks, photo_menu, rating};
 use crate::app::{CullerApp, Mode};
 use crate::command::Command;
 use crate::library::Look;
@@ -94,6 +94,7 @@ fn controls(ui: &mut Ui, app: &mut CullerApp) {
     inspection(ui, app);
     ui.separator();
     full_screen(ui, app);
+    photo_menu::button(ui, app);
 }
 
 /// Keeps what belongs together, about this wide, in one row.

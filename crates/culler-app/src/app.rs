@@ -10,6 +10,7 @@ mod filter;
 mod folders;
 mod inspect;
 mod loupe;
+pub mod open_in;
 mod progress;
 mod rename;
 mod search;
@@ -48,6 +49,7 @@ use inspect::Inspection;
 pub(crate) use inspect::why_no_focus;
 use loupe::LoupeState;
 pub(crate) use loupe::{Around, Message, Said};
+use open_in::{OpenIn, OtherApps};
 pub(crate) use rename::{About, Names, RenameWindow};
 pub(crate) use search::NameSearch;
 use shortcuts::Shortcuts;
@@ -70,6 +72,7 @@ pub struct Config {
     pub volumes: ListVolumes,
     pub icons: IconSource,
     pub choose_folder: ChooseFolder,
+    pub other_apps: OtherApps,
     /// What is wrong with the app as installed.
     pub problem: Option<String>,
     pub unsaved: Unsaved,
@@ -115,6 +118,7 @@ impl Config {
                 platform::choose_folder(&start, message, chosen);
             }),
             icons: system(),
+            other_apps: open_in::system(),
         }
     }
 }
@@ -178,6 +182,7 @@ pub struct CullerApp {
     pub(crate) stacks: StackState,
     pub(crate) clocks: ClockWindow,
     pub(crate) rename: Option<RenameWindow>,
+    pub(crate) open_in: OpenIn,
     asked_names: Vec<(PhotoId, String)>,
     pub(crate) inspection: Inspection,
     pub(crate) message: Message,
@@ -260,6 +265,7 @@ impl CullerApp {
         let waker = ctx.clone();
         let exposures = Exposures::new(move || waker.request_repaint());
         let icons = Icons::new(config.icons, wake.clone());
+        let open_in = OpenIn::new(config.other_apps, wake.clone());
         config.settings_file.when_it_fails(wake);
         let mut app = Self {
             library,
@@ -280,6 +286,7 @@ impl CullerApp {
             stacks: StackState::default(),
             clocks: ClockWindow::default(),
             rename: None,
+            open_in,
             asked_names: Vec::new(),
             inspection: Inspection::new(exposures),
             message: Message::default(),
@@ -343,6 +350,7 @@ impl CullerApp {
         self.stacks = StackState::default();
         self.clocks = ClockWindow::default();
         self.rename = None;
+        self.open_in.question = None;
         self.clicked = None;
         self.last_click = None;
         self.first_click = None;
@@ -863,6 +871,7 @@ impl eframe::App for CullerApp {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.notice_focus(ctx);
         self.poll(ctx);
+        self.update_open_in(ctx);
         self.update_quit(ctx);
         self.note_unsaved();
         self.settings_file.save(&self.settings);
