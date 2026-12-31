@@ -581,31 +581,24 @@ fn a_double_click_that_began_on_a_button_does_not_open_an_earlier_photo() {
 }
 
 #[test]
-fn a_double_click_in_a_menu_does_not_bring_back_a_hidden_photo() {
+fn a_double_click_in_the_filter_bar_does_not_bring_back_a_hidden_photo() {
     for frames in [30, 0] {
         let fixture = rated(&[("b", -1), ("c", -1), ("d", -1), ("e", -1)]);
         let mut window = fixture.loaded_window(5);
-        // So that there are photos below the menu.
-        window.app().settings.shows_folders = false;
+        window.click("Filter");
         // Counted again a moment after the last sidecar.
         std::thread::sleep(Duration::from_millis(350));
         window.harness.run();
         let pos = window.cell("a.jpg").rect().center();
         click_at(&mut window, pos, Modifiers::NONE);
         window.harness.run_steps(frames);
-        let menu = window.harness.get_by_label("Filter").rect().center();
-        click_at(&mut window, menu, Modifiers::NONE);
-        window.harness.step();
         let pos = click_control(&mut window, "Rejected (4)");
         assert_eq!(window.shown(), ["b", "c", "d", "e"]);
-        window.press(Key::Escape);
         click_again(&mut window, pos);
-        let selected = window.selected();
-        assert_eq!(selected.len(), 1, "a cell was below the menu");
-        assert_ne!(selected, ["a"]);
+        assert_eq!(window.shown().len(), 5, "it is unchecked again");
+        assert_ne!(window.selected(), ["a"]);
         window.press(Key::X);
         window.harness.run_steps(8);
-        assert!(!window.shown().contains(&"a".to_owned()));
         assert_eq!(window.rating("a"), None);
     }
 }

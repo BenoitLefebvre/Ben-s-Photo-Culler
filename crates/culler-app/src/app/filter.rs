@@ -4,8 +4,9 @@ use std::path::Path;
 
 use culler_core::{ColorMode, Facts, Filter, Photo, PhotoId, ReadFacts, Section, Tally};
 
-use super::{CullerApp, Summary};
+use super::{CullerApp, Mode, Summary};
 use crate::library::Library;
+use crate::ui::filter_bar::{BarState, COLUMNS};
 
 impl CullerApp {
     /// Shows the photos that pass `filter`.
@@ -16,8 +17,11 @@ impl CullerApp {
 
     /// To be called before `next` is opened instead of the folder of now.
     pub(super) fn leave_filter(&mut self, next: &Path) {
-        let is_other = self.settings.last_folder.as_deref() != Some(next);
-        if is_other && !self.settings.pins_filter {
+        if self.settings.last_folder.as_deref() == Some(next) {
+            return;
+        }
+        self.filter_bar = BarState::default();
+        if !self.settings.pins_filter {
             self.filter = Filter::default();
         }
     }
@@ -55,15 +59,66 @@ impl CullerApp {
         unread.max().unwrap_or(0)
     }
 
-    pub(crate) fn is_section_open(&self, section: Section) -> bool {
-        let open = &self.settings.open_filter_sections;
-        open.contains(section.title())
+    /// Whether the filter bar is on screen. It is for the grid only.
+    pub fn shows_filter_bar(&self) -> bool {
+        self.settings.shows_filter && self.mode == Mode::Grid
     }
 
-    pub(crate) fn toggle_section(&mut self, section: Section) {
-        let open = &mut self.settings.open_filter_sections;
-        if !open.remove(section.title()) {
-            open.insert(section.title().to_owned());
+    /// Shows or hides the filter bar. The filter stays as it is.
+    pub(crate) fn toggle_filter_bar(&mut self) {
+        self.settings.shows_filter = !self.settings.shows_filter;
+        if !self.settings.shows_filter {
+            self.filter_bar = BarState::default();
+            return;
+        }
+        // The grid stays where it is scrolled to, unless the bar would push the
+        // focused cell out of sight.
+        let focused = self.focused_cell();
+        if focused.is_some_and(|cell| self.grid.shows_whole(&cell)) {
+            self.grid.reveal_focus();
+        }
+    }
+
+    /// The sections that are columns of the filter bar, from the left.
+    pub(crate) fn filter_columns(&self) -> Vec<Section> {
+        let mut columns = Vec::new();
+        for title in &self.settings.filter_columns {
+            let known = COLUMNS.iter().find(|section| section.title() == title);
+            if let Some(section) = known.filter(|section| !columns.contains(*section)) {
+                columns.push(*section);
+            }
+        }
+        columns
+    }
+
+    /// Puts a column for `next` in the place of `section`, or none. The checks of
+    /// `section` go, so that none is out of sight.
+    pub(crate) fn change_column(&mut self, section: Section, next: Option<Section>) {
+        let columns = &mut self.settings.filter_columns;
+        let title = section.title();
+        let Some(place) = columns.iter().position(|other| other == title) else {
+            return;
+        };
+        columns.retain(|other| other != title);
+        if let Some(next) = next {
+            columns.insert(place, next.title().to_owned());
+        }
+        self.filter.clear(section);
+        self.filter_bar.forget(section);
+    }
+
+    pub(crate) fn add_column(&mut self, section: Section) {
+        self.settings
+            .filter_columns
+            .push(section.title().to_owned());
+    }
+
+    /// Lets two columns change places.
+    pub(crate) fn swap_columns(&mut self, a: Section, b: Section) {
+        let columns = &mut self.settings.filter_columns;
+        let place = |section: Section| columns.iter().position(|title| title == section.title());
+        if let (Some(a), Some(b)) = (place(a), place(b)) {
+            columns.swap(a, b);
         }
     }
 }

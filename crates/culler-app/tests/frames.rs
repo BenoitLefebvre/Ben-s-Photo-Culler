@@ -217,84 +217,89 @@ fn varied() -> Fixture {
     fixture
 }
 
+fn show_filter(window: &mut Window, columns: &[Section]) {
+    let settings = &mut window.app().settings;
+    let titles = columns.iter().map(|section| section.title().to_owned());
+    settings.filter_columns = titles.collect();
+    settings.shows_filter = true;
+}
+
 #[test]
 #[ignore = "writes images to CULLER_FRAMES"]
-fn filter_menu() {
-    let few = Fixture::with(&["a.jpg", "b.jpg", "c.jpg"]);
-    let mut small = window(&few, (900.0, 600.0), 1.0);
-    small.until("everything", all_loaded);
-    save(&mut small, "50-filter-off-1x");
-    small.click("Filter");
-    save(&mut small, "51-few-options-1x");
-    drop(small);
-
+fn filter_bar() {
+    let usual = [
+        Section::FileType,
+        Section::Camera,
+        Section::Lens,
+        Section::Iso,
+    ];
     let fixture = varied();
-    let all = || {
-        Section::ALL
-            .map(|section| section.title().to_owned())
-            .into()
-    };
     let checks = [
         (Section::Ratings, Value::Stars(5)),
         (Section::Ratings, Value::Stars(3)),
-        (Section::Ratings, Value::Missing),
+        (Section::FileType, Value::Type("JPEG".into())),
+        (Section::Lens, Value::Missing),
         (Section::Labels, Value::Missing),
         (Section::Labels, Value::Label(Label::Green)),
-        (Section::FileType, Value::Type("JPEG".into())),
         (Section::Edits, Value::NotEdited),
         (Section::Iso, Value::Iso(400)),
-        (Section::Iso, Value::Iso(1600)),
-        (Section::Iso, Value::Iso(6400)),
-        (Section::Orientation, Value::Landscape),
-        (Section::Orientation, Value::Portrait),
     ];
-    let mut small = window(&fixture, (900.0, 600.0), 1.0);
-    small.until("everything", all_loaded);
-    small.filter_by(&checks);
-    save(&mut small, "52-filter-on-1x");
-    small.click("Filter");
-    save(&mut small, "53-shut-sections-1x");
-    small.app().settings.open_filter_sections = all();
-    save(&mut small, "54-all-sections-1x");
-    drop(small);
+    for (size, scale, name) in [
+        ((900.0, 600.0), 1.0, "900-1x"),
+        ((900.0, 600.0), 2.0, "900-2x"),
+        ((1440.0, 900.0), 1.0, "1440-1x"),
+        ((1440.0, 900.0), 2.0, "1440-2x"),
+        ((2560.0, 1400.0), 1.0, "2560-1x"),
+    ] {
+        let mut window = window(&fixture, size, scale);
+        window.until("everything", all_loaded);
+        save(&mut window, &format!("50-hidden-{name}"));
+        show_filter(&mut window, &usual);
+        save(&mut window, &format!("51-no-checks-{name}"));
+        window.filter_by(&checks[..4]);
+        window.press(Key::ArrowRight);
+        save(&mut window, &format!("52-two-and-two-{name}"));
+        window.app().settings.pins_filter = true;
+        window.filter_by(&checks);
+        window.harness.get_by_label("Camera").hover();
+        save(&mut window, &format!("53-many-checks-{name}"));
+        window.click("Camera");
+        save(&mut window, &format!("54-column-menu-{name}"));
+        window.press(Key::Escape);
+        show_filter(&mut window, &Section::ALL[2..]);
+        window.app().settings.shows_filter = true;
+        save(&mut window, &format!("55-all-columns-{name}"));
+        window.app().settings.shows_filter = false;
+        save(&mut window, &format!("56-hidden-with-checks-{name}"));
+    }
 
-    let mut large = window(&fixture, (1440.0, 900.0), 2.0);
-    large.until("everything", all_loaded);
-    large.press(Key::ArrowRight);
-    large.filter_by(&checks[..5]);
-    large.app().settings.pins_filter = true;
-    large.app().settings.open_filter_sections = all();
-    large.click("Filter");
-    large.harness.hover_at(pos2(200.0, 200.0));
-    save(&mut large, "55-all-sections-2x");
-    // The last options, which are further down.
-    let wheel = Event::MouseWheel {
-        source: MouseWheelSource::Unknown,
-        unit: MouseWheelUnit::Point,
-        delta: vec2(0.0, -5000.0),
-        phase: TouchPhase::Move,
-        modifiers: Modifiers::NONE,
-    };
-    large.harness.event(wheel);
-    save(&mut large, "56-scrolled-2x");
-    drop(large);
-
-    let mut huge = window(&fixture, (2560.0, 1400.0), 1.0);
-    huge.until("everything", all_loaded);
-    huge.filter_by(&checks[..5]);
-    huge.click("Filter");
-    save(&mut huge, "57-large-1x");
-    drop(huge);
+    for number in 0..40 {
+        let rating = format!(r#"xmp:Rating="{}""#, number % 6);
+        fixture.write(&format!("varied_{number:02}.xmp"), sidecar(&rating));
+    }
+    let mut window = on_drive(&fixture, (1440.0, 900.0), 2.0);
+    show_filter(&mut window, &usual);
+    let camera = |name: &str| (Section::Camera, Value::Name(Name::new(name)));
+    window.filter_by(&[
+        checks[0].clone(),
+        checks[1].clone(),
+        camera("Canon EOS R5"),
+        camera("Canon EOS R6 Mark II"),
+    ]);
+    for _ in 0..4 {
+        window.press(Key::ArrowRight);
+    }
+    save(&mut window, "57-for-the-user-2x");
+    drop(window);
 
     let gate = Gate::new();
     let mut config = fixture.window_config();
     config.library.decoder = gate.decoder();
-    config.settings.open_filter_sections = ["Ratings".to_owned()].into();
     let mut loading = Window::new(config, vec2(900.0, 600.0), 1.0);
     loading.app().open(fixture.folder.path().to_owned());
     loading.until("the list", |app| app.selection.visible().len() > 60);
+    show_filter(&mut loading, &[usual[0], usual[1], Section::DateModified]);
     loading.filter_by(&[(Section::Camera, Value::Missing)]);
-    loading.click("Filter");
     save(&mut loading, "58-not-read-yet-1x");
 }
 
@@ -318,7 +323,7 @@ fn described() -> Fixture {
         let usual = usual.filter(|(place, _)| number % (place + 2) == 0);
         keywords.extend(usual.map(|(_, keyword)| (*keyword).to_owned()));
         if number % 9 == 0 {
-            keywords.push("A keyword that is much longer than the menu is wide".to_owned());
+            keywords.push("A keyword that is much longer than a column is wide".to_owned());
         }
         let keywords: Vec<_> = keywords.iter().map(String::as_str).collect();
         let text = about(&keywords, copyrights[number % 3]);
@@ -329,9 +334,9 @@ fn described() -> Fixture {
 
 #[test]
 #[ignore = "writes images to CULLER_FRAMES"]
-fn keyword_menu() {
+fn keyword_column() {
     let fixture = described();
-    let open = ["Keywords", "Copyright", "Color mode"].map(str::to_owned);
+    let columns = [Section::Keywords, Section::Copyright, Section::DateModified];
     let keyword = |text: &str| (Section::Keywords, Value::Name(Name::new(text)));
     for (size, scale, name) in [
         ((900.0, 600.0), 1.0, "900-1x"),
@@ -340,18 +345,12 @@ fn keyword_menu() {
     ] {
         let mut window = window(&fixture, size, scale);
         window.until("everything", all_loaded);
-        window.app().settings.open_filter_sections = open.clone().into();
-        window.click("Filter");
+        show_filter(&mut window, &columns);
         save(&mut window, &format!("60-keywords-{name}"));
-        window.harness.hover_at(pos2(200.0, 300.0));
-        window.harness.event(Event::MouseWheel {
-            source: MouseWheelSource::Unknown,
-            unit: MouseWheelUnit::Point,
-            delta: vec2(0.0, -2000.0),
-            phase: TouchPhase::Move,
-            modifiers: Modifiers::NONE,
-        });
-        save(&mut window, &format!("61-scrolled-{name}"));
+        let list = window.harness.get_by_label("All keywords").rect();
+        window
+            .harness
+            .hover_at(list.center_bottom() + vec2(0.0, 50.0));
         window.harness.event(Event::MouseWheel {
             source: MouseWheelSource::Unknown,
             unit: MouseWheelUnit::Point,
@@ -359,12 +358,9 @@ fn keyword_menu() {
             phase: TouchPhase::Move,
             modifiers: Modifiers::NONE,
         });
-        save(&mut window, &format!("62-end-{name}"));
-        window.press(Key::Escape);
-
+        save(&mut window, &format!("61-end-{name}"));
         window.filter_by(&[keyword("été"), keyword("Ceremony")]);
         window.app().filter.all_keywords = true;
-        window.click("Filter");
         window.harness.get_by_role(Role::TextInput).focus();
         window.harness.run();
         window.harness.event(Event::Text("guest 11".into()));

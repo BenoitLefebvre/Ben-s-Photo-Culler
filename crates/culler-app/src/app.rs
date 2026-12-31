@@ -28,7 +28,7 @@ use crate::textures::Textures;
 use crate::theme;
 use crate::tree::{ChooseFolder, ListVolumes, Root, Tree};
 use crate::ui;
-use crate::ui::filter::MenuState;
+use crate::ui::filter_bar::BarState;
 use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
@@ -129,7 +129,7 @@ pub(crate) struct Summary {
     /// How often the photos have been counted.
     pub number: usize,
     pub rated: usize,
-    /// What the filter menu lists.
+    /// What the filter bar lists.
     pub options: BTreeMap<Section, Options>,
 }
 
@@ -151,7 +151,7 @@ pub struct CullerApp {
     pub quit: Quit,
     pub(crate) grid: GridState,
     pub(crate) panel: PanelState,
-    pub(crate) filter_menu: MenuState,
+    pub(crate) filter_bar: BarState,
     pub(crate) loupe: LoupeState,
     pub(crate) message: Message,
     pub(crate) icons: Icons,
@@ -231,7 +231,7 @@ impl CullerApp {
             quit: Quit::No,
             grid: GridState::default(),
             panel: PanelState::default(),
-            filter_menu: MenuState::default(),
+            filter_bar: BarState::default(),
             loupe: LoupeState::default(),
             message: Message::default(),
             icons,

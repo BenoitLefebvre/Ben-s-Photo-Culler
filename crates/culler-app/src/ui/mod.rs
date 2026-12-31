@@ -2,7 +2,7 @@
 
 pub mod details;
 mod facts;
-pub mod filter;
+pub mod filter_bar;
 pub mod folders;
 pub mod grid;
 mod icon;
@@ -41,6 +41,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     Panel::top("toolbar")
         .frame(bar)
         .show(ui, |ui| toolbar::show(ui, app));
+    filter_bar::show(ui, app);
     Panel::top("path")
         .frame(bar.inner_margin(Margin::symmetric(8, 3)))
         .show(ui, |ui| path_bar::show(ui, app));

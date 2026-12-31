@@ -21,7 +21,7 @@ use crate::{FileKind, Photo};
 
 const SECONDS_PER_DAY: i64 = 86_400;
 
-/// In the order of the menu.
+/// In the order in which they are listed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Section {
     Labels,
@@ -110,7 +110,7 @@ pub enum Value {
     Rejected,
 }
 
-/// How the colors of a file are stored. In the order of the menu.
+/// How the colors of a file are stored. In the order in which they are listed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ColorMode {
     Rgb,
@@ -223,6 +223,19 @@ impl Filter {
         !self.checked.is_empty()
     }
 
+    /// How many values are checked.
+    pub fn count(&self) -> usize {
+        self.checked.values().map(BTreeSet::len).sum()
+    }
+
+    /// Takes back all checks of `section`.
+    pub fn clear(&mut self, section: Section) {
+        self.checked.remove(&section);
+        if section == Section::Keywords {
+            self.all_keywords = false;
+        }
+    }
+
     pub fn is_checked(&self, section: Section, value: &Value) -> bool {
         let checked = self.checked.get(&section);
         checked.is_some_and(|checked| checked.contains(value))
@@ -238,7 +251,7 @@ impl Filter {
         }
     }
 
-    /// The checked values of `section`, in the order of the menu.
+    /// The checked values of `section`, in the order of the list.
     pub fn checked(&self, section: Section) -> Vec<&Value> {
         let mut checked: Vec<_> = self.checked.get(&section).into_iter().flatten().collect();
         checked.sort_by(|a, b| menu_order(a, b));
@@ -260,32 +273,23 @@ impl Filter {
 /// What can be checked in one section.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Options {
-    /// Each value with its number of photos, in the order of the menu.
+    /// Each value with its number of photos, in the order of the list.
     pub values: Vec<(Value, usize)>,
     /// How many photos have to be read before they can be counted here.
     pub unread: usize,
 }
 
 impl Options {
-    /// Takes over the counts of `now`. What is listed stays listed, also when no
-    /// photo is left, and new values are added only if `may_add`. False if some
-    /// are still to be added.
-    pub fn follow(&mut self, now: &Self, may_add: bool) -> bool {
+    /// Takes over the counts of `now`, but lists the same values as before, also
+    /// those without photos. False if there are others now.
+    pub fn recount(&mut self, now: &Self) -> bool {
         self.unread = now.unread;
         let counts = now.values.iter().map(|(value, count)| (value, *count));
         let mut counts: BTreeMap<_, _> = counts.collect();
         for (value, count) in &mut self.values {
             *count = counts.remove(value).unwrap_or(0);
         }
-        if counts.is_empty() || !may_add {
-            return counts.is_empty();
-        }
-        let added = counts
-            .into_iter()
-            .map(|(value, count)| (value.clone(), count));
-        self.values.extend(added);
-        self.values.sort_by(|(a, _), (b, _)| menu_order(a, b));
-        true
+        counts.is_empty()
     }
 }
 
@@ -912,6 +916,38 @@ mod tests {
     }
 
     #[test]
+    fn a_section_is_cleared_with_what_belongs_to_it() {
+        let mut filter = filter(&[
+            (Section::Ratings, Value::Stars(3)),
+            (Section::Ratings, Value::Stars(5)),
+            (Section::Keywords, name("Cake")),
+        ]);
+        filter.all_keywords = true;
+        assert_eq!(filter.count(), 3);
+        filter.clear(Section::Ratings);
+        assert!(filter.all_keywords);
+        assert_eq!(filter.count(), 1);
+        filter.clear(Section::Keywords);
+        assert_eq!(filter, Filter::default());
+    }
+
+    #[test]
+    fn a_recount_lists_the_same_values() {
+        let counted = |values: &[(u8, usize)], unread| Options {
+            values: values
+                .iter()
+                .map(|(stars, n)| (Value::Stars(*stars), *n))
+                .collect(),
+            unread,
+        };
+        let mut listed = counted(&[(5, 1), (3, 2)], 4);
+        assert!(!listed.recount(&counted(&[(4, 1), (3, 3)], 2)));
+        assert_eq!(listed, counted(&[(5, 0), (3, 3)], 2));
+        assert!(listed.recount(&counted(&[(5, 1)], 0)));
+        assert_eq!(listed, counted(&[(5, 1), (3, 0)], 0));
+    }
+
+    #[test]
     fn accents_count_but_not_how_they_are_stored() {
         let lists = ["Zoo", "\u{c9}t\u{e9}", "e\u{301}te\u{301}", "Ete", "Fall"];
         let lists = lists.map(|keyword| vec![keyword.to_owned()]);
@@ -1004,23 +1040,5 @@ mod tests {
         // Also when there is no photo at all.
         let listed = options(&[], &checked, Section::Ratings);
         assert_eq!(listed.values, [(Value::Stars(5), 0), (Value::Stars(3), 0)]);
-    }
-
-    #[test]
-    fn an_open_menu_keeps_its_rows() {
-        let iso = |values: &[(u32, usize)], unread| Options {
-            values: values.iter().map(|&(v, n)| (Value::Iso(v), n)).collect(),
-            unread,
-        };
-        let mut listed = Options::default();
-        assert!(listed.follow(&iso(&[(200, 1), (800, 2)], 5), true));
-        assert_eq!(listed, iso(&[(200, 1), (800, 2)], 5));
-        let now = iso(&[(100, 4), (400, 3), (800, 1)], 2);
-        assert!(!listed.follow(&now, false));
-        assert_eq!(listed, iso(&[(200, 0), (800, 1)], 2));
-        assert!(listed.follow(&now, true));
-        let all = iso(&[(100, 4), (200, 0), (400, 3), (800, 1)], 2);
-        assert_eq!(listed, all);
-        assert!(listed.follow(&now, false), "nothing is left to add");
     }
 }

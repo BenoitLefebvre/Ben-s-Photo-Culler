@@ -1,6 +1,5 @@
 //! What the app remembers between runs.
 
-use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -18,6 +17,7 @@ use crate::zoom::DefaultZoom;
 pub const THUMBNAIL_SIZES: std::ops::RangeInclusive<f32> = 130.0..=420.0;
 pub const FOLDERS_WIDTHS: std::ops::RangeInclusive<f32> = 160.0..=420.0;
 pub const DETAILS_WIDTHS: std::ops::RangeInclusive<f32> = 200.0..=520.0;
+pub const FILTER_HEIGHTS: std::ops::RangeInclusive<f32> = 170.0..=900.0;
 
 /// While something is being dragged, it is saved this long after the end.
 const QUIET: Duration = Duration::from_millis(300);
@@ -42,8 +42,11 @@ pub struct Settings {
     pub auto_advance: bool,
     /// Keep the filter when another folder is opened.
     pub pins_filter: bool,
-    /// The titles of the sections of the filter menu that are open.
-    pub open_filter_sections: BTreeSet<String>,
+    pub shows_filter: bool,
+    pub filter_height: f32,
+    /// The titles of the sections that are columns of the filter bar, from the
+    /// left. Those of a later version are kept, but not shown.
+    pub filter_columns: Vec<String>,
     /// How far a click on a photo zooms in.
     pub default_zoom: DefaultZoom,
     /// Keep the zoom and the position when going to another photo.
@@ -67,9 +70,16 @@ impl Default for Settings {
             sort: Sort::default(),
             auto_advance: false,
             pins_filter: false,
-            open_filter_sections: [Section::Labels, Section::Ratings, Section::FileType]
-                .map(|section| section.title().to_owned())
-                .into(),
+            shows_filter: false,
+            filter_height: 240.0,
+            filter_columns: [
+                Section::FileType,
+                Section::Camera,
+                Section::Lens,
+                Section::Iso,
+            ]
+            .map(|section| section.title().to_owned())
+            .into(),
             default_zoom: DefaultZoom::default(),
             keeps_zoom: false,
             opens_full_screen: false,
@@ -112,6 +122,7 @@ impl Settings {
             (&mut settings.folders_width, FOLDERS_WIDTHS),
             (&mut settings.details_width, DETAILS_WIDTHS),
             (&mut settings.thumbnail_size, THUMBNAIL_SIZES),
+            (&mut settings.filter_height, FILTER_HEIGHTS),
         ] {
             *value = value.clamp(*range.start(), *range.end());
         }
@@ -263,7 +274,9 @@ mod tests {
             },
             auto_advance: true,
             pins_filter: true,
-            open_filter_sections: ["Lens".into()].into(),
+            shows_filter: true,
+            filter_height: 300.0,
+            filter_columns: vec!["Lens".into(), "Something new".into()],
             default_zoom: DefaultZoom::Fill,
             keeps_zoom: true,
             opens_full_screen: true,
@@ -333,14 +346,39 @@ mod tests {
         assert_eq!(settings.thumbnail_size, 180.0);
         assert!(settings.auto_advance && settings.sort.descending);
         assert!(!settings.pins_filter);
-        let open: Vec<_> = settings.open_filter_sections.iter().collect();
-        assert_eq!(open, ["File type", "Labels", "Ratings"]);
+        assert!(!settings.shows_filter);
+        assert_eq!(
+            settings.filter_columns,
+            ["File type", "Camera", "Lens", "ISO"]
+        );
         assert_eq!(settings.default_zoom, DefaultZoom::Actual);
         assert!(!settings.keeps_zoom && !settings.opens_full_screen);
         // A tab of a later version loses only itself.
         std::fs::write(&path, r#"{"tab": "Recent", "favorites": ["/a"]}"#).unwrap();
         let settings = Settings::read(&path);
         assert_eq!((settings.tab, settings.favorites.len()), (Tab::Places, 1));
+    }
+
+    #[test]
+    fn settings_from_the_filter_menu_load_unchanged() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        let text = r#"{"open_filter_sections": ["Labels", "Lens"], "pins_filter": true,
+            "favorites": ["/a"]}"#;
+        std::fs::write(&path, text).unwrap();
+        let expected = Settings {
+            pins_filter: true,
+            favorites: vec!["/a".into()],
+            ..Settings::default()
+        };
+        assert_eq!(Settings::read(&path), expected);
+        std::fs::write(&path, r#"{"filter_height": 5, "filter_columns": []}"#).unwrap();
+        let settings = Settings::read(&path);
+        assert_eq!(settings.filter_height, *FILTER_HEIGHTS.start());
+        assert!(
+            settings.filter_columns.is_empty(),
+            "the user took them all out"
+        );
     }
 
     #[test]

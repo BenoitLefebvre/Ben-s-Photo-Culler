@@ -153,6 +153,14 @@ impl GridState {
         })
     }
 
+    /// Whether all of `cell` is on screen.
+    pub fn shows_whole(&self, cell: &Cell) -> bool {
+        let height = self.layout.map_or(0.0, |layout| layout.cell.y);
+        self.on_screen
+            .iter()
+            .any(|(other, y)| other == cell && *y >= 0.0 && *y + height <= self.height)
+    }
+
     /// To be called when the visible list has changed.
     pub fn list_changed(&mut self) {
         self.is_other_list = true;

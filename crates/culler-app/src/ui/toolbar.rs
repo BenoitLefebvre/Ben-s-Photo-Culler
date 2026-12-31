@@ -3,7 +3,7 @@
 use culler_core::SortKey;
 use eframe::egui::{Align, ComboBox, Layout, Ui, vec2};
 
-use super::{filter, marks};
+use super::{filter_bar, marks};
 use crate::app::CullerApp;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
@@ -12,14 +12,14 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         ui.spacing_mut().item_spacing.x = 6.0;
         panel_button(ui, "folders", true, &mut app.settings.shows_folders);
         gap(ui);
-        filter::button(ui, app);
+        filter_bar::button(ui, app);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             panel_button(ui, "details", false, &mut app.settings.shows_details);
             gap(ui);
             order(ui, app);
             gap(ui);
             let rest = Layout::left_to_right(Align::Center);
-            ui.with_layout(rest, |ui| filter::active(ui, app));
+            ui.with_layout(rest, |ui| filter_bar::active(ui, app));
         });
     });
     if (&filter, sort) != (&app.filter, app.sort) {
