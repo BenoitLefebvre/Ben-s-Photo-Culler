@@ -49,7 +49,7 @@ impl Command {
     pub fn is_mark(&self) -> bool {
         matches!(
             self,
-            Self::Rate(_) | Self::ToggleReject | Self::ToggleLabel(_)
+            Self::Rate(_) | Self::ToggleReject | Self::ToggleLabel(_) | Self::KeepSelected
         )
     }
 }

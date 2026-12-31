@@ -57,7 +57,12 @@ impl CullerApp {
         if is_same {
             said.push(unread.unwrap_or_else(|| self.only_this_left()));
         } else if next.wrapped {
-            said.push("That was the last one. Went on from the start.".to_owned());
+            // One that is not read yet may come after it.
+            let end = match unread {
+                None => "That was the last one. ",
+                Some(_) => "",
+            };
+            said.push(format!("{end}Went on from the start."));
             said.extend(unread);
         }
         // In the grid, that can be seen.

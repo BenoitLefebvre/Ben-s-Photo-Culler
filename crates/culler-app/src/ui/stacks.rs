@@ -2,8 +2,8 @@
 
 use culler_core::PhotoId;
 use eframe::egui::{
-    Align2, Button, Color32, CornerRadius, CursorIcon, Id, Painter, PointerButton, Popup, Pos2,
-    Rect, Role, Sense, Slider, Stroke, StrokeKind, Ui, WidgetInfo, vec2,
+    Align2, Button, Color32, Context, CornerRadius, CursorIcon, Id, Painter, PointerButton, Popup,
+    Pos2, Rect, Role, Sense, Slider, Stroke, StrokeKind, Ui, WidgetInfo, vec2,
 };
 
 use super::{marks, status};
@@ -128,12 +128,21 @@ pub fn number(ui: &Ui, id: PhotoId, name: &str, area: Rect, stack: Option<InStac
 /// A narrower window than this has room for one button only, beside the filters.
 const ROOM_FOR_TWO: f32 = 1000.0;
 
+fn has_two(ctx: &Context) -> bool {
+    ctx.content_rect().width() >= ROOM_FOR_TWO
+}
+
+/// What `controls` takes of the toolbar, with the space around it.
+pub fn room(ctx: &Context) -> f32 {
+    if has_two(ctx) { 58.0 } else { 32.0 }
+}
+
 /// The button for all stacks, and the one for what else there is. In a narrow
 /// window that is one, whose menu has both. From right to left, as this is at the
 /// right end of the bar. Only the width of the window decides how wide it is, or
 /// the filters would move.
 pub fn controls(ui: &mut Ui, app: &mut CullerApp) {
-    let has_two = ui.ctx().content_rect().width() >= ROOM_FOR_TWO;
+    let has_two = has_two(ui.ctx());
     let name = "Options for stacks";
     let more = match has_two {
         true => marks::button(ui, vec2(16.0, 22.0), name, false, |painter, at, color| {

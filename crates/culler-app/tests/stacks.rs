@@ -4,7 +4,9 @@ mod support;
 #[path = "support/window.rs"]
 mod window;
 
-use culler_app::app::Mode;
+use std::os::unix::fs::PermissionsExt;
+
+use culler_app::app::{CullerApp, Mode};
 use culler_core::{Section, SortKey, Value};
 use eframe::egui::accesskit::Role;
 use eframe::egui::{
@@ -59,7 +61,13 @@ fn two_bursts() -> Fixture {
 #[track_caller]
 fn loaded(fixture: &Fixture, count: usize) -> Window {
     let mut window = fixture.window();
-    let is_loaded = |app: &mut culler_app::app::CullerApp| {
+    until_loaded(&mut window, count);
+    window
+}
+
+#[track_caller]
+fn until_loaded(window: &mut Window, count: usize) {
+    let is_loaded = |app: &mut CullerApp| {
         app.library.progress() == (count, count)
             && app
                 .library
@@ -68,8 +76,7 @@ fn loaded(fixture: &Fixture, count: usize) -> Window {
                 .all(|photo| app.library.is_read(photo.id))
     };
     window.until("the photos", is_loaded);
-    until_sorted(&mut window);
-    window
+    until_sorted(window);
 }
 
 /// Lets the grid take in what has changed.
@@ -1223,6 +1230,131 @@ fn only_names_of_selected_photos_are_copied() {
     window.right_click(&label);
     window.click("Copy name without extension");
     window.until_text("1 file name copied, without extensions, not the 1 hidden in their stacks.");
+}
+
+/// A decoder that can be stopped at any time.
+struct Tap {
+    folder: tempfile::TempDir,
+}
+
+impl Tap {
+    fn new() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let script = format!(
+            "#!/bin/sh\necho $$ >> '{0}/running'\n\
+             while [ -e '{0}/closed' ]; do sleep 0.02; done\nexec '{DECODER}'\n",
+            folder.path().display()
+        );
+        let path = folder.path().join("decoder");
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        Self { folder }
+    }
+
+    fn signal(&self, signal: &str) {
+        let running = fs::read_to_string(self.folder.path().join("running")).unwrap();
+        let mut kill = std::process::Command::new("kill");
+        // Some may be gone.
+        let _ = kill.arg(signal).args(running.lines()).output();
+    }
+
+    fn close(&self) {
+        fs::write(self.folder.path().join("closed"), "").unwrap();
+        self.signal("-STOP");
+    }
+
+    fn open(&self) {
+        let _ = fs::remove_file(self.folder.path().join("closed"));
+        self.signal("-CONT");
+    }
+}
+
+impl Drop for Tap {
+    /// A stopped decoder would never notice that the window is gone.
+    fn drop(&mut self) {
+        self.open();
+    }
+}
+
+/// Another program has put five stars into the closed stack's `c`, but that is
+/// not read yet. All others are rated, except for those in `unrated`.
+fn with_one_unread(tap: &Tap, unrated: &[&str]) -> (Fixture, Window) {
+    let fixture = two_bursts();
+    for name in ["a", "b", "d", "e", "f", "g"] {
+        if !unrated.contains(&name) {
+            rated(&fixture, name, 3);
+        }
+    }
+    let mut config = fixture.window_config();
+    config.library.decoder = tap.folder.path().join("decoder");
+    let mut window = fixture.window_with(config);
+    until_loaded(&mut window, 7);
+    assert_eq!(window.shown(), ["a", "b", "e", "f"]);
+    tap.close();
+    let photo = fs::read(fixture.path("c.jpg")).unwrap();
+    let five = sidecar(r#"xmp:Rating="5""#);
+    fixture.write("c.jpg", with_xmp(&photo, &five));
+    window.app().library.refocused();
+    let id = window.id("c");
+    window.until("the change", |app| !app.library.has_marks_answer(id));
+    until_sorted(&mut window);
+    (fixture, window)
+}
+
+#[test]
+fn n_opens_no_stack_for_a_photo_whose_rating_is_not_read_yet() {
+    let tap = Tap::new();
+    let (_fixture, mut window) = with_one_unread(&tap, &[]);
+    window.press(Key::N);
+    window.until_text("Still reading 1 photo.");
+    assert_eq!(window.shown(), ["a", "b", "e", "f"]);
+    assert_eq!(window.selected(), [""; 0]);
+    tap.open();
+    window.until("the rating", |app| app.library.progress() == (7, 7));
+    window.press(Key::N);
+    window.until_text("All photos are reviewed.");
+    assert_eq!(window.rating("c"), STARS(5));
+}
+
+#[test]
+fn n_does_not_call_a_photo_the_last_one_while_others_are_read() {
+    let tap = Tap::new();
+    let (_fixture, mut window) = with_one_unread(&tap, &["a"]);
+    click(&mut window, "b", Modifiers::NONE);
+    window.press(Key::N);
+    assert_eq!(window.selected(), ["a"]);
+    window.until_text("Went on from the start. Still reading 1 photo.");
+    let last = window.harness.query_by_label_contains("the last one");
+    assert!(last.is_none());
+    tap.open();
+}
+
+#[test]
+fn n_and_keeping_the_selected_at_once_reject_nothing() {
+    let fixture = two_bursts();
+    let mut window = loaded(&fixture, 7);
+    click(&mut window, "b", Modifiers::NONE);
+    window.press(Key::G);
+    click(&mut window, "a", Modifiers::NONE);
+    press_at_once(&mut window, &[(Modifiers::NONE, Key::N), (SHIFT, Key::X)]);
+    assert_eq!(window.selected(), ["b"]);
+    assert_eq!(ratings(&mut window, ["b", "c", "d"]), [None; 3]);
+}
+
+#[test]
+fn the_filters_are_in_their_place_from_the_first_frame_on() {
+    let fixture = two_bursts();
+    for width in (900..1500).step_by(10) {
+        let size = vec2(width as f32, 600.0);
+        let mut window = Window::new(fixture.window_config(), size, 1.0);
+        // The harness has drawn several frames already.
+        let context = window.harness.ctx.clone();
+        *window.app() = CullerApp::new(&context, fixture.window_config());
+        window.harness.step();
+        let first = toolbar(&window);
+        window.harness.run_steps(3);
+        assert_eq!(toolbar(&window), first, "at {width}");
+    }
 }
 
 /// The best time of `count` frames, each after `change`, in milliseconds.
