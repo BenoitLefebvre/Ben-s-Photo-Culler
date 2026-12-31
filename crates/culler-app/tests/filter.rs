@@ -680,6 +680,7 @@ fn one_of_many_keywords_is_easy_to_find_and_the_section_to_shut() {
     assert!(header.top() >= list_top && header.bottom() < below.top());
 
     window.click("Keywords");
+    scroll(&mut window, -3000.0);
     let field = window.harness.get_by_role(Role::TextInput);
     field.focus();
     window.harness.run();
@@ -689,6 +690,9 @@ fn one_of_many_keywords_is_easy_to_find_and_the_section_to_shut() {
     let mut expected = vec!["Guest 12 (1)".to_owned()];
     expected.extend((120..130).map(|number| format!("Guest {number} (1)")));
     assert_eq!(options(&window), expected);
+    let first = window.harness.get_by_label("Guest 12 (1)").rect();
+    let field = window.harness.get_by_role(Role::TextInput).rect();
+    assert!(first.top() >= field.bottom(), "the first one is in view");
     window.click("Guest 123 (1)");
     assert_eq!(window.shown(), ["22"]);
     // What is checked stays listed.

@@ -287,6 +287,10 @@ fn show_section(ui: &mut Ui, app: &mut CullerApp, menu: &mut MenuState, section:
         app.filter.toggle(section, value);
     }
     if let Some(search) = search {
+        if search != menu.search {
+            // What is found is listed from here.
+            ui.scroll_to_rect(place, Some(Align::TOP));
+        }
         menu.search = search;
     }
     ui.add_space(3.0);
