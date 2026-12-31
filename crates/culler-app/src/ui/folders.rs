@@ -64,6 +64,12 @@ impl PanelState {
         self.scroll_to = Some((root, folder));
     }
 
+    /// Whether Esc is for the favorite being dragged. One that was let go while
+    /// the panel was hidden is dropped only when the panel is drawn again.
+    pub fn takes_escape(&self, ctx: &egui::Context) -> bool {
+        self.moving.is_some() && ctx.input(|input| input.pointer.any_down())
+    }
+
     /// Where to scroll to in the list of `tab`, which is `height` high, if
     /// anywhere.
     fn target(&mut self, tab: Tab, rows: &[Row], height: f32) -> Option<f32> {

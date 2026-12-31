@@ -780,7 +780,11 @@ impl eframe::App for CullerApp {
         // highlighted yet when the key was pressed.
         let is_replaced = self.focused_cell() != self.seen_focus;
         if !self.quit.is_open() && !is_replaced {
+            let is_dragging = !self.is_full_screen() && self.panel.takes_escape(ui.ctx());
             for command in command::pressed(ui.ctx()) {
+                if command == Command::Back && is_dragging {
+                    continue;
+                }
                 self.run(command);
             }
         }
