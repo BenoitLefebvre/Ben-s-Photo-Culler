@@ -330,7 +330,7 @@ fn the_menu_of_a_photo_has_an_entry_for_it() {
     window.press(Key::C);
     // For the one that is not selected, there is nothing to compare.
     right_click(&mut window, "e");
-    let entry = window.harness.get_by_label("Compare C");
+    let entry = window.harness.get_by_label("Compare");
     assert!(entry.accesskit_node().is_disabled());
 }
 

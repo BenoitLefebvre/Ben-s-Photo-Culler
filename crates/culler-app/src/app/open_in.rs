@@ -17,6 +17,7 @@ use eframe::egui;
 
 use super::shortcuts::is_typing;
 use super::{CullerApp, Mode, Said};
+use crate::command::Command;
 use crate::library::Library;
 use crate::platform;
 pub use crate::platform::App;
@@ -418,6 +419,19 @@ impl CullerApp {
             let recent = &self.settings.recent_apps;
             self.open_in.menu.apps = self.open_in.apps_for(&kinds, recent);
         }
+    }
+
+    /// Whether a key, pressed now, would act on exactly the photos of the menu.
+    pub(crate) fn acts_on_menu(&self, command: &Command) -> bool {
+        let of_key = match command {
+            // Unlike the others, it is for the selection in the loupe too.
+            Command::ToggleCompare if !self.is_comparing() => self.selection.ids(),
+            _ => self.compared_or_targets(),
+        };
+        // Sorting may have changed their order since the menu was opened.
+        let of_menu = &self.open_in.menu.photos;
+        let is_same = || of_key.iter().collect::<HashSet<_>>() == of_menu.iter().collect();
+        of_key == *of_menu || is_same()
     }
 
     /// The originals. Of a RAW and a JPEG taken together, that is the RAW.

@@ -536,11 +536,15 @@ fn the_names_of_the_selected_photos_are_copied() {
     window.right_click("IMG_0413.jpg");
     window.click("Copy 2 names without extensions");
     assert!(has(&window, "2 file names copied, without extensions."));
+    window.right_click("IMG_0413.jpg");
+    let usual = "Copy 2 names without extensions Shift+Cmd+C";
+    window.harness.get_by_label(usual);
+    window.press(Key::Escape);
     let names = copy(&mut window);
     assert_eq!(names.as_deref(), Some("IMG_0411\nIMG_0413"));
     // The menu is about the photo under the pointer.
     window.right_click("IMG_0410.jpg");
-    assert!(has(&window, "Copy name without extension Shift+Cmd+C"));
+    window.harness.get_by_label("Copy name without extension");
     window.click("Copy name");
     assert!(has(&window, "1 file name copied."));
     assert_eq!(window.selected(), ["IMG_0411", "IMG_0413"]);

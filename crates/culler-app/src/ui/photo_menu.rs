@@ -12,6 +12,7 @@ use super::status::{count, plural};
 use super::{clocks, compare, marks, rename};
 use crate::app::CullerApp;
 use crate::app::open_in::App;
+use crate::command::Command;
 use crate::theme;
 
 /// How many apps are in view at most. The others are reached by scrolling.
@@ -141,12 +142,18 @@ fn entry(ui: &mut Ui, app: &App, note: &str) -> Response {
     ui.add(Button::new(text).wrap_mode(TextWrapMode::Truncate))
 }
 
-/// `button` with the keys that do the same, unless they do it to other photos: in
-/// full screen from the compare view, the menu is only about the photo shown.
-pub fn with_keys<'a>(button: Button<'a>, keys: &'a str, app: &CullerApp) -> Button<'a> {
-    match app.is_comparing() && app.is_full_screen() {
-        true => button,
-        false => button.shortcut_text(keys),
+/// `button` with the keys of `command`, if they do the same to the same photos.
+/// Whoever learns them here must not change others with them.
+pub fn with_keys<'a>(button: Button<'a>, command: &Command, app: &CullerApp) -> Button<'a> {
+    let keys = match command {
+        Command::ToggleCompare => "C",
+        Command::CopyNames => "Shift+Cmd+C",
+        Command::Rename => "Shift+Cmd+R",
+        _ => return button,
+    };
+    match app.acts_on_menu(command) {
+        true => button.shortcut_text(keys),
+        false => button,
     }
 }
 
@@ -163,7 +170,7 @@ fn names(ui: &mut Ui, app: &mut CullerApp, photos: &[PhotoId]) {
         let is_usual = app.settings.copies_extensions == with_extensions;
         let mut button = Button::new(text);
         if is_usual {
-            button = with_keys(button, "Shift+Cmd+C", app);
+            button = with_keys(button, &Command::CopyNames, app);
         }
         if ui.add(button).clicked() {
             // For the next time with the keys.

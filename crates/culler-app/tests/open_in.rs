@@ -303,6 +303,7 @@ fn the_default_app_comes_first_then_those_used_last_then_the_others() {
     config.settings.recent_apps = vec![mac.app("Elsewhere"), mac.app("Studio")];
     let mut window = mac.fixture.window_with(config);
     window.until("the photos", |app| app.library.progress() == (5, 5));
+    select(&mut window, &["a"]);
     open_list(&mut window, "a");
     let order = [
         "Viewer (default)",
@@ -552,7 +553,7 @@ fn it_works_in_the_loupe_in_full_screen_and_in_compare() {
     shown(&mut window, &["d.jpg"]);
     // The way back from there, by the same menu.
     click_at(&mut window, middle, PointerButton::Secondary);
-    window.click("Back to comparing C");
+    window.click("Back to comparing");
     assert_eq!(window.app().mode, Mode::Compare);
     assert_eq!(window.app().compared().len(), 3);
     click_at(&mut window, middle, PointerButton::Secondary);
@@ -980,33 +981,71 @@ fn an_app_on_a_drive_that_does_not_answer_holds_nothing_up() {
     assert_eq!(asked.iter().filter(|name| *name == "Far.app").count(), 1);
 }
 
+/// Whether the menu that is open names the keys for comparing, copying names and
+/// renaming.
+#[track_caller]
+fn assert_keys(window: &Window, place: &str, [compare, copy, rename]: [bool; 3]) {
+    let keys = [
+        ("ompar", " C", compare),
+        ("Copy", " Shift+Cmd+C", copy),
+        ("Rename", " Shift+Cmd+R", rename),
+    ];
+    for (entry, keys, expected) in keys {
+        let entries = window.harness.query_all_by_label_contains(entry);
+        let labels = entries.filter_map(|node| node.accesskit_node().label());
+        let labels: Vec<_> = labels.collect();
+        assert!(!labels.is_empty(), "{place}: {entry}");
+        let is_named = labels.iter().any(|label| label.ends_with(keys));
+        assert_eq!(is_named, expected, "{place}: {labels:?}");
+    }
+}
+
 #[test]
-fn full_screen_from_compare_names_no_key_that_is_for_the_others() {
+fn a_key_is_named_only_if_it_acts_on_the_same_photos() {
     let mac = five();
     let mut window = mac.window(5);
     let middle = Pos2::new(560.0, 450.0);
-    select(&mut window, &["b"]);
-    window.press(Key::F);
-    window.harness.run_steps(30);
-    click_at(&mut window, middle, PointerButton::Secondary);
-    window.harness.get_by_label("Copy name Shift+Cmd+C");
-    window.harness.get_by_label("Rename… Shift+Cmd+R");
-    window.press(Key::Escape);
+    let open_here = |window: &mut Window| {
+        window.harness.run_steps(30);
+        click_at(window, middle, PointerButton::Secondary);
+    };
+    open_menu(&mut window, "a");
+    assert_keys(&window, "the grid, nothing selected", [false; 3]);
     window.press(Key::Escape);
     select(&mut window, &["b", "c", "d"]);
-    window.press(Key::C);
-    window.harness.run_steps(30);
-    click_at(&mut window, middle, PointerButton::Secondary);
-    window.harness.get_by_label("Copy 3 names Shift+Cmd+C");
-    window.harness.get_by_label("Rename 3 photos… Shift+Cmd+R");
+    open_menu(&mut window, "c");
+    assert_keys(&window, "the grid, on the selection", [true; 3]);
+    window.press(Key::Escape);
+    open_menu(&mut window, "a");
+    assert_keys(&window, "the grid, beside the selection", [false; 3]);
+    window.press(Key::Escape);
+    // There, C is for the selection, and the others are for the photo shown.
+    window.press(Key::Space);
+    assert_eq!(window.app().mode, Mode::Loupe);
+    open_here(&mut window);
+    assert_keys(&window, "the loupe, of three", [false, true, true]);
     window.press(Key::Escape);
     window.press(Key::F);
-    window.harness.run_steps(30);
-    click_at(&mut window, middle, PointerButton::Secondary);
-    window.harness.get_by_label("1 photo");
-    window.harness.get_by_label("Copy name");
-    window.harness.get_by_label("Rename…");
-    assert!(!has(&window, "Shift+Cmd"));
+    open_here(&mut window);
+    assert_keys(&window, "full screen, of three", [false, true, true]);
+    window.press(Key::Escape);
+    window.press(Key::Escape);
+    window.press(Key::Escape);
+    assert_eq!(window.app().mode, Mode::Grid);
+    window.press(Key::C);
+    open_here(&mut window);
+    assert_keys(&window, "compare", [true; 3]);
+    window.press(Key::Escape);
+    window.press(Key::F);
+    open_here(&mut window);
+    assert_keys(&window, "full screen from compare", [false; 3]);
+    window.press(Key::Escape);
+    window.press(Key::Escape);
+    window.press(Key::Escape);
+    select(&mut window, &["b"]);
+    window.press(Key::Space);
+    open_here(&mut window);
+    assert_keys(&window, "the loupe, of one", [true; 3]);
 }
 
 #[test]
