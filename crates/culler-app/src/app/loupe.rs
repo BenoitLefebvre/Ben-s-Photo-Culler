@@ -10,6 +10,9 @@ use crate::theme;
 use crate::tiles::Tiles;
 use crate::zoom::{View, Zoom};
 
+/// Scrolling with longer pauses than this has begun anew.
+const COASTING: f64 = 0.15;
+
 /// Where to zoom in: around a click, or around the pointer if it is on the
 /// photo.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,6 +28,10 @@ pub(crate) struct LoupeState {
     /// The photo shown, and since when.
     pub photo: Option<PhotoId>,
     pub since: f64,
+    /// When the wheel or trackpad last turned, wherever that was.
+    scrolled: Option<f64>,
+    /// It has not stopped since before the photo was shown.
+    pub is_coasting: bool,
     /// To zoom in or out, as soon as the size of the photo is known.
     pub toggle: Option<Around>,
     pub view: Option<View>,
@@ -61,6 +68,7 @@ impl LoupeState {
         self.leave(keeps_zoom);
         self.photo = Some(photo);
         self.since = now;
+        self.is_coasting = self.scrolled.is_some_and(|time| now - time < COASTING);
     }
 
     /// Frees what belongs to the photo.
@@ -68,7 +76,9 @@ impl LoupeState {
         if !keeps_zoom {
             self.zoom = Zoom::FIT;
         }
-        self.photo = None;
+        if self.photo.take().is_some() {
+            self.toggle = None;
+        }
         self.view = None;
         self.waiting = None;
         self.large.clear();
@@ -94,6 +104,9 @@ pub(crate) struct Message {
     pub said: Option<Said>,
     /// When it was first drawn.
     pub since: Option<f64>,
+    /// How much of the space below is taken by other messages. It stays above
+    /// them, and does not come down when they go.
+    pub raised: f32,
 }
 
 impl CullerApp {
@@ -101,6 +114,7 @@ impl CullerApp {
         self.message = Message {
             said: Some(said),
             since: None,
+            raised: 0.0,
         };
     }
 
@@ -156,6 +170,21 @@ impl CullerApp {
     /// Brings the window in line with what the commands have changed. To be
     /// called in each frame before drawing.
     pub(super) fn update_loupe(&mut self, ctx: &egui::Context) {
+        let (now, scrolls) = ctx.input(|input| {
+            let scrolls = input.smooth_scroll_delta != egui::Vec2::ZERO;
+            (input.time, scrolls)
+        });
+        let state = &mut self.loupe;
+        if state.scrolled.is_none_or(|time| now - time >= COASTING) {
+            state.is_coasting = false;
+        }
+        if scrolls {
+            state.scrolled = Some(now);
+        }
+        // What it says is about a part of the window that is hidden.
+        if self.is_full_screen() && self.quit.is_open() {
+            self.step_back();
+        }
         let is_full = ctx.input(|input| input.viewport().fullscreen);
         let window = &mut self.loupe.window;
         if is_full != Some(true) {

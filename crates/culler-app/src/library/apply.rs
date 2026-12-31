@@ -348,6 +348,8 @@ impl Library {
         state.scan_warning = found.sidecar_problem;
         let photo = &mut self.photos[index];
         photo.paired = found.paired;
+        photo.paired_size = found.paired_size;
+        photo.created = found.created;
         if source != state.source || found.problem.is_some() {
             photo.size = found.size;
             photo.modified = found.modified;

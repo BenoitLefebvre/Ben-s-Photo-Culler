@@ -265,6 +265,9 @@ pub(crate) fn arrange(
 }
 
 fn unpaired(path: PathBuf, kind: FileKind, metadata: io::Result<fs::Metadata>) -> Photo {
+    // Some drives have no such date, or give the first one there is.
+    let created = metadata.as_ref().ok().and_then(|m| m.created().ok());
+    let created = created.filter(|time| *time > SystemTime::UNIX_EPOCH);
     let (size, modified, problem) = match metadata.and_then(|m| Ok((m.len(), m.modified()?))) {
         Ok((size, modified)) => (size, modified, None),
         Err(e) => (0, SystemTime::UNIX_EPOCH, Some(e.to_string())),
@@ -279,7 +282,9 @@ fn unpaired(path: PathBuf, kind: FileKind, metadata: io::Result<fs::Metadata>) -
         paired: Vec::new(),
         kind,
         size,
+        paired_size: 0,
         modified,
+        created,
         xmp: XmpData::default(),
         captured: None,
         captured_nanos: None,
@@ -298,6 +303,7 @@ fn pair(group: Vec<Photo>) -> Vec<Photo> {
         .into_iter()
         .partition(|p| matches!(p.kind, FileKind::Jpeg | FileKind::Heif));
     if let Some(raw) = rest.iter_mut().find(|p| p.kind == FileKind::Raw) {
+        raw.paired_size = companions.iter().map(|p| p.size).sum();
         raw.paired = companions.into_iter().map(|p| p.primary).collect();
     }
     rest

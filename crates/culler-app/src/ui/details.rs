@@ -42,7 +42,7 @@ fn contents(ui: &mut Ui, app: &mut CullerApp, id: PhotoId, selected: &[PhotoId])
     preview(ui, app, id);
     if selected.len() > 1 {
         let sizes = selected.iter().filter_map(|&id| app.photo(id));
-        let total = sizes.map(|photo| photo.size).sum();
+        let total = sizes.map(|photo| photo.size + photo.paired_size).sum();
         ui.label(RichText::new(status::plural(selected.len(), "photo") + " selected").strong());
         rows(ui, &[("Total size", facts::bytes(total))]);
         rating::show(ui, app, id, &app.targets());

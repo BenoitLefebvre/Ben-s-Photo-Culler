@@ -214,7 +214,9 @@ pub(crate) mod tests {
             paired: Vec::new(),
             kind: FileKind::Raw,
             size: 0,
+            paired_size: 0,
             modified: SystemTime::UNIX_EPOCH,
+            created: None,
             sidecar: SidecarPath {
                 path: PathBuf::new(),
                 exists: false,

@@ -14,6 +14,8 @@ use crate::theme;
 const MARKS_TIME: f64 = 1.2;
 /// How long a sentence is shown.
 const TEXT_TIME: f64 = 6.0;
+/// How wide a message may get.
+const WIDTH: f32 = 560.0;
 
 fn frame() -> Frame {
     Frame::new()
@@ -54,11 +56,11 @@ pub fn show(ui: &Ui, app: &mut CullerApp, rect: Rect) {
             Sense::hover()
         })
         .pivot(Align2::CENTER_BOTTOM)
-        .fixed_pos(rect.center_bottom() - vec2(0.0, 22.0))
+        .fixed_pos(rect.center_bottom() - vec2(0.0, app.message.raised + 22.0))
         .constrain_to(rect)
         .fade_in(false);
     let shown = area.show(ui.ctx(), |ui| {
-        ui.set_max_width((rect.width() - 24.0).min(560.0));
+        ui.set_max_width((rect.width() - 24.0).min(WIDTH));
         frame().show(ui, |ui| match said {
             Said::Text(text) => {
                 ui.add(Label::new(text).wrap());
@@ -118,13 +120,14 @@ fn rating_marks(ui: &mut Ui, rating: Option<Rating>) {
 }
 
 /// In full screen the list of problems is hidden, but not that there is one.
-pub fn errors(ui: &Ui, app: &CullerApp, rect: Rect) {
+pub fn errors(ui: &Ui, app: &mut CullerApp, rect: Rect) {
     let new = app
         .library
         .errors()
         .len()
         .checked_sub(app.loupe.known_errors);
-    let mut lines = Vec::new();
+    let mut lines = Vec::from_iter(app.problem.clone());
+    lines.extend(app.settings_problem().map(str::to_owned));
     if let Some(count @ 1..) = new {
         let what = status::plural(count, "rating or label change");
         let verb = if count == 1 { "was" } else { "were" };
@@ -132,11 +135,13 @@ pub fn errors(ui: &Ui, app: &CullerApp, rect: Rect) {
     }
     lines.extend(app.library.notice().map(str::to_owned));
     lines.extend(app.library.folder_fault().map(str::to_owned));
-    lines.extend(app.library.decoder_fault().map(str::to_owned));
+    if app.problem.is_none() {
+        lines.extend(app.library.decoder_fault().map(str::to_owned));
+    }
     if lines.is_empty() {
         return;
     }
-    Area::new(Id::unique("problems in full screen"))
+    let shown = Area::new(Id::unique("problems in full screen"))
         .order(Order::Middle)
         .interactable(false)
         .fixed_pos(rect.left_bottom() + vec2(12.0, -12.0))
@@ -157,6 +162,18 @@ pub fn errors(ui: &Ui, app: &CullerApp, rect: Rect) {
                 });
             });
         });
+    make_room(app, rect, shown.response.rect);
+}
+
+/// Lets the message for a moment go above another one at `place`, if there is no
+/// room beside it.
+fn make_room(app: &mut CullerApp, rect: Rect, place: Rect) {
+    let half = (WIDTH / 2.0).min(rect.width() / 2.0) + 12.0;
+    let middle = rect.center().x - half..=rect.center().x + half;
+    if place.right() > *middle.start() && place.left() < *middle.end() {
+        let height = rect.bottom() - place.top();
+        app.message.raised = app.message.raised.max(height);
+    }
 }
 
 /// Why there is no photo.
@@ -171,7 +188,7 @@ pub fn in_the_middle(ui: &Ui, rect: Rect, text: &str) {
 }
 
 /// Something about the image, in its lower right corner.
-pub fn in_the_corner(ui: &Ui, rect: Rect, text: &str) {
+pub fn in_the_corner(ui: &Ui, app: &mut CullerApp, rect: Rect, text: &str) {
     let width = (rect.width() - 40.0).clamp(80.0, 420.0);
     let font = theme::small();
     let galley = ui
@@ -181,6 +198,7 @@ pub fn in_the_corner(ui: &Ui, rect: Rect, text: &str) {
     let place = Align2::RIGHT_BOTTOM.anchor_size(corner, galley.size());
     announce(ui, place, text);
     let plate = place.expand2(vec2(8.0, 4.0));
+    make_room(app, rect, plate);
     let fill = theme::PANEL.gamma_multiply(0.9);
     ui.painter().rect_filled(plate, CornerRadius::same(4), fill);
     ui.painter().galley(place.min, galley, theme::TEXT);

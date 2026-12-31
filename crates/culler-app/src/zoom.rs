@@ -302,9 +302,10 @@ fn turn(v: Vec2, angle: f32) -> Vec2 {
 }
 
 /// The size in full pixels of the photo that `image` is a smaller version of.
-/// If the photo is known to be of another shape, `image` is of an earlier
-/// state, and keeps its own shape rather than be stretched.
-pub fn full_size(framing: Option<&Framing>, image: (u32, u32)) -> Vec2 {
+/// `is_current` says that it shows the photo as it is now. Then it may be a
+/// little wider or higher, as cameras round the size of previews. An image from
+/// before a change of the crop keeps its own shape rather than be stretched.
+pub fn full_size(framing: Option<&Framing>, image: (u32, u32), is_current: bool) -> Vec2 {
     let image = vec2(image.0 as f32, image.1 as f32);
     let Some(framing) = framing else {
         return image;
@@ -314,14 +315,21 @@ pub fn full_size(framing: Option<&Framing>, image: (u32, u32)) -> Vec2 {
     // Should the orientation be wrong or missing, the other way may fit.
     let fitting = [size, size.yx()]
         .into_iter()
-        .find(|&s| is_same_shape(s, image));
+        .find(|&s| is_same_shape(s, image, is_current));
     fitting.unwrap_or_else(|| image * (size.max_elem() / image.max_elem()).max(1.0))
 }
 
 /// Whether an image of size `image` can be one of `size`, scaled and rounded.
-pub fn is_same_shape(size: Vec2, image: Vec2) -> bool {
+fn is_same_shape(size: Vec2, image: Vec2, is_current: bool) -> bool {
+    /// A little more than the decoder accepts.
+    const PREVIEW: f32 = 0.025;
     let scaled = size * (image.max_elem() / size.max_elem());
-    (scaled - image).abs().max_elem() <= 1.0
+    let allowed = if is_current {
+        (image.max_elem() * PREVIEW).max(1.0)
+    } else {
+        1.0
+    };
+    (scaled - image).abs().max_elem() <= allowed
 }
 
 #[cfg(test)]
@@ -526,18 +534,33 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_of_almost_the_same_shape_stands_for_the_whole_photo() {
+        let framing = Framing {
+            stored: (6000, 4000),
+            orientation: 1,
+            crop: None,
+        };
+        let size = |image, is_current| full_size(Some(&framing), image, is_current);
+        assert_eq!(size((1616, 1080), true), LANDSCAPE);
+        assert_eq!(size((1080, 1616), true), PORTRAIT);
+        // From before a crop, it would be stretched.
+        assert_ne!(size((1616, 1080), false), LANDSCAPE);
+        assert_eq!(size((500, 500), true), vec2(6000.0, 6000.0));
+    }
+
+    #[test]
     fn a_smaller_image_tells_the_way_up_and_keeps_its_shape() {
         let framing = Framing {
             stored: (6000, 4000),
             orientation: 1,
             crop: None,
         };
-        let size = |image| full_size(Some(&framing), image);
+        let size = |image| full_size(Some(&framing), image, false);
         assert_eq!(size((512, 341)), LANDSCAPE);
         // The file says nothing about being upright.
         assert_eq!(size((341, 512)), PORTRAIT);
         // Made before a crop that is new.
         assert_eq!(size((500, 500)), vec2(6000.0, 6000.0));
-        assert_eq!(full_size(None, (60, 40)), vec2(60.0, 40.0));
+        assert_eq!(full_size(None, (60, 40), true), vec2(60.0, 40.0));
     }
 }

@@ -5,7 +5,10 @@ use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use culler_develop::{Geometry, WhitePoint, apply_geometry, develop_preview, output_size};
+use culler_core::{FileKind, kind_of};
+use culler_develop::{
+    Geometry, WhitePoint, apply_geometry, develop_preview, match_tones, output_size,
+};
 use culler_image::{Decoded, DecoderPool, ImageError, Metadata, Want};
 use culler_xmp::XmpData;
 
@@ -32,7 +35,7 @@ pub(crate) fn work(tools: &Tools) {
                 let mut decoded = false;
                 let image = guarded(|| tools.make(&job, size, look, place, &mut decoded));
                 let Some(image) = image.transpose() else {
-                    tools.queue.put_back(job);
+                    tools.queue.put_back(job, place);
                     continue;
                 };
                 let is_wanted = tools.queue.is_wanted(&job);
@@ -94,10 +97,13 @@ impl Tools {
             }
         }
         let decoded = self.decode(job, size, place);
-        let Some(decoded) = decoded.map_err(|error| problem(source, &error))? else {
+        let Some(mut decoded) = decoded.map_err(|error| problem(source, &error))? else {
             return Ok(None);
         };
         *used_decoder = true;
+        if size == Size::Full {
+            self.give_camera_tones(source, &mut decoded);
+        }
         let mut image = apply_geometry(
             &decoded.pixels,
             &geometry(&job.recipe, decoded.orientation),
@@ -119,12 +125,30 @@ impl Tools {
         Ok(Some(Made::Pixels(Arc::new(image))))
     }
 
+    /// A photo developed from the RAW is darker and paler than the camera's own
+    /// picture, which the smaller images show and for which edits are meant.
+    /// Smaller images need this only if there is no such picture.
+    fn give_camera_tones(&self, source: &Source, decoded: &mut Decoded) {
+        /// More than enough for the tones, and quick to decode.
+        const EDGE: u32 = 512;
+        if decoded.from_preview || kind_of(&source.path) != Some(FileKind::Raw) {
+            return;
+        }
+        let want = Want::Preview { min_edge: EDGE };
+        // Without it, the photo is still good for judging sharpness.
+        if let Ok(Some(preview)) = self.decoder.modest_image(&source.path, want)
+            && preview.from_preview
+        {
+            match_tones(&mut decoded.pixels, &preview.pixels);
+        }
+    }
+
     /// Decodes the photo large enough for an image of this `size`.
     fn decode(&self, job: &Job, size: Size, place: Place) -> Result<Option<Decoded>, ImageError> {
         let path = &job.source.path;
         let decode = |want| match place {
-            Place::Ahead => self.decoder.modest_image(path, want),
-            Place::Now | Place::LargeAhead => self.decoder.image(path, want).map(Some),
+            Place::Now | Place::Ahead => self.decoder.modest_image(path, want),
+            Place::LargeNow | Place::LargeAhead => self.decoder.image(path, want).map(Some),
         };
         let Some(edge) = size.max_edge() else {
             return decode(Want::Full);

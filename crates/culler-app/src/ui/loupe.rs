@@ -1,7 +1,5 @@
 //! One large photo, which can be zoomed and moved.
 
-use std::sync::Arc;
-
 use culler_core::PhotoId;
 use culler_image::PixelBuf;
 use eframe::egui::{
@@ -13,12 +11,12 @@ use super::{loupe_bar, message};
 use crate::app::{Around, CullerApp, Said};
 use crate::library::{ImageState, Size};
 use crate::theme;
-use crate::zoom::{View, Zoom, full_size, is_same_shape};
+use crate::zoom::{View, Zoom, full_size};
 
 /// Scrolling this many points up doubles the zoom, about.
 const SCROLL: f32 = 150.0;
-/// How long a photo is shown before all of its pixels are decoded only to fit a
-/// large screen. While stepping through photos, that would be work for nothing.
+/// How long a photo is shown before all of its pixels are decoded. While stepping
+/// through photos, that would be work for nothing.
 const REST: f64 = 0.3;
 /// Shorter waits are not worth a mark that flickers.
 const PATIENCE: f64 = 0.15;
@@ -50,6 +48,8 @@ pub fn show_full_screen(ui: &mut Ui, app: &mut CullerApp) {
 struct Images {
     large: ImageState,
     thumbnail: Option<eframe::egui::TextureHandle>,
+    /// The better one shows the photo as it is now, not before a new crop.
+    is_current: bool,
 }
 
 fn photo(ui: &mut Ui, app: &mut CullerApp) {
@@ -79,7 +79,15 @@ fn photo(ui: &mut Ui, app: &mut CullerApp) {
             .textures
             .get(ui.ctx(), &mut app.library, id, Size::Grid, app.look),
     };
-    let images = Images { large, thumbnail };
+    let best = match large {
+        ImageState::Ready(_) => Size::Large,
+        _ => Size::Grid,
+    };
+    let images = Images {
+        large,
+        thumbnail,
+        is_current: app.library.current_image(id, best, app.look).is_some(),
+    };
     let Some((size, is_known)) = size_of(app, id, &images) else {
         app.loupe.view = None;
         nothing_to_show(ui, rect, images.large);
@@ -108,7 +116,7 @@ fn size_of(app: &CullerApp, id: PhotoId, images: &Images) -> Option<(eframe::egu
         _ => return None,
     };
     let framing = app.library.framing(id);
-    let size = full_size(framing.as_ref(), shape);
+    let size = full_size(framing.as_ref(), shape, images.is_current);
     let is_known = framing.is_some() || app.library.is_read(id);
     // The photo may be much larger than this image of it, and fills the space
     // then. For a small one it is clear that this is all.
@@ -140,7 +148,7 @@ fn interact(ui: &Ui, app: &mut CullerApp, response: &Response, view: &View) -> O
     }
     None.or_else(|| toggle(ui, app, response, view))
         .or_else(|| drag(ui, response, view))
-        .or_else(|| scroll(ui, response, view))
+        .or_else(|| scroll(ui, app.loupe.is_coasting, response, view))
 }
 
 fn toggle(ui: &Ui, app: &mut CullerApp, response: &Response, view: &View) -> Option<Zoom> {
@@ -188,12 +196,18 @@ fn drag(ui: &Ui, response: &Response, view: &View) -> Option<Zoom> {
     (by != vec2(0.0, 0.0)).then(|| view.panned(by))
 }
 
-fn scroll(ui: &Ui, response: &Response, view: &View) -> Option<Zoom> {
+fn scroll(ui: &Ui, is_coasting: bool, response: &Response, view: &View) -> Option<Zoom> {
     if !response.contains_pointer() {
         return None;
     }
     let by = ui.input(|input| {
-        let turned = 2_f32.powf(input.smooth_scroll_delta.y / SCROLL);
+        // Trackpads go on for a while, which was meant for what was there before.
+        let turned = if is_coasting {
+            0.0
+        } else {
+            input.smooth_scroll_delta.y
+        };
+        let turned = 2_f32.powf(turned / SCROLL);
         turned * input.zoom_delta()
     });
     let at = ui.ctx().pointer_hover_pos()?;
@@ -239,40 +253,35 @@ fn paint(
     let largest = Size::Large.max_edge().map_or(f32::MAX, |edge| edge as f32);
     let wants_full = view.size().max_elem() > largest && on_screen > largest + 1.0;
     let rest = REST - (now - app.loupe.since);
+    // Not with another image of an earlier state behind it.
+    let full = app.library.current_image(id, Size::Full, app.look);
+    let full = full.filter(|_| images.is_current || images.thumbnail.is_none());
     if !wants_full || images.large == ImageState::Loading {
         app.loupe.full.clear();
-    } else if view.is_fit() && rest > 0.0 {
-        let rest = std::time::Duration::from_secs_f64(rest);
-        ui.ctx().request_repaint_after(rest);
+    } else if let Some(image) = full {
+        let tiles = &mut app.loupe.full;
+        is_waiting |= !tiles.update(ui.ctx(), &image, factor(&image), visible, false);
+        tiles.paint(&painter, &image, view.rect());
+        if (image.width as f32) < view.size().x - 1.0 {
+            shortcoming = Some("the file has no more pixels that can be read".into());
+        }
+        prepare_neighbours(app, view, near);
     } else {
-        match app.library.image(id, Size::Full, app.look) {
-            ImageState::Ready(image) if is_version_of(&image, view) => {
-                let tiles = &mut app.loupe.full;
-                is_waiting |= !tiles.update(ui.ctx(), &image, factor(&image), visible, false);
-                tiles.paint(&painter, &image, view.rect());
-                if (image.width as f32) < view.size().x - 1.0 {
-                    shortcoming = Some("the file has no more pixels that can be read".into());
-                }
-                prepare_neighbours(app, view, near);
-            }
-            ImageState::Failed(reason) => {
-                app.loupe.full.clear();
-                shortcoming = Some(reason);
-            }
-            ImageState::Missing => app.loupe.full.clear(),
-            _ => {
-                app.loupe.full.clear();
-                is_waiting = true;
+        app.loupe.full.clear();
+        if rest > 0.0 {
+            // Zoomed in, it can be seen that something is still to come.
+            is_waiting |= !view.is_fit();
+            let rest = std::time::Duration::from_secs_f64(rest);
+            ui.ctx().request_repaint_after(rest);
+        } else {
+            match app.library.image(id, Size::Full, app.look) {
+                ImageState::Failed(reason) => shortcoming = Some(reason),
+                ImageState::Missing => {}
+                ImageState::Loading | ImageState::Ready(_) => is_waiting = true,
             }
         }
     }
     mark(ui, app, rect, is_waiting, shortcoming.as_deref());
-}
-
-/// Whether an image shows the photo in the same shape. If not, it is from before
-/// a change of the crop.
-fn is_version_of(image: &Arc<PixelBuf>, view: &View) -> bool {
-    is_same_shape(view.size(), vec2(image.width as f32, image.height as f32))
 }
 
 /// With the zoom kept, the next photo needs all of its pixels too.
@@ -291,7 +300,7 @@ fn mark(ui: &Ui, app: &mut CullerApp, rect: Rect, is_waiting: bool, shortcoming:
     if !is_waiting {
         app.loupe.waiting = None;
         if let Some(reason) = shortcoming {
-            message::in_the_corner(ui, rect, &format!("Not at full sharpness: {reason}"));
+            message::in_the_corner(ui, app, rect, &format!("Not at full sharpness: {reason}"));
         }
         return;
     }
@@ -301,7 +310,7 @@ fn mark(ui: &Ui, app: &mut CullerApp, rect: Rect, is_waiting: bool, shortcoming:
         let left = std::time::Duration::from_secs_f64(left);
         ui.ctx().request_repaint_after(left);
     } else {
-        message::in_the_corner(ui, rect, "Loading…");
+        message::in_the_corner(ui, app, rect, "Loading…");
     }
 }
 

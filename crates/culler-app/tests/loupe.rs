@@ -1,5 +1,7 @@
 //! The details of a photo, and one large photo: zoom, full screen, look.
 
+#[path = "support/raw.rs"]
+mod raw;
 mod support;
 #[path = "support/window.rs"]
 mod window;
@@ -8,6 +10,7 @@ use std::sync::OnceLock;
 
 use culler_app::app::Mode;
 use culler_app::library::Look;
+use culler_app::quit::Quit;
 use culler_app::zoom::{DefaultZoom, View};
 use culler_core::RatingFilter;
 use eframe::egui::{
@@ -649,9 +652,7 @@ fn escape_leaves_full_screen_from_any_state() {
     let mut window = fixture.loaded_window(2);
     window.press(Key::ArrowRight);
     window.press(Key::F);
-    window
-        .harness
-        .get_by_label_contains("This photo cannot be shown");
+    window.until_text("This photo cannot be shown");
     let off = told(&mut window, |window| tap(window, Key::Escape));
     assert_eq!(off, [false]);
     assert!(!window.app().is_full_screen());
@@ -895,6 +896,259 @@ fn quick_third(window: &mut Window, pos: Pos2) {
     window.harness.input_mut().time = None;
 }
 
+// What the review found
+
+/// Draws a frame at `time`.
+fn frame_at(window: &mut Window, time: f64) {
+    window.harness.input_mut().time = Some(time);
+    window.harness.step();
+    window.harness.input_mut().time = None;
+}
+
+fn time(window: &Window) -> f64 {
+    window.harness.ctx.input(|input| input.time)
+}
+
+/// Turns the wheel a little and draws a frame, 20 ms after the one before.
+fn coast(window: &mut Window) {
+    window.harness.event(Event::MouseWheel {
+        unit: MouseWheelUnit::Point,
+        delta: vec2(0.0, 12.0),
+        phase: TouchPhase::Move,
+        source: MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    });
+    let now = time(window) + 0.02;
+    frame_at(window, now);
+}
+
+#[test]
+fn a_raw_with_a_preview_of_a_slightly_different_shape_gets_sharp() {
+    let fixture = Fixture::new();
+    let preview = RgbImage::from_pixel(1616, 1080, Rgb([150, 150, 150]));
+    let file = raw::dng(
+        (3000, 2000),
+        |_, _| 12000,
+        &jpeg(&preview, None),
+        (1616, 1080),
+    );
+    fixture.write("a.dng", file);
+    let mut window = opened(&fixture, 1);
+    let whole = view(&mut window);
+    assert_eq!(whole.size(), vec2(3000.0, 2000.0));
+    let few = window.app().loupe_textures();
+    window.press(Key::Z);
+    let before = view(&mut window);
+    let id = window.id("a");
+    window.until("every pixel", |app| {
+        app.library.has_image(id, Size::Full, Look::Edited)
+    });
+    window.harness.run_steps(20);
+    assert!(window.harness.query_by_label("Loading…").is_none());
+    assert!(window.app().loupe_textures() > few);
+    assert_eq!(view(&mut window), before);
+}
+
+#[test]
+fn a_photo_passed_while_zoomed_is_not_decoded_completely() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    // So that the large image of the last one is there at once.
+    for key in [
+        Key::ArrowRight,
+        Key::ArrowRight,
+        Key::ArrowLeft,
+        Key::ArrowLeft,
+    ] {
+        window.press(key);
+        settled(&mut window);
+    }
+    window.press(Key::Z);
+    window.app().settings.keeps_zoom = true;
+    let (a, c) = (window.id("a"), window.id("c"));
+    window.until("every pixel", |app| {
+        app.library.has_image(a, Size::Full, Look::Edited)
+    });
+    let asked = |window: &mut Window| {
+        let library = &mut window.app().library;
+        library.is_on_its_way(c, Size::Full, Look::Edited)
+            || library.has_image(c, Size::Full, Look::Edited)
+    };
+    let start = time(&window);
+    window.harness.input_mut().time = Some(start + 0.02);
+    tap(&mut window, Key::ArrowRight);
+    window.harness.input_mut().time = Some(start + 0.04);
+    tap(&mut window, Key::ArrowRight);
+    assert_eq!(window.selected(), ["c"]);
+    frame_at(&mut window, start + 0.06);
+    assert_eq!(view(&mut window).factor(), 1.0);
+    assert!(!asked(&mut window));
+    frame_at(&mut window, start + 0.5);
+    assert!(asked(&mut window));
+}
+
+#[test]
+fn a_zoom_asked_for_while_loading_is_not_for_the_next_photo() {
+    let fixture = large();
+    let gate = Gate::new();
+    let mut config = fixture.window_config();
+    config.library.decoder = gate.decoder();
+    let mut window = fixture.window_with(config);
+    window.until("the list", |app| app.selection.visible().len() == 3);
+    window.press(Key::ArrowRight);
+    window.press(Key::Space);
+    window.press(Key::Z);
+    window.press(Key::ArrowRight);
+    gate.open();
+    settled(&mut window);
+    assert_eq!(window.selected(), ["b"]);
+    assert!(view(&mut window).is_fit());
+}
+
+#[test]
+fn scrolling_that_goes_on_from_before_does_not_zoom() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    window.press(Key::ArrowRight);
+    settled(&mut window);
+    window.press(Key::ArrowLeft);
+    let at = view(&mut window).rect().center();
+    window.harness.hover_at(at);
+    window.harness.run_steps(8);
+    let middle = view(&mut window).factor();
+    coast(&mut window);
+    coast(&mut window);
+    assert!(view(&mut window).factor() > middle, "it is about zooming");
+    let now = time(&window) + 0.02;
+    window.harness.input_mut().time = Some(now);
+    tap(&mut window, Key::ArrowRight);
+    for _ in 0..40 {
+        coast(&mut window);
+    }
+    assert!(view(&mut window).is_fit());
+    // After a pause it is meant for this photo.
+    window.harness.run_steps(3);
+    coast(&mut window);
+    coast(&mut window);
+    assert!(!view(&mut window).is_fit());
+}
+
+#[test]
+fn the_upper_part_of_a_photo_in_full_screen_can_be_used() {
+    let fixture = large();
+    let mut window = opened(&fixture, 3);
+    window.press(Key::F);
+    let is_there = |window: &mut Window| {
+        window.harness.run_steps(3);
+        window.harness.query_by_label("Default zoom").is_some()
+    };
+    window.harness.hover_at(pos2(600.0, 45.0));
+    assert!(!is_there(&mut window));
+    window.harness.hover_at(pos2(600.0, 2.0));
+    assert!(is_there(&mut window));
+    // Below the menu bar of the system, which comes out there too.
+    window.harness.hover_at(pos2(600.0, 60.0));
+    assert!(is_there(&mut window));
+    window.harness.hover_at(pos2(600.0, 200.0));
+    assert!(!is_there(&mut window));
+
+    // Dragging the photo there does not bring it out.
+    window.press(Key::Z);
+    window.harness.hover_at(pos2(600.0, 300.0));
+    pointer(&window, pos2(600.0, 300.0), true);
+    window.harness.run_steps(2);
+    window.harness.hover_at(pos2(600.0, 5.0));
+    assert!(!is_there(&mut window));
+    pointer(&window, pos2(600.0, 5.0), false);
+    assert!(is_there(&mut window));
+}
+
+#[test]
+fn messages_do_not_cover_each_other() {
+    let fixture = five();
+    let mut window = opened(&fixture, 5);
+    window.press(Key::Num2);
+    window.press(Key::ArrowRight);
+    window.press(Key::F);
+    let folder = fixture.folder.path();
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+    window.press(Key::Num3);
+    window.until("the error", |app| !app.library.errors().is_empty());
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    // Narrow, as with a long name in a wider window.
+    window.harness.set_size(vec2(700.0, 500.0));
+    window.press(Key::ArrowRight);
+    window.press_with(CMD, Key::Z);
+    window.harness.run_steps(2);
+    let error = window
+        .harness
+        .get_by_label_contains("not saved. Esc")
+        .rect();
+    let undone = window.harness.get_by_label_contains("Undone").rect();
+    assert!(
+        !error.expand(6.0).intersects(undone.expand(6.0)),
+        "{error:?} {undone:?}"
+    );
+}
+
+#[test]
+fn a_message_does_not_cover_that_the_photo_is_loading() {
+    let fixture = large();
+    let long = "20260102_120001-0500_IMG_0001.jpg";
+    fs::rename(fixture.path("a.jpg"), fixture.path(long)).unwrap();
+    let mut window = real_window(&fixture, 3, vec2(900.0, 600.0), 1.0);
+    window.press(Key::ArrowRight);
+    window.press(Key::Num2);
+    window.press(Key::Space);
+    window.press(Key::ArrowRight);
+    settled(&mut window);
+    window.press_with(CMD, Key::Z);
+    window.press(Key::Z);
+    let Some(loading) = window.harness.query_by_label("Loading…") else {
+        panic!("the photo was too quick for this test");
+    };
+    let loading = loading.rect();
+    let undone = window.harness.get_by_label_contains("Undone").rect();
+    assert!(
+        !loading.expand(4.0).intersects(undone.expand(6.0)),
+        "{loading:?} {undone:?}"
+    );
+}
+
+#[test]
+fn the_question_on_quitting_ends_full_screen() {
+    let fixture = five();
+    let mut window = opened(&fixture, 5);
+    window.press(Key::F);
+    window.app().quit = Quit::AskFailed;
+    window.harness.run_steps(2);
+    assert!(!window.app().is_full_screen());
+    window.click("Do not quit");
+    assert_eq!(window.app().mode, Mode::Loupe);
+}
+
+#[test]
+fn full_screen_tells_that_the_settings_are_not_saved() {
+    let fixture = five();
+    let mut window = opened(&fixture, 5);
+    window.press(Key::F);
+    let file = fixture.settings_file();
+    let folder = file.parent().unwrap();
+    fs::create_dir_all(folder).unwrap();
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+    window.app().settings.keeps_zoom = true;
+    let start = Instant::now();
+    while window.harness.query_by_label_contains("settings").is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "it does not say so"
+        );
+        window.harness.run_steps(1);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 // To look at, and to measure
 
 fn folder_from(variable: &str) -> PathBuf {
@@ -999,6 +1253,17 @@ fn frames_of_real_photos() {
         window.harness.hover_at(pos2(size.x / 2.0, 20.0));
         window.harness.run_steps(8);
         save(&mut window, "09-full-screen-bar");
+        window.harness.hover_at(pos2(size.x / 2.0, size.y / 2.0));
+        let folder = fixture.folder.path();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+        window.press(Key::Num5);
+        window.until("the error", |app| !app.library.errors().is_empty());
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        window.press(Key::Num4);
+        window.press(Key::ArrowLeft);
+        settled(&mut window);
+        window.press_with(CMD, Key::Z);
+        save(&mut window, "10-full-screen-problem");
     }
 }
 
