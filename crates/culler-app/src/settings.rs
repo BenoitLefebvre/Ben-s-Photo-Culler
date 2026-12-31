@@ -65,7 +65,11 @@ pub struct Settings {
     /// Keep the filter when another folder is opened.
     pub pins_filter: bool,
     pub shows_filter: bool,
-    pub filter_height: f32,
+    /// `None` until the user has dragged the edge of the filter bar. It is as tall
+    /// as its columns need then.
+    pub filter_height: Option<f32>,
+    /// Missing in the files of versions in which it always had a height.
+    pub knows_fitting_filter: bool,
     /// The titles of the sections that are columns of the filter bar, from the
     /// left. Those of a later version are kept, but not shown.
     pub filter_columns: Vec<String>,
@@ -80,6 +84,10 @@ pub struct Settings {
     pub keeps_zoom: bool,
     /// Space opens a photo in full screen at once.
     pub opens_full_screen: bool,
+    /// Mark where the camera focused.
+    pub shows_focus: bool,
+    /// Mark what is pure white or pure black.
+    pub shows_warnings: bool,
     /// Show photos taken in quick succession as one.
     pub stacks: bool,
     /// How long after the one before a photo still belongs to a stack.
@@ -116,7 +124,8 @@ impl Default for Settings {
             auto_advance: false,
             pins_filter: false,
             shows_filter: false,
-            filter_height: 240.0,
+            filter_height: None,
+            knows_fitting_filter: true,
             filter_columns: [
                 Section::Edits,
                 Section::Sharpness,
@@ -132,6 +141,8 @@ impl Default for Settings {
             default_zoom: DefaultZoom::default(),
             keeps_zoom: false,
             opens_full_screen: false,
+            shows_focus: false,
+            shows_warnings: false,
             stacks: true,
             stack_gap: 0.5,
             clocks: Clocks::default(),
@@ -179,11 +190,13 @@ impl Settings {
             (&mut settings.details_width, DETAILS_WIDTHS),
             (&mut settings.thumbnail_size, THUMBNAIL_SIZES),
             (&mut settings.strip_size, STRIP_SIZES),
-            (&mut settings.filter_height, FILTER_HEIGHTS),
             (&mut settings.stack_gap, STACK_GAPS),
         ] {
             *value = value.clamp(*range.start(), *range.end());
         }
+        let (least, greatest) = FILTER_HEIGHTS.into_inner();
+        let height = &mut settings.filter_height;
+        *height = height.map(|height| height.clamp(least, greatest));
         settings
     }
 
@@ -194,6 +207,7 @@ impl Settings {
             (Section::Edits, has_no("knows_edits_column")),
             (Section::Sharpness, has_no("knows_sharpness_column")),
         ];
+        let had_height = has_no("knows_fitting_filter");
         let mut good = Map::new();
         for (name, value) in fields {
             good.insert(name.clone(), value);
@@ -203,6 +217,10 @@ impl Settings {
                     good.remove(&name);
                 }
             }
+        }
+        // It was that high unless the user had dragged it.
+        if had_height && settings.filter_height == Some(240.0) {
+            settings.filter_height = None;
         }
         let columns = &mut settings.filter_columns;
         for (section, is_new) in new {
@@ -351,13 +369,16 @@ mod tests {
             auto_advance: true,
             pins_filter: true,
             shows_filter: true,
-            filter_height: 300.0,
+            filter_height: Some(300.0),
+            knows_fitting_filter: true,
             filter_columns: vec!["Shutter speed".into(), "Something new".into()],
             knows_edits_column: true,
             knows_sharpness_column: true,
             default_zoom: DefaultZoom::Fill,
             keeps_zoom: true,
             opens_full_screen: true,
+            shows_focus: true,
+            shows_warnings: true,
             stacks: false,
             stack_gap: 1.5,
             clocks: {
@@ -473,6 +494,7 @@ mod tests {
         );
         assert_eq!(settings.default_zoom, DefaultZoom::Actual);
         assert!(!settings.keeps_zoom && !settings.opens_full_screen);
+        assert!(!settings.shows_focus && !settings.shows_warnings);
         assert!(settings.stacks);
         assert_eq!(settings.stack_gap, 0.5);
         assert_eq!(settings.clocks, Clocks::default());
@@ -499,8 +521,54 @@ mod tests {
         assert_eq!(Settings::read(&path), expected);
         std::fs::write(&path, r#"{"filter_height": 5, "filter_columns": []}"#).unwrap();
         let settings = Settings::read(&path);
-        assert_eq!(settings.filter_height, *FILTER_HEIGHTS.start());
+        assert_eq!(settings.filter_height, Some(*FILTER_HEIGHTS.start()));
         assert_eq!(settings.filter_columns, ["Edits", "Sharpness"]);
+    }
+
+    #[test]
+    fn a_filter_height_from_before_counts_as_dragged_unless_it_was_the_usual_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        for (text, expected) in [
+            (r#"{"auto_advance": true}"#, None),
+            (r#"{"filter_height": 240.0}"#, None),
+            (r#"{"filter_height": 241.0}"#, Some(241.0)),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(Settings::read(&path).filter_height, expected, "{text}");
+        }
+        for height in [None, Some(240.0)] {
+            let settings = Settings {
+                filter_height: height,
+                ..Settings::default()
+            };
+            settings.write(&path).unwrap();
+            assert_eq!(Settings::read(&path).filter_height, height);
+        }
+    }
+
+    #[test]
+    fn a_file_that_knows_only_some_of_the_newest_settings_loads() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        for (text, view, shows_focus) in [
+            (
+                r#"{"view": "Filmstrip", "strip_size": 200.0, "filter_height": 240.0}"#,
+                View::Filmstrip,
+                false,
+            ),
+            (
+                r#"{"shows_focus": true, "filter_height": null, "knows_fitting_filter": true}"#,
+                View::Gallery,
+                true,
+            ),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let settings = Settings::read(&path);
+            assert_eq!(settings.view, view, "{text}");
+            assert_eq!(settings.shows_focus, shows_focus, "{text}");
+            assert_eq!(settings.filter_height, None, "{text}");
+        }
     }
 
     #[test]

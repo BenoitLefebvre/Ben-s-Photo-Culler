@@ -33,6 +33,7 @@ mod stacks;
 pub(crate) mod status;
 mod tile;
 mod toolbar;
+mod view;
 mod views;
 
 use std::ops::RangeInclusive;
@@ -260,7 +261,7 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
     {
         app.run(Command::ToggleLook);
     }
-    if app.inspection.shows_warnings && app.mode != Mode::Loupe && !app.is_strip() {
+    if app.settings.shows_warnings && app.mode != Mode::Loupe && !app.is_strip() {
         inspect::note(ui, app);
     }
     match app.mode {

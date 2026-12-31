@@ -223,6 +223,9 @@ pub struct CullerApp {
     /// In the filmstrip, the focus is on the first photo, whichever that is, until the
     /// folder is loaded or the user does something. See `follow_first`.
     follows_first: bool,
+    /// Which side panels, the folders and the details, the key has hidden. `None` once
+    /// one of them is there again.
+    hidden_panels: Option<(bool, bool)>,
     /// The folder to focus once those in the open one are known.
     arriving: Option<PathBuf>,
     pub(crate) textures: Textures,
@@ -337,6 +340,7 @@ impl CullerApp {
             tile: None,
             last_tile: None,
             follows_first: false,
+            hidden_panels: None,
             arriving: None,
             textures: Textures::default(),
             tree,
@@ -484,8 +488,9 @@ impl CullerApp {
             Command::ToggleFocus => self.toggle_focus(),
             Command::ZoomToFocus => self.loupe.toggle = Some(Around::Focus),
             Command::ToggleWarnings => {
-                self.inspection.shows_warnings = !self.inspection.shows_warnings;
+                self.settings.shows_warnings = !self.settings.shows_warnings;
             }
+            Command::TogglePanels => self.toggle_panels(),
             Command::Undo => {
                 let hint = self.library.next_undo();
                 if self.may_change_files(hint, "undo it", "Cmd+Z") {
@@ -518,6 +523,23 @@ impl CullerApp {
         }
         self.library.notify(question);
         false
+    }
+
+    /// Hides both side panels. If there is none, those come back that this hid, or
+    /// both if it did not hide them.
+    fn toggle_panels(&mut self) {
+        if self.is_full_screen() {
+            return;
+        }
+        let shown = (self.settings.shows_folders, self.settings.shows_details);
+        let next = match shown {
+            (false, false) => self.hidden_panels.take().unwrap_or((true, true)),
+            _ => {
+                self.hidden_panels = Some(shown);
+                (false, false)
+            }
+        };
+        (self.settings.shows_folders, self.settings.shows_details) = next;
     }
 
     fn move_focus(&mut self, dx: isize, dy: isize, extend: bool) {
@@ -690,20 +712,7 @@ impl CullerApp {
         if !self.is_settling {
             return;
         }
-        let delay = ctx.options(|options| options.input_options.max_double_click_delay) as f32;
-        let (is_down, since) = ctx.input(|input| {
-            let pointer = &input.pointer;
-            let since = pointer.time_since_last_click();
-            let since = since.min(pointer.time_since_last_movement());
-            (pointer.any_down(), since)
-        });
-        if is_down {
-            // Letting go draws a frame.
-            return;
-        }
-        if since <= delay {
-            let rest = Duration::from_secs_f32(delay - since) + Duration::from_millis(1);
-            ctx.request_repaint_after(rest);
+        if !Self::is_at_rest(ctx) {
             return;
         }
         self.is_settling = false;
@@ -715,6 +724,24 @@ impl CullerApp {
             // For `poll`, which has waited too.
             ctx.request_repaint();
         }
+    }
+
+    /// Whether what is under the pointer may move. If not, a frame is drawn when it
+    /// may.
+    pub(crate) fn is_at_rest(ctx: &egui::Context) -> bool {
+        let delay = ctx.options(|options| options.input_options.max_double_click_delay) as f32;
+        let (is_down, since) = ctx.input(|input| {
+            let pointer = &input.pointer;
+            let since = pointer.time_since_last_click();
+            let since = since.min(pointer.time_since_last_movement());
+            (pointer.any_down(), since)
+        });
+        // Letting go draws a frame.
+        if !is_down && since <= delay {
+            let rest = Duration::from_secs_f32(delay - since) + Duration::from_millis(1);
+            ctx.request_repaint_after(rest);
+        }
+        !is_down && since > delay
     }
 
     /// From now on, `ids` keep their place.
@@ -1005,6 +1032,9 @@ impl eframe::App for CullerApp {
         self.notice_click_beside_name(ui.ctx());
         self.settle(ui.ctx());
         self.update_stacks();
+        if self.settings.shows_folders || self.settings.shows_details {
+            self.hidden_panels = None;
+        }
         // A photo that has just taken the place of a deleted one was not
         // highlighted yet when the key was pressed.
         let is_replaced = self.focused_cell() != self.seen_focus;

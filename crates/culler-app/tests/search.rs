@@ -353,7 +353,7 @@ fn a_search_and_the_filter_work_together_and_say_what_hides_photos() {
     assert!(has(&window, "1 photo found"));
     window.app().settings.shows_filter = true;
     window.harness.run();
-    assert!(has(&window, "Showing 1 of 6"), "though the filter is off");
+    window.harness.get_by_label_contains("1 of 6 photos");
     window.app().settings.shows_filter = false;
 
     window.filter_by(&[(Section::Ratings, Value::Stars(5))]);
@@ -659,7 +659,7 @@ fn letters_in_other_fields_change_no_photo_either() {
     let settings = &mut window.app().settings;
     settings.filter_columns = vec!["Keywords".into()];
     settings.shows_filter = true;
-    settings.filter_height = 300.0;
+    settings.filter_height = Some(300.0);
     window.harness.run();
     window.harness.get_by_role(Role::TextInput).focus();
     window.harness.run();

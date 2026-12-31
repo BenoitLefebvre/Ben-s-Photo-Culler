@@ -21,27 +21,33 @@ const FILES: f32 = 768.0;
 /// The same where the controls have words.
 const FILES_AND_WORDS: f32 = 928.0;
 const FILES_LEAVE: f32 = 0.18;
+/// The part of that for the controls.
+const CONTROLS: f32 = 300.0;
+const CONTROLS_AND_WORDS: f32 = 460.0;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     ui.horizontal(|ui| {
         let mut text = summary(app, false);
         let has_files = file_work::has_status(app);
-        let tip = "Reviewed: rated, labeled or rejected. N goes to the next one that is not. \
-                   It starts after the highlighted photo, also if Auto-advance has moved there.";
+        let mut tip = "Reviewed: rated, labeled or rejected. N goes to the next one that is not. \
+                   It starts after the highlighted photo, also if Auto-advance has moved there."
+            .to_owned();
         ui.scope(|ui| {
-            if has_files {
-                let width = ui.available_width();
-                let files = match views::has_words(ui) {
-                    true => FILES_AND_WORDS,
-                    false => FILES,
-                };
-                ui.set_max_width((width - files).max(width * FILES_LEAVE));
-                let all = text.clone();
-                let all = ui.painter().layout_no_wrap(all, theme::body(), theme::TEXT);
-                // The end is cut off. What the next key is for must not be there.
-                if all.size().x > ui.available_width() {
-                    text = summary(app, true);
-                }
+            let width = ui.available_width();
+            let (files, controls) = match views::has_words(ui) {
+                true => (FILES_AND_WORDS, CONTROLS_AND_WORDS),
+                false => (FILES, CONTROLS),
+            };
+            ui.set_max_width(match has_files {
+                true => (width - files).max(width * FILES_LEAVE),
+                false => width - controls,
+            });
+            let all = text.clone();
+            let all = ui.painter().layout_no_wrap(all, theme::body(), theme::TEXT);
+            // The end is cut off. What the next key is for must not be there.
+            if all.size().x > ui.available_width() {
+                tip = format!("{text}\n{tip}");
+                text = short_summary(ui, app);
             }
             let text = RichText::new(text).color(theme::WEAK_TEXT);
             ui.add(Label::new(text).truncate()).on_hover_text(tip);
@@ -64,6 +70,33 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     });
 }
 
+/// For little room: how many photos there are, are left and are selected, in few
+/// words. If these numbers are too long for it, what the next key is for comes first.
+fn short_summary(ui: &Ui, app: &CullerApp) -> String {
+    let total = app.library.photos().len();
+    let mut text = match app.filter.is_on() || app.search.is_on() {
+        true => format!("{} of {}", count(app.stacks.photo_count()), count(total)),
+        false => plural(total, "photo"),
+    };
+    let left = app.left_to_measure().max(app.undecided());
+    if left > 0 {
+        text += &format!(", {} left", count(left));
+    }
+    let selected = app.selection.ids();
+    if selected.is_empty() {
+        return text;
+    }
+    text += &format!(" · {}", count(selected.len()));
+    let needed = format!("{text} sel…");
+    let needed = ui
+        .painter()
+        .layout_no_wrap(needed, theme::body(), theme::TEXT);
+    match needed.size().x <= ui.available_width() {
+        true => text + " selected" + &app.left_out(&selected),
+        false => summary(app, true),
+    }
+}
+
 fn summary(app: &CullerApp, has_selection_first: bool) -> String {
     let (done, total) = app.library.progress();
     if total == 0 {
@@ -75,6 +108,12 @@ fn summary(app: &CullerApp, has_selection_first: bool) -> String {
     } else {
         plural(total, "photo")
     };
+    let left = match (app.left_to_measure(), app.undecided()) {
+        (0, 0) => String::new(),
+        (0, left) => format!(", {} left to read", count(left)),
+        (left, _) => format!(", {} left to measure", count(left)),
+    };
+    let photos = photos + &left;
     let reviewed = count(app.summary.reviewed);
     let reviewed = format!("{reviewed} of {} reviewed", count(total));
     let mut parts = vec![photos, reviewed];

@@ -219,6 +219,23 @@ fn nothing_moves_whatever_the_numbers_are() {
 }
 
 #[test]
+fn the_first_label_of_another_app_moves_nothing() {
+    for width in [900.0, 1000.0, 1440.0] {
+        let fixture = five(false);
+        let window = &mut opened(&fixture, (width, 600.0), 1.0);
+        let before = row(window);
+        fixture.write("e.xmp", sidecar(r#"xmp:Label="Client""#));
+        window.until_text("Show photos with the label Client (1)");
+        window.harness.run();
+        let after = row(window);
+        assert_eq!(after.len(), before.len() + 1);
+        for item in before {
+            assert!(after.contains(&item), "{item:?} at {width}: {after:?}");
+        }
+    }
+}
+
+#[test]
 fn a_click_on_the_number_checks_the_item_and_nothing_moves() {
     let fixture = five(false);
     for width in [900.0, 1440.0] {

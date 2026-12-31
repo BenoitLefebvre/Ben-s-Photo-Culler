@@ -21,9 +21,10 @@ impl CullerApp {
     /// To be called before `next` is opened instead of the folder of now.
     pub(super) fn leave_filter(&mut self, next: &Path) {
         if self.settings.last_folder.as_deref() == Some(next) {
+            self.filter_bar.read_again();
             return;
         }
-        self.filter_bar = BarState::default();
+        self.filter_bar.for_next_folder();
         self.filter_choices.forget_labels();
         if !self.settings.pins_filter {
             self.filter = Filter::default();
@@ -68,6 +69,12 @@ impl CullerApp {
         let options = self.summary.options.get(&SHARPNESS);
         let is_checked = !self.filter.checked(SHARPNESS).is_empty();
         options.filter(|_| is_checked).map_or(0, |it| it.unread)
+    }
+
+    /// How many photos there are, once all are read and counted.
+    pub(crate) fn photos_if_read(&self) -> Option<usize> {
+        let (done, total) = self.library.progress();
+        (total > 0 && done == total && !self.is_stale).then_some(total)
     }
 
     /// Has the sharpness measured only while it is of use: it takes minutes in a

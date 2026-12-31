@@ -9,10 +9,10 @@ use std::sync::Mutex;
 
 use culler_app::app::{Config, Mode};
 use culler_app::files::{How, Order, TrashCan};
-use culler_core::PhotoId;
 use culler_core::files::{FilePlan, OnClash, Work};
+use culler_core::{PhotoId, Section, Value};
 use eframe::egui::{
-    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Rect, TouchPhase, Vec2, vec2,
+    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Rect, Shape, TouchPhase, Vec2, vec2,
 };
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
@@ -143,6 +143,86 @@ fn renaming_shows_how_far_it_is_and_can_be_stopped_and_undone() {
     until_done(&mut window);
     assert_eq!(names(&fixture, "q"), 0);
     assert!(!has(&window, "Stopped."));
+}
+
+/// What the status bar says about the photos, as far as it is not cut off.
+fn numbers(window: &Window) -> String {
+    let shapes = &window.harness.output().shapes;
+    let texts = shapes.iter().filter_map(|clipped| match &clipped.shape {
+        Shape::Text(text) if text.pos.y > 570.0 && text.pos.x < 20.0 => Some(text),
+        _ => None,
+    });
+    let texts: Vec<_> = texts.collect();
+    assert_eq!(texts.len(), 1);
+    let rows = &texts[0].galley.rows;
+    rows.iter().map(|row| row.text()).collect()
+}
+
+#[test]
+fn the_photos_shown_left_and_selected_can_be_read_beside_work_on_files() {
+    let fixture = many(24);
+    let gate = Gate::new();
+    let mut config = working(&fixture);
+    config.library.decoder = gate.decoder();
+    let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the list", |app| app.selection.visible().len() == 24);
+    let all = ids(&mut window);
+    start(&mut window, &all, renaming(&all));
+    until_done(&mut window);
+    assert!(has(&window, "Undo"));
+    assert!(numbers(&window).starts_with("24 photos"));
+    window.press_with(CMD, Key::A);
+    let text = numbers(&window);
+    assert!(text.starts_with("24 photos · 24 sel"), "{text}");
+    window.filter_by(&[(Section::Camera, Value::Missing)]);
+    window.harness.run_ok();
+    let text = numbers(&window);
+    assert!(text.starts_with("0 of 24, 24 left"), "{text}");
+}
+
+/// A decoder that gets no request about the photo `name` while its folder is there.
+fn stuck_at(name: &str) -> (tempfile::TempDir, PathBuf) {
+    let folder = tempfile::tempdir().unwrap();
+    let at = folder.path().display();
+    let script = format!(
+        "#!/bin/sh\n\
+         perl -e '$| = 1; while (sysread STDIN, $_, 65536) {{\n\
+         if (/\\Q{name}\\E/) {{ select undef, undef, undef, 0.02 while -d \"{at}\"; }}\n\
+         print; }}' | '{DECODER}'\n"
+    );
+    let path = folder.path().join("decoder");
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    (folder, path)
+}
+
+#[test]
+fn the_number_of_selected_photos_is_never_cut_off() {
+    for (count, selected) in [(9, "8"), (24, "23"), (120, "119"), (1100, "1,099")] {
+        let fixture = many(count);
+        let last = format!("p{:04}.jpg", count - 1);
+        let (_folder, decoder) = stuck_at(&last);
+        let mut config = working(&fixture);
+        config.library.decoder = decoder;
+        config.library.workers = 2;
+        let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+        window.app().open(fixture.folder.path().to_owned());
+        window.until("the list", |app| app.selection.visible().len() == count);
+        let some = ids(&mut window)[..2].to_vec();
+        start(&mut window, &some, renaming(&some));
+        until_done(&mut window);
+        assert!(has(&window, "Undo"));
+        window.filter_by(&[(Section::Camera, Value::Missing)]);
+        window.until("the others", |app| {
+            app.selection.visible().len() == count - 1
+        });
+        window.press_with(CMD, Key::A);
+        window.harness.run_ok();
+        let text = numbers(&window);
+        let sel = format!("{selected} sel");
+        assert!(text.contains(&sel), "{count}: {text}");
+    }
 }
 
 fn has_undo(window: &Window) -> bool {

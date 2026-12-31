@@ -8,7 +8,6 @@ use eframe::egui::{
     Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };
 
-use super::{filter_bar, marks};
 use crate::app::{CullerApp, Mode, why_no_focus};
 use crate::command::Command;
 use crate::exposure::{BARS, Bars};
@@ -20,21 +19,6 @@ const HISTOGRAM: f32 = 56.0;
 /// Where to look for the marks of a photo in the loupe. Those of the image with
 /// all pixels are not made, as it would take a second one in memory.
 pub const IN_LOUPE: &[Size] = &[Size::Large, Size::Grid];
-
-/// The button in the toolbar that marks where the camera focused.
-pub fn button(ui: &mut Ui, app: &mut CullerApp) {
-    let is_on = app.inspection.shows_focus;
-    let (rect, response) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
-    let name = "Focus point";
-    marks::finish_button(ui, rect, &response, name, is_on, |painter, at, color| {
-        let color = if is_on { theme::FOCUS } else { color };
-        marks::focus_frame(painter, at, color);
-    });
-    let response = response.on_hover_text("Mark where the camera focused (A)");
-    if filter_bar::is_clicked(app, &response) {
-        app.run(Command::ToggleFocus);
-    }
-}
 
 /// Draws all marks that are on over `rect`, where all of the photo is drawn.
 /// `sizes` are the images whose marks will do, the best first.
@@ -59,7 +43,7 @@ pub fn warnings(
     sizes: &[Size],
     rect: Rect,
 ) {
-    if app.inspection.shows_warnings
+    if app.settings.shows_warnings
         && let Some((marks, _)) = app.library.marks(id, sizes, app.look)
     {
         let textures = &mut app.inspection.marks;
@@ -71,7 +55,7 @@ pub fn warnings(
 pub fn focus(app: &mut CullerApp, painter: &Painter, id: PhotoId, sizes: &[Size], rect: Rect) {
     // Else what is drawn is from before a change of the crop.
     let is_current = |&size: &Size| app.library.current_image(id, size, app.look).is_some();
-    if app.inspection.shows_focus
+    if app.settings.shows_focus
         && sizes.iter().any(is_current)
         && let Focus::At(areas) = app.library.focus(id)
     {
@@ -97,7 +81,7 @@ fn focus_mark(painter: &Painter, area: &FocusArea, photo: Rect) {
 
 /// What is added to the name of a photo, for those who hear it.
 pub fn suffix(app: &CullerApp, id: PhotoId) -> &'static str {
-    let is_marked = app.inspection.shows_focus && matches!(app.library.focus(id), Focus::At(_));
+    let is_marked = app.settings.shows_focus && matches!(app.library.focus(id), Focus::At(_));
     if is_marked {
         ", focus point marked"
     } else {
@@ -109,9 +93,9 @@ pub fn suffix(app: &CullerApp, id: PhotoId) -> &'static str {
 /// none. Nothing if no marks are on. Where there are several photos, the note above
 /// them says what the colors mean.
 pub fn legend(ui: &mut Ui, app: &mut CullerApp, id: PhotoId, rect: Rect) {
-    let focus = app.inspection.shows_focus.then(|| app.library.focus(id));
+    let focus = app.settings.shows_focus.then(|| app.library.focus(id));
     let reason = focus.as_ref().and_then(why_no_focus);
-    let shows_colors = app.inspection.shows_warnings && app.mode != Mode::Compare;
+    let shows_colors = app.settings.shows_warnings && app.mode != Mode::Compare;
     if reason.is_none() && !shows_colors {
         return;
     }

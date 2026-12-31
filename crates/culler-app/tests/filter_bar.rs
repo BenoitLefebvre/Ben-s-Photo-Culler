@@ -98,7 +98,7 @@ fn show_columns(window: &mut Window, sections: &[Section]) {
     let settings = &mut window.app().settings;
     let titles = sections.iter().map(|section| section.title().to_owned());
     settings.filter_columns = titles.collect();
-    settings.filter_height = 360.0;
+    settings.filter_height = Some(360.0);
     settings.shows_filter = true;
     window.harness.run();
 }
@@ -131,13 +131,12 @@ fn ratings_and_labels_are_one_click_away_with_and_without_the_bar() {
     for is_shown in [false, true] {
         assert_eq!(in_toolbar(&window), expected);
         assert_eq!(options(&window).is_empty(), !is_shown);
-        assert_eq!(has(&window, "Showing all 5"), is_shown);
+        window.harness.get_by_label_contains("5 photos  ·");
         window.click(expected[5]);
         assert_eq!(window.shown(), ["a"]);
         window.click(expected[3]);
         assert_eq!(window.shown(), ["a", "c"]);
         assert_eq!(in_toolbar(&window), expected, "of the whole folder");
-        assert_eq!(has(&window, "Showing 2 of 5"), is_shown);
         window.harness.get_by_label_contains("2 of 5 photos");
         window.click(expected[4]);
         assert_eq!(window.shown(), ["a", "b", "c"]);
@@ -197,8 +196,8 @@ fn toolbar(window: &Window) -> Vec<(String, Rect)> {
 #[test]
 fn the_smallest_window_has_room_for_every_button_in_the_toolbar() {
     let fixture = five();
-    for (width, others) in [(900.0, 0), (900.0, 2), (1100.0, 2), (1440.0, 2)] {
-        for (name, label) in ["To print", "Client"].iter().take(others).enumerate() {
+    for (width, labels) in [(900.0, 0), (900.0, 2), (1100.0, 2), (1440.0, 2)] {
+        for (name, label) in ["To print", "Client"].iter().take(labels).enumerate() {
             let label = sidecar(&format!(r#"xmp:Label="{label}""#));
             fixture.write(&format!("{}.xmp", ["d", "e"][name]), label);
         }
@@ -213,11 +212,12 @@ fn the_smallest_window_has_room_for_every_button_in_the_toolbar() {
             (Section::Ratings, Value::Stars(5)),
         ]);
         let after = toolbar(&window);
-        // Two panels, 13 ratings and labels, the bar, the focus point, the search,
-        // the stacks, the order and its menu, and the X that has just come.
-        let stacks = if width < 1000.0 { 1 } else { 2 };
-        assert_eq!(before.len(), 20 + stacks + others, "{before:?}");
-        assert_eq!(after.len(), 21 + stacks + others, "{after:?}");
+        // Two panels, 13 ratings and labels, the bar, the search, the order and its
+        // menu, those for how photos are shown and for the stacks, and the X that
+        // has just come.
+        let others = labels + if width < 1000.0 { 3 } else { 5 };
+        assert_eq!(before.len(), 19 + others, "{before:?}");
+        assert_eq!(after.len(), 20 + others, "{after:?}");
         for buttons in [&before, &after] {
             for pair in buttons.windows(2) {
                 let is_apart = pair[0].1.right() <= pair[1].1.left() + 0.1;
@@ -226,7 +226,7 @@ fn the_smallest_window_has_room_for_every_button_in_the_toolbar() {
             assert!(buttons[0].1.left() >= 0.0);
             assert!(buttons.last().unwrap().1.right() <= width);
         }
-        for ((name, a), (_, b)) in before.iter().zip(&after).take(14 + others) {
+        for ((name, a), (_, b)) in before.iter().zip(&after).take(14 + labels) {
             assert_eq!(a, b, "{name} moved");
         }
     }
@@ -349,7 +349,7 @@ fn a_column_and_the_toolbar_narrow_each_other() {
 }
 
 #[test]
-fn every_x_shows_all_photos_again() {
+fn the_x_shows_all_photos_again() {
     let fixture = five();
     let mut window = wide(&fixture, 5);
     assert!(!has(&window, "Clear all filters"));
@@ -359,14 +359,12 @@ fn every_x_shows_all_photos_again() {
     assert_eq!(window.shown().len(), 5);
     assert!(!has(&window, "Clear all filters"));
     window.click("More filters");
-    for name in ["Clear all filters", "Clear all checks"] {
-        window.click("Show rejected photos (1)");
-        window.click("Not edited (5)");
-        assert_eq!(window.shown(), ["d"]);
-        window.click(name);
-        assert!(!window.app().filter.is_on(), "{name}");
-        assert_eq!(window.shown().len(), 5);
-    }
+    window.click("Show rejected photos (1)");
+    window.click("Not edited (5)");
+    assert_eq!(window.shown(), ["d"]);
+    window.click("Clear all filters");
+    assert!(!window.app().filter.is_on());
+    assert_eq!(window.shown().len(), 5);
 }
 
 #[test]
@@ -569,7 +567,7 @@ fn after_a_click_in_the_bar_the_keys_are_for_the_photos() {
         "JPEG (5)",
         "Not edited (5)",
         "Keep the filter when another folder is opened",
-        "Clear all checks",
+        "Clear all filters",
     ];
     for (index, name) in clicks.into_iter().enumerate() {
         window.click(name);
@@ -735,7 +733,7 @@ fn tab_reaches_every_check_box() {
     let fixture = many_keywords();
     let mut window = wide(&fixture, 30);
     show_columns(&mut window, &[Section::DateModified, Section::Keywords]);
-    window.app().settings.filter_height = 200.0;
+    window.app().settings.filter_height = Some(200.0);
     window.harness.run();
     let mut reached = Vec::new();
     for _ in 0..120 {
@@ -743,8 +741,8 @@ fn tab_reaches_every_check_box() {
         let nodes = window.harness.query_all_by_role(Role::CheckBox);
         let focused = nodes.filter(|node| node.accesskit_node().is_focused());
         for node in focused {
-            let bar = window.harness.get_by_label("Clear all checks").rect();
-            assert!(node.rect().bottom() <= bar.top() + 1.0, "it is in view");
+            let bottom = edge(&window).y;
+            assert!(node.rect().bottom() <= bottom, "it is in view");
             reached.extend(node.accesskit_node().label());
         }
     }
@@ -856,7 +854,7 @@ fn scrolling_in_the_bar_does_not_move_the_photos() {
         "Camera",
         "JPEG (60)",
         "Show photos with 3 stars (0)",
-        "Showing all 60",
+        "Keep the filter when another folder is opened",
     ] {
         let at = window.harness.get_by_label(name).rect().center();
         scroll(&mut window, at, -400.0);
@@ -864,10 +862,12 @@ fn scrolling_in_the_bar_does_not_move_the_photos() {
     }
 }
 
+/// Between the bar and the photos.
+const PATH_BAR: f32 = 29.0;
+
 /// On the lower edge of the bar.
 fn edge(window: &Window) -> Pos2 {
-    let clear = window.harness.get_by_label("Clear all checks").rect();
-    pos2(300.0, clear.bottom() + 6.0)
+    pos2(300.0, grid_top(window) - PATH_BAR - 2.0)
 }
 
 fn press_at(window: &mut Window, pos: Pos2, pressed: bool) {
@@ -953,7 +953,7 @@ fn dragging_the_edge_moves_the_photos_only_to_keep_the_focused_one_in_view() {
     drag_and_look(&mut window, 200.0, |window| {
         assert!(is_whole(window, &last))
     });
-    assert!(window.app().settings.filter_height > 300.0);
+    assert!(window.app().settings.filter_height > Some(300.0));
     assert!(is_whole(&window, &last));
 
     // One that was out of view is not looked for.
@@ -971,11 +971,11 @@ fn the_height_can_be_dragged_within_limits() {
     let start = edge(&window).y;
     drag(&mut window, 50.0);
     assert!((edge(&window).y - start - 50.0).abs() < 1.5);
-    assert_eq!(window.app().settings.filter_height, 290.0);
+    assert_eq!(window.app().settings.filter_height, Some(220.0));
     drag(&mut window, -500.0);
-    assert_eq!(window.app().settings.filter_height, 170.0);
+    assert_eq!(window.app().settings.filter_height, Some(170.0));
     drag(&mut window, 700.0);
-    let height = window.app().settings.filter_height;
+    let height = window.app().settings.filter_height.unwrap();
     let photos = 800.0 - 33.0 - grid_top(&window);
     assert!((height - photos).abs() < 3.0, "{height}, photos {photos}");
     drop(window);
@@ -985,7 +985,7 @@ fn the_height_can_be_dragged_within_limits() {
     window.app().open(fixture.folder.path().to_owned());
     window.until("the photos", |app| app.library.progress() == (5, 5));
     window.harness.run();
-    assert_eq!(window.app().settings.filter_height, height);
+    assert_eq!(window.app().settings.filter_height, Some(height));
     let photos = 600.0 - 33.0 - grid_top(&window);
     // Less the name bar and the toolbar above it.
     let bar = edge(&window).y - 44.0 - 45.0;
@@ -993,7 +993,11 @@ fn the_height_can_be_dragged_within_limits() {
     let below = edge(&window);
     click_at(&mut window, below);
     window.harness.run();
-    assert_eq!(window.app().settings.filter_height, height, "only a drag");
+    assert_eq!(
+        window.app().settings.filter_height,
+        Some(height),
+        "only a drag"
+    );
 }
 
 #[test]
@@ -1168,7 +1172,7 @@ fn the_click_that_closes_a_menu_does_nothing_else() {
     window.press(Key::ArrowRight);
     assert_eq!(window.selected(), ["a"]);
     window.click("More filters");
-    window.app().settings.filter_height = 170.0;
+    window.app().settings.filter_height = Some(170.0);
     let is_open = |window: &Window| Popup::is_any_open(&window.harness.ctx);
     type Open<'a> = &'a dyn Fn(&mut Window);
     let menus: [(&str, Open<'_>); 6] = [
@@ -1235,7 +1239,6 @@ fn the_click_that_closes_a_menu_does_nothing_else() {
     for name in [
         "Show photos without a label (4)",
         "JPEG (4)",
-        "Clear all checks",
         "Clear all filters",
         "More filters",
     ] {
@@ -1245,7 +1248,7 @@ fn the_click_that_closes_a_menu_does_nothing_else() {
         assert_eq!(window.app().filter.count(), 1, "{name}");
         assert!(window.app().settings.shows_filter, "{name}");
     }
-    window.click("Clear all checks");
+    window.click("Clear all filters");
 
     // Both halves of the click in one frame.
     window.click("Camera");
@@ -1516,7 +1519,7 @@ fn keywords_and_copyright_come_from_the_sidecar_or_else_the_file() {
     window.harness.get_by_label_contains("1 of 5 photos");
     window.click("Dance (2)");
     assert_eq!(window.shown(), ["a", "d"]);
-    window.click("Clear all checks");
+    window.click("Clear all filters");
     window.click("Cake (2)");
     window.click("Dance (2)");
     assert_eq!(
@@ -1524,7 +1527,7 @@ fn keywords_and_copyright_come_from_the_sidecar_or_else_the_file() {
         ["a", "b", "d"],
         "any of them is enough again"
     );
-    window.click("Clear all checks");
+    window.click("Clear all filters");
     window.click("All keywords");
     window.harness.get_by_label_contains("5 photos  ·");
     let of_all = window.harness.query_by_label_contains("of 5 photos");

@@ -61,9 +61,13 @@ favorites included.
 - **Top:** which photos to show, by stars, label, rejects, file type or edits,
   and in what order. Below each star and label is how many photos have it. In a
   narrow window, large numbers are short, such as 12k; point at one for the
-  exact number. The button with the small frame marks in green where the
-  camera focused, on the thumbnails and on large photos. This works for Canon EOS
-  and Fujifilm cameras.
+  exact number.
+- **Beside the search button:** three buttons for how photos are shown. The small
+  frame marks in green where the camera focused, on the thumbnails and on large
+  photos. This works for Canon EOS and Fujifilm cameras. The next one colors what
+  is pure white or pure black, and the last one shows the photos without their
+  edits. In a narrow window these two are in the small menu beside the first.
+  Only the edits are always back when the app is opened again.
 - **Bottom:** the size of the thumbnails; two views, "Gallery" and "Filmstrip",
   which shows the highlighted photo large above one row of thumbnails, with every
   photo of a stack in it; "Thumbnails only", which leaves out the
@@ -87,6 +91,8 @@ favorites included.
 | Space | Show the photo large, and go back |
 | Esc | Go back to the thumbnails |
 | `A` | Mark where the camera focused, or stop marking it |
+| `P` | Hide both side panels, or bring them back |
+| `W` | Mark what is pure white or pure black, or stop marking it |
 | `O` | Switch between the edited look and the camera's original |
 | Enter | Open the folder that has the focus |
 | Cmd + Up | Go to the folder above |

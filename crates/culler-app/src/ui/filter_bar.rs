@@ -13,13 +13,11 @@ use std::collections::BTreeMap;
 
 use culler_core::{Filter, Name, Options, Section, Value};
 use eframe::egui::{
-    Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Painter, Panel,
-    PointerButton, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder,
-    pos2, vec2,
+    Color32, CornerRadius, CursorIcon, Frame, Margin, Painter, Panel, PointerButton, Pos2, Rect,
+    Response, Sense, Shape, Stroke, StrokeKind, Ui, vec2,
 };
 
 use super::marks;
-use super::status::count;
 use crate::app::CullerApp;
 use crate::settings::FILTER_HEIGHTS;
 use crate::theme;
@@ -46,9 +44,10 @@ pub const COLUMNS: [Section; 16] = [
     Section::ColorMode,
 ];
 
-const FOOTER: f32 = 28.0;
 /// The part of the lower edge that can be dragged.
 const HANDLE: f32 = 6.0;
+/// On the left and on the right.
+const MARGIN: i8 = 8;
 /// The path bar and the status bar.
 const OTHER_BARS: f32 = 62.0;
 
@@ -62,6 +61,18 @@ pub struct BarState {
     grip: f32,
     /// As it was drawn last. 0 before that.
     height: f32,
+    fit: Option<Fit>,
+    /// The height is another one now since photos have been read.
+    is_by_reading: bool,
+}
+
+/// The height that the columns need, without their scroll bar, for when the user has
+/// not dragged the edge.
+struct Fit {
+    height: f32,
+    columns: Vec<Section>,
+    /// How many photos were read when it was found out, or 0 if some were not.
+    photos: usize,
 }
 
 /// The rows of one section. None may move away from under the pointer, so while
@@ -131,9 +142,68 @@ impl List {
 }
 
 impl BarState {
+    /// For another folder. The height stays until its photos are read, so that it
+    /// changes only once.
+    pub fn for_next_folder(&mut self) {
+        let fit = self.fit.take().map(|fit| Fit { photos: 0, ..fit });
+        *self = Self {
+            fit,
+            ..Self::default()
+        };
+    }
+
+    /// To be called before the photos of the same folder are read again, when there
+    /// may be other ones.
+    pub fn read_again(&mut self) {
+        if let Some(fit) = &mut self.fit {
+            fit.photos = 0;
+        }
+    }
+
+    /// The height that fits. It changes only with the columns and when photos have
+    /// been read, and for the latter not while the pointer is about to click.
+    fn fitting(&mut self, ui: &Ui, app: &CullerApp) -> f32 {
+        let columns = app.filter_columns();
+        let width = ui.available_width() - 2.0 * f32::from(MARGIN);
+        let scroll_bar = columns::scroll_bar(ui, columns.len(), width);
+        let read = app.photos_if_read();
+        let old = self.fit.as_mut().filter(|fit| fit.columns == columns);
+        let old = old.map(|fit| {
+            // Fewer if some were moved away.
+            fit.photos = fit.photos.min(read.unwrap_or(fit.photos));
+            (fit.height, read.is_some_and(|read| read > fit.photos))
+        });
+        if let Some((height, is_due)) = old
+            && (!is_due || would_move(ui, app) || !CullerApp::is_at_rest(ui.ctx()))
+        {
+            return height + scroll_bar;
+        }
+        self.is_by_reading = old.is_some();
+        let height = columns::height(app, &columns) + HANDLE;
+        self.fit = Some(Fit {
+            height,
+            columns,
+            photos: read.unwrap_or(0),
+        });
+        height + scroll_bar
+    }
+
     pub fn forget(&mut self, section: Section) {
         self.lists.remove(&section);
     }
+}
+
+/// Whether the pointer is on what another height of the bar would move, or on the
+/// bar. The photos are none of that, as they are scrolled by as much.
+fn would_move(ui: &Ui, app: &CullerApp) -> bool {
+    let pointer = ui.ctx().pointer_hover_pos();
+    pointer.is_some_and(|at| at.y >= ui.cursor().top()) && !points_at_photos(ui, app)
+}
+
+/// In the gallery. In the filmstrip, the large photo changes its size with the bar.
+fn points_at_photos(ui: &Ui, app: &CullerApp) -> bool {
+    let pointer = ui.ctx().pointer_hover_pos();
+    !app.is_strip() && pointer.is_some_and(|at| app.grid.is_at(at))
 }
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
@@ -144,30 +214,32 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     // At most half of what is left for the photos, however small the window is.
     let room = ((ui.available_height() - OTHER_BARS) / 2.0).floor();
     let greatest = room.clamp(*FILTER_HEIGHTS.start(), *FILTER_HEIGHTS.end());
-    let height = app.settings.filter_height.min(greatest);
+    // Changed below, and `app` with it.
+    let mut state = std::mem::take(&mut app.filter_bar);
+    let height = match app.settings.filter_height {
+        Some(height) => height,
+        None => state.fitting(ui, app).max(*FILTER_HEIGHTS.start()),
+    };
+    let height = height.min(greatest);
     let frame = Frame::new()
         .fill(theme::PANEL)
-        .inner_margin(Margin::symmetric(8, 0));
+        .inner_margin(Margin::symmetric(MARGIN, 0));
     let panel = Panel::top("filter")
         .resizable(false)
         .exact_size(height)
         .frame(frame);
-    // Changed below, and `app` with it.
-    let mut state = std::mem::take(&mut app.filter_bar);
     // The grid comes after the bar, so it is still as it was.
-    if height > std::mem::replace(&mut state.height, height) {
+    let before_it = std::mem::replace(&mut state.height, height);
+    if std::mem::take(&mut state.is_by_reading) && points_at_photos(ui, app) {
+        app.grid.scroll_by(height - before_it);
+    }
+    if height > before_it {
         app.hold_focus();
     }
     panel.show(ui, |ui| {
         let all = ui.max_rect();
         let (rest, handle) = all.split_top_bottom_at_y(all.bottom() - HANDLE);
-        let (middle, footer) = rest.split_top_bottom_at_y(rest.bottom() - FOOTER);
-        let line = Stroke::new(1.0, theme::SELECTED);
-        ui.painter()
-            .hline(all.x_range().expand(8.0), middle.bottom(), line);
-        let middle = middle.with_max_y(middle.bottom() - 1.0);
-        let change = columns::show(ui, app, &mut state, middle);
-        show_footer(ui, app, footer);
+        let change = columns::show(ui, app, &mut state, rest);
         resize(
             ui,
             app,
@@ -197,13 +269,14 @@ pub(super) fn is_clicked(app: &CullerApp, response: &Response) -> bool {
     response.clicked()
 }
 
-/// The lower edge, which changes the height.
+/// The lower edge, which changes the height. A double click on it goes back to the
+/// one that fits.
 fn resize(ui: &Ui, app: &mut CullerApp, state: &mut BarState, edge: Rect, greatest: f32) {
     // Not reached with Tab.
     let response = ui.interact(edge, ui.scope_id().with("edge"), Sense::DRAG);
     let pointer = response.interact_pointer_pos();
     if let Some(pointer) = pointer.filter(|_| response.dragged()) {
-        let below = pointer.y - (edge.bottom() - app.settings.filter_height.min(greatest));
+        let below = pointer.y - (edge.bottom() - state.height);
         if response.drag_started() {
             let origin = ui.input(|input| input.pointer.press_origin());
             state.grip = origin.map_or(0.0, |origin| origin.y - edge.bottom());
@@ -212,8 +285,17 @@ fn resize(ui: &Ui, app: &mut CullerApp, state: &mut BarState, edge: Rect, greate
         // than there is room for now.
         if response.drag_delta().y != 0.0 {
             let height = (below - state.grip).round();
-            app.settings.filter_height = height.clamp(*FILTER_HEIGHTS.start(), greatest);
+            let height = height.clamp(*FILTER_HEIGHTS.start(), greatest);
+            app.settings.filter_height = Some(height);
         }
+    }
+    let is_double = ui.input(|input| {
+        let pointer = &input.pointer;
+        pointer.button_double_clicked(PointerButton::Primary)
+    });
+    if is_double && response.contains_pointer() && !app.is_dismissing {
+        app.settings.filter_height = None;
+        state.fit = None;
     }
     if response.hovered() || response.dragged() {
         ui.set_cursor_icon(CursorIcon::ResizeVertical);
@@ -221,69 +303,6 @@ fn resize(ui: &Ui, app: &mut CullerApp, state: &mut BarState, edge: Rect, greate
         ui.painter()
             .hline(edge.x_range(), y, Stroke::new(2.0, theme::FAINT));
     }
-}
-
-/// How many photos are shown, the pin, and the button to clear, from the right.
-fn show_footer(ui: &mut Ui, app: &mut CullerApp, row: Rect) {
-    // In the middle between the two lines.
-    let row = row.translate(vec2(0.0, HANDLE / 2.0));
-    let mut right = row.right();
-    let mut place = |width: f32| {
-        let size = vec2(width, 22.0);
-        right -= width;
-        let rect = Rect::from_min_size(pos2(right, row.center().y - size.y / 2.0), size);
-        right -= 4.0;
-        rect
-    };
-    let id = ui.scope_id();
-    let rect = place(50.0);
-    ui.add_enabled_ui(app.filter != Filter::default(), |ui| {
-        let clear = ui.interact(rect, id.with("clear"), Sense::click());
-        let name = "Clear all checks";
-        marks::finish_button(ui, rect, &clear, name, false, |painter, at, color| {
-            write(painter, at, "Clear", color);
-        });
-        if is_clicked(app, &clear.on_hover_text(name)) {
-            app.filter = Filter::default();
-        }
-    });
-
-    let is_pinned = app.settings.pins_filter;
-    let name = match is_pinned {
-        true => "Clear the filter when another folder is opened",
-        false => "Keep the filter when another folder is opened",
-    };
-    let rect = place(54.0);
-    let pin = ui.interact(rect, id.with("pin"), Sense::click());
-    marks::finish_button(ui, rect, &pin, name, is_pinned, |painter, at, color| {
-        push_pin(painter, at - vec2(15.0, 0.0), is_pinned, color);
-        write(painter, at + vec2(8.0, 0.0), "Pin", color);
-    });
-    if is_clicked(app, &pin.on_hover_text(name)) {
-        app.settings.pins_filter = !is_pinned;
-    }
-
-    let total = app.library.photos().len();
-    if total == 0 {
-        return;
-    }
-    let text = match app.filter.is_on() || app.search.is_on() {
-        true => {
-            let shown = app.stacks.photo_count();
-            format!("Showing {} of {}", count(shown), count(total))
-        }
-        false => format!("Showing all {}", count(total)),
-    };
-    let area = Rect::from_min_max(row.min, pos2(right - 8.0, row.bottom()));
-    let layout = Layout::right_to_left(Align::Center);
-    let builder = UiBuilder::new().max_rect(area).layout(layout);
-    let mut child = ui.new_child(builder);
-    child.label(RichText::new(text).color(theme::WEAK_TEXT));
-}
-
-fn write(painter: &Painter, center: Pos2, text: &str, color: Color32) {
-    let align = Align2::CENTER_CENTER;
-    painter.text(center, align, text, theme::body(), color);
 }
 
 fn hover_plate(ui: &Ui, rect: Rect, response: &Response) {

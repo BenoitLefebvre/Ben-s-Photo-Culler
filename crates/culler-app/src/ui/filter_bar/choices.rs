@@ -57,6 +57,9 @@ const WIDE: Fit = Fit {
     apart: 13.0,
     has_room: true,
 };
+/// What the wide ones leave free, so that there is room to name the checks that are
+/// not in view.
+const NAMES: f32 = 150.0;
 const NARROW: Fit = Fit {
     width: 26.0,
     // Else each number would seem to belong to the next star.
@@ -142,7 +145,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp, room: f32) {
     let items: usize = usual.iter().map(|(_, values)| values.len()).sum();
     let whole = |fit: Fit| fit.apart + items as f32 * fit.width;
     // With a place for a label of another app.
-    let fit = match whole(WIDE) + WIDE.width <= room {
+    let fit = match whole(WIDE) + WIDE.width + NAMES <= room {
         true => WIDE,
         false => NARROW,
     };
