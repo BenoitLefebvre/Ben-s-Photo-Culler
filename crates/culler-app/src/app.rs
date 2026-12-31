@@ -372,6 +372,7 @@ impl CullerApp {
                 }
             }
             Command::ToggleFocus => self.toggle_focus(),
+            Command::ZoomToFocus => self.loupe.toggle = Some(Around::Focus),
             Command::ToggleWarnings => {
                 self.inspection.shows_warnings = !self.inspection.shows_warnings;
             }

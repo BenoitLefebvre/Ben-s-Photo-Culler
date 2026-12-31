@@ -82,30 +82,78 @@ fn on_screen(window: &mut Window, x: f32, y: f32) -> Pos2 {
 }
 
 #[test]
-fn a_marks_the_focus_and_zooms_there_and_back() {
+fn a_marks_the_focus_and_leaves_the_zoom_alone() {
     let fixture = Fixture::new();
     fixture.write("a.jpg", photo(EOS, 1, &[AREA]));
-    let mut window = opened(&fixture, 1);
-    let at = on_screen(&mut window, 2250.0, 500.0);
-    assert!(!is_marked(&mut window, at));
+    fixture.write("b.jpg", photo(EOS, 1, &[AREA]));
+    let mut window = opened(&fixture, 2);
+    let whole = *window.app().loupe_view().unwrap();
+    // On the photo and in the preview.
+    let places = |window: &mut Window| {
+        let preview = window.harness.get_by_label("Preview").rect();
+        let small = preview.lerp_inside(vec2(0.75, 0.25));
+        [on_screen(window, 2250.0, 500.0), small]
+    };
+    for at in places(&mut window) {
+        assert!(!is_marked(&mut window, at));
+    }
     window.press(Key::A);
     window.harness.run_steps(8);
-    let view = *window.app().loupe_view().unwrap();
-    assert_eq!(view.factor(), 1.0, "the default zoom");
-    let photo = window
-        .harness
-        .get_by_label("Photo a.jpg, focus point marked");
-    let middle = photo.rect().center();
-    let at = on_screen(&mut window, 2250.0, 500.0);
-    assert!((at - middle).length() < 2.0, "{at:?} {middle:?}");
-    // The area is 100 high, so its frame is seen 50 above, and not in the middle.
-    assert!(!is_marked(&mut window, at));
-    assert!(is_marked(&mut window, at - vec2(0.0, 50.0)));
+    assert_eq!(*window.app().loupe_view().unwrap(), whole);
+    assert!(says(&window, "Photo a.jpg, focus point marked"));
+    for at in places(&mut window) {
+        assert!(is_marked(&mut window, at), "{at:?}");
+    }
+    // It stays on for the next photo, also zoomed in.
+    window.press(Key::ArrowRight);
+    settled(&mut window);
+    assert!(says(&window, "Photo b.jpg, focus point marked"));
+    window.press(Key::Z);
+    let zoomed = *window.app().loupe_view().unwrap();
     window.press(Key::A);
+    window.harness.run_steps(8);
+    assert_eq!(*window.app().loupe_view().unwrap(), zoomed);
+    assert!(!says(&window, "focus point marked"));
+}
+
+#[test]
+fn shift_a_zooms_to_the_focus_and_back() {
+    let fixture = Fixture::new();
+    fixture.write("a.jpg", photo(EOS, 1, &[AREA]));
+    fixture.write("b.jpg", photo(EOS, 1, &[]));
+    let mut window = opened(&fixture, 2);
+    let is_there = |window: &mut Window| {
+        window.harness.run_steps(8);
+        let view = *window.app().loupe_view().unwrap();
+        let photo = window.harness.get_by_label("Photo a.jpg").rect();
+        let at = on_screen(window, 2250.0, 500.0);
+        view.factor() == 1.0 && (at - photo.center()).length() < 2.0
+    };
+    window.press_with(Modifiers::SHIFT, Key::A);
+    assert!(is_there(&mut window));
+    // The mark is another matter.
+    let at = on_screen(&mut window, 2250.0, 550.0);
+    assert!(!is_marked(&mut window, at));
+    window.press_with(Modifiers::SHIFT, Key::A);
     window.harness.run_steps(8);
     assert!(window.app().loupe_view().unwrap().is_fit());
-    let at = on_screen(&mut window, 2250.0, 500.0);
-    assert!(!is_marked(&mut window, at));
+    // From elsewhere it goes there first.
+    let elsewhere = on_screen(&mut window, 600.0, 1500.0);
+    window.harness.hover_at(elsewhere);
+    window.press(Key::Z);
+    assert!(!is_there(&mut window));
+    window.press_with(Modifiers::SHIFT, Key::A);
+    assert!(is_there(&mut window));
+    window.press_with(Modifiers::SHIFT, Key::A);
+    window.harness.run_steps(8);
+    assert!(window.app().loupe_view().unwrap().is_fit());
+    // Without one it says so and stays.
+    window.press(Key::ArrowRight);
+    settled(&mut window);
+    window.press_with(Modifiers::SHIFT, Key::A);
+    window.harness.step();
+    assert!(says(&window, "No focus point known for this photo"));
+    assert!(window.app().loupe_view().unwrap().is_fit());
 }
 
 #[test]
@@ -124,6 +172,7 @@ fn the_focus_is_marked_where_it_is_after_rotation_and_crop() {
     for (x, y, half) in [(1500.0, 2250.0, 100.0), (750.0, 500.0, 50.0)] {
         window.app().look = culler_app::library::Look::Edited;
         window.press(Key::A);
+        window.press_with(Modifiers::SHIFT, Key::A);
         window.harness.run_steps(8);
         let view = *window.app().loupe_view().unwrap();
         assert_eq!(view.factor(), 2.0);
@@ -133,6 +182,12 @@ fn the_focus_is_marked_where_it_is_after_rotation_and_crop() {
         assert!(is_marked(&mut window, edge), "{x} {y}");
         let middle = on_screen(&mut window, x, y);
         assert!(!is_marked(&mut window, middle), "{x} {y}");
+        // In the preview, the rectangle is around it.
+        let preview = window.harness.get_by_label("Preview").rect();
+        let small = preview.lerp_inside(vec2(x, y) / view.size());
+        assert!(is_marked(&mut window, small), "{x} {y}");
+        let part = window.harness.get_by_label("Zoomed area").rect();
+        assert!((part.center() - small).length() < 1.0, "{part:?} {small:?}");
         window.press(Key::A);
         window.press(Key::ArrowRight);
         settled(&mut window);
@@ -146,19 +201,22 @@ fn several_areas_are_all_marked() {
     fixture.write("a.jpg", photo(EOS, 1, &areas));
     let mut window = opened(&fixture, 1);
     window.press(Key::A);
-    window.press(Key::Z);
     window.harness.run_steps(8);
-    assert!(window.app().loupe_view().unwrap().is_fit());
     for (x, y) in [(2250.0, 500.0), (750.0, 1500.0)] {
         let at = on_screen(&mut window, x, y);
         assert!(is_marked(&mut window, at), "{x} {y}");
     }
     let at = on_screen(&mut window, 1500.0, 1000.0);
     assert!(!is_marked(&mut window, at));
-    // At fit it zooms there again, rather than end the marks.
-    window.press(Key::A);
-    window.harness.run_steps(4);
-    assert!(!window.app().loupe_view().unwrap().is_fit());
+    // It zooms to one of them.
+    window.press_with(Modifiers::SHIFT, Key::A);
+    window.harness.run_steps(8);
+    let photo = window.harness.get_by_label_contains("Photo a.jpg").rect();
+    let near = |window: &mut Window, x, y| {
+        let at = on_screen(window, x, y);
+        (at - photo.center()).length() < 2.0
+    };
+    assert!(near(&mut window, 2250.0, 500.0) || near(&mut window, 750.0, 1500.0));
 }
 
 #[test]
@@ -518,7 +576,27 @@ fn frames_of_marks_on_a_drawing() {
         window.harness.run_steps(8);
         std::thread::sleep(std::time::Duration::from_secs(2));
         save(&mut window, &format!("drawing-{width}"));
+        for (name, zoom) in [
+            ("400", DefaultZoom::Quadruple),
+            ("100", DefaultZoom::Actual),
+        ] {
+            window.app().settings.default_zoom = zoom;
+            window.press_with(Modifiers::SHIFT, Key::A);
+            window.harness.run_steps(20);
+            save(&mut window, &format!("drawing-{width}-at-{name}"));
+        }
     }
+    let config = fixture.window_config();
+    let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photo", |app| app.library.progress() == (1, 1));
+    window.press(Key::ArrowRight);
+    window.press(Key::A);
+    window.press(Key::Space);
+    settled(&mut window);
+    window.press(Key::Z);
+    window.harness.run_steps(20);
+    save(&mut window, "drawing-small-window");
     // Darker, so that the sun is gray, and the marks still where it is white.
     let edit = r#"crs:HasSettings="True" crs:ProcessVersion="15.4" crs:Exposure2012="-1.00""#;
     fixture.write("drawing.xmp", sidecar(edit));
@@ -529,6 +607,7 @@ fn frames_of_marks_on_a_drawing() {
     window.harness.run_steps(8);
     save(&mut window, "drawing-darker-warnings");
     window.press(Key::A);
+    window.press_with(Modifiers::SHIFT, Key::A);
     window.press(Key::F);
     window.until("all pixels", |app| {
         let (id, look) = (app.selection.focused().unwrap(), app.look);
@@ -575,7 +654,7 @@ fn frames_of_marks_on_real_photos() {
     for photo in 0..count {
         settled(&mut window);
         save(&mut window, &format!("{photo:02}-focus"));
-        window.press(Key::A);
+        window.press_with(Modifiers::SHIFT, Key::A);
         window.until("all pixels", |app| {
             let (id, look) = (app.selection.focused().unwrap(), app.look);
             app.library.current_image(id, Size::Full, look).is_some()
@@ -608,7 +687,6 @@ fn how_fast_stepping_is_with_and_without_marks() {
             window.app().settings.shows_details = is_on;
             window.press(Key::ArrowRight);
             if is_on {
-                // Not in the loupe, where A zooms and so reads all pixels.
                 window.press(Key::A);
                 window.press(Key::W);
             }

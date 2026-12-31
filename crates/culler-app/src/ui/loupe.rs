@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 
 use super::{inspect, loupe_bar, message};
-use crate::app::{Around, CullerApp, Said};
+use crate::app::{Around, CullerApp, Said, why_no_focus};
 use crate::library::{Focus, ImageState, Size};
 use crate::theme;
 use crate::zoom::{View, Zoom, full_size};
@@ -106,7 +106,10 @@ fn photo(ui: &mut Ui, app: &mut CullerApp) {
             app.loupe.zoom_raised = 0.0;
         }
     }
-    app.loupe.view = Some(view);
+    // The preview was drawn before this.
+    if app.loupe.view.replace(view) != Some(view) {
+        ui.ctx().request_repaint();
+    }
     paint(ui, app, id, &images, &view, rect, &near);
     if app.loupe.shows_full != was_full {
         ui.ctx().request_repaint();
@@ -196,7 +199,16 @@ fn toggle(ui: &Ui, app: &mut CullerApp, response: &Response, view: &View) -> Opt
                 app.loupe.toggle = Some(Around::Focus);
                 return None;
             }
-            return view.centered(app.settings.default_zoom, &focus);
+            if let Some(reason) = why_no_focus(&focus) {
+                app.say(Said::Text(reason.into()));
+                return None;
+            }
+            let there = view.centered(app.settings.default_zoom, &focus);
+            if let Some(zoom) = there.filter(|&zoom| !view.is_at(zoom)) {
+                return Some(zoom);
+            }
+            // Only the whole photo is left, unless it is shown already.
+            response.rect.center()
         }
         Around::Pointer => {
             let pointer = ui.ctx().pointer_hover_pos();
@@ -263,9 +275,7 @@ fn paint(
 ) {
     let now = ui.input(|input| input.time);
     let painter = ui.painter().with_clip_rect(rect);
-    let on_screen = view.rect().intersect(rect);
-    let part = |at: Pos2| ((at - view.rect().min) / view.rect().size()).to_pos2();
-    let visible = Rect::from_min_max(part(on_screen.min), part(on_screen.max));
+    let visible = view.visible();
     // How many physical pixels there are for each of an image this wide.
     let factor = |image: &PixelBuf| view.size().x * view.factor() / image.width as f32;
 

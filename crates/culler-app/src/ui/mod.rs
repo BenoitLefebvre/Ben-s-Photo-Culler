@@ -12,6 +12,7 @@ mod loupe;
 mod loupe_bar;
 mod marks;
 mod message;
+mod part;
 mod path_bar;
 mod rating;
 mod status;

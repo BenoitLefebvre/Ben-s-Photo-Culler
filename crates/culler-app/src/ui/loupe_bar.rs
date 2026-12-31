@@ -167,7 +167,7 @@ fn inspection(ui: &mut Ui, app: &mut CullerApp) {
             (
                 app.inspection.shows_focus,
                 "Focus",
-                "Mark where the camera focused, and zoom there (A)",
+                "Mark where the camera focused (A). Shift+A zooms there.",
                 Command::ToggleFocus,
             ),
             (
