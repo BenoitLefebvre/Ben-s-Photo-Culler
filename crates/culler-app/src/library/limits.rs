@@ -99,7 +99,6 @@ impl Full {
         let folder = copies();
         let mut library = Library::new(LibraryConfig::new(path("CULLER_DECODER")), Arc::new(|| {}));
         library.open(folder.path().to_owned(), false);
-        library.fill_caches();
         let mut full = Self {
             library,
             raws: Vec::new(),
@@ -113,6 +112,8 @@ impl Full {
                     .iter()
                     .all(|photo| library.is_read(photo.id))
         });
+        // Not sooner: the list drops images of photos that are not in it.
+        full.library.fill_caches();
         let mut photos: Vec<_> = full.library.photos().iter().collect();
         photos.sort_by_key(|photo| std::cmp::Reverse(fs::metadata(&photo.primary).unwrap().len()));
         full.raws = photos.iter().map(|photo| photo.id).collect();
@@ -142,6 +143,14 @@ fn is_there(library: &mut Library, id: PhotoId, size: Size, look: Look) -> bool 
 /// The most that everything took during `work`.
 fn most(name: &str, work: impl FnOnce(&mut Full)) -> u64 {
     let mut full = Full::new();
+    let (images, compressed) = {
+        let tools = &full.library.tools;
+        (tools.images().used(), tools.cache.usage().1)
+    };
+    assert!(
+        images > 1_400_000_000 && compressed > 900_000_000,
+        "the caches are not full: {images} and {compressed} bytes"
+    );
     let is_done = AtomicBool::new(false);
     let tools = Arc::clone(&full.library.tools);
     let start = Instant::now();
