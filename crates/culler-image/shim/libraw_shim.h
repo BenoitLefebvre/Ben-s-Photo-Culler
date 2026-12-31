@@ -45,6 +45,7 @@ typedef struct {
   uint32_t frame_top;
   uint32_t frame_width;
   uint32_t frame_height;
+  int32_t monochrome; // the sensor has no color filters
 } shim_info;
 
 // On success *out owns the open file and must be given to shim_close.

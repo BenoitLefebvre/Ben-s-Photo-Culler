@@ -57,6 +57,7 @@ mod ffi {
         pub frame_top: u32,
         pub frame_width: u32,
         pub frame_height: u32,
+        pub monochrome: i32,
     }
 
     unsafe extern "C" {
@@ -279,6 +280,7 @@ fn convert_info(info: &ffi::Info) -> RawInfo {
             width: info.frame_width,
             height: info.frame_height,
         },
+        is_monochrome: info.monochrome != 0,
     }
 }
 
@@ -366,9 +368,10 @@ mod tests {
             offset_of!(ffi::Info, frame_top),
             offset_of!(ffi::Info, frame_width),
             offset_of!(ffi::Info, frame_height),
+            offset_of!(ffi::Info, monochrome),
         ];
-        let mut cpp = [0; 23];
-        // SAFETY: the shim writes as many values as it returns, and has 23.
+        let mut cpp = [0; 24];
+        // SAFETY: the shim writes as many values as it returns, and has 24.
         assert_eq!(unsafe { ffi::shim_layout(cpp.as_mut_ptr()) }, cpp.len());
         assert_eq!(rust, cpp);
     }

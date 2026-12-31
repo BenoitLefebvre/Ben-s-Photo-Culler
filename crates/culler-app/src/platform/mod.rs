@@ -14,20 +14,24 @@ pub struct Folders {
 mod macos;
 
 #[cfg(target_os = "macos")]
+pub use macos::{child_processes, memory_of};
+#[cfg(target_os = "macos")]
 pub use macos::{
-    folders, icon, is_left_out, is_package, name_app, pointer, prepare_window, tag_display_p3,
-    volumes,
+    choose_folder, folders, icon, is_left_out, is_package, is_plain_folder, name_app, pointer,
+    prepare_window, tag_display_p3, volumes,
 };
+#[cfg(not(target_os = "macos"))]
+pub use other::{child_processes, memory_of};
 
 #[cfg(not(target_os = "macos"))]
 pub use other::{
-    folders, icon, is_left_out, is_package, name_app, pointer, prepare_window, tag_display_p3,
-    volumes,
+    choose_folder, folders, icon, is_left_out, is_package, is_plain_folder, name_app, pointer,
+    prepare_window, tag_display_p3, volumes,
 };
 
 #[cfg(not(target_os = "macos"))]
 mod other {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -35,7 +39,7 @@ mod other {
 
     use super::Folders;
     use crate::icons::IconSize;
-    use crate::tree::Root;
+    use crate::tree::{Chosen, Root};
 
     pub fn folders() -> Option<Folders> {
         let home = std::env::home_dir()?;
@@ -64,11 +68,27 @@ mod other {
         false
     }
 
+    pub fn is_plain_folder(_: &Path) -> bool {
+        false
+    }
+
+    pub fn choose_folder(_: PathBuf, chosen: Chosen) {
+        chosen(None);
+    }
+
     pub fn icon(_: &Path, _: IconSize) -> Option<ColorImage> {
         None
     }
 
     pub fn pointer(_: &eframe::Frame) -> Option<Pos2> {
+        None
+    }
+
+    pub fn child_processes() -> Vec<u32> {
+        Vec::new()
+    }
+
+    pub fn memory_of(_: u32) -> Option<u64> {
         None
     }
 }

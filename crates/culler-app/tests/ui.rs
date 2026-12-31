@@ -10,7 +10,7 @@ use std::thread;
 use culler_app::app::{Mode, missing_decoder};
 use culler_app::library::Look;
 use culler_app::quit::Quit;
-use culler_core::{RatingFilter, SortKey};
+use culler_core::{Section, SortKey, Value};
 use eframe::App as _;
 use eframe::egui::accesskit::Role;
 use eframe::egui::{
@@ -152,7 +152,7 @@ fn a_large_folder_lays_out_only_what_is_on_screen() {
 fn a_rated_photo_stays_until_the_focus_moves() {
     let fixture = five();
     let mut window = fixture.loaded_window(5);
-    window.app().filter.rating = RatingFilter::Unrated;
+    window.app().filter.toggle(Section::Ratings, Value::Missing);
     window.press(Key::ArrowRight);
     window.press(Key::ArrowRight);
     window.press(Key::Num5);
@@ -217,18 +217,15 @@ fn every_state_without_photos_has_its_message() {
     window.harness.run();
     window.harness.get_by_label("No folder is open");
 
-    window.app().open("/Volumes/not connected/shoot".into());
+    window.app().open(fixture.path("not there"));
     window.until("the fault", |app| app.library.folder_fault().is_some());
-    window.harness.run();
+    window.until_text("This folder was not found.");
     window.harness.get_by_label("This folder cannot be shown");
-    window
-        .harness
-        .get_by_label_contains("Its drive may be disconnected");
 
     window.app().open(fixture.folder.path().to_owned());
     window.until("the photos", |app| app.selection.visible().len() == 5);
     window.harness.run();
-    window.harness.get_by_label("Show 5 stars").click();
+    window.filter_by(&[(Section::Ratings, Value::Stars(5))]);
     window.harness.run();
     window.harness.get_by_label("No photos match the filter");
     window.harness.get_by_label("Clear filter").click();
@@ -361,7 +358,7 @@ fn changes_in_the_folder_leave_the_selection_alone() {
 }
 
 #[test]
-fn the_filter_bar_and_the_order_change_the_grid() {
+fn the_order_changes_the_grid() {
     let fixture = five();
     for (name, stars) in [("b", 5), ("c", 3), ("d", -1)] {
         let rating = format!("xmp:Rating=\"{stars}\"");
@@ -374,16 +371,6 @@ fn the_filter_bar_and_the_order_change_the_grid() {
     };
     // Counted again a moment after the last sidecar.
     window.until_text("5 photos  ·  2 rated");
-    click(&mut window, "Show 3 stars or more");
-    assert_eq!(window.shown(), ["b", "c"]);
-    window.harness.get_by_label_contains("2 of 5 photos");
-    click(&mut window, "≥");
-    assert_eq!(window.shown(), ["c"]);
-    click(&mut window, "Show exactly 3 stars");
-    assert_eq!(window.shown().len(), 5);
-    click(&mut window, "Unrated");
-    assert_eq!(window.shown(), ["a", "e"]);
-    click(&mut window, "Clear");
     window.app().sort.key = SortKey::Name;
     click(&mut window, "Ascending order. Click for descending.");
     assert_eq!(window.shown(), ["e", "d", "c", "b", "a"]);
@@ -397,6 +384,7 @@ fn settings_and_the_last_folder_come_back() {
     window.harness.get_by_label("Hide the details").click();
     window.harness.run();
     window.app().settings.thumbnail_size = 300.0;
+    fs::create_dir(fixture.path("favorite")).unwrap();
     window.app().settings.favorites = vec![fixture.path("favorite")];
     window.click("Favorites");
     window.harness.run();
@@ -649,7 +637,7 @@ fn a_missing_decoder_does_not_hide_that_the_folder_is_gone() {
     window.app().open(folder.clone());
     window.until("the photo", |app| app.selection.visible().len() == 1);
     fs::rename(&folder, fixture.path("elsewhere")).unwrap();
-    window.until_text("Its drive may be disconnected");
+    window.until_text("This folder was not found.");
     window
         .harness
         .get_by_label_contains("“culler-decoder” is missing");
@@ -665,7 +653,7 @@ fn a_broken_decoder_and_a_missing_folder_are_both_mentioned() {
     window.app().open(folder.clone());
     window.until_text("/does/not/exist");
     fs::rename(&folder, fixture.path("elsewhere")).unwrap();
-    window.until_text("Its drive may be disconnected");
+    window.until_text("This folder was not found.");
     window.harness.get_by_label_contains("/does/not/exist");
 }
 

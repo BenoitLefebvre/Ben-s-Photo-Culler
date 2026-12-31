@@ -22,9 +22,12 @@ pub enum Command {
     /// Opens the folder that the open one is in.
     OpenParent,
     SelectAll,
-    /// Switches between fit and 100%.
+    /// Switches between the whole photo and the default zoom.
     ToggleZoom,
-    /// Returns from the loupe to the grid.
+    /// Shows the focused photo alone on the whole screen, or ends that.
+    ToggleFullScreen,
+    /// Returns from full screen to where that began, or from the loupe to the
+    /// grid.
     Back,
     /// Switches between the camera's original and the edited look.
     ToggleLook,
@@ -76,6 +79,7 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
         Key::Space => Command::ToggleLoupe,
         Key::Enter => Command::OpenFolder,
         Key::Z => Command::ToggleZoom,
+        Key::F => Command::ToggleFullScreen,
         Key::O => Command::ToggleLook,
         Key::Escape => Command::Back,
         _ => return None,
@@ -170,6 +174,7 @@ mod tests {
             (Key::X, none, Command::ToggleReject),
             (Key::Space, none, Command::ToggleLoupe),
             (Key::Z, none, Command::ToggleZoom),
+            (Key::F, none, Command::ToggleFullScreen),
             (Key::Escape, none, Command::Back),
             (Key::O, none, Command::ToggleLook),
             (Key::Enter, none, Command::OpenFolder),
@@ -187,6 +192,7 @@ mod tests {
         for (key, mods) in [
             (Key::C, Modifiers::NONE),
             (Key::A, Modifiers::NONE),
+            (Key::F, CMD),
             (Key::X, CMD),
             (Key::Num3, CMD),
             (Key::Num3, Modifiers::ALT),

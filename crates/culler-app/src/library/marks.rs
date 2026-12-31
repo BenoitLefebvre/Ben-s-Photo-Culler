@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use culler_core::{Edit, Item, PhotoId, Step};
-use culler_xmp::Change;
+use culler_xmp::{Change, Label, Rating};
 
 use super::Library;
 use super::track::Track;
@@ -42,9 +42,11 @@ impl Library {
     }
 
     /// Takes back the last `mark`, on every photo it changed. If that is not
-    /// possible for some, `notice` says so.
-    pub fn undo(&mut self) {
+    /// possible for some, `notice` says so. Returns the photos that are different
+    /// now.
+    pub fn undo(&mut self) -> Vec<PhotoId> {
         let mut kept = Kept::default();
+        let mut changed = Vec::new();
         for Item {
             photo,
             rating,
@@ -54,6 +56,7 @@ impl Library {
             let Some(&index) = self.index.get(&photo) else {
                 continue;
             };
+            let shown = self.marks_of(index);
             // Where it is not known what was there before, the change can only
             // be taken back if it has not been saved yet.
             let unknown_rating = rating.as_ref().is_some_and(|s| s.before.is_none());
@@ -68,23 +71,40 @@ impl Library {
                 label: label.and_then(|step| step.before),
             };
             self.write(photo, index, &before);
+            if self.marks_of(index) != shown {
+                changed.push(photo);
+            }
         }
         self.notice = kept.notice();
         self.finish_marks();
+        changed
     }
 
-    pub fn redo(&mut self) {
+    /// Does again what was undone last. Returns the photos that are different
+    /// now.
+    pub fn redo(&mut self) -> Vec<PhotoId> {
         self.notice = None;
+        let mut changed = Vec::new();
         for item in self.undo.redo().unwrap_or_default().items {
             if let Some(&index) = self.index.get(&item.photo) {
                 let after = Change {
                     rating: item.rating.map(|step| step.after),
                     label: item.label.map(|step| step.after),
                 };
+                let shown = self.marks_of(index);
                 self.write(item.photo, index, &after);
+                if self.marks_of(index) != shown {
+                    changed.push(item.photo);
+                }
             }
         }
         self.finish_marks();
+        changed
+    }
+
+    fn marks_of(&self, index: usize) -> (Option<Rating>, Option<Label>) {
+        let xmp = &self.photos[index].xmp;
+        (xmp.rating, xmp.label.clone())
     }
 
     fn write(&mut self, id: PhotoId, index: usize, change: &Change) {

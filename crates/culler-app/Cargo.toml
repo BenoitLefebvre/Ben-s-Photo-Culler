@@ -17,12 +17,16 @@ culler-xmp = { path = "../culler-xmp" }
 eframe.workspace = true
 image = { workspace = true, features = ["jpeg"] }
 notify.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 xattr.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+dispatch2.workspace = true
+libc.workspace = true
 objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-core-graphics.workspace = true

@@ -31,7 +31,10 @@ fn scanned(files: &[(PathBuf, String)]) -> Vec<Photo> {
                 paired: Vec::new(),
                 kind: kind_of(path)?,
                 size: content.len() as u64,
+                paired_size: 0,
                 modified: SystemTime::UNIX_EPOCH,
+                created: None,
+                modified_day: 0,
                 sidecar: SidecarPath {
                     path: PathBuf::new(),
                     exists: false,
@@ -39,6 +42,7 @@ fn scanned(files: &[(PathBuf, String)]) -> Vec<Photo> {
                 shared_sidecar: SharedSidecar::None,
                 xmp: XmpData::default(),
                 captured: None,
+                captured_nanos: None,
                 problem: None,
                 sidecar_problem: None,
             })

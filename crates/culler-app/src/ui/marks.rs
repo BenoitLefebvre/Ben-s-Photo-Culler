@@ -61,6 +61,34 @@ pub fn cross(painter: &Painter, center: Pos2, radius: f32, stroke: Stroke) {
     }
 }
 
+/// Over the icon of a folder that is not there. The dark edge sets it off from
+/// the icon and from any row.
+pub fn missing(painter: &Painter, center: Pos2, side: f32) {
+    let radius = side * 0.42;
+    cross(painter, center, radius + 1.0, Stroke::new(3.5, theme::LINE));
+    cross(painter, center, radius, Stroke::new(2.0, theme::MISSING));
+}
+
+/// A plug beside its socket, 14 points wide: a drive that is not connected.
+pub fn unplugged(painter: &Painter, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    let line = |from: Vec2, to: Vec2| {
+        painter.line_segment([center + from, center + to], stroke);
+    };
+    let block = |left: f32| {
+        let corner = center + vec2(left, -3.5);
+        let block = Rect::from_min_size(corner, vec2(3.0, 7.0));
+        painter.rect_filled(block, CornerRadius::same(1), color);
+    };
+    line(vec2(-7.0, 0.0), vec2(-4.0, 0.0));
+    block(-4.5);
+    for y in [-2.0, 2.0] {
+        line(vec2(-1.5, y), vec2(0.5, y));
+    }
+    block(2.0);
+    line(vec2(5.0, 0.0), vec2(7.0, 0.0));
+}
+
 /// A triangle with an exclamation mark, about `2 * radius` wide.
 pub fn warning(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
     let corners = [
@@ -119,6 +147,16 @@ pub fn edited(painter: &Painter, center: Pos2, radius: f32, color: Color32, is_p
 
 pub fn label(painter: &Painter, rect: Rect, label: &Label) {
     painter.rect_filled(rect, CornerRadius::same(2), theme::label_color(label));
+}
+
+/// Four corners that point outward, or inward while full screen is on.
+pub fn full_screen(painter: &Painter, center: Pos2, is_on: bool, stroke: Stroke) {
+    let (corner, end) = if is_on { (2.0, 6.0) } else { (6.0, 2.0) };
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let at = |far: f32, down: f32| center + vec2(x * far, y * down * 0.85);
+        let line = vec![at(end, corner), at(corner, corner), at(corner, end)];
+        painter.add(Shape::line(line, stroke));
+    }
 }
 
 /// Points to the right, or down if open.

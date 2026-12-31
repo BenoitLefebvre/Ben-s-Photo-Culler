@@ -10,7 +10,7 @@
 //! Neither side trusts the other: every length is checked against a limit
 //! before anything is read into memory.
 
-use crate::{Decoded, ImageError, Metadata, PixelBuf, Want};
+use crate::{ColorMode, Decoded, FocusArea, ImageError, Metadata, PixelBuf, Want};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -256,6 +256,7 @@ fn put_option<T>(out: &mut Vec<u8>, value: Option<T>, put: impl Fn(&mut Vec<u8>,
 
 fn put_metadata(out: &mut Vec<u8>, m: &Metadata) {
     put_option(out, m.captured, |out, v| out.extend(v.to_le_bytes()));
+    put_option(out, m.captured_nanos, |out, v| out.extend(v.to_le_bytes()));
     put_bytes(out, m.camera.as_bytes());
     put_bytes(out, m.lens.as_bytes());
     for number in [m.iso, m.shutter, m.aperture, m.focal, m.exposure_bias] {
@@ -271,13 +272,41 @@ fn put_metadata(out: &mut Vec<u8>, m: &Metadata) {
     });
     out.extend(m.dimensions.0.to_le_bytes());
     out.extend(m.dimensions.1.to_le_bytes());
+    out.push(m.orientation);
     out.extend((m.tags.len() as u32).to_le_bytes());
     for (name, value) in &m.tags {
         put_bytes(out, name.as_bytes());
         put_bytes(out, value.as_bytes());
     }
     put_option(out, m.embedded_xmp.as_deref(), put_bytes);
+    put_option(out, m.color_mode, |out, mode| {
+        let place = COLOR_MODES.iter().position(|&known| known == mode);
+        out.push(place.expect("every mode is listed") as u8);
+    });
+    out.extend((m.keywords.len() as u32).to_le_bytes());
+    for keyword in &m.keywords {
+        put_bytes(out, keyword.as_bytes());
+    }
+    put_option(out, m.copyright.as_deref(), |out, v| {
+        put_bytes(out, v.as_bytes());
+    });
+    out.extend((m.focus.len() as u32).to_le_bytes());
+    for area in &m.focus {
+        for number in [area.x, area.y, area.width, area.height] {
+            out.extend(number.to_le_bytes());
+        }
+    }
 }
+
+/// A mode's place in this list stands for it in messages.
+const COLOR_MODES: [ColorMode; 6] = [
+    ColorMode::Rgb,
+    ColorMode::Grayscale,
+    ColorMode::Cmyk,
+    ColorMode::Lab,
+    ColorMode::Indexed,
+    ColorMode::Other,
+];
 
 /// Kinds of I/O errors that can arise without the system giving a number. A
 /// kind's place in this list stands for it in messages.
@@ -391,6 +420,7 @@ impl<'a> Fields<'a> {
     fn metadata(&mut self) -> io::Result<Metadata> {
         Ok(Metadata {
             captured: self.option(Self::i64)?,
+            captured_nanos: self.option(Self::u32)?,
             camera: self.text()?,
             lens: self.text()?,
             iso: self.option(Self::f32)?,
@@ -402,6 +432,7 @@ impl<'a> Fields<'a> {
             white_balance: self.option(Self::text)?,
             gps: self.option(|f| Ok((f.f64()?, f.f64()?)))?,
             dimensions: (self.u32()?, self.u32()?),
+            orientation: self.u8()?,
             tags: {
                 let count = self.u32()?;
                 (0..count)
@@ -409,6 +440,28 @@ impl<'a> Fields<'a> {
                     .collect::<io::Result<_>>()?
             },
             embedded_xmp: self.option(Self::bytes)?,
+            color_mode: self.option(|f| {
+                let mode = COLOR_MODES.get(usize::from(f.u8()?));
+                mode.copied().ok_or_else(|| malformed("message"))
+            })?,
+            keywords: {
+                let count = self.u32()?;
+                (0..count).map(|_| self.text()).collect::<io::Result<_>>()?
+            },
+            copyright: self.option(Self::text)?,
+            focus: {
+                let count = self.u32()?;
+                (0..count)
+                    .map(|_| {
+                        Ok(FocusArea {
+                            x: self.f32()?,
+                            y: self.f32()?,
+                            width: self.f32()?,
+                            height: self.f32()?,
+                        })
+                    })
+                    .collect::<io::Result<_>>()?
+            },
         })
     }
 
@@ -456,9 +509,19 @@ mod tests {
         }
     }
 
+    fn area(x: f32) -> FocusArea {
+        FocusArea {
+            x,
+            y: 0.75,
+            width: 0.1,
+            height: 0.2,
+        }
+    }
+
     fn metadata() -> Metadata {
         Metadata {
             captured: Some(-5),
+            captured_nanos: Some(380_000_000),
             camera: "Caméra".into(),
             lens: "Lens".into(),
             iso: Some(100.0),
@@ -470,8 +533,13 @@ mod tests {
             white_balance: Some("Auto".into()),
             gps: Some((45.5, -73.6)),
             dimensions: (8192, 5464),
+            orientation: 6,
             tags: vec![("A".into(), "1".into()), ("B".into(), String::new())],
             embedded_xmp: Some(vec![0, 1, 2]),
+            color_mode: Some(ColorMode::Other),
+            keywords: vec!["Été".into(), "b".into()],
+            copyright: Some("© C".into()),
+            focus: vec![FocusArea::default(), area(0.25), area(1.0)],
         }
     }
 
@@ -524,6 +592,22 @@ mod tests {
             read_reply(&mut &sent(&Reply::Large)[..]),
             Ok((7, Reply::Large))
         ));
+    }
+
+    #[test]
+    fn every_color_mode_arrives_as_sent() {
+        use ColorMode::{Cmyk, Grayscale, Indexed, Lab, Other, Rgb};
+        for mode in [Rgb, Grayscale, Cmyk, Lab, Indexed, Other].map(Some) {
+            let sent_one = Metadata {
+                color_mode: mode,
+                ..metadata()
+            };
+            let reply = Reply::Metadata(Box::new(sent_one));
+            let Ok((7, Reply::Metadata(got))) = read_reply(&mut &sent(&reply)[..]) else {
+                panic!("expected metadata");
+            };
+            assert_eq!(got.color_mode, mode);
+        }
     }
 
     #[test]

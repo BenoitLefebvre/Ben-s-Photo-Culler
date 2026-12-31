@@ -1,12 +1,18 @@
 //! What the window shows. Each part draws from [`CullerApp`] and changes it.
 
 pub mod details;
+mod display;
+mod facts;
+pub mod filter_bar;
 pub mod folders;
 pub mod grid;
 mod icon;
 mod loupe;
+mod loupe_bar;
 mod marks;
+mod message;
 mod path_bar;
+mod rating;
 mod status;
 mod tile;
 mod toolbar;
@@ -23,12 +29,20 @@ use crate::settings::{DETAILS_WIDTHS, FOLDERS_WIDTHS};
 use crate::theme;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
+    if app.is_full_screen() {
+        let rect = ui.max_rect();
+        loupe::show_full_screen(ui, app);
+        message::show(ui, app, rect);
+        status::quit_dialog(ui, app);
+        return;
+    }
     let bar = Frame::new()
         .fill(theme::PANEL)
         .inner_margin(Margin::symmetric(8, 5));
     Panel::top("toolbar")
         .frame(bar)
         .show(ui, |ui| toolbar::show(ui, app));
+    filter_bar::show(ui, app);
     Panel::top("path")
         .frame(bar.inner_margin(Margin::symmetric(8, 3)))
         .show(ui, |ui| path_bar::show(ui, app));
@@ -40,9 +54,10 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     side_panels(ui, app);
 
     let photos = Frame::new().fill(theme::GRID);
-    CentralPanel::default()
+    let shown = CentralPanel::default()
         .frame(photos)
         .show(ui, |ui| photos_or_message(ui, app));
+    message::show(ui, app, shown.response.rect);
     status::quit_dialog(ui, app);
 }
 
@@ -137,8 +152,8 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
     };
     let folder = crate::tree::name(folder);
     if app.library.photos().is_empty() && app.tiles.is_empty() {
-        if let Some(fault) = app.library.folder_fault() {
-            let text = status::with_hint(fault);
+        if let Some(fault) = app.folder_fault() {
+            let text = status::with_hint(&fault);
             return message(ui, "This folder cannot be shown", &text);
         }
         if !app.library.is_listed() {
@@ -156,10 +171,17 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
         return message(ui, "No photos here", &text);
     }
     let has_match = app.library.photos().is_empty() || !app.selection.visible().is_empty();
+    let no_match = match app.undecided() {
+        0 => "No photos match the filter".to_owned(),
+        left => format!(
+            "No matches yet, {} left to read",
+            status::plural(left, "photo")
+        ),
+    };
     if !has_match && app.tiles.is_empty() {
         let count = status::plural(app.library.photos().len(), "photo");
         let text = format!("The folder “{folder}” has {count}.");
-        message(ui, "No photos match the filter", &text);
+        message(ui, &no_match, &text);
         ui.vertical_centered(|ui| {
             ui.add_space(8.0);
             if ui.button("Clear filter").clicked() {
@@ -173,7 +195,7 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
         && note(
             ui,
             "filtered",
-            "No photos match the filter",
+            &no_match,
             "Clear filter",
             "Show all photos again",
         )

@@ -1,16 +1,23 @@
 //! The parts that only macOS has.
 #![allow(unsafe_code)]
 
-use std::path::Path;
+use std::cell::Cell;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use block2::RcBlock;
+use dispatch2::DispatchQueue;
 use eframe::CreationContext;
 use eframe::egui::{self, ColorImage, Pos2, ViewportCommand, ViewportId, pos2};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSGraphicsContext, NSMenu, NSView, NSWorkspace};
+use objc2_app_kit::{
+    NSApplication, NSGraphicsContext, NSMenu, NSModalResponse, NSModalResponseOK, NSOpenPanel,
+    NSView, NSWorkspace,
+};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, kCGColorSpaceDisplayP3,
 };
@@ -24,7 +31,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::Folders;
 use crate::icons::IconSize;
-use crate::tree::Root;
+use crate::tree::{Chosen, Root};
 
 /// `None` if the home folder is not known.
 pub fn folders() -> Option<Folders> {
@@ -203,6 +210,38 @@ pub fn volumes() -> Vec<Root> {
     })
 }
 
+/// Lets the user choose a folder in a sheet of the window, beginning in `start`.
+/// Returns at once.
+pub fn choose_folder(start: PathBuf, chosen: Chosen) {
+    // Only this thread may show windows, and not while it draws one: the panel
+    // can handle events of the app while it opens.
+    DispatchQueue::main().exec_async(move || {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return chosen(None);
+        };
+        let panel = NSOpenPanel::openPanel(mtm);
+        panel.setCanChooseDirectories(true);
+        panel.setCanChooseFiles(false);
+        let start = NSString::from_str(&start.to_string_lossy());
+        panel.setDirectoryURL(Some(&NSURL::fileURLWithPath_isDirectory(&start, true)));
+        panel.setPrompt(Some(&NSString::from_str("Choose")));
+        let message = "Choose the folder that takes the place of this favorite.";
+        panel.setMessage(Some(&NSString::from_str(message)));
+        let (shown, chosen) = (panel.clone(), Cell::new(Some(chosen)));
+        let done = RcBlock::new(move |response: NSModalResponse| {
+            let url = shown.URL().filter(|_| response == NSModalResponseOK);
+            let path = url.and_then(|url| url.path());
+            if let Some(chosen) = chosen.take() {
+                chosen(path.map(|path| path.to_string().into()));
+            }
+        });
+        match NSApplication::sharedApplication(mtm).mainWindow() {
+            Some(window) => panel.beginSheetModalForWindow_completionHandler(&window, &done),
+            None => panel.beginWithCompletionHandler(&done),
+        }
+    });
+}
+
 /// Whether `folder` is one that the Finder does not show as a folder: it is
 /// hidden, or a package such as an app or a photo library. Not for the window's
 /// thread, as this reads the disk.
@@ -218,6 +257,18 @@ pub fn is_package(folder: &Path) -> bool {
     // SAFETY: as above.
     let keys = unsafe { [NSURLIsPackageKey] };
     is_any(folder, &keys)
+}
+
+/// Whether `folder` is no link, and on the same drive as the folder it is in.
+/// Reads the disk.
+pub fn is_plain_folder(folder: &Path) -> bool {
+    let place = folder
+        .parent()
+        .and_then(|place| std::fs::metadata(place).ok());
+    let found = std::fs::symlink_metadata(folder).ok();
+    found
+        .zip(place)
+        .is_some_and(|(found, place)| found.is_dir() && found.dev() == place.dev())
 }
 
 fn is_any(folder: &Path, keys: &[&NSURLResourceKey]) -> bool {
@@ -297,6 +348,35 @@ pub fn pointer(frame: &eframe::Frame) -> Option<Pos2> {
     Some(pos2(at.x as f32, y as f32))
 }
 
+/// The processes that this one has started and that still run.
+pub fn child_processes() -> Vec<u32> {
+    let mut children = [0_i32; 256];
+    let size = size_of_val(&children) as i32;
+    // SAFETY: the system writes no more than `size` bytes, which `children` has.
+    let count = unsafe {
+        let own = libc::getpid();
+        libc::proc_listchildpids(own, children.as_mut_ptr().cast(), size)
+    };
+    let count = usize::try_from(count).unwrap_or(0).min(children.len());
+    let found = children[..count].iter();
+    found.filter_map(|&id| u32::try_from(id).ok()).collect()
+}
+
+/// The bytes of memory that a process of this user takes up, as the Activity
+/// Monitor shows them. `None` if it has ended.
+pub fn memory_of(process: u32) -> Option<u64> {
+    let process = i32::try_from(process).ok()?;
+    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+    // SAFETY: this flavor writes one `rusage_info_v2`. All zeros are a valid
+    // one, so it can be read whatever the system wrote.
+    let (result, usage) = unsafe {
+        let place = usage.as_mut_ptr().cast();
+        let result = libc::proc_pid_rusage(process, libc::RUSAGE_INFO_V2, place);
+        (result, usage.assume_init())
+    };
+    (result == 0).then_some(usage.ri_phys_footprint)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -335,6 +415,19 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_is_told_from_a_drive_or_a_link() {
+        let place = tempfile::tempdir().unwrap();
+        let folder = place.path().join("a");
+        assert!(!super::is_plain_folder(&folder));
+        fs::create_dir(&folder).unwrap();
+        assert!(super::is_plain_folder(&folder));
+        let link = place.path().join("link");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        assert!(!super::is_plain_folder(&link));
+        assert!(!super::is_plain_folder(Path::new("/dev")));
+    }
+
+    #[test]
     fn folders_have_an_icon_in_every_size() {
         let folder = tempfile::tempdir().unwrap();
         for (pixels, scale) in [(16, 1), (32, 2), (32, 1), (192, 2), (512, 2)] {
@@ -370,5 +463,26 @@ mod tests {
         let volumes = super::volumes();
         let root = volumes.iter().find(|root| root.path == Path::new("/"));
         assert!(root.is_some_and(|root| !root.name.is_empty() && root.name != "/"));
+    }
+
+    #[test]
+    fn the_memory_of_this_process_and_its_children_is_known() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        assert!(super::child_processes().contains(&child.id()));
+        assert!(super::memory_of(child.id()).is_some_and(|bytes| bytes > 0));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!super::child_processes().contains(&child.id()));
+        assert_eq!(super::memory_of(child.id()), None);
+
+        const MORE: usize = 300_000_000;
+        let own = || super::memory_of(std::process::id()).unwrap();
+        let before = own();
+        let block = std::hint::black_box(vec![1_u8; MORE]);
+        assert!(own() > before + MORE as u64 / 2);
+        drop(block);
     }
 }

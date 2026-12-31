@@ -93,8 +93,10 @@ impl Gate {
     pub fn new() -> Self {
         let folder = tempfile::tempdir().unwrap();
         let script = format!(
-            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.02; done\nexec '{DECODER}'\n",
-            folder.path().join("open").display()
+            // A test that failed takes the folder along.
+            "#!/bin/sh\nwhile [ ! -e '{0}/open' ]; do [ -d '{0}' ] || exit; sleep 0.02; done\n\
+             exec '{DECODER}'\n",
+            folder.path().display()
         );
         let path = folder.path().join("decoder");
         fs::write(&path, script).unwrap();
@@ -257,11 +259,72 @@ pub fn sidecar(attributes: &str) -> String {
     )
 }
 
+/// A sidecar with these keywords, and a copyright notice unless it is empty.
+pub fn about(keywords: &[&str], copyright: &str) -> String {
+    let keywords = keywords
+        .iter()
+        .map(|keyword| format!("<rdf:li>{keyword}</rdf:li>"));
+    let copyright = match copyright {
+        "" => String::new(),
+        text => format!(
+            r#"<dc:rights><rdf:Alt><rdf:li xml:lang="x-default">{text}</rdf:li></rdf:Alt></dc:rights>"#
+        ),
+    };
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+   <dc:subject><rdf:Bag>{}</rdf:Bag></dc:subject>{copyright}
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>"#,
+        keywords.collect::<String>()
+    )
+}
+
 /// EXIF with an orientation and nothing else.
 pub fn exif(orientation: u8) -> Vec<u8> {
     let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
     exif.extend([orientation, 0, 0, 0, 0, 0, 0, 0]);
     exif
+}
+
+/// EXIF with a camera model, a lens and an ISO value. As cameras do, it has a
+/// high one in a second tag, because the usual one has only 16 bits.
+pub fn camera_exif(camera: &str, lens: &str, iso: u32) -> Vec<u8> {
+    const TEXT: u16 = 2;
+    const SHORT: u16 = 3;
+    const LONG: u16 = 4;
+    let texts = [camera, lens].map(|text| format!("{text}\0\0\0\0").into_bytes());
+    // Two tables, then the texts.
+    let exif_at = 8 + 2 + 2 * 12 + 4;
+    let camera_at = exif_at + 2 + 3 * 12 + 4;
+    let lens_at = camera_at + texts[0].len();
+    let mut bytes = b"II*\0\x08\0\0\0".to_vec();
+    let entry = |tag: u16, kind: u16, count: usize, value: usize| {
+        let mut entry = tag.to_le_bytes().to_vec();
+        entry.extend(kind.to_le_bytes());
+        entry.extend((count as u32).to_le_bytes());
+        entry.extend((value as u32).to_le_bytes());
+        entry
+    };
+    for table in [
+        vec![
+            entry(0x0110, TEXT, texts[0].len(), camera_at),
+            entry(0x8769, LONG, 1, exif_at),
+        ],
+        vec![
+            entry(0x8827, SHORT, 1, iso.min(u16::MAX.into()) as usize),
+            entry(0x8832, LONG, 1, iso as usize),
+            entry(0xA434, TEXT, texts[1].len(), lens_at),
+        ],
+    ] {
+        bytes.extend((table.len() as u16).to_le_bytes());
+        bytes.extend(table.concat());
+        bytes.extend([0; 4]);
+    }
+    bytes.extend(texts.concat());
+    bytes
 }
 
 pub fn jpeg(image: &RgbImage, exif: Option<Vec<u8>>) -> Vec<u8> {

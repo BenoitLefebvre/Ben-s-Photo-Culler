@@ -27,9 +27,17 @@ pub fn show(ui: &Ui, app: &mut CullerApp, folder: &Path, center: Pos2, side: f32
         pixels: pixels as u32,
         scale: if scale > 1.25 { 2 } else { 1 },
     };
-    let texture = match is_gone {
+    // Without the volumes, it may not be clear which thread is to ask.
+    let wait = app.tree.wait_for_volumes(folder);
+    if let Some(wait) = wait {
+        ui.ctx().request_repaint_after(wait);
+    }
+    let texture = match is_gone || wait.is_some() {
         true => None,
-        false => app.icons.get(folder, size),
+        false => {
+            let drive = || app.tree.volume_of(folder).path;
+            app.icons.get(folder, size, drive)
+        }
     };
     match texture {
         Some(texture) => {
@@ -38,11 +46,7 @@ pub fn show(ui: &Ui, app: &mut CullerApp, folder: &Path, center: Pos2, side: f32
                 .image(texture.id(), area, whole, Color32::WHITE);
         }
         None => {
-            let color = if is_gone {
-                theme::SELECTED
-            } else {
-                theme::FAINT
-            };
+            let color = if is_gone { theme::GONE } else { theme::FAINT };
             marks::folder(ui.painter(), area, color);
         }
     }

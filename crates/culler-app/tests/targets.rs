@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use culler_app::app::{CullerApp, Mode};
 use culler_app::command::Command;
 use culler_app::library::Look;
-use culler_core::{RatingFilter, SortKey};
+use culler_core::{Section, SortKey, Value};
 use eframe::App as _;
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, vec2};
 use egui_kittest::kittest::Queryable;
@@ -38,7 +38,7 @@ fn rated(ratings: &[(&str, i8)]) -> Fixture {
 /// 3, so that they are only kept.
 fn two_just_rated(fixture: &Fixture, focus_on_a: bool) -> Window {
     let mut window = fixture.loaded_window(5);
-    window.app().filter.rating = RatingFilter::Unrated;
+    window.app().filter.toggle(Section::Ratings, Value::Missing);
     let (first, second) = match focus_on_a {
         true => ("b.jpg", "a.jpg"),
         false => ("a.jpg", "b.jpg"),
@@ -83,9 +83,9 @@ fn keys_do_nothing_while_a_menu_is_open() {
     let fixture = five();
     let mut window = fixture.loaded_window(5);
     window.press(Key::ArrowRight);
-    window.harness.get_by_value("Rejects").click();
+    window.harness.get_by_value("Capture time").click();
     window.harness.run();
-    window.harness.get_by_label("Only rejects");
+    window.harness.get_by_label("File size");
     for key in [Key::Num3, Key::Num6, Key::X, Key::O, Key::ArrowRight] {
         window.press(key);
     }
@@ -225,7 +225,7 @@ fn a_double_click_on_a_star_sets_it_once() {
 fn a_double_click_does_not_reach_the_photo_that_moves_under_it() {
     let fixture = five();
     let mut window = fixture.loaded_window(5);
-    window.app().filter.rating = RatingFilter::Unrated;
+    window.app().filter.toggle(Section::Ratings, Value::Missing);
     window.app().settings.auto_advance = true;
     window.cell("a.jpg").hover();
     window.harness.run();
@@ -273,7 +273,7 @@ fn a_rating_from_another_program_does_not_replace_the_focused_photo() {
     for mode in [Mode::Grid, Mode::Loupe] {
         let fixture = five();
         let mut window = fixture.loaded_window(5);
-        window.app().filter.rating = RatingFilter::Unrated;
+        window.app().filter.toggle(Section::Ratings, Value::Missing);
         window.press(Key::ArrowRight);
         window.press(Key::ArrowRight);
         if mode == Mode::Loupe {
@@ -337,7 +337,7 @@ fn a_key_brings_the_photo_that_it_rates_into_view() {
 /// Shows only photos without a rating, with `a` focused and just rated.
 fn first_just_rated(fixture: &Fixture) -> Window {
     let mut window = fixture.loaded_window(5);
-    window.app().filter.rating = RatingFilter::Unrated;
+    window.app().filter.toggle(Section::Ratings, Value::Missing);
     window.press(Key::ArrowRight);
     window.press(Key::Num3);
     window.harness.run_steps(8);
@@ -410,7 +410,7 @@ fn a_double_click_on_a_photo_that_is_deleted_meanwhile_opens_no_other() {
 fn a_rating_from_another_program_moves_nothing_right_after_a_click() {
     let fixture = five();
     let mut window = fixture.loaded_window(5);
-    window.app().filter.rating = RatingFilter::Unrated;
+    window.app().filter.toggle(Section::Ratings, Value::Missing);
     let pos = window.cell("b.jpg").rect().center();
     click_at(&mut window, pos, Modifiers::NONE);
     set_double_click_delay(&window, 1000.0);
@@ -480,7 +480,7 @@ fn quick_clicks_on_several_photos_reach_those_that_were_seen() {
 fn auto_advance_by_click_does_not_move_the_next_photo_away() {
     let fixture = five();
     let mut window = fixture.loaded_window(5);
-    window.app().filter.rating = RatingFilter::Unrated;
+    window.app().filter.toggle(Section::Ratings, Value::Missing);
     window.app().settings.auto_advance = true;
     window.cell("a.jpg").hover();
     window.harness.run();
@@ -501,7 +501,7 @@ fn before_the_grid_knows(
     is_known: impl Fn(&[Photo]) -> bool,
 ) -> Window {
     let mut window = fixture.loaded_window(5);
-    window.app().filter.rating = RatingFilter::Unrated;
+    window.app().filter.toggle(Section::Ratings, Value::Missing);
     window.app().settings.auto_advance = true;
     window.press(Key::ArrowRight);
     change();
@@ -566,7 +566,7 @@ fn a_double_click_that_began_on_a_button_does_not_open_an_earlier_photo() {
         let pos = window.cell("a.jpg").rect().center();
         click_at(&mut window, pos, Modifiers::NONE);
         window.harness.run_steps(frames);
-        click_control(&mut window, "Show 5 stars");
+        window.filter_by(&[(Section::Ratings, Value::Stars(5))]);
         assert!(window.shown().is_empty());
         let pos = click_control(&mut window, "Clear filter");
         assert_eq!(window.shown().len(), 5);
@@ -581,24 +581,24 @@ fn a_double_click_that_began_on_a_button_does_not_open_an_earlier_photo() {
 }
 
 #[test]
-fn a_double_click_in_a_menu_does_not_bring_back_a_hidden_photo() {
+fn a_double_click_in_the_filter_bar_does_not_bring_back_a_hidden_photo() {
     for frames in [30, 0] {
         let fixture = rated(&[("b", -1), ("c", -1), ("d", -1), ("e", -1)]);
         let mut window = fixture.loaded_window(5);
+        window.click("Filter");
+        // Counted again a moment after the last sidecar.
+        std::thread::sleep(Duration::from_millis(350));
+        window.harness.run();
         let pos = window.cell("a.jpg").rect().center();
         click_at(&mut window, pos, Modifiers::NONE);
         window.harness.run_steps(frames);
-        let menu = window.harness.get_by_value("Rejects").rect().center();
-        click_at(&mut window, menu, Modifiers::NONE);
-        let pos = click_control(&mut window, "Only rejects");
+        let pos = click_control(&mut window, "Rejected (4)");
         assert_eq!(window.shown(), ["b", "c", "d", "e"]);
         click_again(&mut window, pos);
-        let selected = window.selected();
-        assert_eq!(selected.len(), 1, "a cell was below the menu");
-        assert_ne!(selected, ["a"]);
+        assert_eq!(window.shown().len(), 5, "it is unchecked again");
+        assert_ne!(window.selected(), ["a"]);
         window.press(Key::X);
         window.harness.run_steps(8);
-        assert!(!window.shown().contains(&"a".to_owned()));
         assert_eq!(window.rating("a"), None);
     }
 }

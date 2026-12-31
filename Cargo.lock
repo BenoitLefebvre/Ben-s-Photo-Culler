@@ -771,15 +771,18 @@ name = "culler-app"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "block2 0.6.2",
  "chrono",
  "crossbeam-channel",
  "culler-core",
  "culler-develop",
  "culler-image",
  "culler-xmp",
+ "dispatch2",
  "eframe",
  "egui_kittest",
  "image",
+ "libc",
  "notify",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -787,6 +790,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
  "raw-window-handle",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "tempfile",
@@ -817,6 +821,7 @@ name = "culler-image"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "culler-xmp",
  "fdeflate",
  "image",
  "libc",
@@ -854,6 +859,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.3",
+ "block2 0.6.2",
+ "libc",
  "objc2 0.6.5",
 ]
 

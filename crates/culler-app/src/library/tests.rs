@@ -99,6 +99,69 @@ impl ByHand {
 }
 
 #[test]
+fn a_photo_is_not_read_before_its_sidecar() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::write(folder.path().join("a.jpg"), "").unwrap();
+    let config = LibraryConfig::new("/does/not/exist".into());
+    let mut library = Library::new(config, Arc::new(|| {}));
+    library.open(folder.path().to_owned(), false);
+    // Both arrive in any order, and are applied with the metadata first.
+    let (mut job, mut sidecar) = (None, None);
+    while job.is_none() || sidecar.is_none() {
+        match library.finished.recv_timeout(LIMIT).expect("no news") {
+            Finished::Metadata { job: asked, .. } => job = Some(asked),
+            event @ Finished::Sidecar(_) => sidecar = Some(event),
+            Finished::Folder { opened, found } => {
+                library.apply(Finished::Folder { opened, found });
+                library.ratings.load_more();
+            }
+            _ => {}
+        }
+    }
+    let id = library.photos[0].id;
+    assert!(!library.is_read(id));
+    let result = Ok((Arc::default(), None));
+    let job = job.unwrap();
+    library.apply(Finished::Metadata { job, result });
+    assert!(library.known(id).is_some());
+    assert!(!library.is_read(id), "its sidecar may have keywords");
+    library.apply(sidecar.unwrap());
+    assert!(library.is_read(id));
+    assert!(!library.is_sidecar_unreadable(id));
+}
+
+#[test]
+fn a_photo_that_changes_to_another_sidecar_is_still_to_be_read() {
+    let mut by_hand = ByHand::new(1);
+    let id = by_hand.ids()[0];
+    for result in by_hand.metadata(&Ok((Arc::default(), None))) {
+        by_hand.library.apply(result);
+    }
+    assert!(by_hand.library.is_read(id));
+    // It turns out to belong to a RAW file.
+    let of_other = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF
+        xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description
+        xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"
+        photoshop:SidecarForExtension="CR3"/></rdf:RDF></x:xmpmeta>"#;
+    fs::write(by_hand.folder.path().join("0000.xmp"), of_other).unwrap();
+    let primary = by_hand.library.photos[0].primary.clone();
+    by_hand.library.ratings.reload(&primary);
+    by_hand.library.ratings.load_more();
+    let mut was_unread = false;
+    let own = by_hand.folder.path().join("0000.jpg.xmp");
+    loop {
+        assert!(!by_hand.library.is_sidecar_unreadable(id));
+        let has_moved = by_hand.library.photos[0].sidecar.path == own;
+        if has_moved && by_hand.library.is_read(id) {
+            break;
+        }
+        was_unread |= has_moved;
+        by_hand.step();
+    }
+    assert!(was_unread);
+}
+
+#[test]
 fn one_poll_applies_only_so_much_and_asks_for_another() {
     let wakes = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&wakes);

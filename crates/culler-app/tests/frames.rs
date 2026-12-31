@@ -7,12 +7,17 @@ mod support;
 #[path = "support/window.rs"]
 mod window;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use culler_app::app::CullerApp;
 use culler_app::icons;
 use culler_app::quit::Quit;
-use culler_app::tree::{Root, Tab};
-use culler_core::{RejectFilter, SortKey};
-use eframe::egui::{HoveredFile, Key, Modifiers, pos2, vec2};
+use culler_app::tree::{ListVolumes, Root, Tab};
+use culler_core::{Name, Section, SortKey, Value};
+use eframe::egui::{
+    Event, HoveredFile, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase,
+    accesskit::Role, pos2, vec2,
+};
 use egui_kittest::kittest::Queryable;
 use support::*;
 use window::{CMD, Window};
@@ -151,9 +156,10 @@ fn made_up_photos() {
     small.press(Key::ArrowRight);
     small.press(Key::ArrowRight);
     save(&mut small, "09-small-1x");
-    small.app().filter.edited = Some(false);
-    small.app().filter.reject = RejectFilter::Hide;
-    small.app().filter.labels.insert("Red".into());
+    small.filter_by(&[
+        (Section::Edits, Value::NotEdited),
+        (Section::Labels, Value::Label(Label::Red)),
+    ]);
     small.press(Key::Num5);
     small.app().settings.folders_width = 420.0;
     small.app().settings.details_width = 520.0;
@@ -179,6 +185,190 @@ fn made_up_photos() {
         save(&mut window, name);
     }
     all_problems(&lost);
+}
+
+/// Photos of many cameras, days and shapes.
+fn varied() -> Fixture {
+    let fixture = mixed(30);
+    let cameras = [
+        "Canon EOS R5",
+        "Canon EOS R6 Mark II",
+        "Camera with quite a long name, Special Edition",
+        "NIKON Z 9",
+    ];
+    let lenses = [
+        "RF24-105mm F4 L IS USM",
+        "RF100-500mm F4.5-7.1 L IS USM",
+        "NIKKOR Z 24-120mm f/4 S",
+    ];
+    for number in 0..40_usize {
+        let (width, height) =
+            [(600, 400), (400, 600), (500, 500), (640, 360), (600, 200)][number % 5];
+        let image = RgbImage::from_pixel(width, height, Rgb([90, 120, number as u8 * 5]));
+        let iso = [100, 200, 400, 800, 1600, 3200, 6400, 12_800][number % 8];
+        let exif = camera_exif(cameras[number % 4], lenses[number % 3], iso);
+        let name = format!("varied_{number:02}.jpg");
+        let path = fixture.write(&name, jpeg(&image, Some(exif)));
+        let age = Duration::from_secs(number as u64 / 3 * 86_400);
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+    fixture
+}
+
+fn show_filter(window: &mut Window, columns: &[Section]) {
+    let settings = &mut window.app().settings;
+    let titles = columns.iter().map(|section| section.title().to_owned());
+    settings.filter_columns = titles.collect();
+    settings.shows_filter = true;
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn filter_bar() {
+    let usual = [
+        Section::FileType,
+        Section::Camera,
+        Section::Lens,
+        Section::Iso,
+    ];
+    let fixture = varied();
+    let checks = [
+        (Section::Ratings, Value::Stars(5)),
+        (Section::Ratings, Value::Stars(3)),
+        (Section::FileType, Value::Type("JPEG".into())),
+        (Section::Lens, Value::Missing),
+        (Section::Labels, Value::Missing),
+        (Section::Labels, Value::Label(Label::Green)),
+        (Section::Edits, Value::NotEdited),
+        (Section::Iso, Value::Iso(400)),
+    ];
+    for (size, scale, name) in [
+        ((900.0, 600.0), 1.0, "900-1x"),
+        ((900.0, 600.0), 2.0, "900-2x"),
+        ((1440.0, 900.0), 1.0, "1440-1x"),
+        ((1440.0, 900.0), 2.0, "1440-2x"),
+        ((2560.0, 1400.0), 1.0, "2560-1x"),
+    ] {
+        let mut window = window(&fixture, size, scale);
+        window.until("everything", all_loaded);
+        save(&mut window, &format!("50-hidden-{name}"));
+        show_filter(&mut window, &usual);
+        save(&mut window, &format!("51-no-checks-{name}"));
+        window.filter_by(&checks[..4]);
+        window.press(Key::ArrowRight);
+        save(&mut window, &format!("52-two-and-two-{name}"));
+        window.app().settings.pins_filter = true;
+        window.filter_by(&checks);
+        window.harness.get_by_label("Camera").hover();
+        save(&mut window, &format!("53-many-checks-{name}"));
+        window.click("Camera");
+        save(&mut window, &format!("54-column-menu-{name}"));
+        window.press(Key::Escape);
+        show_filter(&mut window, &Section::ALL[2..]);
+        window.app().settings.shows_filter = true;
+        save(&mut window, &format!("55-all-columns-{name}"));
+        window.app().settings.shows_filter = false;
+        save(&mut window, &format!("56-hidden-with-checks-{name}"));
+    }
+
+    for number in 0..40 {
+        let rating = format!(r#"xmp:Rating="{}""#, number % 6);
+        fixture.write(&format!("varied_{number:02}.xmp"), sidecar(&rating));
+    }
+    let mut window = on_drive(&fixture, (1440.0, 900.0), 2.0);
+    show_filter(&mut window, &usual);
+    let camera = |name: &str| (Section::Camera, Value::Name(Name::new(name)));
+    window.filter_by(&[
+        checks[0].clone(),
+        checks[1].clone(),
+        camera("Canon EOS R5"),
+        camera("Canon EOS R6 Mark II"),
+    ]);
+    for _ in 0..4 {
+        window.press(Key::ArrowRight);
+    }
+    save(&mut window, "57-for-the-user-2x");
+    drop(window);
+
+    let gate = Gate::new();
+    let mut config = fixture.window_config();
+    config.library.decoder = gate.decoder();
+    let mut loading = Window::new(config, vec2(900.0, 600.0), 1.0);
+    loading.app().open(fixture.folder.path().to_owned());
+    loading.until("the list", |app| app.selection.visible().len() > 60);
+    show_filter(&mut loading, &[usual[0], usual[1], Section::DateModified]);
+    loading.filter_by(&[(Section::Camera, Value::Missing)]);
+    save(&mut loading, "58-not-read-yet-1x");
+}
+
+/// 60 photos with 400 keywords and a few copyright notices.
+fn described() -> Fixture {
+    let fixture = Fixture::new();
+    let copyrights = [
+        "",
+        "© 2026 Someone",
+        "© 2026 A Studio with a Long Name\nAll rights reserved, no use without permission",
+    ];
+    let common = ["Ceremony", "Été", "First dance", "Reception"];
+    for number in 0..60_usize {
+        let color = [90, 120, number as u8 * 4];
+        fixture.photo(&format!("photo_{number:02}.jpg"), color);
+        let mut keywords: Vec<_> = (number..400)
+            .step_by(60)
+            .map(|guest| format!("Guest {guest}"))
+            .collect();
+        let usual = common.iter().enumerate();
+        let usual = usual.filter(|(place, _)| number % (place + 2) == 0);
+        keywords.extend(usual.map(|(_, keyword)| (*keyword).to_owned()));
+        if number % 9 == 0 {
+            keywords.push("A keyword that is much longer than a column is wide".to_owned());
+        }
+        let keywords: Vec<_> = keywords.iter().map(String::as_str).collect();
+        let text = about(&keywords, copyrights[number % 3]);
+        fixture.write(&format!("photo_{number:02}.xmp"), text);
+    }
+    fixture
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn keyword_column() {
+    let fixture = described();
+    let columns = [Section::Keywords, Section::Copyright, Section::DateModified];
+    let keyword = |text: &str| (Section::Keywords, Value::Name(Name::new(text)));
+    for (size, scale, name) in [
+        ((900.0, 600.0), 1.0, "900-1x"),
+        ((900.0, 600.0), 2.0, "900-2x"),
+        ((1440.0, 900.0), 2.0, "1440-2x"),
+    ] {
+        let mut window = window(&fixture, size, scale);
+        window.until("everything", all_loaded);
+        show_filter(&mut window, &columns);
+        save(&mut window, &format!("60-keywords-{name}"));
+        let list = window.harness.get_by_label("All keywords").rect();
+        window
+            .harness
+            .hover_at(list.center_bottom() + vec2(0.0, 50.0));
+        window.harness.event(Event::MouseWheel {
+            source: MouseWheelSource::Unknown,
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, -20_000.0),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        });
+        save(&mut window, &format!("61-end-{name}"));
+        window.filter_by(&[keyword("été"), keyword("Ceremony")]);
+        window.app().filter.all_keywords = true;
+        window.harness.get_by_role(Role::TextInput).focus();
+        window.harness.run();
+        window.harness.event(Event::Text("guest 11".into()));
+        save(&mut window, &format!("63-found-{name}"));
+        window.harness.event(Event::Text("x".into()));
+        window.app().filter = Default::default();
+        save(&mut window, &format!("64-not-found-{name}"));
+    }
 }
 
 /// Lost ratings of this run and the last one, and a message about undo.
@@ -226,9 +416,6 @@ fn drive() -> Fixture {
 
 /// The window with the folder of `fixture` as a volume and real icons.
 fn on_drive(fixture: &Fixture, size: (f32, f32), scale: f32) -> Window {
-    let mut config = fixture.window_config();
-    config.library.workers = 6;
-    config.icons = icons::system();
     let volumes = [
         (Path::new("/"), "Macintosh HD"),
         (fixture.folder.path(), "Photo Drive"),
@@ -237,7 +424,14 @@ fn on_drive(fixture: &Fixture, size: (f32, f32), scale: f32) -> Window {
         path: path.to_owned(),
         name: name.into(),
     });
-    config.volumes = Arc::new(move || volumes.to_vec());
+    on_volumes(fixture, size, scale, Arc::new(move || volumes.to_vec()))
+}
+
+fn on_volumes(fixture: &Fixture, size: (f32, f32), scale: f32, volumes: ListVolumes) -> Window {
+    let mut config = fixture.window_config();
+    config.library.workers = 6;
+    config.icons = icons::system();
+    config.volumes = volumes;
     let home = std::env::home_dir().unwrap();
     let pictures = home.join("Pictures");
     config.places = [(home, "Home"), (pictures, "Pictures")]
@@ -286,7 +480,7 @@ fn folders_and_paths() {
         path("2025/Selects"),
         path("2026/Selects"),
         path(long),
-        "/Volumes/Old Drive/Shoots".into(),
+        path("Old Drive/Shoots"),
         path("Été d'or"),
         fixture.folder.path().to_owned(),
     ];
@@ -304,7 +498,7 @@ fn folders_and_paths() {
     window.harness.hover_at(pos2(120.0, 500.0));
     save(&mut window, "36-dragging-in-2x");
     window.harness.input_mut().hovered_files.clear();
-    window.click("Show 5 stars");
+    window.filter_by(&[(Section::Ratings, Value::Stars(5))]);
     window.app().settings.thumbnail_size = 420.0;
     save(&mut window, "37-large-tiles-2x");
     window.app().go_to(path(deep));
@@ -346,6 +540,87 @@ fn folders_and_paths() {
     save(&mut large, "46-large-tiles-and-photos-2x");
     drop(large);
     folders_and_problems();
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn favorites_that_are_not_there() {
+    let fixture = drive();
+    let path = |name: &str| fixture.path(name);
+    let long = "Un très long nom de dossier pour une séance de l'été au bord de la mer";
+    let photos = fixture.folder.path().to_owned();
+    let old = fixture.config.path().join("Old Drive");
+    for (size, scale, width, name) in [
+        ((900.0, 600.0), 1.0, 160.0, "50-narrow-1x"),
+        ((900.0, 600.0), 1.0, 220.0, "51-usual-1x"),
+        ((1440.0, 900.0), 2.0, 160.0, "52-narrow-2x"),
+        ((1440.0, 900.0), 2.0, 220.0, "53-usual-2x"),
+    ] {
+        // One of the drives is there only at the start.
+        let drives = [&photos, &old].map(|path| Root {
+            path: path.clone(),
+            name: culler_app::tree::name(path),
+        });
+        let is_start = AtomicBool::new(true);
+        let list = move || match is_start.swap(false, Ordering::SeqCst) {
+            true => drives.to_vec(),
+            false => drives[..1].to_vec(),
+        };
+        let mut window = on_volumes(&fixture, size, scale, Arc::new(list));
+        window.app().go_to(path("Archive"));
+        window.app().settings.folders_width = width;
+        window.app().settings.tab = Tab::Favorites;
+        window.app().settings.favorites = vec![
+            path("2025/Selects"),
+            path("Archive"),
+            path("2027/Selects"),
+            path(long),
+            old.join("Shoots"),
+            path(&format!("{long}, deuxième partie")),
+            fixture.folder.path().to_owned(),
+        ];
+        // The open one goes too, so that one of them is selected.
+        fs::rename(path("Archive"), path("Archived")).unwrap();
+        window.until_text("Archive: This folder was not found.");
+        window.until_text("Shoots: This drive is not connected.");
+        save(&mut window, name);
+        window.harness.get_by_label_contains("Shoots:").hover();
+        save(&mut window, &format!("{name}-pointed-at"));
+        window.harness.get_by_label_contains("Archive:").hover();
+        save(&mut window, &format!("{name}-other-reason"));
+        let at = window
+            .harness
+            .get_by_label_contains("Archive:")
+            .rect()
+            .center();
+        window.right_click("Archive: This folder was not found.");
+        save(&mut window, &format!("{name}-menu"));
+        window.press(Key::Escape);
+        window.harness.run_steps(30);
+        // An unavailable one on its way down.
+        let from = window
+            .harness
+            .get_by_label_contains("Shoots:")
+            .rect()
+            .center();
+        window.harness.hover_at(from);
+        window.harness.step();
+        save(&mut window, &format!("{name}-hand"));
+        window.harness.drag_at(from);
+        window.harness.step();
+        for part in [0.5, 1.0] {
+            window
+                .harness
+                .hover_at(from + (at - from) * part + vec2(12.0, 9.0) * part);
+            window.harness.step();
+        }
+        save(&mut window, &format!("{name}-drag"));
+        window.harness.key_press(Key::Escape);
+        window.harness.step();
+        window.harness.drop_at(from);
+        window.harness.run_ok();
+        fs::rename(path("Archived"), path("Archive")).unwrap();
+    }
 }
 
 /// Folders with an error, the list of the last run and a message about undo.

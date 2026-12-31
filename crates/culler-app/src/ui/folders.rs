@@ -1,19 +1,31 @@
 //! The left panel: three tabs, each with a tree of folders.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, Key, Label, Pos2, Rect, Response, RichText,
-    Role, ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, Key, Label, LayerId, Order, Pos2, Rect,
+    Response, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo,
+    pos2, vec2,
 };
+
+use eframe::egui::style::ScrollAnimation;
 
 use super::{icon, marks};
 use crate::app::CullerApp;
 use crate::theme;
-use crate::tree::{GONE, Row, Tab};
+use crate::tree::{Absence, Row, Tab};
 
 const ROW: f32 = 22.0;
 const INDENT: f32 = 14.0;
+/// How far a favorite has to be pulled to be moved. As far as for egui a press
+/// can move and still be a click.
+const PULL: f32 = 6.0;
+/// How near to its top and bottom the list scrolls while a favorite is held
+/// there, and by how much in a second.
+const EDGE: f32 = 1.5 * ROW;
+const SPEED: f32 = 16.0 * ROW;
+const NOT_CONNECTED: &str = "Not connected";
 const TABS: [(Tab, &str); 3] = [
     (Tab::Favorites, "Favorites"),
     (Tab::Places, "Places"),
@@ -22,14 +34,24 @@ const TABS: [(Tab, &str); 3] = [
 const NO_FAVORITES: &str = "No favorites yet. Drag a folder here from Finder, or point at a \
     folder in another tab and click its star.";
 
+struct Moving {
+    favorite: PathBuf,
+    /// Where it was pressed, and where its row was.
+    pressed: Pos2,
+    row: Rect,
+    /// A press may also be long without going anywhere.
+    is_pulled: bool,
+}
+
 /// What the panel keeps from one frame to the next.
 #[derive(Default)]
 pub struct PanelState {
-    offset: f32,
+    /// How far each tab is scrolled down.
+    offsets: HashMap<Tab, f32>,
     /// A folder to bring into view once it is listed, below the first one.
     scroll_to: Option<(PathBuf, PathBuf)>,
     /// The favorite that is being dragged to another place.
-    moving: Option<PathBuf>,
+    moving: Option<Moving>,
     /// Where something from another app is over the window, or was dropped.
     pub drag_at: Option<Pos2>,
     /// What was dropped in this frame.
@@ -42,8 +64,9 @@ impl PanelState {
         self.scroll_to = Some((root, folder));
     }
 
-    /// Where to scroll to in a list `height` high, if anywhere.
-    fn target(&mut self, rows: &[Row], height: f32) -> Option<f32> {
+    /// Where to scroll to in the list of `tab`, which is `height` high, if
+    /// anywhere.
+    fn target(&mut self, tab: Tab, rows: &[Row], height: f32) -> Option<f32> {
         let (root, folder) = self.scroll_to.as_ref()?;
         let is =
             |row: &Row, wanted: &Path| matches!(row, Row::Folder { path, .. } if path == wanted);
@@ -56,8 +79,9 @@ impl PanelState {
         // Not at the very edge, so that it can be seen among its neighbors.
         let least = (top + 3.0 * ROW - height).clamp(0.0, greatest);
         let most = (top - 2.0 * ROW).clamp(0.0, greatest);
-        let is_seen = self.offset <= top && top + ROW <= self.offset + height;
-        (!is_seen).then_some(match self.offset > top {
+        let offset = self.offsets.get(&tab).copied().unwrap_or_default();
+        let is_seen = offset <= top && top + ROW <= offset + height;
+        (!is_seen).then_some(match offset > top {
             true => most,
             false => least,
         })
@@ -68,6 +92,9 @@ enum Action {
     Open(PathBuf),
     Expand(PathBuf, bool),
     Pin(PathBuf),
+    Locate(PathBuf),
+    /// Down, if true.
+    Shift(PathBuf, bool),
 }
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
@@ -87,6 +114,8 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         tree(ui, app);
     }
     take_drop(ui, app, panel, favorites_tab);
+    // After a click on a tab or a star, too.
+    app.watch_favorites();
 }
 
 /// Returns where the first tab is.
@@ -157,8 +186,9 @@ fn add_current(ui: &mut Ui, app: &mut CullerApp) {
     let folder = app.settings.last_folder.clone();
     let is_favorite = folder.as_deref().is_some_and(|open| app.is_favorite(open));
     let text = match is_favorite {
-        // Without the word folder, which could sound like deleting it.
-        true => favorite_text(true),
+        // Without the word folder, which could sound like deleting it. It has to
+        // fit in the narrowest panel.
+        true => "Remove favorite",
         false => "Add current folder",
     };
     ui.horizontal(|ui| {
@@ -180,34 +210,55 @@ fn is_single_click(response: &Response) -> bool {
 }
 
 fn tree(ui: &mut Ui, app: &mut CullerApp) {
-    let rows = app.tree.rows(app.settings.tab, &app.settings.favorites);
+    let tab = app.settings.tab;
+    let rows = app.tree.rows(tab, &app.settings.favorites);
     let mut action = None;
-    let mut area = ScrollArea::vertical().auto_shrink(false);
-    if let Some(offset) = app.panel.target(&rows, ui.available_height()) {
+    let mut area = ScrollArea::vertical().id_salt(tab).auto_shrink(false);
+    if let Some(offset) = app.panel.target(tab, &rows, ui.available_height()) {
         area = area.vertical_scroll_offset(offset);
     }
     let output = area.show_rows(ui, ROW, rows.len(), |ui, range| {
         let top = ui.max_rect().top() - range.start as f32 * ROW;
-        for index in range {
-            show_row(ui, app, index, &rows[index], &mut action);
+        let mut root = rows[..range.start].iter().rev().find_map(top_folder);
+        for row in &rows[range] {
+            root = top_folder(row).or(root);
+            show_row(ui, app, root, row, &mut action);
         }
         move_favorite(ui, app, &rows, top);
     });
-    app.panel.offset = output.state.clamped_offset().y;
-    match action {
+    let offset = output.state.clamped_offset().y;
+    app.panel.offsets.insert(tab, offset);
+    match action.filter(|_| !app.is_dismissing) {
         Some(Action::Open(path)) => app.open(path),
         Some(Action::Expand(path, is_open)) => app.tree.set_open(&path, is_open),
         Some(Action::Pin(path)) => app.toggle_favorite(&path),
+        Some(Action::Locate(path)) => app.locate_favorite(path),
+        Some(Action::Shift(path, is_down)) => app.shift_favorite(&path, is_down),
         None => {}
+    }
+}
+
+/// The path of `row`, if it is at the top of the tree.
+fn top_folder(row: &Row) -> Option<&Path> {
+    match row {
+        Row::Folder { path, depth: 0, .. } => Some(path),
+        _ => None,
     }
 }
 
 /// Shows where the favorite being dragged would go, and moves it there when it
 /// is let go. `top` is where the first row is.
 fn move_favorite(ui: &mut Ui, app: &mut CullerApp, rows: &[Row], top: f32) {
-    let Some(moving) = app.panel.moving.clone() else {
+    let Some(mut moving) = app.panel.moving.take() else {
         return;
     };
+    let is_it = |row: &&Row| top_folder(row) == Some(&moving.favorite);
+    let Some(row) = rows.iter().find(is_it) else {
+        return;
+    };
+    if app.settings.tab != Tab::Favorites {
+        return;
+    }
     let (pointer, is_down, is_canceled) = ui.input(|input| {
         let is_canceled = input.key_pressed(Key::Escape);
         (
@@ -217,6 +268,16 @@ fn move_favorite(ui: &mut Ui, app: &mut CullerApp, rows: &[Row], top: f32) {
         )
     });
     let room = ui.clip_rect();
+    moving.is_pulled |= pointer.is_some_and(|at| at.distance(moving.pressed) > PULL);
+    if !moving.is_pulled {
+        app.panel.moving = (is_down && !is_canceled).then_some(moving);
+        return;
+    }
+    // Below the pointer, where the line for its place never crosses it.
+    let held = pointer.map(|at| {
+        let left = moving.row.left() + at.x - moving.pressed.x;
+        Rect::from_min_size(pos2(left, at.y + ROW * 0.6), moving.row.size())
+    });
     let pointer = pointer.filter(|at| room.expand2(vec2(0.0, ROW)).contains(*at));
     let place = pointer.map(|at| {
         let starts = rows.iter().enumerate();
@@ -227,19 +288,54 @@ fn move_favorite(ui: &mut Ui, app: &mut CullerApp, rows: &[Row], top: f32) {
         (place, top + starts[place])
     });
     if is_canceled || !is_down {
-        app.panel.moving = None;
         if let Some((place, _)) = place.filter(|_| !is_canceled) {
-            move_to(&mut app.settings.favorites, &moving, place);
+            move_to(&mut app.settings.favorites, &moving.favorite, place);
         }
         return;
     }
+    app.panel.moving = Some(moving);
     ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    // Above everything, also outside the panel.
+    let layer = LayerId::new(Order::Tooltip, ui.scope_id().with("held"));
+    let line = ui.max_rect().x_range().shrink(6.0);
+    let mut above = ui.new_child(UiBuilder::new().layer_id(layer));
+    above.set_clip_rect(ui.ctx().content_rect());
+    if let Some(held) = held {
+        show_held(&mut above, app, held, row);
+    }
     if let Some((_, y)) = place {
         let y = y.clamp(room.top() + 1.0, room.bottom() - 1.0);
         let stroke = Stroke::new(2.0, theme::ACCENT);
-        let line = ui.max_rect().x_range().shrink(6.0);
-        ui.painter().hline(line, y, stroke);
+        above.painter().hline(line, y, stroke);
     }
+    if let Some(at) = pointer {
+        let part = pull_at(at.y, room.top(), room.bottom());
+        if part != 0.0 {
+            let time = ui.input(|input| input.stable_dt.min(0.1));
+            let delta = vec2(0.0, -part * SPEED * time);
+            ui.scroll_with_delta_animation(delta, ScrollAnimation::none());
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+/// How fast the list is to scroll for a pointer at `y`: from -1, up, to 1.
+fn pull_at(y: f32, top: f32, bottom: f32) -> f32 {
+    let up = (top + EDGE - y) / EDGE;
+    let down = (y - bottom + EDGE) / EDGE;
+    down.clamp(0.0, 1.0) - up.clamp(0.0, 1.0)
+}
+
+/// A dim copy of the row that is being dragged.
+fn show_held(ui: &mut Ui, app: &mut CullerApp, rect: Rect, row: &Row) {
+    let Some(folder) = Folder::of(row, None, rect) else {
+        return;
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), theme::SELECTED);
+    ui.set_opacity(0.8);
+    show_icon(ui, app, rect, &folder);
+    show_names(ui, rect, &folder, rect.right() - 8.0);
 }
 
 /// Before which item something let go at `y` goes. The items begin at `starts`,
@@ -290,6 +386,35 @@ pub fn menu(response: &Response, folder: &Path, is_favorite: bool) -> bool {
     shown.is_some_and(|shown| shown.inner)
 }
 
+/// The menu of a favorite in its own tab.
+fn favorite_menu(
+    response: &Response,
+    folder: &Folder<'_>,
+    favorites: &[PathBuf],
+) -> Option<Action> {
+    let shown = egui::Popup::context_menu(response).show(|ui| {
+        let path = || folder.path.to_owned();
+        let mut action = None;
+        if folder.absence == Some(Absence::Folder) && ui.button("Locate folder…").clicked() {
+            action = Some(Action::Locate(path()));
+        }
+        if ui.button(favorite_text(true)).clicked() {
+            action = Some(Action::Pin(path()));
+        }
+        let ends = [favorites.first(), favorites.last()];
+        for (text, end, is_down) in [("Move up", ends[0], false), ("Move down", ends[1], true)] {
+            let can_move = end.is_some_and(|end| end != folder.path);
+            let button = ui.add_enabled(can_move, egui::Button::new(text));
+            if button.clicked() {
+                action = Some(Action::Shift(path(), is_down));
+            }
+        }
+        copy_path(ui, folder.path);
+        action
+    });
+    shown.and_then(|shown| shown.inner)
+}
+
 pub fn copy_path(ui: &mut Ui, folder: &Path) {
     if ui.button("Copy path").clicked() {
         ui.copy_text(folder.to_string_lossy().into_owned());
@@ -306,7 +431,7 @@ fn favorite_text(is_favorite: bool) -> &'static str {
 fn show_row(
     ui: &mut Ui,
     app: &mut CullerApp,
-    index: usize,
+    root: Option<&Path>,
     row: &Row,
     action: &mut Option<Action>,
 ) {
@@ -319,26 +444,10 @@ fn show_row(
             ui.put(room, Label::new(label).truncate());
             response.on_hover_text(text);
         }
-        Row::Folder {
-            path,
-            name,
-            parent,
-            depth,
-            is_open,
-            can_open,
-            is_gone,
-        } => {
-            let folder = Folder {
-                path,
-                name,
-                parent: parent.as_deref(),
-                is_top: *depth == 0,
-                is_open: *is_open,
-                can_open: *can_open,
-                is_gone: *is_gone,
-                left: left_of(rect, *depth),
-            };
-            show_folder(ui, app, index, rect, &folder, action);
+        Row::Folder { .. } => {
+            if let Some(folder) = Folder::of(row, root, rect) {
+                show_folder(ui, app, rect, &folder, action);
+            }
         }
     }
 }
@@ -352,19 +461,93 @@ fn left_of(rect: Rect, depth: usize) -> f32 {
 
 struct Folder<'a> {
     path: &'a Path,
+    /// The one at the top of the tree that it is in.
+    root: Option<&'a Path>,
     name: &'a str,
     parent: Option<&'a str>,
     is_top: bool,
     is_open: bool,
     can_open: bool,
-    is_gone: bool,
+    absence: Option<Absence>,
     left: f32,
+}
+
+impl<'a> Folder<'a> {
+    /// `None` if `row`, which is at `rect`, is not one.
+    fn of(row: &'a Row, root: Option<&'a Path>, rect: Rect) -> Option<Self> {
+        let Row::Folder {
+            path,
+            name,
+            parent,
+            depth,
+            is_open,
+            can_open,
+            absence,
+        } = row
+        else {
+            return None;
+        };
+        Some(Self {
+            path,
+            root,
+            name,
+            parent: parent.as_deref(),
+            is_top: *depth == 0,
+            is_open: *is_open,
+            can_open: *can_open,
+            absence: *absence,
+            left: left_of(rect, *depth),
+        })
+    }
+}
+
+/// The icon, with an X if the folder is not there though its drive is.
+fn show_icon(ui: &Ui, app: &mut CullerApp, rect: Rect, folder: &Folder<'_>) {
+    let middle = pos2(folder.left + icon::SMALL / 2.0, rect.center().y);
+    let is_gone = folder.absence.is_some();
+    icon::show(ui, app, folder.path, middle, icon::SMALL, is_gone);
+    if folder.absence == Some(Absence::Folder) {
+        marks::missing(ui.painter(), middle, icon::SMALL);
+    }
+}
+
+/// Says at the right of the row that the drive is not connected, unless the
+/// star `has_pin` is there. The name gets the same room in both cases, so that
+/// it stays as it is under the pointer. Returns where that ends.
+fn show_note(ui: &Ui, rect: Rect, folder: &Folder<'_>, has_pin: bool) -> f32 {
+    let painter = ui.painter();
+    let layout = |text: &str, font| {
+        let text = text.to_owned();
+        painter.layout_no_wrap(text, font, theme::WEAK_TEXT)
+    };
+    let note = layout(NOT_CONNECTED, theme::small());
+    let right = rect.right() - 8.0;
+    let left = right - note.size().x;
+    let name = layout(folder.name, theme::body()).size().x;
+    let parent = folder.parent.map_or(0.0, |parent| {
+        layout(&format!("in {parent}"), theme::small()).size().x + 8.0
+    });
+    if name_start(folder) + name + parent + 10.0 <= left {
+        if !has_pin {
+            let at = pos2(left, rect.center().y - note.size().y / 2.0);
+            painter.galley(at, note, theme::WEAK_TEXT);
+        }
+        return left - 10.0;
+    }
+    if !has_pin {
+        let at = pos2(rect.right() - 14.0, rect.center().y);
+        marks::unplugged(painter, at, theme::WEAK_TEXT);
+    }
+    rect.right() - 26.0
+}
+
+fn name_start(folder: &Folder<'_>) -> f32 {
+    folder.left + icon::SMALL + 6.0
 }
 
 fn show_folder(
     ui: &mut Ui,
     app: &mut CullerApp,
-    index: usize,
     rect: Rect,
     folder: &Folder<'_>,
     action: &mut Option<Action>,
@@ -372,18 +555,37 @@ fn show_folder(
     let Folder { path, name, .. } = *folder;
     let is_selected = app.settings.last_folder.as_deref() == Some(path);
     let is_pinned = app.is_favorite(path);
-    let is_moving = app.panel.moving.as_deref() == Some(path) && folder.is_top;
-    let is_hovered = ui.rect_contains_pointer(rect) && app.panel.moving.is_none();
+    let moving = app.panel.moving.as_ref().filter(|moving| moving.is_pulled);
+    let is_moving = moving.is_some_and(|moving| moving.favorite == path) && folder.is_top;
+    let is_hovered = ui.rect_contains_pointer(rect) && moving.is_none();
     let can_move = folder.is_top && app.settings.tab == Tab::Favorites;
 
     let sense = match can_move {
         true => Sense::click_and_drag(),
         false => Sense::click(),
     };
-    let response = ui.interact(rect, ui.scope_id().with(("folder", index)), sense);
-    response.widget_info(|| WidgetInfo::selected(Role::ListBoxOption, true, is_selected, name));
+    // By what it is, not where: rows can move while a menu is open or a button is
+    // down. Among the favorites, a folder can also be inside another one.
+    let id = ui.scope_id().with((folder.root, path));
+    let response = ui.interact(rect, id, sense);
+    response.widget_info(|| {
+        let text = match folder.absence {
+            Some(absence) => format!("{name}: {}", absence.text()),
+            None => name.to_owned(),
+        };
+        WidgetInfo::selected(Role::ListBoxOption, true, is_selected, text)
+    });
     if can_move && response.drag_started_by(egui::PointerButton::Primary) {
-        app.panel.moving = Some(path.to_owned());
+        let pressed = ui.input(|input| input.pointer.press_origin());
+        app.panel.moving = pressed.map(|pressed| Moving {
+            favorite: path.to_owned(),
+            pressed,
+            row: rect,
+            is_pulled: false,
+        });
+    }
+    if can_move && response.hovered() && app.settings.favorites.len() > 1 {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
     let fill = match (is_selected, is_hovered || is_moving) {
         (true, _) => Some(theme::SELECTED),
@@ -400,16 +602,18 @@ fn show_folder(
     }
     marks::focus_ring(ui, rect, &response);
 
-    let middle = pos2(folder.left + icon::SMALL / 2.0, rect.center().y);
-    icon::show(ui, app, path, middle, icon::SMALL, folder.is_gone);
+    show_icon(ui, app, rect, folder);
     let has_pin = is_hovered || response.has_focus();
-    let right = rect.right() - if has_pin { 26.0 } else { 8.0 };
+    let right = match folder.absence {
+        Some(Absence::Drive) => show_note(ui, rect, folder, has_pin),
+        _ => rect.right() - if has_pin { 26.0 } else { 8.0 },
+    };
     let is_short = show_names(ui, rect, folder, right);
 
     if folder.can_open {
         let center = pos2(folder.left - 10.0, rect.center().y);
         let area = Rect::from_center_size(center, vec2(20.0, ROW));
-        let arrow = ui.interact(area, ui.scope_id().with(("arrow", index)), Sense::CLICK);
+        let arrow = ui.interact(area, id.with("arrow"), Sense::CLICK);
         let verb = if folder.is_open { "Close" } else { "Open" };
         arrow.widget_info(|| {
             WidgetInfo::labeled(Role::Button, true, format!("{verb} the folder {name}"))
@@ -427,7 +631,7 @@ fn show_folder(
     if has_pin {
         let center = pos2(rect.right() - 14.0, rect.center().y);
         let area = Rect::from_center_size(center, vec2(22.0, ROW));
-        let pin = ui.interact(area, ui.scope_id().with(("pin", index)), Sense::CLICK);
+        let pin = ui.interact(area, id.with("pin"), Sense::CLICK);
         let text = favorite_text(is_pinned);
         pin.widget_info(|| WidgetInfo::labeled(Role::Button, true, text));
         let color = if pin.hovered() {
@@ -440,20 +644,23 @@ fn show_folder(
             *action = Some(Action::Pin(path.to_owned()));
         }
     }
-    if menu(&response, path, is_pinned) {
+    if can_move {
+        let chosen = favorite_menu(&response, folder, &app.settings.favorites);
+        *action = chosen.or(action.take());
+    } else if menu(&response, path, is_pinned) {
         *action = Some(Action::Pin(path.to_owned()));
     }
     if response.double_clicked() && folder.can_open {
         *action = Some(Action::Expand(path.to_owned(), !folder.is_open));
-    } else if response.clicked() && !is_selected {
+    } else if response.clicked() && !is_selected && folder.absence.is_none() {
         *action = Some(Action::Open(path.to_owned()));
     }
     let is_favorite = app.settings.tab == Tab::Favorites && folder.is_top;
     let mut tip = Vec::new();
-    if folder.is_gone {
-        tip.push(GONE.to_owned());
+    if let Some(absence) = folder.absence {
+        tip.push(absence.text().to_owned());
     }
-    if is_favorite || folder.is_gone {
+    if is_favorite || folder.absence.is_some() {
         tip.push(path.to_string_lossy().into_owned());
     } else if is_short {
         tip.push(name.to_owned());
@@ -466,11 +673,11 @@ fn show_folder(
 /// Shows the name, and if there is one, the parent after it, up to `right`.
 /// Returns whether the name had to be shortened.
 fn show_names(ui: &Ui, rect: Rect, folder: &Folder<'_>, right: f32) -> bool {
-    let left = folder.left + icon::SMALL + 6.0;
+    let left = name_start(folder);
     let room = (right - left).max(0.0);
-    let (name_color, parent_color) = match folder.is_gone {
-        true => (theme::DIMMED, theme::DIMMED),
-        false => (theme::TEXT, theme::WEAK_TEXT),
+    let (name_color, parent_color) = match folder.absence {
+        Some(_) => (theme::DIMMED, theme::DIMMED),
+        None => (theme::TEXT, theme::WEAK_TEXT),
     };
     let font = theme::body();
     let at = pos2(left, rect.center().y);
@@ -531,6 +738,14 @@ mod tests {
     }
 
     #[test]
+    fn the_list_scrolls_near_its_ends() {
+        let pull = |y| pull_at(y, 100.0, 500.0);
+        assert_eq!((pull(300.0), pull(100.0), pull(500.0)), (0.0, -1.0, 1.0));
+        assert_eq!((pull(90.0), pull(510.0)), (-1.0, 1.0));
+        assert!((-1.0..0.0).contains(&pull(110.0)) && pull(490.0) < 1.0);
+    }
+
+    #[test]
     fn the_opened_folder_is_brought_into_view() {
         let row = |path: String, depth| Row::Folder {
             name: path.clone(),
@@ -539,27 +754,35 @@ mod tests {
             depth,
             is_open: false,
             can_open: true,
-            is_gone: false,
+            absence: None,
         };
         // The same folder below two others.
         let mut rows = vec![row("/a".into(), 0), row("/a/x".into(), 1)];
         rows.extend((0..50).map(|i| row(format!("/a/{i}"), 1)));
         rows.extend([row("/a/b".into(), 0), row("/a/x".into(), 1)]);
         let mut panel = PanelState::default();
-        assert_eq!(panel.target(&rows, 220.0), None);
+        assert_eq!(panel.target(Tab::Places, &rows, 220.0), None);
         panel.scroll_to("/a".into(), "/a/x".into());
-        assert_eq!(panel.target(&rows, 220.0), None, "it is in view");
+        assert_eq!(
+            panel.target(Tab::Places, &rows, 220.0),
+            None,
+            "it is in view"
+        );
         panel.scroll_to("/a/b".into(), "/a/x".into());
         let end = rows.len() as f32 * ROW - 220.0;
-        assert_eq!(panel.target(&rows, 220.0), Some(end));
-        assert_eq!(panel.target(&rows, 220.0), None, "once is enough");
-        panel.offset = end;
+        assert_eq!(panel.target(Tab::Places, &rows, 220.0), Some(end));
+        assert_eq!(
+            panel.target(Tab::Places, &rows, 220.0),
+            None,
+            "once is enough"
+        );
+        panel.offsets.insert(Tab::Places, end);
         panel.scroll_to("/a".into(), "/a/10".into());
-        assert_eq!(panel.target(&rows, 220.0), Some(10.0 * ROW));
+        assert_eq!(panel.target(Tab::Places, &rows, 220.0), Some(10.0 * ROW));
         // One that is not listed yet is waited for.
         panel.scroll_to("/a".into(), "/a/new".into());
-        assert_eq!(panel.target(&rows, 220.0), None);
+        assert_eq!(panel.target(Tab::Places, &rows, 220.0), None);
         rows.insert(1, row("/a/new".into(), 1));
-        assert_eq!(panel.target(&rows, 220.0), Some(0.0));
+        assert_eq!(panel.target(Tab::Places, &rows, 220.0), Some(0.0));
     }
 }
