@@ -126,7 +126,7 @@ impl RenameWindow {
 
     /// How many photos Lightroom will miss. Those that keep their names it will
     /// not.
-    pub fn from_lightroom(&self) -> usize {
+    pub fn lost_to_lightroom(&self) -> usize {
         let all = self.about.from_lightroom.len();
         self.names().map_or(all, |names| names.from_lightroom)
     }

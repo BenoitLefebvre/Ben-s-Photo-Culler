@@ -625,7 +625,7 @@ fn column(ui: &Ui, rect: Rect, text: &str, color: Color32) {
 /// What there is to say about all names, and the buttons.
 fn end(ui: &mut Ui, window: &mut RenameWindow) -> Option<Decision> {
     summary(ui, window);
-    let from_lightroom = window.from_lightroom();
+    let from_lightroom = window.lost_to_lightroom();
     match from_lightroom {
         0 => {
             let text = "Lightroom Classic loses track of photos renamed outside it. \
