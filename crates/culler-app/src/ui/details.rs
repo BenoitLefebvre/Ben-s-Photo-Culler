@@ -145,8 +145,10 @@ fn preview(ui: &mut Ui, app: &mut CullerApp, id: PhotoId) {
     };
     grid::paint_image(ui.painter(), &texture, place, eframe::egui::Color32::WHITE);
     let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(area));
-    inspect::marks(ui, app, &painter, id, &[Size::Grid], place);
+    inspect::warnings(ui, app, &painter, id, &[Size::Grid], place);
     part::show(ui, app, &painter, id, place);
+    // Last, as the rectangle may be hardly larger and would cover it.
+    inspect::focus(app, &painter, id, &[Size::Grid], place);
     let develop = app.photo(id).and_then(|photo| photo.xmp.develop.as_ref());
     let badge = badge(develop);
     if badge != Badge::None && look == Look::Edited {

@@ -9,11 +9,12 @@ mod window;
 use culler_app::app::Mode;
 use culler_app::library::{ImageState, Size};
 use culler_app::zoom::DefaultZoom;
+use culler_core::{Section, Value};
 use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2, vec2};
 use egui_kittest::kittest::Queryable;
 use image::{Rgb, RgbImage};
 use support::*;
-use window::Window;
+use window::{CMD, Window};
 
 const EOS: &str = "Canon EOS R5";
 const WIDE: (u32, u32) = (3000, 2000);
@@ -207,6 +208,98 @@ fn shift_a_in_the_grid_leaves_nothing_for_the_next_photo() {
     settled(&mut window);
     window.harness.run_steps(8);
     assert!(window.app().loupe_view().unwrap().is_fit());
+}
+
+/// Gray, with the focus at a quarter from the right and from the top.
+fn in_burst(fixture: &Fixture, name: &str, millis: u32) {
+    let image = RgbImage::from_pixel(1200, 800, Rgb(GRAY));
+    let exif = support::exif::Exif::at(millis).focus((1200, 800), [80, 60, 300, 200]);
+    fixture.write(&format!("{name}.jpg"), jpeg(&image, Some(exif.bytes())));
+}
+
+#[test]
+fn a_closed_stack_has_its_rectangle_and_mark_in_the_smallest_window() {
+    let fixture = Fixture::new();
+    in_burst(&fixture, "a", 0);
+    in_burst(&fixture, "b", 200);
+    let mut window = Window::new(fixture.window_config(), vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("one stack", |app| app.library.progress() == (2, 2));
+    window.until_text("Open the stack of 2");
+    window.filter_by(&[(Section::Ratings, Value::Missing)]);
+    window.press_with(CMD, Key::F);
+    window.harness.event(Event::Text("a, b".into()));
+    window.harness.run_ok();
+    window.press(Key::Enter);
+    window.press(Key::ArrowRight);
+    window.app().settings.default_zoom = DefaultZoom::Quadruple;
+    for key in [Key::A, Key::W, Key::Space] {
+        window.press(key);
+    }
+    settled(&mut window);
+    window.press_with(Modifiers::SHIFT, Key::A);
+    window.harness.run_steps(8);
+    assert_eq!(window.app().loupe_view().unwrap().factor(), 4.0);
+    assert_eq!(window.shown(), ["a"], "the stack is still closed");
+    let preview = window.harness.get_by_label("Preview").rect();
+    let status = window.harness.get_by_label_contains("2 of 2 photos").rect();
+    assert!(preview.bottom() < status.top(), "{preview:?} {status:?}");
+    let mark = preview.lerp_inside(vec2(0.75, 0.25));
+    let part = window.harness.get_by_label("Zoomed area").rect();
+    assert!((part.center() - mark).length() < 1.0, "{part:?} {mark:?}");
+    assert!(is_marked(&mut window, mark));
+}
+
+#[test]
+fn n_from_a_zoomed_photo_ends_the_drag_of_the_rectangle() {
+    for (keeps_zoom, is_held) in [(false, false), (true, false), (false, true), (true, true)] {
+        let fixture = Fixture::new();
+        for (name, millis) in [("a", 0), ("b", 5_000), ("c", 5_200)] {
+            in_burst(&fixture, name, millis);
+        }
+        // N opens the stack of b and c, for c.
+        for name in ["a", "b"] {
+            fixture.write(&format!("{name}.xmp"), sidecar(r#"xmp:Rating="3""#));
+        }
+        let mut window = fixture.window();
+        window.until_text("Open the stack of 2");
+        window.press(Key::ArrowRight);
+        window.press(Key::Space);
+        settled(&mut window);
+        window.app().settings.keeps_zoom = keeps_zoom;
+        window.app().settings.default_zoom = DefaultZoom::Double;
+        window.press(Key::Z);
+        window.harness.run_steps(8);
+        let at = window.harness.get_by_label("Zoomed area").rect().center();
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        if is_held {
+            window.harness.hover_at(at);
+            window.harness.event(button(true));
+            window.harness.run_steps(2);
+        }
+        window.press(Key::N);
+        settled(&mut window);
+        assert_eq!(window.selected(), ["c"]);
+        let before = *window.app().loupe_view().unwrap();
+        assert_eq!(before.is_fit(), !keeps_zoom);
+        let part = window.harness.query_by_label("Zoomed area");
+        assert_eq!(part.is_some(), keeps_zoom);
+        if is_held {
+            window.harness.hover_at(at + vec2(20.0, 10.0));
+            window.harness.run_steps(2);
+            window.harness.event(button(false));
+            window.harness.run_steps(2);
+        }
+        assert_eq!(*window.app().loupe_view().unwrap(), before);
+        let ratings = ["a", "b", "c"].map(|name| window.rating(name));
+        let three = Some(Rating::Stars(3));
+        assert_eq!(ratings, [three, three, None]);
+    }
 }
 
 #[test]
