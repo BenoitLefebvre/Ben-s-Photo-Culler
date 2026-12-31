@@ -48,7 +48,7 @@ const LEFT: &[Group] = &[
             (Keys::One(NONE, Key::X), "Reject, or take that back"),
             (
                 Keys::Digits(&[Key::Num6, Key::Num7, Key::Num8, Key::Num9]),
-                "Red, yellow, green or blue label",
+                "Label red, yellow, green or blue, again to clear",
             ),
             (Keys::One(CMD, Key::Z), "Undo"),
             (Keys::One(SHIFT_CMD, Key::Z), "Redo"),
@@ -251,10 +251,15 @@ mod tests {
                     .iter()
                     .filter(|line| **line == (modifiers, key))
                     .count();
-                // Shift is only allowed with these, as French keyboards need it.
-                let is_same = modifiers == SHIFT && digits.contains(&key);
-                let is_command = command_for(key, modifiers).is_some() && !is_same;
-                assert_eq!(count, usize::from(is_command), "{modifiers:?} {key:?}");
+                let command = command_for(key, modifiers);
+                // French keyboards need Shift for these, so it changes nothing.
+                if modifiers == SHIFT && digits.contains(&key) {
+                    assert_eq!(command, command_for(key, NONE), "{key:?}");
+                    assert_eq!(count, 0, "{key:?}");
+                    continue;
+                }
+                let expected = usize::from(command.is_some());
+                assert_eq!(count, expected, "{modifiers:?} {key:?}");
             }
         }
     }

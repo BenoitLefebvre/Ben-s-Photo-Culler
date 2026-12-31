@@ -6,6 +6,8 @@ mod window;
 
 use culler_app::app::Mode;
 use culler_app::quit::Quit;
+use culler_xmp::Label;
+use eframe::egui::accesskit::Role;
 use eframe::egui::{Event, Key, Modifiers, Options, PointerButton, Pos2, Rect, vec2};
 use egui_kittest::kittest::Queryable;
 use support::*;
@@ -218,6 +220,104 @@ fn it_does_not_matter_whether_shift_or_the_key_is_let_go_first() {
         window.harness.run();
         assert_eq!(is_open(&window), is_expected);
     }
+}
+
+/// The key on 6 of a Canadian French keyboard goes on without Shift.
+fn repeat_six(window: &mut Window) {
+    for _ in 0..3 {
+        let event = key(Key::Num6, Key::Num6, true, Modifiers::NONE);
+        add(window, [event, Event::Text("6".into())]);
+        window.harness.run_steps(2);
+    }
+}
+
+fn label(window: &mut Window) -> Option<Label> {
+    let id = window.id("a");
+    window.app().photo(id).unwrap().xmp.label.clone()
+}
+
+/// The key still works: once more for a label, and once more to clear it.
+#[track_caller]
+fn check_six_labels(window: &mut Window) {
+    for expected in [Some(Label::Red), None] {
+        for pressed in [true, false] {
+            let event = key(Key::Num6, Key::Num6, pressed, Modifiers::NONE);
+            add(window, [event]);
+            window.harness.run_steps(2);
+        }
+        assert_eq!(label(window), expected);
+    }
+}
+
+#[test]
+fn the_key_of_the_question_mark_sets_no_label_until_it_is_let_go() {
+    let let_go = || key(Key::Num6, Key::Num6, false, Modifiers::NONE);
+    for way in ["typed", "clicked", "open", "mouse"] {
+        let fixture = photos();
+        let mut window = opened(&fixture);
+        if way == "typed" {
+            type_question_mark(&mut window, Key::Num6);
+        }
+        if way == "mouse" {
+            let at = window.cell("b.jpg").rect().right_bottom() + vec2(-1.0, 300.0);
+            window.harness.hover_at(at);
+            pointer(&window, at, true);
+            window.harness.run_steps(2);
+        }
+        hold_question_mark(&mut window, Key::Num6);
+        window.harness.run_steps(2);
+        match way {
+            "clicked" => {
+                let title = window.harness.get_by_label(TITLE).rect().center();
+                pointer(&window, title, true);
+                pointer(&window, title, false);
+            }
+            "mouse" => pointer(&window, vec2(1.0, 1.0).to_pos2(), false),
+            _ => {}
+        }
+        window.harness.run_steps(4);
+        assert_eq!(is_open(&window), way == "open", "{way}");
+        repeat_six(&mut window);
+        assert_eq!(label(&mut window), None, "{way}");
+        assert_eq!(is_open(&window), way == "open", "{way}");
+        add(&mut window, [let_go()]);
+        window.harness.run_steps(2);
+        if way == "open" {
+            window.press(Key::Escape);
+        }
+        check_six_labels(&mut window);
+    }
+}
+
+#[test]
+fn the_key_works_again_after_the_window_was_left_or_another_key_pressed() {
+    let other = || key(Key::W, Key::W, true, Modifiers::NONE);
+    for event in [Event::WindowFocused(false), other()] {
+        let fixture = photos();
+        let mut window = opened(&fixture);
+        type_question_mark(&mut window, Key::Num6);
+        hold_question_mark(&mut window, Key::Num6);
+        window.harness.run_steps(2);
+        // The release never comes.
+        add(&mut window, [event]);
+        window.harness.run_steps(2);
+        check_six_labels(&mut window);
+    }
+}
+
+#[test]
+fn holding_the_key_in_a_text_field_writes() {
+    let fixture = photos();
+    let mut window = opened(&fixture);
+    window.press_with(CMD, Key::F);
+    for _ in 0..2 {
+        hold_question_mark(&mut window, Key::Num6);
+        window.harness.run_steps(2);
+    }
+    repeat_six(&mut window);
+    let fields = window.harness.query_all_by_role(Role::TextInput);
+    let texts: Vec<_> = fields.filter_map(|field| field.value()).collect();
+    assert_eq!(texts, ["??666"]);
 }
 
 #[test]
