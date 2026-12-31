@@ -1357,7 +1357,12 @@ fn it_waits_for_ratings_that_are_not_saved_yet() {
     settle(&mut window, 4);
     window.press_with(CMD, Key::A);
     window.press(Key::Num4);
+    // The sidecars of the others go along, so their names are made anew then.
+    window.until("the others", |app| app.library.pending_saves() == 1);
+    std::thread::sleep(Duration::from_millis(400));
     open(&mut window);
+    window.harness.run_steps(30);
+    window.until("the names", |app| app.has_names());
     window.click("Rename");
     assert!(has(&window, "Saving the ratings first…"));
     assert!(!can_rename(&window));
@@ -1378,8 +1383,13 @@ fn names_that_change_while_ratings_are_saved_are_shown_again() {
     settle(&mut window, 4);
     window.press_with(CMD, Key::A);
     window.press(Key::Num4);
+    // The sidecars of the others go along, so their names are made anew then.
+    window.until("the others", |app| app.library.pending_saves() == 1);
+    std::thread::sleep(Duration::from_millis(400));
     open(&mut window);
     type_valid(&mut window, "{name}-{rating}");
+    window.harness.run_steps(30);
+    window.until("the names", |app| app.has_names());
     window.click("Rename");
     assert!(has(&window, "Saving the ratings first…"));
     // Undone while the window waits. The one that cannot be saved is given up.

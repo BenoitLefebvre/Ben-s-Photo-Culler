@@ -387,6 +387,8 @@ impl CullerApp {
     pub(crate) fn advance_rename(&mut self, window: &mut RenameWindow) -> bool {
         if let Stage::Saving(names) = &window.stage
             && self.library.pending_saves() == 0
+            // The list of photos has the last news, and the names go by it.
+            && !self.is_stale
             && window.is_current()
         {
             let names = names.clone();
