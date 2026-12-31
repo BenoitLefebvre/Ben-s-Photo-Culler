@@ -1074,6 +1074,25 @@ fn a_raw_keeps_the_name_of_its_sidecar_after_a_rating() {
 }
 
 #[test]
+fn the_spelling_says_whose_a_sidecar_is_after_a_rating() {
+    // A.xmp is spelled like the CR3, and a.xmp is that of the first RAW.
+    let names = ["a.CR3", "a.dng", "a.xmp"];
+    let plan = renamed(&names, &[("a.CR3", "A")]).unwrap();
+    let rated = format!("{UNCLAIMED}<!--1-->");
+    let undo = undone_after(&names, &plan, &[("A.xmp", Some(&rated))]);
+    assert_eq!(all_steps(&undo), [["A.xmp > a.xmp", "A.CR3 > a.CR3"]]);
+    // Here a.xmp would be that of the CR3, which stayed.
+    let names = ["a.CR3", "a.dng", "a.xmp"];
+    let files = files_for(&names, "dng");
+    let dng = &groups(&scanned(&files), &entries(&files))[1];
+    let dng = dng.clone().unwrap();
+    let change = [(dng.id, "A".to_owned())];
+    let plan = plan_rename(&[dng], &change, &entries(&files)).unwrap();
+    let undo = undone_after(&names, &plan, &[("A.xmp", Some(&rated))]);
+    assert_eq!(all_steps(&undo), [["A.xmp > a.dng.xmp", "A.dng > a.dng"]]);
+}
+
+#[test]
 fn two_sidecars_of_a_photo_keep_their_names_or_stay() {
     let names = ["A.jpg", "A.psd", "A.jpg.xmp", "A.xmp"];
     let files = files_for(&names, "jpg");
@@ -1255,12 +1274,14 @@ fn a_neighbour_in_the_old_folder_does_not_own_a_new_sidecar() {
         Work::Move,
         OnClash::Skip,
     );
-    let undo = undone_after(&names, &plan, &[("t/A.CR3.xmp", Some("rated"))]);
-    // There, A.CR3.xmp would be the CR3's.
-    assert_eq!(
-        all_steps(&undo),
-        [["t/A.CR3.xmp > A.CR3.dng.xmp", "t/A.CR3.dng > A.CR3.dng"]]
-    );
+    // There, A.CR3.xmp would be the CR3's, whatever it says.
+    for content in ["rated", &random::sidecar(1, "dng")] {
+        let undo = undone_after(&names, &plan, &[("t/A.CR3.xmp", Some(content))]);
+        assert_eq!(
+            all_steps(&undo),
+            [["t/A.CR3.xmp > A.CR3.dng.xmp", "t/A.CR3.dng > A.CR3.dng"]]
+        );
+    }
 }
 
 #[test]

@@ -2,7 +2,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::super::{
-    Spellings, fold, folder_key, has_extension, is_photo, name_of, stem_of, unclear,
+    Spellings, fold, folder_key, has_extension, is_photo, is_same_spelling, name_of, stem_of,
+    unclear,
 };
 use super::kin::Kin;
 use super::{Moved, Past, is_sidecar, place, primaries, spelled};
@@ -14,10 +15,11 @@ struct Claimant<'a> {
     now: &'a Path,
 }
 
-/// The one of `photos`, all called NAME, that a scan gives `NAME.xmp` to, if that
-/// is certain. `named` is what the sidecar says, if it was read.
+/// The one of `photos`, all called NAME, that a scan gives `sidecar`, their
+/// `NAME.xmp`, if that is certain. `named` is what the sidecar says, if it was read.
 fn owner<'b, 'a>(
     photos: &'b [Claimant<'a>],
+    sidecar: &Path,
     named: Option<Option<&str>>,
 ) -> Option<&'b Claimant<'a>> {
     let kind = |c: &Claimant| kind_of(c.path);
@@ -50,24 +52,27 @@ fn owner<'b, 'a>(
         None => sorted,
     };
     eligible.dedup_by(|a, b| is_same(a, b));
-    // Of several, the spelling decides, or, if one has both, more than that.
-    let first = *eligible.first()?;
-    let base = stem_of(name_of(first.path));
+    // On some drives two differ only in letter case. Then more decides.
     let mut names = HashSet::new();
-    let is_clear = eligible
-        .iter()
-        .all(|c| stem_of(name_of(c.path)) == base && names.insert(fold(name_of(c.path))));
-    is_clear.then_some(first)
+    if !eligible.iter().all(|c| names.insert(fold(name_of(c.path)))) {
+        return None;
+    }
+    let base = stem_of(name_of(sidecar));
+    let is_alike = |c: &&&Claimant| is_same_spelling(stem_of(name_of(c.path)), base);
+    let alike = eligible.iter().find(is_alike);
+    alike.or(eligible.first()).copied()
 }
 
 impl Past<'_> {
     /// The name for the file at `path`, called `NAME.*` like all of `owners`.
-    /// `None` stands for their old base name: nobody else has a claim to it.
+    /// `None` stands for `back`, with their old base name: nobody else has a claim
+    /// to it, or the file cannot become another one's.
     pub fn short(
         &self,
         kin: &Kin,
         owners: &[&Moved],
         path: &Path,
+        back: &Path,
     ) -> Result<Option<PathBuf>, String> {
         let refused = || unclear(name_of(path));
         let mains = primaries(owners);
@@ -76,7 +81,7 @@ impl Past<'_> {
         if mains.iter().any(|p| base(p) != base(main)) {
             return Err(refused());
         }
-        if is_sidecar(path) && self.keeps_owner(kin, path, &main.from) {
+        if is_sidecar(path) && self.keeps_owner(kin, path, back) {
             return Ok(None);
         }
         let is_owner = |p: &Moved| owners.iter().any(|o| std::ptr::eq(*o, p));
@@ -88,7 +93,7 @@ impl Past<'_> {
         // Named after its photo alone, it cannot become another one's.
         let named = self.named.get(&spelled(path)).copied();
         let claimants = self.claimants(kin, path, false);
-        let known = owner(&claimants, named).filter(|_| named.is_some());
+        let known = owner(&claimants, path, named).filter(|_| named.is_some());
         let known = known.and_then(|c| {
             let near = Kin::near(&kin.new, path);
             near.iter().copied().find(|p| p.to() == c.now)
@@ -124,23 +129,22 @@ impl Past<'_> {
         own.chain(staying).collect()
     }
 
-    /// Whether the `NAME.xmp` at `path` has the same owner if it goes back as the
-    /// `NAME.xmp` of the photo that was at `from`.
-    fn keeps_owner(&self, kin: &Kin, path: &Path, from: &Path) -> bool {
+    /// Whether the `NAME.xmp` at `path` has the same owner if it goes to `back`.
+    fn keeps_owner(&self, kin: &Kin, path: &Path, back: &Path) -> bool {
         let (now, then) = (
             self.claimants(kin, path, false),
-            self.claimants(kin, from, true),
+            self.claimants(kin, back, true),
         );
         // `A.CR3.xmp` belongs to `A.CR3`, not to `A.CR3.jpg`.
         let share = |photos: &[Claimant], path| {
             let base = place(path);
             photos.iter().all(|c| place(c.path) == base)
         };
-        if !share(&now, path) || !share(&then, from) {
+        if !share(&now, path) || !share(&then, back) {
             return false;
         }
         let named = self.named.get(&spelled(path)).copied();
-        if let (Some(a), Some(b)) = (owner(&now, named), owner(&then, named)) {
+        if let (Some(a), Some(b)) = (owner(&now, path, named), owner(&then, back, named)) {
             return a.now == b.now;
         }
         // Whoever it is, it is one of the same photos, with the same extensions.

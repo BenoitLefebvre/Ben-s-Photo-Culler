@@ -125,7 +125,7 @@ impl<'a> Past<'a> {
                     let is_short = |p: &&Moved| place(&p.from) == place(&file.from);
                     let owners = near.filter(|p| p.unit == unit).filter(is_short);
                     let owners: Vec<&Moved> = owners.collect();
-                    let new = self.short(kin, &owners, file.to());
+                    let new = self.short(kin, &owners, file.to(), &file.from);
                     to = new.map_err(|e| (unit, e))?.unwrap_or(to);
                 }
                 sets.add(owner, self.member(file), to);
@@ -226,18 +226,16 @@ impl<'a> Past<'a> {
         if !is_base_companion && !is_sidecar(path) {
             return Ok(None);
         }
+        let ending = &name[stem_of(name).len()..];
+        let back = format!("{}{ending}", stem_of(name_of(&owner.from)));
+        let back = owner.from.with_file_name(back);
         let new = if kin.unmoved.contains(&place(path)) {
             Err(unclear(name))
         } else {
-            self.short(kin, &sharing, path)
+            self.short(kin, &sharing, path, &back)
         };
         match new {
-            Ok(Some(new)) => Ok(Some((owner, new))),
-            Ok(None) => {
-                let ending = &name[stem_of(name).len()..];
-                let new = format!("{}{ending}", stem_of(name_of(&owner.from)));
-                Ok(Some((owner, owner.from.with_file_name(new))))
-            }
+            Ok(new) => Ok(Some((owner, new.unwrap_or(back)))),
             Err(reason) => Err((owner.unit, reason)),
         }
     }
