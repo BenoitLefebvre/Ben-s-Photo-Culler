@@ -215,7 +215,7 @@ impl All {
 
 fn why_none(app: &CullerApp) -> &'static str {
     if app.is_comparing() {
-        "Return to the grid to open or close stacks"
+        "Go to the gallery to open or close stacks"
     } else if app.is_strip() && app.stacks.stack_count() > 0 {
         "The filmstrip shows all photos of every stack"
     } else if !app.settings.stacks {

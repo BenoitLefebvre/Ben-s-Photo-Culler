@@ -2056,7 +2056,7 @@ fn frames() {
         save(&mut window, "02-no-folder-yet");
         desk.answer(&mut window, Some(&desk.out));
         until_button(&mut window, "Move 3 photos");
-        window.click("All 22 photos in the grid");
+        window.click("All 22 photos that are shown");
         until_button(&mut window, "Move 22 photos");
         window.click("Include them");
         until_button(&mut window, "Move 24 photos");

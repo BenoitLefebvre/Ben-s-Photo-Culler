@@ -211,8 +211,10 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         return;
     }
     let before = app.filter.clone();
-    // At most half of what is left for the photos, however small the window is.
-    let room = ((ui.available_height() - OTHER_BARS) / 2.0).floor();
+    // At most half of what is left for the photos, however small the window is. The
+    // filmstrip needs more for its two rows.
+    let most = if app.is_strip() { 0.4 } else { 0.5 };
+    let room = ((ui.available_height() - OTHER_BARS) * most).floor();
     let greatest = room.clamp(*FILTER_HEIGHTS.start(), *FILTER_HEIGHTS.end());
     // Changed below, and `app` with it.
     let mut state = std::mem::take(&mut app.filter_bar);

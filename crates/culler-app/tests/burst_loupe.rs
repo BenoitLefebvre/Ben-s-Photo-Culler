@@ -927,10 +927,10 @@ fn g_tells_what_it_does_to_the_grid() {
     let mut window = at(&fixture, 7, "b", Key::Space);
     window.press(Key::ArrowRight);
     window.press(Key::G);
-    window.until_text("The grid now shows all 3 photos of this stack.");
+    window.until_text("The gallery now shows all 3 photos of this stack.");
     assert_eq!(seen(&mut window), "c 2 of 3");
     window.press(Key::G);
-    window.until_text("The grid now shows one of the 3 photos of this stack.");
+    window.until_text("The gallery now shows one of the 3 photos of this stack.");
     assert_eq!(seen(&mut window), "c 2 of 3");
     window.press(Key::Escape);
     assert_eq!(window.shown(), ["a", "b", "e", "f"]);

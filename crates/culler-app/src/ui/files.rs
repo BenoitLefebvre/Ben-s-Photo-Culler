@@ -168,7 +168,7 @@ fn which_photos(ui: &mut Ui, dialog: &mut FileDialog) {
         };
         let place = match dialog.is_filtered {
             true => "that the filter shows",
-            false => "in the grid",
+            false => "that are shown",
         };
         let all = format!("All {} {place}", plural(all, "photo"));
         for (takes_all, text) in [(false, chosen), (true, all)] {

@@ -527,7 +527,7 @@ fn keep_the_selected_does_nothing_where_the_rest_is_out_of_sight() {
     click(&mut window, "b", Modifiers::NONE);
     window.press(Key::Space);
     window.press_with(SHIFT, Key::X);
-    window.until_text("Return to the grid");
+    window.until_text("Return to the gallery");
     assert_eq!(ratings(&mut window, all), [None; 7]);
     // With all of them selected there is no rest.
     window.press(Key::Space);
@@ -1048,11 +1048,11 @@ fn in_the_loupe_an_open_stack_is_gone_through() {
     click(&mut window, "b", Modifiers::NONE);
     window.press(Key::Space);
     window.press(Key::G);
-    window.until_text("The grid now shows all 3 photos of this stack.");
+    window.until_text("The gallery now shows all 3 photos of this stack.");
     window.press(Key::ArrowRight);
     assert_eq!(focused(&mut window).as_deref(), Some("c"));
     window.press(Key::G);
-    window.until_text("The grid now shows one of the 3 photos of this stack.");
+    window.until_text("The gallery now shows one of the 3 photos of this stack.");
     assert_eq!(window.app().mode, Mode::Loupe);
     assert_eq!(focused(&mut window).as_deref(), Some("c"));
 }

@@ -381,7 +381,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             }
             match cell {
                 Cell::Folder(folder) => tile::show(ui, app, &folder, rect, &mut action),
-                Cell::Photo(id) => show_cell(ui, app, id, rect, layout.gap, &mut action),
+                Cell::Photo(id) => show_cell(ui, app, id, rect, is_bare, &mut action),
             }
         }
     });
@@ -443,15 +443,16 @@ fn describe(photo: &Photo, name: &str) -> String {
     text
 }
 
+/// If it `is_bare`, only the picture is shown, with the marks on it.
 fn show_cell(
     ui: &mut Ui,
     app: &mut CullerApp,
     id: PhotoId,
     rect: Rect,
-    gap: f32,
+    is_bare: bool,
     action: &mut Option<Action>,
 ) {
-    let is_bare = app.settings.thumbnails_only;
+    let (gap, ..) = measures(is_bare);
     // Even off screen, so that it is there when scrolled to.
     let texture = app
         .textures

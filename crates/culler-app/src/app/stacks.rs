@@ -149,9 +149,10 @@ impl StackState {
     }
 
     /// Opens the closed stacks of which several photos are selected. They would show
-    /// only one of them, and the others would be deselected.
-    pub fn open_selected(&mut self, selection: &Selection) {
+    /// only one of them, and the others would be deselected. Returns how many.
+    pub fn open_selected(&mut self, selection: &Selection) -> usize {
         self.is_renewal_due = true;
+        let mut opened = 0;
         for at in 0..self.piles.len() {
             let pile = &mut self.piles[at];
             let photos = pile.stack.photos.iter();
@@ -161,8 +162,10 @@ impl StackState {
                 pile.front = None;
                 self.set_open(id, true);
                 self.is_unseen = true;
+                opened += 1;
             }
         }
+        opened
     }
 
     /// Lets the closed stack of `id` show it. Returns whether it did not before.
@@ -338,7 +341,7 @@ impl CullerApp {
 
     /// If the only selected photo is on show for a closed stack and is not among
     /// `photos`, the next one of that stack that is. If it is alone on the screen,
-    /// the next one of all.
+    /// the next one of all: after the last one of a burst, the user goes on.
     fn survivor(&self, photos: &[PhotoId]) -> Option<PhotoId> {
         let id = self.selection.focused()?;
         if photos.contains(&id) || self.selection.ids() != [id] {
@@ -350,12 +353,15 @@ impl CullerApp {
             let mut others = after.iter().chain(before.iter().rev());
             others.find(|id| photos.contains(id)).copied()
         };
-        let pile = self.stacks.pile(id).filter(|pile| !pile.is_open);
-        let next = pile.and_then(|pile| next_in(&pile.stack.photos));
-        next.or_else(|| match self.mode {
+        match self.mode {
             Mode::Loupe => next_in(&self.lineup()),
-            Mode::Grid | Mode::Compare => None,
-        })
+            // The selection goes on by itself, as no photo is hidden there.
+            Mode::Grid if self.is_strip() => None,
+            Mode::Grid | Mode::Compare => {
+                let pile = self.stacks.pile(id).filter(|pile| !pile.is_open)?;
+                next_in(&pile.stack.photos)
+            }
+        }
     }
 
     /// Keeps the focus in a stack whose photo is gone. To be called once the grid
@@ -526,8 +532,9 @@ impl CullerApp {
     pub(super) fn toggle_focused_stack(&mut self) {
         if self.is_comparing() {
             // Closing it would take away most of what is compared.
-            let text = "Return to the grid to open or close a stack.";
-            return self.say(Said::Text(text.into()));
+            let view = self.view_name();
+            let text = format!("Return to the {view} to open or close a stack.");
+            return self.say(Said::Text(text));
         }
         let Some((id, stack)) = self.focused_stack() else {
             return;
@@ -539,8 +546,8 @@ impl CullerApp {
         if self.has_large_photo() {
             let count = stack.count;
             self.say(Said::Text(match was_open {
-                false => format!("The grid now shows all {count} photos of this stack."),
-                true => format!("The grid now shows one of the {count} photos of this stack."),
+                false => format!("The gallery now shows all {count} photos of this stack."),
+                true => format!("The gallery now shows one of the {count} photos of this stack."),
             }));
         }
     }
@@ -552,18 +559,20 @@ impl CullerApp {
             return;
         };
         let refusal = match (stack.is_open, self.mode) {
-            (false, _) => Some("Open the stack first (G). Nothing was rejected."),
+            (false, _) => Some("Open the stack first (G). Nothing was rejected.".to_owned()),
             // There the rest is out of sight.
-            (true, Mode::Loupe | Mode::Compare) => {
-                Some("Return to the grid to reject the rest of a stack. Nothing was rejected.")
-            }
+            (true, Mode::Loupe | Mode::Compare) => Some(format!(
+                "Return to the {} to reject the rest of a stack. Nothing was rejected.",
+                self.view_name()
+            )),
             (true, Mode::Grid) if self.stacks.is_unseen => {
-                Some("This stack has just changed. Look at it, then press Shift+X again.")
+                let text = "This stack has just changed. Look at it, then press Shift+X again.";
+                Some(text.to_owned())
             }
             (true, Mode::Grid) => None,
         };
         if let Some(text) = refusal {
-            return self.say(Said::Text(text.into()));
+            return self.say(Said::Text(text));
         }
         let mut rest = self
             .stacks

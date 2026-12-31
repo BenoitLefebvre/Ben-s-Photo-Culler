@@ -4,12 +4,21 @@
 
 use eframe::egui::{Context, Event};
 
-use super::{CullerApp, Mode};
+use super::{CullerApp, Mode, Said};
+use crate::numbers::plural;
 use crate::settings::View;
 
 impl CullerApp {
     pub(crate) fn is_strip(&self) -> bool {
         self.mode == Mode::Grid && self.settings.view == View::Filmstrip
+    }
+
+    /// What the loupe and the compare view lead back to, as it is called on screen.
+    pub(crate) fn view_name(&self) -> &'static str {
+        match self.settings.view {
+            View::Gallery => "gallery",
+            View::Filmstrip => "filmstrip",
+        }
     }
 
     /// Whether there is a large photo, with its zoom, beside the preview.
@@ -42,7 +51,14 @@ impl CullerApp {
             }
             View::Gallery => {
                 self.follows_first = false;
-                self.stacks.open_selected(&self.selection);
+                let opened = self.stacks.open_selected(&self.selection);
+                if opened > 0 {
+                    let whose = if opened == 1 { "its" } else { "their" };
+                    self.say(Said::Text(format!(
+                        "Opened {}, because several of {whose} photos are selected.",
+                        plural(opened, "stack")
+                    )));
+                }
             }
         }
         self.grid.turn_over();

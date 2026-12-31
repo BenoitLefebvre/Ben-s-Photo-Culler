@@ -7,16 +7,26 @@
 use culler_core::PhotoId;
 use eframe::egui::{Frame, Panel, Rect, ScrollArea, Sense, Ui, Vec2, pos2, vec2};
 
-use super::{Action, Cells, Layout, act, measures, padding, show_cell};
+use super::{Action, Cells, Layout, act, measures, show_cell};
 use crate::app::CullerApp;
+use crate::settings::STRIP_SIZES;
 use crate::theme;
 use crate::ui::{loupe, message};
 
+/// How much of the height the strip takes at most.
+const MOST: f32 = 0.42;
+/// The same where that is too little for cells of the usual kind. The large photo is
+/// to be clearly larger than the one in the details.
+const MOST_IF_LOW: f32 = 0.25;
+/// From this width on, a cell has room for five stars, the cross and the label.
+const LEAST: f32 = *STRIP_SIZES.start();
+/// The same for the marks on a picture.
+const LEAST_BARE: f32 = 102.0;
+
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     let bar = ui.spacing().scroll.allocated_width();
-    let is_bare = app.settings.thumbnails_only;
     let room = ui.available_height() - bar;
-    let cell = cell(app.settings.strip_size, is_bare, room);
+    let (cell, is_bare) = cell(app.settings.strip_size, app.settings.thumbnails_only, room);
     let (gap, ..) = measures(is_bare);
     let mut action = None;
     let panel = Panel::bottom("filmstrip")
@@ -24,7 +34,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         .resizable(false)
         .exact_size(cell.y + 2.0 * gap + bar);
     let near = panel
-        .show(ui, |ui| thumbnails(ui, app, cell, gap, &mut action))
+        .show(ui, |ui| thumbnails(ui, app, cell, is_bare, &mut action))
         .inner;
 
     let area = ui.available_rect_before_wrap();
@@ -38,14 +48,21 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     act(app, action);
 }
 
-/// The size of a cell that is `wanted` wide, or as much smaller as leaves half of
-/// `room` to the large photo.
-fn cell(wanted: f32, is_bare: bool, room: f32) -> Vec2 {
+/// The size of a cell that is `wanted` wide, or as much smaller as `room` asks for, and
+/// whether it is bare. Where names and marks have no room, it is, whatever is chosen.
+fn cell(wanted: f32, is_bare: bool, room: f32) -> (Vec2, bool) {
     let (gap, padding, rows) = measures(is_bare);
-    let highest = room / 2.0 - 2.0 * gap - 2.0 * padding - rows;
-    let widest = highest / super::IMAGE_SHAPE + 2.0 * padding;
-    let width = wanted.min(widest).max(1.0).floor();
-    Layout::new(width + 2.0 * gap, width, is_bare).cell
+    let image = room * MOST - 2.0 * gap - 2.0 * padding - rows;
+    let widest = (image / super::IMAGE_SHAPE + 2.0 * padding).floor();
+    if widest >= LEAST {
+        let width = wanted.min(widest);
+        return (Layout::new(width + 2.0 * gap, width, is_bare).cell, is_bare);
+    }
+    // Low, but not too narrow for the marks.
+    let (gap, padding, _) = measures(true);
+    let height = (room * MOST_IF_LOW - 2.0 * gap).max(1.0).floor();
+    let width = (height - 2.0 * padding) / super::IMAGE_SHAPE + 2.0 * padding;
+    (vec2(width.floor().max(LEAST_BARE), height), true)
 }
 
 /// Returns the photos on screen, and then those around them.
@@ -53,9 +70,10 @@ fn thumbnails(
     ui: &mut Ui,
     app: &mut CullerApp,
     cell: Vec2,
-    gap: f32,
+    is_bare: bool,
     action: &mut Option<Action>,
 ) -> Vec<PhotoId> {
+    let (gap, padding, _) = measures(is_bare);
     let layout = Layout {
         columns: 1,
         cell: vec2(cell.y, cell.x),
@@ -63,13 +81,13 @@ fn thumbnails(
     };
     let width = ui.available_width();
     let focused = app.focused_cell();
-    if width != app.grid.height && (focused.as_ref()).is_some_and(|cell| app.grid.shows_part(cell))
-    {
+    let is_other = width != app.grid.height || app.grid.layout != Some(layout);
+    if is_other && (focused.as_ref()).is_some_and(|cell| app.grid.shows_part(cell)) {
         app.grid.reveal_focus();
     }
     app.grid.height = width;
     app.grid.marks = layout.cell.y;
-    let image = cell.x - 2.0 * padding(app.settings.thumbnails_only);
+    let image = cell.x - 2.0 * padding;
     app.grid.image_pixels = image * ui.pixels_per_point();
     let photos = app.selection.visible().to_vec();
     let shown = Cells {
@@ -115,7 +133,7 @@ fn thumbnails(
                     .on_screen
                     .push((shown.get(index), from_left - left));
             }
-            show_cell(ui, app, photos[index], rect, gap, action);
+            show_cell(ui, app, photos[index], rect, is_bare, action);
         }
         near
     });

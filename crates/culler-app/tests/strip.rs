@@ -409,9 +409,9 @@ fn the_stack_keys_say_what_they_do_out_of_sight() {
     window.click(STRIP);
     window.click_cell("s2.jpg, photo 3 of 4 in an open stack", Modifiers::NONE);
     window.press(Key::G);
-    assert!(has(&window, "The grid now shows all 4 photos"));
+    assert!(has(&window, "The gallery now shows all 4 photos"));
     window.press(Key::G);
-    assert!(has(&window, "The grid now shows one of the 4 photos"));
+    assert!(has(&window, "The gallery now shows one of the 4 photos"));
     // All of the stack is laid out here, so the rest of it can be rejected.
     window.press_with(Modifiers::SHIFT, Key::X);
     for name in ["s0", "s1", "s3"] {
@@ -816,6 +816,7 @@ fn nothing_is_highlighted_again_after_the_user_wanted_nothing() {
     let fixture = Fixture::with(&["m.jpg"]);
     let gate = Gate::new();
     let mut window = half_loaded(&fixture, &gate);
+    assert_eq!(window.selected(), ["m"]);
     window.press_with(CMD, Key::D);
     window.harness.run_steps(2);
     assert!(has(&window, NOTHING));
@@ -823,4 +824,54 @@ fn nothing_is_highlighted_again_after_the_user_wanted_nothing() {
     until_count(&mut window, 2);
     assert!(window.selected().is_empty());
     assert!(has(&window, NOTHING));
+}
+
+#[test]
+fn stacks_that_open_on_the_way_to_the_gallery_are_told() {
+    let fixture = burst();
+    let mut window = stacked(&fixture);
+    window.click(STRIP);
+    window.click_cell("s2.jpg, photo 3 of 4 in an open stack", Modifiers::NONE);
+    window.click(GALLERY);
+    assert_eq!(window.shown(), ["a", "s2", "z"]);
+    assert!(!has(&window, "Opened"), "it stays closed");
+    window.click(STRIP);
+    window.press_with(CMD, Key::A);
+    window.click(GALLERY);
+    window.harness.run_steps(2);
+    assert_eq!(window.shown().len(), 6);
+    let text = "Opened 1 stack, because several of its photos are selected.";
+    assert!(has(&window, text));
+}
+
+/// Then the work on a burst is done. In the gallery, the stack is still there.
+#[test]
+fn after_the_last_photo_of_a_burst_the_highlight_goes_on() {
+    for (view, is_loupe, expected) in [
+        (STRIP, false, "z"),
+        (STRIP, true, "z"),
+        (GALLERY, true, "z"),
+        (GALLERY, false, "another of the stack"),
+    ] {
+        let fixture = burst();
+        let mut window = stacked(&fixture);
+        window.click(STRIP);
+        window.click_cell("s3.jpg, photo 4 of 4 in an open stack", Modifiers::NONE);
+        window.click(view);
+        if is_loupe {
+            window.press(Key::Space);
+            assert_eq!(window.app().mode, Mode::Loupe);
+        }
+        assert_eq!(window.selected(), ["s3"]);
+        fs::remove_file(fixture.path("s3.jpg")).unwrap();
+        window.app().library.refocused();
+        window.until("the photo to go", |app| app.library.photos().len() == 5);
+        window.harness.run_steps(6);
+        let selected = window.selected();
+        if expected == "z" {
+            assert_eq!(selected, ["z"], "{view} {is_loupe}");
+        } else {
+            assert!(selected[0].starts_with('s'), "{selected:?}");
+        }
+    }
 }

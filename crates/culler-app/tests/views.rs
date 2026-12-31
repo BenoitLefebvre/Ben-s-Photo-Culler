@@ -635,6 +635,18 @@ fn frames_of_the_filmstrip() {
             window.until("the size", |app| app.loupe_view().is_some());
             window.press(Key::Z);
             save(&mut window, &name("strip-zoomed-in"));
+            window.press(Key::Z);
+            window.click(ONLY);
+            for _ in 0..40 {
+                window.press(Key::ArrowLeft);
+            }
+            for key in [Key::Num5, Key::Num6, Key::ArrowRight, Key::Num5, Key::Num7] {
+                window.press(key);
+            }
+            window.app().settings.shows_filter = true;
+            window.harness.run_steps(20);
+            save(&mut window, &name("strip-filter-bar"));
+            window.app().settings.shows_filter = false;
         }
     }
 }

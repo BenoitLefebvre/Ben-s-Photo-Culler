@@ -61,7 +61,13 @@ fn click_and_stay(window: &mut Window, name: &str) {
 }
 
 fn cell(window: &Window, name: &str) -> Rect {
-    window.cell(&format!("{name}.jpg")).rect()
+    let start = format!("{name}.");
+    let mut cells = window.harness.query_all_by_role(Role::ListBoxOption);
+    let found = cells.find(|cell| {
+        let label = cell.accesskit_node().label();
+        label.is_some_and(|label| label.starts_with(&start))
+    });
+    found.unwrap_or_else(|| panic!("no {name}")).rect()
 }
 
 /// Where the large photo is.
@@ -154,7 +160,7 @@ fn nothing_moves_under_the_pointer_when_the_filter_bar_fits_itself_again() {
             point(&mut window, pos2(450.0, 20.0));
             std::thread::sleep(Duration::from_millis(350));
             window.harness.run_steps(60);
-            assert!(path_bar(&window) > before + 30.0, "{size:?}");
+            assert!(path_bar(&window) > before + 5.0, "{size:?}");
             assert_in_view(&window, &name);
             if size.1 == 900.0 {
                 assert_eq!(cell(&window, &name), thumbnail);
@@ -178,7 +184,9 @@ fn the_strip_stays_when_the_filter_bar_opens_closes_or_is_dragged() {
             if size.1 == 900.0 {
                 assert_eq!(cell(window, &name), before);
             }
-            assert_eq!(cell(window, &name).bottom(), before.bottom());
+            // The gap below is smaller with only pictures.
+            let moved = cell(window, &name).bottom() - before.bottom();
+            assert!((0.0..=4.0).contains(&moved), "{moved}");
             assert!(large(window).bottom() <= cell(window, &name).top());
         };
         for _ in 0..2 {
@@ -226,6 +234,45 @@ fn pixels(window: &mut Window, area: Rect, is_so: impl Fn([u8; 3]) -> bool) -> u
         area.contains(pos2(*x as f32, *y as f32)) && is_so([r, g, b])
     });
     all.count()
+}
+
+#[test]
+fn in_a_low_window_no_mark_stands_on_another_photo_and_the_photo_is_large() {
+    let fixture = Fixture::new();
+    add(&fixture, "", 60);
+    let marks = sidecar(r#"xmp:Rating="5" xmp:Label="Red""#);
+    for name in ["p00", "p02", "p03"] {
+        fixture.write(&format!("{name}.xmp"), &marks);
+    }
+    let light = |color: [u8; 3]| color.iter().all(|&v| v > 200);
+    // With the height that fits, and with one that was dragged.
+    for height in [None, Some(500.0)] {
+        let mut window = opened(&fixture, (900.0, 600.0), 60);
+        window.click(STRIP);
+        let named = cell(&window, "p01");
+        window.app().settings.filter_height = height;
+        window.click("More filters");
+        window.harness.run_steps(20);
+        let [before, plain, after] = ["p00", "p01", "p02"].map(|name| cell(&window, name));
+        assert!(plain.height() < named.height() - 40.0, "{plain:?}");
+        assert_eq!(pixels(&mut window, plain, light), 0, "{height:?}");
+        for marked in [before, after] {
+            assert!(pixels(&mut window, marked, light) > 60, "{height:?}");
+        }
+        let below = Rect::from_x_y_ranges(plain.x_range(), plain.bottom()..=plain.bottom() + 3.0);
+        assert_eq!(pixels(&mut window, below, light), 0);
+        // Of the shape 3:2, as the one in the details, which has their width.
+        let photo = large(&window);
+        let width = (photo.height() * 1.5).min(photo.width());
+        let preview = window.app().settings.details_width - 39.0;
+        assert!(width > 1.3 * preview, "{width} {preview}");
+        assert!(photo.height() > 2.0 * plain.height(), "{photo:?} {plain:?}");
+        // It is no change of the setting, and over with the filter bar.
+        assert!(!window.app().settings.thumbnails_only);
+        window.click("More filters");
+        window.harness.run_steps(20);
+        assert_eq!(cell(&window, "p01"), named);
+    }
 }
 
 /// The buttons, or the menu of a narrow window.
