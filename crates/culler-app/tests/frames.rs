@@ -1113,7 +1113,7 @@ fn new_folders() {
         window.right_click("Shoots: This drive is not connected.");
         window.harness.run_steps(4);
         let entries = window.harness.get_all_by_label("New folder");
-        let entry = entries.map(|entry| entry.rect()).last().unwrap();
+        let entry = entries.map(|entry| entry.rect()).next_back().unwrap();
         window.harness.hover_at(entry.center());
         window.harness.run_steps(8);
         save(&mut window, &tag("not-connected"));

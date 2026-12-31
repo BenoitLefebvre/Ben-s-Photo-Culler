@@ -13,7 +13,7 @@ use culler_app::tree::{Root, Tab};
 use culler_core::{CameraKey, Correction};
 use eframe::egui::accesskit::Role;
 use eframe::egui::{
-    Event, Key, Modifiers, PointerButton, Pos2, Rect, ViewportEvent, ViewportId, vec2,
+    self, Event, Key, Modifiers, PointerButton, Pos2, Rect, ViewportEvent, ViewportId, vec2,
 };
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
@@ -464,7 +464,12 @@ fn a_double_click_on_a_row_while_typing_reaches_no_other_one() {
     // The row goes to the end, and those below it move up.
     type_name(&mut window, "Zoo");
     let at = row(&window, "Selects").center();
-    window.harness.run_steps(30);
+    // The clock of the window runs faster than the work.
+    let options = |options: &mut egui::Options| {
+        options.input_options.max_double_click_delay = 20.0;
+    };
+    window.harness.ctx.options_mut(options);
+    window.harness.run_steps(90);
     window.harness.event(Event::PointerMoved(at));
     window.harness.step();
     for _ in 0..2 {
@@ -480,9 +485,14 @@ fn a_double_click_on_a_row_while_typing_reaches_no_other_one() {
                     modifiers: Modifiers::NONE,
                 });
         }
-        // Longer than the work takes, but no time for the window.
-        std::thread::sleep(Duration::from_millis(100));
         window.harness.step();
+        until(&mut window, "the name", |_| fixture.path("Zoo").is_dir());
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(20));
+            window.harness.step();
+        }
+        // It has the name already, and is where it was.
+        assert_eq!(row(&window, "Selects").center(), at);
     }
     until_named(&mut window, &fixture.path("Zoo"));
     let open = window.app().settings.last_folder.clone();

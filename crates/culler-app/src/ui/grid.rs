@@ -233,13 +233,13 @@ impl GridState {
         if wants_top {
             offset = 0.0;
         }
-        let focused = focused.filter(|_| std::mem::take(&mut self.wants_focus));
+        let wants_focus = std::mem::take(&mut self.wants_focus);
+        let focused = focused.filter(|_| wants_focus).and_then(row_top);
         let wanted = self.wanted.as_ref().and_then(row_top);
         if wanted.is_some() {
             self.wanted = None;
         }
-        self.wants_focus = false;
-        if let Some(top) = wanted.or(focused.and_then(row_top)) {
+        if let Some(top) = wanted.or(focused) {
             let lowest = top + layout.row_height() - height;
             offset = offset.max(lowest).min(top - GAP);
         }

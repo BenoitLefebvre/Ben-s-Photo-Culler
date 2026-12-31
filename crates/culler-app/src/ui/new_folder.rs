@@ -5,8 +5,8 @@ use std::path::Path;
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::text_edit::TextEditState;
 use eframe::egui::{
-    Align, Align2, Area, Button, Context, EventFilter, FontId, Frame, Id, Key, Label, Margin,
-    Order, Popup, Rect, RichText, Sense, Stroke, TextEdit, Ui, UiBuilder, pos2, vec2,
+    Align2, Area, Button, Context, EventFilter, FontId, Frame, Id, Key, Label, Margin, Order,
+    Popup, Rect, RichText, Sense, Stroke, TextEdit, Ui, UiBuilder, pos2, vec2,
 };
 
 use super::marks;
@@ -97,7 +97,6 @@ pub fn field(ui: &mut Ui, app: &mut CullerApp, rect: Rect, font: FontId) {
         .font(font)
         .margin(Margin::symmetric(3, 1))
         .desired_width(f32::INFINITY)
-        .vertical_align(Align::Center)
         // Else egui takes the keyboard away at Escape and Tab before the letters
         // typed just before have arrived.
         .event_filter(EventFilter {
