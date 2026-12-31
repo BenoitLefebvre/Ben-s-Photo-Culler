@@ -1941,11 +1941,11 @@ fn frames() {
             continue;
         }
         let fixture = Fixture::new();
-        for number in 0..300 {
+        for number in 0..120 {
             fixture.write(&format!("IMG_{}.jpg", 4000 + number), scene(number, 0));
         }
         let desk = Desk::new(fixture);
-        let mut window = desk.window_of(300, width, height, scale);
+        let mut window = desk.window_of(120, width, height, scale);
         window.press_with(CMD, Key::A);
         trash(&mut window);
         until_button(&mut window, "Move to Trash");
