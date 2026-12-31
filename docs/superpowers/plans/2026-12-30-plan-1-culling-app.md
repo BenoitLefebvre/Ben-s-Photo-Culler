@@ -268,6 +268,15 @@ Requirements: the red X in the spec's "Folders".
 - [ ] **Step 1:** Write failing tests: the X for a favorite on a drive that is not connected and for a deleted folder, each with its own text; no X while the answer is not known yet, for a slow drive, or for a folder that is there but may not be read; it comes and goes without a click when the drive leaves or returns; a click on such a favorite leaves the open folder and the selection as they are; it can still be removed and moved.
 - [ ] **Step 2:** Implement; nothing asks the disk on the window's thread. **Step 3:** Render frames at 1x and 2x, at the narrowest panel too, and look at them. Tests pass. Commit.
 
+### Task 10f: Gray for unplugged drives, locate a folder, clearer dragging
+
+**Files:** `crates/culler-app/src/{tree,app/folders}.rs`, `src/ui/{folders,icon,marks}.rs`, `src/platform/`; tests in `crates/culler-app/tests/folders.rs`.
+
+Requirements: the spec's "Folders", which replaces the red X of Task 10e for drives that are not connected.
+
+- [ ] **Step 1:** Write failing tests: a drive that is not connected gives the gray look with its text and no X, a missing folder the X; the narrow panel shows the symbol; "Locate folder…" only with the X, keeps the place in the list, does nothing when canceled, and refuses a folder that is a favorite already; an unavailable favorite can be dragged, also the first to the end and back; Esc cancels; the order survives a restart.
+- [ ] **Step 2:** Implement; the folder dialog never blocks the window's thread. **Step 3:** Render frames at 1x and 2x, the narrowest panel and a drag in progress too, and look at them. Tests pass. Commit.
+
 ### Task 10c: Filter menu
 
 **Files:** `crates/culler-core/src/view.rs`, `crates/culler-app/src/app.rs`, `src/settings.rs`, `src/ui/toolbar.rs`, a new `src/ui/filter.rs`; tests in `view.rs` and `crates/culler-app/tests/ui.rs`.
