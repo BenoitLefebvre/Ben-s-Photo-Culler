@@ -7,8 +7,6 @@ use crate::exposure::Exposures;
 use crate::library::Focus;
 
 pub(crate) struct Inspection {
-    pub shows_focus: bool,
-    pub shows_warnings: bool,
     pub exposures: Exposures,
     pub marks: MarkTextures,
 }
@@ -26,8 +24,6 @@ impl Inspection {
 
     pub fn new(exposures: Exposures) -> Self {
         Self {
-            shows_focus: false,
-            shows_warnings: false,
             exposures,
             marks: MarkTextures::default(),
         }
@@ -49,9 +45,9 @@ pub(crate) fn why_no_focus(focus: &Focus) -> Option<&'static str> {
 
 impl CullerApp {
     pub(super) fn toggle_focus(&mut self) {
-        self.inspection.shows_focus = !self.inspection.shows_focus;
+        self.settings.shows_focus = !self.settings.shows_focus;
         // Over a large photo, what there is to say stands on it.
-        if !self.inspection.shows_focus || self.mode != Mode::Grid {
+        if !self.settings.shows_focus || self.mode != Mode::Grid {
             return;
         }
         let focused = self.selection.focused();

@@ -30,7 +30,7 @@ pub fn room(ctx: &Context) -> f32 {
 pub fn buttons(ui: &mut Ui, app: &mut CullerApp) {
     let space = ui.spacing().item_spacing.x;
     ui.spacing_mut().item_spacing.x = BESIDE;
-    let has_warnings = app.inspection.shows_warnings;
+    let has_warnings = app.settings.shows_warnings;
     let is_original = app.look == Look::Original;
     if stacks::has_two(ui.ctx()) {
         let tip = "Show the photos without edits (O)";
@@ -45,7 +45,7 @@ pub fn buttons(ui: &mut Ui, app: &mut CullerApp) {
         menu(ui, app, has_warnings, is_original);
     }
     let tip = "Mark where the camera focused (A)";
-    let is_on = app.inspection.shows_focus;
+    let is_on = app.settings.shows_focus;
     let draw = |painter: &Painter, at, is_on, color| {
         let color = if is_on { theme::FOCUS } else { color };
         marks::focus_frame(painter, at, color);

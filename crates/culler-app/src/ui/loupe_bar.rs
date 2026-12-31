@@ -171,13 +171,13 @@ fn inspection(ui: &mut Ui, app: &mut CullerApp) {
         ui.spacing_mut().item_spacing.x = 2.0;
         for (is_on, text, tip, command) in [
             (
-                app.inspection.shows_focus,
+                app.settings.shows_focus,
                 "Focus",
                 "Mark where the camera focused (A). Shift+A zooms there.",
                 Command::ToggleFocus,
             ),
             (
-                app.inspection.shows_warnings,
+                app.settings.shows_warnings,
                 "Warnings",
                 "Mark what is pure white or pure black (W)",
                 Command::ToggleWarnings,

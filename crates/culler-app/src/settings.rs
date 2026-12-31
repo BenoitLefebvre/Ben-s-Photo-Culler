@@ -69,6 +69,10 @@ pub struct Settings {
     pub keeps_zoom: bool,
     /// Space opens a photo in full screen at once.
     pub opens_full_screen: bool,
+    /// Mark where the camera focused.
+    pub shows_focus: bool,
+    /// Mark what is pure white or pure black.
+    pub shows_warnings: bool,
     /// Show photos taken in quick succession as one.
     pub stacks: bool,
     /// How long after the one before a photo still belongs to a stack.
@@ -119,6 +123,8 @@ impl Default for Settings {
             default_zoom: DefaultZoom::default(),
             keeps_zoom: false,
             opens_full_screen: false,
+            shows_focus: false,
+            shows_warnings: false,
             stacks: true,
             stack_gap: 0.5,
             clocks: Clocks::default(),
@@ -349,6 +355,8 @@ mod tests {
             default_zoom: DefaultZoom::Fill,
             keeps_zoom: true,
             opens_full_screen: true,
+            shows_focus: true,
+            shows_warnings: true,
             stacks: false,
             stack_gap: 1.5,
             clocks: {
@@ -462,6 +470,7 @@ mod tests {
         );
         assert_eq!(settings.default_zoom, DefaultZoom::Actual);
         assert!(!settings.keeps_zoom && !settings.opens_full_screen);
+        assert!(!settings.shows_focus && !settings.shows_warnings);
         assert!(settings.stacks);
         assert_eq!(settings.stack_gap, 0.5);
         assert_eq!(settings.clocks, Clocks::default());

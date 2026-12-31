@@ -67,6 +67,7 @@ favorites included.
   photos. This works for Canon EOS and Fujifilm cameras. The next one colors what
   is pure white or pure black, and the last one shows the photos without their
   edits. In a narrow window these two are in the small menu beside the first.
+  Only the edits are always back when the app is opened again.
 - **Bottom:** the size of the thumbnails, and "Auto-advance", which goes on to
   the next photo after you rate one.
 

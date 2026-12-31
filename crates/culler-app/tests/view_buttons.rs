@@ -179,3 +179,74 @@ fn the_click_that_closes_a_menu_switches_nothing() {
         assert!(!is_on(&window, button), "{button}");
     }
 }
+
+/// Drawn hills under a sky with a burnt out sun, all a little different.
+fn drawing(number: u32) -> Vec<u8> {
+    let image = RgbImage::from_fn(900, 600, |x, y| {
+        let (x, y) = (x as f32, y as f32);
+        let hill = 380.0 + 70.0 * ((x + number as f32 * 90.0) / 130.0).sin();
+        let sun = (x - 200.0 - number as f32 * 23.0).hypot(y - 130.0);
+        match (y > hill, sun < 60.0) {
+            (true, _) if y > 560.0 => Rgb([0, 0, 0]),
+            (true, _) => Rgb([60, 80 + (number * 3) as u8, 50]),
+            (_, true) => Rgb([255, 255, 255]),
+            _ => Rgb([120, 145, 180 + (y / 9.0) as u8]),
+        }
+    });
+    let area = (120, 90, -200 + number as i16 * 12, -100);
+    jpeg(
+        &image,
+        Some(focus_exif("Canon EOS R5", 1, (900, 600), &[area])),
+    )
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn frames_of_the_interface() {
+    let folder = std::path::PathBuf::from(std::env::var_os("CULLER_FRAMES").unwrap());
+    let fixture = Fixture::new();
+    for number in 0..24 {
+        let name = format!("DSC_{:04}", 1200 + number);
+        fixture.write(&format!("{name}.jpg"), drawing(number));
+        let keywords = [format!("Place {}", number % 16), "Hills".to_owned()];
+        let keywords = keywords.each_ref().map(String::as_str);
+        fixture.write(&format!("{name}.xmp"), about(&keywords, ""));
+    }
+    for size in [(900.0, 600.0), (1440.0, 900.0)] {
+        for scale in [1.0, 2.0] {
+            let mut config = fixture.window_config();
+            config.settings = Default::default();
+            let mut window = Window::new(config, vec2(size.0, size.1), scale);
+            window.app().open(fixture.folder.path().to_owned());
+            window.until("the photos", |app| app.library.progress() == (24, 24));
+            std::thread::sleep(Duration::from_millis(350));
+            window.click_cell("DSC_1200.jpg", Modifiers::NONE);
+            let save = |window: &mut Window, what: &str| {
+                window
+                    .harness
+                    .hover_at([size.0 / 2.0, size.1 - 60.0].into());
+                window.harness.run_steps(40);
+                let image = window.harness.render().unwrap();
+                let name = format!("interface-{}-{scale}x-{what}.png", size.0);
+                image.save(folder.join(name)).unwrap();
+            };
+            save(&mut window, "1-closed");
+            window.click("More filters");
+            save(&mut window, "2-open");
+            window.app().settings.filter_columns =
+                vec!["Keywords".into(), "Camera".into(), "File type".into()];
+            window.filter_by(&[(Section::Edits, Value::NotEdited)]);
+            for key in [Key::A, Key::W, Key::O] {
+                window.press(key);
+            }
+            save(&mut window, "3-keywords-all-on");
+            if size.0 < 1000.0 {
+                window.click(MENU);
+                save(&mut window, "4-menu");
+                window.press(Key::Escape);
+            }
+            window.press(Key::P);
+            save(&mut window, "5-panels-hidden");
+        }
+    }
+}
