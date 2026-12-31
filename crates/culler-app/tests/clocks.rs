@@ -930,6 +930,84 @@ fn no_key_reaches_the_photos_while_a_window_is_open() {
     assert_eq!(window.rating("f1"), Some(Rating::Stars(5)));
 }
 
+/// Keys in one frame, each let go again. `?` comes as on a Canadian French
+/// keyboard, where it is on the key for the red label.
+fn type_at_once(window: &mut Window, keys: &[Key]) {
+    for &key in keys {
+        let is_question = key == Key::Questionmark;
+        let event = |pressed| Event::Key {
+            key,
+            physical_key: Some(if is_question { Key::Num6 } else { key }),
+            pressed,
+            repeat: false,
+            modifiers: match is_question {
+                true => Modifiers::SHIFT,
+                false => Modifiers::NONE,
+            },
+        };
+        let events = &mut window.harness.input_mut().events;
+        events.push(event(true));
+        if is_question {
+            events.push(Event::Text("?".into()));
+        }
+        events.push(event(false));
+    }
+    window.harness.step();
+}
+
+#[test]
+fn no_key_gets_between_the_shortcuts_and_the_windows() {
+    const MARKS: [Key; 4] = [Key::Num5, Key::X, Key::Num6, Key::Num9];
+    let fixture = event();
+    let mut window = loaded(&fixture, 6);
+    select(&mut window, &["f1", "c1"]);
+    // The whole text, as the button has it too.
+    let sheet = "Keyboard shortcuts";
+    let has_sheet = |window: &Window| window.harness.query_by_label(sheet).is_some();
+    let has_window = |window: &Window| has(window, QUESTION) || has(window, "Camera clocks");
+    for entry in [CLOCKS, SAME] {
+        // The sheet closes, and marks come in the same frame.
+        type_at_once(&mut window, &[Key::Questionmark, Key::Num5, Key::X]);
+        window.harness.step();
+        assert!(has_sheet(&window));
+        type_at_once(&mut window, &[Key::Escape, Key::Num5, Key::X, Key::Num6]);
+        assert!(!has_sheet(&window));
+
+        // A window opens. No frame of it lets a key through or opens the sheet.
+        window.harness.run_steps(30);
+        window.harness.get_by_role(Role::ComboBox).click();
+        window.harness.run();
+        window.harness.get_by_label(entry).click();
+        for _ in 0..6 {
+            window.harness.step();
+            if has_window(&window) {
+                break;
+            }
+        }
+        for _ in 0..4 {
+            type_at_once(&mut window, &MARKS);
+            type_at_once(&mut window, &[Key::Questionmark]);
+        }
+        window.harness.run_steps(2);
+        assert!(has_window(&window) && !has_sheet(&window), "{entry}");
+
+        // It closes, with more keys in the same frame.
+        type_at_once(
+            &mut window,
+            &[Key::Escape, Key::Questionmark, Key::Num5, Key::Num6],
+        );
+        window.harness.run_steps(2);
+        assert!(!has_window(&window) && !has_sheet(&window), "{entry}");
+        for name in WRONG {
+            let id = window.id(name);
+            let xmp = &window.app().photo(id).unwrap().xmp;
+            assert_eq!((xmp.rating, &xmp.label), (None, &None), "{name}");
+        }
+    }
+    window.press(Key::Num5);
+    assert_eq!(window.rating("f1"), Some(Rating::Stars(5)));
+}
+
 #[test]
 fn nothing_typed_counts_before_it_is_applied() {
     let fixture = event();
