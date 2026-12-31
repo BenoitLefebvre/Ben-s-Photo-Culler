@@ -11,8 +11,8 @@ use super::rename::{Change, needs, occupied_by, taken, units};
 use super::transfer::to_trash;
 use super::{
     CHANGED, Entry, FILE_COMPANIONS, FilePlan, Group, Member, NEEDED, Role, Skipped, Spellings,
-    Step, Unit, Work, distinct, file_key, fold, folder_key, has_extension, is_photo,
-    is_same_spelling, name_of, stem_of, unclear,
+    Step, Unit, Work, distinct, file_key, fold, folder_key, has_extension, is_photo, name_of,
+    stem_of, unclear,
 };
 use crate::{FileKind, Photo, PhotoId, SharedSidecar, SidecarPath, kind_of, scan};
 
@@ -397,6 +397,33 @@ impl<'a> Past<'a> {
                 Err(reason) => plan.skipped.extend(group.skipped(reason)),
             }
         }
+        // A sidecar that may name a lost partner is taken by the last photo beside
+        // it. So nobody leaves before it does.
+        let lost_units: HashSet<usize> = lost.iter().map(|(unit, _)| *unit).collect();
+        let orphans: HashMap<String, &Moved> = self
+            .files
+            .iter()
+            .filter(|f| has_extension(name_of(&f.to), &["xmp"]))
+            .filter(|f| lost_units.contains(&f.unit) && present.contains(&key(&f.to)))
+            .map(|f| (place(&f.to), f))
+            .collect();
+        let carried = |changes: &[Change]| -> HashMap<String, usize> {
+            let members = |(i, c): (usize, &Change)| {
+                let paths = c.group.members.iter().map(|m| key(&m.path));
+                paths.map(|key| (key, i)).collect::<Vec<_>>()
+            };
+            changes.iter().enumerate().flat_map(members).collect()
+        };
+        let going = carried(&changes);
+        changes.retain(|change| {
+            let orphan = orphans.get(&place(change.group.primary()));
+            let Some(orphan) = orphan.filter(|o| !going.contains_key(&key(&o.to))) else {
+                return true;
+            };
+            let reason = unclear(name_of(&orphan.to));
+            plan.skipped.extend(change.group.skipped(reason));
+            false
+        });
         // Those that cannot go back stay as well.
         let leaving: HashSet<&Path> = changes
             .iter()
@@ -412,6 +439,12 @@ impl<'a> Past<'a> {
             for unit in self.units(change.group) {
                 ties.extend(last.insert(unit, index).map(|other| (other, index)));
             }
+        }
+        let going = carried(&changes);
+        for (index, change) in changes.iter().enumerate() {
+            let orphan = orphans.get(&place(change.group.primary()));
+            let carrier = orphan.and_then(|o| going.get(&key(&o.to)));
+            ties.extend(carrier.filter(|c| **c != index).map(|&c| (c, index)));
         }
         let needs = needs(&changes);
         let refused = self.refused(&changes, &needs, &ties, &staying, listing);
@@ -598,6 +631,8 @@ impl<'a> Past<'a> {
     ) -> bool {
         let units = self.units(change.group);
         let beside = units.iter().flat_map(|&unit| &self.done[unit].unit.beside);
+        let spelled = |path: &Path| Spellings::key(&folder_key(path), name_of(path));
+        let spellings: HashSet<String> = beside.clone().map(|p| spelled(p)).collect();
         let beside: HashMap<String, &Path> = beside.map(|p| (key(p), p.as_path())).collect();
         let is_known = |entry: &Entry| {
             let name = name_of(&entry.path);
@@ -611,9 +646,7 @@ impl<'a> Past<'a> {
             };
             // Some drives have both `A.jpg` and `A.JPG`. And `A.PSD.xmp` can only
             // belong to the `A.PSD` beside it.
-            let is_itself = beside
-                .get(&key(&entry.path))
-                .is_some_and(|b| is_same_spelling(name_of(b), name));
+            let is_itself = spellings.contains(&spelled(&entry.path));
             (is_itself && is_there(&entry.path)) || (is_sidecar && is_there(&owner))
         };
         let spelling = format!("{}//", change.spelling());

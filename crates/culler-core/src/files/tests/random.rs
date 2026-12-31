@@ -461,17 +461,28 @@ fn check_photos(before: &MadeUpDisk, earlier: &MadeUpDisk, disk: &MadeUpDisk, co
         if let Some(index) = same.iter().position(|o| o.path == new.path) {
             same = vec![same[index]];
         }
+        let is_newcomer = earlier.iter().all(|e| e.photo != new.photo);
+        let has = |shown: &Shown, content: &String| {
+            let group = shown.group.as_ref();
+            group.is_some_and(|(members, _)| members.contains(content))
+        };
+        // Its first photo has it again.
+        let is_back = |content: &String| {
+            let mut owners = earlier.iter().filter(|e| has(e, content));
+            owners.any(|e| now.iter().any(|n| n.photo == e.photo && has(n, content)))
+        };
         let is_same = |old: &&Shown| {
             let has_all = old.group.as_ref().is_none_or(|(members, _)| {
                 let known = new.group.as_ref();
                 let is_known = |m: &String| {
                     known.is_some_and(|(now, left)| now.contains(m) || left.contains(m))
                 };
-                members.iter().all(is_known)
+                members
+                    .iter()
+                    .all(|m| is_known(m) || (is_newcomer && is_back(m)))
             });
             // A newcomer can only lose a sidecar that it took from a photo of the
             // plan, which goes back with that.
-            let is_newcomer = earlier.iter().all(|e| e.photo != new.photo);
             let is_given_back = is_newcomer && new.sidecar.is_none();
             let is_regained = earlier.iter().any(|e| {
                 let sidecar = e.sidecar.as_ref().zip(new.sidecar.as_ref());

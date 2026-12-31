@@ -1212,6 +1212,47 @@ fn a_new_file_that_differs_in_case_from_a_neighbour_is_a_stranger() {
     assert_eq!(undo.skipped.len(), 1);
 }
 
+#[test]
+fn undo_knows_neighbours_that_differ_only_in_case() {
+    let names = ["a.png", "A.psd", "A.acr", "a.acr"];
+    let plan = plan_trash(&all_groups(&names)[1..]);
+    assert_eq!(undone(&names, &plan).units.len(), 1);
+}
+
+#[test]
+fn a_ring_is_undone_as_one_even_if_a_photo_is_gone() {
+    let names = ["A.CR3", "B.CR3", "C.CR3"];
+    let changes = [("A.CR3", "B"), ("B.CR3", "C"), ("C.CR3", "A")];
+    let plan = renamed(&names, &changes).unwrap();
+    let undo = undone_after(&names, &plan, &[("A.CR3", None)]);
+    // One unit names all the photos of the ring, so there must not be two.
+    assert_eq!(all_steps(&undo), [["B.CR3 > A.CR3", "C.CR3 > B.CR3"]]);
+    assert_eq!(undo.units[0].photos.len(), 3);
+}
+
+#[test]
+fn nobody_leaves_a_sidecar_that_names_a_lost_partner_to_another() {
+    let moved_all = |names: &[&str]| {
+        let files = files_for(names, "cr3");
+        let groups = groups(&scanned(&files), &entries(&files));
+        let groups: Vec<Group> = groups.into_iter().map(Result::unwrap).collect();
+        let to = Path::new("/p/t");
+        plan_transfer(&groups, to, &[], Work::Move, OnClash::Skip)
+    };
+    let gone = [("t/A.CR3", None)];
+    // The JPEG cannot go back. Without the PSD it would take A.xmp.
+    let names = ["A.CR3", "A.JPG", "A.psd", "A.JPG.xmp", "A.xmp"];
+    let undo = undone_after(&names, &moved_all(&names), &gone);
+    assert_eq!(undo.units, []);
+    assert_eq!(undo.skipped.len(), 2);
+    // If both can, neither goes without the other.
+    let names = ["A.CR3", "A.JPG", "A.psd", "A.xmp"];
+    let undo = undone_after(&names, &moved_all(&names), &gone);
+    assert_eq!(undo.skipped, []);
+    assert_eq!(undo.units.len(), 1);
+    assert_eq!(undo.units[0].steps.len(), 3);
+}
+
 /// Moves the first photo, whose shared sidecar names its JPEG.
 fn moved_pair(names: &[&str]) -> FilePlan {
     let files = files_for(names, "jpg");
@@ -1232,10 +1273,12 @@ fn a_sidecar_that_names_a_lost_partner_stays_with_its_photo() {
         [["t/A.xmp > A.CR3.xmp", "t/A.CR3 > A.CR3"]]
     );
     // Unless it has one of that name, too.
-    let names = ["A.CR3", "A.JPG", "A.psd", "A.CR3.xmp", "A.xmp"];
-    let undo = undone_after(&names, &moved_pair(&names), &[("t/A.JPG", None)]);
-    let reason = "two of its files would get the same name";
-    assert_eq!(reasons(&undo.skipped), [("t/A.CR3".into(), reason)]);
+    for own in ["A.CR3.xmp", "A.CR3.XMP"] {
+        let names = ["A.CR3", "A.JPG", "A.psd", own, "A.xmp"];
+        let undo = undone_after(&names, &moved_pair(&names), &[("t/A.JPG", None)]);
+        let reason = "two of its files would get the same name";
+        assert_eq!(reasons(&undo.skipped), [("t/A.CR3".into(), reason)]);
+    }
 }
 
 /// `files` with the last one a sidecar for this type of file.
@@ -1407,6 +1450,9 @@ fn an_empty_file_that_claims_a_name_is_not_the_photo() {
         repaired(&on_the_way(), Work::Move, &disk),
         Repair::Unclear(_)
     ));
+    for work in [Work::Copy, Work::CopyThenRemove] {
+        assert_eq!(repaired(&on_the_way(), work, &disk), Repair::Nothing);
+    }
 }
 
 #[test]
