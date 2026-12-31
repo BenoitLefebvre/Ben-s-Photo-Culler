@@ -381,13 +381,12 @@ fn header(ui: &Ui, rect: Rect, section: Section, list: &List, folded: Option<usi
         }
     }
     let tip = match (folded, list.is_waiting, list.options.unread) {
-        (Some(_), ..) if is_short => title.to_owned(),
-        (Some(0), ..) => "Show the options".to_owned(),
-        (Some(checks), ..) => format!("Show the options, {} checked", count(checks)),
         (None, true, _) => {
             "There are more options. They are listed once the pointer leaves the list.".to_owned()
         }
-        (None, false, 0) => "Hide the options. What is checked stays checked.".to_owned(),
+        // Another tip would only cover the options.
+        (Some(_), ..) | (None, false, 0) if !is_short => return response,
+        (Some(_), ..) | (None, false, 0) => title.to_owned(),
         (None, false, unread) => {
             let unread = plural(unread, "photo");
             let work = match section {
