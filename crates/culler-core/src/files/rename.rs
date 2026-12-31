@@ -284,7 +284,11 @@ fn check_targets(changes: &[Change], staying: &[&Entry], wrong: &mut Vec<Skipped
 pub(super) fn needs(changes: &[Change]) -> Vec<Vec<usize>> {
     let mut holders: HashMap<String, Vec<usize>> = HashMap::new();
     let mut sidecars: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut spelled: HashMap<String, Vec<usize>> = HashMap::new();
     for (index, change) in changes.iter().enumerate() {
+        let group = change.group;
+        let spelling = Spellings::key(&folder_key(group.primary()), group.base());
+        spelled.entry(spelling).or_default().push(index);
         for key in change.occupied() {
             holders.entry(key).or_default().push(index);
         }
@@ -301,6 +305,10 @@ pub(super) fn needs(changes: &[Change]) -> Vec<Vec<usize>> {
             // Spelled like the sidecar of a photo beside it, it would take that
             // over.
             found.extend(sidecars.get(&change.spelling()).into_iter().flatten());
+            // Nor may it bring a sidecar that a photo beside it would take over.
+            if change.group.members.iter().any(|m| m.role == Role::Sidecar) {
+                found.extend(spelled.get(&change.spelling()).into_iter().flatten());
+            }
         }
         found.retain(|&other| other != index);
         found.sort_unstable();

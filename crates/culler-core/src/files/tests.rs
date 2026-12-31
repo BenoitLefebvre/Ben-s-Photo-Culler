@@ -1093,6 +1093,19 @@ fn the_spelling_says_whose_a_sidecar_is_after_a_rating() {
 }
 
 #[test]
+fn photos_that_swap_their_spelling_go_together() {
+    // Between the two, A.xmp would be that of the HEIF.
+    let names = ["A.heic", "a.jpg", "a.psd", "a.xmp"];
+    let files = files_for(&names, "jpg");
+    let groups = groups(&scanned(&files), &entries(&files));
+    let groups: Vec<Group> = groups.into_iter().flatten().collect();
+    let new = |g: &Group| if g.base() == "A" { "a" } else { "A" };
+    let changes: Vec<_> = groups.iter().map(|g| (g.id, new(g).to_owned())).collect();
+    let plan = plan_rename(&groups, &changes, &entries(&files)).unwrap();
+    assert!(plan.units.iter().any(|u| u.photos.len() == 2), "{plan:?}");
+}
+
+#[test]
 fn two_sidecars_of_a_photo_keep_their_names_or_stay() {
     let names = ["A.jpg", "A.psd", "A.jpg.xmp", "A.xmp"];
     let files = files_for(&names, "jpg");
