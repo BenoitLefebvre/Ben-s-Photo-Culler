@@ -12,7 +12,6 @@ pub struct Folders {
 
 /// An app that opens photos.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code, reason = "for the menu of a photo, which is still to come")]
 pub struct App {
     pub path: PathBuf,
     pub name: String,
@@ -73,7 +72,13 @@ mod other {
 
     pub fn name_app(_: &str) {}
 
-    pub fn prepare_window(_: &eframe::CreationContext<'_>, _: Arc<AtomicBool>) {}
+    pub fn prepare_window(
+        _: &eframe::CreationContext<'_>,
+        _: Arc<AtomicBool>,
+        _: Arc<AtomicBool>,
+        _: Arc<AtomicBool>,
+    ) {
+    }
 
     pub fn tag_display_p3(_: &eframe::Frame) {}
 

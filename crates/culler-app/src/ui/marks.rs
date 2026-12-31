@@ -159,6 +159,21 @@ pub fn full_screen(painter: &Painter, center: Pos2, is_on: bool, stroke: Stroke)
     }
 }
 
+/// A box that something leaves.
+pub fn hand_over(painter: &Painter, center: Pos2, stroke: Stroke) {
+    let at = |x: f32, y: f32| center + vec2(x, y);
+    let side = [
+        (-0.5, -4.5),
+        (-5.5, -4.5),
+        (-5.5, 6.0),
+        (5.0, 6.0),
+        (5.0, 1.0),
+    ];
+    painter.line(side.map(|(x, y)| at(x, y)).to_vec(), stroke);
+    painter.line_segment([at(-1.0, 1.5), at(6.0, -5.5)], stroke);
+    painter.line(vec![at(2.0, -5.5), at(6.0, -5.5), at(6.0, -1.5)], stroke);
+}
+
 /// Points to the right, or down if open.
 pub fn chevron(painter: &Painter, center: Pos2, is_open: bool, color: Color32) {
     let (a, b, c) = if is_open {

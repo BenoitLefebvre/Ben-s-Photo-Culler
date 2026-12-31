@@ -8,8 +8,9 @@ use eframe::egui::{
 };
 
 use super::loupe::{self, Images};
-use super::{inspect, loupe_bar, marks, status};
+use super::{inspect, loupe_bar, marks, photo_menu, status};
 use crate::app::{Around, CullerApp, Pane};
+use crate::command::Command;
 use crate::compare::{COUNTS, FRAME, Widths, arrange, fit_line, image_area};
 use crate::library::Size;
 use crate::theme;
@@ -21,7 +22,18 @@ const STAR: f32 = 13.0;
 
 /// The entry in the menu of a photo.
 pub fn entry(ui: &mut Ui, app: &mut CullerApp, photos: &[PhotoId]) {
-    let button = Button::new("Compare").shortcut_text("C");
+    if app.is_comparing() {
+        let text = match app.is_full_screen() {
+            true => "Back to comparing",
+            false => "Stop comparing",
+        };
+        let button = photo_menu::with_keys(Button::new(text), &Command::ToggleCompare, app);
+        if ui.add(button).clicked() {
+            app.run(Command::ToggleCompare);
+        }
+        return;
+    }
+    let button = photo_menu::with_keys(Button::new("Compare"), &Command::ToggleCompare, app);
     let button = ui.add_enabled(COUNTS.contains(&photos.len()), button);
     let button = button.on_disabled_hover_text("Select 2 to 4 photos first.");
     if button.clicked() {
@@ -34,8 +46,12 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     loupe::bar(ui, app);
     let (area, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
     let mut panes = std::mem::take(&mut app.compare.panes);
-    show_panes(ui, app, area, &mut panes);
+    let shown = show_panes(ui, app, area, &mut panes);
     app.compare.panes = panes;
+    // The menu is about all of them, whichever was clicked.
+    for response in &shown {
+        photo_menu::on_right_click(response, app, CullerApp::photos_for_menu);
+    }
 }
 
 /// What is known of one photo in this frame.
@@ -47,7 +63,8 @@ struct Shown {
     response: Response,
 }
 
-fn show_panes(ui: &mut Ui, app: &mut CullerApp, area: Rect, panes: &mut [Pane]) {
+/// Returns the places where they are.
+fn show_panes(ui: &mut Ui, app: &mut CullerApp, area: Rect, panes: &mut [Pane]) -> Vec<Response> {
     // As the histogram knew it, which is drawn before this.
     let was_full = app.loupe.shows_full;
     let before = app.selection.focused();
@@ -129,6 +146,7 @@ fn show_panes(ui: &mut Ui, app: &mut CullerApp, area: Rect, panes: &mut [Pane]) 
     }
 
     limit_full_images(app, panes, focused, &shown);
+    let responses = shown.iter().map(|shown| shown.response.clone()).collect();
     let mut shows_full = false;
     for (pane, mut shown) in panes.iter_mut().zip(shown) {
         shown.images.has_room = pane.has_room;
@@ -141,6 +159,7 @@ fn show_panes(ui: &mut Ui, app: &mut CullerApp, area: Rect, panes: &mut [Pane]) 
     if shows_full != was_full {
         ui.ctx().request_repaint();
     }
+    responses
 }
 
 fn place_views(ui: &Ui, app: &CullerApp, panes: &mut [Pane], shown: &[Shown]) {

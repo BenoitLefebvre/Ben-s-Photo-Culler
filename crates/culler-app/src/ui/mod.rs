@@ -16,8 +16,10 @@ mod loupe_bar;
 mod marks;
 mod message;
 mod name_bar;
+mod open_in;
 mod part;
 mod path_bar;
+mod photo_menu;
 mod rating;
 mod rename;
 pub(crate) mod search;
@@ -42,9 +44,11 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     if app.is_full_screen() {
         let rect = ui.max_rect();
         loupe::show_full_screen(ui, app);
+        open_in::problems_over(ui, app, rect);
         message::show(ui, app, rect);
+        photo_menu::question(ui, app);
         shortcuts::show(ui, app);
-        status::quit_dialog(ui, app);
+        open_in::quit_dialog(ui, app);
         return;
     }
     name_bar::show(ui, app);
@@ -63,6 +67,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         .frame(bar)
         .show(ui, |ui| status::show(ui, app));
     status::problems(ui, app, bar);
+    open_in::problems(ui, app, bar);
 
     side_panels(ui, app);
 
@@ -74,8 +79,9 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     // Before the clocks, which can be opened from there: Escape is for them.
     rename::show(ui, app);
     clocks::show(ui, app);
+    photo_menu::question(ui, app);
     shortcuts::show(ui, app);
-    status::quit_dialog(ui, app);
+    open_in::quit_dialog(ui, app);
 }
 
 /// The folders and the details, no wider than leaves room for the photos. If

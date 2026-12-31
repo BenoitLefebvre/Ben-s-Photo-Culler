@@ -11,6 +11,7 @@ mod filter;
 mod folders;
 mod inspect;
 mod loupe;
+pub mod open_in;
 mod progress;
 mod rename;
 mod search;
@@ -50,6 +51,7 @@ use inspect::Inspection;
 pub(crate) use inspect::why_no_focus;
 use loupe::LoupeState;
 pub(crate) use loupe::{Around, Message, Said};
+use open_in::{OpenIn, OtherApps};
 pub(crate) use rename::{About, Names, Refusal, RenameWindow, Stage};
 pub(crate) use search::NameSearch;
 use shortcuts::Shortcuts;
@@ -72,6 +74,7 @@ pub struct Config {
     pub volumes: ListVolumes,
     pub icons: IconSource,
     pub choose_folder: ChooseFolder,
+    pub other_apps: OtherApps,
     /// What is wrong with the app as installed.
     pub problem: Option<String>,
     pub unsaved: Unsaved,
@@ -120,6 +123,7 @@ impl Config {
                 platform::choose_folder(&start, message, chosen);
             }),
             icons: system(),
+            other_apps: open_in::system(),
         }
     }
 }
@@ -183,6 +187,7 @@ pub struct CullerApp {
     pub(crate) stacks: StackState,
     pub(crate) clocks: ClockWindow,
     pub(crate) rename: Option<RenameWindow>,
+    pub(crate) open_in: OpenIn,
     pub(crate) file_work: FileWorkState,
     pub(crate) inspection: Inspection,
     pub(crate) message: Message,
@@ -204,6 +209,12 @@ pub struct CullerApp {
     /// Something is not saved yet, for those who may end the app.
     /// Also while files are being moved.
     pub(crate) is_unsaved: Arc<AtomicBool>,
+    /// The same for photos on their way to other apps, see `quit::calls_off`.
+    pub(crate) is_handing_over: Arc<AtomicBool>,
+    /// Set by the system before it asks the window to close for a logout, a restart
+    /// or a shutdown.
+    #[doc(hidden)]
+    pub is_logout: Arc<AtomicBool>,
     /// Photos that keep their place in the grid whatever changes about them, as
     /// they were when they got it: the focused and the selected ones, and until
     /// the focus moves, those that were before. So what was just rated stays
@@ -266,6 +277,7 @@ impl CullerApp {
         let waker = ctx.clone();
         let exposures = Exposures::new(move || waker.request_repaint());
         let icons = Icons::new(config.icons, wake.clone());
+        let open_in = OpenIn::new(config.other_apps, wake.clone());
         config.settings_file.when_it_fails(wake);
         let mut app = Self {
             library,
@@ -286,6 +298,7 @@ impl CullerApp {
             stacks: StackState::default(),
             clocks: ClockWindow::default(),
             rename: None,
+            open_in,
             file_work: FileWorkState::default(),
             inspection: Inspection::new(exposures),
             message: Message::default(),
@@ -301,6 +314,8 @@ impl CullerApp {
             settings_file: config.settings_file,
             unsaved: config.unsaved,
             is_unsaved: Arc::default(),
+            is_handing_over: Arc::default(),
+            is_logout: Arc::default(),
             held: HashMap::new(),
             passing: HashSet::new(),
             counted_for: Filter::default(),
@@ -349,6 +364,7 @@ impl CullerApp {
         self.stacks = StackState::default();
         self.clocks = ClockWindow::default();
         self.rename = None;
+        self.open_in.question = None;
         self.clicked = None;
         self.last_click = None;
         self.first_click = None;
@@ -862,7 +878,7 @@ impl CullerApp {
         let left = quit::Left {
             is_moving_files: files.is_some(),
             is_stopping: files.is_some_and(|files| files.is_stopping),
-            pending: self.library.pending_saves(),
+            pending: self.library.pending_saves() + self.open_in.on_their_way(),
             errors: self.library.errors().len(),
         };
         let now = Instant::now();
@@ -876,6 +892,9 @@ impl CullerApp {
             }
         } else if self.quit.is_open() {
             self.quit.update(left, now);
+            if self.quit == Quit::Now && self.open_in.has_unread() {
+                self.quit = Quit::No;
+            }
             if self.quit == Quit::Now {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
@@ -887,9 +906,15 @@ impl CullerApp {
 
     fn note_unsaved(&self) {
         let is_unsaved = self.library.pending_saves() > 0 || self.library.is_working_on_files();
+        let is_handing_over = self.open_in.on_their_way() > 0;
         // Else a drive that never answers would call off every logout.
-        let is_unsaved = is_unsaved && !self.quit.is_late(Instant::now());
-        self.is_unsaved.store(is_unsaved, Ordering::SeqCst);
+        let is_late = self.quit.is_late(Instant::now());
+        for (flag, is_so) in [
+            (&self.is_unsaved, is_unsaved),
+            (&self.is_handing_over, is_handing_over),
+        ] {
+            flag.store(is_so && !is_late, Ordering::SeqCst);
+        }
     }
 
     fn notice_focus(&mut self, ctx: &egui::Context) {
@@ -906,6 +931,7 @@ impl eframe::App for CullerApp {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.notice_focus(ctx);
         self.poll(ctx);
+        self.update_open_in(ctx);
         self.update_quit(ctx);
         self.note_unsaved();
         self.settings_file.save(&self.settings);
@@ -913,6 +939,7 @@ impl eframe::App for CullerApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         platform::tag_display_p3(frame);
+        self.drop_keys_before_question(ui.ctx());
         self.update_shortcuts(ui.ctx());
         self.notice_click(ui.ctx());
         self.settle(ui.ctx());
@@ -1026,7 +1053,12 @@ pub fn run(config: Config) -> eframe::Result {
         window_options(),
         Box::new(|cc| {
             let app = CullerApp::new(&cc.egui_ctx, config);
-            platform::prepare_window(cc, Arc::clone(&app.is_unsaved));
+            platform::prepare_window(
+                cc,
+                Arc::clone(&app.is_unsaved),
+                Arc::clone(&app.is_handing_over),
+                Arc::clone(&app.is_logout),
+            );
             Ok(Box::new(app))
         }),
     )
@@ -1070,6 +1102,7 @@ pub(crate) mod tests {
             volumes: Arc::new(Vec::new),
             icons: Arc::new(|_, _| None),
             choose_folder: Arc::new(|_, _| ()),
+            other_apps: open_in::system(),
             problem: None,
             unsaved: Unsaved::open(path("unsaved.txt")),
         }

@@ -885,7 +885,7 @@ fn the_menu_of_a_photo_renames_what_was_highlighted() {
     window.press(Key::Escape);
     // One that is not among them is meant alone.
     open_menu(&mut window, "d.jpg");
-    window.click("Rename… Shift+Cmd+R");
+    window.click("Rename…");
     until_named(&mut window);
     assert_eq!(names(&window), ["20240203_040003_d.jpg"]);
 }

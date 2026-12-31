@@ -12,7 +12,7 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
-use super::{inspect, marks, search, stacks, tile};
+use super::{inspect, marks, photo_menu, stacks, tile};
 use crate::app::{Cell, CullerApp};
 use crate::library::Size;
 use crate::settings::THUMBNAIL_SIZES;
@@ -431,7 +431,7 @@ fn show_cell(
     } else if response.clicked() {
         *action = Some(Action::Select(id, ui.input(|input| input.modifiers)));
     }
-    search::copy_menu(&response, app, id);
+    photo_menu::on_right_click(&response, app, |app| app.targets_of_click(id));
 }
 
 /// A selected cell is lighter and has a thin line around it. The focused one

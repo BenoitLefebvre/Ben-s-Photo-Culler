@@ -1,6 +1,7 @@
 //! Handing photos to other apps, and to the Finder.
 
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::thread;
 
@@ -16,7 +17,7 @@ use crate::platform::App;
 /// first of them when it is double-clicked in the Finder. None if a file is
 /// gone. Not for the window's thread, as this reads the disk.
 pub fn apps_for(files: &[PathBuf]) -> Vec<App> {
-    if missing(files).is_some() {
+    if files.iter().any(|file| is_gone(file)) {
         return Vec::new();
     }
     autoreleasepool(|_| {
@@ -61,32 +62,39 @@ fn apps_for_one(file: &Path) -> Vec<PathBuf> {
     apps
 }
 
-/// Opens all of `files` in `app`, as one request. Returns at once. `done` gets
-/// what went wrong, if anything did, on any thread.
+/// Opens all of `files` in `app`, as one request. Returns once macOS was asked.
+/// `done` gets what went wrong, if anything did, on any thread. Not for the
+/// window's thread, as this reads the disk.
 pub fn open_in(app: &Path, files: &[PathBuf], done: Box<dyn Fn(Option<String>) + Send>) {
-    let (app, files) = (app.to_owned(), files.to_vec());
-    thread::spawn(move || {
-        // Otherwise, macOS could open some of them, or show a message itself.
-        if let Some(gone) = missing(std::slice::from_ref(&app)).or_else(|| missing(&files)) {
-            return done(Some(format!("“{}” is no longer there.", file_name(gone))));
+    // Otherwise, macOS could open some of them, or show a message itself.
+    let mut all = std::iter::once(app).chain(files.iter().map(PathBuf::as_path));
+    if let Some(problem) = all.find_map(problem_of) {
+        return done(Some(problem));
+    }
+    if files.is_empty() {
+        return done(None);
+    }
+    let both = urls(&[app.to_owned()]).and_then(|app| Ok((app, urls(files)?)));
+    let (app, files) = match both {
+        Ok((app, files)) => (app.objectAtIndex(0), files),
+        Err(file) => {
+            let text = format!("macOS cannot open “{}”.", file_name(&file));
+            return done(Some(text));
         }
-        let Some((app, files)) = NSURL::from_file_path(&app).zip(urls(&files)) else {
-            return done(None);
-        };
-        let done = RcBlock::new(move |_: *mut NSRunningApplication, error: *mut NSError| {
-            // SAFETY: the error is none, or valid until this returns.
-            let error = unsafe { error.as_ref() };
-            done(error.map(|error| error.localizedDescription().to_string()));
-        });
-        autoreleasepool(|_| {
-            NSWorkspace::sharedWorkspace()
-                .openURLs_withApplicationAtURL_configuration_completionHandler(
-                    &files,
-                    &app,
-                    &NSWorkspaceOpenConfiguration::configuration(),
-                    Some(&done),
-                );
-        });
+    };
+    let done = RcBlock::new(move |_: *mut NSRunningApplication, error: *mut NSError| {
+        // SAFETY: the error is none, or valid until this returns.
+        let error = unsafe { error.as_ref() };
+        done(error.map(|error| error.localizedDescription().to_string()));
+    });
+    autoreleasepool(|_| {
+        NSWorkspace::sharedWorkspace()
+            .openURLs_withApplicationAtURL_configuration_completionHandler(
+                &files,
+                &app,
+                &NSWorkspaceOpenConfiguration::configuration(),
+                Some(&done),
+            );
     });
 }
 
@@ -95,8 +103,10 @@ pub fn open_in(app: &Path, files: &[PathBuf], done: Box<dyn Fn(Option<String>) +
 pub fn show_in_finder(files: &[PathBuf]) {
     let files = files.to_vec();
     thread::spawn(move || {
-        let files: Vec<_> = files.into_iter().filter(|file| is_there(file)).collect();
-        if let Some(files) = urls(&files) {
+        let files = files.iter().filter(|file| !is_gone(file));
+        let files: Vec<_> = files.filter_map(NSURL::from_file_path).collect();
+        if !files.is_empty() {
+            let files = NSArray::from_retained_slice(&files);
             autoreleasepool(|_| {
                 NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&files);
             });
@@ -104,18 +114,26 @@ pub fn show_in_finder(files: &[PathBuf]) {
     });
 }
 
-/// `None` if there are none.
-fn urls(files: &[PathBuf]) -> Option<Retained<NSArray<NSURL>>> {
-    let urls: Vec<_> = files.iter().filter_map(NSURL::from_file_path).collect();
-    (!urls.is_empty()).then(|| NSArray::from_retained_slice(&urls))
+/// Those of all of `files`, or else the first one that has none.
+fn urls(files: &[PathBuf]) -> Result<Retained<NSArray<NSURL>>, PathBuf> {
+    let url = |file: &PathBuf| NSURL::from_file_path(file).ok_or_else(|| file.clone());
+    let urls: Vec<_> = files.iter().map(url).collect::<Result<_, _>>()?;
+    Ok(NSArray::from_retained_slice(&urls))
 }
 
-fn missing(files: &[PathBuf]) -> Option<&PathBuf> {
-    files.iter().find(|file| !is_there(file))
+/// Why this file or app cannot be opened, as far as that is known beforehand.
+fn problem_of(file: &Path) -> Option<String> {
+    let (error, name) = (file.symlink_metadata().err()?, file_name(file));
+    Some(match error.kind() {
+        ErrorKind::NotFound => format!("“{name}” is no longer there."),
+        _ => format!("“{name}”: {error}."),
+    })
 }
 
-fn is_there(file: &Path) -> bool {
-    file.symlink_metadata().is_ok()
+/// Not if its drive does not answer, or if it is not allowed to look.
+fn is_gone(file: &Path) -> bool {
+    let answer = file.symlink_metadata();
+    answer.is_err_and(|error| error.kind() == ErrorKind::NotFound)
 }
 
 #[cfg(test)]
@@ -206,5 +224,33 @@ mod tests {
         let said = problem(&app, &[photo, folder.path().join("b.png")]);
         assert_eq!(said.unwrap(), "“b.png” is no longer there.");
         assert_eq!(problem(&app, &[]), None);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_reached_is_not_called_gone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (folder, [photo]) = files(["a.png"]);
+        let closed = folder.path().join("closed");
+        fs::create_dir(&closed).unwrap();
+        let app = folder.path().join("There.app");
+        fs::create_dir(&app).unwrap();
+        fs::write(closed.join("b.png"), "").unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        let said = problem(&app, &[photo, closed.join("b.png")]).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            said.contains("b.png") && said.contains("ermission"),
+            "{said}"
+        );
+        assert!(!said.contains("no longer there"), "{said}");
+    }
+
+    #[test]
+    fn a_file_without_a_url_stops_all_of_them() {
+        let good = PathBuf::from("/a.png");
+        assert_eq!(urls(std::slice::from_ref(&good)).unwrap().len(), 1);
+        let bad = PathBuf::from("/b\0.png");
+        assert_eq!(urls(&[good, bad.clone()]).unwrap_err(), bad);
     }
 }

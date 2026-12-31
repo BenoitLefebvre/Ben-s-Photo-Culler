@@ -112,6 +112,15 @@ impl Quit {
         }
     }
 
+    /// To be called when something else has gone wrong that the user is to read.
+    /// `errors` is as in `Left`. Ends the plain wait, but no question. And if saves
+    /// have failed since, that will be asked, so it goes on.
+    pub fn interrupt(&mut self, errors: usize) {
+        if matches!(*self, Self::Saving { errors: before, .. } if errors <= before) {
+            *self = Self::No;
+        }
+    }
+
     /// Whether stopping takes so long that the user can quit all the same. To be
     /// asked to quit again, as by a logout, is then enough.
     pub fn is_late(self, now: Instant) -> bool {
@@ -126,6 +135,13 @@ impl Quit {
     pub fn is_open(self) -> bool {
         !matches!(self, Self::No | Self::Now)
     }
+}
+
+/// Whether macOS is told that the app does not quit yet, which calls off a logout.
+/// One goes on if there are only photos on their way to other apps, as these are
+/// about to be ended too.
+pub fn calls_off(is_unsaved: bool, is_handing_over: bool, is_logout: bool) -> bool {
+    is_unsaved || is_handing_over && !is_logout
 }
 
 #[cfg(test)]
@@ -286,5 +302,42 @@ mod tests {
         quit.request(moving(0, 1), now);
         quit.update(left(0, 2), now);
         assert_eq!(quit, Quit::AskFailed);
+    }
+
+    #[test]
+    fn something_else_to_read_ends_only_the_plain_wait() {
+        let now = Instant::now();
+        let mut quit = Quit::No;
+        quit.request(left(2, 1), now);
+        quit.interrupt(1);
+        assert_eq!(quit, Quit::No);
+        // Asked again later, those that failed would not count.
+        quit.request(left(2, 1), now);
+        quit.interrupt(2);
+        assert!(matches!(quit, Quit::Saving { .. }));
+        quit.update(left(0, 2), now);
+        assert_eq!(quit, Quit::AskFailed);
+        let (errors, until) = (0, None);
+        for question in [
+            Quit::AskFailed,
+            Quit::AskUnsaved { errors },
+            Quit::AskFiles { errors, until },
+            Quit::Files { errors, until },
+        ] {
+            let mut quit = question;
+            quit.interrupt(0);
+            assert_eq!(quit, question);
+        }
+    }
+
+    #[test]
+    fn a_logout_does_not_wait_for_other_apps() {
+        for is_logout in [false, true] {
+            assert!(!calls_off(false, false, is_logout));
+            assert!(calls_off(true, false, is_logout));
+            assert!(calls_off(true, true, is_logout));
+        }
+        assert!(calls_off(false, true, false));
+        assert!(!calls_off(false, true, true));
     }
 }

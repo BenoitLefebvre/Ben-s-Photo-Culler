@@ -7,7 +7,7 @@ use eframe::egui::{
     Role, Sense, Ui, WidgetInfo, pos2, vec2,
 };
 
-use super::{inspect, loupe_bar, message};
+use super::{inspect, loupe_bar, message, photo_menu};
 use crate::app::{Around, CullerApp, Said, why_no_focus};
 use crate::library::{Focus, ImageState, Size};
 use crate::theme;
@@ -93,6 +93,7 @@ fn photo(ui: &mut Ui, app: &mut CullerApp) {
         let name = format!("Photo {name}{}", inspect::suffix(app, id));
         response.widget_info(|| WidgetInfo::labeled(Role::Image, true, &name));
     }
+    photo_menu::on_right_click(&response, app, |_| vec![id]);
     let near = neighbours(app, id);
     app.library.set_priority(Some(id), &[], &near);
     for &neighbour in &near {

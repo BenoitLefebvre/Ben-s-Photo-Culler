@@ -76,6 +76,8 @@ pub struct Settings {
     pub rename_patterns: Vec<String>,
     /// The one that was used last.
     pub last_pattern: String,
+    /// The apps that photos were opened in last, the newest first.
+    pub recent_apps: Vec<PathBuf>,
 }
 
 impl Default for Settings {
@@ -114,6 +116,7 @@ impl Default for Settings {
             copies_extensions: true,
             rename_patterns: vec![PATTERN.to_owned()],
             last_pattern: PATTERN.to_owned(),
+            recent_apps: Vec::new(),
         }
     }
 }
@@ -338,6 +341,7 @@ mod tests {
             copies_extensions: false,
             rename_patterns: vec!["{name}".into(), "{counter:01}".into()],
             last_pattern: "{counter:01}".into(),
+            recent_apps: vec!["/Applications/B.app".into(), "/Applications/A.app".into()],
         };
         file.save(&Settings::default());
         file.save(&changed);
