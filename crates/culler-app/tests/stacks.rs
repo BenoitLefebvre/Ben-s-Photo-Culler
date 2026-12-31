@@ -659,6 +659,134 @@ fn times_that_are_read_later_make_stacks_around_the_focus() {
     assert_eq!(window.selected(), ["c"]);
 }
 
+/// All of b, c and d are still selected and in sight, and a key changes them.
+#[track_caller]
+fn assert_still_selected(window: &mut Window) {
+    until_sorted(window);
+    assert_eq!(window.shown(), ["a", "b", "c", "d", "e", "f"]);
+    assert_eq!(window.selected(), ["b", "c", "d"]);
+    window.press(Key::Num1);
+    let all = ["a", "b", "c", "d", "e", "f", "g"];
+    let one = STARS(1);
+    let after = [None, one, one, one, None, None, None];
+    assert_eq!(ratings(window, all), after);
+}
+
+/// Selects b, c and d, which are cells of their own.
+#[track_caller]
+fn select_three(window: &mut Window) {
+    click(window, "b", Modifiers::NONE);
+    click(window, "c", CMD);
+    click(window, "d", CMD);
+    assert_eq!(window.selected(), ["b", "c", "d"]);
+}
+
+#[test]
+fn times_that_are_read_later_leave_the_selected_photos_selected() {
+    let fixture = two_bursts();
+    let gate = Gate::new();
+    let mut config = fixture.window_config();
+    config.library.decoder = gate.decoder();
+    let mut window = fixture.window_with(config);
+    window.until("the list", |app| app.selection.visible().len() == 7);
+    select_three(&mut window);
+    gate.open();
+    window.until("the stacks", |app| app.selection.visible().len() == 6);
+    assert_still_selected(&mut window);
+}
+
+#[test]
+fn turning_stacks_on_leaves_the_selected_photos_selected() {
+    let fixture = two_bursts();
+    let mut window = loaded(&fixture, 7);
+    window.app().settings.stacks = false;
+    window.harness.run_steps(3);
+    select_three(&mut window);
+    window.app().settings.stacks = true;
+    window.harness.run_steps(3);
+    assert_still_selected(&mut window);
+}
+
+#[test]
+fn a_larger_gap_joins_selected_photos_without_hiding_any() {
+    let fixture = taken(&[("a", 0), ("b", 300), ("c", 1_300), ("d", 2_300)]);
+    let mut window = loaded(&fixture, 4);
+    assert_eq!(window.shown(), ["a", "c", "d"]);
+    click(&mut window, "a", Modifiers::NONE);
+    click(&mut window, "c", CMD);
+    window.app().settings.stack_gap = 1.0;
+    window.harness.run_steps(3);
+    assert_eq!(window.shown(), ["a", "b", "c", "d"]);
+    assert_eq!(window.selected(), ["a", "c"]);
+}
+
+#[test]
+fn going_back_to_the_capture_time_leaves_the_selected_photos_selected() {
+    let fixture = two_bursts();
+    let mut window = loaded(&fixture, 7);
+    let sort_by = |window: &mut Window, key| {
+        window.app().sort.key = key;
+        window.app().set_filter(culler_core::Filter::default());
+        window.harness.run();
+    };
+    sort_by(&mut window, SortKey::Name);
+    select_three(&mut window);
+    sort_by(&mut window, SortKey::Captured);
+    assert_still_selected(&mut window);
+}
+
+#[test]
+fn a_photo_that_comes_later_joins_two_selected_ones_without_hiding_any() {
+    let fixture = taken(&[("b", 5_000), ("d", 5_800), ("e", 9_000)]);
+    let mut window = loaded(&fixture, 3);
+    click(&mut window, "b", Modifiers::NONE);
+    click(&mut window, "d", CMD);
+    photo_at(&fixture, "c", &Exif::at(5_400));
+    window.app().library.refocused();
+    window.until("the new photo", |app| app.library.progress() == (4, 4));
+    until_sorted(&mut window);
+    assert_eq!(window.shown(), ["b", "c", "d", "e"]);
+    assert_eq!(
+        cell_label(&window, "c"),
+        "c.jpg, photo 2 of 3 in an open stack"
+    );
+    assert_eq!(window.selected(), ["b", "d"], "the new one is not selected");
+}
+
+#[test]
+fn a_selected_photo_that_joins_a_closed_stack_is_the_one_shown() {
+    let fixture = taken(&[("a", 0), ("b", 300), ("c", 1_300), ("e", 9_000)]);
+    rated(&fixture, "a", 5);
+    let mut window = loaded(&fixture, 4);
+    click(&mut window, "c", Modifiers::NONE);
+    click(&mut window, "e", CMD);
+    window.app().settings.stack_gap = 1.0;
+    window.harness.run_steps(3);
+    assert_eq!(window.shown(), ["c", "e"]);
+    assert_eq!(window.selected(), ["c", "e"]);
+}
+
+#[test]
+fn the_focus_stays_in_a_stack_when_its_photo_goes() {
+    let fixture = two_bursts();
+    rated(&fixture, "c", 5);
+    rated(&fixture, "d", 3);
+    let mut window = loaded(&fixture, 7);
+    click(&mut window, "c", Modifiers::NONE);
+    fs::remove_file(fixture.path("c.jpg")).unwrap();
+    window.app().library.refocused();
+    window.until("the photo to go", |app| app.library.photos().len() == 6);
+    until_sorted(&mut window);
+    assert_eq!(window.shown(), ["a", "d", "e", "f"]);
+    assert_eq!(window.selected(), ["d"]);
+    assert_eq!(focused(&mut window).as_deref(), Some("d"));
+    // The same if a filter drops it, here even with only one photo left.
+    window.filter_by(&[(Section::Ratings, Value::Missing)]);
+    window.harness.run();
+    assert_eq!(window.shown(), ["a", "b", "e", "f"]);
+    assert_eq!(window.selected(), ["b"]);
+}
+
 #[test]
 fn arrows_go_from_cell_to_cell() {
     let fixture = two_bursts();
@@ -837,4 +965,55 @@ fn in_the_loupe_an_open_stack_is_gone_through() {
     window.until_text("Stack closed: only this one of its 3 photos is shown");
     assert_eq!(window.app().mode, Mode::Loupe);
     assert_eq!(focused(&mut window).as_deref(), Some("c"));
+}
+
+/// The best time of `count` frames, each after `change`, in milliseconds.
+fn best(window: &mut Window, count: usize, change: impl Fn(&mut Window, usize)) -> f64 {
+    let times = (0..count).map(|turn| {
+        change(window, turn);
+        let start = Instant::now();
+        window.harness.step();
+        start.elapsed().as_secs_f64() * 1000.0
+    });
+    times.fold(f64::INFINITY, f64::min)
+}
+
+fn report(window: &mut Window, what: &str) {
+    let still = best(window, 60, |_, _| {});
+    let made = window.app().restacks();
+    // Either gap makes the same stacks.
+    let making = best(window, 20, |window, turn| {
+        window.app().settings.stack_gap = [0.6, 0.5][turn % 2];
+    });
+    assert_eq!(window.app().restacks(), made + 20);
+    println!("{what}: {still:.1} ms a frame, {making:.1} ms one that makes the stacks");
+}
+
+#[test]
+#[ignore = "measures, and proves nothing on a busy machine"]
+fn timings() {
+    let fixture = Fixture::new();
+    for number in 0..5_000 {
+        // 1,000 bursts of five.
+        let at = number / 5 * 3_000 + number % 5 * 100;
+        photo_at(&fixture, &format!("p{number:04}"), &Exif::at(at));
+    }
+    let mut window = loaded(&fixture, 5_000);
+    assert_eq!(window.shown().len(), 1_000);
+    report(&mut window, "5,000 photos, 1,000 closed stacks");
+    window.click(OPEN_ALL);
+    window.press_with(CMD, Key::A);
+    assert_eq!(window.selected().len(), 5_000);
+    report(&mut window, "5,000 photos, 1,000 open stacks, all selected");
+    drop(window);
+
+    let fixture = Fixture::new();
+    for number in 0..2_000 {
+        photo_at(&fixture, &format!("p{number:04}"), &Exif::at(number * 100));
+    }
+    let mut window = loaded(&fixture, 2_000);
+    window.click(OPEN_ALL);
+    window.press_with(CMD, Key::A);
+    assert_eq!(window.selected().len(), 2_000);
+    report(&mut window, "one open stack of 2,000, all selected");
 }

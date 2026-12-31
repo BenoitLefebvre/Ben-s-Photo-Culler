@@ -685,6 +685,7 @@ impl CullerApp {
         let shown = self.cells_of(shown);
         if shown != self.selection.visible() {
             self.selection.set_visible(shown);
+            self.focus_heir();
             self.grid.list_changed();
         }
         self.hold(&self.selection.ids());

@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use culler_core::{CameraKey, PhotoId, Shot, SortKey, Stack, StackId, Stacks};
+use culler_core::{CameraKey, PhotoId, Selection, Shot, SortKey, Stack, StackId, Stacks};
 use culler_xmp::{Change, Rating};
 
 use super::{CullerApp, Mode, Said};
@@ -21,8 +21,11 @@ pub(crate) struct StackState {
     photos: Vec<(PhotoId, Time)>,
     gap: Option<Duration>,
     piles: Vec<Pile>,
-    /// The pile of each photo that is in a stack.
-    of: HashMap<PhotoId, usize>,
+    /// For each photo that is in a stack: its pile, and which one of it it is.
+    of: HashMap<PhotoId, (usize, usize)>,
+    /// The photo to focus instead of the one that a closed stack showed, which
+    /// is gone.
+    heir: Option<PhotoId>,
     /// Whether stacks are open, except for those in `others`.
     are_open: bool,
     others: HashSet<StackId>,
@@ -58,17 +61,17 @@ pub(crate) struct InStack {
 
 impl StackState {
     fn pile(&self, id: PhotoId) -> Option<&Pile> {
-        self.of.get(&id).map(|&at| &self.piles[at])
+        self.of.get(&id).map(|&(at, _)| &self.piles[at])
     }
 
     pub fn about(&self, id: PhotoId) -> Option<InStack> {
-        let pile = self.pile(id)?;
-        let photos = &pile.stack.photos;
+        let &(at, place) = self.of.get(&id)?;
+        let pile = &self.piles[at];
         Some(InStack {
             id: pile.stack.id?,
             is_open: pile.is_open,
-            count: photos.len(),
-            number: photos.iter().position(|&other| other == id)? + 1,
+            count: pile.stack.photos.len(),
+            number: place + 1,
         })
     }
 
@@ -97,11 +100,13 @@ impl StackState {
     }
 
     /// Takes in new stacks. One stays open if any photo of it was seen in an
-    /// open one, so that nothing the user has laid open goes out of sight.
-    fn replace(&mut self, stacks: Vec<Stack>) {
+    /// open one, so that nothing the user has laid open goes out of sight. And
+    /// one opens if several photos of it are selected: closed, it would show only
+    /// one of them, and the others would be deselected.
+    fn replace(&mut self, stacks: Vec<Stack>, selection: &Selection) {
         let before = std::mem::take(&mut self.piles);
         let of = std::mem::take(&mut self.of);
-        let pile = |id: &PhotoId| of.get(id).map(|&at| &before[at]);
+        let pile = |id: &PhotoId| of.get(id).map(|&(at, _)| &before[at]);
         for stack in stacks {
             let Some(id) = stack.id else {
                 self.piles.push(Pile {
@@ -111,14 +116,16 @@ impl StackState {
                 });
                 continue;
             };
-            let mut photos = stack.photos.iter();
+            let photos = || stack.photos.iter();
             let is_open = self.are_open != self.others.contains(&id)
-                || photos.any(|id| pile(id).is_some_and(|pile| pile.is_open));
+                || photos().any(|id| pile(id).is_some_and(|pile| pile.is_open))
+                || photos().filter(|id| selection.contains(**id)).count() > 1;
             self.set_open(id, is_open);
             let is_front = |id: &&PhotoId| pile(id).is_some_and(|pile| pile.front == Some(**id));
-            let front = stack.photos.iter().find(is_front).copied();
+            let front = photos().find(is_front).copied();
             let at = self.piles.len();
-            self.of.extend(stack.photos.iter().map(|&id| (id, at)));
+            let places = photos().zip(0..).map(|(&id, place)| (id, (at, place)));
+            self.of.extend(places);
             self.piles.push(Pile {
                 front: front.filter(|_| !is_open),
                 stack,
@@ -156,12 +163,15 @@ impl CullerApp {
     /// What the grid shows of `photos`, which pass the filter and are in order:
     /// all but those that a closed stack hides.
     pub(super) fn cells_of(&mut self, photos: Vec<PhotoId>) -> Vec<PhotoId> {
+        let survivor = self.survivor(&photos);
         self.make_stacks(&photos);
         let renews = std::mem::take(&mut self.stacks.is_renewal_due);
         let fronts = self.fronts(renews);
         for (pile, front) in self.stacks.piles.iter_mut().zip(fronts) {
             pile.front = front;
         }
+        let shown_for = |id| self.stacks.pile(id).and_then(|pile| pile.front);
+        self.stacks.heir = survivor.map(|id| shown_for(id).unwrap_or(id));
         if self.stacks.of.is_empty() {
             return photos;
         }
@@ -180,6 +190,28 @@ impl CullerApp {
         let stacks = &self.stacks;
         self.grid.stand_in(|id| stacks.pile(id)?.front);
         cells
+    }
+
+    /// If the only selected photo is on show for a closed stack and is not among
+    /// `photos`, the next one of that stack that is.
+    fn survivor(&self, photos: &[PhotoId]) -> Option<PhotoId> {
+        let id = self.selection.focused()?;
+        let pile = self.stacks.pile(id).filter(|pile| !pile.is_open)?;
+        if photos.contains(&id) || self.selection.ids() != [id] {
+            return None;
+        }
+        let (before, after) = pile.stack.photos.split_at(self.stacks.of[&id].1);
+        let is_left = |id: &&PhotoId| photos.contains(id);
+        let mut others = after.iter().chain(before.iter().rev());
+        others.find(is_left).copied()
+    }
+
+    /// Keeps the focus in a stack whose photo is gone. To be called once the grid
+    /// has its new list.
+    pub(super) fn focus_heir(&mut self) {
+        if let Some(id) = self.stacks.heir.take() {
+            self.selection.click(id);
+        }
     }
 
     fn make_stacks(&mut self, photos: &[PhotoId]) {
@@ -211,7 +243,7 @@ impl CullerApp {
             let shots: Vec<_> = shots.collect();
             self.stacks.maker.group(&shots, gap)
         });
-        self.stacks.replace(stacks);
+        self.stacks.replace(stacks, &self.selection);
         self.stacks.gap = gap;
         self.stacks.photos = photos;
         self.stacks.count += 1;
@@ -236,21 +268,19 @@ impl CullerApp {
             if let Some(id) = focused.filter(|id| photos.contains(id)) {
                 return Some(id);
             }
-            let is_kept = |id: &PhotoId| keeps_all || self.held.contains_key(id);
-            if let Some(id) = pile.front.filter(is_kept) {
-                return Some(id);
-            }
             // What is selected stays so.
-            let mut selected = photos.clone();
-            selected.retain(|&id| self.selection.contains(id));
-            if selected.is_empty() {
-                return Some(pile.stack.front(rating));
+            let selected = photos.iter().copied();
+            let selected: Vec<_> = selected.filter(|&id| self.selection.contains(id)).collect();
+            if !selected.is_empty() {
+                let selected = Stack {
+                    id: None,
+                    photos: selected,
+                };
+                return Some(selected.front(rating));
             }
-            let selected = Stack {
-                id: None,
-                photos: selected,
-            };
-            Some(selected.front(rating))
+            let is_kept = |id: &PhotoId| keeps_all || self.held.contains_key(id);
+            let kept = pile.front.filter(is_kept);
+            Some(kept.unwrap_or_else(|| pile.stack.front(rating)))
         };
         self.stacks.piles.iter().map(front).collect()
     }
