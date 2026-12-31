@@ -537,13 +537,20 @@ impl<'a> Fields<'a> {
             return Err(malformed("reply"));
         }
         let mut three = || Ok::<_, io::Error>([self.f32()?, self.f32()?, self.f32()?]);
+        let multipliers = three()?;
+        let cam_xyz = [three()?, three()?, three()?];
+        if !multipliers.iter().all(|m| m.is_finite() && *m > 0.0)
+            || !cam_xyz.as_flattened().iter().all(|v| v.is_finite())
+        {
+            return Err(malformed("colors"));
+        }
         Ok(Sensor {
             pixels,
             reduced,
             full_size,
             orientation,
-            multipliers: three()?,
-            cam_xyz: [three()?, three()?, three()?],
+            multipliers,
+            cam_xyz,
             as_shot: self.option(|f| Ok((f.f32()?, f.f32()?)))?,
             model: self.text()?,
             lens: self.text()?,
@@ -817,6 +824,28 @@ mod tests {
         refused(&[(0, 0), (3, 0)]);
         refused(&[(0, 20_000), (3, 20_000), (1, 20_000), (4, 20_000)]);
         refused(&[(0, u32::MAX), (3, u32::MAX), (1, u32::MAX), (4, u32::MAX)]);
+    }
+
+    #[test]
+    fn sensor_data_without_usable_colors_is_refused() {
+        let mut colors = Vec::new();
+        for wrong in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            for channel in 0..3 {
+                let mut sensor = sensor(2, 2);
+                sensor.multipliers[channel] = wrong;
+                colors.push(sensor);
+            }
+        }
+        for wrong in [f32::NAN, f32::NEG_INFINITY] {
+            let mut sensor = sensor(2, 2);
+            sensor.cam_xyz[2][1] = wrong;
+            colors.push(sensor);
+        }
+        for sensor in colors {
+            let bytes = sent(&Reply::Sensor(Box::new(sensor)));
+            let err = read_reply(&mut &bytes[..]).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     /// Only sensor data and images have pixels beyond the counted part.

@@ -3,6 +3,7 @@ use image::{ExtendedColorType, ImageEncoder, ImageFormat, Rgb, RgbImage, Rgba, R
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -1932,7 +1933,7 @@ fn a_cut_short_raw_has_no_sensor_data_and_harms_nothing() {
 fn sensor_data_of_large_photos_takes_a_permit() {
     let f = Fixture::new();
     let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 4)
-        .with_time_limit(Duration::from_secs(2));
+        .with_time_limit(Duration::from_secs(4));
     let hang = f.write("hang.test-command", "");
     let bytes = Mosaic::new(200, 120).dng(|c, _, _| TENTHS[usize::from(c)]);
     let small = f.write("small.dng", bytes);
@@ -1945,17 +1946,27 @@ fn sensor_data_of_large_photos_takes_a_permit() {
         ..Mosaic::new(0, 0)
     };
     let large = f.write("large.dng", large.start());
+    // Both permits are taken until the time limit.
+    let finished = Mutex::new(Vec::new());
+    let note = |what| finished.lock().unwrap().push(what);
     std::thread::scope(|scope| {
         for _ in 0..2 {
-            scope.spawn(|| pool.image(&hang, FULL));
+            scope.spawn(|| {
+                pool.image(&hang, FULL).unwrap_err();
+                note("permit");
+            });
         }
         std::thread::sleep(Duration::from_secs(1));
-        let started = Instant::now();
+        scope.spawn(|| {
+            pool.sensor(&large, 500).unwrap_err();
+            note("large");
+        });
         assert_tenths(&pool.sensor(&small, 50).unwrap());
-        assert!(started.elapsed() < Duration::from_millis(500));
-        pool.sensor(&large, 500).unwrap_err();
-        assert!(started.elapsed() > Duration::from_millis(500));
+        note("small");
     });
+    let finished = finished.into_inner().unwrap();
+    assert_eq!(finished[0], "small", "{finished:?}");
+    assert_eq!(finished[1], "permit", "{finished:?}");
 }
 
 /// Every CR3 and RAF sample.

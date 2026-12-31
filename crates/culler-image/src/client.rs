@@ -111,6 +111,10 @@ impl DecoderPool {
     ///
     /// `Unsupported` for everything that is not a RAW photo with the usual
     /// mosaic of 2 x 2 colors, or whose colors are not known.
+    ///
+    /// Only the largest photos wait for one of the permits for large images.
+    /// Most RAW files take none, so the caller must see to it that no more
+    /// than two are read at once.
     pub fn sensor(&self, path: &Path, min_edge: u32) -> Result<Sensor, ImageError> {
         if let Some(sensor) = self.try_sensor(path, min_edge, false)? {
             return Ok(sensor);
