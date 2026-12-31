@@ -92,11 +92,14 @@ int shim_sensor_part(shim_raw *raw, const float *multipliers, uint32_t left, uin
                      uint32_t width, uint32_t height, uint16_t *dst);
 
 // Develops every pixel of the photo's frame in the sensor's own colors, with
-// LibRaw's `quality`: 0 is quick, 3 its usual one. Only for measuring.
+// LibRaw's `quality`: 0 is quick, 3 its usual one. Colors are balanced with
+// `multipliers`, for red, green and blue, only while they are filled in. Only for
+// measuring.
 // shim_every_pixel_copy then writes width * height * 3 samples to `dst` as
 // shim_sensor_copy does, but nothing is below black, and frees the image.
-int shim_every_pixel(shim_raw *raw, int quality, uint32_t *width, uint32_t *height);
-int shim_every_pixel_copy(shim_raw *raw, uint16_t *dst);
+int shim_every_pixel(shim_raw *raw, int quality, const float *multipliers, uint32_t *width,
+                     uint32_t *height);
+int shim_every_pixel_copy(shim_raw *raw, const float *multipliers, uint16_t *dst);
 
 // Writes the sizes and field offsets of the structs above, in the order that the
 // test in src/raw.rs lists them, and returns how many there are.

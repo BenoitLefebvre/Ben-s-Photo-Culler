@@ -105,10 +105,15 @@ mod ffi {
         pub fn shim_every_pixel(
             raw: *mut Raw,
             quality: c_int,
+            multipliers: *const f32,
             width: *mut u32,
             height: *mut u32,
         ) -> c_int;
-        pub fn shim_every_pixel_copy(raw: *mut Raw, dst: *mut u16) -> c_int;
+        pub fn shim_every_pixel_copy(
+            raw: *mut Raw,
+            multipliers: *const f32,
+            dst: *mut u16,
+        ) -> c_int;
         #[cfg(test)]
         pub fn shim_layout(out: *mut usize) -> usize;
         pub fn shim_error_text(code: c_int) -> *const c_char;
@@ -270,25 +275,33 @@ impl RawFile {
 
     /// Every pixel of [`RawInfo::frame`] on the levels of [`Self::sensor`], with
     /// the missing colors filled in by LibRaw: `quality` 0 is quick, 3 its usual
-    /// one. An edge can lose a few pixels. `is_developed` is called before the
+    /// one. Colors are balanced with `multipliers` only for that. An edge can lose
+    /// a few pixels. `is_developed` is called before the
     /// result is copied. Only for measuring.
     #[doc(hidden)]
     pub fn every_pixel(
         &mut self,
         quality: i32,
+        multipliers: [f32; 3],
         is_developed: impl FnOnce(),
     ) -> Result<SensorBuf, ImageError> {
+        check_multipliers(multipliers)?;
         self.attempt(|raw| {
             let (mut width, mut height) = (0, 0);
-            // SAFETY: the handle is open and both outputs are writable.
+            let balance = multipliers.as_ptr();
+            // SAFETY: the handle is open, both outputs are writable, and `balance`
+            // are three numbers.
             check(unsafe {
-                ffi::shim_every_pixel(raw.handle.as_ptr(), quality, &mut width, &mut height)
+                let raw = raw.handle.as_ptr();
+                ffi::shim_every_pixel(raw, quality, balance, &mut width, &mut height)
             })?;
             is_developed();
             let mut rgb = vec![0u16; width as usize * height as usize * 3];
             // SAFETY: `rgb` holds three samples for each pixel of the size that
             // shim_every_pixel just gave.
-            check(unsafe { ffi::shim_every_pixel_copy(raw.handle.as_ptr(), rgb.as_mut_ptr()) })?;
+            check(unsafe {
+                ffi::shim_every_pixel_copy(raw.handle.as_ptr(), balance, rgb.as_mut_ptr())
+            })?;
             Ok(SensorBuf { width, height, rgb })
         })
     }

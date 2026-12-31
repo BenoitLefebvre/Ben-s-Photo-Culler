@@ -235,7 +235,9 @@ fn measure(extension: &str) {
         for quality in [0, 3] {
             let mut raw = unpacked(&photo, &mut steps);
             let developed = format!("read: LibRaw, user_qual {quality}");
-            let pixels = raw.every_pixel(quality, || steps.end(&developed)).unwrap();
+            let developed_all = || steps.end(&developed);
+            let pixels = raw.every_pixel(quality, [1.0; 3], developed_all);
+            let pixels = pixels.unwrap();
             steps.end("read: copy LibRaw's result");
             drop(raw);
             means.push((developed, mean(&pixels)));

@@ -563,7 +563,8 @@ int shim_sensor_part(shim_raw *raw, const float *multipliers, uint32_t left, uin
   });
 }
 
-int shim_every_pixel(shim_raw *raw, int quality, uint32_t *width, uint32_t *height) {
+int shim_every_pixel(shim_raw *raw, int quality, const float *multipliers, uint32_t *width,
+                     uint32_t *height) {
   return guarded([&]() -> int {
     if (int err = open_mosaic(raw))
       return err;
@@ -572,9 +573,9 @@ int shim_every_pixel(shim_raw *raw, int quality, uint32_t *width, uint32_t *heig
     params.output_color = 0;
     params.output_bps = 16;
     params.use_camera_wb = params.use_auto_wb = 0;
-    for (float &multiplier : params.user_mul)
-      multiplier = 1;
-    params.no_auto_scale = params.no_auto_bright = 1;
+    for (int c = 0; c < 4; c++)
+      params.user_mul[c] = multipliers[c == 3 ? 1 : c];
+    params.no_auto_bright = 1;
     // Else the level at which the sensor is full would follow the photo.
     params.adjust_maximum_thr = 0;
     params.highlight = 1;
@@ -595,18 +596,21 @@ int shim_every_pixel(shim_raw *raw, int quality, uint32_t *width, uint32_t *heig
   });
 }
 
-int shim_every_pixel_copy(shim_raw *raw, uint16_t *dst) {
+int shim_every_pixel_copy(shim_raw *raw, const float *multipliers, uint16_t *dst) {
   return guarded([&]() -> int {
     const auto &data = raw->lib.imgdata;
-    // Black is gone from the pixels, and from this.
-    const float white = data.color.maximum;
-    if (!data.image || !(white > 0))
+    if (!data.image)
       return LIBRAW_OUT_OF_ORDER_CALL;
+    // The color with the largest multiplier fills all 16 bits.
+    const float most = std::max({multipliers[0], multipliers[1], multipliers[2]});
+    float scale[3];
+    for (int c = 0; c < 3; c++)
+      scale[c] = most / multipliers[c] / 65535 * 60000;
     const ushort(*from)[4] = data.image;
     for (size_t left = size_t(data.sizes.width) * data.sizes.height; left; left--, from++, dst += 3)
       for (int c = 0; c < 3; c++)
         dst[c] = static_cast<uint16_t>(
-            std::min((*from)[c] / white * 60000 + 2000.5f, 65535.0f));
+            std::min((*from)[c] * scale[c] + 2000.5f, 65535.0f));
     raw->lib.free_image();
     return 0;
   });
