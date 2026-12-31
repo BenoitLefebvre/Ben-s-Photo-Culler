@@ -502,7 +502,8 @@ fn known_to_lightroom() -> Mac {
 #[track_caller]
 fn to_full_screen(window: &mut Window, mac: &Mac, is_renaming: bool) {
     let mover = is_renaming.then(|| {
-        let at = middle_of(window, "menu-1");
+        // Its middle is below the messages.
+        let at = middle_of(window, "menu-1") - vec2(0.0, 60.0);
         click_at(window, at, PointerButton::Primary);
         let path = mac.fixture.path("menu-1.jpg");
         let mover = window.app().library.freeze(&[path]);

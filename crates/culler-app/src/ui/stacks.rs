@@ -128,7 +128,7 @@ pub fn number(ui: &Ui, id: PhotoId, name: &str, area: Rect, stack: Option<InStac
 /// A narrower window than this has room for one button only, beside the filters.
 const ROOM_FOR_TWO: f32 = 1000.0;
 
-fn has_two(ctx: &Context) -> bool {
+pub fn has_two(ctx: &Context) -> bool {
     ctx.content_rect().width() >= ROOM_FOR_TWO
 }
 

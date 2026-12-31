@@ -14,9 +14,11 @@ use crate::app::CullerApp;
 use crate::theme;
 
 const PICTURE: f32 = 14.0;
-/// Between the picture, the text and the number of photos.
-const SPACE: f32 = 4.0;
-const BUTTON: f32 = 22.0;
+/// With the number of photos below the picture.
+pub const HEIGHT: f32 = 34.0;
+/// The middle of the picture and of the number, from the top.
+const PICTURE_AT: f32 = 10.0;
+const NUMBER_AT: f32 = 26.0;
 
 /// The ratings and labels in the toolbar.
 #[derive(Default)]
@@ -36,15 +38,40 @@ impl Choices {
     }
 }
 
-/// How far apart the buttons are. Only the width of the window decides that, so
-/// that each has the same place in every folder.
+/// How wide each item is. Only the width of the window decides that, so that each
+/// has the same place in every folder.
 #[derive(Clone, Copy)]
 struct Fit {
-    /// How much wider each is for its number of photos, or 0 without numbers.
-    number: f32,
-    padding: f32,
+    width: f32,
+    /// Between a star and its number of stars.
+    beside: f32,
     /// Between ratings and labels.
     apart: f32,
+    /// Whether there is room for `12,345`.
+    has_room: bool,
+}
+
+const WIDE: Fit = Fit {
+    width: 40.0,
+    beside: 3.0,
+    apart: 13.0,
+    has_room: true,
+};
+const NARROW: Fit = Fit {
+    width: 26.0,
+    // Else each number would seem to belong to the next star.
+    beside: 0.5,
+    apart: 9.0,
+    has_room: false,
+};
+
+impl Fit {
+    fn number(self, photos: usize) -> String {
+        match photos {
+            ..100_000 if self.has_room => count(photos),
+            _ => short(photos),
+        }
+    }
 }
 
 /// The same ones are always there: those without photos are gray.
@@ -71,10 +98,11 @@ fn others(labels: &List) -> Vec<Value> {
     others.cloned().collect()
 }
 
-/// `number` in no more room than `9,999` needs.
+/// `number` in no more room than `999k` needs.
 fn short(number: usize) -> String {
     match number {
-        ..10_000 => count(number),
+        ..1000 => number.to_string(),
+        1000..10_000 => format!("{}.{}k", number / 1000, number / 100 % 10),
         10_000..1_000_000 => format!("{}k", number / 1000),
         _ => format!("{}M", number / 1_000_000),
     }
@@ -111,60 +139,23 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp, room: f32) {
         state.labels.follow(options, app.summary.number, is_held);
     }
     let (usual, others) = (usual(), others(&state.labels));
-    let painter = ui.painter().clone();
-    let width_of = |text: String, font| {
-        let text = painter.layout_no_wrap(text, font, theme::TEXT);
-        text.size().x
-    };
-    let width = |fit: Fit, section: Section, value: &Value| {
-        let text = match text(section, value) {
-            text if text.is_empty() => 0.0,
-            text => SPACE + width_of(text, theme::body()),
-        };
-        (2.0 * fit.padding + PICTURE + text + fit.number).ceil()
-    };
-    let whole = |fit: Fit| {
-        let each = usual
-            .iter()
-            .flat_map(|(section, values)| values.iter().map(|value| (*section, value)));
-        let each = each.map(|(section, value)| width(fit, section, value));
-        fit.apart + each.sum::<f32>()
-    };
-    let fit = |number, padding, apart| Fit {
-        number,
-        padding,
-        apart,
-    };
-    let label = |fit: Fit| 2.0 * fit.padding + PICTURE + fit.number;
-    let number = (SPACE + width_of("0,000".to_owned(), theme::small())).ceil();
-    let (roomy, plain, tight) = (
-        fit(number, 6.0, 13.0),
-        fit(0.0, 6.0, 13.0),
-        fit(0.0, 4.0, 9.0),
-    );
-    // There is always a place for a label of another app, or for two without
-    // their numbers.
-    let fit = match room {
-        _ if whole(roomy) + label(roomy) <= room => roomy,
-        _ if whole(plain) + 2.0 * label(plain) <= room => plain,
-        _ => tight,
+    let items: usize = usual.iter().map(|(_, values)| values.len()).sum();
+    let whole = |fit: Fit| fit.apart + items as f32 * fit.width;
+    // With a place for a label of another app.
+    let fit = match whole(WIDE) + WIDE.width <= room {
+        true => WIDE,
+        false => NARROW,
     };
     let fixed = whole(fit);
     let left = (room - fixed).max(0.0);
-    let all = |fit: Fit| others.len() as f32 * label(fit);
-    let other_fit = match all(fit) <= left {
-        true => fit,
-        false => Fit { number: 0.0, ..fit },
-    };
-    // Kept free, so that the first one moves nothing.
-    let free = if fit.number > 0.0 { label(fit) } else { 0.0 };
-    let taken = all(other_fit).clamp(free, left.max(free));
+    let all = others.len() as f32 * fit.width;
+    // That place is kept free, so that the first one moves nothing.
+    let taken = all.max(fit.width).min(left);
 
-    let (row, _) = ui.allocate_exact_size(vec2(fixed + taken, BUTTON), Sense::hover());
-    let mut place = |ui: &Ui, left: &mut f32, fit: Fit, section: Section, value: &Value| {
-        let size = vec2(width(fit, section, value), BUTTON);
-        let rect = Rect::from_min_size(pos2(*left, row.top()), size);
-        *left += size.x;
+    let (row, _) = ui.allocate_exact_size(vec2(fixed + taken, HEIGHT), Sense::hover());
+    let mut place = |ui: &Ui, left: &mut f32, section: Section, value: &Value| {
+        let rect = Rect::from_min_size(pos2(*left, row.top()), vec2(fit.width, HEIGHT));
+        *left += fit.width;
         let response = choice(ui, app, rect, section, value, fit);
         if is_clicked(app, &response) {
             app.filter.toggle(section, value.clone());
@@ -175,11 +166,11 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp, room: f32) {
         if index > 0 {
             let stroke = Stroke::new(1.0, theme::SELECTED);
             let line = left + fit.apart / 2.0;
-            ui.painter().vline(line, row.y_range().shrink(2.0), stroke);
+            ui.painter().vline(line, row.y_range().shrink(4.0), stroke);
             left += fit.apart;
         }
         for value in values {
-            place(ui, &mut left, fit, *section, value);
+            place(ui, &mut left, *section, value);
         }
     }
     if others.is_empty() {
@@ -192,11 +183,11 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp, room: f32) {
         // It would cover the buttons.
         .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
     area.show(&mut child, |ui| {
-        let size = vec2(all(other_fit), BUTTON);
+        let size = vec2(all, HEIGHT);
         let (area, _) = ui.allocate_exact_size(size, Sense::hover());
         let mut left = area.left();
         for value in &others {
-            place(ui, &mut left, other_fit, Section::Labels, value);
+            place(ui, &mut left, Section::Labels, value);
         }
     });
 }
@@ -250,23 +241,26 @@ fn choice(
         (false, true) => theme::TEXT,
         (false, false) => theme::GONE,
     };
-    let middle = rect.center().y;
-    let left = rect.left() + fit.padding;
+    let text = text(section, value);
+    let has_text = !text.is_empty();
+    let text = painter.layout_no_wrap(text, theme::body(), color);
+    let beside = match has_text {
+        true => fit.beside + text.size().x,
+        false => 0.0,
+    };
+    let middle = rect.top() + PICTURE_AT;
+    let left = rect.center().x - (PICTURE + beside) / 2.0;
     let center = pos2(left + PICTURE / 2.0, middle);
     picture(painter, center, section, value, color, is_possible);
-    let left = left + PICTURE + SPACE;
-    let text = text(section, value);
-    let is_empty = text.is_empty();
-    let text = painter.layout_no_wrap(text, theme::body(), color);
-    let at = pos2(left, middle - text.size().y / 2.0);
-    let after = left + text.size().x;
+    let at = pos2(left + PICTURE + fit.beside, middle - text.size().y / 2.0);
     painter.galley(at, text, color);
-    if fit.number > 0.0 && photos > 0 {
-        let left = if is_empty { after } else { after + SPACE };
-        let align = Align2::LEFT_CENTER;
-        let at = pos2(left, middle);
-        painter.text(at, align, short(photos), theme::small(), theme::WEAK_TEXT);
-    }
+    let color = match is_possible {
+        true => theme::WEAK_TEXT,
+        false => theme::GONE,
+    };
+    let at = pos2(rect.center().x, rect.top() + NUMBER_AT);
+    let number = fit.number(photos);
+    painter.text(at, Align2::CENTER_CENTER, number, theme::small(), color);
     response.on_hover_text(format!("{purpose}\n{}", plural(photos, "photo")))
 }
 
@@ -304,7 +298,10 @@ mod tests {
     #[test]
     fn large_numbers_are_shortened() {
         let numbers = [0, 999, 1000, 9999, 10_000, 12_999, 999_999, 2_500_000];
-        let expected = ["0", "999", "1,000", "9,999", "10k", "12k", "999k", "2M"];
+        let expected = ["0", "999", "1.0k", "9.9k", "10k", "12k", "999k", "2M"];
         assert_eq!(numbers.map(short), expected);
+        assert_eq!(NARROW.number(12_345), "12k");
+        assert_eq!(WIDE.number(12_345), "12,345");
+        assert_eq!(WIDE.number(123_456), "123k");
     }
 }

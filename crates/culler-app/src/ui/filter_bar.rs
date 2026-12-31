@@ -24,7 +24,7 @@ use crate::app::CullerApp;
 use crate::settings::FILTER_HEIGHTS;
 use crate::theme;
 pub use button::{active, button};
-pub use choices::Choices;
+pub use choices::{Choices, HEIGHT as ROW_HEIGHT};
 
 /// What can be a column. The others are in the toolbar.
 pub const COLUMNS: [Section; 16] = [
@@ -189,7 +189,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
 
 /// Whether `response` was clicked and the click was meant for it. The keyboard
 /// goes back to the photos then, even if the control had it.
-fn is_clicked(app: &CullerApp, response: &Response) -> bool {
+pub(super) fn is_clicked(app: &CullerApp, response: &Response) -> bool {
     if response.clicked_by(PointerButton::Primary) {
         response.surrender_focus();
         return !app.is_dismissing;

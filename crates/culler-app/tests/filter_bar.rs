@@ -213,11 +213,11 @@ fn the_smallest_window_has_room_for_every_button_in_the_toolbar() {
             (Section::Ratings, Value::Stars(5)),
         ]);
         let after = toolbar(&window);
-        // Two panels, 13 ratings and labels, the bar, the search, the stacks, the
-        // order and its menu, and the X that has just come.
+        // Two panels, 13 ratings and labels, the bar, the focus point, the search,
+        // the stacks, the order and its menu, and the X that has just come.
         let stacks = if width < 1000.0 { 1 } else { 2 };
-        assert_eq!(before.len(), 19 + stacks + others, "{before:?}");
-        assert_eq!(after.len(), 20 + stacks + others, "{after:?}");
+        assert_eq!(before.len(), 20 + stacks + others, "{before:?}");
+        assert_eq!(after.len(), 21 + stacks + others, "{after:?}");
         for buttons in [&before, &after] {
             for pair in buttons.windows(2) {
                 let is_apart = pair[0].1.right() <= pair[1].1.left() + 0.1;
@@ -781,6 +781,19 @@ fn sixty() -> Fixture {
     Fixture::with(&names.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
+/// The window without the folders. It is as high as shows the photos around 30 in
+/// whole rows.
+fn tall(fixture: &Fixture) -> Window {
+    let mut config = fixture.window_config();
+    config.settings.shows_folders = false;
+    let mut window = Window::new(config, vec2(1200.0, 812.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| app.library.progress() == (60, 60));
+    std::thread::sleep(Duration::from_millis(350));
+    window.harness.run();
+    window
+}
+
 fn scroll(window: &mut Window, at: Pos2, by: f32) {
     window.harness.event(Event::PointerMoved(at));
     window.harness.event(Event::MouseWheel {
@@ -805,7 +818,7 @@ fn grid_top(window: &Window) -> f32 {
 #[test]
 fn the_grid_stays_where_it_is_when_the_bar_opens_and_closes() {
     let fixture = sixty();
-    let mut window = wide(&fixture, 60);
+    let mut window = tall(&fixture);
     let from_top = |window: &Window, name: &str| window.cell(name).rect().top() - grid_top(window);
     scroll(&mut window, pos2(600.0, 600.0), -500.0);
     let before = from_top(&window, "30.jpg");
@@ -823,7 +836,7 @@ fn the_grid_stays_where_it_is_when_the_bar_opens_and_closes() {
         window.click("More filters");
         assert_eq!(window.selected(), ["26"]);
         let cell = window.cell("26.jpg").rect();
-        let is_whole = cell.top() > grid_top(&window) && cell.bottom() < 768.0;
+        let is_whole = cell.top() > grid_top(&window) && cell.bottom() < 780.0;
         assert!(is_whole, "{cell:?}");
     }
 
@@ -836,7 +849,7 @@ fn the_grid_stays_where_it_is_when_the_bar_opens_and_closes() {
 #[test]
 fn scrolling_in_the_bar_does_not_move_the_photos() {
     let fixture = sixty();
-    let mut window = wide(&fixture, 60);
+    let mut window = tall(&fixture);
     window.click("More filters");
     let place = window.cell("20.jpg").rect();
     for name in [
@@ -893,14 +906,14 @@ fn is_whole(window: &Window, name: &str) -> bool {
     let harness = &window.harness;
     let cell = harness.query_by_role_and_label(Role::ListBoxOption, name);
     cell.is_some_and(|cell| {
-        cell.rect().top() >= grid_top(window) - 1.0 && cell.rect().bottom() < 768.0
+        cell.rect().top() >= grid_top(window) - 1.0 && cell.rect().bottom() < 780.0
     })
 }
 
 #[test]
 fn a_focused_photo_that_is_cut_off_does_not_go_out_of_view() {
     let fixture = sixty();
-    let mut window = wide(&fixture, 60);
+    let mut window = tall(&fixture);
     scroll(&mut window, pos2(600.0, 600.0), -500.0);
     window.click_cell("25.jpg", Modifiers::NONE);
     assert_eq!(window.selected(), ["25"]);
@@ -919,7 +932,7 @@ fn a_focused_photo_that_is_cut_off_does_not_go_out_of_view() {
 #[test]
 fn dragging_the_edge_moves_the_photos_only_to_keep_the_focused_one_in_view() {
     let fixture = sixty();
-    let mut window = wide(&fixture, 60);
+    let mut window = tall(&fixture);
     scroll(&mut window, pos2(600.0, 600.0), -500.0);
     window.click("More filters");
     let from_top = |window: &Window, name: &str| window.cell(name).rect().top() - grid_top(window);
@@ -975,7 +988,7 @@ fn the_height_can_be_dragged_within_limits() {
     assert_eq!(window.app().settings.filter_height, height);
     let photos = 600.0 - 33.0 - grid_top(&window);
     // Less the name bar and the toolbar above it.
-    let bar = edge(&window).y - 44.0 - 33.0;
+    let bar = edge(&window).y - 44.0 - 45.0;
     assert!(bar < photos + 3.0 && bar > 200.0, "{bar}, photos {photos}");
     let below = edge(&window);
     click_at(&mut window, below);
@@ -1264,7 +1277,7 @@ fn a_new_filter_shows_which_photo_the_next_key_rates() {
         let name = format!("{number}.xmp");
         fixture.write(&name, sidecar(r#"xmp:Rating="4""#));
     }
-    let mut window = wide(&fixture, 60);
+    let mut window = tall(&fixture);
     window.click_cell("11.jpg", Modifiers::NONE);
     for _ in 0..40 {
         window.press(Key::ArrowRight);

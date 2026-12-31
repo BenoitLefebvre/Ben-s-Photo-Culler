@@ -88,7 +88,7 @@ fn check_the_bar(window: &Window, width: f32) {
 
     // The toolbar is directly below.
     let button = window.harness.get_by_label("Hide the details").rect();
-    assert!(button.top() >= 44.0 && button.top() < 54.0, "{button:?}");
+    assert!(button.top() >= 44.0 && button.top() < 60.0, "{button:?}");
 }
 
 #[test]
@@ -136,7 +136,7 @@ fn the_smallest_window_keeps_the_bar_and_every_toolbar_button() {
     let mut in_toolbar = 0;
     for button in buttons {
         let rect = button.rect();
-        if rect.top() >= 44.0 && rect.top() < 54.0 {
+        if rect.top() >= 44.0 && rect.top() < 60.0 {
             in_toolbar += 1;
             assert!(inside.contains_rect(rect), "{rect:?}");
         }
