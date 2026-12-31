@@ -22,7 +22,7 @@ pub fn show(ui: &Ui, app: &mut CullerApp, painter: &Painter, id: PhotoId, previe
     node("Preview", preview);
     // Before the size of the photo is known, the loupe can only guess.
     let is_known = app.library.framing(id).is_some() || app.library.has_metadata_answer(id);
-    let is_shown = app.mode == Mode::Loupe && app.loupe.photo == Some(id) && is_known;
+    let is_shown = app.mode != Mode::Grid && app.loupe.photo == Some(id) && is_known;
     let view = app.loupe.view.filter(|view| is_shown && !view.is_fit());
     let Some(mut view) = view else {
         app.loupe.grabbed = None;
@@ -46,8 +46,9 @@ pub fn show(ui: &Ui, app: &mut CullerApp, painter: &Painter, id: PhotoId, previe
     // From where the pointer is, not from how far it moved: beyond an edge, the
     // rectangle waits until it is back.
     if let (Some(grabbed), Some(at)) = (app.loupe.grabbed, pointer) {
+        let before = view;
         view = view.moved_to((at + grabbed - preview.min) / preview.size());
-        app.loupe.zoom = view.zoom();
+        app.move_view(&before, &view);
     }
     let place = rectangle(&view, preview);
     let icon = match response.hover_pos() {

@@ -6,10 +6,10 @@ mod window;
 
 use std::collections::BTreeMap;
 
-use culler_app::app::CullerApp;
+use culler_app::app::{CullerApp, Mode};
 use culler_core::{Section, SortKey, Value};
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Event, Key, Modifiers};
+use eframe::egui::{Event, Key, Modifiers, Options, PointerButton};
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::exif::Exif;
 use support::*;
@@ -777,6 +777,129 @@ fn a_zoomed_photo_has_its_corrected_time_beside_it_in_a_small_window() {
     assert!(preview.expand(1.0).contains_rect(part), "{part:?}");
     let time = window.harness.get_by_label_contains("(corrected)").rect();
     assert!(time.top() > preview.bottom() && time.left() > preview.left());
+}
+
+/// Presses keys, all in the next frame.
+fn at_once(window: &mut Window, keys: &[(Key, Modifiers)]) {
+    for &(key, modifiers) in keys {
+        for pressed in [true, false] {
+            window.harness.input_mut().events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            });
+        }
+    }
+    window.harness.step();
+}
+
+#[track_caller]
+fn assert_unrated(window: &mut Window) {
+    window.harness.run_steps(4);
+    for name in WRONG {
+        let rating = window.rating(name);
+        assert!(matches!(rating, None | Some(Rating::Stars(0))), "{name}");
+    }
+}
+
+#[test]
+fn keys_after_a_move_in_an_order_not_seen_yet_rate_nothing() {
+    let fixture = event();
+    let mut window = loaded(&fixture, 6);
+    let none = Modifiers::NONE;
+    correct(&mut window, 1, "80");
+    for (undo, order) in [(CMD, WRONG), (CMD | Modifiers::SHIFT, RIGHT)] {
+        select(&mut window, &["f2"]);
+        let step = (Key::Z, undo);
+        for mark in [Key::Num5, Key::X, Key::Num6] {
+            at_once(&mut window, &[step, (Key::ArrowRight, none), (mark, none)]);
+            assert_eq!(window.shown(), order);
+            assert_unrated(&mut window);
+            let id = window.app().selection.focused().unwrap();
+            let label = window.app().photo(id).unwrap().xmp.label.clone();
+            assert_eq!(label, None);
+            // Back again for the next key.
+            let back = if undo == CMD {
+                CMD | Modifiers::SHIFT
+            } else {
+                CMD
+            };
+            window.press_with(back, Key::Z);
+            select(&mut window, &["f2"]);
+        }
+        window.press_with(undo, Key::Z);
+    }
+    // Without a move, it is the photo that was highlighted all along.
+    at_once(&mut window, &[(Key::Z, CMD), (Key::Num5, none)]);
+    window.harness.run_steps(4);
+    assert_eq!(window.rating("f2"), Some(Rating::Stars(5)));
+    // And in an order that was seen, a move and a rating may come together.
+    at_once(&mut window, &[(Key::ArrowRight, none), (Key::Num4, none)]);
+    window.harness.run_steps(4);
+    assert_eq!(window.rating("f3"), Some(Rating::Stars(4)));
+}
+
+#[test]
+fn nor_do_they_right_after_a_correction_in_its_window() {
+    let fixture = event();
+    let mut window = loaded(&fixture, 6);
+    compare(&mut window, ["f1", "c1"], CANON);
+    window.harness.run_steps(30);
+    window.harness.get_by_label("Correct the X-T5").click();
+    let mut frames = 0;
+    while !window.shown().starts_with(&["c1".into()]) {
+        window.harness.step();
+        frames += 1;
+        assert!(frames < 10);
+    }
+    let none = Modifiers::NONE;
+    at_once(&mut window, &[(Key::ArrowRight, none), (Key::Num5, none)]);
+    assert_unrated(&mut window);
+}
+
+#[test]
+fn the_second_half_of_a_double_click_on_a_button_reaches_no_photo() {
+    let fixture = concert();
+    let mut window = loaded(&fixture, 28);
+    window.app().settings.thumbnail_size = 220.0;
+    // Frames of a test are far apart.
+    let slowly = |options: &mut Options| options.input_options.max_double_click_delay = 1.0;
+    window.harness.ctx.options_mut(slowly);
+    window.harness.run_steps(8);
+    let both = [window.id("DSCF0512"), window.id("IMG_2102")];
+    for button in ["Cancel", "Correct the X-T5"] {
+        window.app().selection.click(both[0]);
+        window.app().selection.toggle(both[1]);
+        choose(&mut window, SAME);
+        window.click("The Canon EOS R5 is right");
+        window.harness.run_steps(30);
+        let at = window.harness.get_by_label(button).rect().center();
+        window.harness.hover_at(at);
+        window.harness.run_steps(2);
+        let click = |window: &mut Window| {
+            for pressed in [true, false] {
+                window.harness.event(Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            window.harness.run_steps(2);
+        };
+        click(&mut window);
+        assert!(!has(&window, QUESTION));
+        click(&mut window);
+        window.harness.run_steps(4);
+        assert_eq!(window.app().mode, Mode::Grid, "{button}");
+        assert_eq!(window.app().selection.ids().len(), 2, "{button}");
+        // There is a photo, which a later click reaches.
+        window.harness.run_steps(60);
+        click(&mut window);
+        assert_eq!(window.app().selection.ids().len(), 1, "{button}");
+    }
 }
 
 #[test]

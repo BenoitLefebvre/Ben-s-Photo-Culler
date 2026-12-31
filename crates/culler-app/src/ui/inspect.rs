@@ -90,11 +90,13 @@ pub fn suffix(app: &CullerApp, id: PhotoId) -> &'static str {
 }
 
 /// In the upper left corner of the photo, what the marks mean, and why there are
-/// none. Nothing if no marks are on.
+/// none. Nothing if no marks are on. Where there are several photos, the note above
+/// them says what the colors mean.
 pub fn legend(ui: &mut Ui, app: &mut CullerApp, id: PhotoId, rect: Rect) {
     let focus = app.inspection.shows_focus.then(|| app.library.focus(id));
     let reason = focus.as_ref().and_then(why_no_focus);
-    if reason.is_none() && !app.inspection.shows_warnings {
+    let shows_colors = app.inspection.shows_warnings && app.mode != Mode::Compare;
+    if reason.is_none() && !shows_colors {
         return;
     }
     let width = (rect.width() - 40.0).clamp(80.0, 420.0);
@@ -107,7 +109,7 @@ pub fn legend(ui: &mut Ui, app: &mut CullerApp, id: PhotoId, rect: Rect) {
             .inner_margin(Margin::symmetric(8, 5));
         frame.show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
-            if app.inspection.shows_warnings {
+            if shows_colors {
                 ui.horizontal(colors);
                 if let Some(text) = source_of_marks(app, id) {
                     line(ui, text);
@@ -159,7 +161,7 @@ fn colors(ui: &mut Ui) {
     }
 }
 
-/// A line above the grid while the warnings are on.
+/// A line above several photos while the warnings are on.
 pub fn note(ui: &mut Ui, app: &mut CullerApp) {
     let bar = Frame::new()
         .fill(theme::SELECTED)
@@ -184,8 +186,8 @@ pub fn note(ui: &mut Ui, app: &mut CullerApp) {
 pub fn histogram(ui: &mut Ui, app: &mut CullerApp, id: PhotoId) {
     let shows_full = app.loupe.shows_full && app.loupe.photo == Some(id);
     let sizes: &[Size] = match app.mode {
-        Mode::Loupe if shows_full => &[Size::Full, Size::Large, Size::Grid],
-        Mode::Loupe => IN_LOUPE,
+        Mode::Loupe | Mode::Compare if shows_full => &[Size::Full, Size::Large, Size::Grid],
+        Mode::Loupe | Mode::Compare => IN_LOUPE,
         // The image of the loupe may be in memory or not. It would give slightly
         // other bars.
         Mode::Grid => &[Size::Grid],

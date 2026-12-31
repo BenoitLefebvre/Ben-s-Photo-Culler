@@ -50,8 +50,8 @@ pub(crate) fn why_no_focus(focus: &Focus) -> Option<&'static str> {
 impl CullerApp {
     pub(super) fn toggle_focus(&mut self) {
         self.inspection.shows_focus = !self.inspection.shows_focus;
-        // In the loupe, what there is to say stands beside the photo.
-        if !self.inspection.shows_focus || self.mode == Mode::Loupe {
+        // Over a large photo, what there is to say stands on it.
+        if !self.inspection.shows_focus || self.mode != Mode::Grid {
             return;
         }
         let focused = self.selection.focused();

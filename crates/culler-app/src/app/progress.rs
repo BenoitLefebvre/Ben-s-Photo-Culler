@@ -51,6 +51,7 @@ impl CullerApp {
             return self.say(Said::Text(text));
         };
         let is_same = self.selection.focused() == Some(next.id);
+        self.leave_compare();
         let opened = self.uncover(next.id);
         self.go_to_photo(next.id);
         let mut said = Vec::new();

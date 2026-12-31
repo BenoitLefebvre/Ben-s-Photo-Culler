@@ -440,6 +440,11 @@ impl Library {
         self.ratings.load_more();
     }
 
+    /// How many bytes of images are kept in memory.
+    pub fn memory_limit(&self) -> usize {
+        self.memory.limit()
+    }
+
     /// Ratings and labels that could not be saved, and photos that could not be
     /// moved, oldest first. They stay until `dismiss_errors`.
     pub fn errors(&self) -> &[String] {

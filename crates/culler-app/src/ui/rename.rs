@@ -75,6 +75,9 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     let modal = Modal::new(Id::unique("rename")).frame(frame);
     let shown = modal.show(ui.ctx(), |ui| contents(ui, app, &mut window));
     window.is_typing = ui.ctx().text_edit_focused();
+    if shown.inner.is_some() {
+        app.note_closed(ui.ctx());
+    }
     let is_escape = ui.input(|input| input.key_pressed(Key::Escape));
     let is_cancelled = is_escape && !is_busy;
     match shown.inner.or(is_cancelled.then_some(Decision::Cancel)) {

@@ -58,6 +58,13 @@ impl Selection {
         self.focus = Some(id);
     }
 
+    /// Focuses `id`, one of the selected photos. All of them stay selected.
+    pub fn focus_on(&mut self, id: PhotoId) {
+        if self.contains(id) {
+            self.focus = Some(id);
+        }
+    }
+
     /// Adds `id` to the selection, or takes it out.
     pub fn toggle(&mut self, id: PhotoId) {
         if self.position(id).is_none() {
@@ -220,6 +227,21 @@ mod tests {
         s.toggle(PhotoId(99));
         s.extend_to(PhotoId(99));
         assert_eq!(s, before);
+    }
+
+    #[test]
+    fn the_focus_moves_among_the_selected_photos_and_leaves_them_selected() {
+        let mut s = ten();
+        s.click(PhotoId(4));
+        s.extend_to(PhotoId(7));
+        s.focus_on(PhotoId(5));
+        assert_is(&s, 5, &[4, 5, 6, 7]);
+        for other in [2, 99] {
+            s.focus_on(PhotoId(other));
+            assert_is(&s, 5, &[4, 5, 6, 7]);
+        }
+        s.extend_to(PhotoId(2));
+        assert_is(&s, 2, &[2, 3, 4]);
     }
 
     #[test]

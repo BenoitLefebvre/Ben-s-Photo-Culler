@@ -7,6 +7,7 @@ pub mod bench;
 mod cache;
 mod clipping;
 pub mod command;
+pub mod compare;
 mod day;
 mod exposure;
 pub mod files;

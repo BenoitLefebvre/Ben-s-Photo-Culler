@@ -264,7 +264,7 @@ pub fn in_the_corner(ui: &Ui, app: &mut CullerApp, rect: Rect, text: &str) {
 fn announce(ui: &Ui, rect: Rect, text: &str) {
     let response = ui.interact(
         rect,
-        Id::unique(("state of the photo", text)),
+        Id::unique(("state of the photo", text, rect.min.round().to_string())),
         Sense::hover(),
     );
     response.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));

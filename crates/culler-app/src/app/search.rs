@@ -71,7 +71,7 @@ impl NameSearch {
 impl CullerApp {
     /// Shows the field, with the keyboard in it.
     pub(crate) fn open_search(&mut self) {
-        while self.mode == Mode::Loupe {
+        while self.mode != Mode::Grid {
             self.step_back();
         }
         self.search.wants_keyboard = true;
@@ -131,7 +131,7 @@ impl CullerApp {
     }
 
     pub(super) fn copy_names_by_key(&mut self) {
-        self.copy_names(&self.targets(), self.settings.copies_extensions);
+        self.copy_names(&self.compared_or_targets(), self.settings.copies_extensions);
     }
 
     /// Copies the names of `photos`, in the order given.

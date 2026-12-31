@@ -395,6 +395,11 @@ impl CullerApp {
     }
 
     pub(super) fn toggle_focused_stack(&mut self) {
+        if self.is_comparing() {
+            // Closing it would take away most of what is compared.
+            let text = "Return to the grid to open or close a stack.";
+            return self.say(Said::Text(text.into()));
+        }
         let Some((_, stack)) = self.focused_stack() else {
             return;
         };
@@ -419,7 +424,7 @@ impl CullerApp {
         let refusal = match (stack.is_open, self.mode) {
             (false, _) => Some("Open the stack first (G). Nothing was rejected."),
             // There the rest is out of sight.
-            (true, Mode::Loupe) => {
+            (true, Mode::Loupe | Mode::Compare) => {
                 Some("Return to the grid to reject the rest of a stack. Nothing was rejected.")
             }
             (true, Mode::Grid) if self.stacks.is_unseen => {

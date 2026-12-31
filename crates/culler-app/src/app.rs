@@ -5,6 +5,7 @@
 //! `Library` and `Tree` when they have news, and by egui for input.
 
 mod clocks;
+mod compare;
 mod file_work;
 mod filter;
 mod folders;
@@ -42,6 +43,8 @@ use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
 pub(crate) use clocks::{AROUND, Cameras, ClockWindow, Draft, Moment};
+use compare::CompareState;
+pub(crate) use compare::Pane;
 use file_work::FileWorkState;
 use inspect::Inspection;
 pub(crate) use inspect::why_no_focus;
@@ -138,6 +141,8 @@ pub enum Mode {
     Grid,
     /// The focused photo fills the space of the grid.
     Loupe,
+    /// Two to four selected photos share it.
+    Compare,
 }
 
 /// What the grid shows in one place.
@@ -174,6 +179,7 @@ pub struct CullerApp {
     pub(crate) search: NameSearch,
     pub(crate) filter_choices: Choices,
     pub(crate) loupe: LoupeState,
+    pub(crate) compare: CompareState,
     pub(crate) stacks: StackState,
     pub(crate) clocks: ClockWindow,
     pub(crate) rename: Option<RenameWindow>,
@@ -219,6 +225,11 @@ pub struct CullerApp {
     /// does nothing to photos or folders. Whatever a click outside of menus does to
     /// them must check this first: `response.clicked() && !app.is_dismissing`.
     pub(crate) is_dismissing: bool,
+    /// When and where a click closed a window. Its second half, if it becomes a
+    /// double click, does nothing to what was behind.
+    closed_by_click: Option<(f64, egui::Pos2)>,
+    /// The photos are in another order than when they were last drawn.
+    is_reordered: bool,
     /// The pointer was used, and another click may follow. Until then nothing
     /// that a click causes may move the cells: see `settle`.
     is_settling: bool,
@@ -271,6 +282,7 @@ impl CullerApp {
             search: NameSearch::default(),
             filter_choices: Choices::default(),
             loupe: LoupeState::default(),
+            compare: CompareState::default(),
             stacks: StackState::default(),
             clocks: ClockWindow::default(),
             rename: None,
@@ -296,6 +308,8 @@ impl CullerApp {
             last_click: None,
             first_click: None,
             is_dismissing: false,
+            closed_by_click: None,
+            is_reordered: false,
             is_settling: false,
             is_release_due: false,
             is_reveal_due: false,
@@ -376,6 +390,7 @@ impl CullerApp {
             }
             Command::ToggleLoupe if self.mode == Mode::Grid => self.open_loupe(),
             Command::ToggleLoupe | Command::Back => self.step_back(),
+            Command::ToggleCompare => self.toggle_compare(),
             Command::ToggleFullScreen => self.toggle_full_screen(),
             Command::OpenFolder => {
                 if let Some(folder) = self.tile.clone() {
@@ -398,7 +413,7 @@ impl CullerApp {
             Command::Search => self.open_search(),
             Command::NextUnreviewed => self.go_to_unreviewed(),
             Command::CopyNames => self.copy_names_by_key(),
-            Command::Rename => self.open_rename(self.targets()),
+            Command::Rename => self.open_rename(self.compared_or_targets()),
             Command::ToggleZoom => self.loupe.toggle = Some(Around::Pointer),
             Command::ToggleLook => {
                 self.look = match self.look {
@@ -457,9 +472,10 @@ impl CullerApp {
         match self.mode {
             Mode::Grid => self.move_in_grid(dx, dy, extend),
             // Here up and down are the previous and next photo too.
-            Mode::Loupe => {
+            Mode::Loupe if !self.is_comparing() => {
                 self.change_selection(|selection| selection.move_by(dx + dy, 0, 1, false));
             }
+            Mode::Loupe | Mode::Compare => self.move_in_compare(dx + dy),
         }
         self.release();
         self.grid.reveal_focus();
@@ -502,7 +518,8 @@ impl CullerApp {
         if let Some(at) = pressed {
             let layer = ctx.layer_id_at(at);
             let is_beside = layer.is_none_or(|layer| layer.order < egui::Order::Foreground);
-            self.is_dismissing = is_beside && egui::Popup::is_any_open(ctx);
+            self.is_dismissing =
+                (is_beside && egui::Popup::is_any_open(ctx)) || self.is_second_half(ctx, at);
         }
         let (is_click, count) = ctx.input(|input| {
             let is_release = |event: &&egui::Event| {
@@ -517,6 +534,30 @@ impl CullerApp {
             self.first_click = last.filter(|_| count == 1);
             self.stacks.notice_click();
         }
+    }
+
+    /// To be called when a window has closed. If that was by a click, a second one
+    /// right after it was meant for the window.
+    pub(crate) fn note_closed(&mut self, ctx: &egui::Context) {
+        self.closed_by_click = ctx.input(|input| {
+            let at = input.pointer.interact_pos();
+            at.filter(|_| input.pointer.any_click())
+                .map(|at| (input.time, at))
+        });
+    }
+
+    fn is_second_half(&mut self, ctx: &egui::Context, at: egui::Pos2) -> bool {
+        let now = ctx.input(|input| input.time);
+        // The sheet closes before this, maybe by a click that is all in this frame.
+        let earlier = self.closed_by_click.take_if(|(time, _)| *time < now);
+        let Some((time, first)) = earlier else {
+            return false;
+        };
+        ctx.options(|options| {
+            let options = &options.input_options;
+            now - time <= options.max_double_click_delay
+                && first.distance(at) <= options.max_click_dist
+        })
     }
 
     /// Opens what the first of the two clicks was on. `seen` is what is there
@@ -637,7 +678,7 @@ impl CullerApp {
     pub(crate) fn targets(&self) -> Vec<PhotoId> {
         match self.mode {
             Mode::Grid => self.selection.ids(),
-            Mode::Loupe => self.selection.focused().into_iter().collect(),
+            Mode::Loupe | Mode::Compare => self.selection.focused().into_iter().collect(),
         }
     }
 
@@ -688,7 +729,7 @@ impl CullerApp {
     fn rate(&mut self, targets: &[PhotoId], rating: Rating) -> bool {
         // Before anything can move, and held so that it is still there after.
         let next = match targets {
-            [single] if self.settings.auto_advance => self.after(*single),
+            [single] if self.settings.auto_advance && !self.is_comparing() => self.after(*single),
             _ => None,
         };
         self.hold(next.as_slice());
@@ -883,23 +924,34 @@ impl eframe::App for CullerApp {
             let is_dragging = !self.is_full_screen() && self.panel.takes_escape(ui.ctx());
             // The field opened by a click has the keyboard from this frame on.
             let is_typing = self.was_typing || self.search.wants_keyboard;
-            let mut has_jumped = false;
+            let mut is_unseen = false;
             for command in command::pressed(ui.ctx(), is_typing) {
                 if command == Command::Back && is_dragging {
                     continue;
                 }
-                // Where N leads to has not been seen yet.
-                if has_jumped && command.is_mark() {
+                // Where N leads to has not been seen yet, nor where an arrow does
+                // in a new order.
+                if is_unseen && command.is_mark() {
                     continue;
                 }
-                has_jumped |= command == Command::NextUnreviewed;
+                is_unseen |= match command {
+                    Command::NextUnreviewed => true,
+                    Command::Move { .. } => self.is_reordered,
+                    _ => false,
+                };
                 let is_search = command == Command::Search;
                 // The search changes no photo. Without it, the name typed next
                 // would be keys for the photos.
                 if is_replaced && !is_search {
                     continue;
                 }
+                let of = |app: &Self| (app.is_comparing(), app.mode, app.selection.focused());
+                let before = of(self);
                 self.run(command);
+                let after = of(self);
+                // Which photos the keys are for changes with the compare view, and
+                // in it with the focus.
+                is_unseen |= before != after && (before.0 || after.0);
                 if is_search {
                     // The keys after it are for the field.
                     break;
@@ -911,15 +963,19 @@ impl eframe::App for CullerApp {
             }
         }
         self.update_loupe(ui.ctx());
+        self.update_compare();
         self.note_drag(ui.ctx(), frame);
         self.icons.begin_frame(ui.ctx());
         self.textures.begin_frame(self.grid.image_pixels());
         self.show_stacks();
         self.inspection.begin_frame();
+        // A window drawn over the photos may still change it for the next frame.
+        self.is_reordered = false;
         ui::show(ui, self);
         self.inspection.end_frame();
         self.textures.end_frame();
-        self.seen_focus = self.focused_cell();
+        // One that got the focus meanwhile may not be among the photos drawn.
+        self.seen_focus = self.focused_cell().filter(|_| self.is_focus_compared());
         self.was_typing = ui.ctx().text_edit_focused();
         if let Some(text) = self.copied.take() {
             ui.ctx().copy_text(text);

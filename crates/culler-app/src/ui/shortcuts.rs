@@ -86,6 +86,7 @@ const RIGHT: &[Group] = &[
         lines: &[
             (Keys::One(NONE, Key::Space), "Show it large, or go back"),
             (Keys::One(NONE, Key::F), "Full screen"),
+            (Keys::One(NONE, Key::C), "Compare 2 to 4 photos, or go back"),
             (Keys::One(NONE, Key::Z), "Zoom in or out"),
             (Keys::One(NONE, Key::A), "Mark the focus point"),
             (Keys::One(SHIFT, Key::A), "Zoom to the focus point"),

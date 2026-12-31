@@ -80,6 +80,13 @@ impl Zoom {
         factor: None,
         center: Vec2::splat(0.5),
     };
+
+    /// `factor` physical pixels for each pixel of the photo, with `center` in the
+    /// middle, as fractions of the width and the height.
+    pub fn new(factor: f32, center: Vec2) -> Self {
+        let factor = Some(factor);
+        Self { factor, center }
+    }
 }
 
 impl Default for Zoom {
@@ -201,6 +208,16 @@ impl View {
     /// Physical pixels for each pixel of the photo.
     pub fn factor(&self) -> f32 {
         self.zoom.factor.unwrap_or(self.fit)
+    }
+
+    /// The factor with the whole photo shown.
+    pub fn fit(&self) -> f32 {
+        self.fit
+    }
+
+    /// The space for the photo.
+    pub fn area(&self) -> Rect {
+        self.area
     }
 
     /// From a position in the photo as shown to one on screen.

@@ -442,6 +442,8 @@ fn the_click_that_closes_a_menu_rates_and_zooms_nothing() {
     window.click(marks[0]);
     assert_eq!(window.rating("a"), STARS(4), "the next click counts");
     window.press(Key::Num0);
+    // It changes what is known of the photo's file.
+    window.until("the save", |app| app.library.pending_saves() == 0);
 
     // The same in the bar of full screen.
     window.press(Key::F);

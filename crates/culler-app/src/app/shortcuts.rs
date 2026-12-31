@@ -79,6 +79,9 @@ impl CullerApp {
                 typed_at.is_some() || is_escape || is_clicked
             });
             self.shortcuts.is_open = !is_closed;
+            if is_closed {
+                self.note_closed(ctx);
+            }
             return;
         }
         let has_dialog = ctx.memory(|memory| memory.top_modal_layer().is_some());
