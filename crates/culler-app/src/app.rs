@@ -512,10 +512,12 @@ impl CullerApp {
     }
 
     fn is_second_half(&mut self, ctx: &egui::Context, at: egui::Pos2) -> bool {
-        let Some((time, first)) = self.closed_by_click.take() else {
+        let now = ctx.input(|input| input.time);
+        // The sheet closes before this, maybe by a click that is all in this frame.
+        let earlier = self.closed_by_click.take_if(|(time, _)| *time < now);
+        let Some((time, first)) = earlier else {
             return false;
         };
-        let now = ctx.input(|input| input.time);
         ctx.options(|options| {
             let options = &options.input_options;
             now - time <= options.max_double_click_delay

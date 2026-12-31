@@ -14,8 +14,8 @@ use culler_core::{PhotoId, Section, Sort, Value};
 use culler_xmp::Label;
 use eframe::egui::accesskit::{Role, Toggled};
 use eframe::egui::{
-    Event, Id, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, Rect,
-    TouchPhase, Vec2, vec2,
+    Event, Id, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand, PointerButton,
+    Pos2, Rect, TouchPhase, Vec2, vec2,
 };
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
@@ -1049,6 +1049,105 @@ fn no_key_gets_through_the_clocks() {
     window.press(Key::Escape);
     assert_eq!(top_window(&window), None);
     assert_eq!(compared(&mut window), ["b", "c", "d"]);
+}
+
+#[test]
+fn the_second_half_of_a_double_click_that_closes_a_window_reaches_no_photo() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.app().settings.shows_details = false;
+    window.app().settings.shows_folders = false;
+    window.app().settings.last_pattern = "new_{name}".into();
+    let slowly = |options: &mut eframe::egui::Options| {
+        options.input_options.max_double_click_delay = 1.0;
+    };
+    window.harness.ctx.options_mut(slowly);
+    select(&mut window, &["b", "c"]);
+    window.press(Key::C);
+    settled(&mut window);
+    for button_name in ["Cancel", "Rename", "Keyboard shortcuts"] {
+        for in_one_frame in [true, false] {
+            let what = format!("{button_name}, {in_one_frame}");
+            match button_name {
+                "Keyboard shortcuts" => {
+                    window.harness.event(Event::Text("?".into()));
+                    window.harness.run();
+                }
+                _ => {
+                    window.press_with(CMD | Modifiers::SHIFT, Key::R);
+                    window.until("the names", |app| app.has_names());
+                }
+            }
+            window.harness.run_steps(80);
+            let at = window.harness.get_by_label(button_name).rect().center();
+            window.harness.hover_at(at);
+            window.harness.run_steps(2);
+            // The one that is not under the pointer has the focus.
+            let is_under = |name: &&str| place(&window, name).contains(at);
+            let under = ["b", "c"].into_iter().find(is_under).expect(&what);
+            let other = if under == "b" { "c" } else { "b" };
+            let id = window.id(other);
+            window.app().selection.focus_on(id);
+            window.harness.run_steps(2);
+            let click = |window: &mut Window| {
+                let half = |pressed| Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: NONE,
+                };
+                window.harness.input_mut().events.push(half(true));
+                if !in_one_frame {
+                    window.harness.step();
+                }
+                window.harness.input_mut().events.push(half(false));
+                window.harness.run_steps(2);
+            };
+            click(&mut window);
+            assert_eq!(top_window(&window), None, "{what}");
+            click(&mut window);
+            window.harness.run_steps(4);
+            assert_eq!(marked(&window), [other], "{what}");
+            assert!(views(&mut window).iter().all(View::is_fit), "{what}");
+            // A later one counts.
+            window.harness.run_steps(60);
+            click(&mut window);
+            window.harness.run_steps(2);
+            assert_eq!(marked(&window), [under], "{what}");
+        }
+    }
+}
+
+#[test]
+fn the_names_of_all_that_are_compared_are_copied() {
+    let fixture = five();
+    let mut window = comparing(&fixture, 5, &["b", "c", "d"]);
+    window.press(Key::ArrowLeft);
+    for is_alone in [false, true] {
+        if is_alone {
+            window.press(Key::F);
+        }
+        for pressed in [true, false] {
+            window.harness.input_mut().events.push(Event::Key {
+                key: Key::C,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: CMD | Modifiers::SHIFT,
+            });
+        }
+        window.harness.step();
+        let commands = &window.harness.output().platform_output.commands;
+        let text = commands.iter().find_map(|command| match command {
+            OutputCommand::CopyText(text) => Some(text.as_str()),
+            _ => None,
+        });
+        assert_eq!(text, Some("b.jpg\nc.jpg\nd.jpg"), "{is_alone}");
+        window.harness.run();
+        assert!(says(&window, "3 file names copied."));
+        assert_eq!(window.app().is_full_screen(), is_alone);
+        assert_eq!(focused(&mut window), "c");
+    }
 }
 
 // What is drawn

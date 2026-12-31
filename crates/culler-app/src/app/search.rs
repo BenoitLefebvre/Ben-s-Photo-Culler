@@ -131,7 +131,7 @@ impl CullerApp {
     }
 
     pub(super) fn copy_names_by_key(&mut self) {
-        self.copy_names(&self.targets(), self.settings.copies_extensions);
+        self.copy_names(&self.compared_or_targets(), self.settings.copies_extensions);
     }
 
     /// Copies the names of `photos`, in the order given.
