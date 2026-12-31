@@ -1,11 +1,16 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use super::{Step, Unit, Work, fold, name_of};
+use super::{Spellings, Step, Unit, Work, fold, folder_key, is_same_spelling, name_of};
 
 /// What is on the disk under some name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
+    /// As the folder lists it, not as it was asked for: on most drives a file
+    /// called `a.jpg` is also found as `A.jpg`, and only this tells whether it
+    /// was renamed.
+    pub name: OsString,
     pub size: u64,
     /// Drive and file number.
     pub file: (u64, u64),
@@ -18,10 +23,12 @@ pub struct Begun {
     pub index: usize,
     /// With the places in the Trash filled in as far as they are known.
     pub unit: Unit,
-    /// For each step of a copy, the drive and file number of the copy. To be
-    /// noted before the copy is given its name, or a repair cannot tell it from
-    /// a file of someone else. Empty for all other work.
-    pub placed: Vec<Option<(u64, u64)>>,
+    /// For each step of a copy, the file number of the copy, without that of the
+    /// drive, which changes when the drive is plugged in again. To be noted
+    /// before the copy is given its name; `None` says that it has none yet. A
+    /// copy without an entry for each step is `Unclear`. Not used for all other
+    /// work.
+    pub placed: Vec<Option<u64>>,
 }
 
 /// What to do about a unit that may have been cut off.
@@ -51,11 +58,10 @@ pub enum Repair {
 /// `find` looks at the disk. Give all units that may have been started since the
 /// journal last said that everything was done: they take over each other's
 /// names, so one of them alone cannot be judged. Those that failed and were put
-/// back, or were passed over, may be among them.
+/// back may be among them. Leave out those that were passed over: the names that
+/// they need can be held by a unit of an earlier lot.
 ///
-/// Hidden temporary files of a copy are not looked at. A unit that changes the
-/// letter case of several names is taken back even if it was finished or never
-/// started, because the disk shows no difference.
+/// Hidden temporary files of a copy are not looked at.
 pub fn repair(lot: &[Begun], work: Work, find: impl Fn(&Path) -> Option<Found>) -> Vec<Repair> {
     match work {
         // A single step that is done or not.
@@ -92,11 +98,23 @@ fn is_respelling(from: &Path, to: &Path) -> bool {
     from.parent() == to.parent() && fold(name_of(from)) == fold(name_of(to))
 }
 
-/// Whether two names, or two paths through a link, lead to one file.
-fn is_one_file(a: (&Path, Found), b: (&Path, Found)) -> bool {
-    // exFAT makes up new numbers for empty files, so those prove nothing.
-    let are_empty = a.1.size == 0 && b.1.size == 0;
-    a.1.file == b.1.file || (are_empty && is_respelling(a.0, b.0))
+fn spelled(path: &Path) -> String {
+    Spellings::key(&folder_key(path), name_of(path))
+}
+
+/// The file at `path`, but not one that belongs to another of `places`, whose
+/// name differs only in letter case.
+fn find_there(
+    path: &Path,
+    places: &HashSet<String>,
+    find: impl Fn(&Path) -> Option<Found>,
+) -> Option<Found> {
+    let found = find(path)?;
+    let is_other = found.name.to_str().is_some_and(|name| {
+        !is_same_spelling(name, name_of(path))
+            && places.contains(&spelled(&path.with_file_name(name)))
+    });
+    (!is_other).then_some(found)
 }
 
 /// What a unit has at a place after some of its steps.
@@ -143,12 +161,16 @@ type Possible = Vec<Option<Vec<State>>>;
 impl<'a> Lot<'a> {
     fn new(lot: &'a [Begun], find: impl Fn(&Path) -> Option<Found>) -> Self {
         let mut disk = Disk::default();
+        let steps = || lot.iter().flat_map(|b| &b.unit.steps);
+        let places = steps().flat_map(|s| [Some(&s.from), s.to.as_ref()]);
+        let places: HashSet<String> = places.flatten().map(|p| spelled(p)).collect();
+        let find = |path: &Path| find_there(path, &places, &find);
         let mut units: Vec<Judged> = Vec::new();
         for begun in lot {
             let steps = &begun.unit.steps;
             let moves = steps.iter().map(|step| Move {
-                from: disk.look(&step.from, &find),
-                to: step.to.as_deref().map(|to| disk.look(to, &find)),
+                from: disk.look(&step.from, find),
+                to: step.to.as_deref().map(|to| disk.look(to, find)),
                 can_claim: step
                     .to
                     .as_deref()
@@ -332,8 +354,9 @@ impl<'a> Lot<'a> {
             match (own, b.1.shared[other]) {
                 (Own::File(_), Own::File(_)) => false,
                 (Own::Nothing(a), Own::Nothing(b)) => {
-                    let is_claim = |found: Found| found.size == 0 && (*a || b);
-                    self.visitors[place].len() > 2 || self.disk.found[place].is_none_or(is_claim)
+                    let is_claim = |found: &Found| found.size == 0 && (*a || b);
+                    let found = self.disk.found[place].as_ref();
+                    self.visitors[place].len() > 2 || found.is_none_or(is_claim)
                 }
                 _ => true,
             }
@@ -354,7 +377,7 @@ impl<'a> Lot<'a> {
         }
         let mut claims = state.claims.clone();
         for (&place, own) in unit.shared.iter().zip(&state.shared) {
-            let is_empty = self.disk.found[place].is_some_and(|f| f.size == 0);
+            let is_empty = self.disk.size(place) == Some(0);
             // Not if it can be an empty file of another photo, or claims the name
             // for one that comes after this one.
             let is_finished = state.done == unit.steps.len();
@@ -416,7 +439,7 @@ impl Judged<'_> {
                 claims: Vec::new(),
             };
             let fits = places.iter().zip(&own).all(|(&place, own)| {
-                let found = disk.found[place];
+                let found = disk.size(place);
                 let can_claim = claimed.contains(&Some(place));
                 let is_shared = visitors[place].len() > 1;
                 if is_shared {
@@ -425,14 +448,14 @@ impl Judged<'_> {
                         .push(own.map_or(Own::Nothing(can_claim), Own::File));
                 }
                 match (own, found) {
-                    (Some(size), found) => found.is_some_and(|f| f.size == *size),
+                    (Some(size), found) => found == Some(*size),
                     (None, None) => true,
                     // It must be what another unit has there.
                     (None, Some(found)) if is_shared => {
-                        found.size == 0 || disk.can_be_there(place, found.size)
+                        found == 0 || disk.can_be_there(place, found)
                     }
                     (None, Some(found)) => {
-                        let is_claim = found.size == 0 && can_claim;
+                        let is_claim = found == 0 && can_claim;
                         if is_claim {
                             state.claims.push(disk.paths[place].to_owned());
                         }
@@ -457,26 +480,22 @@ impl Judged<'_> {
     /// the names that are then only claimed.
     fn repair(&self, fitting: &[(usize, Vec<PathBuf>)], disk: &Disk) -> Repair {
         let steps = self.steps;
-        let has_alias = self.moves.iter().any(|m| m.to == Some(m.from));
         let is_whole = |done: usize| done == 0 || done == steps.len();
         let Some((done, claims)) = fitting.last() else {
             return Repair::Unclear(disk.unexpected(self));
         };
         // Photos of the same size that swap names look the same before and after.
-        // Steps that change only the case leave no trace. Taking back one that was
-        // not done changes nothing. A step of an empty file looks half done
-        // whether it is the name or the file that is still to go.
-        let is_certain = has_alias
-            || fitting.iter().all(|(d, _)| is_whole(*d))
+        // A step of an empty file looks half done whether it is the name or the
+        // file that is still to go.
+        let is_certain = fitting.iter().all(|(d, _)| is_whole(*d))
             || fitting
                 .windows(2)
                 .all(|pair| pair[1].0 - pair[0].0 == 1 && steps[pair[0].0].size == 0);
         if !is_certain {
             return Repair::Unclear(disk.unexpected(self));
         }
-        let is_untraceable = has_alias && fitting.len() > 1 && steps.len() > 1;
         let mut taken_back = Vec::new();
-        if !is_whole(*done) || is_untraceable {
+        if !is_whole(*done) {
             for step in steps[..*done].iter().rev() {
                 match back(step) {
                     Some(step) => taken_back.push(step),
@@ -506,20 +525,21 @@ struct Move {
     can_claim: bool,
 }
 
-/// Each place of a unit once, with what is there. On most drives `C.jpg` and
-/// `C.JPG` are one place.
+/// Each place of a unit once, with what is there.
 #[derive(Default)]
 struct Disk<'a> {
     paths: Vec<&'a Path>,
     found: Vec<Option<Found>>,
     index: HashMap<&'a Path, usize>,
-    /// Places by the name of the file.
-    similar: HashMap<String, Vec<usize>>,
     /// The sizes of the files that a unit can have there.
     sizes: HashMap<usize, HashSet<u64>>,
 }
 
 impl<'a> Disk<'a> {
+    fn size(&self, place: usize) -> Option<u64> {
+        self.found[place].as_ref().map(|f| f.size)
+    }
+
     fn can_be_there(&self, place: usize, size: u64) -> bool {
         self.sizes.get(&place).is_some_and(|s| s.contains(&size))
     }
@@ -528,19 +548,9 @@ impl<'a> Disk<'a> {
         if let Some(&known) = self.index.get(path) {
             return known;
         }
-        let found = find(path);
-        let similar = self.similar.entry(fold(name_of(path))).or_default();
-        let same = similar.iter().copied().find(|&other| {
-            let known = self.found[other].map(|f| (self.paths[other], f));
-            let pair = known.zip(found);
-            pair.is_some_and(|(known, found)| is_one_file(known, (path, found)))
-        });
-        let place = same.unwrap_or_else(|| {
-            self.paths.push(path);
-            self.found.push(found);
-            similar.push(self.paths.len() - 1);
-            self.paths.len() - 1
-        });
+        let place = self.paths.len();
+        self.paths.push(path);
+        self.found.push(find(path));
         self.index.insert(path, place);
         place
     }
@@ -548,7 +558,7 @@ impl<'a> Disk<'a> {
     /// The places of the files that are nowhere as expected, or else all those of
     /// the unit.
     fn unexpected(&self, unit: &Judged) -> Vec<PathBuf> {
-        let is_there = |path: usize, size| self.found[path].is_some_and(|f| f.size == size);
+        let is_there = |path: usize, size| self.size(path) == Some(size);
         let mut places = Vec::new();
         for (step, moved) in unit.steps.iter().zip(&unit.moves) {
             let is_at_from = is_there(moved.from, step.size);
@@ -570,42 +580,47 @@ impl<'a> Disk<'a> {
 /// All copies get their names, in order, before the first source is removed.
 fn repair_copy(begun: &Begun, work: Work, find: impl Fn(&Path) -> Option<Found>) -> Repair {
     let steps = &begun.unit.steps;
+    let ends = |step: &Step| {
+        [Some(step.from.clone()), step.to.clone()]
+            .into_iter()
+            .flatten()
+    };
+    if begun.placed.len() != steps.len() || steps.iter().any(|s| s.to.is_none()) {
+        return Repair::Unclear(steps.iter().flat_map(ends).collect());
+    }
     let mut unclear = Vec::new();
-    let mut lost_unless_complete = Vec::new();
-    let mut unproven = Vec::new();
+    let mut gone = Vec::new();
     let mut to_compare = Vec::new();
     let mut copies = Vec::new();
     let mut claims = Vec::new();
     let mut is_next_claimed = true;
     let mut copied = 0;
-    for (index, step) in steps.iter().enumerate() {
-        let Some(to) = &step.to else {
-            return Repair::Unclear(vec![step.from.clone()]);
-        };
-        let places = [step.from.clone(), to.clone()];
+    for (step, placed) in steps.iter().zip(&begun.placed) {
+        let Some(to) = &step.to else { continue };
         let source = find(&step.from);
-        let placed = begun.placed.get(index).copied().flatten();
         let copy = find(to).filter(|copy| {
             // Another path to the source is no copy, whose source could go.
-            !source.is_some_and(|source| is_one_file((&step.from, source), (to, *copy)))
+            source
+                .as_ref()
+                .is_none_or(|source| source.file != copy.file)
         });
-        // A file of someone else, which came before the copy had its name. The
-        // number of an empty file does not last.
-        let is_foreign = |copy: &Found| copy.size > 0 && placed.is_some_and(|p| p != copy.file);
-        let copy = copy.filter(|copy| !is_foreign(copy));
-        let is_copied = copy.is_some_and(|c| c.size == step.size);
-        let is_empty = copy.is_some_and(|c| c.size == 0);
-        if source.is_some_and(|s| s.size != step.size)
-            || (copy.is_some() && !is_copied && !is_empty)
+        let is_empty = copy.as_ref().is_some_and(|c| c.size == 0);
+        // The number of an empty file does not last on exFAT.
+        let is_ours = |c: &Found| c.size == step.size && (c.size == 0 || *placed == Some(c.file.1));
+        let is_copied = copy.as_ref().is_some_and(is_ours);
+        // A file that is not the copy may be the only one of someone else.
+        let is_known = copy.is_none() || is_copied || is_empty;
+        if source.as_ref().is_some_and(|s| s.size != step.size)
+            || !is_known
             || (source.is_none() && !is_copied)
         {
-            unclear.extend(places);
+            unclear.extend(ends(step));
             continue;
         }
         if source.is_some() {
             to_compare.push(step.clone());
         } else {
-            lost_unless_complete.extend(places.clone());
+            gone.extend(ends(step));
         }
         if is_empty && is_next_claimed {
             claims.push(to.clone());
@@ -614,9 +629,6 @@ fn repair_copy(begun: &Begun, work: Work, find: impl Fn(&Path) -> Option<Found>)
             copied += 1;
             if step.size > 0 {
                 copies.extend(to_trash(step));
-                if placed.is_none() {
-                    unproven.extend(places);
-                }
             }
         } else {
             // The names after this one were not claimed yet.
@@ -633,12 +645,8 @@ fn repair_copy(begun: &Begun, work: Work, find: impl Fn(&Path) -> Option<Found>)
             Repair::InBothPlaces { to_compare }
         };
     }
-    if !lost_unless_complete.is_empty() {
-        return Repair::Unclear(lost_unless_complete);
-    }
-    if !unproven.is_empty() {
-        // It may be the only file of someone else.
-        return Repair::Unclear(unproven);
+    if !gone.is_empty() {
+        return Repair::Unclear(gone);
     }
     // The last one first, so that a repair that is cut off can be judged, too.
     claims.reverse();

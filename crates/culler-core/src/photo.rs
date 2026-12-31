@@ -16,13 +16,13 @@ pub struct SidecarPath {
     pub exists: bool,
 }
 
-/// What a scan found out about `NAME.xmp`, for several photos called NAME.
+/// What a scan found out about `NAME.xmp`, for the photos called NAME.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SharedSidecar {
-    /// There is none, or only one photo has this name.
+    /// There is none.
     #[default]
     None,
-    /// It belongs to one of them.
+    /// It belongs to one of them, or to the only one.
     Known,
     /// It cannot be read, or names a file type that none of them has.
     Unclear,

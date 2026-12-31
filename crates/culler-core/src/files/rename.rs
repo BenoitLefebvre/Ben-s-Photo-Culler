@@ -387,7 +387,7 @@ impl Parking {
                     _ => format!(" (renaming {number})"),
                 };
                 let base = format!("{}{addition}", shortened(group, addition.len()));
-                // Already done once for the new name, so this cannot fail.
+                // Already done once for another name, so this cannot fail.
                 let names = group.renamed(Some(&base), false).unwrap_or_default();
                 let folder = folder_key(group.primary());
                 let new = names.iter().map(String::as_str);

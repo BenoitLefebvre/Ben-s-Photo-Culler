@@ -1,20 +1,16 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use culler_xmp::XmpData;
-
-use super::group::Listing;
 use super::rename::{Change, needs, occupied_by, taken, units};
 use super::transfer::to_trash;
 use super::{
-    CHANGED, Entry, FILE_COMPANIONS, FilePlan, Group, Member, NEEDED, Role, Skipped, Spellings,
-    Step, Unit, Work, distinct, file_key, fold, folder_key, has_extension, is_photo, name_of,
+    BASE_COMPANIONS, Entry, FILE_COMPANIONS, FilePlan, Group, Member, NEEDED, Role, Skipped,
+    Spellings, Unit, Work, claims, file_key, fold, folder_key, has_extension, is_photo, name_of,
     stem_of, unclear,
 };
-use crate::{FileKind, Photo, PhotoId, SharedSidecar, SidecarPath, kind_of, scan};
+use crate::{FileKind, PhotoId, kind_of};
 
 /// A unit that was carried out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,22 +27,46 @@ pub struct Done {
 pub struct Stamp {
     pub size: u64,
     pub modified: SystemTime,
-    /// Drive and file number.
-    pub file: (u64, u64),
+    /// Without that of the drive, which is another one each time that the drive
+    /// is plugged in.
+    pub number: u64,
+}
+
+impl Stamp {
+    /// The number of an empty file does not last on exFAT.
+    fn is_file(&self, entry: &Entry) -> bool {
+        self.number == entry.file.1 || (self.size == 0 && entry.size == 0)
+    }
+
+    fn is_unchanged(&self, entry: &Entry) -> bool {
+        self.is_file(entry) && self.size == entry.size && self.modified == entry.modified
+    }
+}
+
+/// All files that are now in a folder. Leave out a folder that cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folder {
+    /// Spelled as in the steps.
+    pub path: PathBuf,
+    pub files: Vec<Entry>,
 }
 
 const JOINED: &str = "another photo has the same name now";
 const GONE: &str = "it is no longer there";
+const CHANGED: &str = "it has changed since";
+const REPLACED: &str = "this photo was replaced by another one with the same name";
+const TOGETHER: &str = "another photo that shared its name cannot go back";
 
-/// The plan that takes `done` back, the last unit first. `listing` has all files
-/// that are now in the folders where the photos were and where they are. The
-/// Trash need not be listed: that its files are still there must be seen on the
-/// disk.
+/// The plan that takes `done` back, the last unit first. `listing` has the
+/// folders where the photos were and where they are, all but the Trash: that the
+/// files there are still the same must be seen on the disk.
 ///
-/// Sidecars and companions that a photo got since go back with it. What cannot
-/// go back is in `skipped`, such as a copy that has changed or a photo whose old
-/// name is taken.
-pub fn plan_undo(work: Work, done: &[Done], listing: &[Entry]) -> FilePlan {
+/// Photos that shared a name, before or after the work, go back together or
+/// not at all. They stay if a file of theirs is gone, if a photo changed, or if
+/// another photo has come to have their name at either place. Then `skipped`
+/// says why. Sidecars and companions that are new or changed go back with their
+/// photo; copies stay if they have any.
+pub fn plan_undo(work: Work, done: &[Done], listing: &[Folder]) -> FilePlan {
     let mut plan = FilePlan {
         work: match work {
             Work::Move | Work::Trash => Work::Move,
@@ -64,36 +84,36 @@ pub fn plan_undo(work: Work, done: &[Done], listing: &[Entry]) -> FilePlan {
         plan.units = done.iter().rev().map(|d| d.unit.clone()).collect();
         return plan;
     }
-    let past = Past::new(done, &mut plan.skipped);
-    let groups = if work == Work::Trash {
-        past.in_trash()
-    } else {
-        past.groups(listing, &mut plan.skipped)
-    };
-    let groups = distinct(&groups, &mut plan.skipped);
-    if work == Work::Copy {
-        let now: HashMap<&Path, &Entry> = listing.iter().map(|e| (e.path.as_path(), e)).collect();
-        for group in &groups {
-            if past.is_unchanged(group, &now) {
-                plan.units.push(Unit {
-                    photos: past.ids(group),
-                    ..to_trash(group)
-                });
-                plan.left.extend(group.left.iter().cloned());
-            } else {
-                plan.skipped.extend(group.skipped("it has changed since"));
+    let past = Past::new(work, done, listing);
+    let mut families = past.families();
+    let mut sets = Vec::new();
+    for family in &mut families {
+        let found = past.check(family).and_then(|()| past.sets(family));
+        match found {
+            Ok(found) => sets.push(found),
+            Err((unit, reason)) => {
+                sets.push(Vec::new());
+                family.refuse(unit, reason);
             }
         }
-        return plan;
     }
-    past.bring_back(&groups, listing, &mut plan);
+    if work == Work::Copy {
+        let units = sets.iter().flatten().map(|set| Unit {
+            photos: past.ids(set),
+            ..to_trash(&set.group)
+        });
+        plan.units = units.collect();
+    } else {
+        plan.units = past.bring_back(&mut families, &sets);
+    }
+    plan.skipped = past.skipped(&families);
     plan
 }
 
 /// Where a file was, and where the work put it.
 struct Moved {
     from: PathBuf,
-    to: PathBuf,
+    to: Option<PathBuf>,
     role: Role,
     size: u64,
     stamp: Option<Stamp>,
@@ -101,12 +121,54 @@ struct Moved {
     unit: usize,
 }
 
+impl Moved {
+    fn to(&self) -> &Path {
+        self.to.as_deref().unwrap_or(&self.from)
+    }
+}
+
+/// Units with photos that shared a name.
+struct Family {
+    /// The last one first.
+    units: Vec<usize>,
+    /// Why it stays, and the unit that is the cause, if it is one of them.
+    refused: Option<(Option<usize>, String)>,
+}
+
+impl Family {
+    fn refuse(&mut self, unit: usize, reason: String) {
+        self.refused = Some((Some(unit), reason));
+    }
+}
+
+/// Photos of a family that shared a name before the work as well as after it,
+/// with all their files.
+struct Set {
+    units: Vec<usize>,
+    group: Group,
+    /// The old places of the members.
+    to: Vec<PathBuf>,
+}
+
+impl Set {
+    fn base(&self) -> &str {
+        self.to.first().map_or("", |p| stem_of(name_of(p)))
+    }
+}
+
 struct Past<'a> {
+    work: Work,
     done: &'a [Done],
-    files: Vec<Moved>,
-    /// The files by the key of the place where they were put.
-    index: HashMap<String, usize>,
-    /// The keys of the places where they were.
+    /// For each unit, its files, the main one first.
+    files: Vec<Vec<Moved>>,
+    folders: HashSet<String>,
+    entries: Vec<&'a Entry>,
+    /// The entries by name, letter case included.
+    present: HashMap<String, &'a Entry>,
+    /// The entries by what they keep others from using.
+    near: HashMap<String, Vec<&'a Entry>>,
+    /// The keys of the places where the files are now, and where they were.
+    ends: HashSet<String>,
     origins: HashSet<String>,
 }
 
@@ -119,521 +181,578 @@ fn key(path: &Path) -> String {
     file_key(&folder_key(path), name_of(path))
 }
 
-fn is_short(path: &Path, base: &str) -> bool {
-    has_extension(name_of(path), &["xmp"]) && fold(stem_of(name_of(path))) == fold(base)
+fn spelled(path: &Path) -> String {
+    Spellings::key(&folder_key(path), name_of(path))
 }
 
+fn claims_of(path: &Path) -> Vec<String> {
+    claims(&folder_key(path), name_of(path))
+}
+
+fn is_sidecar(path: &Path) -> bool {
+    has_extension(name_of(path), &["xmp"])
+}
+
+/// Whether `path` is `NAME.EXT.*` of the photo at `photo`, in the same folder.
+fn is_named_after(path: &Path, photo: &Path) -> bool {
+    path.parent() == photo.parent() && fold(stem_of(name_of(path))) == fold(name_of(photo))
+}
+
+fn is_raw(photo: &Moved) -> bool {
+    kind_of(&photo.from) == Some(FileKind::Raw)
+}
+
+/// The photos in `photos`, which share a name, without the partners of a raw
+/// file, that one first.
+fn primaries<'b>(photos: &[&'b Moved]) -> Vec<&'b Moved> {
+    let is_partner = |photo: &Moved| {
+        let kind = kind_of(&photo.from);
+        matches!(kind, Some(FileKind::Jpeg | FileKind::Heif))
+            && photos.iter().any(|raw| {
+                raw.unit == photo.unit && is_raw(raw) && place(&raw.from) == place(&photo.from)
+            })
+    };
+    let mut found: Vec<&Moved> = photos.iter().copied().filter(|p| !is_partner(p)).collect();
+    found.sort_by_key(|p| !is_raw(p));
+    found
+}
+
+type Refusal = (usize, String);
+
 impl<'a> Past<'a> {
-    fn new(done: &'a [Done], skipped: &mut Vec<Skipped>) -> Self {
-        let mut files: Vec<Moved> = Vec::new();
-        for (unit, done) in done.iter().enumerate().rev() {
-            let start = files.len();
-            let steps = &done.unit.steps;
-            if steps.iter().any(|s| s.to.is_none()) {
-                let photo = steps.iter().rfind(|s| s.role == Role::Photo);
-                skipped.extend(photo.or(steps.first()).map(|step| Skipped {
-                    photo: step.from.clone(),
-                    reason: "it is not known where it is now".to_owned(),
-                }));
-                continue;
-            }
-            // A file that stepped aside for a moment has two steps.
-            let mut places: HashMap<&Path, usize> = HashMap::new();
-            for (index, step) in steps.iter().enumerate() {
-                let Some(to) = &step.to else { continue };
-                let stamp = done.stamps.get(index).copied();
-                let file = places.remove(step.from.as_path()).unwrap_or_else(|| {
-                    files.push(Moved {
-                        from: step.from.clone(),
-                        to: PathBuf::new(),
-                        role: step.role,
-                        size: step.size,
-                        stamp,
-                        unit,
-                    });
-                    files.len() - 1
-                });
-                files[file].to.clone_from(to);
-                files[file].stamp = stamp;
-                places.insert(to, file);
-            }
-            // The main file comes first in a group, and last or first in a unit.
-            let is_first = |s: Option<&Step>| s.is_some_and(|s| s.role == Role::Photo);
-            if !is_first(steps.first()) {
-                files[start..].reverse();
+    fn new(work: Work, done: &'a [Done], listing: &'a [Folder]) -> Self {
+        let files: Vec<Vec<Moved>> = (0..).zip(done).map(|(i, d)| moved(i, d)).collect();
+        let entries = listing.iter().flat_map(|f| &f.files);
+        let entries: Vec<&Entry> = entries
+            .filter(|e| !name_of(&e.path).is_empty() && !name_of(&e.path).starts_with('.'))
+            .collect();
+        let mut near: HashMap<String, Vec<&Entry>> = HashMap::new();
+        for &entry in &entries {
+            for key in occupied_by(&entry.path) {
+                near.entry(key).or_default().push(entry);
             }
         }
+        let folder = |f: &Folder| folder_key(&f.path.join("x"));
         Self {
+            work,
             done,
-            index: (0..).zip(&files).map(|(i, f)| (key(&f.to), i)).collect(),
-            origins: files.iter().map(|f| key(&f.from)).collect(),
+            folders: listing.iter().map(folder).collect(),
+            present: entries.iter().map(|e| (spelled(&e.path), *e)).collect(),
+            entries,
+            near,
+            ends: files.iter().flatten().map(|f| spelled(f.to())).collect(),
+            origins: files.iter().flatten().map(|f| key(&f.from)).collect(),
             files,
         }
     }
 
-    fn find(&self, path: &Path) -> Option<&Moved> {
-        self.index.get(&key(path)).map(|&index| &self.files[index])
+    fn families(&self) -> Vec<Family> {
+        let mut parent: Vec<usize> = (0..self.done.len()).collect();
+        let root = |parent: &[usize], mut unit: usize| {
+            while parent[unit] != unit {
+                unit = parent[unit];
+            }
+            unit
+        };
+        let mut known: HashMap<(bool, String), usize> = HashMap::new();
+        for unit in (0..self.done.len()).rev() {
+            let photos = self.files[unit].iter().filter(|f| f.role == Role::Photo);
+            for photo in photos {
+                let from = claims_of(&photo.from).into_iter().map(|c| (false, c));
+                // Names in the Trash mean nothing.
+                let to = (self.work != Work::Trash).then(|| claims_of(photo.to()));
+                let to = to.into_iter().flatten().map(|c| (true, c));
+                for claim in from.chain(to) {
+                    let other = *known.entry(claim).or_insert(unit);
+                    let (a, b) = (root(&parent, unit), root(&parent, other));
+                    parent[a.min(b)] = a.max(b);
+                    parent[unit] = a.max(b);
+                }
+            }
+        }
+        let mut families: Vec<Family> = Vec::new();
+        let mut index: HashMap<usize, usize> = HashMap::new();
+        for unit in (0..self.done.len()).rev() {
+            let family = *index.entry(root(&parent, unit)).or_insert_with(|| {
+                families.push(Family {
+                    units: Vec::new(),
+                    refused: None,
+                });
+                families.len() - 1
+            });
+            families[family].units.push(unit);
+        }
+        families
     }
 
-    fn units(&self, group: &Group) -> BTreeSet<usize> {
-        let photos = group.members.iter().filter(|m| m.role == Role::Photo);
-        photos
-            .filter_map(|m| self.find(&m.path))
-            .map(|f| f.unit)
-            .collect()
+    fn photos(&self, family: &Family) -> Vec<&Moved> {
+        let files = family.units.iter().flat_map(|&unit| &self.files[unit]);
+        files.filter(|f| f.role == Role::Photo).collect()
     }
 
-    fn ids(&self, group: &Group) -> Vec<PhotoId> {
-        let units = self.units(group);
-        let ids = units
-            .iter()
-            .rev()
-            .flat_map(|&unit| &self.done[unit].unit.photos);
+    fn ids(&self, set: &Set) -> Vec<PhotoId> {
+        let units = set.units.iter();
+        let ids = units.flat_map(|&unit| &self.done[unit].unit.photos);
         ids.copied().collect()
     }
 
-    /// What each unit put in the Trash, whose names there mean nothing.
-    fn in_trash(&self) -> Vec<Group> {
-        let units = self.files.chunk_by(|a, b| a.unit == b.unit);
-        let group = |files: &[Moved]| {
-            let mut members: Vec<Member> = files
-                .iter()
-                .map(|file| Member {
-                    path: file.to.clone(),
-                    role: file.role,
-                    size: file.stamp.map_or(file.size, |s| s.size),
-                })
-                .collect();
-            members.sort_by_key(|m| m.role != Role::Photo);
-            Group {
-                id: PhotoId(0),
-                members,
-                left: Vec::new(),
-                beside: Vec::new(),
-                unclear: None,
-                with: Vec::new(),
+    /// Whether all that was moved is still there, and nobody came to it.
+    fn check(&self, family: &Family) -> Result<(), Refusal> {
+        for &unit in &family.units {
+            let files = &self.files[unit];
+            self.check_files(files).map_err(|reason| (unit, reason))?;
+            if self.work == Work::Trash {
+                continue;
             }
-        };
-        units.map(group).collect()
-    }
-
-    /// The photos as a scan would find them now, with all their files.
-    fn groups(&self, listing: &[Entry], skipped: &mut Vec<Skipped>) -> Vec<Group> {
-        let folders: HashSet<String> = self.files.iter().map(|f| folder_key(&f.to)).collect();
-        let mut present: BTreeMap<String, Vec<&Entry>> = BTreeMap::new();
-        for entry in listing {
-            let folder = folder_key(&entry.path);
-            if folders.contains(&folder) && !name_of(&entry.path).starts_with('.') {
-                present.entry(folder).or_default().push(entry);
-            }
-        }
-        // Each with its unit and the number of its photo files that were moved.
-        let mut found: Vec<(usize, usize, Photo)> = Vec::new();
-        let mut seen = HashSet::new();
-        // The units that still have a photo under some base name.
-        let mut owners = HashSet::new();
-        for entries in present.into_values() {
-            let (sidecars, others): (Vec<&Entry>, Vec<&Entry>) = entries
-                .into_iter()
-                .partition(|e| has_extension(name_of(&e.path), &["xmp"]));
-            let photos = others.into_iter().filter_map(photo).collect();
-            let sidecars = sidecars.into_iter().map(|e| e.path.clone()).collect();
-            // Which of several photos owns a sidecar is found out from `files`.
-            let photos = scan::arrange(photos, sidecars, |_| Err(io::ErrorKind::Other.into()));
-            for photo in photos {
-                let paths = || std::iter::once(&photo.primary).chain(&photo.paired);
-                let files: Vec<&Moved> = paths().filter_map(|p| self.find(p)).collect();
-                let Some(file) = files.first() else {
-                    continue;
+            for photo in files.iter().filter(|f| f.role == Role::Photo) {
+                let near = claims_of(photo.to());
+                let mut near = near.iter().filter_map(|key| self.near.get(key)).flatten();
+                let is_stranger = |entry: &&Entry| {
+                    is_photo(name_of(&entry.path))
+                        && !self.ends.contains(&spelled(&entry.path))
+                        && !self.is_unmoved(family, &entry.path)
                 };
-                seen.extend(files.iter().map(|f| f.unit));
-                owners.extend(files.iter().map(|f| (f.unit, place(&f.to))));
-                // Its spelling was the new one already.
-                let beside = &self.done[file.unit].unit.beside;
-                let is_unmoved = |path: &PathBuf| beside.iter().any(|b| key(b) == key(path));
-                let is_own = |path: &PathBuf| self.find(path).is_some() || is_unmoved(path);
-                if !paths().all(is_own) || files.iter().any(|f| f.unit != file.unit) {
-                    skipped.push(Skipped {
-                        photo: file.to.clone(),
-                        reason: JOINED.to_owned(),
-                    });
-                    continue;
+                if near.any(is_stranger) {
+                    return Err((unit, JOINED.to_owned()));
                 }
-                found.push((file.unit, files.len(), photo));
             }
         }
-        for unit in (0..self.done.len()).rev().filter(|u| !seen.contains(u)) {
-            let photo = self.files.iter().find(|f| f.unit == unit);
-            skipped.extend(photo.map(|file| Skipped {
-                photo: file.to.clone(),
-                reason: GONE.to_owned(),
-            }));
-        }
-        found.sort_by(|a, b| {
-            let order =
-                |(unit, _, photo): &(usize, usize, Photo)| (Reverse(*unit), photo.primary.clone());
-            order(a).cmp(&order(b))
-        });
+        Ok(())
+    }
 
-        // How many photo files each unit put under one base name.
-        let mut counts: HashMap<(usize, String), usize> = HashMap::new();
-        for file in self.files.iter().filter(|f| f.role == Role::Photo) {
-            *counts.entry((file.unit, place(&file.to))).or_default() += 1;
+    fn check_files(&self, files: &[Moved]) -> Result<(), String> {
+        if files.iter().any(|f| f.to.is_none()) {
+            return Err("it is not known where it is now".to_owned());
         }
-        let shared: HashMap<String, &Moved> = self
-            .files
-            .iter()
-            .filter(|f| has_extension(name_of(&f.to), &["xmp"]))
-            .map(|f| (place(&f.to), f))
-            .collect();
-        let listing = Listing::new(listing);
-        let mut groups = Vec::new();
-        for (unit, count, mut photo) in found {
-            let place = place(&photo.primary);
-            if let Some(sidecar) = shared.get(&place) {
-                if sidecar.unit != unit {
-                    // Without its photo it is nobody's.
-                    if owners.contains(&(sidecar.unit, place)) {
-                        photo.shared_sidecar = SharedSidecar::Known;
-                    }
-                } else if counts[&(unit, place)] == count {
-                    // Not one of two photos that share it, nobody knows how.
-                    photo.shared_sidecar = SharedSidecar::Known;
-                    photo.sidecar = SidecarPath {
-                        path: sidecar.to.clone(),
-                        exists: true,
-                    };
+        for file in files {
+            let ends = [Some(file.from.as_path()), file.to.as_deref()];
+            let ends = &ends[..if self.work == Work::Trash { 1 } else { 2 }];
+            for path in ends.iter().flatten() {
+                if !self.folders.contains(&folder_key(path)) {
+                    let folder = path.parent().unwrap_or(Path::new(""));
+                    return Err(format!("the folder {} cannot be read", folder.display()));
                 }
             }
-            // Only the spelling was changed, beside a photo with a sidecar.
-            let sidecar = key(&photo.primary.with_extension("xmp"));
-            let mut beside = self.done[unit].unit.beside.iter().map(|p| key(p));
-            if beside.any(|b| b == sidecar) && !self.origins.contains(&sidecar) {
-                photo.shared_sidecar = SharedSidecar::Known;
+        }
+        if self.work == Work::Trash {
+            return Ok(());
+        }
+        for file in files {
+            let name = name_of(file.to());
+            let is_photo = file.role == Role::Photo;
+            let Some(entry) = self.present.get(&spelled(file.to())) else {
+                return Err(if is_photo {
+                    GONE.to_owned()
+                } else {
+                    format!("{name} is no longer there")
+                });
+            };
+            if entry.is_link {
+                return Err(format!("{name} is a link"));
             }
-            match listing.group(&photo) {
-                Ok(group) => groups.push(group),
-                Err(reason) => skipped.push(Skipped {
-                    photo: photo.primary,
-                    reason: if reason == CHANGED {
-                        JOINED.to_owned()
-                    } else {
-                        reason
+            let is_same = |is_same: fn(&Stamp, &Entry) -> bool| {
+                file.stamp.is_some_and(|stamp| is_same(&stamp, entry))
+            };
+            if is_photo && self.work != Work::Copy && !is_same(Stamp::is_file) {
+                return Err(REPLACED.to_owned());
+            }
+            if (is_photo || self.work == Work::Copy) && !is_same(Stamp::is_unchanged) {
+                return Err(CHANGED.to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `path` was beside the photos before the work and never moved.
+    fn is_unmoved(&self, family: &Family, path: &Path) -> bool {
+        let mut beside = self.beside(family).map(|b| spelled(b));
+        beside.any(|b| b == spelled(path)) && !self.origins.contains(&key(path))
+    }
+
+    fn beside(&self, family: &Family) -> impl Iterator<Item = &'a PathBuf> {
+        let done = self.done;
+        let units = family.units.clone().into_iter();
+        units.flat_map(|unit| &done[unit].unit.beside)
+    }
+
+    /// The photos of `family` with their files, each with its old name or, if it
+    /// is new, the one that it is to have.
+    fn sets(&self, family: &Family) -> Result<Vec<Set>, Refusal> {
+        let photos = self.photos(family);
+        let mut sets: Vec<Set> = Vec::new();
+        let mut index: HashMap<[String; 2], usize> = HashMap::new();
+        let mut add = |photo: &Moved, member: Member, to: PathBuf| {
+            let is_trash = self.work == Work::Trash;
+            let now = if is_trash { &photo.from } else { photo.to() };
+            let places = [place(&photo.from), place(now)];
+            let set = *index.entry(places).or_insert_with(|| {
+                sets.push(Set {
+                    units: Vec::new(),
+                    group: Group {
+                        id: PhotoId(0),
+                        members: Vec::new(),
+                        left: Vec::new(),
+                        beside: Vec::new(),
+                        unclear: None,
+                        with: Vec::new(),
                     },
-                }),
+                    to: Vec::new(),
+                });
+                sets.len() - 1
+            });
+            let set = &mut sets[set];
+            if !set.units.contains(&photo.unit) {
+                set.units.push(photo.unit);
             }
-        }
-        groups
-    }
-
-    /// Whether the copies in `group` are all that is there, as they were made.
-    fn is_unchanged(&self, group: &Group, now: &HashMap<&Path, &Entry>) -> bool {
-        group.members.iter().all(|member| {
-            let stamp = self.find(&member.path).and_then(|f| f.stamp);
-            let entry = now.get(member.path.as_path());
-            stamp.zip(entry).is_some_and(|(stamp, entry)| {
-                stamp.size == entry.size
-                    && stamp.modified == entry.modified
-                    // exFAT makes up new numbers for empty files.
-                    && (stamp.file == entry.file || stamp.size == 0)
-            })
-        })
-    }
-
-    fn bring_back(&self, groups: &[Group], listing: &[Entry], plan: &mut FilePlan) {
-        let leaving: HashSet<&Path> = groups
-            .iter()
-            .flat_map(|g| g.members.iter().map(|m| m.path.as_path()))
-            .collect();
-        let staying: Vec<&Entry> = listing
-            .iter()
-            .filter(|e| !leaving.contains(e.path.as_path()))
-            .collect();
-        // How many photos will have, or have a claim to, each base name.
-        let mut claimed: HashMap<String, usize> = HashMap::new();
-        // The base names of raw files, which take JPEGs as partners.
-        let mut raws = HashSet::new();
-        let mut claim = |path: &Path| {
-            let (folder, name) = (folder_key(path), name_of(path));
-            if kind_of(path) == Some(FileKind::Raw) {
-                raws.insert(format!("{folder}{}", fold(stem_of(name))));
-            }
-            for name in [stem_of(name), name] {
-                *claimed
-                    .entry(format!("{folder}{}", fold(name)))
-                    .or_default() += 1;
-            }
+            set.group.members.push(member);
+            set.to.push(to);
         };
-        let is_photo_there = |e: &&&Entry| is_photo(name_of(&e.path));
-        staying
-            .iter()
-            .filter(is_photo_there)
-            .for_each(|e| claim(&e.path));
-        for group in groups {
-            let photos = group.members.iter().filter(|m| m.role == Role::Photo);
-            // Each pair counts once, since it shares what it has.
-            let mut bases = HashSet::new();
-            for file in photos.filter_map(|m| self.find(&m.path)) {
-                if bases.insert(fold(stem_of(name_of(&file.from)))) {
-                    claim(&file.from);
+        let mut sorted = primaries(&photos);
+        let is_primary = |p: &Moved| sorted.iter().any(|s| std::ptr::eq(*s, p));
+        let partners: Vec<&Moved> = photos.iter().copied().filter(|p| !is_primary(p)).collect();
+        sorted.extend(partners);
+        for photo in sorted {
+            add(photo, self.member(photo), photo.from.clone());
+        }
+        for &unit in &family.units {
+            for file in self.files[unit].iter().filter(|f| f.role != Role::Photo) {
+                let own = || photos.iter().copied().filter(|p| p.unit == unit);
+                let is_short = |p: &&Moved| place(&p.from) == place(&file.from);
+                let is_near = |a: &Path, b: &Path| is_named_after(a, b) || place(a) == place(b);
+                let is_trash = self.work == Work::Trash;
+                let is_named = |p: &&Moved| is_named_after(&file.from, &p.from);
+                // Old and new name can each fit another photo, but not both.
+                let fitting = || {
+                    own().filter(|p| {
+                        is_near(&file.from, &p.from) && (is_trash || is_near(file.to(), p.to()))
+                    })
+                };
+                let owner = fitting().find(is_named).or_else(|| fitting().next());
+                let owner = owner.or_else(|| own().next());
+                let Some(owner) = owner else { continue };
+                let entry = self.present.get(&spelled(file.to()));
+                let is_unchanged = |e: &&Entry| file.stamp.is_some_and(|s| s.is_unchanged(e));
+                let mut to = file.from.clone();
+                // What it says can decide whose it is.
+                if self.work != Work::Trash
+                    && is_sidecar(&file.from)
+                    && !is_named_after(&file.from, &owner.from)
+                    && !entry.is_some_and(is_unchanged)
+                {
+                    let owners: Vec<&Moved> = own().filter(is_short).collect();
+                    let new = self.short(family, &photos, &owners, file.to());
+                    to = new.map_err(|e| (unit, e))?.unwrap_or(to);
                 }
+                add(owner, self.member(file), to);
             }
         }
-
-        // The units, and the base names, that miss a photo file.
-        let listed = listing.iter().map(|e| e.path.as_path());
-        // The Trash is not listed.
-        let present: HashSet<String> = listed.chain(leaving.iter().copied()).map(key).collect();
-        let photos = self.files.iter().filter(|f| f.role == Role::Photo);
-        let lost: HashSet<(usize, String)> = photos
-            .filter(|f| !present.contains(&key(&f.to)))
-            .map(|f| (f.unit, place(&f.from)))
-            .collect();
-
-        let mut changes: Vec<Change> = Vec::new();
-        for group in groups {
-            match self.change(group, &claimed, &raws, &lost) {
-                Ok(change) => changes.push(change),
-                Err(reason) => plan.skipped.extend(group.skipped(reason)),
-            }
-        }
-        // A sidecar that may name a lost partner is taken by the last photo beside
-        // it. So nobody leaves before it does.
-        let lost_units: HashSet<usize> = lost.iter().map(|(unit, _)| *unit).collect();
-        let orphans: HashMap<String, &Moved> = self
-            .files
-            .iter()
-            .filter(|f| has_extension(name_of(&f.to), &["xmp"]))
-            .filter(|f| lost_units.contains(&f.unit) && present.contains(&key(&f.to)))
-            .map(|f| (place(&f.to), f))
-            .collect();
-        let carried = |changes: &[Change]| -> HashMap<String, usize> {
-            let members = |(i, c): (usize, &Change)| {
-                let paths = c.group.members.iter().map(|m| key(&m.path));
-                paths.map(|key| (key, i)).collect::<Vec<_>>()
-            };
-            changes.iter().enumerate().flat_map(members).collect()
-        };
-        let going = carried(&changes);
-        changes.retain(|change| {
-            let orphan = orphans.get(&place(change.group.primary()));
-            let Some(orphan) = orphan.filter(|o| !going.contains_key(&key(&o.to))) else {
-                return true;
-            };
-            let reason = unclear(name_of(&orphan.to));
-            plan.skipped.extend(change.group.skipped(reason));
-            false
-        });
-        // Those that cannot go back stay as well.
-        let leaving: HashSet<&Path> = changes
-            .iter()
-            .flat_map(|c| c.group.members.iter().map(|m| m.path.as_path()))
-            .collect();
-        let staying: Vec<&Entry> = listing
-            .iter()
-            .filter(|e| !leaving.contains(e.path.as_path()))
-            .collect();
-        let mut ties = Vec::new();
-        let mut last: HashMap<usize, usize> = HashMap::new();
-        for (index, change) in changes.iter().enumerate() {
-            for unit in self.units(change.group) {
-                ties.extend(last.insert(unit, index).map(|other| (other, index)));
-            }
-        }
-        let going = carried(&changes);
-        for (index, change) in changes.iter().enumerate() {
-            let orphan = orphans.get(&place(change.group.primary()));
-            let carrier = orphan.and_then(|o| going.get(&key(&o.to)));
-            ties.extend(carrier.filter(|c| **c != index).map(|&c| (c, index)));
-        }
-        let needs = needs(&changes);
-        let refused = self.refused(&changes, &needs, &ties, &staying, listing);
-
-        // The others do not need any of the refused.
-        let mut place = vec![None; changes.len()];
-        let mut kept = Vec::new();
-        let mut kept_needs = Vec::new();
-        for ((index, change), reason) in changes.into_iter().enumerate().zip(refused) {
-            if let Some(reason) = reason {
-                plan.skipped.extend(change.group.skipped(reason));
-                continue;
-            }
-            place[index] = Some(kept.len());
-            plan.left.extend(change.group.left.iter().cloned());
-            kept.push(change);
-            kept_needs.push(&needs[index]);
-        }
-        let new = |index: &usize| place[*index];
-        let needs: Vec<Vec<usize>> = kept_needs
-            .into_iter()
-            .map(|needs| needs.iter().filter_map(new).collect())
-            .collect();
-        let ties: Vec<(usize, usize)> = ties
-            .iter()
-            .filter_map(|(a, b)| new(a).zip(new(b)))
-            .collect();
-        plan.units = units(&kept, &needs, &ties, listing);
-    }
-
-    /// The old names of a photo, and those that new files of it will have.
-    fn change<'b>(
-        &'b self,
-        group: &'b Group,
-        claimed: &HashMap<String, usize>,
-        raws: &HashSet<String>,
-        lost: &HashSet<(usize, String)>,
-    ) -> Result<Change<'b>, String> {
-        let photos = || group.members.iter().filter(|m| m.role == Role::Photo);
-        let origins: Vec<&Moved> = photos().filter_map(|m| self.find(&m.path)).collect();
-        let first = origins.first().ok_or(GONE)?;
-        let base = stem_of(name_of(&first.from));
-        let folder = folder_key(&first.from);
-        let now = group.base();
-        let keeps_base = folder_key(group.primary()) == folder && fold(now) == fold(base);
-        let is_alone = claimed.get(&format!("{folder}{}", fold(base))) <= Some(&1);
-        let origin = place(&first.from);
-        // Its sidecar may name the type of a partner that is gone, or be that of
-        // another photo that is gone.
-        let units = self.units(group);
-        let is_apart = |sidecar: &Moved| {
-            let mut units = units.iter().copied().chain([sidecar.unit]);
-            !is_alone && units.any(|unit| lost.contains(&(unit, origin.clone())))
-        };
-        let mut to = Vec::new();
-        for member in &group.members {
-            if let Some(file) = self.find(&member.path) {
-                if is_short(&file.from, base) && is_apart(file) {
-                    if !group.with.is_empty() {
-                        return Err(unclear(name_of(&member.path)));
+        if self.work != Work::Trash {
+            for entry in self.new_files(family, &photos) {
+                let found = self.new_name(family, &photos, entry);
+                if let Some((owner, to)) = found? {
+                    let member = Member {
+                        path: entry.path.clone(),
+                        role: if is_sidecar(&entry.path) {
+                            Role::Sidecar
+                        } else {
+                            Role::Companion
+                        },
+                        size: entry.size,
+                    };
+                    if self.work == Work::Copy {
+                        return Err((owner.unit, CHANGED.to_owned()));
                     }
-                    let name = format!("{}.xmp", name_of(&first.from));
-                    to.push(first.from.with_file_name(name));
-                    continue;
+                    if entry.is_link {
+                        let name = name_of(&entry.path);
+                        return Err((owner.unit, format!("{name} is a link")));
+                    }
+                    add(owner, member, to);
                 }
-                to.push(file.from.clone());
-                continue;
             }
-            if keeps_base && (is_alone || !is_short(&member.path, now)) {
-                // It may have been there before, spelled as it is.
-                to.push(member.path.clone());
-                continue;
+        }
+        self.check_names(family, &sets)?;
+        if !matches!(self.work, Work::Trash | Work::Copy) {
+            // They may have to step aside for a moment.
+            for set in &sets {
+                let names = set.group.renamed(Some("x"), false);
+                names.map_err(|reason| (set.units[0], reason))?;
             }
-            let name = name_of(&member.path);
-            let stem = fold(stem_of(name));
-            let owner = photos().find(|p| fold(name_of(&p.path)) == stem);
-            let owner = owner.and_then(|p| self.find(&p.path));
-            let ending = &name[stem_of(name).len()..];
-            let new = if let Some(owner) = owner {
-                format!("{}{ending}", name_of(&owner.from))
-            } else if !is_short(&member.path, now) {
-                format!("{base}{ending}")
-            } else {
-                let is_alike = |f: &&Moved| stem_of(name_of(&f.from)) == base;
-                match (is_alone, group.with.is_empty()) {
-                    (true, true) => format!("{base}.xmp"),
-                    // It is known here whose it is, but may not be there.
-                    (false, true) => format!("{}.xmp", name_of(&first.from)),
-                    (true, false) if origins.iter().all(is_alike) => format!("{base}.xmp"),
-                    (_, false) => return Err(unclear(name)),
-                }
-            };
-            to.push(first.from.with_file_name(new));
         }
-        // Its old names fitted together, even if they differ only in case.
-        let mut seen: HashSet<String> = HashSet::new();
-        let pairs = group.members.iter().zip(&to);
-        let (old, new): (Vec<_>, Vec<_>) =
-            pairs.partition(|(member, to)| self.find(&member.path).is_some_and(|f| f.from == **to));
-        seen.extend(old.iter().map(|(_, to)| key(to)));
-        // On a drive with `A.xmp` and `a.xmp` a new one can look like the old.
-        let places: HashSet<&PathBuf> = to.iter().collect();
-        if places.len() < to.len() || !new.iter().all(|(_, to)| seen.insert(key(to))) {
-            return Err("two of its files would get the same name".to_owned());
+        for set in &mut sets {
+            set.group.beside = self.neighbours(&set.group);
         }
-        // Photos that shared a name still did so before the work.
-        let is_together = |f: &&Moved| {
-            folder_key(&f.from) == folder && fold(stem_of(name_of(&f.from))) == fold(base)
-        };
-        if !origins.iter().all(is_together) {
-            return Err(JOINED.to_owned());
-        }
-        let kinds = || photos().filter_map(|m| kind_of(&m.path));
-        let has_lost_its_raw = kinds().all(|k| k != FileKind::Raw)
-            && kinds().any(|k| matches!(k, FileKind::Jpeg | FileKind::Heif))
-            && raws.contains(&format!("{folder}{}", fold(base)));
-        if has_lost_its_raw {
-            return Err(taken(name_of(&first.from)));
-        }
-        let mut change = Change::to(group, base, &folder, to);
-        change.ids = self.ids(group);
-        Ok(change)
+        Ok(sets)
     }
 
-    /// Why each of `changes` cannot be made.
-    fn refused(
+    fn member(&self, file: &Moved) -> Member {
+        let entry = self.present.get(&spelled(file.to()));
+        let stamp = file.stamp.map_or(file.size, |s| s.size);
+        Member {
+            path: file.to().to_owned(),
+            role: file.role,
+            size: entry.map_or(stamp, |e| e.size),
+        }
+    }
+
+    /// Fails if two files would come to one place. Old names can differ only in
+    /// letter case, on a drive that allows it.
+    fn check_names(&self, family: &Family, sets: &[Set]) -> Result<(), Refusal> {
+        let files = family.units.iter().flat_map(|&unit| &self.files[unit]);
+        let mut old: HashSet<String> = files.map(|f| spelled(&f.from)).collect();
+        let mut seen = HashSet::new();
+        let mut new = Vec::new();
+        for to in sets.iter().flat_map(|s| &s.to) {
+            if old.remove(&spelled(to)) {
+                seen.insert(key(to));
+            } else {
+                new.push(key(to));
+            }
+        }
+        if new.into_iter().all(|key| seen.insert(key)) {
+            Ok(())
+        } else {
+            let reason = "two of its files would get the same name";
+            Err((family.units[0], reason.to_owned()))
+        }
+    }
+
+    /// Files that are named like the photos at their new place, but came there
+    /// after them.
+    fn new_files(&self, family: &Family, photos: &[&Moved]) -> Vec<&'a Entry> {
+        let mut found: Vec<&Entry> = Vec::new();
+        let mut seen = HashSet::new();
+        let claims = photos.iter().flat_map(|p| claims_of(p.to()));
+        for entry in claims.filter_map(|c| self.near.get(&c)).flatten() {
+            let is_new = !is_photo(name_of(&entry.path))
+                && !self.ends.contains(&spelled(&entry.path))
+                && !self.is_unmoved(family, &entry.path);
+            if is_new && seen.insert(&entry.path) {
+                found.push(entry);
+            }
+        }
+        found.sort_by_key(|e| (!is_sidecar(&e.path), &e.path));
+        found
+    }
+
+    /// The photo that a new file goes with, and the name that it gets.
+    fn new_name<'b>(
         &self,
-        changes: &[Change],
-        needs: &[Vec<usize>],
-        ties: &[(usize, usize)],
-        staying: &[&Entry],
-        listing: &[Entry],
-    ) -> Vec<Option<String>> {
-        let present: HashSet<String> = listing.iter().map(|e| key(&e.path)).collect();
+        family: &Family,
+        photos: &[&'b Moved],
+        entry: &Entry,
+    ) -> Result<Option<(&'b Moved, PathBuf)>, Refusal> {
+        let path = &entry.path;
+        let name = name_of(path);
+        let is_base_companion = has_extension(name, &BASE_COMPANIONS);
+        if !is_base_companion {
+            if let Some(owner) = photos.iter().find(|p| is_named_after(path, p.to())) {
+                let ending = &name[stem_of(name).len()..];
+                let new = format!("{}{ending}", name_of(&owner.from));
+                return Ok(Some((owner, owner.from.with_file_name(new))));
+            }
+            let mut unmoved = self.beside(family).filter(|b| self.is_unmoved(family, b));
+            if unmoved.any(|b| is_named_after(path, b)) {
+                return Ok(None);
+            }
+        }
+        let sharing = photos.iter().filter(|p| place(p.to()) == place(path));
+        let sharing: Vec<&Moved> = sharing.copied().collect();
+        let Some(&owner) = primaries(&sharing).first() else {
+            return Ok(None);
+        };
+        if !is_base_companion && !is_sidecar(path) {
+            return Ok(None);
+        }
+        let is_shared = self
+            .beside(family)
+            .any(|b| is_photo(name_of(b)) && self.is_unmoved(family, b) && place(b) == place(path));
+        let new = if is_shared {
+            Err(unclear(name))
+        } else {
+            self.short(family, photos, &sharing, path)
+        };
+        match new {
+            Ok(Some(new)) => Ok(Some((owner, new))),
+            Ok(None) => {
+                let ending = &name[stem_of(name).len()..];
+                let new = format!("{}{ending}", stem_of(name_of(&owner.from)));
+                Ok(Some((owner, owner.from.with_file_name(new))))
+            }
+            Err(reason) => Err((owner.unit, reason)),
+        }
+    }
+
+    /// The name for the file at `path`, called `NAME.*` like all of `owners`.
+    /// `None` stands for their old base name: nobody else has a claim to it.
+    fn short(
+        &self,
+        family: &Family,
+        photos: &[&Moved],
+        owners: &[&Moved],
+        path: &Path,
+    ) -> Result<Option<PathBuf>, String> {
+        let refused = || unclear(name_of(path));
+        let mains = primaries(owners);
+        let main = mains.first().ok_or_else(refused)?;
+        let base = |p: &Moved| Spellings::key(&folder_key(&p.from), stem_of(name_of(&p.from)));
+        if mains.iter().any(|p| base(p) != base(main)) {
+            return Err(refused());
+        }
+        let is_claimed = |photo: &Path| claims_of(photo).contains(&place(&main.from));
+        let is_owner = |p: &Moved| owners.iter().any(|o| std::ptr::eq(*o, p));
+        let has_others = photos.iter().any(|p| !is_owner(p) && is_claimed(&p.from))
+            || self
+                .beside(family)
+                .any(|b| is_photo(name_of(b)) && !self.origins.contains(&key(b)) && is_claimed(b));
+        match (has_others, mains.len()) {
+            (false, _) => Ok(None),
+            // It is known here whose it is, but may not be there.
+            (true, 1) if is_sidecar(path) => {
+                let name = format!("{}.xmp", name_of(&main.from));
+                Ok(Some(main.from.with_file_name(name)))
+            }
+            (true, _) => Err(refused()),
+        }
+    }
+
+    /// The files of others that are named like the photos in `group`.
+    fn neighbours(&self, group: &Group) -> Vec<PathBuf> {
+        let photos = group.members.iter().filter(|m| m.role == Role::Photo);
+        let claims = photos.flat_map(|m| claims_of(&m.path));
+        let near = claims.filter_map(|c| self.near.get(&c)).flatten();
+        let own: HashSet<String> = group.members.iter().map(|m| spelled(&m.path)).collect();
+        let near = near.filter(|e| !own.contains(&spelled(&e.path)));
+        let mut near: Vec<PathBuf> = near.map(|e| e.path.clone()).collect();
+        near.sort_unstable();
+        near.dedup();
+        near
+    }
+
+    /// The units that give the photos their old names. Refuses the families whose
+    /// names are taken, and those that would need them to leave.
+    fn bring_back(&self, families: &mut [Family], sets: &[Vec<Set>]) -> Vec<Unit> {
+        let mut family_of = Vec::new();
+        let mut changes: Vec<Change> = Vec::new();
+        for (family, sets) in sets.iter().enumerate() {
+            for set in sets {
+                let folder = set.to.first().map_or(String::new(), |p| folder_key(p));
+                let mut change = Change::to(&set.group, set.base(), &folder, set.to.clone());
+                change.ids = self.ids(set);
+                changes.push(change);
+                family_of.push(family);
+            }
+        }
+        let leaving: HashSet<String> = changes
+            .iter()
+            .flat_map(|c| c.group.members.iter().map(|m| spelled(&m.path)))
+            .collect();
         let mut holders: HashMap<String, Vec<&Entry>> = HashMap::new();
-        for &entry in staying {
+        let staying = self.entries.iter().copied();
+        for entry in staying.filter(|e| !leaving.contains(&spelled(&e.path))) {
             for key in occupied_by(&entry.path) {
                 holders.entry(key).or_default().push(entry);
             }
-            let name = name_of(&entry.path);
-            if has_extension(name, &["xmp"]) {
-                let spelling = Spellings::key(&folder_key(&entry.path), stem_of(name));
+            if is_sidecar(&entry.path) {
+                let stem = stem_of(name_of(&entry.path));
+                let spelling = Spellings::key(&folder_key(&entry.path), stem);
                 holders
                     .entry(format!("{spelling}//"))
                     .or_default()
                     .push(entry);
             }
         }
-        let mut refused: Vec<Option<String>> = changes
-            .iter()
-            .map(|change| {
-                let is_free = self.is_free(change, &holders, &present);
-                (!is_free).then(|| taken(change.name()))
-            })
-            .collect();
+        let present: HashSet<String> = self.entries.iter().map(|e| key(&e.path)).collect();
+        for (change, &family) in changes.iter().zip(&family_of) {
+            let family = &mut families[family];
+            if family.refused.is_none() && !self.is_free(change, family, &holders, &present) {
+                let unit = self.unit_at(family, &change.to[0]);
+                family.refused = Some((unit, taken(change.name())));
+            }
+        }
 
-        let mut waiters = vec![Vec::new(); changes.len()];
-        for (index, needs) in needs.iter().enumerate() {
-            needs.iter().for_each(|&need| waiters[need].push(index));
+        let needs = needs(&changes);
+        let mut waiters = vec![Vec::new(); families.len()];
+        for (needs, &family) in needs.iter().zip(&family_of) {
+            let needed = needs.iter().map(|&need| family_of[need]);
+            needed.for_each(|need| waiters[need].push(family));
         }
-        for &(a, b) in ties {
-            waiters[a].push(b);
-            waiters[b].push(a);
-        }
-        let mut open: Vec<usize> = (0..changes.len())
-            .filter(|&i| refused[i].is_some())
+        let mut open: Vec<usize> = (0..families.len())
+            .filter(|&f| families[f].refused.is_some())
             .collect();
-        while let Some(index) = open.pop() {
-            for &waiter in &waiters[index] {
-                if refused[waiter].is_none() {
-                    refused[waiter] = Some(NEEDED.to_owned());
+        while let Some(family) = open.pop() {
+            for &waiter in &waiters[family] {
+                if families[waiter].refused.is_none() {
+                    families[waiter].refused = Some((None, NEEDED.to_owned()));
                     open.push(waiter);
                 }
             }
         }
-        refused
+
+        // The others do not need any of the refused.
+        let mut new = vec![0; changes.len()];
+        let mut kept = Vec::new();
+        let mut old = Vec::new();
+        let mut ties = Vec::new();
+        for (index, change) in changes.into_iter().enumerate() {
+            if families[family_of[index]].refused.is_some() {
+                continue;
+            }
+            new[index] = kept.len();
+            let last = old
+                .last()
+                .filter(|&&last| family_of[last] == family_of[index]);
+            ties.extend(last.map(|&last| (new[last], new[index])));
+            kept.push(change);
+            old.push(index);
+        }
+        let needs: Vec<Vec<usize>> = old
+            .iter()
+            .map(|&index| needs[index].iter().map(|&need| new[need]).collect())
+            .collect();
+        let listing: Vec<Entry> = self.entries.iter().map(|e| (*e).clone()).collect();
+        units(&kept, &needs, &ties, &listing)
+    }
+
+    fn unit_at(&self, family: &Family, from: &Path) -> Option<usize> {
+        let mut units = family.units.iter().copied();
+        units.find(|&unit| self.files[unit].iter().any(|f| f.from == from))
+    }
+
+    /// Each photo of the families that stay, with the reason.
+    fn skipped(&self, families: &[Family]) -> Vec<Skipped> {
+        let mut found = Vec::new();
+        for family in families {
+            let Some((cause, reason)) = &family.refused else {
+                continue;
+            };
+            for &unit in &family.units {
+                let is_cause = cause.is_none_or(|cause| cause == unit);
+                let photos = self.files[unit].iter().filter(|f| f.role == Role::Photo);
+                for photo in primaries(&photos.collect::<Vec<_>>()) {
+                    let reason = if is_cause { reason } else { TOGETHER };
+                    let skipped = Skipped {
+                        photo: photo.to().to_owned(),
+                        reason: reason.to_owned(),
+                    };
+                    found.push((unit, skipped));
+                }
+            }
+        }
+        found.sort_by_key(|(unit, _)| Reverse(*unit));
+        found.into_iter().map(|(_, skipped)| skipped).collect()
     }
 
     /// Whether only files that were beside the photo before have its old name.
     fn is_free(
         &self,
         change: &Change,
+        family: &Family,
         holders: &HashMap<String, Vec<&Entry>>,
         present: &HashSet<String>,
     ) -> bool {
-        let units = self.units(change.group);
-        let beside = units.iter().flat_map(|&unit| &self.done[unit].unit.beside);
-        let spelled = |path: &Path| Spellings::key(&folder_key(path), name_of(path));
-        let spellings: HashSet<String> = beside.clone().map(|p| spelled(p)).collect();
+        let beside = self.beside(family);
+        let spellings: HashSet<String> = beside.map(|p| spelled(p)).collect();
+        let beside = self.beside(family);
         let beside: HashMap<String, &Path> = beside.map(|p| (key(p), p.as_path())).collect();
         let is_known = |entry: &Entry| {
             let name = name_of(&entry.path);
@@ -678,22 +797,32 @@ impl<'a> Past<'a> {
     }
 }
 
-fn photo(entry: &Entry) -> Option<Photo> {
-    Some(Photo {
-        id: PhotoId(0),
-        primary: entry.path.clone(),
-        paired: Vec::new(),
-        kind: kind_of(&entry.path)?,
-        size: entry.size,
-        modified: entry.modified,
-        sidecar: SidecarPath {
-            path: PathBuf::new(),
-            exists: false,
-        },
-        shared_sidecar: SharedSidecar::None,
-        xmp: XmpData::default(),
-        captured: None,
-        problem: None,
-        sidecar_problem: None,
-    })
+/// The files of a unit, the main one first.
+fn moved(unit: usize, done: &Done) -> Vec<Moved> {
+    let steps = &done.unit.steps;
+    let mut files: Vec<Moved> = Vec::new();
+    // A file that stepped aside for a moment has two steps.
+    let mut places: HashMap<&Path, usize> = HashMap::new();
+    for (index, step) in steps.iter().enumerate() {
+        let file = places.remove(step.from.as_path()).unwrap_or_else(|| {
+            files.push(Moved {
+                from: step.from.clone(),
+                to: None,
+                role: step.role,
+                size: step.size,
+                stamp: None,
+                unit,
+            });
+            files.len() - 1
+        });
+        files[file].to.clone_from(&step.to);
+        files[file].stamp = done.stamps.get(index).copied();
+        if let Some(to) = &step.to {
+            places.insert(to, file);
+        }
+    }
+    if steps.first().is_some_and(|s| s.role != Role::Photo) {
+        files.reverse();
+    }
+    files
 }
