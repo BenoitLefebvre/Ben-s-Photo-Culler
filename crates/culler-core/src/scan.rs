@@ -282,6 +282,7 @@ fn unpaired(path: PathBuf, kind: FileKind, metadata: io::Result<fs::Metadata>) -
         modified,
         xmp: XmpData::default(),
         captured: None,
+        captured_nanos: None,
         problem,
         sidecar_problem: None,
     }

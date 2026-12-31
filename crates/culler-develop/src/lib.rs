@@ -7,9 +7,11 @@
 #![forbid(unsafe_code)]
 
 mod cpu;
+mod exposure;
 mod geometry;
 mod params;
 
 pub use cpu::{WhitePoint, develop_preview};
-pub use geometry::{Geometry, apply_geometry, output_size};
+pub use exposure::{Clip, ClipMask, Histogram, clip_mask, histogram};
+pub use geometry::{Geometry, apply_geometry, map_area, map_point, output_size};
 pub use params::{Badge, Hsl, Parametric, Params, badge, not_shown};

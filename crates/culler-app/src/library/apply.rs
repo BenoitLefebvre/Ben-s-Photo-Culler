@@ -182,6 +182,7 @@ impl Library {
             }
             Ok((metadata, _)) => {
                 photo.captured = metadata.captured;
+                photo.captured_nanos = metadata.captured_nanos;
                 state.metadata = Some(metadata);
                 state.read = Some(Ok(()));
                 self.decoder_works();

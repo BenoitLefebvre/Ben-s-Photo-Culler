@@ -33,6 +33,9 @@ pub struct Photo {
     pub xmp: XmpData,
     /// Capture time in seconds, once the metadata has been read.
     pub captured: Option<i64>,
+    /// How far into that second, in billionths. `None` if the file does not
+    /// say, which is not the same as 0.
+    pub captured_nanos: Option<u32>,
     /// Why the file cannot be shown.
     pub problem: Option<String>,
     /// A warning about the sidecar of a photo that may display normally.

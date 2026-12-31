@@ -1,4 +1,4 @@
-use culler_image::PixelBuf;
+use culler_image::{FocusArea, PixelBuf};
 use culler_xmp::Crop;
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
@@ -85,6 +85,58 @@ pub fn output_size(src: (u32, u32), g: &Geometry) -> (u32, u32) {
     } else {
         (width, height)
     }
+}
+
+/// Where a point of the stored image is once cropped and turned upright. Both
+/// points are fractions of their image, from its left and top. `src` is the
+/// size of the stored image, at any scale. `None` if the point is outside the
+/// crop.
+pub fn map_point(src: (u32, u32), g: &Geometry, (x, y): (f32, f32)) -> Option<(f32, f32)> {
+    if src.0 == 0 || src.1 == 0 {
+        return None;
+    }
+    let frame = Frame::new(src, g.crop.as_ref());
+    let dx = f64::from(x) * f64::from(src.0) - frame.left;
+    let dy = f64::from(y) * f64::from(src.1) - frame.top;
+    let across = (dx * frame.cos + dy * frame.sin) / frame.width;
+    let down = (dy * frame.cos - dx * frame.sin) / frame.height;
+    // Allows for rounding at the very edge.
+    let inside = |v: f64| (-1e-6..=1.0 + 1e-6).contains(&v);
+    if !inside(across) || !inside(down) {
+        return None;
+    }
+    let (across, down) = (across.clamp(0.0, 1.0) as f32, down.clamp(0.0, 1.0) as f32);
+    Some(match g.orientation {
+        2 => (1.0 - across, down),
+        3 => (1.0 - across, 1.0 - down),
+        4 => (across, 1.0 - down),
+        5 => (down, across),
+        6 => (1.0 - down, across),
+        7 => (1.0 - down, 1.0 - across),
+        8 => (down, 1.0 - across),
+        _ => (across, down),
+    })
+}
+
+/// Like [`map_point`], for an area where the camera focused: `None` if its
+/// center is outside the crop. The result stays upright even if the crop is
+/// at an angle, and can reach past the edge of the image.
+pub fn map_area(src: (u32, u32), g: &Geometry, area: &FocusArea) -> Option<FocusArea> {
+    let (x, y) = map_point(src, g, (area.x, area.y))?;
+    let frame = Frame::new(src, g.crop.as_ref());
+    let width = (f64::from(area.width) * f64::from(src.0) / frame.width) as f32;
+    let height = (f64::from(area.height) * f64::from(src.1) / frame.height) as f32;
+    let (width, height) = if swaps_axes(g.orientation) {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    Some(FocusArea {
+        x,
+        y,
+        width,
+        height,
+    })
 }
 
 /// Crops and turns an image. `max_edge` limits the longer side of the result,
@@ -565,5 +617,99 @@ mod tests {
             Some(9),
         );
         assert_eq!(out, PixelBuf::default());
+    }
+
+    /// Draws a spot and expects it where the point is said to be shown.
+    #[test]
+    fn a_point_is_where_the_image_shows_it() {
+        let size = (240, 160);
+        for (x, y) in [(90, 70), (150, 100)] {
+            let src = image(size.0, size.1, |px, py| {
+                [if px.abs_diff(x) <= 2 && py.abs_diff(y) <= 2 {
+                    255
+                } else {
+                    0
+                }; 3]
+            });
+            let point = (
+                (x as f32 + 0.5) / size.0 as f32,
+                (y as f32 + 0.5) / size.1 as f32,
+            );
+            for orientation in 1..=8 {
+                for framed in [
+                    plain(1),
+                    crop(0.2, 0.3, 0.8, 0.9, 0.0),
+                    crop_of(size, (120.0, 85.0), (150.0, 90.0), 12.0),
+                    crop_of(size, (120.0, 85.0), (150.0, 90.0), -7.0),
+                ] {
+                    let g = Geometry {
+                        orientation,
+                        ..framed
+                    };
+                    let out = apply_geometry(&src, &g, None);
+                    let (mut sum, mut at_x, mut at_y) = (0.0, 0.0, 0.0);
+                    for py in 0..out.height {
+                        for px in 0..out.width {
+                            let level = f64::from(at(&out, px, py)[0]);
+                            sum += level;
+                            at_x += level * (f64::from(px) + 0.5);
+                            at_y += level * (f64::from(py) + 0.5);
+                        }
+                    }
+                    let (shown_x, shown_y) = map_point(size, &g, point).unwrap();
+                    let off_x = at_x / sum - f64::from(shown_x) * f64::from(out.width);
+                    let off_y = at_y / sum - f64::from(shown_y) * f64::from(out.height);
+                    assert!(
+                        off_x.abs() < 0.6 && off_y.abs() < 0.6,
+                        "{g:?} {x},{y}: off by {off_x}, {off_y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_point_that_was_cropped_away_is_none() {
+        let size = (300, 200);
+        for orientation in [1, 6, 8] {
+            let g = Geometry {
+                orientation,
+                ..crop(0.5, 0.25, 1.0, 0.75, 0.0)
+            };
+            assert!(map_point(size, &g, (0.51, 0.26)).is_some());
+            assert!(map_point(size, &g, (0.5, 0.25)).is_some(), "on the corner");
+            for outside in [(0.49, 0.5), (0.7, 0.24), (0.7, 0.76), (1.1, 0.5)] {
+                assert_eq!(map_point(size, &g, outside), None, "{outside:?}");
+            }
+        }
+        // Inside the upright rectangle around the turned one, but not in it.
+        let g = crop_of(size, (150.0, 100.0), (200.0, 100.0), 20.0);
+        assert!(map_point(size, &g, (0.5, 0.5)).is_some());
+        assert!(map_point(size, &g, (0.25, 0.3)).is_some());
+        assert_eq!(map_point(size, &g, (0.79, 0.3)), None);
+        assert_eq!(map_point(size, &g, (f32::NAN, 0.5)), None);
+        assert_eq!(map_point((0, 0), &plain(1), (0.5, 0.5)), None);
+    }
+
+    #[test]
+    fn an_area_is_scaled_to_the_crop_and_turned() {
+        let area = FocusArea {
+            x: 0.5,
+            y: 0.5,
+            width: 0.1,
+            height: 0.2,
+        };
+        let halved = crop(0.25, 0.0, 0.75, 1.0, 0.0);
+        let shown = map_area((300, 200), &halved, &area).unwrap();
+        assert_eq!((shown.x, shown.y), (0.5, 0.5));
+        assert!((shown.width - 0.2).abs() < 1e-6 && (shown.height - 0.2).abs() < 1e-6);
+        let turned = Geometry {
+            orientation: 6,
+            crop: None,
+        };
+        let shown = map_area((300, 200), &turned, &area).unwrap();
+        assert_eq!((shown.width, shown.height), (0.2, 0.1));
+        let away = FocusArea { x: 0.1, ..area };
+        assert_eq!(map_area((300, 200), &halved, &away), None);
     }
 }
