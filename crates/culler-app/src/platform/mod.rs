@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use eframe::egui::{Modifiers, Pos2};
+
 /// The usual folders of a user.
 pub struct Folders {
     pub home: PathBuf,
@@ -18,10 +20,15 @@ pub struct App {
 }
 
 /// How a drag out of the window ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DragResult {
     /// Somebody took the files, which may have been our own window.
     pub was_dropped: bool,
+    /// Where the button was let go, in the window and in points of the system. By
+    /// now the pointer can be elsewhere.
+    pub at: Option<Pos2>,
+    /// The keys that were held then.
+    pub keys: Modifiers,
 }
 
 #[cfg(target_os = "macos")]

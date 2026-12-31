@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
 use block2::RcBlock;
-use eframe::egui::{Event, Modifiers, PointerButton, RawInput, pos2};
+use eframe::egui::{Event, Modifiers, PointerButton, Pos2, RawInput, pos2};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -18,7 +18,7 @@ use objc2_foundation::{
     NSArray, NSDictionary, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSURL,
 };
 
-use super::view;
+use super::{in_view, view};
 use crate::platform::DragResult;
 
 type Done = Box<dyn FnOnce(DragResult)>;
@@ -38,11 +38,17 @@ thread_local! {
     static IS_RELEASE_DUE: Cell<bool> = const { Cell::new(false) };
 }
 
+struct Drag {
+    done: Cell<Option<Done>>,
+    /// What the files are dragged from.
+    view: Option<Retained<NSView>>,
+}
+
 define_class!(
     // SAFETY: NSObject asks nothing of its subclasses, and this has no `Drop`.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Cell<Option<Done>>]
+    #[ivars = Drag]
     struct Source;
 
     // SAFETY: NSObjectProtocol asks nothing.
@@ -66,25 +72,35 @@ define_class!(
         }
 
         #[unsafe(method(draggingSession:endedAtPoint:operation:))]
-        fn ended(&self, _: &NSDraggingSession, _: NSPoint, operation: NSDragOperation) {
-            self.finish(operation != NSDragOperation::None);
+        fn ended(&self, _: &NSDraggingSession, at: NSPoint, operation: NSDragOperation) {
+            let view = self.ivars().view.as_ref();
+            let at = view.and_then(|view| {
+                let at = view.window()?.convertPointFromScreen(at);
+                Some(in_view(view, at))
+            });
+            self.finish(operation != NSDragOperation::None, at);
         }
     }
 );
 
 impl Source {
-    fn new(mtm: MainThreadMarker, done: Done) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(Cell::new(Some(done)));
+    fn new(mtm: MainThreadMarker, view: Option<Retained<NSView>>, done: Done) -> Retained<Self> {
+        let done = Cell::new(Some(done));
+        let this = Self::alloc(mtm).set_ivars(Drag { done, view });
         // SAFETY: the signature of `init` of NSObject.
         unsafe { msg_send![super(this), init] }
     }
 
     /// The first call counts. A later one could be about another drag.
-    fn finish(&self, was_dropped: bool) {
-        if let Some(done) = self.ivars().take() {
+    fn finish(&self, was_dropped: bool, at: Option<Pos2>) {
+        if let Some(done) = self.ivars().done.take() {
             IS_DRAGGING.set(false);
             IS_RELEASE_DUE.set(true);
-            done(DragResult { was_dropped });
+            done(DragResult {
+                was_dropped,
+                at,
+                keys: modifiers(),
+            });
         }
     }
 }
@@ -112,7 +128,12 @@ pub fn start_drag(frame: &eframe::Frame, files: &[PathBuf], label: &str, done: D
             return false;
         };
         let items = NSArray::from_retained_slice(&items);
-        begin(&view, &items, &event, Source::new(mtm, done))
+        begin(
+            &view,
+            &items,
+            &event,
+            Source::new(mtm, Some(view.clone()), done),
+        )
     })
 }
 
@@ -182,7 +203,7 @@ pub fn end_drag_input(raw: &mut RawInput) {
     };
     if is_dragging_out() && raw.events.iter().any(is_press) {
         let source = SOURCE.with_borrow(Clone::clone);
-        source.inspect(|source| source.finish(false));
+        source.inspect(|source| source.finish(false, None));
         IS_DRAGGING.set(false);
     }
     if !IS_RELEASE_DUE.take() {
@@ -287,9 +308,9 @@ mod tests {
 
     /// Tests do not run on the main thread.
     fn source(done: Done) -> Retained<Source> {
-        // SAFETY: the source is an NSObject with nothing but a cell in it, used by
+        // SAFETY: the source is an NSObject with a cell and no view in it, used by
         // this thread alone, and is given to no window.
-        Source::new(unsafe { MainThreadMarker::new_unchecked() }, done)
+        Source::new(unsafe { MainThreadMarker::new_unchecked() }, None, done)
     }
 
     fn end(source: &Source, operation: NSDragOperation) {

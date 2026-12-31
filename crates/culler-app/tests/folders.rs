@@ -1752,6 +1752,48 @@ fn the_row_follows_the_pointer_in_a_drag() {
     assert_eq!(fixture.window_config().settings.favorites, order);
 }
 
+/// The pointer goes on before the next frame is drawn.
+#[test]
+fn a_favorite_goes_where_the_button_was_let_go() {
+    let fixture = both();
+    let mut window = both_loaded(&fixture);
+    let order = TILES.map(|name| fixture.path(name));
+    window.app().settings.favorites = order.to_vec();
+    window.click("Favorites");
+    window.harness.run_steps(30);
+    let first = last_row(&window, TILES[0]).center();
+    let between = last_row(&window, TILES[1]).center() + vec2(0.0, 8.0);
+    let last = last_row(&window, TILES[2]).center() + vec2(0.0, 8.0);
+    let let_go_and_move_on = |window: &mut Window, at: Pos2, to: Pos2| {
+        let release = Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        };
+        let events = [release, Event::PointerMoved(to)];
+        window.harness.input_mut().events.extend(events);
+        window.harness.run_steps(3);
+    };
+    // Held for long, but not moved.
+    window.harness.hover_at(first);
+    pointer_button(&mut window, first, PointerButton::Primary, true);
+    window.harness.run_steps(8);
+    let_go_and_move_on(&mut window, first, last);
+    assert_eq!(favorites(&mut window), order);
+    // The whole way in one frame: no line has shown where it would go.
+    window.harness.run_steps(30);
+    window.harness.hover_at(first);
+    pointer_button(&mut window, first, PointerButton::Primary, true);
+    window.harness.run_steps(8);
+    let_go_and_move_on(&mut window, last, last);
+    assert_eq!(favorites(&mut window), order);
+    drag_to(&mut window, TILES[0], between);
+    let_go_and_move_on(&mut window, between, last);
+    let expected = [1, 0, 2].map(|at| order[at].clone());
+    assert_eq!(favorites(&mut window), expected);
+}
+
 #[test]
 fn escape_in_a_drag_only_calls_off_the_drag() {
     let fixture = both();

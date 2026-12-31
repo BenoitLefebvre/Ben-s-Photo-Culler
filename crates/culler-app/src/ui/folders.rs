@@ -13,6 +13,7 @@ use eframe::egui::style::ScrollAnimation;
 
 use super::{drag, icon, marks, new_folder};
 use crate::app::CullerApp;
+use crate::app::drag::first_release;
 use crate::app::new_folder::{NewFolders, Place};
 use crate::theme;
 use crate::tree::{Absence, Row, Tab};
@@ -283,14 +284,15 @@ fn move_favorite(ui: &mut Ui, app: &mut CullerApp, rows: &[Row], top: f32) {
     }
     let (pointer, is_down, is_canceled) = ui.input(|input| {
         let is_canceled = input.key_pressed(Key::Escape);
-        (
-            input.pointer.latest_pos(),
-            input.pointer.any_down(),
-            is_canceled,
-        )
+        let pointer = &input.pointer;
+        match first_release(input) {
+            Some((at, _)) => (Some(at), false, is_canceled),
+            None => (pointer.latest_pos(), pointer.any_down(), is_canceled),
+        }
     });
     let room = ui.clip_rect();
-    moving.is_pulled |= pointer.is_some_and(|at| at.distance(moving.pressed) > PULL);
+    // Else the favorite would go somewhere without ever having been seen there.
+    moving.is_pulled |= is_down && pointer.is_some_and(|at| at.distance(moving.pressed) > PULL);
     if !moving.is_pulled {
         app.panel.moving = (is_down && !is_canceled).then_some(moving);
         return;

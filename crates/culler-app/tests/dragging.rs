@@ -199,13 +199,18 @@ fn part(window: &Window, folder: &str) -> Pos2 {
     place(window, Role::Button, is_it).center()
 }
 
-fn button(window: &mut Window, pos: Pos2, pressed: bool) {
-    window.harness.event(Event::PointerButton {
+fn primary(pos: Pos2, pressed: bool, modifiers: Modifiers) -> Event {
+    Event::PointerButton {
         pos,
         button: PointerButton::Primary,
         pressed,
-        modifiers: Modifiers::NONE,
-    });
+        modifiers,
+    }
+}
+
+fn button(window: &mut Window, pos: Pos2, pressed: bool) {
+    let held = window.harness.ctx.input(|input| input.modifiers);
+    window.harness.event(primary(pos, pressed, held));
     window.harness.step();
 }
 
@@ -701,6 +706,111 @@ fn a_folder_that_comes_under_a_resting_pointer_gets_nothing() {
     );
 }
 
+/// The pointer goes on before the next frame is drawn.
+fn let_go_and_move_on(window: &mut Window, at: Pos2, to: Pos2) {
+    let release = primary(at, false, Modifiers::NONE);
+    let events = [release, Event::PointerMoved(to)];
+    window.harness.input_mut().events.extend(events);
+    window.harness.step();
+}
+
+#[test]
+fn a_click_moves_nothing_wherever_the_pointer_goes_next() {
+    let desk = Desk::new();
+    let mut window = desk.window();
+    select(&mut window, &["a", "c"]);
+    window.harness.run_steps(30);
+    let (from, to) = (cell(&window, "b"), tile(&window, "Out"));
+    move_to(&mut window, from);
+    let now = window.harness.ctx.input(|input| input.time);
+    window.harness.input_mut().time = Some(now);
+    button(&mut window, from, true);
+    let_go_and_move_on(&mut window, from, to);
+    window.harness.input_mut().time = None;
+    window.harness.run_steps(6);
+    assert_eq!(window.selected(), ["b"]);
+    assert_idle(&mut window, &desk);
+}
+
+/// Nobody saw what would happen.
+#[test]
+fn a_drag_within_one_frame_moves_nothing() {
+    let desk = Desk::new();
+    let mut window = desk.window();
+    window.harness.run_steps(30);
+    let (from, to) = (cell(&window, "b"), tile(&window, "Out"));
+    move_to(&mut window, from);
+    button(&mut window, from, true);
+    let_go_and_move_on(&mut window, to, to);
+    assert_idle(&mut window, &desk);
+}
+
+#[test]
+fn a_drag_that_was_only_outside_so_far_moves_nothing() {
+    let desk = Desk::new();
+    desk.system.refuses.set(true);
+    let mut window = desk.window();
+    let (from, to) = (cell(&window, "b"), tile(&window, "Out"));
+    move_to(&mut window, from);
+    button(&mut window, from, true);
+    move_to(&mut window, OUTSIDE);
+    assert_eq!(desk.system.started().len(), 1);
+    let_go_and_move_on(&mut window, to, to);
+    assert_idle(&mut window, &desk);
+    assert!(desk.path("b.jpg").exists());
+}
+
+#[test]
+fn photos_go_where_the_button_was_let_go() {
+    let desk = Desk::new();
+    let mut window = desk.window();
+    window.app().settings.favorites = vec![desk.path("Out"), desk.path("Picks")];
+    window.click("Favorites");
+    let (out, picks) = (row(&window, "Out"), row(&window, "Picks"));
+    drag(&mut window, "b", out);
+    assert_plate(&window, "Move 1 photo");
+    let_go_and_move_on(&mut window, out, picks);
+    until_done(&mut window);
+    assert_eq!(names(&desk.path("Out")), ["b.jpg"]);
+    assert_eq!(names(&desk.path("Picks")), [""; 0]);
+}
+
+/// It does not look as if the button had stayed down.
+#[test]
+fn a_press_in_the_frame_of_the_drop_does_not_go_on_with_it() {
+    let desk = Desk::new();
+    let mut window = desk.window();
+    let (out, next) = (tile(&window, "Out"), cell(&window, "d"));
+    drag(&mut window, "b", out);
+    let events = [(out, false), (next, true)];
+    let events = events.map(|(pos, pressed)| primary(pos, pressed, Modifiers::NONE));
+    window.harness.input_mut().events.extend(events);
+    window.harness.step();
+    let picks = tile(&window, "Picks");
+    move_to(&mut window, picks);
+    drop_photos(&mut window, picks);
+    until_done(&mut window);
+    assert_eq!(names(&desk.path("Out")), ["b.jpg"]);
+    assert_eq!(names(&desk.path("Picks")), [""; 0]);
+}
+
+#[test]
+fn the_keys_count_that_are_held_when_the_button_goes_up() {
+    let desk = Desk::new();
+    let mut window = desk.window();
+    let to = tile(&window, "Out");
+    drag(&mut window, "b", to);
+    keys(&mut window, Modifiers::ALT);
+    assert_plate(&window, "Copy 1 photo");
+    let release = primary(to, false, Modifiers::ALT);
+    let events = [release, Event::ModifiersChanged(Modifiers::NONE)];
+    window.harness.input_mut().events.extend(events);
+    window.harness.step();
+    until_done(&mut window);
+    assert_eq!(names(&desk.path("Out")), ["b.jpg"]);
+    assert!(desk.path("b.jpg").exists());
+}
+
 // Out of the window.
 
 #[derive(Debug)]
@@ -738,8 +848,23 @@ fn hover(window: &mut Window, system: &System, at: Pos2) {
 
 /// How the drag ends: all of it is there in the same frame.
 fn end(window: &mut Window, system: &System, dropped: &[PathBuf], was_dropped: bool) {
+    end_at(window, system, dropped, was_dropped, system.pointer.get());
+}
+
+/// The same, where the pointer may be elsewhere by then. No key is held any more.
+fn end_at(
+    window: &mut Window,
+    system: &System,
+    dropped: &[PathBuf],
+    was_dropped: bool,
+    at: Option<Pos2>,
+) {
     let done = system.done.take().expect("a drag that runs");
-    done(DragResult { was_dropped });
+    done(DragResult {
+        was_dropped,
+        at,
+        keys: system.keys.take(),
+    });
     let input = window.harness.input_mut();
     input.hovered_files.clear();
     for path in dropped {
@@ -901,6 +1026,69 @@ fn no_photo_is_moved_while_the_system_has_it() {
     end(&mut window, &desk.system, &[], true);
     until_done(&mut window);
     assert_eq!(names(&desk.path("Out")), ["b.jpg"]);
+}
+
+#[test]
+fn photos_from_outside_go_where_they_were_let_go() {
+    let desk = Desk::new();
+    let mut window = desk.window();
+    window.app().settings.favorites = vec![desk.path("Out"), desk.path("Picks")];
+    window.click("Favorites");
+    let (out, picks) = (row(&window, "Out"), row(&window, "Picks"));
+    drag_out(&mut window, "b");
+    desk.system.keys.set(Modifiers::ALT);
+    hover(&mut window, &desk.system, out);
+    desk.system.pointer.set(Some(picks));
+    let file = [desk.path("b.jpg")];
+    end_at(&mut window, &desk.system, &file, true, Some(out));
+    until_done(&mut window);
+    assert_eq!(names(&desk.path("Out")), ["b.jpg"]);
+    assert_eq!(names(&desk.path("Picks")), [""; 0]);
+    assert!(desk.path("b.jpg").exists(), "Option was held");
+}
+
+#[test]
+fn what_is_dropped_before_the_end_is_told_is_not_forgotten() {
+    let desk = Desk::new();
+    let mut window = desk.window();
+    window.app().settings.favorites = vec![desk.path("Out")];
+    window.click("Favorites");
+    let out = row(&window, "Out");
+    drag_out(&mut window, "b");
+    hover(&mut window, &desk.system, out);
+    let input = window.harness.input_mut();
+    input.hovered_files.clear();
+    let file = Arc::new(Dropped(desk.path("b.jpg")));
+    input.dropped_files.push(file);
+    window.harness.step();
+    window.harness.input_mut().dropped_files.clear();
+    end(&mut window, &desk.system, &[], true);
+    until_done(&mut window);
+    assert_eq!(names(&desk.path("Out")), ["b.jpg"]);
+}
+
+/// A frame around all of them says that they take what is dropped.
+#[test]
+fn the_favorites_do_not_offer_to_take_our_own_photos() {
+    let desk = Desk::new();
+    let mut window = desk.window();
+    window.app().settings.favorites = vec![desk.path("Out")];
+    window.click("Favorites");
+    drag_out(&mut window, "b");
+    let at = row(&window, "Out") + vec2(0.0, 200.0);
+    let has_frame = |window: &mut Window| {
+        let image = window.harness.render().unwrap();
+        // The left edge of the panel, below the folders.
+        let mut pixels = (0..4).map(|x| image.get_pixel(x, at.y as u32 + 60).0);
+        pixels.any(|[red, green, blue, _]| red < 120 && green > 150 && blue > 150)
+    };
+    hover(&mut window, &desk.system, at);
+    assert!(has_plate(&window) && !has_frame(&mut window));
+    end(&mut window, &desk.system, &[], false);
+    // It is for folders from another app.
+    window.harness.input_mut().hovered_files = vec![HoveredFile::default()];
+    window.harness.run_steps(2);
+    assert!(has_frame(&mut window));
 }
 
 /// Accents come back in one form and may be on the drive in the other.

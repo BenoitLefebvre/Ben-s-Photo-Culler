@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use culler_core::{PhotoId, composed_path};
-use eframe::egui::{Context, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Response, Ui};
+use eframe::egui::{
+    Context, Event, InputState, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Response, Ui,
+};
 
 use super::shortcuts::is_typing;
 use super::{CullerApp, Said};
@@ -73,6 +75,9 @@ enum Stage {
     Out {
         files: Arc<[PathBuf]>,
         result: Rc<Cell<Option<DragResult>>>,
+        /// They were dropped on our own window, here. That can be known before the
+        /// result.
+        dropped: Option<Pos2>,
     },
 }
 
@@ -81,8 +86,32 @@ struct Held {
     photos: Vec<PhotoId>,
     pressed: Pos2,
     stage: Stage,
-    /// The button was let go in this frame, and if true, over the window.
-    ended: Option<bool>,
+    /// The user has seen what would happen.
+    was_shown: bool,
+    ended: Option<Ended>,
+}
+
+/// The button was let go in this frame.
+#[derive(Clone, Copy)]
+struct Ended {
+    is_dropped: bool,
+    /// The keys that were held then.
+    keys: Modifiers,
+}
+
+/// Where the main button was let go first in this frame, and with which keys. A
+/// frame can take long, and by its end the pointer is elsewhere, or the button is
+/// down again.
+pub(crate) fn first_release(input: &InputState) -> Option<(Pos2, Modifiers)> {
+    input.events.iter().find_map(|event| match event {
+        &Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers,
+        } => Some((pos, modifiers)),
+        _ => None,
+    })
 }
 
 /// A folder under the pointer.
@@ -198,6 +227,7 @@ impl CullerApp {
                 photos: self.targets_of_click(id),
                 pressed,
                 stage: Stage::Pressed,
+                was_shown: false,
                 ended: None,
             });
         }
@@ -221,17 +251,38 @@ impl CullerApp {
     fn follow_held(&mut self, held: Held, ctx: &Context, frame: &eframe::Frame) -> Option<Held> {
         let mut held = held;
         held.photos.retain(|&id| self.photo(id).is_some());
-        if let Stage::Out { files, result } = &held.stage {
+        if let Stage::Out {
+            files,
+            result,
+            dropped: dropped_at,
+        } = &mut held.stage
+        {
             // It comes back as if from another app.
             let dropped = &self.panel.dropped;
             let is_ours = |path: &PathBuf| files.contains(&composed_path(path));
-            if dropped.iter().all(is_ours) {
+            let are_ours = dropped.iter().all(is_ours);
+            if are_ours {
                 let is_dropped = !dropped.is_empty();
                 self.panel.dropped.clear();
                 self.drag.at = self.panel.drag_at.take();
-                held.ended = result.get().map(|result| result.was_dropped && is_dropped);
-            } else {
-                held.ended = Some(false);
+                if is_dropped {
+                    *dropped_at = self.drag.at;
+                }
+            }
+            if !are_ours {
+                held.ended = Some(Ended {
+                    is_dropped: false,
+                    keys: Modifiers::NONE,
+                });
+            } else if let Some(result) = result.get() {
+                // The pointer may have moved on since.
+                let place = result.at.map(|at| at / ctx.zoom_factor());
+                let place = dropped_at.and(place.or(*dropped_at));
+                self.drag.at = place.filter(|_| result.was_dropped);
+                held.ended = Some(Ended {
+                    is_dropped: self.drag.at.is_some(),
+                    keys: result.keys,
+                });
             }
             if self.drag.at.is_some() {
                 ctx.request_repaint_after(INTERVAL);
@@ -242,15 +293,21 @@ impl CullerApp {
             return Some(held);
         }
 
-        let (pointer, is_down, is_canceled) = ctx.input(|input| {
+        let (release, latest, is_down, is_canceled) = ctx.input(|input| {
             let pointer = &input.pointer;
             let is_canceled = input.key_pressed(Key::Escape);
-            (pointer.latest_pos(), pointer.primary_down(), is_canceled)
+            let release = first_release(input);
+            let is_down = pointer.primary_down() && release.is_none();
+            (release, pointer.latest_pos(), is_down, is_canceled)
         });
+        let pointer = release.map_or(latest, |(at, _)| Some(at));
         if let Stage::Pressed = held.stage {
+            if !is_down {
+                return None;
+            }
             let is_pulled = pointer.is_none_or(|at| at.distance(held.pressed) > PULL);
             if !is_pulled {
-                return is_down.then_some(held);
+                return Some(held);
             }
             if self.are_moving(&held.photos) {
                 return None;
@@ -262,7 +319,10 @@ impl CullerApp {
         }
         self.drag.at = pointer.filter(|at| ctx.content_rect().contains(*at));
         if !is_down {
-            held.ended = Some(self.drag.at.is_some());
+            held.ended = Some(Ended {
+                is_dropped: self.drag.at.is_some(),
+                keys: release.map_or(Modifiers::NONE, |(_, keys)| keys),
+            });
         } else if self.drag.at.is_some() {
             held.stage = Stage::Inside;
         } else {
@@ -310,7 +370,11 @@ impl CullerApp {
         };
         let label = plural(files.len(), "photo");
         if (self.drag.system.start)(frame, &files, &label, Box::new(done)) {
-            held.stage = Stage::Out { files, result };
+            held.stage = Stage::Out {
+                files,
+                result,
+                dropped: None,
+            };
         }
     }
 
@@ -359,9 +423,11 @@ impl CullerApp {
 
     /// Option always copies and Command always moves. Else it is as in Finder.
     fn how(&self, ctx: &Context) -> How {
-        let keys = match self.drag.handed_over() {
-            Some(_) => (self.drag.system.modifiers)(),
-            None => ctx.input(|input| input.modifiers),
+        let ended = self.drag.held.as_ref().and_then(|held| held.ended);
+        let keys = match (ended, self.drag.handed_over()) {
+            (Some(ended), _) => ended.keys,
+            (None, Some(_)) => (self.drag.system.modifiers)(),
+            (None, None) => ctx.input(|input| input.modifiers),
         };
         match (keys.alt, keys.command) {
             (true, _) => How::Copy,
@@ -417,16 +483,20 @@ impl CullerApp {
         let (at, target) = (self.drag.at, self.drag.target.take());
         let now = at.map(|at| (at, target.clone()));
         let seen = std::mem::replace(&mut self.drag.seen, now);
-        let ended = self.drag.held.as_ref().and_then(|held| held.ended);
-        let Some(is_dropped) = ended else {
+        let Some(held) = &mut self.drag.held else {
             return;
         };
+        let Some(ended) = held.ended else {
+            held.was_shown |= at.is_some();
+            return;
+        };
+        let is_meant = ended.is_dropped && held.was_shown;
         // What has come under a pointer that rests was not what the user saw.
         let target = match seen {
-            Some((before, target)) if Some(before) == at => target,
+            Some((before, target)) if at.is_some_and(|at| at.distance(before) < 0.5) => target,
             _ => target,
         };
-        let target = target.filter(|target| is_dropped && target.refusal.is_none());
+        let target = target.filter(|target| is_meant && target.refusal.is_none());
         if let Some(Target { folder, .. }) = target {
             let how = self.how(ctx);
             let photos = self.leaving(&folder).0;

@@ -352,13 +352,18 @@ pub fn icon(folder: &Path, size: IconSize) -> Option<ColorImage> {
 pub fn pointer(frame: &eframe::Frame) -> Option<Pos2> {
     let view = view(frame)?;
     let at = view.window()?.mouseLocationOutsideOfEventStream();
+    Some(in_view(&view, at))
+}
+
+/// A point of the window of `view`, from the top left of `view`.
+fn in_view(view: &NSView, at: NSPoint) -> Pos2 {
     let at = view.convertPoint_fromView(at, None);
     let y = if view.isFlipped() {
         at.y
     } else {
         view.bounds().size.height - at.y
     };
-    Some(pos2(at.x as f32, y as f32))
+    pos2(at.x as f32, y as f32)
 }
 
 /// The processes that this one has started and that still run.
