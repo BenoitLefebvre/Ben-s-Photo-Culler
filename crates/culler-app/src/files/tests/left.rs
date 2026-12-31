@@ -530,3 +530,38 @@ fn copies_that_nobody_can_look_for_keep_the_journal() {
     assert_eq!(names(&desk.output()), Vec::<String>::new());
     assert_eq!(names(&desk.input()).len(), 3);
 }
+
+/// A program that is being started has this app's open files for a moment, and
+/// with them the lock of the journal.
+#[test]
+fn a_journal_that_is_locked_for_a_moment_is_found() {
+    let desk = Desk::new(&["a", "b"]);
+    let before = files(&desk.input());
+    let plan = plan_of(&desk);
+    crash(&desk, &plan, Moment::BeforeName, "out/a.cr3");
+    let locked = || {
+        let file = fs::File::open(desk.journal()).unwrap();
+        file.try_lock().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(file);
+        })
+    };
+    let holder = locked();
+    let left = leftover(&desk.journal());
+    holder.join().unwrap();
+    assert!(left.is_some_and(|left| !left.is_whole));
+
+    // New work does not take its place, whenever the lock goes.
+    let holder = locked();
+    let (outcome, _) = desk.carry_out(&plan, &plain());
+    holder.join().unwrap();
+    assert!(outcome.done.is_empty(), "{outcome:?}");
+    assert!(leftover(&desk.journal()).is_some_and(|left| !left.is_whole));
+
+    let holder = locked();
+    assert!(repair_with(&desk.journal(), &plain()).is_over);
+    holder.join().unwrap();
+    assert_eq!(files(&desk.input()), before);
+    assert_eq!(names(&desk.output()), Vec::<String>::new());
+}

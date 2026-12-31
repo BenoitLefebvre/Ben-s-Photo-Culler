@@ -86,6 +86,17 @@ pub fn forget_leftover(path: &Path) {
     }
 }
 
+/// Removes the note about earlier work if there is nothing to repair. Returns
+/// whether it did. It is not opened twice, so this cannot be another note than
+/// the one that was looked at.
+pub(super) fn remove_whole(path: &Path) -> bool {
+    let Ok(Some(left)) = Left::open(path) else {
+        return false;
+    };
+    let is_whole = |record: &Record| record.is_done() || View::new(record).is_whole();
+    left.record.as_ref().is_none_or(is_whole) && left.remove().is_ok()
+}
+
 fn put_aside(path: &Path) {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let ending = path.extension().unwrap_or_default().to_string_lossy();

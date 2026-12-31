@@ -9,6 +9,8 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use culler_core::PhotoId;
 use culler_core::files::{Begun, Role, Step, Unit, Work};
@@ -209,6 +211,9 @@ impl<'a> Journal<'a> {
     }
 }
 
+/// After this time, a lock is that of another instance at work.
+const LOCK_TIME: Duration = Duration::from_secs(2);
+
 /// Whether the lock could be had. Drives without locks count as if it was.
 fn lock(file: &File) -> io::Result<bool> {
     match file.try_lock() {
@@ -267,8 +272,14 @@ impl Left {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        if !lock(&file)? {
-            return Ok(None);
+        // A program that is just being started, as the decoder can be, has the
+        // files of this app for a moment, and the lock with them.
+        let start = Instant::now();
+        while !lock(&file)? {
+            if start.elapsed() > LOCK_TIME {
+                return Ok(None);
+            }
+            thread::sleep(Duration::from_millis(5));
         }
         Ok(Some(Self {
             record: parse(&fs::read(path)?)?,

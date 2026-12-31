@@ -178,9 +178,7 @@ impl<'a> Runner<'a> {
         let begin = || Journal::begin(path, plan.work, photos, &*self.tools.hook);
         let begun = begin().or_else(|error| {
             // One that has nothing to repair is in nobody's way.
-            let is_free = || repair::leftover(path).is_none_or(|left| left.is_whole);
-            if error.kind() == ErrorKind::AlreadyExists && is_free() {
-                repair::forget_leftover(path);
+            if error.kind() == ErrorKind::AlreadyExists && repair::remove_whole(path) {
                 begin()
             } else {
                 Err(error)
