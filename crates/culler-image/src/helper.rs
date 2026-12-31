@@ -146,13 +146,13 @@ fn answer(request: &Request) -> Reply {
         }
         Request::Sensor {
             path,
-            min_edge,
+            extent,
             allow_large,
         } => {
             let budget = Budget {
                 allow_large: *allow_large,
             };
-            match sensor::sensor(path, *min_edge, &budget) {
+            match sensor::sensor(path, *extent, &budget) {
                 Ok(sensor) => Reply::Sensor(Box::new(sensor)),
                 Err(Stop::Failed(err)) => Reply::Failed(err),
                 Err(Stop::Large) => Reply::Large,

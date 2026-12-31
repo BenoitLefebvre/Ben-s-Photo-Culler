@@ -3,7 +3,8 @@
 use crate::protocol::{
     Reply, Request, SPENT, TOO_LARGE_STATUS, check_request, read_reply, write_request,
 };
-use crate::{Decoded, ImageError, Metadata, Sensor, Want};
+use crate::sensor::Extent;
+use crate::{Decoded, Frame, ImageError, Metadata, Sensor, Want};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -116,12 +117,26 @@ impl DecoderPool {
     /// Most RAW files take none, so the caller must see to it that no more
     /// than two are read at once.
     pub fn sensor(&self, path: &Path, min_edge: u32) -> Result<Sensor, ImageError> {
-        if let Some(sensor) = self.try_sensor(path, min_edge, false)? {
+        self.read_sensor(path, Extent::Whole { min_edge })
+    }
+
+    /// The same for every sensor pixel in a part of the photo, unrotated and
+    /// counted from its corner. The colors that each pixel lacks are
+    /// interpolated.
+    ///
+    /// Fails if the part is not inside the photo, does not start on even
+    /// numbers, or has more than [`crate::MAX_SENSOR_PART`] pixels.
+    pub fn sensor_part(&self, path: &Path, part: Frame) -> Result<Sensor, ImageError> {
+        self.read_sensor(path, Extent::Part(part))
+    }
+
+    fn read_sensor(&self, path: &Path, extent: Extent) -> Result<Sensor, ImageError> {
+        if let Some(sensor) = self.try_sensor(path, extent, false)? {
             return Ok(sensor);
         }
         // No worker is held while waiting here, so others can go on.
         let _permit = self.large_permit();
-        let sensor = self.try_sensor(path, min_edge, true)?;
+        let sensor = self.try_sensor(path, extent, true)?;
         sensor.ok_or_else(wrong_reply)
     }
 
@@ -129,12 +144,12 @@ impl DecoderPool {
     fn try_sensor(
         &self,
         path: &Path,
-        min_edge: u32,
+        extent: Extent,
         allow_large: bool,
     ) -> Result<Option<Sensor>, ImageError> {
         let request = Request::Sensor {
             path: path.into(),
-            min_edge,
+            extent,
             allow_large,
         };
         match self.ask(&request)? {

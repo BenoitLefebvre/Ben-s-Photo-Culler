@@ -48,6 +48,7 @@ fn photo(
     };
     Sensor {
         pixels: SensorBuf { width, height, rgb },
+        origin: (0, 0),
         reduced: 1,
         full_size: (width, height),
         orientation: 1,

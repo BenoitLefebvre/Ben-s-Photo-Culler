@@ -82,6 +82,15 @@ mod ffi {
         pub fn shim_decode_copy(raw: *mut Raw, dst: *mut u16, row_bytes: usize) -> c_int;
         pub fn shim_sensor(raw: *mut Raw, by: c_int, width: *mut u32, height: *mut u32) -> c_int;
         pub fn shim_sensor_copy(raw: *mut Raw, dst: *mut u16) -> c_int;
+        pub fn shim_sensor_part(
+            raw: *mut Raw,
+            multipliers: *const f32,
+            left: u32,
+            top: u32,
+            width: u32,
+            height: u32,
+            dst: *mut u16,
+        ) -> c_int;
         #[cfg(test)]
         pub fn shim_layout(out: *mut usize) -> usize;
         pub fn shim_error_text(code: c_int) -> *const c_char;
@@ -159,6 +168,23 @@ impl RawFile {
         self.attempt(|raw| raw.read_sensor(by))
     }
 
+    /// What the sensor measured in a part of [`RawInfo::frame`], with a pixel
+    /// for each of its own. Two colors of each are interpolated, for which
+    /// `multipliers` are the white balance of red, green and blue.
+    pub fn sensor_part(
+        &mut self,
+        part: Frame,
+        multipliers: [f32; 3],
+    ) -> Result<SensorBuf, ImageError> {
+        if !part.is_inside((self.info.frame.width, self.info.frame.height)) {
+            return Err(ImageError::Unsupported("not a part of the photo".into()));
+        }
+        if !multipliers.iter().all(|m| m.is_finite() && *m > 0.0) {
+            return Err(ImageError::Unsupported("unusable white balance".into()));
+        }
+        self.attempt(|raw| raw.read_sensor_part(part, multipliers))
+    }
+
     fn attempt<T>(
         &mut self,
         call: impl FnOnce(&mut Self) -> Result<T, ImageError>,
@@ -193,6 +219,35 @@ impl RawFile {
         // SAFETY: `rgb` holds three samples for each pixel of the size that
         // shim_sensor just gave.
         check(unsafe { ffi::shim_sensor_copy(self.handle.as_ptr(), rgb.as_mut_ptr()) })?;
+        Ok(SensorBuf { width, height, rgb })
+    }
+
+    fn read_sensor_part(
+        &mut self,
+        part: Frame,
+        multipliers: [f32; 3],
+    ) -> Result<SensorBuf, ImageError> {
+        let Frame {
+            left,
+            top,
+            width,
+            height,
+        } = part;
+        let mut rgb = vec![0u16; width as usize * height as usize * 3];
+        // SAFETY: the handle is open, `multipliers` are three numbers, and
+        // `rgb` holds three samples for each pixel of the part. The shim
+        // checks that the part is inside the sensor data.
+        check(unsafe {
+            ffi::shim_sensor_part(
+                self.handle.as_ptr(),
+                multipliers.as_ptr(),
+                left,
+                top,
+                width,
+                height,
+                rgb.as_mut_ptr(),
+            )
+        })?;
         Ok(SensorBuf { width, height, rgb })
     }
 

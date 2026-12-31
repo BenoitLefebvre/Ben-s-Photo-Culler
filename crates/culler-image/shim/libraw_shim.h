@@ -74,6 +74,13 @@ int shim_decode_copy(shim_raw *raw, uint16_t *dst, size_t row_bytes);
 int shim_sensor(shim_raw *raw, int by, uint32_t *width, uint32_t *height);
 int shim_sensor_copy(shim_raw *raw, uint16_t *dst);
 
+// Writes width * height * 3 samples to `dst`, one pixel for each of the sensor's
+// in a part of the photo's frame, on the same levels. The two colors that each
+// pixel lacks are interpolated. `multipliers` are the white balance for red,
+// green and blue, all above 0.
+int shim_sensor_part(shim_raw *raw, const float *multipliers, uint32_t left, uint32_t top,
+                     uint32_t width, uint32_t height, uint16_t *dst);
+
 // Writes the sizes and field offsets of the structs above, in the order that the
 // test in src/raw.rs lists them, and returns how many there are.
 size_t shim_layout(size_t *out);

@@ -2,7 +2,7 @@
 //! the helper process.
 
 use crate::decode::{Budget, Kind, Stop, identify};
-use crate::{ImageError, RawInfo};
+use crate::{Frame, ImageError, RawInfo};
 use std::path::Path;
 
 /// 16-bit camera color: 2000 is black, 62000 the level at which the sensor is full.
@@ -22,11 +22,27 @@ pub const SENSOR_BLACK: f32 = 2000.0;
 /// From black to full in a [`SensorBuf`].
 pub const SENSOR_RANGE: f32 = 60000.0;
 
+/// The most pixels that can be asked for at once with every sensor pixel. A
+/// whole photo would be too much.
+pub const MAX_SENSOR_PART: u64 = 28_000_000;
+
+/// How much sensor data to read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Extent {
+    /// The whole photo, reduced as far as its long edge allows.
+    Whole { min_edge: u32 },
+    /// Every pixel in a part of the photo.
+    Part(Frame),
+}
+
 /// The sensor data of a RAW photo, and what is needed to develop it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sensor {
-    /// The photo's frame, unrotated and uncropped.
+    /// Unrotated and uncropped: the whole photo, or a part of it if
+    /// [`Self::reduced`] is 1.
     pub pixels: SensorBuf,
+    /// Where the part starts in the photo. Even numbers, 0 for the whole.
+    pub origin: (u32, u32),
     /// Sensor pixels per pixel along each edge, 1 or even. What does not fill
     /// a pixel at the right and the bottom is left out.
     pub reduced: u32,
@@ -58,10 +74,29 @@ pub(crate) fn reduction((width, height): (u32, u32), min_edge: u32) -> u32 {
 fn working_bytes(info: &RawInfo, by: u32) -> u64 {
     let area = |width: u32, height: u32| u64::from(width) * u64::from(height);
     let frame = info.frame;
-    2 * area(info.raw_width, info.raw_height) + 6 * area(frame.width / by, frame.height / by)
+    mosaic_bytes(info) + 6 * area(frame.width / by, frame.height / by)
 }
 
-pub(crate) fn sensor(path: &Path, min_edge: u32, budget: &Budget) -> Result<Sensor, Stop> {
+fn mosaic_bytes(info: &RawInfo) -> u64 {
+    2 * u64::from(info.raw_width) * u64::from(info.raw_height)
+}
+
+/// Whether a part of a photo of this size can be read.
+fn check_part(part: Frame, full_size: (u32, u32)) -> Result<(), ImageError> {
+    let wrong = |what: &str| Err(ImageError::Unsupported(what.into()));
+    if !part.is_inside(full_size) {
+        return wrong("this is not a part of the photo");
+    }
+    if !part.left.is_multiple_of(2) || !part.top.is_multiple_of(2) {
+        return wrong("a part must start on even numbers");
+    }
+    if u64::from(part.width) * u64::from(part.height) > MAX_SENSOR_PART {
+        return wrong("this part of the photo is too large");
+    }
+    Ok(())
+}
+
+pub(crate) fn sensor(path: &Path, extent: Extent, budget: &Budget) -> Result<Sensor, Stop> {
     let mut raw = match identify(path)? {
         Kind::Raw(raw, _) => raw,
         Kind::RejectedRaw(err, _) => return Err(err.into()),
@@ -72,10 +107,23 @@ pub(crate) fn sensor(path: &Path, min_edge: u32, budget: &Budget) -> Result<Sens
     let multipliers = multipliers(info.as_shot_mul)
         .filter(|_| is_usable(&info.cam_xyz))
         .ok_or_else(|| ImageError::Unsupported("the camera's colors are not known".into()))?;
-    let reduced = reduction(full_size, min_edge);
-    budget.check(working_bytes(&info, reduced))?;
+    let (pixels, origin, reduced) = match extent {
+        Extent::Whole { min_edge } => {
+            let reduced = reduction(full_size, min_edge);
+            budget.check(working_bytes(&info, reduced))?;
+            (raw.sensor(reduced)?, (0, 0), reduced)
+        }
+        Extent::Part(part) => {
+            check_part(part, full_size)?;
+            let result = 6 * u64::from(part.width) * u64::from(part.height);
+            budget.check(mosaic_bytes(&info) + result)?;
+            let pixels = raw.sensor_part(part, multipliers)?;
+            (pixels, (part.left, part.top), 1)
+        }
+    };
     Ok(Sensor {
-        pixels: raw.sensor(reduced)?,
+        pixels,
+        origin,
         reduced,
         full_size,
         orientation: info.orientation,
@@ -143,6 +191,29 @@ mod tests {
         let largest = info(65535, 65535, 65535, 65535);
         let result = Budget { allow_large: true }.check(working_bytes(&largest, 2));
         assert!(matches!(result, Err(Stop::Failed(_))));
+    }
+
+    #[test]
+    fn parts_must_lie_in_the_photo() {
+        let full = (11_648, 8_736);
+        let check = |left, top, width, height| {
+            let part = Frame {
+                left,
+                top,
+                width,
+                height,
+            };
+            check_part(part, full).is_ok()
+        };
+        assert!(check(0, 0, 1, 1) && check(11_646, 8_734, 2, 2));
+        assert!(check(6_528, 5_320, 5_120, 3_416));
+        // Past an edge, also where the sum would wrap around.
+        assert!(!check(11_648, 0, 1, 1) && !check(0, 8_736, 1, 1));
+        assert!(!check(6_530, 0, 5_120, 10) && !check(0, 5_322, 10, 3_416));
+        assert!(!check(u32::MAX - 1, 0, 4, 4) && !check(0, 2, 4, u32::MAX));
+        assert!(!check(0, 0, 0, 4) && !check(0, 0, 4, 0));
+        assert!(!check(1, 0, 4, 4) && !check(0, 1, 4, 4));
+        assert!(!check(0, 0, 11_648, 8_736) && check(0, 0, 5_000, 5_600));
     }
 
     #[test]

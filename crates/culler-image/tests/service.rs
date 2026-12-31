@@ -1,4 +1,4 @@
-use culler_image::{Decoded, DecoderPool, ImageError, PixelBuf, Sensor, Want};
+use culler_image::{Decoded, DecoderPool, Frame, ImageError, PixelBuf, Sensor, Want};
 use image::{ExtendedColorType, ImageEncoder, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -747,6 +747,17 @@ fn request_with(path: &Path, code: u8, min_edge: u32, allow_large: bool) -> Vec<
     request.extend(min_edge.to_le_bytes());
     request.push(allow_large.into());
     request.extend(path.as_bytes());
+    request
+}
+
+/// A request for every pixel in a part of a photo.
+#[cfg(target_os = "macos")]
+fn part_request(path: &Path, part: [u32; 4]) -> Vec<u8> {
+    let mut request = request_with(path, 5, 0, true);
+    let length = request.len() as u32 - 4 + 16;
+    request[..4].copy_from_slice(&length.to_le_bytes());
+    let numbers = part.iter().flat_map(|v| v.to_le_bytes());
+    request.splice(18..18, numbers);
     request
 }
 
@@ -1870,6 +1881,141 @@ fn every_place_has_its_own_black() {
     }
 }
 
+/// The filters give flat colors and slopes back exactly, up to the edges.
+#[test]
+fn a_part_has_every_pixel_and_all_colors() {
+    let f = Fixture::new();
+    let part = |left, top, width, height| Frame {
+        left,
+        top,
+        width,
+        height,
+    };
+    for pattern in [[0, 1, 1, 2], [2, 1, 1, 0], [1, 0, 2, 1], [1, 2, 0, 1]] {
+        for (rows, columns) in [(1, 1), (3, 5)] {
+            let count = u32::from(rows * columns);
+            let mosaic = Mosaic {
+                active: (7, 8, 90, 70),
+                crop: (2, 2, 80, 60),
+                black: (rows, columns, vec![1000; count as usize]),
+                pattern,
+                ..Mosaic::new(110, 88)
+            };
+            let path = f.write("a.dng", mosaic.dng(|c, _, _| TENTHS[usize::from(c)]));
+            for box_ in [
+                part(0, 0, 80, 60),
+                part(0, 0, 1, 1),
+                part(78, 58, 2, 2),
+                part(0, 20, 7, 40),
+                part(74, 0, 6, 33),
+                part(30, 18, 21, 5),
+            ] {
+                let sensor = f.pool.sensor_part(&path, box_).unwrap();
+                assert_eq!(sensor.reduced, 1);
+                assert_eq!(sensor.full_size, (80, 60));
+                assert_eq!(sensor.origin, (box_.left, box_.top));
+                let size = (sensor.pixels.width, sensor.pixels.height);
+                assert_eq!(size, (box_.width, box_.height));
+                assert_tenths(&sensor);
+            }
+        }
+    }
+}
+
+/// Balanced gray that rises along x and y: straight lines stay straight, and
+/// each pixel is where it was.
+#[test]
+fn a_part_shows_what_is_at_its_place() {
+    let f = Fixture::new();
+    // The camera's white balance is 2, 1 and 1.5.
+    let gray = |x: u32, y: u32| (x * 24 + y * 48) as i32;
+    let mosaic = Mosaic::new(120, 80);
+    let bytes = mosaic.dng(|c, x, y| gray(x, y) * [3, 6, 4][usize::from(c)] / 6);
+    let path = f.write("a.dng", &bytes);
+    let all = Frame {
+        left: 0,
+        top: 0,
+        width: 120,
+        height: 80,
+    };
+    let whole = f.pool.sensor_part(&path, all).unwrap();
+    for (i, pixel) in whole.pixels.rgb.as_chunks::<3>().0.iter().enumerate() {
+        let (x, y) = (i as u32 % 120, i as u32 / 120);
+        if (2..118).contains(&x) && (2..78).contains(&y) {
+            let expected = gray(x, y) as f32 * 5.0;
+            for (value, balance) in pixel.iter().zip([2.0, 1.0, 1.5]) {
+                let found = (f32::from(*value) - 2000.0) * balance;
+                assert!((found - expected).abs() < 8.0, "{pixel:?} at {x}, {y}");
+            }
+        }
+    }
+    // Any part is cut out of the whole, also at the borders.
+    for (left, top, width, height) in [(0, 0, 9, 9), (110, 70, 10, 10), (40, 0, 33, 80)] {
+        let part = Frame {
+            left,
+            top,
+            width,
+            height,
+        };
+        let found = f.pool.sensor_part(&path, part).unwrap().pixels.rgb;
+        let expected: Vec<u16> = (top..top + height)
+            .flat_map(|y| {
+                let start = ((y * 120 + left) * 3) as usize;
+                &whole.pixels.rgb[start..start + width as usize * 3]
+            })
+            .copied()
+            .collect();
+        assert!(found == expected, "{part:?}");
+    }
+}
+
+#[test]
+fn parts_that_make_no_sense_are_errors_and_harm_nothing() {
+    let f = Fixture::new();
+    let bytes = Mosaic::new(64, 48).dng(|c, _, _| TENTHS[usize::from(c)]);
+    let path = f.write("a.dng", &bytes);
+    let read = |left, top, width, height| {
+        let part = Frame {
+            left,
+            top,
+            width,
+            height,
+        };
+        f.pool.sensor_part(&path, part)
+    };
+    for (left, top, width, height) in [
+        (64, 0, 2, 2),
+        (0, 48, 2, 2),
+        (60, 0, 6, 2),
+        (0, 40, 2, 10),
+        (0, 0, 0, 5),
+        (0, 0, 5, 0),
+        (1, 0, 8, 8),
+        (0, 1, 8, 8),
+        (0, 0, u32::MAX, u32::MAX),
+        (u32::MAX - 1, u32::MAX - 1, 2, 2),
+    ] {
+        let result = read(left, top, width, height);
+        assert!(result.is_err(), "{left} {top} {width} {height}");
+    }
+    assert_tenths(&read(0, 0, 64, 48).unwrap());
+
+    let flat = Mosaic {
+        black: (1, 1, vec![13_000]),
+        ..Mosaic::new(64, 64)
+    };
+    let path = f.write("b.dng", flat.dng(|_, _, _| 0));
+    let part = Frame {
+        left: 0,
+        top: 0,
+        width: 4,
+        height: 4,
+    };
+    assert!(f.pool.sensor_part(&path, part).is_err());
+    let jpeg = f.write("c.jpg", encoded(&red_blue(64, 40), ImageFormat::Jpeg));
+    assert!(f.pool.sensor_part(&jpeg, part).is_err());
+}
+
 #[test]
 fn levels_that_make_no_sense_are_errors() {
     let f = Fixture::new();
@@ -2017,5 +2163,9 @@ fn reading_sensor_data_takes_modest_memory() {
             println!("photo {place}, {min_edge}: {peak} MB");
             assert!((50..450).contains(&peak), "photo {place}: {peak} MB");
         }
+        // Every pixel of the largest crop that needs them.
+        let peak = peak_of(&f, &part_request(path, [1000, 1000, 5200, 3500]));
+        println!("photo {place}, a part: {peak} MB");
+        assert!((50..450).contains(&peak), "photo {place}: {peak} MB");
     }
 }

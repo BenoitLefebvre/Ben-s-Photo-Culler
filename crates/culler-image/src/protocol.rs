@@ -10,8 +10,9 @@
 //! Neither side trusts the other: every length is checked against a limit
 //! before anything is read into memory.
 
+use crate::sensor::Extent;
 use crate::{
-    ColorMode, Decoded, FocusArea, ImageError, Metadata, PixelBuf, Sensor, SensorBuf, Want,
+    ColorMode, Decoded, FocusArea, Frame, ImageError, Metadata, PixelBuf, Sensor, SensorBuf, Want,
 };
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -34,7 +35,7 @@ pub(crate) enum Request {
     Metadata(PathBuf),
     Sensor {
         path: PathBuf,
-        min_edge: u32,
+        extent: Extent,
         /// Read it even if that takes a lot of memory.
         allow_large: bool,
     },
@@ -82,14 +83,26 @@ pub(crate) fn write_request(to: &mut impl Write, id: u64, request: &Request) -> 
         Request::Ping => (3, 0, false, nowhere),
         Request::Sensor {
             path,
-            min_edge,
+            extent,
             allow_large,
-        } => (4, *min_edge, *allow_large, path.as_path()),
+        } => match extent {
+            Extent::Whole { min_edge } => (4, *min_edge, *allow_large, path.as_path()),
+            Extent::Part(_) => (5, 0, *allow_large, path.as_path()),
+        },
     };
     let mut body = id.to_le_bytes().to_vec();
     body.push(code);
     body.extend(min_edge.to_le_bytes());
     body.push(allow_large.into());
+    if let Request::Sensor {
+        extent: Extent::Part(part),
+        ..
+    } = request
+    {
+        for number in [part.left, part.top, part.width, part.height] {
+            body.extend(number.to_le_bytes());
+        }
+    }
     body.extend(path_bytes(path));
     if body.len() > MAX_REQUEST {
         return Err(io::ErrorKind::InvalidFilename.into());
@@ -108,6 +121,15 @@ pub(crate) fn read_request(from: &mut impl Read) -> io::Result<Option<(u64, Requ
     let code = f.u8()?;
     let min_edge = f.u32()?;
     let allow_large = f.u8()? == 1;
+    let extent = match code {
+        5 => Extent::Part(Frame {
+            left: f.u32()?,
+            top: f.u32()?,
+            width: f.u32()?,
+            height: f.u32()?,
+        }),
+        _ => Extent::Whole { min_edge },
+    };
     let path = path_from_bytes(f.0);
     let image = |want| Request::Image {
         path: path.clone(),
@@ -119,9 +141,9 @@ pub(crate) fn read_request(from: &mut impl Read) -> io::Result<Option<(u64, Requ
         1 => image(Want::Full),
         2 => Request::Metadata(path),
         3 => Request::Ping,
-        4 => Request::Sensor {
+        4 | 5 => Request::Sensor {
             path,
-            min_edge,
+            extent,
             allow_large,
         },
         _ => return Err(malformed("request")),
@@ -162,10 +184,8 @@ pub(crate) fn write_reply(to: &mut impl Write, id: u64, reply: &Reply) -> io::Re
         Reply::Pong => body.push(3),
         Reply::Large => body.push(4),
         Reply::Sensor(sensor) => {
-            let SensorBuf { width, height, rgb } = &sensor.pixels;
-            if sensor_samples(sensor.full_size, sensor.reduced, (*width, *height))
-                != Some(rgb.len())
-            {
+            let rgb = &sensor.pixels.rgb;
+            if sensor_samples(sensor) != Some(rgb.len()) {
                 return Err(malformed("sensor data"));
             }
             body.push(5);
@@ -230,9 +250,7 @@ pub(crate) fn read_reply(from: &mut impl Read) -> io::Result<(u64, Reply)> {
         5 => {
             let mut sensor = f.sensor()?;
             f.end()?;
-            let SensorBuf { width, height, .. } = sensor.pixels;
-            let count = sensor_samples(sensor.full_size, sensor.reduced, (width, height))
-                .ok_or_else(|| malformed("reply"))?;
+            let count = sensor_samples(&sensor).ok_or_else(|| malformed("reply"))?;
             sensor.pixels.rgb = read_samples(from, count)?;
             Reply::Sensor(Box::new(sensor))
         }
@@ -242,12 +260,28 @@ pub(crate) fn read_reply(from: &mut impl Read) -> io::Result<(u64, Reply)> {
 }
 
 /// How many samples sensor data of this size has, if its size makes sense.
-fn sensor_samples(full_size: (u32, u32), reduced: u32, size: (u32, u32)) -> Option<usize> {
-    let is_known = reduced == 1 || (reduced > 0 && reduced.is_multiple_of(2));
-    if !is_known || size != (full_size.0 / reduced, full_size.1 / reduced) {
+fn sensor_samples(sensor: &Sensor) -> Option<usize> {
+    let SensorBuf { width, height, .. } = sensor.pixels;
+    let ((left, top), full_size) = (sensor.origin, sensor.full_size);
+    let part = Frame {
+        left,
+        top,
+        width,
+        height,
+    };
+    let makes_sense = match sensor.reduced {
+        1 => part.is_inside(full_size) && left.is_multiple_of(2) && top.is_multiple_of(2),
+        0 => false,
+        by => {
+            by.is_multiple_of(2)
+                && (left, top) == (0, 0)
+                && (width, height) == (full_size.0 / by, full_size.1 / by)
+        }
+    };
+    if !makes_sense {
         return None;
     }
-    let count = (u64::from(size.0) * u64::from(size.1)).checked_mul(3)?;
+    let count = (u64::from(width) * u64::from(height)).checked_mul(3)?;
     (1..=MAX_PIXEL_BYTES / 2)
         .contains(&count)
         .then_some(count as usize)
@@ -342,6 +376,8 @@ fn put_sensor(out: &mut Vec<u8>, sensor: &Sensor) {
         sensor.reduced,
         sensor.full_size.0,
         sensor.full_size.1,
+        sensor.origin.0,
+        sensor.origin.1,
     ] {
         out.extend(number.to_le_bytes());
     }
@@ -532,6 +568,7 @@ impl<'a> Fields<'a> {
         };
         let reduced = self.u32()?;
         let full_size = (self.u32()?, self.u32()?);
+        let origin = (self.u32()?, self.u32()?);
         let orientation = self.u8()?;
         if !(1..=8).contains(&orientation) {
             return Err(malformed("reply"));
@@ -546,6 +583,7 @@ impl<'a> Fields<'a> {
         }
         Ok(Sensor {
             pixels,
+            origin,
             reduced,
             full_size,
             orientation,
@@ -697,8 +735,18 @@ mod tests {
             Request::Metadata("c".into()),
             Request::Sensor {
                 path: "d".into(),
-                min_edge: 2560,
+                extent: Extent::Whole { min_edge: 2560 },
                 allow_large: true,
+            },
+            Request::Sensor {
+                path: "é".into(),
+                extent: Extent::Part(Frame {
+                    left: 2,
+                    top: 70_000,
+                    width: 5120,
+                    height: 1,
+                }),
+                allow_large: false,
             },
             Request::Ping,
         ];
@@ -746,6 +794,7 @@ mod tests {
                 height,
                 rgb: (0..count).map(|i| (i * 7919) as u16).collect(),
             },
+            origin: (0, 0),
             reduced: 1,
             full_size: (width, height),
             orientation: 8,
@@ -779,7 +828,12 @@ mod tests {
             as_shot: None,
             ..sensor(5, 3)
         });
-        // Longer than one part.
+        assert_arrives(Sensor {
+            origin: (100, 6),
+            full_size: (105, 9),
+            ..sensor(5, 3)
+        });
+        // Longer than is sent at once.
         assert_arrives(sensor(301, 211));
     }
 
@@ -814,12 +868,17 @@ mod tests {
             let err = read_reply(&mut &bytes[..]).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{changes:?}");
         };
-        // The size alone, and one that does not go with the photo's.
-        refused(&[(0, 3)]);
+        // More than the photo has, and one that does not go with it.
         refused(&[(1, 5)]);
         refused(&[(2, 2)]);
         refused(&[(2, 0)]);
-        refused(&[(3, 9)]);
+        // A part that reaches out of the photo or starts at an odd place.
+        refused(&[(5, 2)]);
+        refused(&[(6, 2)]);
+        refused(&[(5, u32::MAX - 1)]);
+        refused(&[(5, 1), (0, 2)]);
+        // Only every sensor pixel is read in parts.
+        refused(&[(2, 2), (0, 2), (1, 2), (5, 2), (3, 5), (4, 5)]);
         // Consistent, but nothing or more than any image.
         refused(&[(0, 0), (3, 0)]);
         refused(&[(0, 20_000), (3, 20_000), (1, 20_000), (4, 20_000)]);

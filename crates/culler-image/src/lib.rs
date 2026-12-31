@@ -21,7 +21,7 @@ mod tiff;
 
 pub use client::DecoderPool;
 pub use helper::helper_main;
-pub use sensor::{SENSOR_BLACK, SENSOR_RANGE, Sensor, SensorBuf};
+pub use sensor::{MAX_SENSOR_PART, SENSOR_BLACK, SENSOR_RANGE, Sensor, SensorBuf};
 
 /// Tightly packed 8-bit RGB pixels.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -98,6 +98,16 @@ pub struct Frame {
     pub top: u32,
     pub width: u32,
     pub height: u32,
+}
+
+impl Frame {
+    /// Whether it has pixels and all of them are in an image of this size.
+    pub fn is_inside(&self, (width, height): (u32, u32)) -> bool {
+        let fits = |start: u32, length: u32, limit: u32| {
+            length > 0 && start.checked_add(length).is_some_and(|end| end <= limit)
+        };
+        fits(self.left, self.width, width) && fits(self.top, self.height, height)
+    }
 }
 
 /// How much of a photo to decode.

@@ -1,3 +1,4 @@
+use culler_image::Frame;
 use culler_image::ImageError;
 use culler_image::raw::RawFile;
 use std::path::PathBuf;
@@ -172,6 +173,53 @@ fn sensor_data_agrees_at_two_sizes() {
             }
         }
         assert!(largest <= 2, "off by {largest}");
+    }
+}
+
+/// Every pixel and averages of 2 x 2 must have the same levels.
+#[test]
+#[ignore = "needs CULLER_SAMPLES"]
+fn a_part_with_every_pixel_agrees_with_half_the_size() {
+    let _turn = take_turn();
+    for path in ["cr3", "raf"].into_iter().flat_map(samples) {
+        let mut raw = RawFile::open(&path).unwrap();
+        let half = raw.sensor(2).unwrap();
+        let [red, green, blue, _] = raw.info().as_shot_mul;
+        let part = Frame {
+            left: 2000,
+            top: 1500,
+            width: 2048,
+            height: 1536,
+        };
+        let balance = [red / green, 1.0, blue / green];
+        let fine = raw.sensor_part(part, balance).unwrap();
+        for c in 0..3 {
+            let mut off = Vec::new();
+            let (mut sum, mut expected) = (0.0, 0.0);
+            for y in 0..768_usize {
+                for x in 0..1024_usize {
+                    let at = |x: usize, y: usize| f64::from(fine.rgb[(y * 2048 + x) * 3 + c]);
+                    let (left, top) = (2 * x, 2 * y);
+                    let mean = (at(left, top)
+                        + at(left + 1, top)
+                        + at(left, top + 1)
+                        + at(left + 1, top + 1))
+                        / 4.0;
+                    let place = (y + 750) * half.width as usize + x + 1000;
+                    let coarse = f64::from(half.rgb[place * 3 + c]);
+                    sum += mean - 2000.0;
+                    expected += coarse - 2000.0;
+                    off.push((mean - coarse).abs());
+                }
+            }
+            off.sort_by(f64::total_cmp);
+            println!(
+                "color {c}: {:.4}, usually {:.0} off",
+                sum / expected,
+                off[off.len() / 2]
+            );
+            assert!((sum / expected - 1.0).abs() < 0.005, "color {c}");
+        }
     }
 }
 
