@@ -297,6 +297,35 @@ pub fn pointer(frame: &eframe::Frame) -> Option<Pos2> {
     Some(pos2(at.x as f32, y as f32))
 }
 
+/// The processes that this one has started and that still run.
+pub fn child_processes() -> Vec<u32> {
+    let mut children = [0_i32; 256];
+    let size = size_of_val(&children) as i32;
+    // SAFETY: the system writes no more than `size` bytes, which `children` has.
+    let count = unsafe {
+        let own = libc::getpid();
+        libc::proc_listchildpids(own, children.as_mut_ptr().cast(), size)
+    };
+    let count = usize::try_from(count).unwrap_or(0).min(children.len());
+    let found = children[..count].iter();
+    found.filter_map(|&id| u32::try_from(id).ok()).collect()
+}
+
+/// The bytes of memory that a process of this user takes up, as the Activity
+/// Monitor shows them. `None` if it has ended.
+pub fn memory_of(process: u32) -> Option<u64> {
+    let process = i32::try_from(process).ok()?;
+    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+    // SAFETY: this flavor writes one `rusage_info_v2`. All zeros are a valid
+    // one, so it can be read whatever the system wrote.
+    let (result, usage) = unsafe {
+        let place = usage.as_mut_ptr().cast();
+        let result = libc::proc_pid_rusage(process, libc::RUSAGE_INFO_V2, place);
+        (result, usage.assume_init())
+    };
+    (result == 0).then_some(usage.ri_phys_footprint)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -370,5 +399,26 @@ mod tests {
         let volumes = super::volumes();
         let root = volumes.iter().find(|root| root.path == Path::new("/"));
         assert!(root.is_some_and(|root| !root.name.is_empty() && root.name != "/"));
+    }
+
+    #[test]
+    fn the_memory_of_this_process_and_its_children_is_known() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        assert!(super::child_processes().contains(&child.id()));
+        assert!(super::memory_of(child.id()).is_some_and(|bytes| bytes > 0));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!super::child_processes().contains(&child.id()));
+        assert_eq!(super::memory_of(child.id()), None);
+
+        const MORE: usize = 300_000_000;
+        let own = || super::memory_of(std::process::id()).unwrap();
+        let before = own();
+        let block = std::hint::black_box(vec![1_u8; MORE]);
+        assert!(own() > before + MORE as u64 / 2);
+        drop(block);
     }
 }
