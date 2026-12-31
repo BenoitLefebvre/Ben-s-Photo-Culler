@@ -8,10 +8,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use culler_core::file_name_key;
-use culler_core::files::{Begun, Found, Repair, Role, Step, Work, repair};
+use culler_core::files::{Begun, Found, Repair, Role, Step, Work, related, repair};
 
 use super::disk::{self, Moment, Problem, folder};
-use super::journal::{Left, Record, Started};
+use super::journal::{Known, Left, Record, Started};
 use super::prepare::{is_in_trash, photos_in, sidecar_names};
 use super::run::{flush_folders, is_gone, remove_sources, rename};
 use super::{Tools, is_copy, name};
@@ -156,11 +156,17 @@ pub fn repair_leftover(path: &Path) -> Repaired {
 }
 
 pub(super) fn repair_with(path: &Path, tools: &Tools) -> Repaired {
+    repair_noting(path, tools, &mut Vec::new())
+}
+
+/// The same. `taken_back` gets each move of a photo's file, in order, also if
+/// this panics.
+pub(super) fn repair_noting(path: &Path, tools: &Tools, taken_back: &mut Vec<Step>) -> Repaired {
     let over = |lines| Repaired {
         lines,
         is_over: true,
     };
-    let left = match Left::open(path) {
+    let mut left = match Left::open(path) {
         Ok(Some(left)) => left,
         Ok(None) => return over(Vec::new()),
         Err(_) => {
@@ -181,15 +187,24 @@ pub(super) fn repair_with(path: &Path, tools: &Tools) -> Repaired {
         };
     }
     let mut lines = Vec::new();
-    let mut add = |result: Result<(), String>| lines.extend(result.err());
+    // The units with something to tell.
+    let mut failed = HashSet::new();
     for (started, index, temporary) in temporaries(&record.lot) {
-        add(settle_temporary(started, index, temporary, tools));
+        // One that stays needs the copies after it, to tell whose it is.
+        let is_needed = started.is_verified && failed.contains(&started.begun.index);
+        if let Err(line) = settle_temporary(started, index, temporary, is_needed, tools) {
+            lines.push(line);
+            failed.insert(started.begun.index);
+        }
     }
     let view = View::new(record);
     // The last unit first, as it can have the name of one before it.
     let known = known(&record.lot);
-    for (started, repair) in view.units.iter().rev() {
-        add(carry_out(&started.begun, repair, &known, tools));
+    for (started, repair) in view.to_repair().rev() {
+        if let Err(line) = carry_out(started, repair, &known, tools, taken_back) {
+            lines.push(line);
+            failed.insert(started.begun.index);
+        }
     }
     flush_folders(
         record
@@ -202,19 +217,155 @@ pub(super) fn repair_with(path: &Path, tools: &Tools) -> Repaired {
     let is_over = lines.is_empty();
     if is_over {
         let _ = left.remove();
+    } else if let Some((passed, known)) = look_again(record, &failed) {
+        // Without it, more may have to be told the next time.
+        let _ = left.repaired(passed, known, &*tools.hook);
     }
     Repaired { lines, is_over }
 }
 
-/// Every place that the work knows of.
-fn known(lot: &[Started]) -> HashSet<PathBuf> {
-    let units = lot.iter().map(|started| &started.begun.unit);
-    let paths = units.flat_map(|unit| {
-        let ends = unit.steps.iter();
-        let ends = ends.flat_map(|step| [Some(&step.from), step.to.as_ref()]);
-        ends.flatten().chain(&unit.beside)
-    });
-    paths.map(|path| key(path)).collect()
+/// What to note after a repair: the units that are whole, as their files can
+/// change from now on, and how far the others are. `None` if that is known.
+fn look_again(record: &Record, failed: &HashSet<usize>) -> Option<(Vec<usize>, Vec<Known>)> {
+    let view = View::new(record);
+    if view.away.is_some() {
+        return None;
+    }
+    let half: HashSet<usize> = temporaries(&record.lot)
+        .map(|(started, ..)| started.begun.index)
+        .collect();
+    let is_whole = |(started, repair): &(&Started, Repair)| {
+        let index = started.begun.index;
+        let is_known = started.known.as_ref().is_some_and(|known| known.is_whole);
+        is_known || *repair == Repair::Nothing && !failed.contains(&index) && !half.contains(&index)
+    };
+    // Those that are judged together stay together.
+    let begun: Vec<Begun> = record.lot.iter().map(|s| s.begun.clone()).collect();
+    let related = related(&begun);
+    let mut stays: Vec<bool> = view.units.iter().map(|unit| !is_whole(unit)).collect();
+    let mut open: Vec<usize> = (0..stays.len()).filter(|&unit| stays[unit]).collect();
+    while let Some(unit) = open.pop() {
+        for &other in &related[unit] {
+            if !std::mem::replace(&mut stays[other], true) {
+                open.push(other);
+            }
+        }
+    }
+    let places = known(&record.lot);
+    let mut passed = Vec::new();
+    let mut news = Vec::new();
+    for (unit, stays) in view.units.iter().zip(stays) {
+        let (started, repair) = unit;
+        if !stays {
+            passed.push(started.begun.index);
+            continue;
+        }
+        if started.known.as_ref().is_some_and(|known| known.is_whole) {
+            continue;
+        }
+        let now = as_it_is(started);
+        let steps = &now.unit.steps;
+        let done = match repair {
+            Repair::Unclear(_) => continue,
+            Repair::Back { steps, .. } if !steps.is_empty() && !is_copy(record.work) => steps.len(),
+            Repair::Back { .. } if is_copy(record.work) => continue,
+            Repair::InBothPlaces { .. } => steps.len(),
+            Repair::Nothing | Repair::Back { .. } => {
+                let are_there = files(steps, steps.len()).into_iter().all(|(of, place)| {
+                    let size = place.and_then(|place| found(&place)).map(|file| file.size);
+                    of.first()
+                        .is_some_and(|&step| size == Some(steps[step].size))
+                });
+                if are_there { steps.len() } else { 0 }
+            }
+        };
+        let was_alone = started.known.as_ref().is_some_and(|known| known.was_alone)
+            || check_sidecars(&started.begun, true, &places).is_ok();
+        let known = Known {
+            unit: started.begun.index,
+            done,
+            is_whole: is_whole(unit),
+            was_alone,
+        };
+        if started.known.as_ref() != Some(&known) {
+            news.push(known);
+        }
+    }
+    (!passed.is_empty() || !news.is_empty()).then_some((passed, news))
+}
+
+/// The files of a unit, each with the steps that move it, and where it is after
+/// `done` of all steps. `None` is a place in the Trash that is not known.
+fn files(steps: &[Step], done: usize) -> Vec<(Vec<usize>, Option<PathBuf>)> {
+    // Also where each will be after the step looked at.
+    let mut files: Vec<(Vec<usize>, Option<PathBuf>, Option<&PathBuf>)> = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        let is_it = |file: &&mut (Vec<usize>, _, Option<&PathBuf>)| file.2 == Some(&step.from);
+        let file = match files.iter_mut().find(is_it) {
+            Some(file) => file,
+            None => {
+                files.push((Vec::new(), Some(step.from.clone()), None));
+                files.last_mut().expect("it was just added")
+            }
+        };
+        file.0.push(index);
+        file.2 = step.to.as_ref();
+        if index < done {
+            file.1.clone_from(&step.to);
+        }
+    }
+    files.into_iter().map(|(of, now, _)| (of, now)).collect()
+}
+
+/// The unit with the sizes that its files have by now, as far as they can change
+/// once it is known where they are: if it is whole, those of all, and else those
+/// of the sidecars, since ratings are saved in the meantime.
+fn as_it_is(started: &Started) -> Begun {
+    let mut begun = started.begun.clone();
+    let Some(known) = &started.known else {
+        return begun;
+    };
+    for (of, place) in files(&started.begun.unit.steps, known.done) {
+        let Some(now) = place.and_then(|place| found(&place)) else {
+            continue;
+        };
+        let is_sidecar = of
+            .iter()
+            .all(|&i| begun.unit.steps[i].role == Role::Sidecar);
+        if now.size == 0 || now.size == u64::MAX || !(known.is_whole || is_sidecar) {
+            continue;
+        }
+        for index in of {
+            begun.unit.steps[index].size = now.size;
+            // Of a copy. A file that is saved gets another number.
+            if let Some(number @ Some(_)) = begun.placed.get_mut(index) {
+                *number = Some(now.file.1);
+            }
+        }
+    }
+    begun
+}
+
+/// Every place that the work knows of, by its `key`, with the number of files
+/// that come to it.
+type Places = HashMap<PathBuf, usize>;
+
+fn known(lot: &[Started]) -> Places {
+    let mut places = Places::new();
+    for unit in lot.iter().map(|started| &started.begun.unit) {
+        for (of, _) in files(&unit.steps, 0) {
+            let steps = of.iter().map(|&step| &unit.steps[step]);
+            let ends = steps.flat_map(|step| [Some(&step.from), step.to.as_ref()]);
+            let ends: HashSet<PathBuf> = ends.flatten().map(|path| key(path)).collect();
+            for end in ends {
+                *places.entry(end).or_default() += 1;
+            }
+        }
+        for path in &unit.beside {
+            places.entry(key(path)).or_insert(1);
+        }
+    }
+    places
 }
 
 /// The same for all spellings of a name.
@@ -225,7 +376,7 @@ fn key(path: &Path) -> PathBuf {
 /// Fails if a photo of the unit has got a sidecar since the work was cut off, at
 /// the end of the steps or at their start: moving or removing the photo would
 /// part it from what was written there.
-fn check_sidecars(begun: &Begun, at_end: bool, known: &HashSet<PathBuf>) -> Result<(), String> {
+fn check_sidecars(begun: &Begun, at_end: bool, known: &Places) -> Result<(), String> {
     let photos = begun.unit.steps.iter().filter(|s| s.role == Role::Photo);
     let places = photos.filter_map(|step| match at_end {
         true => step.to.as_deref(),
@@ -234,7 +385,7 @@ fn check_sidecars(begun: &Begun, at_end: bool, known: &HashSet<PathBuf>) -> Resu
     let is_there = |path: &Path| fs::symlink_metadata(path).is_ok();
     let places = places.filter(|place| !is_in_trash(place) && is_there(place) || !at_end);
     let mut sidecars = places.flat_map(sidecar_names);
-    let new = sidecars.find(|path| !known.contains(&key(path)) && is_there(path));
+    let new = sidecars.find(|path| !known.contains_key(&key(path)) && is_there(path));
     let Some(new) = new else {
         return Ok(());
     };
@@ -267,7 +418,7 @@ impl<'a> View<'a> {
         let away = away(&record.lot);
         let mut units = Vec::new();
         if away.is_none() {
-            let begun: Vec<Begun> = record.lot.iter().map(|s| s.begun.clone()).collect();
+            let begun: Vec<Begun> = record.lot.iter().map(as_it_is).collect();
             let found = look(&begun);
             let find = |path: &Path| found.get(path).cloned();
             let repairs = repair(&begun, record.work, find);
@@ -280,9 +431,17 @@ impl<'a> View<'a> {
         }
     }
 
+    /// Without those that were whole after a repair. Whatever has become of them
+    /// since, the user has done it.
+    fn to_repair(&self) -> impl DoubleEndedIterator<Item = &(&'a Started, Repair)> {
+        let is_known = |known: &Known| known.is_whole;
+        let units = self.units.iter();
+        units.filter(move |(started, _)| !started.known.as_ref().is_some_and(is_known))
+    }
+
     fn is_whole(&self) -> bool {
         self.away.is_none()
-            && self.units.iter().all(|(_, r)| *r == Repair::Nothing)
+            && self.to_repair().all(|(_, r)| *r == Repair::Nothing)
             && temporaries(&self.record.lot).next().is_none()
     }
 
@@ -290,7 +449,7 @@ impl<'a> View<'a> {
         let can_be =
             |repair: &Repair| matches!(repair, Repair::Back { .. } | Repair::InBothPlaces { .. });
         self.away.is_none()
-            && (self.units.iter().any(|(_, repair)| can_be(repair))
+            && (self.to_repair().any(|(_, repair)| can_be(repair))
                 || temporaries(&self.record.lot).next().is_some())
     }
 
@@ -303,7 +462,8 @@ impl<'a> View<'a> {
         let half: HashSet<usize> = temporaries(&self.record.lot)
             .map(|(started, ..)| started.begun.index)
             .collect();
-        for (started, repair) in &self.units {
+        let known = &known(&self.record.lot);
+        for (started, repair) in self.to_repair() {
             let photo = photo_of(&started.begun);
             match repair {
                 Repair::Nothing if half.contains(&started.begun.index) => {
@@ -316,13 +476,19 @@ impl<'a> View<'a> {
                 Repair::Back { .. } if is_copy(self.record.work) => {
                     lines.push(format!("{photo} was copied only in part."));
                 }
-                Repair::Back { .. } => {
-                    lines.push(format!("The files of {photo} are in two places."));
+                Repair::Back { steps, .. } => {
+                    lines.push(format!(
+                        "The files of {photo} are in two places. {}",
+                        whereabouts(started, Some(steps.len()), known)
+                    ));
                 }
                 Repair::InBothPlaces { .. } => {
-                    lines.push(format!("{photo} was copied, but its original is not gone."));
+                    lines.push(format!(
+                        "{photo} was copied, but its original is not gone. {}",
+                        whereabouts(started, None, known)
+                    ));
                 }
-                Repair::Unclear(places) => lines.push(unclear(&photo, places)),
+                Repair::Unclear(places) => lines.push(unclear(started, places, known)),
             }
         }
         lines
@@ -369,13 +535,161 @@ fn photos(count: usize) -> String {
     }
 }
 
-fn unclear(photo: &str, places: &[PathBuf]) -> String {
+fn unclear(started: &Started, places: &[PathBuf], known: &Places) -> String {
     let places: Vec<String> = places.iter().map(|p| p.display().to_string()).collect();
     format!(
-        "{photo} must be looked at by hand, since files are missing or not as expected: {}. \
-         Look in the Trash, too.",
-        places.join(", ")
+        "{} must be looked at by hand, since files are missing or not as expected: {}. \
+         Look in the Trash, too. {}",
+        photo_of(&started.begun),
+        places.join(", "),
+        whereabouts(started, None, known)
     )
+}
+
+/// What can be said of one file of a unit.
+struct Place {
+    name: String,
+    role: Role,
+    /// Where it was before the work.
+    from: PathBuf,
+    /// Where it is, or can be.
+    now: Vec<PathBuf>,
+    is_certain: bool,
+}
+
+/// Where each file of a unit is, as a sentence, with the names from before the
+/// work. With `done`, so many of the steps are done for certain; else the files
+/// are looked for. Once the note is gone, nothing else says which file is whose.
+///
+/// A sidecar can have been written since, at any of its places or beside the
+/// photo, and that is the one to keep. So all of them are named.
+fn whereabouts(started: &Started, done: Option<usize>, known: &Places) -> String {
+    let begun = as_it_is(started);
+    let steps = &begun.unit.steps;
+    let mut told: Vec<Place> = Vec::new();
+    for (of, place) in files(steps, done.unwrap_or(0)) {
+        let Some(first) = of.first().map(|&step| &steps[step]) else {
+            continue;
+        };
+        let (now, is_certain) = match (done, place) {
+            (Some(_), Some(place)) => (vec![place], true),
+            (Some(_), None) => (Vec::new(), true),
+            (None, _) => {
+                let ends = of.iter().filter_map(|&step| steps[step].to.as_ref());
+                look_for(first, std::iter::once(&first.from).chain(ends), known)
+            }
+        };
+        told.push(Place {
+            name: name(&first.from),
+            role: first.role,
+            from: first.from.clone(),
+            now,
+            is_certain,
+        });
+    }
+    add_new_sidecars(&mut told, known);
+    let is_copy = !started.temporary.is_empty();
+    let told = told.iter().map(|file| {
+        let name = &file.name;
+        let now: Vec<String> = file.now.iter().map(|p| p.display().to_string()).collect();
+        match (now.len(), file.is_certain) {
+            // Where macOS did not say what name it has there.
+            (0, _) if done.is_some() => format!("{name} is in the Trash"),
+            (0, _) => format!("{name} was not found"),
+            (1, true) => format!("{name} is at {}", now[0]),
+            (_, true) if file.role != Role::Sidecar => {
+                format!(
+                    "{name} is at {}",
+                    now.join(if is_copy { " and " } else { " or " })
+                )
+            }
+            _ => {
+                let last = changed_last(&file.now).filter(|_| file.role == Role::Sidecar);
+                let last = last.map(|path| format!(" ({} was changed last)", path.display()));
+                format!(
+                    "{name} is maybe at {}{}",
+                    now.join(" or "),
+                    last.unwrap_or_default()
+                )
+            }
+        }
+    });
+    format!("Its files: {}.", told.collect::<Vec<_>>().join("; "))
+}
+
+/// Which of `places` can have the file of `step`, and whether it is certain that
+/// one has it.
+fn look_for<'a>(
+    step: &Step,
+    places: impl Iterator<Item = &'a PathBuf>,
+    known: &Places,
+) -> (Vec<PathBuf>, bool) {
+    let mut there: Vec<(&PathBuf, Found)> = Vec::new();
+    for place in places {
+        // Two spellings can be one name.
+        if let Some(found) = found(place).filter(|found| found.size != u64::MAX)
+            && there.iter().all(|(_, other)| other.file != found.file)
+        {
+            there.push((place, found));
+        }
+    }
+    let fits = |(_, found): &(&PathBuf, Found)| found.size == step.size;
+    let is_there = there.iter().any(fits);
+    there.retain(|file| match step.role {
+        // One with nothing in it only claims the name.
+        Role::Sidecar => file.1.size > 0 || step.size == 0,
+        _ if is_there => fits(file),
+        _ => file.1.size > 0,
+    });
+    // It can be that of another photo.
+    let is_shared = |(place, _): &(&PathBuf, Found)| known.get(&key(place)) > Some(&1);
+    let is_certain = is_there && !there.iter().any(is_shared);
+    let now = there.into_iter().map(|(place, _)| place.clone());
+    (now.collect(), is_certain)
+}
+
+/// Adds the sidecars beside the photos in `told` that are not in it yet.
+fn add_new_sidecars(told: &mut Vec<Place>, known: &Places) {
+    let photos = told.iter().filter(|file| file.role == Role::Photo);
+    let photos = photos.flat_map(|file| {
+        // What is beside it in the Trash can be of anyone.
+        let now = file.now.iter().filter(|now| !is_in_trash(now));
+        now.map(|now| (file.from.clone(), now))
+    });
+    let beside = photos.flat_map(|(from, now)| sidecar_names(now).map(|path| (from.clone(), path)));
+    let beside: Vec<(PathBuf, PathBuf)> = beside.collect();
+    for (from, path) in beside {
+        let is_file = found(&path).is_some_and(|file| file.size > 0 && file.size != u64::MAX);
+        let own = sidecar_names(&from);
+        let is_own = |file: &&mut Place| {
+            file.role == Role::Sidecar && own.iter().any(|own| key(own) == key(&file.from))
+        };
+        let mut told_places = told.iter().flat_map(|file| &file.now);
+        if !is_file || told_places.any(|told| key(told) == key(&path)) {
+            continue;
+        }
+        match told.iter_mut().find(is_own) {
+            Some(file) => file.now.push(path),
+            None => told.push(Place {
+                name: "a new sidecar".to_owned(),
+                role: Role::Sidecar,
+                from: own[0].clone(),
+                is_certain: !known.contains_key(&key(&path)),
+                now: vec![path],
+            }),
+        }
+    }
+}
+
+/// `None` if there is only one, or two are of the same time.
+fn changed_last(paths: &[PathBuf]) -> Option<&PathBuf> {
+    let time = |path: &PathBuf| fs::symlink_metadata(path).and_then(|m| m.modified()).ok();
+    let mut times: Vec<_> = paths.iter().map(|path| (time(path), path)).collect();
+    times.sort_unstable();
+    match times[..] {
+        [.., (Some(before), _), (Some(last), path)] if before < last => Some(path),
+        _ => None,
+    }
 }
 
 fn photo_of(begun: &Begun) -> String {
@@ -447,11 +761,12 @@ fn temporaries(lot: &[Started]) -> impl Iterator<Item = (&Started, usize, &Path)
 
 /// Deletes a temporary file, unless it can be the only copy. One that was
 /// verified can be: after a power cut, the original can be gone and another photo
-/// have its name.
+/// have its name. With `is_needed`, one that could be deleted stays.
 fn settle_temporary(
     started: &Started,
     index: usize,
     temporary: &Path,
+    is_needed: bool,
     tools: &Tools,
 ) -> Result<(), String> {
     let step = &started.begun.unit.steps[index];
@@ -461,6 +776,23 @@ fn settle_temporary(
         let result = (tools.hook)(Moment::Step, path);
         result.map_err(|error| failed(Problem::new(error, &[path])))
     };
+    let remove = || match disk::remove(temporary) {
+        Err(error) if error.kind() != ErrorKind::NotFound || !is_gone(temporary) => {
+            Err(failed(Problem::new(error, &[temporary])))
+        }
+        _ => Ok(()),
+    };
+    let is_file = |path: &Path| found(path).is_some_and(|file| file.size != u64::MAX);
+    // The photo can have been rated since. Then this is only what its sidecar was.
+    if step.role == Role::Sidecar
+        && is_file(temporary)
+        && found(&step.from).is_some_and(|source| source.size != 0 && source.size != u64::MAX)
+    {
+        hook(temporary)?;
+        if !started.is_verified || are_photos_there(started, tools).map_err(failed)? {
+            return remove();
+        }
+    }
     if found(&step.from).is_some_and(|source| source.size == step.size) {
         hook(temporary)?;
         if started.is_verified {
@@ -476,12 +808,7 @@ fn settle_temporary(
                 Err(problem) => return Err(failed(problem)),
             }
         }
-        return match disk::remove(temporary) {
-            Err(error) if error.kind() != ErrorKind::NotFound || !is_gone(temporary) => {
-                Err(failed(Problem::new(error, &[temporary])))
-            }
-            _ => Ok(()),
-        };
+        return if is_needed { Ok(()) } else { remove() };
     }
     let is_ours = |copy: Found| {
         let number = started.begun.placed.get(index).copied().flatten();
@@ -503,49 +830,208 @@ fn settle_temporary(
     rename(temporary, to, &stamp, tools).map_err(failed)
 }
 
+/// Whether the originals of all photo files of a verified copy are still there,
+/// and not other files with their names.
+fn are_photos_there(started: &Started, tools: &Tools) -> Result<bool, Problem> {
+    let steps = started.begun.unit.steps.iter().zip(&started.temporary);
+    for (step, temporary) in steps.filter(|(step, _)| step.role == Role::Photo) {
+        let mut copies = [Some(temporary), step.to.as_ref()].into_iter().flatten();
+        let Some(copy) = copies.find(|copy| !is_gone(copy)) else {
+            return Ok(false);
+        };
+        if is_gone(&step.from) {
+            return Ok(false);
+        }
+        match disk::compare(copy, &step.from, &*tools.hook) {
+            Ok(_) => {}
+            Err(Problem::Different | Problem::Changed) => return Ok(false),
+            Err(problem) => return Err(problem),
+        }
+    }
+    Ok(true)
+}
+
 fn carry_out(
-    begun: &Begun,
+    started: &Started,
     repair: &Repair,
-    known: &HashSet<PathBuf>,
+    known: &Places,
     tools: &Tools,
+    taken_back: &mut Vec<Step>,
 ) -> Result<(), String> {
+    let begun = &started.begun;
     let photo = photo_of(begun);
-    let failed = |path: &Path, problem: Problem| {
+    let is_copy = !started.temporary.is_empty();
+    let failed = |path: &Path, problem: Problem, left: usize| {
         format!(
-            "{photo}: {} could not be put back: {}.",
+            "{photo}: {} could not be put back: {}. {}",
             path.display(),
-            problem.reason()
+            problem.reason(),
+            whereabouts(started, (left > 0 && !is_copy).then_some(left), known)
         )
     };
     match repair {
         Repair::Nothing => Ok(()),
-        Repair::Unclear(places) => Err(unclear(&photo, places)),
+        Repair::Unclear(places) => Err(unclear(started, places, known)),
         Repair::Back { claims, steps } => {
-            check_sidecars(begun, true, known)?;
+            // All copies were complete, so they can be the ones in use by now.
+            let is_needless = |step: &Step| step.to.is_none();
+            if started.known.is_some() && steps.iter().any(is_needless) {
+                let ends = begun.unit.steps.iter();
+                let ends = ends.flat_map(|step| [Some(step.from.clone()), step.to.clone()]);
+                return Err(unclear(started, &ends.flatten().collect::<Vec<_>>(), known));
+            }
+            let was_alone = started.known.as_ref().is_some_and(|k| k.was_alone);
+            let along = match check_sidecars(begun, true, known) {
+                Ok(()) => Vec::new(),
+                Err(line) if !was_alone => return Err(line),
+                Err(line) => new_sidecars(begun, claims, steps, known).ok_or(line)?,
+            };
+            // Half of the way back would part the files once more.
+            if let Some(step) = blocked(claims, steps) {
+                return Err(failed(&step.from, Problem::Exists, steps.len()));
+            }
             for claim in claims {
                 (tools.hook)(Moment::Step, claim)
-                    .map_err(|e| failed(claim, Problem::new(e, &[claim])))?;
+                    .map_err(|e| failed(claim, Problem::new(e, &[claim]), steps.len()))?;
                 // Something can have been written into it meanwhile.
                 match found(claim) {
                     None => {}
-                    Some(file) if file.size == 0 => {
-                        disk::remove(claim).map_err(|e| failed(claim, Problem::new(e, &[claim])))?
-                    }
+                    Some(file) if file.size == 0 => disk::remove(claim)
+                        .map_err(|e| failed(claim, Problem::new(e, &[claim]), steps.len()))?,
                     Some(_) => {
-                        return Err(unclear(&photo, std::slice::from_ref(claim)));
+                        return Err(unclear(started, std::slice::from_ref(claim), known));
                     }
                 }
             }
-            for step in steps {
-                back(step, tools).map_err(|problem| failed(&step.from, problem))?;
+            for (number, step) in steps.iter().enumerate() {
+                let mut result = Ok(());
+                let mut moved = Vec::new();
+                // First, so that no crash can part it from its photo unnoticed.
+                for (_, sidecar) in along.iter().filter(|(photo, _)| *photo == step.from) {
+                    result = result.and_then(|()| back(sidecar, tools));
+                    if result.is_ok() {
+                        moved.push(sidecar);
+                    }
+                }
+                result = result.and_then(|()| back(step, tools));
+                if let Err(problem) = result {
+                    for (sidecar, to) in moved.iter().filter_map(|s| Some((s, s.to.as_ref()?))) {
+                        if let Ok(stamp) = disk::stamp(to) {
+                            let _ = rename(to, &sidecar.from, &stamp, tools);
+                        }
+                    }
+                    return Err(failed(&step.from, problem, steps.len() - number));
+                }
+                if step.role == Role::Photo {
+                    taken_back.push(step.clone());
+                }
             }
             Ok(())
         }
         Repair::InBothPlaces { to_compare } => {
             check_sidecars(begun, false, known)?;
             finish_move(&photo, to_compare, tools)
+                .map_err(|line| format!("{line} {}", whereabouts(started, None, known)))
         }
     }
+}
+
+/// The first of `steps` that would find its name taken.
+fn blocked<'a>(claims: &[PathBuf], steps: &'a [Step]) -> Option<&'a Step> {
+    let mut free: HashSet<&PathBuf> = claims.iter().collect();
+    steps.iter().find(|step| {
+        let is_taken = step.to.as_ref().is_some_and(|to| {
+            // Not by itself, under another spelling.
+            let there = found(to).filter(|_| !free.contains(to));
+            there.is_some_and(|there| found(&step.from).is_none_or(|own| own.file != there.file))
+        });
+        free.insert(&step.from);
+        is_taken
+    })
+}
+
+/// The moves that take new sidecars along with the photos that `steps` take back,
+/// each with the place of its photo. `None` if one can be that of another photo,
+/// its name is taken, or its photo goes back in more than one step: after a crash
+/// between them, nobody could tell whose it is.
+fn new_sidecars(
+    begun: &Begun,
+    claims: &[PathBuf],
+    steps: &[Step],
+    known: &Places,
+) -> Option<Vec<(PathBuf, Step)>> {
+    let is_there = |path: &Path| fs::symlink_metadata(path).is_ok();
+    // Where the photo file at `path` is after all steps, and after how many.
+    let end = |path: &Path| {
+        let mut end = (path.to_owned(), 0);
+        for step in steps.iter().filter(|step| step.role == Role::Photo) {
+            if let Some(to) = step.to.as_ref().filter(|_| step.from == end.0) {
+                end = (to.clone(), end.1 + 1);
+            }
+        }
+        end
+    };
+    let photos = begun.unit.steps.iter().filter(|s| s.role == Role::Photo);
+    let places = photos.flat_map(|step| [Some(&step.from), step.to.as_ref()]);
+    let places = places
+        .flatten()
+        .filter(|place| !is_in_trash(place) && !claims.contains(place) && is_there(place));
+    let places: HashSet<&PathBuf> = places.collect();
+    let mut found: Vec<(PathBuf, Step)> = Vec::new();
+    for &photo in &places {
+        let (last, count) = end(photo);
+        let names = sidecar_names(photo).into_iter().zip(sidecar_names(&last));
+        for (number, (from, to)) in names.enumerate() {
+            let is_known =
+                known.contains_key(&key(&from)) || found.iter().any(|f| f.1.from == from);
+            if is_known || !is_there(&from) {
+                continue;
+            }
+            // Only the first name says nothing about the file type. All that it
+            // can belong to have to stay together.
+            let is_shared = number == 0
+                && places.iter().any(|other| {
+                    let [name, _] = sidecar_names(other);
+                    key(&name) == key(&from) && sidecar_names(&end(other).0)[0] != to
+                });
+            if is_shared || count > 1 {
+                return None;
+            }
+            if count == 0 {
+                continue;
+            }
+            if is_there(&to) || number == 0 && !is_only(begun, &from, &to) {
+                return None;
+            }
+            let step = Step {
+                from,
+                to: Some(to),
+                role: Role::Sidecar,
+                size: 0,
+            };
+            found.push((photo.clone(), step));
+        }
+    }
+    Some(found)
+}
+
+/// Whether no other file at the two places of a sidecar is named like it.
+fn is_only(begun: &Begun, from: &Path, to: &Path) -> bool {
+    let steps = begun.unit.steps.iter();
+    let own = steps.flat_map(|step| [Some(step.from.as_path()), step.to.as_deref()]);
+    let own: HashSet<PathBuf> = own.flatten().chain([from, to]).map(key).collect();
+    let stem = |path: &Path| file_name_key(Path::new(path.file_stem().unwrap_or_default()));
+    [from, to].into_iter().all(|sidecar| {
+        let Ok(entries) = fs::read_dir(folder(sidecar)) else {
+            return false;
+        };
+        entries.into_iter().all(|entry| {
+            entry.is_ok_and(|entry| {
+                let path = entry.path();
+                stem(&path) != stem(sidecar) || own.contains(&key(&path))
+            })
+        })
+    })
 }
 
 fn back(step: &Step, tools: &Tools) -> Result<(), Problem> {
