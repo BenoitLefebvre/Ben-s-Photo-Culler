@@ -11,8 +11,8 @@ use super::rename::{Change, needs, occupied_by, taken, units};
 use super::transfer::to_trash;
 use super::{
     CHANGED, Entry, FILE_COMPANIONS, FilePlan, Group, Member, NEEDED, Role, Skipped, Spellings,
-    Step, Unit, Work, distinct, file_key, fold, folder_key, has_extension, is_photo, name_of,
-    stem_of, unclear,
+    Step, Unit, Work, distinct, file_key, fold, folder_key, has_extension, is_photo,
+    is_same_spelling, name_of, stem_of, unclear,
 };
 use crate::{FileKind, Photo, PhotoId, SharedSidecar, SidecarPath, kind_of, scan};
 
@@ -609,8 +609,12 @@ impl<'a> Past<'a> {
                 let key = key(path);
                 beside.contains_key(&key) && !self.origins.contains(&key)
             };
-            // `A.PSD.xmp` can only belong to the `A.PSD` beside it.
-            is_there(&entry.path) || (is_sidecar && is_there(&owner))
+            // Some drives have both `A.jpg` and `A.JPG`. And `A.PSD.xmp` can only
+            // belong to the `A.PSD` beside it.
+            let is_itself = beside
+                .get(&key(&entry.path))
+                .is_some_and(|b| is_same_spelling(name_of(b), name));
+            (is_itself && is_there(&entry.path)) || (is_sidecar && is_there(&owner))
         };
         let spelling = format!("{}//", change.spelling());
         // Also if only the spelling changes: that can decide who gets a sidecar.

@@ -1204,6 +1204,14 @@ fn photos_beside_the_sidecar_of_a_lost_one_go_back_together() {
     );
 }
 
+#[test]
+fn a_new_file_that_differs_in_case_from_a_neighbour_is_a_stranger() {
+    let names = ["A.png", "A.psd"];
+    let plan = plan_trash(&all_groups(&names)[..1]);
+    let undo = undone_after(&names, &plan, &[("A.PSD", Some("new"))]);
+    assert_eq!(undo.skipped.len(), 1);
+}
+
 /// Moves the first photo, whose shared sidecar names its JPEG.
 fn moved_pair(names: &[&str]) -> FilePlan {
     let files = files_for(names, "jpg");
