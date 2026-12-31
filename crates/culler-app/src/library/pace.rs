@@ -198,6 +198,46 @@ fn zooming_into_the_largest() {
     zoom("zoom largest", 1, is_raf);
 }
 
+/// Zooms in as somebody does who has just seen the photo: its development has
+/// begun, `after` that time.
+fn zoom_while_developing(name: &str, after: Duration, is_wanted: impl Fn(&Photo) -> bool) {
+    let (mut viewer, _folder, _) = open();
+    let mut ids = viewer.ids(|photo| is_wanted(photo) && photo.kind == FileKind::Raw);
+    ids.reverse();
+    let mut times = Vec::new();
+    for id in ids {
+        if times.len() == 6 {
+            break;
+        }
+        viewer.library.set_priority(Some(id), &[], &[]);
+        viewer.wait(&[(id, Size::Large)]);
+        let end = Instant::now() + after;
+        while Instant::now() < end {
+            viewer.wait(&[(id, Size::Large)]);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let task = Task::Image(Size::Large, Look::Developed);
+        if viewer.library.tools.queue.contains(id, task) {
+            times.push(viewer.wait(&[(id, Size::Full)]));
+        }
+    }
+    report(name, times);
+}
+
+#[test]
+#[ignore = "measures with the photos in CULLER_SAMPLES and the program CULLER_DECODER"]
+fn zooming_in_while_developing() {
+    let after = Duration::from_millis(100);
+    zoom_while_developing("zoom while developing", after, |photo| !is_raf(photo));
+}
+
+#[test]
+#[ignore = "measures with the photos in CULLER_SAMPLES and the program CULLER_DECODER"]
+fn zooming_into_the_largest_while_developing() {
+    let after = Duration::from_millis(300);
+    zoom_while_developing("zoom largest while developing", after, is_raf);
+}
+
 /// As with "Keep zoom": the neighbors have their large images, and get their full
 /// ones after each photo. Both caches are full.
 fn zoom_beside_others(name: &str, count: usize, is_wanted: impl Fn(&Photo) -> bool) {
