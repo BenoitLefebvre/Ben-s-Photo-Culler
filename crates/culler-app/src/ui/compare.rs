@@ -290,7 +290,7 @@ fn frame(ui: &Ui, app: &CullerApp, pane: &Pane, shown: &Shown, is_focused: bool)
     let zoom = pane
         .view
         .as_ref()
-        .map_or(String::new(), |view| loupe_bar::zoom_text(view));
+        .map_or(String::new(), loupe_bar::zoom_text);
     let percent = pane
         .view
         .map_or(String::new(), |view| loupe_bar::percent(view.factor()));
