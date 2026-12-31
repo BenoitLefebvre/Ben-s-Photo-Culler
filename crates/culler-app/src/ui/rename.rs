@@ -47,7 +47,7 @@ enum Decision {
 /// The entry in the menu of a photo.
 pub fn entry(ui: &mut Ui, app: &mut CullerApp, photos: &[PhotoId]) {
     let text = match photos.len() {
-        1 => "Rename…".to_owned(),
+        0 | 1 => "Rename…".to_owned(),
         many => format!("Rename {} photos…", count(many)),
     };
     if ui

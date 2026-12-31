@@ -5,12 +5,14 @@ mod support;
 #[path = "support/window.rs"]
 mod window;
 
+use std::sync::Mutex;
+
 use culler_app::app::{Config, Mode};
-use culler_app::files::{How, Order};
+use culler_app::files::{How, Order, TrashCan};
 use culler_core::PhotoId;
 use culler_core::files::{FilePlan, OnClash};
 use eframe::egui::{
-    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Rect, TouchPhase, vec2,
+    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Rect, TouchPhase, Vec2, vec2,
 };
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
@@ -184,7 +186,7 @@ fn work_in_which_all_failed_offers_no_undo() {
     window.app().library.run_files(plan);
     until_done(&mut window);
     fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(has(&window, "0 photos renamed, 3 not."));
+    assert!(has(&window, "0 of 3 photos renamed. 3 were not."));
     assert!(!has_undo(&window));
     assert_eq!(names(&fixture, "q"), 3);
 }
@@ -309,7 +311,7 @@ fn photos_that_stay_are_counted_and_named_with_the_reason() {
         true
     });
     until_done(&mut window);
-    assert!(has(&window, "2 photos renamed, 1 not."));
+    assert!(has(&window, "2 of 3 photos renamed. 1 was not."));
     assert!(has(&window, "“p0001.jpg” was not renamed: "));
 }
 
@@ -419,6 +421,32 @@ fn work_that_was_cut_off_can_be_repaired() {
     assert!(window.harness.query_by_label("Repair").is_none());
     assert!(fixture.path("a.xmp").exists());
     rename_again(&mut window, &fixture);
+}
+
+#[test]
+fn photos_of_work_that_was_cut_off_can_be_found_and_new_work_waits() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let drive = tempfile::tempdir().unwrap();
+    leave_beside_a_drive(&fixture, drive.path());
+    let shown = Arc::<Mutex<Vec<PathBuf>>>::default();
+    let mut config = working(&fixture);
+    let to = Arc::clone(&shown);
+    config.other_apps.show = Arc::new(move |files| to.lock().unwrap().extend_from_slice(files));
+    let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until_text("Moving of 1 photo was cut off");
+    window.click("Show in Finder");
+    // Where it would be on the drive, it is not.
+    window.until("the Finder", |_| !shown.lock().unwrap().is_empty());
+    assert_eq!(*shown.lock().unwrap(), [fixture.path("a.jpg")]);
+
+    window.until("the photo", |app| app.selection.visible().len() == 1);
+    window.click_cell("a.jpg", Modifiers::NONE);
+    window.press_with(CMD, Key::Backspace);
+    window.until_text("Earlier file work has to be put right first.");
+    window.click("Close");
+    assert!(!window.app().is_file_dialog_open());
+    assert!(fixture.path("a.jpg").exists());
 }
 
 #[test]
@@ -536,6 +564,112 @@ fn many_unsolved_photos_leave_room_and_can_all_be_read() {
         assert!(last.bottom() <= end.top() + 1.0, "{count}: {last} {end}");
         assert!(last.bottom() > start.top(), "{count}: {last}");
         assert!(last.right() < start.left(), "{count}: {last}");
+    }
+}
+
+#[track_caller]
+fn refused_over_many_messages(count: usize, other: &Path) -> Window {
+    let fixture = leave_many_unsolved(count, other);
+    let mut window = loaded(&fixture, count);
+    window.until("the message", |app| app.library.leftover().is_some());
+    window.click_cell("p0000.jpg", Modifiers::NONE);
+    window.press_with(CMD, Key::Backspace);
+    window.until_text("Earlier file work has to be put right first.");
+    window.harness.run_ok();
+    window
+}
+
+#[test]
+fn a_refusal_fits_however_much_was_cut_off() {
+    for count in [1, 3, 40] {
+        let other = tempfile::tempdir().unwrap();
+        let mut window = refused_over_many_messages(count, other.path());
+        let screen = window.harness.ctx.content_rect();
+        let below = match count {
+            1 => "See the message below.".to_owned(),
+            _ => format!("See the {count} messages below."),
+        };
+        let problem = format!("Earlier file work has to be put right first. {below}");
+        for text in ["Move 1 photo to the Trash?", &problem, "Close"] {
+            let at = place(&window, text);
+            assert!(screen.contains_rect(at), "{count}, {text}: {at}");
+        }
+        window.click("Close");
+        assert!(!window.app().is_file_dialog_open());
+    }
+}
+
+/// Many photos stayed, and then work on as many was found cut off.
+#[track_caller]
+fn failed_and_cut_off(count: usize, other: &Path, size: Vec2, scale: f32) -> Window {
+    let fixture = many(count);
+    let names: Vec<_> = (0..count).map(|n| format!("p{n:04}")).collect();
+    for name in &names {
+        fixture.write(&format!("{name}.xmp"), sidecar(r#"xmp:Rating="4""#));
+    }
+    let mut config = working(&fixture);
+    config.library.trash = TrashCan::new(|file| {
+        let name = file.file_name().unwrap().to_string_lossy();
+        Err(format!("“{name}” is in use by another app."))
+    });
+    let mut window = Window::new(config, size, scale);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| {
+        app.library.progress() == (count, count) && app.selection.visible().len() == count
+    });
+    window.press_with(CMD, Key::A);
+    window.press_with(CMD, Key::Backspace);
+    window.until("the plan", |_| true);
+    let start = Instant::now();
+    while window.app().is_file_dialog_open() {
+        assert!(start.elapsed() < LIMIT);
+        window.harness.run_steps(4);
+        let button = window.harness.query_by_label("Move to Trash");
+        if let Some(button) = button.filter(|it| !it.accesskit_node().is_disabled()) {
+            button.click();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    until_done(&mut window);
+    let same: Vec<_> = names.iter().map(|it| (it.as_str(), it.as_str())).collect();
+    cut_off_all(&fixture, other, &same);
+    for name in &names {
+        let photo = fixture.path(&format!("{name}.jpg"));
+        let mut bytes = fs::read(&photo).unwrap();
+        bytes.extend([0; 99]);
+        fs::write(photo, bytes).unwrap();
+    }
+    window.app().library.repair_files();
+    window.until("the message", |app| app.library.leftover().is_some());
+    window.harness.run_steps(10);
+    window
+}
+
+#[test]
+fn photos_that_stayed_and_work_that_was_cut_off_fit_together() {
+    for count in [2, 12] {
+        let other = tempfile::tempdir().unwrap();
+        let window = failed_and_cut_off(count, other.path(), vec2(900.0, 600.0), 1.0);
+        let mut last = 250.0;
+        let buttons = [
+            ("Repair", 0),
+            ("Show in Finder", 0),
+            ("Dismiss", 0),
+            ("Copy list", 0),
+            ("Dismiss", 1),
+            ("Copy list", 1),
+            ("Copy names", 0),
+        ];
+        for (text, index) in buttons {
+            let mut all = window.harness.get_all_by_label(text);
+            let at = all.nth(index).expect(text).rect();
+            assert!(
+                at.top() >= last && at.right() < 900.0,
+                "{count}, {text}: {at}"
+            );
+            last = at.bottom();
+        }
+        assert!(last < 600.0 - 20.0, "{count}: {last}");
     }
 }
 
@@ -674,6 +808,15 @@ fn frames() {
         window.until("the photos", |app| app.library.progress() == (256, 256));
         window.harness.run_ok();
         save(&mut window, "20-many-unsolved");
+        window.click_cell("p0000.jpg", Modifiers::NONE);
+        window.press_with(CMD, Key::Backspace);
+        window.until_text("Earlier file work has to be put right first.");
+        window.harness.run_ok();
+        save(&mut window, "21-refused-over-many");
+
+        let other = tempfile::tempdir().unwrap();
+        let mut window = failed_and_cut_off(12, other.path(), size, scale);
+        save(&mut window, "22-failed-and-cut-off");
 
         let fixture = many(1);
         fs::write(journal(&fixture), "nonsense\n").unwrap();

@@ -7,6 +7,7 @@
 mod clocks;
 mod compare;
 mod file_work;
+pub(crate) mod files;
 mod filter;
 mod folders;
 mod inspect;
@@ -48,6 +49,8 @@ pub(crate) use clocks::{AROUND, Cameras, ClockWindow, Draft, Moment};
 use compare::CompareState;
 pub(crate) use compare::Pane;
 use file_work::FileWorkState;
+pub use files::ChooseTarget;
+use files::FileWindow;
 use inspect::Inspection;
 pub(crate) use inspect::why_no_focus;
 use loupe::LoupeState;
@@ -76,6 +79,8 @@ pub struct Config {
     pub volumes: ListVolumes,
     pub icons: IconSource,
     pub choose_folder: ChooseFolder,
+    /// For photos that are moved or copied.
+    pub choose_target: ChooseTarget,
     pub other_apps: OtherApps,
     /// What is wrong with the app as installed.
     pub problem: Option<String>,
@@ -122,6 +127,9 @@ impl Config {
             volumes: Arc::new(platform::volumes),
             choose_folder: Arc::new(|start, chosen| {
                 let message = "Choose the folder that takes the place of this favorite.";
+                platform::choose_folder(&start, message, chosen);
+            }),
+            choose_target: Arc::new(|start, message, chosen| {
                 platform::choose_folder(&start, message, chosen);
             }),
             icons: system(),
@@ -191,6 +199,7 @@ pub struct CullerApp {
     pub(crate) rename: Option<RenameWindow>,
     pub(crate) open_in: OpenIn,
     pub(crate) file_work: FileWorkState,
+    pub(crate) files: FileWindow,
     pub(crate) new_folder: NewFolders,
     pub(crate) inspection: Inspection,
     pub(crate) message: Message,
@@ -281,6 +290,7 @@ impl CullerApp {
         let exposures = Exposures::new(move || waker.request_repaint());
         let icons = Icons::new(config.icons, wake.clone());
         let open_in = OpenIn::new(config.other_apps, wake.clone());
+        let files = FileWindow::new(config.choose_target, wake.clone());
         config.settings_file.when_it_fails(wake);
         let mut app = Self {
             library,
@@ -303,6 +313,7 @@ impl CullerApp {
             rename: None,
             open_in,
             file_work: FileWorkState::default(),
+            files,
             new_folder: NewFolders::default(),
             inspection: Inspection::new(exposures),
             message: Message::default(),
@@ -369,6 +380,7 @@ impl CullerApp {
         self.stacks = StackState::default();
         self.clocks = ClockWindow::default();
         self.rename = None;
+        self.files.close();
         self.open_in.question = None;
         self.clicked = None;
         self.last_click = None;
@@ -435,6 +447,7 @@ impl CullerApp {
             Command::NextUnreviewed => self.go_to_unreviewed(),
             Command::CopyNames => self.copy_names_by_key(),
             Command::Rename => self.open_rename(self.compared_or_targets()),
+            Command::Trash => self.open_trash(self.compared_or_targets()),
             Command::ToggleZoom => self.loupe.toggle = Some(Around::Pointer),
             Command::ToggleLook => {
                 self.look = match self.look {
@@ -971,7 +984,7 @@ impl eframe::App for CullerApp {
                 }
                 // Where N leads to has not been seen yet, nor where an arrow does
                 // in a new order.
-                if is_unseen && command.is_mark() {
+                if is_unseen && (command.is_mark() || command == Command::Trash) {
                     continue;
                 }
                 is_unseen |= match command {
@@ -996,7 +1009,7 @@ impl eframe::App for CullerApp {
                     // The keys after it are for the field.
                     break;
                 }
-                if self.rename.is_some() {
+                if self.rename.is_some() || self.files.is_asking() {
                     // From here on, no key is for the photos.
                     break;
                 }
@@ -1116,6 +1129,7 @@ pub(crate) mod tests {
             volumes: Arc::new(Vec::new),
             icons: Arc::new(|_, _| None),
             choose_folder: Arc::new(|_, _| ()),
+            choose_target: Arc::new(|_, _, _| ()),
             other_apps: open_in::system(),
             problem: None,
             unsaved: Unsaved::open(path("unsaved.txt")),

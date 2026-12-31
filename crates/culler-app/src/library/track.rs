@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use culler_core::{PhotoId, Values, file_name_key};
 use culler_xmp::{Change, Rating, XmpData, merge};
 
+use crate::files::Seen;
 use crate::sidecars::Owner;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,6 +89,8 @@ pub(super) struct Track {
     pub is_unreadable: bool,
     /// What the sidecar holds, as far as the store has reported.
     pub confirmed: Option<XmpData>,
+    /// The state of the file that holds `confirmed`, if there is one.
+    pub seen: Option<Seen>,
     /// The XMP in the photo itself, of the current or the previous file.
     pub embedded: Option<XmpData>,
     /// Whether `embedded` is that of the current file.
@@ -133,6 +136,7 @@ impl Track {
             is_answered: false,
             is_unreadable: false,
             confirmed: None,
+            seen: None,
             embedded: None,
             reading: Embedded::Awaited,
             shown: XmpData::default(),

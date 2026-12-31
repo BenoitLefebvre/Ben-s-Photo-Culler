@@ -16,19 +16,29 @@ use crate::settings::THUMBNAIL_SIZES;
 use crate::theme;
 use crate::tree::PRIVACY_HINT;
 
-/// The part of the bar that the numbers get beside work on files.
-const FILES_LEAVE: f32 = 0.3;
+/// What work on files and the controls need of the bar. The numbers get the rest,
+/// but at least this part.
+const FILES: f32 = 740.0;
+const FILES_LEAVE: f32 = 0.18;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     ui.horizontal(|ui| {
-        let text = RichText::new(summary(app)).color(theme::WEAK_TEXT);
+        let mut text = summary(app, false);
         let has_files = file_work::has_status(app);
         let tip = "Reviewed: rated, labeled or rejected. N goes to the next one that is not. \
                    It starts after the highlighted photo, also if Auto-advance has moved there.";
         ui.scope(|ui| {
             if has_files {
-                ui.set_max_width(ui.available_width() * FILES_LEAVE);
+                let width = ui.available_width();
+                ui.set_max_width((width - FILES).max(width * FILES_LEAVE));
+                let all = text.clone();
+                let all = ui.painter().layout_no_wrap(all, theme::body(), theme::TEXT);
+                // The end is cut off. What the next key is for must not be there.
+                if all.size().x > ui.available_width() {
+                    text = summary(app, true);
+                }
             }
+            let text = RichText::new(text).color(theme::WEAK_TEXT);
             ui.add(Label::new(text).truncate()).on_hover_text(tip);
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -51,7 +61,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     });
 }
 
-fn summary(app: &CullerApp) -> String {
+fn summary(app: &CullerApp, has_selection_first: bool) -> String {
     let (done, total) = app.library.progress();
     if total == 0 {
         return String::new();
@@ -72,7 +82,11 @@ fn summary(app: &CullerApp) -> String {
     let selected = app.selection.ids();
     if !selected.is_empty() {
         let left_out = app.stacks.left_out(&selected);
-        parts.push(format!("{} selected{left_out}", count(selected.len())));
+        let place = if has_selection_first { 0 } else { parts.len() };
+        parts.insert(
+            place,
+            format!("{} selected{left_out}", count(selected.len())),
+        );
     }
     if done < total {
         parts.push(format!("loading {}", count(total - done)));
@@ -161,6 +175,7 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
                         let button = ui.button("Dismiss").on_hover_text(tip);
                         closes_errors = is_clicked(&button);
                         copy_button(ui, errors);
+                        file_work::names_button(ui, app);
                     });
                 }
                 if let Some(note) = note {
@@ -192,9 +207,11 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     }
     if closes_errors {
         app.library.dismiss_errors();
+        app.file_work.not_done.clear();
     }
     match decision {
         Some(file_work::Leftover::Repair) => app.repair_files(),
+        Some(file_work::Leftover::Show) => app.show_leftover(),
         Some(file_work::Leftover::Dismiss) => app.library.forget_leftover(),
         None => {}
     }

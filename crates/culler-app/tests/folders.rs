@@ -124,6 +124,10 @@ fn is_row_selected(window: &Window, name: &str) -> bool {
 }
 
 /// The parts of the path that are shown, from left to right.
+fn part_name(button: &egui_kittest::Node) -> String {
+    button.accesskit_node().label().unwrap_or_default()
+}
+
 fn path(window: &Window) -> Vec<String> {
     let bar = window
         .harness
@@ -132,7 +136,8 @@ fn path(window: &Window) -> Vec<String> {
     let buttons = window.harness.get_all_by_role(Role::Button);
     let parts = buttons.filter(|button| {
         let rect = button.rect();
-        rect.left() >= bar.right() && (rect.center().y - bar.center().y).abs() < 2.0
+        let is_menu = part_name(button) == "Open in another app, and more";
+        !is_menu && rect.left() >= bar.right() && (rect.center().y - bar.center().y).abs() < 2.0
     });
     let mut parts: Vec<_> = parts
         .map(|part| {

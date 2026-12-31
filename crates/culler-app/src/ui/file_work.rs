@@ -1,13 +1,14 @@
 //! What there is to show about work on files, whatever it is: how far it is and
 //! how it ended, in the status bar, and work that was cut off, above it.
 
+use culler_core::files::Work;
 use eframe::egui::{
     Align, Button, CornerRadius, Label, Layout, ProgressBar, RichText, ScrollArea, Stroke,
     TextStyle, Ui, vec2,
 };
 
 use super::marks;
-use super::status::{self, count};
+use super::status::{self, count, plural};
 use crate::app::CullerApp;
 use crate::library::FileProgress;
 use crate::theme;
@@ -22,6 +23,7 @@ const PAUSE: f64 = 0.6;
 /// What the user has decided about work that was cut off.
 pub enum Leftover {
     Repair,
+    Show,
     Dismiss,
 }
 
@@ -64,8 +66,30 @@ fn going_on(ui: &mut Ui, app: &mut CullerApp, progress: &FileProgress) {
         .corner_radius(CornerRadius::same(3))
         .fill(theme::ACCENT);
     ui.add(bar);
-    ui.label(RichText::new(format!("{} of {}", count(done), count(all))));
+    let text = match progress.work {
+        Work::Move | Work::CopyThenRemove | Work::Copy | Work::Trash => format!(
+            "{} of {}, {}",
+            count(done),
+            count(all),
+            amount(copied, bytes)
+        ),
+        _ => format!("{} of {}", count(done), count(all)),
+    };
+    ui.label(text);
     text_beside(ui, &progress.text);
+}
+
+/// Such as `1.2 of 4.5 GB`.
+fn amount(done: u64, all: u64) -> String {
+    let (unit, size) = match all {
+        ..1_000_000_000 => ("MB", 1e6),
+        _ => ("GB", 1e9),
+    };
+    format!(
+        "{:.1} of {:.1} {unit}",
+        done as f64 / size,
+        all as f64 / size
+    )
 }
 
 fn ended(ui: &mut Ui, app: &mut CullerApp, text: &str) {
@@ -116,6 +140,10 @@ pub fn leftover_buttons(ui: &mut Ui, app: &CullerApp, lines: &[String]) -> Optio
             decision = Some(Leftover::Repair);
         }
     }
+    let button = ui.button("Show in Finder");
+    if status::is_clicked(&button.on_hover_text("Show where the files are now")) {
+        decision = Some(Leftover::Show);
+    }
     let button = ui.button("Dismiss").on_hover_text(tip);
     if status::is_clicked(&button) {
         decision = Some(Leftover::Dismiss);
@@ -145,4 +173,21 @@ pub fn leftover(ui: &mut Ui, app: &CullerApp, lines: &[String]) {
         text += &format!(" The note about it is kept in “{}”.", folder.display());
     }
     ui.add(Label::new(RichText::new(text).color(theme::WEAK_TEXT)).wrap());
+}
+
+/// Copies the names of all photos that the last work has not done: a line about
+/// many photos has only the first ones.
+pub fn names_button(ui: &mut Ui, app: &CullerApp) {
+    let names = &app.file_work.not_done;
+    if names.is_empty() {
+        return;
+    }
+    let button = ui.button("Copy names");
+    let tip = format!(
+        "Copy the names of the {} that stayed",
+        plural(names.len(), "photo")
+    );
+    if button.on_hover_text(tip).clicked() {
+        ui.copy_text(names.join("\n"));
+    }
 }

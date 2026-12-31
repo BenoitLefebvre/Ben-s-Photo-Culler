@@ -84,7 +84,9 @@ impl CullerApp {
             }
             return;
         }
-        let has_dialog = ctx.memory(|memory| memory.top_modal_layer().is_some());
+        // One about files may wait, still without a window.
+        let has_dialog =
+            self.is_file_dialog_open() || ctx.memory(|memory| memory.top_modal_layer().is_some());
         if is_for_field || has_dialog || Popup::is_any_open(ctx) {
             return;
         }
@@ -93,12 +95,15 @@ impl CullerApp {
                 return false;
             };
             // The keys after these are for what they open.
-            let opens_field = |event| {
+            let opens_window = |event| {
                 let command = command::command_of(event);
-                matches!(command, Some(Command::Search | Command::Rename))
+                matches!(
+                    command,
+                    Some(Command::Search | Command::Rename | Command::Trash)
+                )
             };
             // What is being dragged would go on below the sheet.
-            if input.pointer.any_down() || input.events[..at].iter().any(opens_field) {
+            if input.pointer.any_down() || input.events[..at].iter().any(opens_window) {
                 return false;
             }
             let mut index = 0;

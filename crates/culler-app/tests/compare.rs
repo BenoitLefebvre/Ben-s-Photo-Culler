@@ -1084,7 +1084,12 @@ fn the_second_half_of_a_double_click_that_closes_a_window_reaches_no_photo() {
                 }
             }
             window.harness.run_steps(100);
-            let at = window.harness.get_by_label(button_name).rect().center();
+            // The title of the sheet is not over a photo.
+            let clicked = match button_name {
+                "Keyboard shortcuts" => "Go through photos",
+                _ => button_name,
+            };
+            let at = window.harness.get_by_label(clicked).rect().center();
             window.harness.hover_at(at);
             window.harness.run_steps(2);
             // The one that is not under the pointer has the focus.

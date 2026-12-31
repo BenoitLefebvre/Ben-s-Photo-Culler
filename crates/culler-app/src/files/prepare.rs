@@ -13,14 +13,14 @@ use culler_core::{Photo, PhotoId, file_name_key};
 use rustix::fs::statvfs;
 
 use super::disk::{self, Problem, folder};
-use super::{CHANGED, How, Order, Prepared, is_copy, name};
+use super::{CHANGED, CHANGED_ELSEWHERE, How, Order, Prepared, Rejected, Seen, is_copy, name};
 
 /// What `order` would do to `photos` now.
 pub(super) fn prepare(photos: &[Photo], order: &Order, on_clash: OnClash) -> Prepared {
     let result = match order {
         Order::Transfer { to, how } => transfer(photos, to, *how, on_clash),
         Order::Rename(names) => rename(photos, names),
-        Order::Trash => {
+        Order::Trash | Order::TrashRejects => {
             let mut skipped = Vec::new();
             let groups = movable(photos, &sources(photos), true, &mut skipped);
             Ok(prepared(plan_trash(&groups), skipped))
@@ -41,7 +41,7 @@ fn work_of(order: &Order) -> Work {
         Order::Transfer { how: How::Move, .. } => Work::Move,
         Order::Transfer { .. } => Work::Copy,
         Order::Rename(_) => Work::Rename,
-        Order::Trash => Work::Trash,
+        Order::Trash | Order::TrashRejects => Work::Trash,
         Order::NewFolder { .. } | Order::NameFolder { .. } => Work::NewFolder,
         Order::Undo { work, .. } => *work,
     }
@@ -118,6 +118,20 @@ pub(super) fn has_new_sidecar(unit: &Unit) -> bool {
     photos.any(|step| {
         let mut names = sidecar_names(&step.from).into_iter();
         names.any(|path| !known.contains(&key(&path)) && fs::symlink_metadata(path).is_ok())
+    })
+}
+
+/// Why a photo of the unit is not to go to the Trash as a reject, if it is not
+/// certain that it still is one.
+pub(super) fn why_kept(unit: &Unit, rejected: &HashMap<PhotoId, Rejected>) -> Option<&'static str> {
+    let is_same = |(file, seen): &(PathBuf, Seen)| {
+        let now = disk::stamp(file);
+        now.is_ok_and(|now| (now.size, now.modified) == (seen.size, seen.modified))
+    };
+    unit.photos.iter().find_map(|id| match rejected.get(id) {
+        Some(Ok(files)) if files.iter().all(is_same) => None,
+        Some(Err(reason)) => Some(*reason),
+        _ => Some(CHANGED_ELSEWHERE),
     })
 }
 

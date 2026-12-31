@@ -56,6 +56,7 @@ mod marks;
 mod memory;
 mod moved;
 mod ratings;
+mod rejects;
 mod shown;
 mod track;
 
@@ -71,7 +72,7 @@ use culler_core::{Clocks, Photo, PhotoId, UndoStack, Values};
 use culler_image::{DecoderPool, Metadata, PixelBuf};
 
 use crate::cache::Cache;
-use crate::files::FileWorker;
+use crate::files::{FileWorker, TrashCan};
 use crate::jobs::{Finished, Outbox, Problem, Queue, Task, Tools, work};
 pub use crate::jobs::{Look, Origin, Size};
 use crate::moved::{Shared, lock};
@@ -119,6 +120,7 @@ pub struct LibraryConfig {
     /// after a crash: always the same one. `None` by default, and then no file is
     /// ever moved.
     pub journal: Option<PathBuf>,
+    pub trash: TrashCan,
 }
 
 impl LibraryConfig {
@@ -132,6 +134,7 @@ impl LibraryConfig {
             sidecar_retry: Duration::from_secs(10),
             shutdown_limits: (Duration::from_secs(5), Duration::from_secs(60)),
             journal: None,
+            trash: TrashCan::default(),
         }
     }
 }
@@ -226,9 +229,14 @@ impl Library {
 
         let to = Arc::clone(&outbox);
         let note = cfg.journal.clone();
+        let trash = cfg.trash;
         let worker = cfg.journal.map(|journal| {
             let events = move |event| to.send(Finished::Files(event));
-            FileWorker::new(journal, Box::new(events))
+            FileWorker::with_tools(
+                journal,
+                Box::new(events),
+                crate::files::Tools::with_trash(trash),
+            )
         });
 
         let (sender, events) = unbounded();

@@ -488,7 +488,13 @@ fn a_long_ring_reports_how_far_it_is() {
             told.borrow_mut().push((done, all));
         }
     };
-    let mut settle = |mover| Some((Vec::new(), mover));
+    let mut settle = |mover| {
+        Some(Settled {
+            photos: Vec::new(),
+            rejected: HashMap::new(),
+            mover,
+        })
+    };
     let mut runner = Runner::new(plan.work, &tools, &stop, &mut settle, &tell);
     runner.mover = Some(mover);
     runner.photos = photos.iter().map(|p| (p.id, p.clone())).collect();

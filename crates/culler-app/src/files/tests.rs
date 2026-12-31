@@ -24,7 +24,7 @@ use culler_core::{FileKind, Photo, PhotoId, SharedSidecar, SidecarPath};
 use super::disk::Moment;
 use super::prepare::prepare;
 use super::repair::repair_with;
-use super::run::Runner;
+use super::run::{Runner, Settled};
 use super::*;
 use crate::jobs::{Finished, Outbox};
 use crate::moved::Shared;
@@ -207,7 +207,13 @@ fn carry_out(plan: &FilePlan, photos: &[Photo], journal: &Path, tools: &Tools) -
     let photos: HashMap<PhotoId, Photo> = photos.iter().map(|p| (p.id, p.clone())).collect();
     let (mover, news) = mover();
     let stop = AtomicBool::new(false);
-    let mut settle = |mover| Some((Vec::new(), mover));
+    let mut settle = |mover| {
+        Some(Settled {
+            photos: Vec::new(),
+            rejected: HashMap::new(),
+            mover,
+        })
+    };
     let mut runner = Runner::new(plan.work, tools, &stop, &mut settle, &|_| {});
     runner.mover = Some(mover);
     runner.photos = photos;
