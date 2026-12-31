@@ -7,6 +7,7 @@ mod client;
 mod color;
 mod decode;
 mod embedded;
+mod focus;
 mod heif;
 mod helper;
 mod iptc;
@@ -119,6 +120,18 @@ pub struct Decoded {
     pub from_preview: bool,
 }
 
+/// An area where the camera focused, as fractions of the whole photo before
+/// any crop and rotation, like [`Metadata::dimensions`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FocusArea {
+    /// The center, from the left and the top, 0 to 1.
+    pub x: f32,
+    pub y: f32,
+    /// 0 if the camera records only a point.
+    pub width: f32,
+    pub height: f32,
+}
+
 /// How the colors of a file are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ColorMode {
@@ -166,6 +179,9 @@ pub struct Metadata {
     pub keywords: Vec<String>,
     /// The file's own, from its XMP or else its EXIF.
     pub copyright: Option<String>,
+    /// Where the camera focused. Empty if the file does not record it, or if
+    /// its camera's way of doing so is not known.
+    pub focus: Vec<FocusArea>,
 }
 
 #[derive(Debug)]

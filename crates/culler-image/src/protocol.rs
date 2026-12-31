@@ -10,7 +10,7 @@
 //! Neither side trusts the other: every length is checked against a limit
 //! before anything is read into memory.
 
-use crate::{ColorMode, Decoded, ImageError, Metadata, PixelBuf, Want};
+use crate::{ColorMode, Decoded, FocusArea, ImageError, Metadata, PixelBuf, Want};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -289,6 +289,12 @@ fn put_metadata(out: &mut Vec<u8>, m: &Metadata) {
     put_option(out, m.copyright.as_deref(), |out, v| {
         put_bytes(out, v.as_bytes());
     });
+    out.extend((m.focus.len() as u32).to_le_bytes());
+    for area in &m.focus {
+        for number in [area.x, area.y, area.width, area.height] {
+            out.extend(number.to_le_bytes());
+        }
+    }
 }
 
 /// A mode's place in this list stands for it in messages.
@@ -441,6 +447,19 @@ impl<'a> Fields<'a> {
                 (0..count).map(|_| self.text()).collect::<io::Result<_>>()?
             },
             copyright: self.option(Self::text)?,
+            focus: {
+                let count = self.u32()?;
+                (0..count)
+                    .map(|_| {
+                        Ok(FocusArea {
+                            x: self.f32()?,
+                            y: self.f32()?,
+                            width: self.f32()?,
+                            height: self.f32()?,
+                        })
+                    })
+                    .collect::<io::Result<_>>()?
+            },
         })
     }
 
@@ -488,6 +507,15 @@ mod tests {
         }
     }
 
+    fn area(x: f32) -> FocusArea {
+        FocusArea {
+            x,
+            y: 0.75,
+            width: 0.1,
+            height: 0.2,
+        }
+    }
+
     fn metadata() -> Metadata {
         Metadata {
             captured: Some(-5),
@@ -508,6 +536,7 @@ mod tests {
             color_mode: Some(ColorMode::Other),
             keywords: vec!["Été".into(), "b".into()],
             copyright: Some("© C".into()),
+            focus: vec![FocusArea::default(), area(0.25), area(1.0)],
         }
     }
 

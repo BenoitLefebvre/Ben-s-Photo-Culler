@@ -3,7 +3,7 @@
 
 use crate::decode::{self, Kind, LARGE, raster_decoder, raster_error};
 use crate::embedded::MAX_BLOCK;
-use crate::{ColorMode, ImageError, Metadata, RawInfo, embedded, iptc, tiff};
+use crate::{ColorMode, ImageError, Metadata, RawInfo, embedded, focus, iptc, tiff};
 use image::{ImageDecoder, ImageFormat};
 use nom_exif::{EntryValue, Exif, ExifTag, IfdIndex, IfdKind, MediaParser, MediaSource};
 use std::fs::File;
@@ -98,6 +98,7 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
     metadata.embedded_xmp = xmp
         .map(trim_xmp)
         .filter(|x| !x.is_empty() && x.len() <= MAX_BLOCK);
+    metadata.focus = focus::areas(path, kind.as_ref(), &metadata.camera, metadata.dimensions);
     metadata.color_mode = color_mode;
     // Others are left to the app, which reads every packet anyway.
     const MAX_PARSED: usize = 4 << 20;
@@ -243,6 +244,7 @@ fn from_exif(exif: &Exif) -> Metadata {
         embedded_xmp: None,
         color_mode: None,
         keywords: Vec::new(),
+        focus: Vec::new(),
         copyright: culler_xmp::copyright_notice(&text(ExifTag::Copyright)),
     }
 }
