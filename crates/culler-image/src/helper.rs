@@ -5,7 +5,7 @@ use crate::decode::{Budget, Stop};
 use crate::protocol::{
     MAX_REPLY, Reply, Request, SPENT, TOO_LARGE_STATUS, read_request, write_reply,
 };
-use crate::{decode, meta};
+use crate::{decode, meta, sharpness};
 use std::fs::File;
 use std::io::{self, BufWriter};
 use std::os::fd::AsFd;
@@ -31,6 +31,9 @@ pub fn helper_main() -> ! {
         let allow_large = matches!(
             request,
             Request::Image {
+                allow_large: true,
+                ..
+            } | Request::Sharpness {
                 allow_large: true,
                 ..
             }
@@ -141,12 +144,24 @@ fn answer(request: &Request) -> Reply {
         Request::Metadata(path) => {
             meta::metadata(path).map_or_else(Reply::Failed, |m| Reply::Metadata(Box::new(m)))
         }
+        Request::Sharpness { path, allow_large } => {
+            let budget = Budget {
+                allow_large: *allow_large,
+            };
+            match sharpness::of_photo(path, &budget) {
+                Ok(sharpness) => Reply::Sharpness(sharpness),
+                Err(Stop::Failed(err)) => Reply::Failed(err),
+                Err(Stop::Large) => Reply::Large,
+            }
+        }
         Request::Ping => Reply::Pong,
     }
 }
 
 fn run_test_command(request: &Request) {
-    let (Request::Image { path, .. } | Request::Metadata(path)) = request else {
+    let (Request::Image { path, .. } | Request::Metadata(path) | Request::Sharpness { path, .. }) =
+        request
+    else {
         return;
     };
     if path.ends_with("abort.test-command") {
