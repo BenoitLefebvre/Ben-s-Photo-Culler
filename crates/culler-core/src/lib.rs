@@ -4,7 +4,10 @@
 
 mod kind;
 mod photo;
+mod progress;
+mod rename;
 mod scan;
+mod search;
 mod selection;
 mod stack;
 mod undo;
@@ -12,7 +15,14 @@ mod view;
 
 pub use kind::{FileKind, kind_of};
 pub use photo::{Photo, PhotoId, SidecarPath};
+pub use progress::{NextUnreviewed, Progress, is_reviewed, next_unreviewed, progress};
+pub use rename::{
+    DATE_FORMATS, PatternError, RenameBatch, RenameNotice, RenamePattern, RenamePhoto,
+    RenameProblem, RenameValues, RenamedFile, RenamedPhoto, TIME_FORMATS, Variable, camera_part,
+    plan_names,
+};
 pub use scan::{file_name_key, resolve_sidecar, scan, subfolders};
+pub use search::{NameIndex, NameMatches, copied_names};
 pub use selection::{Selection, step};
 pub use stack::{Shot, Stack, StackId, Stacks};
 pub use undo::{Edit, Item, Step, UndoStack, Values};
