@@ -126,11 +126,11 @@ impl Developer {
 }
 
 /// A -100 to 100 slider as -1 to 1.
-fn unit(slider: f32) -> f32 {
+pub(crate) fn unit(slider: f32) -> f32 {
     (slider / 100.0).clamp(-1.0, 1.0)
 }
 
-fn decode(v: f32) -> f32 {
+pub(crate) fn decode(v: f32) -> f32 {
     if v <= 0.04045 {
         v / 12.92
     } else {
@@ -138,7 +138,7 @@ fn decode(v: f32) -> f32 {
     }
 }
 
-fn encode(v: f32) -> f32 {
+pub(crate) fn encode(v: f32) -> f32 {
     if v <= 0.0031308 {
         v * 12.92
     } else {
@@ -224,7 +224,7 @@ fn expose(v: f32, gain: f32) -> f32 {
 
 /// The four regions of the parametric curve. Each reaches over its
 /// neighbor, as in Lightroom.
-fn parametric(v: f32, p: &Parametric) -> f32 {
+pub(crate) fn parametric(v: f32, p: &Parametric) -> f32 {
     let mut splits = p.splits.map(|s| (s / 100.0).clamp(0.01, 0.99));
     splits.sort_by(f32::total_cmp);
     [
@@ -243,13 +243,13 @@ fn parametric(v: f32, p: &Parametric) -> f32 {
 
 /// A smooth curve through points that never overshoots them. With fewer than
 /// two points it is a straight line.
-struct PointCurve {
+pub(crate) struct PointCurve {
     /// Position, value and slope.
     knots: Vec<(f32, f32, f32)>,
 }
 
 impl PointCurve {
-    fn new(points: &[(f32, f32)]) -> PointCurve {
+    pub(crate) fn new(points: &[(f32, f32)]) -> PointCurve {
         let mut points: Vec<_> = points
             .iter()
             .map(|(x, y)| ((x / 255.0).clamp(0.0, 1.0), (y / 255.0).clamp(0.0, 1.0)))
@@ -278,7 +278,7 @@ impl PointCurve {
         PointCurve { knots }
     }
 
-    fn at(&self, v: f32) -> f32 {
+    pub(crate) fn at(&self, v: f32) -> f32 {
         let next = self.knots.partition_point(|k| k.0 <= v);
         let (a, b) = match (next.checked_sub(1), self.knots.get(next)) {
             (Some(i), Some(b)) => (self.knots[i], b),
@@ -491,7 +491,7 @@ fn area_gain(v: f32, shadows: f32, highlights: f32) -> f32 {
 }
 
 /// The mean of the square around each cell, cut off at the borders.
-fn box_blur(values: &[f32], width: usize, radius: usize) -> Vec<f32> {
+pub(crate) fn box_blur(values: &[f32], width: usize, radius: usize) -> Vec<f32> {
     let across: Vec<f32> = values
         .chunks_exact(width)
         .flat_map(|row| running_mean(row.iter().copied(), radius))
@@ -519,14 +519,14 @@ fn running_mean(values: impl Iterator<Item = f32>, radius: usize) -> Vec<f32> {
 }
 
 /// Vibrance, saturation and the color mixer.
-struct ColorEdit {
+pub(crate) struct ColorEdit {
     saturation: f32,
     vibrance: f32,
     mixer: Option<[Hsl; 8]>,
 }
 
 impl ColorEdit {
-    fn new(p: &Params) -> Option<ColorEdit> {
+    pub(crate) fn new(p: &Params) -> Option<ColorEdit> {
         let mixer = p.hsl.map(|h| Hsl {
             hue: unit(h.hue),
             saturation: unit(h.saturation),
@@ -541,7 +541,7 @@ impl ColorEdit {
         is_used.then_some(edit)
     }
 
-    fn apply(&self, mut c: [f32; 3]) -> [f32; 3] {
+    pub(crate) fn apply(&self, mut c: [f32; 3]) -> [f32; 3] {
         let max = c[0].max(c[1]).max(c[2]);
         let min = c[0].min(c[1]).min(c[2]);
         if max == min {

@@ -9,6 +9,10 @@
 )]
 mod camera;
 mod noise;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "nothing develops RAW photos yet")
+)]
 mod tone;
 
 pub use camera::{Camera, LensLight, camera, corner_light, is_developed};
