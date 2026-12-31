@@ -56,6 +56,7 @@ fn scanned(files: &BTreeMap<String, String>) -> Vec<Photo> {
         paired_size: 0,
         modified: SystemTime::UNIX_EPOCH,
         created: None,
+        modified_day: 0,
         sidecar: SidecarPath {
             path: PathBuf::new(),
             exists: false,

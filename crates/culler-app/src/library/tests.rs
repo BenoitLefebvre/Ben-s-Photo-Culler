@@ -99,6 +99,38 @@ impl ByHand {
 }
 
 #[test]
+fn a_photo_is_not_read_before_its_sidecar() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::write(folder.path().join("a.jpg"), "").unwrap();
+    let config = LibraryConfig::new("/does/not/exist".into());
+    let mut library = Library::new(config, Arc::new(|| {}));
+    library.open(folder.path().to_owned(), false);
+    // Both arrive in any order, and are applied with the metadata first.
+    let (mut job, mut sidecar) = (None, None);
+    while job.is_none() || sidecar.is_none() {
+        match library.finished.recv_timeout(LIMIT).expect("no news") {
+            Finished::Metadata { job: asked, .. } => job = Some(asked),
+            event @ Finished::Sidecar(_) => sidecar = Some(event),
+            Finished::Folder { opened, found } => {
+                library.apply(Finished::Folder { opened, found });
+                library.ratings.load_more();
+            }
+            _ => {}
+        }
+    }
+    let id = library.photos[0].id;
+    assert!(!library.is_read(id));
+    let result = Ok((Arc::default(), None));
+    let job = job.unwrap();
+    library.apply(Finished::Metadata { job, result });
+    assert!(library.known(id).is_some());
+    assert!(!library.is_read(id), "its sidecar may have keywords");
+    library.apply(sidecar.unwrap());
+    assert!(library.is_read(id));
+    assert!(!library.is_sidecar_unreadable(id));
+}
+
+#[test]
 fn one_poll_applies_only_so_much_and_asks_for_another() {
     let wakes = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&wakes);

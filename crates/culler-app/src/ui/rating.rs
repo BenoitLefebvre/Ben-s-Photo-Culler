@@ -43,7 +43,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp, id: PhotoId, targets: &[PhotoId]) 
         });
     });
     // What was clicked is what the last frame showed.
-    if let Some(command) = command.filter(|_| app.is_focus_seen()) {
+    if let Some(command) = command.filter(|_| app.is_focus_seen() && !app.is_dismissing) {
         app.run(command);
     }
 }

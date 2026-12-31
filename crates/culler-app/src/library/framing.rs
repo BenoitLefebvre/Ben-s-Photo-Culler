@@ -53,7 +53,7 @@ impl Library {
 
     /// Whether `framing` and `metadata` say all that they ever will about the
     /// file of now.
-    pub fn is_read(&self, id: PhotoId) -> bool {
+    pub fn has_metadata_answer(&self, id: PhotoId) -> bool {
         let state = self.states.get(&id);
         state.is_some_and(|state| state.read.is_some())
     }

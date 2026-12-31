@@ -66,7 +66,7 @@ fn contents(ui: &mut Ui, app: &mut CullerApp, id: PhotoId, selected: &[PhotoId])
 
     let framing = app.library.framing(id);
     let metadata = app.library.metadata(id);
-    let is_read = app.library.is_read(id);
+    let is_read = app.library.has_metadata_answer(id);
     let Some(photo) = app.photo(id) else {
         return;
     };

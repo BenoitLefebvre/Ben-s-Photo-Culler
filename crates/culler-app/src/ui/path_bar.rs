@@ -33,7 +33,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             let size = vec2(26.0, HEIGHT);
             marks::button(ui, size, name, false, marks::up).clicked()
         });
-        if let Some(parent) = parent.filter(|_| clicked.inner) {
+        if let Some(parent) = parent.filter(|_| clicked.inner && !app.is_dismissing) {
             app.go_to(parent);
         }
         ui.add_space(6.0);
@@ -79,7 +79,7 @@ fn path(ui: &mut Ui, app: &mut CullerApp, parts: Vec<Root>) {
             to_open = Some(part.path.clone());
         }
     }
-    if let Some(folder) = to_open {
+    if let Some(folder) = to_open.filter(|_| !app.is_dismissing) {
         app.go_to(folder);
     }
 }

@@ -12,10 +12,10 @@ use culler_app::app::Mode;
 use culler_app::library::Look;
 use culler_app::quit::Quit;
 use culler_app::zoom::{DefaultZoom, View};
-use culler_core::RatingFilter;
+use culler_core::{Section, Value};
 use eframe::egui::{
-    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, Rect, TouchPhase,
-    Vec2, ViewportCommand, pos2, vec2,
+    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Popup, Pos2, Rect,
+    Role, TouchPhase, Vec2, ViewportCommand, pos2, vec2,
 };
 use egui_kittest::kittest::Queryable;
 use support::*;
@@ -69,7 +69,7 @@ fn settled(window: &mut Window) {
     window.until("the photo in the loupe", |app| {
         let id = app.selection.focused().unwrap();
         let look = app.look;
-        app.library.is_read(id)
+        app.library.has_metadata_answer(id)
             && matches!(
                 app.library.image(id, Size::Large, look),
                 ImageState::Ready(_)
@@ -218,6 +218,60 @@ fn stars_and_labels_in_the_details_count_for_what_is_selected() {
     window.click("5 stars (5) in the details");
     assert_eq!(window.rating("a"), STARS(2));
     assert_eq!(window.rating("b"), STARS(5));
+}
+
+#[test]
+fn the_click_that_closes_a_menu_rates_and_zooms_nothing() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    window.press(Key::ArrowRight);
+    let id = window.id("a");
+    let marks = [
+        "4 stars (4) in the details",
+        "Reject (X) in the details",
+        "Red label (6) in the details",
+    ];
+    let click_beside = |window: &mut Window, menu: &str, at: &str| {
+        let before = window.app().photo(id).unwrap().xmp.clone();
+        window.harness.run_steps(40);
+        let is_open = |window: &Window| Popup::is_any_open(&window.harness.ctx);
+        let at = window.harness.get_by_label(at).rect().center();
+        window.harness.get_by_role(Role::ComboBox).click();
+        window.harness.run();
+        assert!(is_open(window), "{menu}, {at:?}");
+        click_at(window, at);
+        window.harness.run();
+        assert!(!is_open(window), "{menu}, {at:?}");
+        let after = window.app().photo(id).unwrap().xmp.clone();
+        assert_eq!(after, before, "{menu}, {at:?}");
+    };
+    for mark in marks {
+        click_beside(&mut window, "sort", mark);
+    }
+    window.click(marks[0]);
+    assert_eq!(window.rating("a"), STARS(4), "the next click counts");
+    window.press(Key::Num0);
+
+    // The same in the bar of full screen.
+    window.press(Key::F);
+    window.harness.hover_at(pos2(600.0, 2.0));
+    window.harness.run_steps(3);
+    for mark in marks {
+        click_beside(&mut window, "default zoom", mark);
+    }
+
+    // Nor does it zoom.
+    window.app().settings.default_zoom = DefaultZoom::Quadruple;
+    window.harness.get_by_role(Role::ComboBox).click();
+    window.harness.run();
+    let at = view(&mut window).rect().center();
+    click_at(&mut window, at);
+    window.harness.run();
+    assert!(view(&mut window).is_fit());
+    window.harness.run_steps(40);
+    click_at(&mut window, at);
+    window.harness.run();
+    assert!(!view(&mut window).is_fit());
 }
 
 #[test]
@@ -755,7 +809,7 @@ fn undo_of_a_photo_out_of_sight_names_it() {
     assert_eq!(window.rating("a"), STARS(0));
     assert!(window.harness.query_by_label_contains("Undone").is_none());
     window.press_with(CMD | Modifiers::SHIFT, Key::Z);
-    window.app().filter.rating = RatingFilter::Unrated;
+    window.filter_by(&[(Section::Ratings, Value::Missing)]);
     window.press(Key::ArrowRight);
     window.press(Key::ArrowRight);
     assert!(!window.shown().contains(&"a".to_owned()));

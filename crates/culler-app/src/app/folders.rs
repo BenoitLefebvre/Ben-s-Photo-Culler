@@ -168,6 +168,44 @@ impl CullerApp {
         }
     }
 
+    /// Lets the user choose the folder that takes the place of a favorite.
+    pub(crate) fn locate_favorite(&self, missing: PathBuf) {
+        let choose = Arc::clone(&self.choose_folder);
+        self.tree.locate(missing, choose);
+    }
+
+    /// The favorites may have changed while the user was choosing.
+    fn replace_favorite(&mut self, missing: &Path, folder: PathBuf) {
+        let is_known = self.is_favorite(&folder);
+        let favorites = &mut self.settings.favorites;
+        let Some(place) = favorites.iter_mut().find(|other| *other == missing) else {
+            return;
+        };
+        if !is_known {
+            *place = folder;
+        } else if folder != missing {
+            let name = crate::tree::name(&folder);
+            self.library
+                .notify(format!("“{name}” is a favorite already."));
+        }
+    }
+
+    /// Moves a favorite up or down by one place, if there is one.
+    pub(crate) fn shift_favorite(&mut self, folder: &Path, is_down: bool) {
+        let favorites = &mut self.settings.favorites;
+        let Some(from) = favorites.iter().position(|other| other == folder) else {
+            return;
+        };
+        let to = if is_down {
+            from + 1
+        } else {
+            from.wrapping_sub(1)
+        };
+        if to < favorites.len() {
+            favorites.swap(from, to);
+        }
+    }
+
     /// Notes what is dragged or dropped from another app, and where.
     pub(super) fn note_drag(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let (is_over, dropped, latest) = ctx.input(|input| {
@@ -187,16 +225,24 @@ impl CullerApp {
         }
     }
 
+    /// Why the open folder cannot be shown, with the same reason as in the panel.
+    pub(crate) fn folder_fault(&self) -> Option<String> {
+        let fault = self.library.folder_fault()?;
+        let folder = self.settings.last_folder.as_ref();
+        Some(match folder.and_then(|folder| self.tree.absence(folder)) {
+            Some(absence) => format!("{fault} {}", absence.text()),
+            None => fault.to_owned(),
+        })
+    }
+
     /// Looks again and again whether the favorites are there, while they are
-    /// shown.
+    /// shown, and the open folder, while it has a fault.
     pub(crate) fn watch_favorites(&mut self) {
         let is_shown = self.settings.shows_folders && self.settings.tab == Tab::Favorites;
-        let shown = if is_shown {
-            &self.settings.favorites[..]
-        } else {
-            &[]
-        };
-        self.tree.watch(shown);
+        let favorites = self.settings.favorites.iter().filter(|_| is_shown);
+        let has_fault = self.library.folder_fault().is_some();
+        let open = self.settings.last_folder.iter().filter(|_| has_fault);
+        self.tree.watch(favorites.chain(open));
     }
 
     pub(super) fn take_tree_news(&mut self) {
@@ -207,6 +253,9 @@ impl CullerApp {
         for folder in self.tree.take_dropped() {
             self.panel.scroll_to(folder.clone(), folder.clone());
             self.add_favorite(folder);
+        }
+        for (missing, folder) in self.tree.take_located() {
+            self.replace_favorite(&missing, folder);
         }
     }
 }

@@ -170,6 +170,8 @@ pub struct Metadata {
     pub gps: Option<(f64, f64)>,
     /// Same as [`Decoded::full_size`]. (0, 0) if unknown.
     pub dimensions: (u32, u32),
+    /// Same as [`Decoded::orientation`].
+    pub orientation: u8,
     /// Every named EXIF tag with its value as text.
     pub tags: Vec<(String, String)>,
     pub embedded_xmp: Option<Vec<u8>>,

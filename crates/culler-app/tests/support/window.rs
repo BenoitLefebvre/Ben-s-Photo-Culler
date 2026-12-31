@@ -5,6 +5,7 @@ use culler_app::app::{Config, CullerApp};
 use culler_app::settings::SettingsFile;
 use culler_app::tree::Root;
 use culler_app::unsaved::Unsaved;
+use culler_core::{Filter, Section, Value};
 use eframe::egui::accesskit::Role;
 use eframe::egui::{self, Event, Key, Modifiers, Vec2, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -58,6 +59,7 @@ impl Fixture {
             }],
             volumes: Arc::new(Vec::new),
             icons: Arc::new(|_, _| None),
+            choose_folder: Arc::new(|_, _| panic!("nobody asked for a folder")),
             problem: None,
             unsaved: Unsaved::open(self.config.path().join("unsaved.txt")),
         }
@@ -156,6 +158,17 @@ impl Window {
         self.cell(cell).hover();
         self.harness.run();
         self.click(mark);
+    }
+
+    /// Shows only photos with one of these values, as if they were checked in
+    /// the filter menu.
+    pub fn filter_by(&mut self, checks: &[(Section, Value)]) {
+        let mut filter = Filter::default();
+        for (section, value) in checks {
+            filter.toggle(*section, value.clone());
+        }
+        self.app().set_filter(filter);
+        self.harness.step();
     }
 
     /// Opens the menu of what `text` describes.

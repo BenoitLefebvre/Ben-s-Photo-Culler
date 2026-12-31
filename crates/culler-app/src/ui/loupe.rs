@@ -117,7 +117,7 @@ fn size_of(app: &CullerApp, id: PhotoId, images: &Images) -> Option<(eframe::egu
     };
     let framing = app.library.framing(id);
     let size = full_size(framing.as_ref(), shape, images.is_current);
-    let is_known = framing.is_some() || app.library.is_read(id);
+    let is_known = framing.is_some() || app.library.has_metadata_answer(id);
     // The photo may be much larger than this image of it, and fills the space
     // then. For a small one it is clear that this is all.
     let may_be_larger = Some(shape.0.max(shape.1)) >= most.max_edge();
@@ -152,7 +152,7 @@ fn interact(ui: &Ui, app: &mut CullerApp, response: &Response, view: &View) -> O
 }
 
 fn toggle(ui: &Ui, app: &mut CullerApp, response: &Response, view: &View) -> Option<Zoom> {
-    if response.clicked() {
+    if response.clicked() && !app.is_dismissing {
         // The last of a quick series of clicks that began in the grid.
         let is_left_over = app.loupe.is_opened_by_click
             && (response.double_clicked() || response.triple_clicked());

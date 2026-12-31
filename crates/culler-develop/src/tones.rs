@@ -22,7 +22,7 @@ const APART: f32 = 5.0;
 const STEEPEST: f32 = 4.0;
 /// How far the curve of a channel may be from the one for brightness, in
 /// levels. So gray gets no tint where one color fills the picture.
-const TINT: f32 = 4.0;
+const TINT: f32 = 2.0;
 
 /// Gives `full`, developed from the RAW, the brightness and contrast of
 /// `preview`, the camera's own picture of the same photo. Each channel gets one
@@ -344,7 +344,7 @@ mod tests {
         for row in full.rgb.as_chunks::<3>().0.as_chunks::<1200>().0 {
             for [r, g, b] in &row[..200] {
                 let spread = r.max(g).max(b) - r.min(g).min(b);
-                assert!(spread <= 8, "{r} {g} {b}");
+                assert!(spread <= 5, "{r} {g} {b}");
             }
         }
     }

@@ -97,6 +97,10 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
     metadata.dimensions = size
         .or_else(|| exif.as_ref().and_then(exif_size))
         .unwrap_or_default();
+    metadata.orientation = match &kind {
+        Some(Kind::Raw(raw, _)) => raw.info().orientation,
+        _ => exif.as_ref().map_or(1, orientation),
+    };
     metadata.embedded_xmp = xmp
         .map(trim_xmp)
         .filter(|x| !x.is_empty() && x.len() <= MAX_BLOCK);
@@ -269,6 +273,7 @@ fn from_exif(exif: &Exif) -> Metadata {
         white_balance,
         gps,
         dimensions: (0, 0),
+        orientation: 1,
         tags,
         embedded_xmp: None,
         color_mode: None,

@@ -11,18 +11,39 @@ use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, bounded, unbounded};
 
-use crate::tree::Wake;
+use crate::platform;
+use crate::tree::{VOLUMES, Wake};
 
-const INTERVAL: Duration = Duration::from_secs(2);
+/// How often to ask about a folder that is missing.
+const SHORT_INTERVAL: Duration = Duration::from_secs(2);
+/// And about one that is there. If its drive leaves, `ask_now` is called.
+const LONG_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Whether a folder, the first path, is there. `None` if that is not clear. The
-/// second path is the volume that it is on. It may take long.
-type Ask = Arc<dyn Fn(&Path, &Path) -> Option<bool> + Send + Sync>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answer {
+    There,
+    /// The drive is there, and the folder is not.
+    Missing,
+    NoDrive,
+    /// It cannot be looked at. It may be there, for all we know.
+    Refused,
+}
+
+impl Answer {
+    pub fn is_missing(self) -> bool {
+        matches!(self, Self::Missing | Self::NoDrive)
+    }
+}
+
+/// Looks for a folder, the first path. The second is the volume that it is on.
+/// It may take long.
+type Ask = Arc<dyn Fn(&Path, &Path) -> Answer + Send + Sync>;
 
 struct Watched {
-    /// Ends the thread when dropped, once it has its answer.
+    /// Makes the thread ask at once. Ends it when dropped, once it has its
+    /// answer.
     stop: Option<Sender<()>>,
     /// Gone when the thread has ended.
     alive: Weak<()>,
@@ -36,26 +57,27 @@ impl Watched {
 
 pub(crate) struct Presence {
     ask: Ask,
-    interval: Duration,
+    /// For folders that are missing, and for others.
+    intervals: [Duration; 2],
     wake: Wake,
     watched: HashMap<PathBuf, Watched>,
     /// What is known. It stays for when a folder is watched again.
-    known: HashMap<PathBuf, bool>,
-    news: Receiver<(PathBuf, Option<bool>)>,
-    sender: Sender<(PathBuf, Option<bool>)>,
+    known: HashMap<PathBuf, Answer>,
+    news: Receiver<(PathBuf, Answer)>,
+    sender: Sender<(PathBuf, Answer)>,
 }
 
 impl Presence {
     /// `wake` is called, from any thread, when there is something to `poll`.
     pub fn new(wake: Wake) -> Self {
-        Self::with(Arc::new(is_there), INTERVAL, wake)
+        Self::with(Arc::new(look), [SHORT_INTERVAL, LONG_INTERVAL], wake)
     }
 
-    fn with(ask: Ask, interval: Duration, wake: Wake) -> Self {
+    fn with(ask: Ask, intervals: [Duration; 2], wake: Wake) -> Self {
         let (sender, news) = unbounded();
         Self {
             ask,
-            interval,
+            intervals,
             wake,
             watched: HashMap::new(),
             known: HashMap::new(),
@@ -84,16 +106,18 @@ impl Presence {
     }
 
     fn start(&self, folder: PathBuf, volume: PathBuf) -> Watched {
-        let (stop, stopped) = unbounded::<()>();
+        let (stop, stopped) = bounded::<()>(1);
         let running = Arc::new(());
         let alive = Arc::downgrade(&running);
-        let (ask, interval) = (Arc::clone(&self.ask), self.interval);
+        let (ask, intervals) = (Arc::clone(&self.ask), self.intervals);
         let (sender, wake) = (self.sender.clone(), Arc::clone(&self.wake));
         let run = move || {
             let mut last = None;
             loop {
                 let answer = ask(&folder, &volume);
-                // It may be about the drive as it was before it left.
+                let is_due = !stopped.is_empty();
+                stopped.try_iter().for_each(drop);
+                // The answer may be about the drive as it was before it left.
                 if stopped.try_recv() == Err(TryRecvError::Disconnected) {
                     break;
                 }
@@ -102,7 +126,9 @@ impl Presence {
                     let _ = sender.send((folder.clone(), answer));
                     wake();
                 }
-                if stopped.recv_timeout(interval) != Err(RecvTimeoutError::Timeout) {
+                let [short, long] = intervals;
+                let wait = if answer.is_missing() { short } else { long };
+                if !is_due && stopped.recv_timeout(wait) == Err(RecvTimeoutError::Disconnected) {
                     break;
                 }
             }
@@ -117,26 +143,32 @@ impl Presence {
         }
     }
 
-    /// Takes in the answers. Returns the folders now known to be there, and
-    /// whether each was missing before.
+    /// Takes in the answers. Returns the folders that are not missing now,
+    /// and whether each was before.
     pub fn poll(&mut self) -> Vec<(PathBuf, bool)> {
         let mut found = Vec::new();
         while let Ok((folder, answer)) = self.news.try_recv() {
-            let before = match answer {
-                Some(is_there) => self.known.insert(folder.clone(), is_there),
-                None => self.known.remove(&folder),
-            };
-            if answer == Some(true) && before != Some(true) {
-                found.push((folder, before == Some(false)));
+            let before = self.known.insert(folder.clone(), answer);
+            if !answer.is_missing() {
+                found.push((folder, before.is_some_and(Answer::is_missing)));
             }
         }
         found
     }
 
-    /// Whether `folder` is there, if that is known and it is watched now.
-    pub fn of(&self, folder: &Path) -> Option<bool> {
+    /// What is known of `folder`, if it is watched now.
+    pub fn of(&self, folder: &Path) -> Option<Answer> {
         self.watched.get(folder)?.stop.as_ref()?;
         self.known.get(folder).copied()
+    }
+
+    /// Asks about the folders for which `is_due` holds without waiting.
+    pub fn ask_now(&self, is_due: impl Fn(&Path) -> bool) {
+        let due = self.watched.iter().filter(|(folder, _)| is_due(folder));
+        for stop in due.filter_map(|(_, watched)| watched.stop.as_ref()) {
+            // If it is full, that has been said already.
+            let _ = stop.try_send(());
+        }
     }
 
     /// Forgets what is known of the folders for which `is_other` holds, and asks
@@ -151,17 +183,24 @@ impl Presence {
     }
 }
 
-fn is_there(folder: &Path, volume: &Path) -> Option<bool> {
+fn look(folder: &Path, volume: &Path) -> Answer {
     match fs::metadata(folder) {
-        Ok(found) => Some(found.is_dir()),
+        Ok(_) if folder == volume && is_leftover(volume) => Answer::NoDrive,
+        Ok(found) if found.is_dir() => Answer::There,
+        Ok(_) => Answer::Missing,
         Err(error) if is_missing(error.kind()) => {
             // The list of volumes may not say yet that the drive is gone.
-            let is_connected = fs::metadata(volume).is_ok();
-            is_connected.then_some(false)
+            let has_drive = fs::metadata(volume).is_ok() && !is_leftover(volume);
+            [Answer::NoDrive, Answer::Missing][usize::from(has_drive)]
         }
-        // It may be there, for all we know.
-        Err(_) => None,
+        Err(_) => Answer::Refused,
     }
+}
+
+/// Whether `volume` is only the empty place of a drive, which can stay behind
+/// when the drive was not ejected.
+fn is_leftover(volume: &Path) -> bool {
+    volume.parent() == Some(Path::new(VOLUMES)) && platform::is_plain_folder(volume)
 }
 
 fn is_missing(error: ErrorKind) -> bool {
@@ -177,8 +216,8 @@ mod tests {
 
     const SHORT: Duration = Duration::from_millis(5);
 
-    fn presence(ask: impl Fn(&Path, &Path) -> Option<bool> + Send + Sync + 'static) -> Presence {
-        Presence::with(Arc::new(ask), SHORT, Arc::new(|| {}))
+    fn presence(ask: impl Fn(&Path, &Path) -> Answer + Send + Sync + 'static) -> Presence {
+        Presence::with(Arc::new(ask), [SHORT; 2], Arc::new(|| {}))
     }
 
     fn folders(names: &[&str]) -> Vec<(PathBuf, PathBuf)> {
@@ -205,13 +244,13 @@ mod tests {
                 *count.lock().unwrap() += 1;
                 let _ = closed.recv();
             }
-            Some(false)
+            Answer::Missing
         });
         let both = folders(&["/slow", "/fast"]);
         presence.watch(&both);
         until(&mut presence, |presence| {
             presence.poll();
-            presence.of(Path::new("/fast")) == Some(false) && *asked.lock().unwrap() == 1
+            presence.of(Path::new("/fast")) == Some(Answer::Missing) && *asked.lock().unwrap() == 1
         });
         // Not even if it leaves and returns, or another tab is shown meanwhile.
         for _ in 0..20 {
@@ -228,7 +267,7 @@ mod tests {
         until(&mut presence, |presence| {
             presence.watch(&both);
             presence.poll();
-            presence.of(Path::new("/slow")) == Some(false)
+            presence.of(Path::new("/slow")) == Some(Answer::Missing)
         });
         assert!(*asked.lock().unwrap() > 1);
     }
@@ -239,7 +278,7 @@ mod tests {
         let count = Arc::clone(&asked);
         let mut presence = presence(move |_, _| {
             *count.lock().unwrap() += 1;
-            Some(true)
+            Answer::There
         });
         presence.watch(&folders(&["/a"]));
         until(&mut presence, |presence| {
@@ -255,24 +294,50 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), before);
         assert_eq!(presence.of(Path::new("/a")), None);
         presence.watch(&folders(&["/a"]));
-        assert_eq!(presence.of(Path::new("/a")), Some(true), "it is remembered");
+        assert_eq!(
+            presence.of(Path::new("/a")),
+            Some(Answer::There),
+            "it is remembered"
+        );
+    }
+
+    #[test]
+    fn only_a_missing_folder_is_asked_about_often() {
+        let asked = Arc::new(Mutex::new([0, 0]));
+        let count = Arc::clone(&asked);
+        let ask = move |folder: &Path, _: &Path| {
+            let is_there = folder == Path::new("/there");
+            count.lock().unwrap()[usize::from(is_there)] += 1;
+            [Answer::Missing, Answer::There][usize::from(is_there)]
+        };
+        let long = Duration::from_secs(3600);
+        let mut presence = Presence::with(Arc::new(ask), [SHORT, long], Arc::new(|| {}));
+        presence.watch(&folders(&["/there", "/missing"]));
+        until(&mut presence, |_| asked.lock().unwrap()[0] > 5);
+        until(&mut presence, |_| asked.lock().unwrap()[1] == 1);
+        // Unless there is a reason to.
+        presence.ask_now(|folder| folder == Path::new("/missing"));
+        thread::sleep(10 * SHORT);
+        assert_eq!(asked.lock().unwrap()[1], 1);
+        presence.ask_now(|_| true);
+        until(&mut presence, |_| asked.lock().unwrap()[1] == 2);
     }
 
     #[test]
     fn only_what_is_certain_counts_as_missing() {
         let volume = tempfile::tempdir().unwrap();
         let folder = volume.path().join("a");
-        let ask = || is_there(&folder, volume.path());
-        assert_eq!(ask(), Some(false));
+        let ask = || look(&folder, volume.path());
+        assert_eq!(ask(), Answer::Missing);
         fs::write(&folder, "").unwrap();
-        assert_eq!(ask(), Some(false), "a file");
-        assert_eq!(is_there(&folder.join("b"), volume.path()), Some(false));
+        assert_eq!(ask(), Answer::Missing, "a file");
+        assert_eq!(look(&folder.join("b"), volume.path()), Answer::Missing);
         fs::remove_file(&folder).unwrap();
         fs::create_dir(&folder).unwrap();
-        assert_eq!(ask(), Some(true));
+        assert_eq!(ask(), Answer::There);
         // Without its volume, the list of volumes will say why.
         let elsewhere = volume.path().join("no drive");
-        assert_eq!(is_there(&elsewhere.join("a"), &elsewhere), None);
+        assert_eq!(look(&elsewhere.join("a"), &elsewhere), Answer::NoDrive);
     }
 
     #[cfg(unix)]
@@ -283,8 +348,8 @@ mod tests {
         let folder = volume.path().join("a");
         fs::create_dir_all(folder.join("b")).unwrap();
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
-        assert_eq!(is_there(&folder, volume.path()), Some(true));
-        assert_eq!(is_there(&folder.join("b"), volume.path()), None);
+        assert_eq!(look(&folder, volume.path()), Answer::There);
+        assert_eq!(look(&folder.join("b"), volume.path()), Answer::Refused);
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
