@@ -767,11 +767,15 @@ fn request(path: &Path, code: u8, min_edge: u32) -> Vec<u8> {
 
 fn request_with(path: &Path, code: u8, min_edge: u32, allow_large: bool) -> Vec<u8> {
     let path = path.to_str().unwrap();
-    let mut request = (path.len() as u32 + 14).to_le_bytes().to_vec();
+    // Images have a limit for those without permission as well.
+    let limit = if code < 2 { &[u8::MAX; 8][..] } else { &[] };
+    let length = path.len() + 14 + limit.len();
+    let mut request = (length as u32).to_le_bytes().to_vec();
     request.extend(1u64.to_le_bytes());
     request.push(code);
     request.extend(min_edge.to_le_bytes());
     request.push(allow_large.into());
+    request.extend(limit);
     request.extend(path.as_bytes());
     request
 }
@@ -1683,11 +1687,19 @@ fn a_modest_request_leaves_large_photos_alone() {
     let jpeg = encoded(&red_blue(64, 40), ImageFormat::Jpeg);
     let want = Want::Preview { min_edge: 32 };
     let small = f.write("small.jpg", &jpeg);
-    assert!(f.pool.modest_image(&small, want).unwrap().is_some());
+    assert!(
+        f.pool
+            .modest_image(&small, want, u64::MAX)
+            .unwrap()
+            .is_some()
+    );
     // The length of the file counts too.
     let large = sparse(&f, "large.jpg", &jpeg, 310_000_000);
-    assert_eq!(f.pool.modest_image(&large, want).unwrap(), None);
+    assert_eq!(f.pool.modest_image(&large, want, u64::MAX).unwrap(), None);
     assert_eq!(f.pool.image(&large, want).unwrap().full_size, (64, 40));
+    // The caller can ask for less.
+    let bytes = jpeg.len() as u64;
+    assert_eq!(f.pool.modest_image(&small, want, bytes).unwrap(), None);
 }
 
 /// A DNG file with a mosaic, whose colors and levels are all known. It names a

@@ -11,7 +11,7 @@ use crate::platform;
 const INTERVAL: Duration = Duration::from_millis(20);
 
 /// Looks at the memory from time to time, on a thread of its own.
-pub(crate) struct Sampler {
+pub(super) struct Sampler {
     end: Sender<()>,
     thread: JoinHandle<Option<Memory>>,
 }
@@ -42,7 +42,7 @@ impl Sampler {
     }
 }
 
-fn sample() -> Option<Memory> {
+pub(crate) fn sample() -> Option<Memory> {
     let app = platform::memory_of(std::process::id())?;
     // The app starts no other programs than its helpers.
     let helpers = platform::child_processes().into_iter();

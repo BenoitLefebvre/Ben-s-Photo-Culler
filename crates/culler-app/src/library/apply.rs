@@ -207,13 +207,20 @@ impl Library {
 
     fn apply_image(&mut self, job: &Job, result: Result<Made, Problem>, decoded: bool) -> bool {
         self.tools.queue.received(job);
-        if let Ok(Made::Pixels { image, .. }) = &result {
-            let bytes = image.rgb.len();
-            self.tools.change_images(|images| images.arrived(bytes));
-        }
         let Task::Image(size, look) = job.task else {
             return false;
         };
+        if let Ok(Made::Pixels { image, look }) = &result {
+            let state = self.states.get(&job.photo);
+            let is_current = state.is_some_and(|state| state.image_revision == job.revision);
+            // At once, so that nobody takes its room in between.
+            self.tools.change_images(|images| {
+                images.arrived(image.rgb.len());
+                if is_current {
+                    images.insert((job.photo, size, *look), Arc::clone(image), job.revision);
+                }
+            });
+        }
         let current = self.states.get_mut(&job.photo);
         let Some(state) = current.filter(|state| state.image_revision == job.revision) else {
             return false;
@@ -226,14 +233,9 @@ impl Library {
         state.is_filled |= job.fill;
         match result {
             Ok(Made::Skipped | Made::NotDevelopable) => {}
-            Ok(made) => {
+            Ok(_) => {
                 state.is_shown = true;
                 photo.problem = None;
-                if let Made::Pixels { image, look } = made {
-                    let key = (job.photo, size, look);
-                    self.tools
-                        .change_images(|images| images.insert(key, image, job.revision));
-                }
                 if decoded {
                     self.decoder_works();
                 }

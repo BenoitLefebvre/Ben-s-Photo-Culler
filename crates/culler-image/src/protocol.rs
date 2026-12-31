@@ -30,6 +30,8 @@ pub(crate) enum Request {
     Image {
         path: PathBuf,
         want: Want,
+        /// The most bytes to take if `allow_large` is not set.
+        modest: u64,
         /// Decode it even if that takes a lot of memory.
         allow_large: bool,
     },
@@ -76,6 +78,7 @@ pub(crate) fn write_request(to: &mut impl Write, id: u64, request: &Request) -> 
             path,
             want,
             allow_large,
+            ..
         } => match want {
             Want::Preview { min_edge } => (0, *min_edge, *allow_large, path.as_path()),
             Want::Full => (1, 0, *allow_large, path.as_path()),
@@ -98,6 +101,7 @@ pub(crate) fn write_request(to: &mut impl Write, id: u64, request: &Request) -> 
     body.extend(min_edge.to_le_bytes());
     body.push(allow_large.into());
     match request {
+        Request::Image { modest, .. } => body.extend(modest.to_le_bytes()),
         Request::Sensor {
             extent: Extent::Part(part),
             ..
@@ -130,6 +134,7 @@ pub(crate) fn read_request(from: &mut impl Read) -> io::Result<Option<(u64, Requ
     let code = f.u8()?;
     let min_edge = f.u32()?;
     let allow_large = f.u8()? == 1;
+    let modest = if code < 2 { f.u64()? } else { 0 };
     let extent = match code {
         5 => Extent::Part(Frame {
             left: f.u32()?,
@@ -149,6 +154,7 @@ pub(crate) fn read_request(from: &mut impl Read) -> io::Result<Option<(u64, Requ
         path: path.clone(),
         want,
         allow_large,
+        modest,
     };
     let request = match code {
         0 => image(Want::Preview { min_edge }),
@@ -757,11 +763,13 @@ mod tests {
             Request::Image {
                 path: "/a/Été d'or.cr3".into(),
                 want: Want::Preview { min_edge: 512 },
+                modest: 25_000_000,
                 allow_large: false,
             },
             Request::Image {
                 path: "b".into(),
                 want: Want::Full,
+                modest: u64::MAX,
                 allow_large: true,
             },
             Request::Metadata("c".into()),

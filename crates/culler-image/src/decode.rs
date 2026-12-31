@@ -61,12 +61,17 @@ impl From<std::io::Error> for Stop {
 /// How much memory decoding may take.
 pub(crate) struct Budget {
     pub allow_large: bool,
+    /// The most without that, if it is less than `LARGE`.
+    pub modest: u64,
 }
 
 impl Budget {
     /// The most that decoding may take.
     fn limit(&self) -> u64 {
-        if self.allow_large { TOO_LARGE } else { LARGE }
+        match self.allow_large {
+            true => TOO_LARGE,
+            false => self.modest.min(LARGE),
+        }
     }
 
     /// For when a decoder itself finds that it needs more than the limit.
@@ -85,7 +90,7 @@ impl Budget {
             let text = format!("the image needs about {gigabytes:.1} GB of memory to decode");
             return Err(ImageError::Unsupported(text).into());
         }
-        if bytes > LARGE && !self.allow_large {
+        if bytes > self.limit() {
             return Err(Stop::Large);
         }
         Ok(())
@@ -858,7 +863,20 @@ mod tests {
 
     #[test]
     fn budgets_sort_images_by_size() {
-        let ask = |allow_large, bytes| Budget { allow_large }.check(bytes);
+        let ask_for = |modest, allow_large, bytes| {
+            Budget {
+                allow_large,
+                modest,
+            }
+            .check(bytes)
+        };
+        assert!(ask_for(20_000_000, false, 20_000_000).is_ok());
+        assert!(matches!(
+            ask_for(20_000_000, false, 20_000_001),
+            Err(Stop::Large)
+        ));
+        assert!(ask_for(20_000_000, true, 20_000_001).is_ok());
+        let ask = |allow_large, bytes| ask_for(u64::MAX, allow_large, bytes);
         assert!(ask(false, 300_000_000).is_ok());
         assert!(matches!(ask(false, 300_000_001), Err(Stop::Large)));
         assert!(ask(true, 3_000_000_000).is_ok());

@@ -36,6 +36,8 @@ const LARGE_LIMIT: usize = 2;
 /// stay below 4 GB with its helpers. Of that, 1 GB goes to compressed images,
 /// 0.5 GB to textures, 0.2 GB to the programs themselves, and 0.2 GB is spare.
 const ROOM: usize = 2_100_000_000;
+/// What work that does not fit otherwise may take of the spare part.
+const SPARE: usize = 200_000_000;
 /// The most bytes of images to hold while a RAW is developed at `Size::Large`.
 const DEVELOPING_LIMIT: usize = 600_000_000;
 
@@ -72,13 +74,15 @@ struct State {
     developing: usize,
     developing_large: bool,
     /// What each job being done takes.
-    taken: HashMap<(JobKey, u64), Taken>,
+    taken: Vec<Taken>,
     /// The bytes of images that must stay in memory.
     held: usize,
     closed: bool,
 }
 
 struct Taken {
+    key: JobKey,
+    revision: u64,
     bytes: usize,
     is_quick: bool,
 }
@@ -158,7 +162,7 @@ impl State {
     fn first_allowed(&self, ahead_limit: usize) -> Option<(Order, Place)> {
         let mut room = LARGE_LIMIT - self.large;
         let free = ROOM.saturating_sub(self.held + self.work());
-        let is_quick_free = !self.taken.values().any(|taken| taken.is_quick);
+        let is_quick_free = !self.taken.iter().any(|taken| taken.is_quick);
         for (&order, waiting) in &self.waiting {
             let is_ahead = matches!(order.0, Rank::Near | Rank::Background);
             let place = waiting.place(is_ahead);
@@ -178,6 +182,13 @@ impl State {
                 // finish instead of starting what comes after this.
                 return None;
             }
+            if order.0 == Rank::Near
+                && waiting.job.task.is_full()
+                && self.held + waiting.bytes > ROOM + SPARE
+            {
+                // It may never be looked at.
+                continue;
+            }
             // The photo being viewed gets its quick images one by one even
             // beside work that leaves no room, or moving on would have to wait
             // for that. And what never fits is done alone.
@@ -191,9 +202,19 @@ impl State {
         None
     }
 
+    /// Ends the count of one start of this job. There can be two, if the result
+    /// of the first is of no use to somebody who asked later.
+    fn give_back(&mut self, job: &Job) {
+        let key = (job.photo, job.task);
+        let is_it = |taken: &Taken| (taken.key, taken.revision) == (key, job.revision);
+        if let Some(at) = self.taken.iter().position(is_it) {
+            self.taken.swap_remove(at);
+        }
+    }
+
     /// The bytes that all work takes.
     fn work(&self) -> usize {
-        self.taken.values().map(|taken| taken.bytes).sum()
+        self.taken.iter().map(|taken| taken.bytes).sum()
     }
 
     fn enter(&mut self, place: Place) {
@@ -264,6 +285,8 @@ impl Queue {
         if let Some(old) = order.and_then(|order| state.waiting.get(&order))
             && old.job.revision == job.revision
             && old.wanted >= wanted
+            // Else more is known now about what it takes.
+            && old.job.dimensions == job.dimensions
         {
             return;
         }
@@ -351,10 +374,12 @@ impl Queue {
                 state.started.insert((key, job.revision), wanted);
                 state.enter(place);
                 let taken = Taken {
+                    key,
+                    revision: job.revision,
                     bytes,
                     is_quick: place.share() == 0,
                 };
-                state.taken.insert((key, job.revision), taken);
+                state.taken.push(taken);
                 if place.share() > 0 || state.first_allowed(self.ahead_limit).is_some() {
                     // There may be room for one more, or others may have waited
                     // for this to go first.
@@ -369,14 +394,16 @@ impl Queue {
         }
     }
 
-    /// How many bytes of images can be held beside the work being done. Those
-    /// that must stay may be more.
-    pub fn room_for_images(&self) -> usize {
+    /// How many bytes of images can be held beside the work being done, and how
+    /// many at the very most, for those that are better kept.
+    pub fn room_for_images(&self) -> (usize, usize) {
         let state = self.lock();
-        let room = ROOM.saturating_sub(state.work());
+        let work = state.work();
+        let room = ROOM.saturating_sub(work);
+        let most = (ROOM + SPARE).saturating_sub(work);
         match state.developing_large {
-            true => room.min(DEVELOPING_LIMIT),
-            false => room,
+            true => (room.min(DEVELOPING_LIMIT), most),
+            false => (room, most),
         }
     }
 
@@ -395,7 +422,7 @@ impl Queue {
     pub fn done(&self, job: &Job, place: Place) {
         let mut state = self.lock();
         state.leave(place);
-        state.taken.remove(&((job.photo, job.task), job.revision));
+        state.give_back(job);
         // The worker itself looks for more, and there is room for only one.
     }
 
@@ -408,7 +435,7 @@ impl Queue {
         let mut state = self.lock();
         state.leave(place);
         let key = (job.photo, job.task);
-        state.taken.remove(&(key, job.revision));
+        state.give_back(&job);
         // As in `prioritize`, what the user has left is no longer wanted.
         let is_left = !state.ranks.is_empty() && !state.ranks.contains_key(&job.photo);
         // If neither is true, it is out of date.
@@ -424,6 +451,13 @@ impl Queue {
                 bytes: 0,
             });
         }
+    }
+
+    /// Whether anything is waiting or being done.
+    #[cfg(test)]
+    pub fn is_busy(&self) -> bool {
+        let state = self.lock();
+        state.busy > 0 || !state.waiting.is_empty()
     }
 
     /// The largest size at which a RAW is being developed.
@@ -1057,11 +1091,11 @@ mod tests {
         let two = take_all(&queue);
         assert_eq!(photos(&two), [1, 2]);
         assert!(queue.lock().work() < ROOM);
-        assert_eq!(queue.room_for_images(), ROOM - 2 * 50_000_000 * 14);
+        assert_eq!(queue.room_for_images().0, ROOM - 2 * 50_000_000 * 14);
         for (job, place) in &two {
             queue.done(job, *place);
         }
-        assert_eq!(queue.room_for_images(), ROOM);
+        assert_eq!(queue.room_for_images(), (ROOM, ROOM + SPARE));
         queue.clear();
         // The largest fit only one by one.
         for photo in 1..4 {
@@ -1077,7 +1111,7 @@ mod tests {
     fn work_waits_for_images_that_must_stay() {
         let queue = Arc::new(Queue::new(8));
         queue.prioritize(Some(PhotoId(1)), &[], &ids(&[2]));
-        queue.set_held(1_000_000_000);
+        queue.set_held(700_000_000);
         queue.put(job(9, GRID), false);
         let small = take_all(&queue);
         queue.put(sized(2, FULL, 102), true);
@@ -1129,8 +1163,55 @@ mod tests {
         queue.prioritize(Some(PhotoId(1)), &[], &[]);
         queue.put(sized(1, RAW_LARGE, 45), true);
         let (job, place) = queue.next().unwrap();
-        assert_eq!(queue.room_for_images(), DEVELOPING_LIMIT);
+        assert_eq!(queue.room_for_images().0, DEVELOPING_LIMIT);
         queue.done(&job, place);
-        assert_eq!(queue.room_for_images(), ROOM);
+        assert_eq!(queue.room_for_images(), (ROOM, ROOM + SPARE));
+    }
+
+    #[test]
+    fn a_full_image_that_never_fits_is_made_only_for_what_is_on_screen() {
+        let queue = Queue::new(8);
+        queue.prioritize(Some(PhotoId(1)), &[], &ids(&[2]));
+        queue.set_held(1_000_000_000);
+        for photo in [1, 2] {
+            queue.put(sized(photo, FULL, 102), true);
+        }
+        let first = take_all(&queue);
+        assert_eq!(photos(&first), [1]);
+        queue.done(&first[0].0, first[0].1);
+        assert!(take_all(&queue).is_empty());
+        queue.set_held(800_000_000);
+        assert_eq!(photos(&take_all(&queue)), [2]);
+    }
+
+    #[test]
+    fn a_job_counts_for_what_it_takes_once_the_size_is_known() {
+        let queue = Queue::new(8);
+        let unknown = Job {
+            dimensions: None,
+            ..sized(1, FULL, 102)
+        };
+        queue.put(unknown, true);
+        queue.put(sized(1, FULL, 102), false);
+        take_all(&queue);
+        assert_eq!(queue.lock().work(), 102_000_000 * 14);
+    }
+
+    /// The first is of no use to the one who asks later, so there are two.
+    #[test]
+    fn the_same_job_can_be_under_way_twice() {
+        let queue = Queue::new(8);
+        let mut taken = Vec::new();
+        for _ in 0..2 {
+            queue.put(sized(1, GRID, 45), true);
+            let (job, place) = queue.next().unwrap();
+            queue.received(&job);
+            taken.push((job, place));
+        }
+        let both = queue.lock().work();
+        queue.done(&taken[0].0, taken[0].1);
+        assert_eq!(queue.lock().work(), both / 2);
+        queue.done(&taken[1].0, taken[1].1);
+        assert_eq!(queue.lock().work(), 0);
     }
 }

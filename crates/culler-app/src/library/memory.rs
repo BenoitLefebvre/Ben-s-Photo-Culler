@@ -11,16 +11,22 @@ use crate::jobs::{Look, Size};
 pub(crate) type ImageKey = (PhotoId, Size, Look);
 
 /// Images up to a number of bytes, of which the least recently used go first.
-/// Those of photos on screen or next to it stay, even if they are more.
+/// What was just asked for of photos on screen or next to it stays, even if it is
+/// more: it would be loaded again at once.
 pub(crate) struct Memory {
     /// The most there may ever be.
     most: usize,
     /// The same for now, since work needs memory too.
     limit: usize,
+    /// Beyond this, full images of photos next to the screen go as well.
+    hard_limit: usize,
     used: usize,
-    /// The photos on screen or next to it, and the bytes of their images.
-    shown: HashSet<PhotoId>,
-    kept: usize,
+    on_screen: HashSet<PhotoId>,
+    near: HashSet<PhotoId>,
+    /// What was asked for in this frame or the one before, whether it is there or
+    /// not, with the number of the frame.
+    asked: HashMap<ImageKey, u64>,
+    frame: u64,
     /// The bytes of images on their way from the workers.
     coming: usize,
     /// Images removed, to be freed without holding the lock.
@@ -29,6 +35,16 @@ pub(crate) struct Memory {
     /// The keys by when they were last used.
     by_age: BTreeMap<u64, ImageKey>,
     clock: u64,
+}
+
+/// How firmly an image stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    Free,
+    /// Unless what is on screen needs its place. It takes long to make again, and
+    /// may never be looked at.
+    Ahead,
+    Shown,
 }
 
 struct Entry {
@@ -43,9 +59,12 @@ impl Memory {
         Self {
             most: limit,
             limit,
+            hard_limit: usize::MAX,
             used: 0,
-            shown: HashSet::new(),
-            kept: 0,
+            on_screen: HashSet::new(),
+            near: HashSet::new(),
+            asked: HashMap::new(),
+            frame: 0,
             coming: 0,
             dropped: Vec::new(),
             images: HashMap::new(),
@@ -75,9 +94,6 @@ impl Memory {
         self.remove(key);
         let bytes = image.rgb.len();
         self.used += bytes;
-        if self.shown.contains(&key.0) {
-            self.kept += bytes;
-        }
         self.trim();
         self.clock += 1;
         self.by_age.insert(self.clock, key);
@@ -89,27 +105,57 @@ impl Memory {
         self.images.insert(key, entry);
     }
 
+    /// Begins a frame. What the last one asked for stays, since this one has not
+    /// asked yet.
+    pub fn begin_frame(&mut self) {
+        self.frame += 1;
+        self.asked.retain(|_, frame| *frame + 1 >= self.frame);
+    }
+
     /// Says which photos are on screen or next to it.
-    pub fn set_shown(&mut self, shown: impl IntoIterator<Item = PhotoId>) {
-        self.shown = shown.into_iter().collect();
-        let kept = self.images.iter().filter(|(key, _)| self.is_shown(key));
-        self.kept = kept.map(|(_, entry)| entry.image.rgb.len()).sum();
+    pub fn set_shown(
+        &mut self,
+        on_screen: impl IntoIterator<Item = PhotoId>,
+        near: impl IntoIterator<Item = PhotoId>,
+    ) {
+        self.on_screen = on_screen.into_iter().collect();
+        self.near = near.into_iter().collect();
     }
 
-    fn is_shown(&self, key: &ImageKey) -> bool {
-        self.shown.contains(&key.0)
+    /// Notes that an image is to be shown, now or as soon as it is there. Returns
+    /// whether `held` may have changed.
+    pub fn ask(&mut self, key: ImageKey) -> bool {
+        self.asked.insert(key, self.frame).is_none() && self.images.contains_key(&key)
     }
 
-    /// The bytes that stay whatever the limit is.
+    fn hold(&self, key: &ImageKey) -> Hold {
+        let (photo, size, _) = key;
+        if !self.asked.contains_key(key) {
+            Hold::Free
+        } else if self.on_screen.contains(photo) {
+            Hold::Shown
+        } else if !self.near.contains(photo) {
+            Hold::Free
+        } else if *size == Size::Full {
+            Hold::Ahead
+        } else {
+            Hold::Shown
+        }
+    }
+
+    /// The bytes that stay within the limit whatever it is.
     pub fn held(&self) -> usize {
-        self.kept + self.coming
+        let held = self.asked.keys().filter(|key| self.hold(key) != Hold::Free);
+        let images = held.filter_map(|key| self.images.get(key));
+        let bytes: usize = images.map(|entry| entry.image.rgb.len()).sum();
+        bytes + self.coming
     }
 
     /// Counts an image that a worker sends to the library, which may take a
-    /// while to look: it does so only when the window draws.
+    /// while to look: it does so only when the window draws. `set_limits` then
+    /// makes room, once the work no longer counts that image too.
     pub fn expect(&mut self, bytes: usize) {
         self.coming += bytes;
-        self.trim();
     }
 
     /// Ends what `expect` began.
@@ -117,27 +163,28 @@ impl Memory {
         self.coming = self.coming.saturating_sub(bytes);
     }
 
-    /// Changes the limit, but never beyond the first one.
-    pub fn set_limit(&mut self, limit: usize) {
+    /// Changes the limits, but the first never beyond that of `new`.
+    pub fn set_limits(&mut self, limit: usize, hard_limit: usize) {
         self.limit = limit.min(self.most);
+        self.hard_limit = hard_limit;
         self.trim();
     }
 
     /// Removes the least recently used images until the others are within the
-    /// limit, but none of photos on screen or next to it: they would be loaded
-    /// again at once.
+    /// limits.
     fn trim(&mut self) {
         let mut left = self.used + self.coming;
         let mut dropped = Vec::new();
-        for key in self.by_age.values() {
-            if left <= self.limit {
-                break;
+        for (hold, limit) in [(Hold::Free, self.limit), (Hold::Ahead, self.hard_limit)] {
+            for key in self.by_age.values() {
+                if left <= limit {
+                    break;
+                }
+                if self.hold(key) == hold {
+                    left -= self.images[key].image.rgb.len();
+                    dropped.push(*key);
+                }
             }
-            if self.is_shown(key) {
-                continue;
-            }
-            left -= self.images[key].image.rgb.len();
-            dropped.push(*key);
         }
         for key in dropped {
             self.remove(key);
@@ -146,11 +193,7 @@ impl Memory {
 
     fn remove(&mut self, key: ImageKey) {
         if let Some(entry) = self.images.remove(&key) {
-            let bytes = entry.image.rgb.len();
-            self.used -= bytes;
-            if self.is_shown(&key) {
-                self.kept -= bytes;
-            }
+            self.used -= entry.image.rgb.len();
             self.by_age.remove(&entry.last_used);
             self.dropped.push(entry.image);
         }
@@ -213,28 +256,63 @@ mod tests {
         let mut memory = Memory::new(1000);
         let full = (PhotoId(0), Size::Full, Look::Edited);
         memory.insert(full, image(100), 1);
-        memory.set_shown([PhotoId(0)]);
+        memory.set_shown([PhotoId(0)], []);
+        assert!(memory.ask(full) && !memory.ask(full));
         for photo in 1..5 {
             memory.insert(key(photo), image(30), 1);
         }
-        memory.set_limit(220);
+        memory.set_limits(220, 1000);
         assert_eq!(memory.used, 220);
         memory.get(key(1));
-        memory.set_limit(170);
+        memory.set_limits(170, 1000);
         let kept = [1, 2, 3, 4].map(|photo| memory.get(key(photo)).is_some());
         assert_eq!(kept, [true, false, false, true]);
-        memory.set_limit(10);
+        memory.set_limits(10, 10);
         assert_eq!((memory.used, memory.get(full).is_some()), (100, true));
         assert_eq!(memory.take_dropped().len(), 4);
         // Its place is free again once it is no longer shown.
         assert_eq!(memory.held(), 100);
-        memory.set_shown([]);
+        memory.set_shown([], []);
         assert_eq!(memory.held(), 0);
-        memory.set_limit(5000);
+        memory.set_limits(5000, 5000);
         for photo in 1..12 {
             memory.insert(key(photo), image(100), 1);
         }
         assert_eq!(memory.used, 1000, "no more than at first");
+    }
+
+    /// Of a photo on screen, only the look and the sizes that are shown count.
+    #[test]
+    fn what_is_no_longer_asked_for_goes_even_of_photos_on_screen() {
+        let mut memory = Memory::new(1000);
+        memory.set_shown([PhotoId(1)], [PhotoId(2)]);
+        let of = |photo, look| (PhotoId(photo), Size::Full, look);
+        let keys = |look| [of(1, look), of(2, look)];
+        for key in keys(Look::Edited).into_iter().chain(keys(Look::Original)) {
+            memory.insert(key, image(100), 1);
+        }
+        memory.begin_frame();
+        for key in keys(Look::Edited) {
+            memory.ask(key);
+        }
+        // The next frame has begun, but not asked yet.
+        memory.begin_frame();
+        assert_eq!(memory.held(), 200);
+        for key in keys(Look::Original) {
+            memory.ask(key);
+        }
+        memory.begin_frame();
+        assert_eq!(memory.held(), 200);
+        memory.set_limits(0, 1000);
+        let left = |look, memory: &mut Memory| keys(look).map(|key| memory.get(key).is_some());
+        assert_eq!(left(Look::Edited, &mut memory), [false, false]);
+        assert_eq!(left(Look::Original, &mut memory), [true, true]);
+        // What is on screen goes before what may come next.
+        memory.set_limits(0, 100);
+        assert_eq!(left(Look::Original, &mut memory), [true, false]);
+        // Nothing asks for it in the grid.
+        memory.begin_frame();
+        assert_eq!(memory.held(), 0);
     }
 
     /// While the window is hidden, nobody takes them.
@@ -244,6 +322,7 @@ mod tests {
         memory.insert(key(1), image(60), 1);
         memory.insert(key(2), image(40), 1);
         memory.expect(30);
+        memory.set_limits(100, 100);
         assert!(memory.get(key(1)).is_none());
         assert_eq!((memory.used, memory.held()), (40, 30));
         memory.arrived(30);

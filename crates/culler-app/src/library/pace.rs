@@ -1,5 +1,7 @@
 //! Measures how long somebody waits who goes through photos. To compare two
-//! versions of the app, run each of these tests with them in turn, many times.
+//! versions of the app, run each of these tests with them in turn, many times,
+//! with nothing else to do for the computer. See `limits` for the samples and the
+//! commands; here it is `library::pace::zooming_in` and so on.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -34,7 +36,11 @@ impl Viewer {
             let mut is_done = true;
             for &(id, size) in wanted {
                 let image = self.library.image(id, size, Look::Edited);
-                is_done &= !matches!(image, ImageState::Loading);
+                match image {
+                    ImageState::Ready(_) => {}
+                    ImageState::Loading => is_done = false,
+                    other => panic!("{size:?}: {other:?}"),
+                }
             }
             if is_done && !wanted.is_empty() {
                 return start.elapsed();
@@ -139,4 +145,34 @@ fn zooming_in() {
 #[ignore = "measures with the photos in CULLER_SAMPLES and the program CULLER_DECODER"]
 fn zooming_into_the_largest() {
     zoom("zoom largest", 1, is_raf);
+}
+
+/// As with "Keep zoom": the neighbors have their large images, and get their full
+/// ones after each photo. Both caches are full.
+fn zoom_beside_others(name: &str, count: usize, is_wanted: impl Fn(&Photo) -> bool) {
+    let (mut viewer, _folder, _) = open();
+    let ids = viewer.ids(is_wanted);
+    viewer.library.fill_caches();
+    let mut times = Vec::new();
+    // None is next to one seen before.
+    for at in (1..).step_by(3).take(count) {
+        let near = [ids[at + 1], ids[at - 1]];
+        viewer.library.set_priority(Some(ids[at]), &[], &near);
+        viewer.wait(&[ids[at], near[0], near[1]].map(|id| (id, Size::Large)));
+        times.push(viewer.wait(&[(ids[at], Size::Full)]));
+        viewer.wait(&near.map(|id| (id, Size::Full)));
+    }
+    report(name, times);
+}
+
+#[test]
+#[ignore = "measures with the photos in CULLER_SAMPLES and the program CULLER_DECODER"]
+fn zooming_in_with_full_caches() {
+    zoom_beside_others("zoom with full caches", 6, |photo| !is_raf(photo));
+}
+
+#[test]
+#[ignore = "measures with the photos in CULLER_SAMPLES and the program CULLER_DECODER"]
+fn zooming_into_the_largest_with_full_caches() {
+    zoom_beside_others("zoom largest with full caches", 1, is_raf);
 }

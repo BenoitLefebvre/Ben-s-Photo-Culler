@@ -1,15 +1,30 @@
 //! Measures the most memory that the app takes with full caches, in the states
-//! in which it does the most.
+//! in which it does the most. `CULLER_SAMPLES` is a folder with photos of the
+//! usual kinds, among them three RAW files from Fujifilm's large sensors, each
+//! with edits in a sidecar. `CULLER_DECODER` is a release build of the helper.
+//!
+//! Run one test at a time, with a release build, since the memory of all tests in
+//! one process adds up:
+//!
+//! ```sh
+//! cargo build --release -p culler-app --bin culler-decoder
+//! CULLER_SAMPLES=… CULLER_DECODER=…/release/culler-decoder cargo test --release \
+//!     -p culler-app --lib library::limits::keeping_the_zoom -- \
+//!     --exact --ignored --nocapture
+//! ```
 
 use std::fs;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
 use super::*;
-use crate::bench::Sampler;
+use crate::bench::{self, sample};
+use crate::jobs::Made;
 
 /// What the textures of photos and of folder icons may take, which are not there
 /// without a window.
@@ -54,28 +69,33 @@ fn until(library: &mut Library, mut is_so: impl FnMut(&mut Library) -> bool) {
     }
 }
 
-impl Full {
-    fn new() -> Self {
-        let folder = copies();
-        let mut library = Library::new(LibraryConfig::new(path("CULLER_DECODER")), Arc::new(|| {}));
-        library.tools.cache.fill();
-        library.open(folder.path().to_owned(), false);
-        // Nothing is on screen yet.
+impl Library {
+    /// Fills both caches, as if with images of other photos.
+    pub(super) fn fill_caches(&mut self) {
+        self.tools.cache.fill();
         for photo in 0.. {
             let image = PixelBuf {
                 rgb: vec![1; 10_000_000],
                 ..PixelBuf::default()
             };
             let id = PhotoId(1_000_000 + photo);
-            let before = library.tools.images().used();
+            let before = self.tools.images().used();
             let key = (id, Size::Large, Look::Edited);
-            library
-                .tools
+            self.tools
                 .change_images(|images| images.insert(key, Arc::new(image), 0));
-            if library.tools.images().used() == before {
+            if self.tools.images().used() == before {
                 break;
             }
         }
+    }
+}
+
+impl Full {
+    fn new() -> Self {
+        let folder = copies();
+        let mut library = Library::new(LibraryConfig::new(path("CULLER_DECODER")), Arc::new(|| {}));
+        library.open(folder.path().to_owned(), false);
+        library.fill_caches();
         let mut full = Self {
             library,
             raws: Vec::new(),
@@ -93,31 +113,67 @@ impl Full {
         photos.sort_by_key(|photo| std::cmp::Reverse(fs::metadata(&photo.primary).unwrap().len()));
         full.raws = photos.iter().map(|photo| photo.id).collect();
         full.largest = full.raws[..3 * COPIES].to_vec();
+        for id in &full.largest {
+            let metadata = full.library.metadata(*id).expect("no metadata");
+            let (width, height) = metadata.dimensions;
+            let is_edited = full.library.states[id].recipe.params.is_some();
+            assert!(
+                width * height > 100_000_000 && is_edited,
+                "the three largest samples must have 100 megapixels and edits"
+            );
+        }
         full
     }
 }
 
+/// Whether an image is there. What cannot be made would take no memory.
 fn is_there(library: &mut Library, id: PhotoId, size: Size, look: Look) -> bool {
-    !matches!(library.image(id, size, look), ImageState::Loading)
+    match library.image(id, size, look) {
+        ImageState::Ready(_) => true,
+        ImageState::Loading => false,
+        other => panic!("{size:?} {look:?}: {other:?}"),
+    }
 }
 
 /// The most that everything took during `work`.
 fn most(name: &str, work: impl FnOnce(&mut Full)) -> u64 {
     let mut full = Full::new();
-    let sampler = Sampler::start();
+    let is_done = AtomicBool::new(false);
+    let tools = Arc::clone(&full.library.tools);
     let start = Instant::now();
-    work(&mut full);
-    let time = start.elapsed();
-    let most = sampler.finish().expect("this system does not tell");
-    let total = most.total + TEXTURES;
+    let (memory, held, used) = thread::scope(|scope| {
+        let sampler = scope.spawn(|| {
+            let mut most = None;
+            while !is_done.load(Ordering::Relaxed) {
+                let now = sample().expect("this system does not tell");
+                if most
+                    .as_ref()
+                    .is_none_or(|(most, ..): &(bench::Memory, _, _)| now.total > most.total)
+                {
+                    let images = tools.images();
+                    most = Some((now, images.held(), images.used()));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            most.expect("the work took no time")
+        });
+        // Also if it panics, or this would wait forever.
+        let done = std::panic::catch_unwind(AssertUnwindSafe(|| work(&mut full)));
+        is_done.store(true, Ordering::Relaxed);
+        done.unwrap();
+        sampler.join().unwrap()
+    });
+    let total = memory.total + TEXTURES;
+    let megabytes = |bytes: u64| bytes / 1_000_000;
     println!(
-        "{name}: {} MB with textures (app {}, helpers {}), {:.1?}; {:?} compressed, {} decoded",
-        total / 1_000_000,
-        most.app / 1_000_000,
-        most.helpers / 1_000_000,
-        time,
-        full.library.compressed(),
-        full.library.tools.images().used() / 1_000_000,
+        "{name}: {} MB with textures (app {}, of that images {} and those that must stay {}; \
+         helpers {}), {:.1?}",
+        megabytes(total),
+        megabytes(memory.app),
+        megabytes(used as u64),
+        megabytes(held as u64),
+        megabytes(memory.helpers),
+        start.elapsed(),
     );
     total
 }
@@ -127,9 +183,9 @@ fn stepping(full: &mut Full) {
     let ids = full.raws.clone();
     for at in 1..ids.len() - 1 {
         let near = [ids[at + 1], ids[at - 1]];
-        full.library.set_priority(Some(ids[at]), &[], &near);
         let end = Instant::now() + Duration::from_millis(100);
         until(&mut full.library, |library| {
+            library.set_priority(Some(ids[at]), &[], &near);
             for id in [near[0], near[1], ids[at]] {
                 is_there(library, id, Size::Large, Look::Edited);
             }
@@ -140,8 +196,8 @@ fn stepping(full: &mut Full) {
 
 fn thumbnails(library: &mut Library, look: Look) {
     let ids: Vec<_> = library.photos().iter().map(|photo| photo.id).collect();
-    library.set_priority(None, &ids, &[]);
     until(library, |library| {
+        library.set_priority(None, &ids, &[]);
         let waiting = |&&id: &&PhotoId| !is_there(library, id, Size::Grid, look);
         !ids.is_empty() && ids.iter().filter(waiting).count() == 0
     });
@@ -155,29 +211,45 @@ fn opening(full: &mut Full) {
     thumbnails(&mut full.library, Look::Edited);
 }
 
-/// Asks for what the loupe shows with "Keep zoom". True once all is there.
-fn look_closely(library: &mut Library, id: PhotoId, near: [PhotoId; 2], look: Look) -> bool {
-    let mut is_done = true;
-    for id in [near[0], near[1], id] {
-        is_done &= is_there(library, id, Size::Large, look);
-    }
-    let is_sharp = is_there(library, id, Size::Full, Look::Edited);
-    if is_sharp {
-        for id in near {
-            is_done &= is_there(library, id, Size::Full, Look::Edited);
+/// Shows a photo in the loupe as "Keep zoom" does, until all is there. While it
+/// is made, `developed` is what the fitted image shows.
+fn look_closely(full: &mut Full, at: usize, look: Look, fitted: Look) {
+    let id = full.largest[at];
+    let near = [full.largest[at + 1], full.largest[at - 1]];
+    until(&mut full.library, |library| {
+        library.set_priority(Some(id), &[], &near);
+        let mut is_done = true;
+        for id in [near[0], near[1], id] {
+            is_done &= is_there(library, id, Size::Large, fitted);
         }
-    }
-    is_done && is_sharp
+        let is_sharp = is_there(library, id, Size::Full, look);
+        if is_sharp {
+            for id in near {
+                is_done &= is_there(library, id, Size::Full, look);
+            }
+        }
+        is_done && is_sharp
+    });
 }
 
-fn zoomed(full: &mut Full, look: Look) {
-    let ids = full.largest.clone();
+fn zoomed(full: &mut Full, fitted: Look) {
     for at in 1..4 {
-        let near = [ids[at + 1], ids[at - 1]];
-        full.library.set_priority(Some(ids[at]), &[], &near);
-        until(&mut full.library, |library| {
-            look_closely(library, ids[at], near, look)
-        });
+        look_closely(full, at, Look::Edited, fitted);
+    }
+}
+
+/// To see what the edits do.
+fn switching(full: &mut Full) {
+    for look in [Look::Edited, Look::Original, Look::Edited, Look::Original] {
+        look_closely(full, 1, look, look);
+    }
+}
+
+/// From the zoomed loupe back to the thumbnails, which are then developed.
+fn back(full: &mut Full) {
+    switching(full);
+    for look in [Look::Edited, Look::Developed] {
+        thumbnails(&mut full.library, look);
     }
 }
 
@@ -186,11 +258,31 @@ fn hidden(full: &mut Full) {
     let ids = full.largest.clone();
     let near = [ids[2], ids[0]];
     full.library.set_priority(Some(ids[1]), &[], &near);
+    let mut wanted = HashSet::new();
     for id in [ids[1], near[0], near[1]] {
-        is_there(&mut full.library, id, Size::Large, Look::Developed);
-        is_there(&mut full.library, id, Size::Full, Look::Edited);
+        for (size, look) in [(Size::Large, Look::Developed), (Size::Full, Look::Edited)] {
+            assert!(!is_there(&mut full.library, id, size, look));
+            wanted.insert((id, Task::Image(size, look)));
+        }
     }
-    thread::sleep(Duration::from_secs(40));
+    let start = Instant::now();
+    while full.library.tools.queue.is_busy() {
+        assert!(start.elapsed() < Duration::from_secs(100), "too slow");
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Nobody has taken them yet, but they count.
+    let held = full.library.tools.images().held();
+    let mut bytes = 0;
+    for finished in full.library.finished.try_iter() {
+        if let Finished::Image { job, result, .. } = finished
+            && let Ok(Made::Pixels { image, .. }) = result
+        {
+            bytes += image.rgb.len();
+            wanted.remove(&(job.photo, job.task));
+        }
+    }
+    assert!(wanted.is_empty(), "not made: {wanted:?}");
+    assert_eq!(held, bytes);
 }
 
 macro_rules! limits {
@@ -203,12 +295,13 @@ macro_rules! limits {
     )*};
 }
 
-// To be run one at a time: the memory of all tests in one process adds up.
 limits! {
     opening_a_folder: opening;
     stepping_through_photos: stepping;
     keeping_the_zoom: |full| zoomed(full, Look::Edited);
     developing_thumbnails: |full| thumbnails(&mut full.library, Look::Developed);
     developing_with_the_zoom_kept: |full| zoomed(full, Look::Developed);
+    switching_the_look_with_the_zoom_kept: switching;
+    back_to_the_grid: back;
     a_hidden_window: hidden;
 }

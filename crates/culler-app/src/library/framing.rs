@@ -33,7 +33,7 @@ impl Library {
     /// `image`, this does not ask for it, and gives no earlier one.
     pub fn current_image(&mut self, id: PhotoId, size: Size, look: Look) -> Option<Arc<PixelBuf>> {
         let state = self.states.get(&id)?;
-        let (image, revision) = self.tools.images().get((id, size, state.look(look)))?;
+        let (image, revision) = self.shown_image((id, size, state.look(look)))?;
         (revision == state.image_revision).then_some(image)
     }
 

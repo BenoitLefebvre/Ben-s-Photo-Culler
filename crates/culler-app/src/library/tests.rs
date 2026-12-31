@@ -365,6 +365,10 @@ fn room_for_developing_is_not_made_on_screen() {
         (ids[3], Size::Large, &big),
     ];
     let kept_while = |developing: Option<Size>| {
+        // As each frame does.
+        for (id, size, _) in &images {
+            let _ = library.tools.images().ask((*id, *size, Look::Original));
+        }
         for (id, size, image) in &images {
             let key = (*id, *size, Look::Original);
             library

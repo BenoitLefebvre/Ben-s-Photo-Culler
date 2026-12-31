@@ -69,7 +69,7 @@ pub use crate::jobs::{Look, Size};
 use crate::sidecars::SidecarStore;
 use crate::watch::Watch;
 use apply::State;
-use memory::Memory;
+use memory::{ImageKey, Memory};
 pub use ratings::UnsavedChange;
 use ratings::{DueRetry, Ratings};
 
@@ -305,7 +305,7 @@ impl Library {
             return ImageState::Missing;
         };
         let look = state.look(look);
-        let mut image = self.tools.images().get((id, size, look));
+        let mut image = self.shown_image((id, size, look));
         if let Some((image, revision)) = &image
             && *revision == state.image_revision
         {
@@ -319,6 +319,9 @@ impl Library {
             };
             let earlier = self.tools.images().get((id, size, other));
             image = earlier.filter(|(_, revision)| *revision != state.image_revision);
+            if image.is_some() {
+                self.shown_image((id, size, other));
+            }
         }
         let missing = match state.failed.get(&(size, look)) {
             Some(Problem::Photo(reason) | Problem::Passing(reason)) => {
@@ -337,6 +340,15 @@ impl Library {
         image.map_or(missing, |(image, _)| ImageState::Ready(image))
     }
 
+    /// An image from memory, which then stays there for now.
+    fn shown_image(&self, key: ImageKey) -> Option<(Arc<PixelBuf>, u64)> {
+        let mut images = self.tools.images();
+        if images.ask(key) {
+            self.tools.queue.set_held(images.held());
+        }
+        images.get(key)
+    }
+
     /// Says what the user is looking at. Work is done in this order: `focused`,
     /// `visible`, `near`, photos asked for otherwise, the rest of the folder.
     /// What was asked for before and is in none of the lists is dropped, so
@@ -351,12 +363,13 @@ impl Library {
         let is_same = (focused, visible, near) == (self.focused, &self.visible[..], &self.near[..]);
         // Before the queue learns of it, so that it knows how much room there is.
         self.tools.change_images(|images| {
+            images.begin_frame();
             images.retain(|(id, size, _)| {
                 size != Size::Full || focused == Some(id) || near.contains(&id)
             });
             if !is_same {
-                let photos = focused.iter().chain(visible).chain(near);
-                images.set_shown(photos.copied());
+                let on_screen = focused.iter().chain(visible).copied();
+                images.set_shown(on_screen, near.iter().copied());
             }
         });
         if is_same {

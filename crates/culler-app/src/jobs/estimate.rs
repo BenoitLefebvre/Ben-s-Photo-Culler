@@ -5,7 +5,7 @@ use culler_core::{FileKind, kind_of};
 use super::render::source_edge;
 use super::{Job, Look, Size, Task};
 
-/// For photos whose size is not known yet.
+/// For photos whose size is not known yet, unless the file is larger.
 const USUAL_SIZE: (u32, u32) = (8200, 5500);
 /// Beyond this, the decoder does not start without being told that it may.
 const MODEST: usize = 300_000_000;
@@ -14,7 +14,7 @@ const MODEST: usize = 300_000_000;
 /// if the decoder has said that it takes much. The numbers for RAW files were
 /// measured with 45 and 102 megapixels.
 pub(super) fn bytes(job: &Job, is_large: bool) -> usize {
-    let (width, height) = job.dimensions.unwrap_or(USUAL_SIZE);
+    let (width, height) = dimensions(job);
     let pixels = width as usize * height as usize;
     let kind = kind_of(&job.source.path);
     match job.task {
@@ -32,7 +32,9 @@ pub(super) fn bytes(job: &Job, is_large: bool) -> usize {
             let result = if size == Size::Grid { 20 } else { 50 };
             let whole = match kind {
                 // These are decoded at a smaller size.
-                Some(FileKind::Raw | FileKind::Jpeg) | None => 0,
+                Some(FileKind::Raw) | None => 0,
+                // All of the file is read.
+                Some(FileKind::Jpeg) => job.source.size as usize,
                 Some(_) => (pixels * 5).min(MODEST),
             };
             // In the helper, and in the app as well once it is sent.
@@ -41,10 +43,25 @@ pub(super) fn bytes(job: &Job, is_large: bool) -> usize {
     }
 }
 
+fn dimensions(job: &Job) -> (u32, u32) {
+    /// The largest sensors.
+    const MOST: u64 = 151_000_000;
+    let (width, height) = USUAL_SIZE;
+    job.dimensions.unwrap_or_else(|| {
+        let usual = u64::from(width) * u64::from(height);
+        let is_raw = kind_of(&job.source.path) == Some(FileKind::Raw);
+        // A RAW file has one byte or more for each pixel.
+        let pixels = if is_raw { job.source.size } else { 0 };
+        let scale = (pixels.clamp(usual, MOST) as f64 / usual as f64).sqrt();
+        let scaled = |length: u32| (f64::from(length) * scale) as u32;
+        (scaled(width), scaled(height))
+    })
+}
+
 /// How many pixels are decoded from a JPEG for an image of this size. For a crop
 /// it can be all of them.
 fn jpeg_pixels(job: &Job, size: Size) -> usize {
-    let (width, height) = job.dimensions.unwrap_or(USUAL_SIZE);
+    let (width, height) = dimensions(job);
     let long = u64::from(width.max(height)).max(1);
     let edge = size.max_edge().unwrap_or(u32::MAX);
     let needed = u64::from(source_edge((width, height), &job.recipe, edge));
@@ -68,12 +85,12 @@ mod tests {
     use super::*;
     use crate::jobs::{Recipe, Source};
 
-    fn large(crop: Option<Crop>) -> usize {
+    fn large(crop: Option<Crop>) -> Job {
         let develop = Develop {
             crop,
             ..Develop::default()
         };
-        let job = Job {
+        Job {
             photo: PhotoId(1),
             task: Task::Image(Size::Large, Look::Edited),
             revision: 0,
@@ -87,8 +104,7 @@ mod tests {
             }),
             recipe: Arc::new(Recipe::new(None, Some(develop))),
             fill: false,
-        };
-        bytes(&job, false)
+        }
     }
 
     /// All of the camera's JPEG is decoded then, which is there twice while it
@@ -102,7 +118,20 @@ mod tests {
             bottom: 0.7,
             angle: 0.0,
         };
-        assert!(large(None) < 150_000_000);
-        assert!(large(Some(half)) > 8192 * 5464 * 3 * 2);
+        assert!(bytes(&large(None), false) < 150_000_000);
+        assert!(bytes(&large(Some(half)), false) > 8192 * 5464 * 3 * 2);
+    }
+
+    #[test]
+    fn a_large_file_is_a_large_photo_until_its_size_is_known() {
+        let mut job = large(None);
+        job.task = Task::Image(Size::Full, Look::Edited);
+        let known = bytes(&job, false);
+        job.dimensions = None;
+        let usual = bytes(&job, false);
+        assert!(usual.abs_diff(known) < known / 50);
+        Arc::get_mut(&mut job.source).unwrap().size = 120_000_000;
+        let large = bytes(&job, false);
+        assert!(large.abs_diff(120_000_000 * 14) < large / 50);
     }
 }

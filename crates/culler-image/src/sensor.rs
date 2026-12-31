@@ -217,13 +217,20 @@ mod tests {
         };
         assert_eq!(working_bytes(&info(100, 50, 80, 40), 2), 10_000 + 4_800);
         assert_eq!(working_bytes(&info(100, 50, 80, 40), 4), 10_000 + 1_200);
-        let modest = Budget { allow_large: false };
+        let modest = Budget {
+            allow_large: false,
+            modest: u64::MAX,
+        };
         let canon = working_bytes(&info(8480, 5650, 8192, 5464), 2);
         assert!(modest.check(canon).is_ok());
         let fujifilm = working_bytes(&info(11808, 8754, 11648, 8736), 2);
         assert!(matches!(modest.check(fujifilm), Err(Stop::Large)));
         let largest = info(65535, 65535, 65535, 65535);
-        let result = Budget { allow_large: true }.check(working_bytes(&largest, 2));
+        let result = Budget {
+            allow_large: true,
+            modest: 0,
+        }
+        .check(working_bytes(&largest, 2));
         assert!(matches!(result, Err(Stop::Failed(_))));
     }
 

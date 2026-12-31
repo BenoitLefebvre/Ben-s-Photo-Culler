@@ -14,7 +14,9 @@ use culler_develop::{
 use culler_image::{Decoded, DecoderPool, Frame, ImageError, Metadata, PixelBuf, Sensor, Want};
 use culler_xmp::XmpData;
 
-use super::{Finished, Job, Look, Made, Outbox, Place, Problem, Queue, Recipe, Size, Source, Task};
+use super::{
+    Finished, Job, Look, Made, Outbox, Place, Problem, Queue, Recipe, Size, Source, Task, estimate,
+};
 use crate::cache::{self, Cache};
 use crate::library::memory::Memory;
 
@@ -22,7 +24,12 @@ use crate::library::memory::Memory;
 pub(crate) trait Decoder: Send + Sync {
     fn metadata(&self, path: &Path) -> Result<Metadata, ImageError>;
     fn image(&self, path: &Path, want: Want) -> Result<Decoded, ImageError>;
-    fn modest_image(&self, path: &Path, want: Want) -> Result<Option<Decoded>, ImageError>;
+    fn modest_image(
+        &self,
+        path: &Path,
+        want: Want,
+        most: u64,
+    ) -> Result<Option<Decoded>, ImageError>;
     fn sensor_colors(&self, path: &Path) -> Result<Sensor, ImageError>;
     fn sensor_for(
         &self,
@@ -42,8 +49,13 @@ impl Decoder for DecoderPool {
         self.image(path, want)
     }
 
-    fn modest_image(&self, path: &Path, want: Want) -> Result<Option<Decoded>, ImageError> {
-        self.modest_image(path, want)
+    fn modest_image(
+        &self,
+        path: &Path,
+        want: Want,
+        most: u64,
+    ) -> Result<Option<Decoded>, ImageError> {
+        self.modest_image(path, want, most)
     }
 
     fn sensor_colors(&self, path: &Path) -> Result<Sensor, ImageError> {
@@ -132,17 +144,27 @@ impl Tools {
         let (Finished::Metadata { job, .. } | Finished::Image { job, .. }) = finished else {
             return;
         };
-        if let Finished::Image { result, .. } = finished
-            && let Ok(Made::Pixels { image, .. }) = result
-        {
-            self.change_images(|images| images.expect(image.rgb.len()));
-        }
-        self.queue.done(job, place);
-        self.fit_images();
+        self.change_images(|images| {
+            if let Finished::Image { result, .. } = finished
+                && let Ok(Made::Pixels { image, .. }) = result
+            {
+                images.expect(image.rgb.len());
+            }
+            // First, or others could take the room in between.
+            self.queue.set_held(images.held());
+            self.queue.done(job, place);
+            // Only now, or the image would count twice and push out others.
+            self.fit(images);
+        });
     }
 
     fn fit_images(&self) {
-        self.change_images(|images| images.set_limit(self.queue.room_for_images()));
+        self.change_images(|images| self.fit(images));
+    }
+
+    fn fit(&self, images: &mut Memory) {
+        let (limit, hard_limit) = self.queue.room_for_images();
+        images.set_limits(limit, hard_limit);
     }
 
     /// To look at the images held in memory. Only ever for a moment.
@@ -335,12 +357,13 @@ impl Tools {
     fn give_camera_tones(&self, source: &Source, decoded: &mut Decoded) {
         /// More than enough for the tones, and quick to decode.
         const EDGE: u32 = 512;
+        const EDGE_BYTES: u64 = 100_000_000;
         if decoded.from_preview || kind_of(&source.path) != Some(FileKind::Raw) {
             return;
         }
         let want = Want::Preview { min_edge: EDGE };
         // Without it, the photo is still good for judging sharpness.
-        if let Ok(Some(preview)) = self.decoder.modest_image(&source.path, want)
+        if let Ok(Some(preview)) = self.decoder.modest_image(&source.path, want, EDGE_BYTES)
             && preview.from_preview
         {
             match_tones(&mut decoded.pixels, &preview.pixels);
@@ -351,7 +374,11 @@ impl Tools {
     fn decode(&self, job: &Job, size: Size, place: Place) -> Result<Option<Decoded>, ImageError> {
         let path = &job.source.path;
         let decode = |want| match place {
-            Place::Now | Place::Ahead => self.decoder.modest_image(path, want),
+            // If it takes more than was planned for, it is put back.
+            Place::Now | Place::Ahead => {
+                let most = estimate::bytes(job, false) as u64;
+                self.decoder.modest_image(path, want, most)
+            }
             _ => self.decoder.image(path, want).map(Some),
         };
         let Some(edge) = size.max_edge() else {
@@ -450,6 +477,10 @@ mod tests {
         asked: Mutex<Vec<Asked>>,
         model: &'static str,
         failure: Option<Failure>,
+        /// What decoding takes, in bytes.
+        takes: u64,
+        /// How often it was more than allowed.
+        refused: AtomicUsize,
         /// Called while sensor data is read.
         reading: Box<dyn Fn() + Send + Sync>,
     }
@@ -460,6 +491,8 @@ mod tests {
                 asked: Mutex::default(),
                 model: "EOS R5 Mark II",
                 failure: None,
+                takes: 0,
+                refused: AtomicUsize::new(0),
                 reading: Box::new(|| {}),
             }
         }
@@ -538,7 +571,16 @@ mod tests {
             })
         }
 
-        fn modest_image(&self, path: &Path, want: Want) -> Result<Option<Decoded>, ImageError> {
+        fn modest_image(
+            &self,
+            path: &Path,
+            want: Want,
+            most: u64,
+        ) -> Result<Option<Decoded>, ImageError> {
+            if most < self.takes {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
             self.image(path, want).map(Some)
         }
 
@@ -931,6 +973,21 @@ mod tests {
         assert_eq!(next(), (1, Task::Image(Size::Full, Look::Edited)));
     }
 
+    /// For example a progressive JPEG.
+    #[test]
+    fn a_photo_that_takes_more_than_planned_counts_for_more_the_second_time() {
+        let bench = Bench::new(StandIn {
+            takes: 200_000_000,
+            ..StandIn::default()
+        });
+        let job = bench.job(1, Size::Grid, Look::Original, &bright());
+        assert!((estimate::bytes(&job, false) as u64) < 200_000_000);
+        assert!(estimate::bytes(&job, true) as u64 > 200_000_000);
+        bench.tools.queue.put(job, true);
+        assert!(matches!(bench.result(), Ok(Made::Pixels { .. })));
+        assert_eq!(bench.decoder.refused.load(Ordering::Relaxed), 1);
+    }
+
     /// The library looks for results only when the window draws.
     #[test]
     fn results_that_nobody_takes_make_other_images_go() {
@@ -954,6 +1011,53 @@ mod tests {
         assert_eq!(tools.images().held(), image.rgb.len());
         assert!(tools.images().get(other(8)).is_none());
         assert!(tools.images().get(other(9)).is_some());
+    }
+
+    /// Its bytes are those of the work that ends, not more.
+    #[test]
+    fn a_neighbor_that_is_done_does_not_push_out_the_other() {
+        let bench = Bench::new(StandIn::default());
+        // Without workers, so that this test does their part.
+        let tools = Tools {
+            queue: Queue::new(8),
+            decoder: Box::new(Arc::clone(&bench.decoder)),
+            cache: Cache::new(1),
+            outbox: Arc::clone(&bench.tools.outbox),
+            images: Mutex::new(Memory::new(1_500_000_000)),
+        };
+        let full = |photo| (PhotoId(photo), Size::Full, Look::Original);
+        let image = Arc::new(PixelBuf {
+            rgb: vec![0; 305_000_000],
+            ..PixelBuf::default()
+        });
+        let near = [PhotoId(2), PhotoId(3)];
+        tools.queue.prioritize(Some(PhotoId(1)), &[], &near);
+        tools.change_images(|images| {
+            images.set_shown([PhotoId(1)], near);
+            for photo in 1..4 {
+                images.ask(full(photo));
+            }
+            for photo in 1..3 {
+                images.insert(full(photo), Arc::clone(&image), 1);
+            }
+        });
+        let job = Job {
+            dimensions: Some((11_648, 8736)),
+            ..bench.job(3, Size::Full, Look::Original, &bright())
+        };
+        tools.queue.put(job, true);
+        let (job, place) = tools.next().unwrap();
+        let look = Look::Original;
+        let result = Ok(Made::Pixels { image, look });
+        let decoded = true;
+        let finished = Finished::Image {
+            job,
+            result,
+            decoded,
+        };
+        tools.done(&finished, place);
+        assert!(tools.images().get(full(2)).is_some());
+        assert_eq!(tools.images().held(), 3 * 305_000_000);
     }
 
     #[test]

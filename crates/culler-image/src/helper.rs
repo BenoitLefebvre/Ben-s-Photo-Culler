@@ -131,9 +131,11 @@ fn answer(request: &Request) -> Reply {
             path,
             want,
             allow_large,
+            modest,
         } => {
             let budget = Budget {
                 allow_large: *allow_large,
+                modest: *modest,
             };
             match decode::image(path, *want, &budget) {
                 Ok(image) => Reply::Image(image),
@@ -151,6 +153,7 @@ fn answer(request: &Request) -> Reply {
         } => {
             let budget = Budget {
                 allow_large: *allow_large,
+                modest: u64::MAX,
             };
             match sensor::sensor(path, *extent, &budget) {
                 Ok(sensor) => Reply::Sensor(Box::new(sensor)),

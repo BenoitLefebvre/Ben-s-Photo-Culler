@@ -132,6 +132,10 @@ impl Task {
         }
     }
 
+    fn is_full(self) -> bool {
+        matches!(self, Self::Image(Size::Full, _))
+    }
+
     fn is_developing(self) -> bool {
         matches!(self, Self::Image(_, Look::Developed))
     }
