@@ -1,20 +1,18 @@
-//! The right end of the filter bar, and what the status bar says for it.
+//! The buttons in the title of “More filters”, and what the status bar says for it.
 
 mod support;
 #[path = "support/window.rs"]
 mod window;
 
 use culler_core::{Filter, Section, Sharpness, Value};
-use eframe::egui::{
-    Key, Modifiers, MouseWheelSource, MouseWheelUnit, Rect, TouchPhase, accesskit::Role, pos2, vec2,
-};
+use eframe::egui::{Key, Modifiers, Rect, accesskit::Role, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
 use window::Window;
 
 const PIN: &str = "Keep the filter when another folder is opened";
 const PINNED: &str = "Clear the filter when another folder is opened";
-const PLUS: &str = "Add a column";
+const PLUS: &str = "Add a group";
 
 fn five() -> Fixture {
     Fixture::with(&["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"])
@@ -46,68 +44,19 @@ fn place(window: &Window, name: &str) -> Rect {
     window.harness.get_by_label(name).rect()
 }
 
-fn columns(window: &mut Window, sections: &[Section]) {
+fn groups(window: &mut Window, sections: &[Section]) {
     let titles = sections.iter().map(|section| section.title().to_owned());
     window.app().settings.filter_columns = titles.collect();
     window.harness.run();
 }
 
 #[test]
-fn the_pin_and_the_plus_stay_in_view_when_the_columns_scroll() {
+fn the_plus_waits_when_all_groups_are_shown() {
     let fixture = five();
     let mut window = loaded(&fixture);
-    columns(
-        &mut window,
-        &[
-            Section::Edits,
-            Section::FileType,
-            Section::Camera,
-            Section::Lens,
-            Section::Iso,
-            Section::Aperture,
-            Section::Focal,
-        ],
-    );
-    let (plus, pin) = (place(&window, PLUS), place(&window, PIN));
-    for button in [plus, pin] {
-        assert!(
-            button.left() > 860.0 && button.right() <= 900.0,
-            "{button:?}"
-        );
-    }
-    assert!(pin.top() >= plus.bottom());
-    assert!(place(&window, "Focal length").left() > 900.0);
-    window
-        .harness
-        .event(eframe::egui::Event::PointerMoved(pos2(300.0, 150.0)));
-    window.harness.event(eframe::egui::Event::MouseWheel {
-        source: MouseWheelSource::Unknown,
-        unit: MouseWheelUnit::Point,
-        delta: vec2(-2000.0, 0.0),
-        phase: TouchPhase::Move,
-        modifiers: Modifiers::NONE,
-    });
-    window.harness.run_steps(60);
-    assert_eq!((place(&window, PLUS), place(&window, PIN)), (plus, pin));
-    let last = place(&window, "Focal length");
-    assert!(last.right() <= plus.left() + 1.0, "{last:?}");
-}
-
-#[test]
-fn they_stand_beside_the_last_column_if_all_fit() {
-    let fixture = five();
-    let mut window = loaded(&fixture);
-    columns(&mut window, &[Section::Edits, Section::Camera]);
-    let camera = place(&window, "Camera");
-    for name in [PLUS, PIN] {
-        let left = place(&window, name).left();
-        assert!((0.0..8.0).contains(&(left - camera.right())), "{name}");
-    }
-    // With no column to add, the pin stays where it was.
-    columns(&mut window, &Section::ALL);
-    let pin = place(&window, PIN);
-    assert!(pin.right() <= 900.0);
-    assert!(place(&window, PLUS).bottom() <= pin.top());
+    let places = (place(&window, PLUS), place(&window, PIN));
+    groups(&mut window, &Section::ALL);
+    assert_eq!((place(&window, PLUS), place(&window, PIN)), places);
     let plus = window.harness.get_by_label(PLUS);
     assert!(plus.accesskit_node().is_disabled());
 }
@@ -127,12 +76,11 @@ fn the_pin_shows_its_state_and_leaves_the_keys_to_the_photos() {
 }
 
 #[test]
-fn the_x_in_the_toolbar_clears_all_that_the_one_in_the_bar_did() {
+fn the_x_in_the_toolbar_clears_all_keywords_too() {
     let fixture = five();
     let mut window = loaded(&fixture);
     assert!(!has(&window, "Clear all filters"));
-    assert!(!has(&window, "Clear all checks"));
-    columns(&mut window, &[Section::Keywords]);
+    groups(&mut window, &[Section::Keywords]);
     // It hides nothing by itself, but it is a check.
     window.click("All keywords");
     assert!(!window.app().filter.is_on());

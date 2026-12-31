@@ -1,4 +1,4 @@
-//! The filmstrip beside what is around it: the side panels, the filter bar, and the
+//! The filmstrip beside what is around it: the side panels and the
 //! buttons in the toolbar for how photos are shown.
 
 mod support;
@@ -6,15 +6,13 @@ mod support;
 mod window;
 
 use culler_app::settings::View;
-use culler_core::Section;
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
+use eframe::egui::{Event, Key, Pos2, Rect, pos2, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
 use window::Window;
 
 const STRIP: &str = "Filmstrip";
-const LEAST: f32 = 170.0;
 
 /// Photos with one keyword each, all different.
 fn add(fixture: &Fixture, folder: &str, count: usize) {
@@ -35,12 +33,11 @@ fn opened(fixture: &Fixture, size: (f32, f32), count: usize) -> Window {
     settings.shows_filter = false;
     settings.shows_focus = false;
     settings.shows_warnings = false;
-    window.app().settings.filter_columns = vec![Section::Keywords.title().to_owned()];
     read(&mut window, count);
     window
 }
 
-/// Waits until all is read and the bar has had the time to follow.
+/// Waits until all is read and counted.
 fn read(window: &mut Window, count: usize) {
     window.until("the photos", |app| {
         app.library.progress() == (count, count) && app.selection.visible().len() == count
@@ -52,12 +49,6 @@ fn read(window: &mut Window, count: usize) {
 fn point(window: &mut Window, at: Pos2) {
     window.harness.event(Event::PointerMoved(at));
     window.harness.step();
-}
-
-/// As a click with the keyboard, which leaves the pointer where it is.
-fn click_and_stay(window: &mut Window, name: &str) {
-    window.harness.get_by_label(name).click_accesskit();
-    window.harness.run_steps(5);
 }
 
 fn cell(window: &Window, name: &str) -> Rect {
@@ -78,11 +69,6 @@ fn large(window: &Window) -> Rect {
         label.is_some_and(|label| label.starts_with("Photo "))
     });
     photos.next().expect("a large photo").rect()
-}
-
-fn path_bar(window: &Window) -> f32 {
-    let up = "Go to the parent folder (Cmd+Up)";
-    window.harness.get_by_label(up).rect().top()
 }
 
 #[track_caller]
@@ -129,103 +115,6 @@ fn the_highlighted_photo_stays_in_view_when_the_side_panels_go_and_come() {
     }
 }
 
-#[test]
-fn nothing_moves_under_the_pointer_when_the_filter_bar_fits_itself_again() {
-    let fixture = Fixture::new();
-    add(&fixture, "", 1);
-    fs::create_dir(fixture.path("many")).unwrap();
-    add(&fixture, "many/", 60);
-    for size in [(900.0, 600.0), (1200.0, 900.0)] {
-        for in_strip in [false, true] {
-            let mut window = opened(&fixture, size, 1);
-            window.app().settings.shows_filter = true;
-            window.harness.run_steps(20);
-            // On the folders, the bar waits.
-            point(&mut window, pos2(100.0, size.1 - 150.0));
-            window.app().open(fixture.path("many"));
-            read(&mut window, 60);
-            // The gallery was where the filmstrip is now.
-            click_and_stay(&mut window, STRIP);
-            let name = go_on(&mut window);
-            let (photo, thumbnail) = (large(&window), cell(&window, &name));
-            let at = if in_strip { thumbnail } else { photo }.center();
-            point(&mut window, at);
-            std::thread::sleep(Duration::from_millis(350));
-            window.harness.run_steps(60);
-            assert_eq!(large(&window), photo, "{size:?} {in_strip}");
-            assert_eq!(cell(&window, &name), thumbnail, "{size:?} {in_strip}");
-
-            // Once the pointer has left, the bar grows. The row does not scroll.
-            let before = path_bar(&window);
-            point(&mut window, pos2(450.0, 20.0));
-            std::thread::sleep(Duration::from_millis(350));
-            window.harness.run_steps(60);
-            assert!(path_bar(&window) > before + 5.0, "{size:?}");
-            assert_in_view(&window, &name);
-            if size.1 == 900.0 {
-                assert_eq!(cell(&window, &name), thumbnail);
-            }
-        }
-    }
-}
-
-#[test]
-fn the_strip_stays_when_the_filter_bar_opens_closes_or_is_dragged() {
-    let fixture = Fixture::new();
-    add(&fixture, "", 60);
-    for size in [(900.0, 600.0), (1200.0, 900.0)] {
-        let mut window = opened(&fixture, size, 60);
-        window.click(STRIP);
-        let name = go_on(&mut window);
-        let (photo, before) = (large(&window), cell(&window, &name));
-        // Its cells are smaller where they would take more than half of the room.
-        let stays = |window: &Window| {
-            assert_in_view(window, &name);
-            if size.1 == 900.0 {
-                assert_eq!(cell(window, &name), before);
-            }
-            // The gap below is smaller with only pictures.
-            let moved = cell(window, &name).bottom() - before.bottom();
-            assert!((0.0..=4.0).contains(&moved), "{moved}");
-            assert!(large(window).bottom() <= cell(window, &name).top());
-        };
-        for _ in 0..2 {
-            window.click("More filters");
-            window.harness.run_steps(20);
-            let now = large(&window);
-            assert!(
-                now.height() < photo.height() - 50.0,
-                "{size:?} {now:?} {photo:?}"
-            );
-            stays(&window);
-            window.click("More filters");
-            window.harness.run_steps(20);
-            assert_eq!(large(&window), photo);
-            assert_eq!(cell(&window, &name).size(), before.size());
-            stays(&window);
-        }
-        window.click("More filters");
-        window.harness.run_steps(20);
-        let edge = pos2(450.0, path_bar(&window) - 6.0);
-        let up = edge - vec2(0.0, 40.0);
-        for (at, pressed) in [(edge, true), (up, false)] {
-            point(&mut window, at);
-            window.harness.event(Event::PointerButton {
-                pos: at,
-                button: PointerButton::Primary,
-                pressed,
-                modifiers: Modifiers::NONE,
-            });
-            window.harness.step();
-        }
-        window.harness.run_steps(20);
-        let height = window.app().settings.filter_height;
-        assert!(height.is_some_and(|height| height >= LEAST), "{height:?}");
-        stays(&window);
-        assert_eq!(window.selected(), std::slice::from_ref(&name));
-    }
-}
-
 fn pixels(window: &mut Window, area: Rect, is_so: impl Fn([u8; 3]) -> bool) -> usize {
     window.harness.run_ok();
     let image = window.harness.render().unwrap();
@@ -245,13 +134,12 @@ fn in_a_low_window_no_mark_stands_on_another_photo_and_the_photo_is_large() {
         fixture.write(&format!("{name}.xmp"), &marks);
     }
     let light = |color: [u8; 3]| color.iter().all(|&v| v > 200);
-    // With the height that fits, and with one that was dragged.
-    for height in [None, Some(500.0)] {
+    // As with several problems below, or a long search above.
+    for height in [480.0, 440.0] {
         let mut window = opened(&fixture, (900.0, 600.0), 60);
         window.click(STRIP);
         let named = cell(&window, "p01");
-        window.app().settings.filter_height = height;
-        window.click("More filters");
+        window.harness.set_size(vec2(900.0, height));
         window.harness.run_steps(20);
         let [before, plain, after] = ["p00", "p01", "p02"].map(|name| cell(&window, name));
         assert!(plain.height() < named.height() - 40.0, "{plain:?}");
@@ -267,9 +155,9 @@ fn in_a_low_window_no_mark_stands_on_another_photo_and_the_photo_is_large() {
         let preview = window.app().settings.details_width - 39.0;
         assert!(width > 1.3 * preview, "{width} {preview}");
         assert!(photo.height() > 2.0 * plain.height(), "{photo:?} {plain:?}");
-        // It is no change of the setting, and over with the filter bar.
+        // It is no change of the setting, and over with more room.
         assert!(!window.app().settings.thumbnails_only);
-        window.click("More filters");
+        window.harness.set_size(vec2(900.0, 600.0));
         window.harness.run_steps(20);
         assert_eq!(cell(&window, "p01"), named);
     }

@@ -9,7 +9,7 @@ use culler_core::{
 
 use super::{CullerApp, Mode, Summary};
 use crate::library::Library;
-use crate::ui::filter_bar::{BarState, COLUMNS};
+use crate::ui::filter_bar::{COLUMNS, SectionState};
 
 impl CullerApp {
     /// Shows the photos that pass `filter`.
@@ -21,10 +21,9 @@ impl CullerApp {
     /// To be called before `next` is opened instead of the folder of now.
     pub(super) fn leave_filter(&mut self, next: &Path) {
         if self.settings.last_folder.as_deref() == Some(next) {
-            self.filter_bar.read_again();
             return;
         }
-        self.filter_bar.for_next_folder();
+        self.filter_bar = SectionState::default();
         self.filter_choices.forget_labels();
         if !self.settings.pins_filter {
             self.filter = Filter::default();
@@ -71,39 +70,59 @@ impl CullerApp {
         options.filter(|_| is_checked).map_or(0, |it| it.unread)
     }
 
-    /// How many photos there are, once all are read and counted.
-    pub(crate) fn photos_if_read(&self) -> Option<usize> {
-        let (done, total) = self.library.progress();
-        (total > 0 && done == total && !self.is_stale).then_some(total)
-    }
-
     /// Has the sharpness measured only while it is of use: it takes minutes in a
     /// large folder.
     pub(super) fn update_measuring(&mut self) {
         const SHARPNESS: Section = Section::Sharpness;
-        let mut columns = self.settings.filter_columns.iter();
-        let is_listed =
-            self.settings.shows_filter && columns.any(|title| title == SHARPNESS.title());
+        let settings = &self.settings;
+        let mut groups = settings.filter_columns.iter();
+        let is_listed = settings.shows_filter
+            && settings.shows_folders
+            && groups.any(|title| title == SHARPNESS.title())
+            && !self.is_folded(SHARPNESS);
         let is_checked = !self.filter.checked(SHARPNESS).is_empty();
         self.library.measure_sharpness(is_listed || is_checked);
     }
 
-    /// Whether the filter bar is on screen. It is for the grid only.
-    pub fn shows_filter_bar(&self) -> bool {
-        self.settings.shows_filter && self.mode == Mode::Grid
+    /// Whether the section below the folders is on screen. It is for the grid only.
+    pub fn shows_more_filters(&self) -> bool {
+        self.settings.shows_filter && self.settings.shows_folders && self.mode == Mode::Grid
     }
 
-    /// Shows or hides the filter bar. The filter stays as it is.
-    pub(crate) fn toggle_filter_bar(&mut self) {
-        self.settings.shows_filter = !self.settings.shows_filter;
-        if !self.settings.shows_filter {
-            self.filter_bar = BarState::default();
+    /// Shows the section, with the left panel around it, or hides it. The filter
+    /// stays as it is.
+    pub(crate) fn toggle_more_filters(&mut self) {
+        let is_shown = !self.shows_more_filters();
+        self.settings.shows_filter = is_shown;
+        match is_shown {
+            true => self.settings.shows_folders = true,
+            false => self.filter_bar = SectionState::default(),
         }
     }
 
-    /// To be called when the bar takes room from the grid. That stays where it is
-    /// scrolled to, unless the focused cell would go out of sight: the next key
-    /// is for that one.
+    /// Whether the group for `section` shows only its title.
+    pub(crate) fn is_folded(&self, section: Section) -> bool {
+        let folded = &self.settings.folded_filters;
+        folded.iter().any(|title| title == section.title())
+    }
+
+    pub(crate) fn toggle_fold(&mut self, section: Section) {
+        let is_folded = self.is_folded(section);
+        self.unfold(section);
+        if !is_folded {
+            let folded = &mut self.settings.folded_filters;
+            folded.push(section.title().to_owned());
+        }
+    }
+
+    fn unfold(&mut self, section: Section) {
+        let folded = &mut self.settings.folded_filters;
+        folded.retain(|title| title != section.title());
+    }
+
+    /// To be called when the grid gets another size. It stays where it is scrolled
+    /// to, unless the focused cell would go out of sight: the next key is for that
+    /// one.
     pub(crate) fn hold_focus(&mut self) {
         let focused = self.focused_cell();
         if focused.is_some_and(|cell| self.grid.shows_part(&cell)) {
@@ -111,8 +130,8 @@ impl CullerApp {
         }
     }
 
-    /// The sections that are columns of the filter bar, from the left.
-    pub(crate) fn filter_columns(&self) -> Vec<Section> {
+    /// The sections that are groups under “More filters”, from the top.
+    pub(crate) fn filter_groups(&self) -> Vec<Section> {
         let mut columns = Vec::new();
         for title in &self.settings.filter_columns {
             let known = COLUMNS.iter().find(|section| section.title() == title);
@@ -123,9 +142,9 @@ impl CullerApp {
         columns
     }
 
-    /// Puts a column for `next` in the place of `section`, or none. The checks of
+    /// Puts a group for `next` in the place of `section`, or none. The checks of
     /// `section` go, so that none is out of sight.
-    pub(crate) fn change_column(&mut self, section: Section, next: Option<Section>) {
+    pub(crate) fn change_group(&mut self, section: Section, next: Option<Section>) {
         let columns = &mut self.settings.filter_columns;
         let title = section.title();
         let Some(place) = columns.iter().position(|other| other == title) else {
@@ -137,16 +156,17 @@ impl CullerApp {
         }
         self.filter.clear(section);
         self.filter_bar.forget(section);
+        self.unfold(section);
     }
 
-    pub(crate) fn add_column(&mut self, section: Section) {
+    pub(crate) fn add_group(&mut self, section: Section) {
         self.settings
             .filter_columns
             .push(section.title().to_owned());
     }
 
-    /// Lets two columns change places.
-    pub(crate) fn swap_columns(&mut self, a: Section, b: Section) {
+    /// Lets two groups change places.
+    pub(crate) fn swap_groups(&mut self, a: Section, b: Section) {
         let columns = &mut self.settings.filter_columns;
         let place = |section: Section| columns.iter().position(|title| title == section.title());
         if let (Some(a), Some(b)) = (place(a), place(b)) {

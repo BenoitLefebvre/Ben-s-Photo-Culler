@@ -50,6 +50,8 @@ struct Moving {
 pub struct PanelState {
     /// How far each tab is scrolled down.
     offsets: HashMap<Tab, f32>,
+    /// Which list was shown in the last frame, and how high it was.
+    seen: (Tab, f32),
     /// A folder to bring into view once it is listed, below the first one.
     scroll_to: Option<(PathBuf, PathBuf)>,
     /// The favorite that is being dragged to another place.
@@ -94,6 +96,23 @@ impl PanelState {
             false => least,
         })
     }
+
+    /// Where to scroll to so that `folder` does not go out of view when the list
+    /// gets lower. It is `height` high now.
+    fn keep(&mut self, tab: Tab, rows: &[Row], height: f32, folder: &Path) -> Option<f32> {
+        let (other, before) = std::mem::replace(&mut self.seen, (tab, height));
+        if height >= before || other != tab {
+            return None;
+        }
+        let offset = self.offsets.get(&tab).copied().unwrap_or_default();
+        let tops = rows.iter().enumerate().filter_map(|(at, row)| match row {
+            Row::Folder { path, .. } if path == folder => Some(at as f32 * ROW),
+            _ => None,
+        });
+        let mut seen = tops.filter(|top| offset <= *top && top + ROW <= offset + before);
+        let least = seen.next()? + ROW - height;
+        (offset < least).then_some(least)
+    }
 }
 
 enum Action {
@@ -117,8 +136,10 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         add_current(ui, app);
     }
     if tab == Tab::Favorites && app.settings.favorites.is_empty() {
-        egui::Frame::new().inner_margin(12.0).show(ui, |ui| {
-            ui.add(Label::new(RichText::new(NO_FAVORITES).color(theme::WEAK_TEXT)).wrap());
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            egui::Frame::new().inner_margin(12.0).show(ui, |ui| {
+                ui.add(Label::new(RichText::new(NO_FAVORITES).color(theme::WEAK_TEXT)).wrap());
+            });
         });
     } else {
         tree(ui, app);
@@ -230,7 +251,10 @@ fn tree(ui: &mut Ui, app: &mut CullerApp) {
     let rows = app.tree.rows(tab, &app.settings.favorites);
     let mut action = None;
     let mut area = ScrollArea::vertical().id_salt(tab).auto_shrink(false);
-    if let Some(offset) = app.panel.target(tab, &rows, ui.available_height()) {
+    let height = ui.available_height();
+    let open = app.settings.last_folder.as_deref();
+    let kept = open.and_then(|open| app.panel.keep(tab, &rows, height, open));
+    if let Some(offset) = app.panel.target(tab, &rows, height).or(kept) {
         area = area.vertical_scroll_offset(offset);
     }
     let output = area.show_rows(ui, ROW, rows.len(), |ui, range| {
@@ -242,7 +266,7 @@ fn tree(ui: &mut Ui, app: &mut CullerApp) {
         }
         move_favorite(ui, app, &rows, top);
         if let Some(at) = app.drag.at() {
-            scroll_near_edge(ui, at);
+            scroll_near_edge(ui, at, reach(ui, app));
         }
     });
     let offset = output.state.clamped_offset().y;
@@ -302,7 +326,8 @@ fn move_favorite(ui: &mut Ui, app: &mut CullerApp, rows: &[Row], top: f32) {
         let left = moving.row.left() + at.x - moving.pressed.x;
         Rect::from_min_size(pos2(left, at.y + ROW * 0.6), moving.row.size())
     });
-    let pointer = pointer.filter(|at| room.expand2(vec2(0.0, ROW)).contains(*at));
+    let reach = reach(ui, app);
+    let pointer = pointer.filter(|at| reach.contains(*at));
     let place = pointer.map(|at| {
         let starts = rows.iter().enumerate();
         let starts = starts.filter(|(_, row)| matches!(row, Row::Folder { depth: 0, .. }));
@@ -333,14 +358,24 @@ fn move_favorite(ui: &mut Ui, app: &mut CullerApp, rows: &[Row], top: f32) {
         above.painter().hline(line, y, stroke);
     }
     if let Some(at) = pointer {
-        scroll_near_edge(ui, at);
+        scroll_near_edge(ui, at, reach);
+    }
+}
+
+/// Where what is held is still for the list: also a little above and below it, but
+/// not on the filters.
+fn reach(ui: &Ui, app: &CullerApp) -> Rect {
+    let room = ui.clip_rect().expand2(vec2(0.0, ROW));
+    match app.shows_more_filters() {
+        true => room.with_max_y(room.bottom() - ROW),
+        false => room,
     }
 }
 
 /// Scrolls the list while something is held at its top or bottom.
-fn scroll_near_edge(ui: &Ui, at: Pos2) {
+fn scroll_near_edge(ui: &Ui, at: Pos2, reach: Rect) {
     let room = ui.clip_rect();
-    if !room.expand2(vec2(0.0, ROW)).contains(at) {
+    if !reach.contains(at) {
         return;
     }
     let part = pull_at(at.y, room.top(), room.bottom());

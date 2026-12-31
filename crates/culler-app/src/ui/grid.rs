@@ -137,8 +137,6 @@ pub struct GridState {
     area: Option<Rect>,
     /// Of the part of the grid on screen.
     height: f32,
-    /// How much further down to scroll.
-    scroll_by: f32,
     image_pixels: f32,
     /// How much of the end of a cell has to be on screen for its marks to be seen.
     marks: f32,
@@ -178,16 +176,6 @@ impl GridState {
         self.on_screen
             .iter()
             .any(|(other, y)| other == cell && *y + height > 0.0 && *y < self.height)
-    }
-
-    pub fn is_at(&self, place: Pos2) -> bool {
-        self.area.is_some_and(|area| area.contains(place))
-    }
-
-    /// Keeps the photos in place on screen when the grid begins lower by `height`,
-    /// where they can be scrolled as far.
-    pub fn scroll_by(&mut self, height: f32) {
-        self.scroll_by = height;
     }
 
     /// To be called when the visible list has changed.
@@ -279,7 +267,6 @@ impl GridState {
                 .find_map(|(cell, y)| Some(row_top(cell)? - y));
             offset = anchor.unwrap_or(offset);
         }
-        offset += std::mem::take(&mut self.scroll_by);
         let wants_top = std::mem::take(&mut self.wants_top);
         if wants_top {
             offset = 0.0;

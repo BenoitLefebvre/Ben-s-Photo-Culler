@@ -39,7 +39,9 @@ mod views;
 use std::ops::RangeInclusive;
 
 use eframe::egui::panel::PanelState;
-use eframe::egui::{self, CentralPanel, Frame, IdSalt, Margin, Panel, RichText, Ui, vec2};
+use eframe::egui::{
+    self, CentralPanel, Frame, IdSalt, Margin, Panel, RichText, Ui, UiBuilder, vec2,
+};
 
 use crate::app::{CullerApp, Mode};
 use crate::command::Command;
@@ -67,7 +69,6 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         .frame(bar)
         .show(ui, |ui| toolbar::show(ui, app));
     search::show(ui, app);
-    filter_bar::show(ui, app);
     Panel::top("path")
         .frame(bar.inner_margin(Margin::symmetric(8, 3)))
         .show(ui, |ui| path_bar::show(ui, app));
@@ -117,7 +118,16 @@ fn side_panels(ui: &mut Ui, app: &mut CullerApp) {
         &mut width,
         &mut is_shown,
         |ui| {
-            folders::show(ui, app);
+            let panel = ui.max_rect();
+            let (upper, lower) = filter_bar::split(app, panel);
+            let part = UiBuilder::new().id_salt("folders").max_rect(upper);
+            let mut child = ui.new_child(part);
+            child.shrink_clip_rect(upper);
+            folders::show(&mut child, app);
+            if let Some(lower) = lower {
+                filter_bar::show(ui, app, panel, lower);
+            }
+            ui.advance_cursor_after_rect(panel);
         },
     );
     app.settings.folders_width = width;

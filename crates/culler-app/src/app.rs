@@ -43,7 +43,7 @@ use crate::textures::Textures;
 use crate::theme;
 use crate::tree::{ChooseFolder, ListVolumes, Root, Tree};
 use crate::ui;
-use crate::ui::filter_bar::{BarState, Choices};
+use crate::ui::filter_bar::{Choices, SectionState};
 use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
@@ -179,7 +179,7 @@ pub(crate) struct Summary {
     pub number: usize,
     /// How many are rated, labeled or rejected.
     pub reviewed: usize,
-    /// What the filter bar lists.
+    /// What the filter lists.
     pub options: BTreeMap<Section, Options>,
 }
 
@@ -195,7 +195,7 @@ pub struct CullerApp {
     pub quit: Quit,
     pub(crate) grid: GridState,
     pub(crate) panel: PanelState,
-    pub(crate) filter_bar: BarState,
+    pub(crate) filter_bar: SectionState,
     pub(crate) search: NameSearch,
     pub(crate) filter_choices: Choices,
     pub(crate) loupe: LoupeState,
@@ -319,7 +319,7 @@ impl CullerApp {
             quit: Quit::No,
             grid: GridState::default(),
             panel: PanelState::default(),
-            filter_bar: BarState::default(),
+            filter_bar: SectionState::default(),
             search: NameSearch::default(),
             filter_choices: Choices::default(),
             loupe: LoupeState::default(),
@@ -728,7 +728,7 @@ impl CullerApp {
 
     /// Whether what is under the pointer may move. If not, a frame is drawn when it
     /// may.
-    pub(crate) fn is_at_rest(ctx: &egui::Context) -> bool {
+    fn is_at_rest(ctx: &egui::Context) -> bool {
         let delay = ctx.options(|options| options.input_options.max_double_click_delay) as f32;
         let (is_down, since) = ctx.input(|input| {
             let pointer = &input.pointer;

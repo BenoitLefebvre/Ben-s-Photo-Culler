@@ -623,7 +623,7 @@ fn stacks_are_made_of_what_the_filter_leaves() {
 }
 
 #[test]
-fn the_filter_bar_counts_photos_not_cells() {
+fn the_filter_counts_photos_not_cells() {
     let fixture = two_bursts();
     let mut window = loaded(&fixture, 7);
     window.app().settings.shows_filter = true;

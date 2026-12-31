@@ -187,7 +187,7 @@ impl Window {
     }
 
     /// Shows only photos with one of these values, as if they were checked in
-    /// the filter bar.
+    /// the filter.
     pub fn filter_by(&mut self, checks: &[(Section, Value)]) {
         let mut filter = Filter::default();
         for (section, value) in checks {
