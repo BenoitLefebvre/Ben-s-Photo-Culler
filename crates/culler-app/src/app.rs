@@ -994,11 +994,13 @@ impl eframe::App for CullerApp {
                 // Neither changes a photo, and what is typed next is for a text field.
                 // Without that, it would be keys for the photos.
                 let opens_field = matches!(command, Command::Search | Command::Rename);
+                // With nothing selected, the keys after it can only do less.
+                let is_always_used = opens_field || command == Command::UnselectAll;
                 let is_for_photo = command.is_mark() || command == Command::Trash;
                 is_too_early |= (is_unseen || is_replaced) && is_for_photo;
                 // Nothing after it is used either: its photo stays on screen, so that
                 // the key can be pressed again.
-                if is_too_early && !opens_field {
+                if is_too_early && !is_always_used {
                     continue;
                 }
                 is_unseen |= match command {
@@ -1007,7 +1009,7 @@ impl eframe::App for CullerApp {
                     _ => false,
                 };
                 let is_search = command == Command::Search;
-                if is_replaced && !opens_field {
+                if is_replaced && !is_always_used {
                     continue;
                 }
                 let of = |app: &Self| (app.is_comparing(), app.mode, app.selection.focused());

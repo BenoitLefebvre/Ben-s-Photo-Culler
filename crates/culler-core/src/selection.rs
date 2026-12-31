@@ -115,11 +115,12 @@ impl Selection {
         }
     }
 
-    /// Selects every photo in the list. The focus stays, or if there was none,
-    /// goes to the first one.
+    /// Selects every photo in the list. The focus stays. If there is none, it
+    /// goes back to where it was last, or else to the first one.
     pub fn select_all(&mut self) {
         self.selected = self.visible.iter().copied().collect();
-        self.focus = self.focus.or(self.visible.first().copied());
+        let first = self.visible.first().copied();
+        self.focus = self.focus.or(self.last_focus).or(first);
         self.anchor = self.anchor.or(self.focus);
     }
 
@@ -477,6 +478,11 @@ mod tests {
         s = unselected();
         s.extend_to(PhotoId(8));
         assert_is(&s, 8, &[5, 6, 7, 8]);
+        s = unselected();
+        s.select_all();
+        assert_is(&s, 5, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        s.extend_to(PhotoId(6));
+        assert_is(&s, 6, &[5, 6]);
         // Also when that photo is hidden in the meantime.
         s = unselected();
         s.set_visible(list(&[0, 1, 2, 7, 8, 9]));

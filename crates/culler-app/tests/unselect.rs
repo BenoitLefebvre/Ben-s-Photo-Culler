@@ -91,12 +91,9 @@ fn nothing_is_selected_and_no_key_changes_a_photo() {
     }
 }
 
-#[test]
-fn a_key_in_the_same_frame_changes_nothing_either() {
-    let fixture = five();
-    let mut window = fixture.loaded_window(5);
-    select(&mut window, &["c"]);
-    for (modifiers, key) in [(CMD, Key::D), (NONE, Key::Num5), (NONE, Key::X)] {
+/// Presses all of them within one frame.
+fn press_at_once(window: &mut Window, keys: &[(Modifiers, Key)]) {
+    for &(modifiers, key) in keys {
         window.harness.input_mut().events.push(Event::Key {
             key,
             physical_key: None,
@@ -106,9 +103,55 @@ fn a_key_in_the_same_frame_changes_nothing_either() {
         });
     }
     window.harness.step();
+}
+
+#[test]
+fn a_key_in_the_same_frame_changes_nothing_either() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    select(&mut window, &["c"]);
+    let keys = [(CMD, Key::D), (NONE, Key::Num5), (NONE, Key::X)];
+    press_at_once(&mut window, &keys);
     window.harness.run();
     assert_eq!(window.rating("c"), None);
     assert!(window.selected().is_empty());
+}
+
+/// Other keys are not used then, but this one only makes the next do less.
+#[test]
+fn it_works_also_when_the_focused_photo_has_not_been_seen_yet() {
+    for is_replaced in [true, false] {
+        let fixture = five();
+        let mut window = fixture.loaded_window(5);
+        select(&mut window, &["b"]);
+        if is_replaced {
+            // As when the focused photo is gone.
+            let next = window.id("c");
+            window.app().selection.click(next);
+            press_at_once(&mut window, &[(CMD, Key::D)]);
+        } else {
+            let keys = [(NONE, Key::N), (NONE, Key::Num3), (CMD, Key::D)];
+            press_at_once(&mut window, &keys);
+        }
+        assert!(window.selected().is_empty(), "{is_replaced}");
+        press_at_once(&mut window, &[(NONE, Key::Num4)]);
+        window.harness.run();
+        assert_eq!(marks(&mut window), vec![(None, None); 5], "{is_replaced}");
+        window.press(Key::ArrowRight);
+        assert_eq!(window.selected(), ["d"]);
+    }
+}
+
+#[test]
+fn selecting_all_again_gives_the_focus_back() {
+    let fixture = five();
+    let mut window = fixture.loaded_window(5);
+    select(&mut window, &["c"]);
+    window.press_with(CMD, Key::D);
+    window.press_with(CMD, Key::A);
+    assert_eq!(window.selected().len(), 5);
+    window.press(Key::ArrowRight);
+    assert_eq!(window.selected(), ["d"]);
 }
 
 #[test]
