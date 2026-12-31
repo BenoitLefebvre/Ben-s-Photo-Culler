@@ -6,7 +6,8 @@
 //! For each photo and zoom, on a view of 5120 x 2880 pixels: `ready` is unpacking,
 //! noise and tables, `first` the time to the first pieces and `view` to all of them,
 //! both from the start; `pan` is one more column of pieces. `whole` is measuring the brightness again, for when the
-//! smaller picture did not leave it. The number in brackets is the longest. Memory is what the program and its helper
+//! smaller picture did not leave it. `overlapped` reads the next pieces while the last
+//! ones are developed. The number in brackets is the longest. Memory is what the program and its helper
 //! have in use at most. Nothing about a photo is printed but its camera.
 
 use culler_develop::{
@@ -69,7 +70,11 @@ fn measure(pool: &DecoderPool, path: &Path, rounds: usize) {
     drop((large, reduced));
 
     let stamp = FileStamp::of(path).unwrap();
-    for (zoom, by) in [(0.51, 2), (0.71, 1), (1.0, 1)] {
+    let cases = [(0.51, 2), (0.71, 1), (1.0, 1)];
+    for (zoom, by, overlaps) in cases
+        .into_iter()
+        .flat_map(|(zoom, by)| [(zoom, by, false), (zoom, by, true)])
+    {
         let mut kinds: [Vec<f64>; 4] = Default::default();
         let (mut count, mut jobs) = (0, 0);
         let (app, helper) = memory_while(|| {
@@ -86,6 +91,7 @@ fn measure(pool: &DecoderPool, path: &Path, rounds: usize) {
                     brightness: &brightness,
                     noise: &noise.unwrap(),
                     by,
+                    overlaps,
                 };
                 kinds[0].push(start.elapsed().as_secs_f64());
                 let (columns, rows) = photo.pieces_in_view(zoom);
@@ -103,8 +109,9 @@ fn measure(pool: &DecoderPool, path: &Path, rounds: usize) {
         });
         let [ready, first, view, pan] = &mut kinds;
         println!(
-            "  {:3.0}%, {count} pieces in {jobs} jobs: ready {}, first {}, view {}, pan {}; memory {app} + {helper} MB",
+            "  {:3.0}%{}, {count} pieces in {jobs} jobs: ready {}, first {}, view {}, pan {}; memory {app} + {helper} MB",
             zoom * 100.0,
+            if overlaps { " overlapped" } else { "" },
             times(ready),
             times(first),
             times(view),
@@ -119,6 +126,7 @@ struct Photo<'a> {
     brightness: &'a Brightness,
     noise: &'a Noise,
     by: u32,
+    overlaps: bool,
 }
 
 impl Photo<'_> {
@@ -144,25 +152,50 @@ impl Photo<'_> {
         let size = self.whole.size(self.by);
         let height = (rows.1 * SIDE).min(size.1) - rows.0 * SIDE;
         let at_once = (JOB / (height * SIDE)).max(1);
-        let mut jobs = 0;
-        for left in (columns.0..columns.1).step_by(at_once as usize) {
-            let right = (left + at_once).min(columns.1);
-            let part = Frame {
-                left: left * SIDE,
-                top: rows.0 * SIDE,
-                width: (right * SIDE).min(size.0) - left * SIDE,
-                height,
-            };
+        let parts: Vec<Frame> = (columns.0..columns.1)
+            .step_by(at_once as usize)
+            .map(|left| {
+                let right = (left + at_once).min(columns.1);
+                Frame {
+                    left: left * SIDE,
+                    top: rows.0 * SIDE,
+                    width: (right * SIDE).min(size.0) - left * SIDE,
+                    height,
+                }
+            })
+            .collect();
+        let read = |part: Frame| -> Sensor {
             let place = self.whole.sensor_frame(part, self.by).unwrap();
             let white = self.whole.multipliers();
-            let sensor: Sensor = self.kept.piece(place, self.by, white).unwrap();
+            self.kept.piece(place, self.by, white).unwrap()
+        };
+        let mut show = |sensor: Sensor, part: Frame| {
             let image = self
                 .whole
                 .develop(self.brightness, self.noise, &sensor, part);
             std::hint::black_box(image.unwrap());
-            jobs += 1;
             is_shown();
+        };
+        if self.overlaps {
+            std::thread::scope(|scope| {
+                // Hands over only what is waited for, so there are never more than two.
+                let (sender, sensors) = std::sync::mpsc::sync_channel(0);
+                let (read, parts) = (&read, &parts);
+                scope.spawn(move || {
+                    for &part in parts {
+                        sender.send((read(part), part)).unwrap();
+                    }
+                });
+                for (sensor, part) in sensors {
+                    show(sensor, part);
+                }
+            });
+        } else {
+            for &part in &parts {
+                show(read(part), part);
+            }
         }
+        let jobs = parts.len() as u32;
         ((columns.1 - columns.0) * (rows.1 - rows.0), jobs)
     }
 }

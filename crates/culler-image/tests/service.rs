@@ -2627,18 +2627,34 @@ fn a_kept_photo_gives_pieces_without_its_file() {
 
 /// Or a drive could not be ejected while one of its photos is looked at.
 #[cfg(target_os = "macos")]
-#[test]
-fn the_file_of_a_kept_photo_is_closed() {
+fn assert_closed_once_kept(path: &Path) {
     let f = Fixture::new();
-    let path = f.write("a.dng", varied());
     let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
-    let kept = kept(&pool, &path);
+    let kept = kept(&pool, path);
     kept.keep().unwrap();
     let pid = pids(f.dir.path()).remove(0);
     let output = Command::new("/usr/sbin/lsof").args(["-p", &pid]).output();
     let files = String::from_utf8_lossy(&output.unwrap().stdout).into_owned();
     assert!(files.contains("culler-decoder"), "{files}");
-    assert!(!files.contains("a.dng"), "{files}");
+    let name = path.file_name().unwrap().to_str().unwrap();
+    assert!(!files.contains(name), "it is still open");
+    kept.piece(PLACE, 1, WHITE).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_file_of_a_kept_photo_is_closed() {
+    let f = Fixture::new();
+    assert_closed_once_kept(&f.write("a.dng", varied()));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "needs CULLER_SAMPLES"]
+fn the_files_of_kept_samples_are_closed() {
+    for extension in ["cr3", "raf"] {
+        assert_closed_once_kept(&one_sample(extension));
+    }
 }
 
 #[test]
