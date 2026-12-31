@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use block2::RcBlock;
 use eframe::egui::{Event, Modifiers, PointerButton, Pos2, RawInput, pos2};
-use objc2::rc::{Retained, autoreleasepool};
+use objc2::rc::{Retained, Weak, autoreleasepool};
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
@@ -40,8 +40,9 @@ thread_local! {
 
 struct Drag {
     done: Cell<Option<Done>>,
-    /// What the files are dragged from.
-    view: Option<Retained<NSView>>,
+    /// What the files are dragged from. The source stays after the drag, and must
+    /// not keep the window.
+    view: Weak<NSView>,
 }
 
 define_class!(
@@ -73,10 +74,9 @@ define_class!(
 
         #[unsafe(method(draggingSession:endedAtPoint:operation:))]
         fn ended(&self, _: &NSDraggingSession, at: NSPoint, operation: NSDragOperation) {
-            let view = self.ivars().view.as_ref();
-            let at = view.and_then(|view| {
+            let at = self.ivars().view.load().and_then(|view| {
                 let at = view.window()?.convertPointFromScreen(at);
-                Some(in_view(view, at))
+                Some(in_view(&view, at))
             });
             self.finish(operation != NSDragOperation::None, at);
         }
@@ -84,7 +84,7 @@ define_class!(
 );
 
 impl Source {
-    fn new(mtm: MainThreadMarker, view: Option<Retained<NSView>>, done: Done) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, view: Weak<NSView>, done: Done) -> Retained<Self> {
         let done = Cell::new(Some(done));
         let this = Self::alloc(mtm).set_ivars(Drag { done, view });
         // SAFETY: the signature of `init` of NSObject.
@@ -132,7 +132,7 @@ pub fn start_drag(frame: &eframe::Frame, files: &[PathBuf], label: &str, done: D
             &view,
             &items,
             &event,
-            Source::new(mtm, Some(view.clone()), done),
+            Source::new(mtm, Weak::from_retained(&view), done),
         )
     })
 }
@@ -310,7 +310,11 @@ mod tests {
     fn source(done: Done) -> Retained<Source> {
         // SAFETY: the source is an NSObject with a cell and no view in it, used by
         // this thread alone, and is given to no window.
-        Source::new(unsafe { MainThreadMarker::new_unchecked() }, None, done)
+        Source::new(
+            unsafe { MainThreadMarker::new_unchecked() },
+            Weak::default(),
+            done,
+        )
     }
 
     fn end(source: &Source, operation: NSDragOperation) {
