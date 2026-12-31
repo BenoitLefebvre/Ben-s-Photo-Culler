@@ -26,8 +26,8 @@ pub use photo::{Photo, PhotoId, SidecarPath};
 pub use progress::{NextUnreviewed, Progress, is_reviewed, next_unreviewed, progress};
 pub use rename::{
     DATE_FORMATS, PatternError, RenameBatch, RenameNotice, RenamePattern, RenamePhoto,
-    RenameProblem, RenameValues, RenamedFile, RenamedPhoto, TIME_FORMATS, Variable, camera_part,
-    plan_names,
+    RenameProblem, RenameValues, RenamedFile, RenamedPhoto, TIME_FORMATS, Variable, add_companions,
+    camera_part, plan_names,
 };
 pub use scan::{file_name_key, resolve_sidecar, scan, subfolders};
 pub use search::{NameIndex, NameMatches, copied_names};
