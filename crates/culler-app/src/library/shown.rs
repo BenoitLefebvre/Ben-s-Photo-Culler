@@ -25,6 +25,12 @@ impl Library {
         state.map_or(Sidecar::Awaited, |state| state.sidecar)
     }
 
+    /// Whether the rating and label of the photo are all that is known to be on
+    /// disk: in the sidecar, or else in the photo itself.
+    pub fn has_marks_answer(&self, id: PhotoId) -> bool {
+        self.sidecar(id) != Sidecar::Awaited && self.has_metadata_answer(id)
+    }
+
     /// Like `metadata`, to look at only.
     pub fn known(&self, id: PhotoId) -> Option<&Metadata> {
         self.states.get(&id)?.metadata.as_deref()

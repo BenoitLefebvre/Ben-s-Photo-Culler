@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::path::PathBuf;
 
-use culler_core::{Photo, PhotoId};
+use culler_core::{Photo, PhotoId, StackId};
 use culler_develop::{Badge, badge};
 use culler_xmp::{Label, Rating};
 use eframe::egui::emath::GuiRounding;
@@ -12,7 +12,7 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
-use super::{inspect, marks, tile};
+use super::{inspect, marks, search, stacks, tile};
 use crate::app::{Cell, CullerApp};
 use crate::library::Size;
 use crate::settings::THUMBNAIL_SIZES;
@@ -166,6 +166,22 @@ impl GridState {
         self.is_other_list = true;
     }
 
+    /// Before the list changes: from now on, the photo that `front` gives for one
+    /// that will be hidden counts as being where that is on screen.
+    pub fn stand_in(&mut self, front: impl Fn(PhotoId) -> Option<PhotoId>) {
+        // Several may become one. That goes where the pointer is, if on any.
+        let is_hovered = |(cell, _): &(Cell, f32)| Some(cell) == self.hovered.as_ref();
+        if let Some(at) = self.on_screen.iter().position(is_hovered) {
+            self.on_screen.swap(0, at);
+        }
+        let on_screen = self.on_screen.iter_mut().map(|(cell, _)| cell);
+        for cell in on_screen.chain(&mut self.hovered) {
+            if let Cell::Photo(id) = cell {
+                *id = front(*id).unwrap_or(*id);
+            }
+        }
+    }
+
     /// Scrolls no further than needed to show the focused cell.
     pub fn reveal_focus(&mut self) {
         self.wants_focus = true;
@@ -232,6 +248,8 @@ pub enum Action {
     OpenFolder(PathBuf),
     /// A click on a star or on the cross of a photo, which says to rate so.
     Rate(PhotoId, Rating),
+    /// A click on the number of a stack.
+    Stack(StackId),
 }
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
@@ -250,6 +268,8 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
 
     let mut area = ScrollArea::vertical().auto_shrink(false);
     if let Some(offset) = app.grid.target(layout, shown, focused.as_ref(), height) {
+        // Else egui springs back from below where the last row was before.
+        ui.spacing_mut().scroll.kinetic.rubber_band = false;
         area = area.vertical_scroll_offset(offset);
     }
     let mut action = None;
@@ -290,10 +310,12 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
 
     match action.filter(|_| !app.is_dismissing) {
         Some(Action::Select(id, modifiers)) => app.click(id, modifiers),
+        Some(Action::Open(_)) if app.stacks.was_clicked_before() => {}
         Some(Action::Open(id)) => app.double_click(Cell::Photo(id)),
         Some(Action::Focus(folder, modifiers)) => app.click_folder(folder, modifiers),
         Some(Action::OpenFolder(folder)) => app.double_click(Cell::Folder(folder)),
         Some(Action::Rate(id, rating)) => app.rate_by_click(id, rating),
+        Some(Action::Stack(id)) => app.click_stack(id),
         None => {}
     }
 }
@@ -344,11 +366,12 @@ fn show_cell(
     let is_hovered = ui.rect_contains_pointer(rect);
     let is_rejected = photo.xmp.rating == Some(Rating::Rejected);
     let name = crate::tree::name(&photo.primary);
+    let stack = app.stacks.about(id);
 
     // Not reached with Tab: the arrow keys move between photos.
     let mut response = ui.interact(rect, Id::unique(("photo", id)), Sense::CLICK);
     response.widget_info(|| {
-        let text = describe(photo, &name);
+        let text = describe(photo, &name) + &stacks::describe(stack);
         WidgetInfo::selected(Role::ListBoxOption, true, is_selected, text)
     });
     if !ui.is_rect_visible(rect) {
@@ -356,16 +379,19 @@ fn show_cell(
     }
 
     let painter = ui.painter();
+    stacks::paint_band(painter, rect, GAP, stack);
     paint_plate(painter, rect, is_selected, is_focused, is_hovered);
     let (image_area, name_row) = image_and_name(rect);
     let mut shown_at = None;
     if let Some(texture) = &texture {
         let image = fit(texture.resolution_vec2(), image_area);
+        stacks::paint_behind(painter, image, stack);
         let light = if is_rejected { 80 } else { 255 };
         paint_image(painter, texture, image, Color32::from_gray(light));
         shown_at = Some(image);
     } else {
         let shape = fit(vec2(3.0, 2.0), image_area);
+        stacks::paint_behind(painter, shape, stack);
         painter.rect_filled(shape, CornerRadius::ZERO, theme::PLACEHOLDER);
     }
     if let Some(problem) = &photo.problem {
@@ -391,8 +417,12 @@ fn show_cell(
             .with_clip_rect(ui.clip_rect().intersect(image_area));
         inspect::marks(ui, app, &painter, id, &[Size::Grid], image);
     }
+    // Over the marks in the photo.
+    let is_stack_clicked = stacks::number(ui, id, &name, image_area, stack);
 
-    if let Some(rating) = clicked {
+    if let Some(stack) = stack.filter(|_| is_stack_clicked) {
+        *action = Some(Action::Stack(stack.id));
+    } else if let Some(rating) = clicked {
         *action = Some(Action::Rate(id, rating));
     } else if response.double_clicked()
         || (response.triple_clicked() && app.was_clicked_before(&Cell::Photo(id)))
@@ -401,6 +431,7 @@ fn show_cell(
     } else if response.clicked() {
         *action = Some(Action::Select(id, ui.input(|input| input.modifiers)));
     }
+    search::copy_menu(&response, app, id);
 }
 
 /// A selected cell is lighter and has a thin line around it. The focused one
@@ -528,6 +559,8 @@ fn show_marks(
     };
     let many =
         (targets.len() > 1).then(|| format!("{} photos", super::status::count(targets.len())));
+    let is_closed = app.stacks.about(id).is_some_and(|stack| !stack.is_open);
+    let many = many.or_else(|| is_closed.then(|| "the photo shown".to_owned()));
     let mut clicked = None;
     let mut target = |place: u8, mark: Rating| -> Option<Response> {
         let id = Id::unique(("rate", id, place));

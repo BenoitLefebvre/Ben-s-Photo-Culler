@@ -1,6 +1,8 @@
 //! Folders of made-up photos, and a stand-in for the window.
 #![allow(dead_code, unused_imports)]
 
+pub mod exif;
+
 pub use std::collections::HashMap;
 pub use std::fs;
 pub use std::os::unix::fs::PermissionsExt;
