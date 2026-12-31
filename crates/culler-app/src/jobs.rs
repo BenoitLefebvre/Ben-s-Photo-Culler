@@ -16,6 +16,7 @@ use culler_xmp::{Develop, XmpData};
 
 use crate::clipping::Marks;
 use crate::files::FileEvent;
+use crate::library::HeldEvent;
 use crate::moved::{Gate, Moved};
 use crate::sidecars::SidecarEvent;
 use crate::watch::Changes;
@@ -227,6 +228,8 @@ pub(crate) enum Finished {
     /// It is time to load the sidecar of the photo at this path once more. With
     /// the number of this retry.
     RetrySidecar(PathBuf, u64),
+    /// From the note about ratings that wait for file work.
+    Held(HeldEvent),
 }
 
 /// Sends to the library, and wakes the window if it does not know yet that

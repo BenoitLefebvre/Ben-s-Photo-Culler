@@ -1,10 +1,12 @@
 //! One photo and its sidecar, as [`Ratings`](super::ratings::Ratings) sees them.
 
 use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime};
 
 use culler_core::{PhotoId, Values, file_name_key};
 use culler_xmp::{Change, Label, Rating, XmpData, merge};
 
+use super::held::{Held, Marks};
 use crate::files::Seen;
 use crate::sidecars::Owner;
 use crate::theme::label_name;
@@ -132,6 +134,20 @@ pub(super) struct Track {
     /// If this photo is gone: those that were a part of it and are photos of their
     /// own now.
     pub heirs: Vec<PathBuf>,
+    /// If `later` was given: for the note about ratings that wait. Until all is saved.
+    pub noted: Option<Noted>,
+    /// What a run before this one has left. Used once the sidecar is read.
+    pub left: Option<Held>,
+}
+
+/// About a photo whose ratings wait for file work, as it was at the first of them.
+pub(super) struct Noted {
+    /// `None` if it was in the note before this run.
+    pub since: Option<Instant>,
+    /// Size and date of the main file.
+    pub file: (u64, SystemTime),
+    /// What its sidecar says as long as they wait, if that is known.
+    pub before: Option<Marks>,
 }
 
 /// Marks saved in a sidecar that a photo does not use any more.
@@ -198,6 +214,8 @@ impl Track {
             before: Vec::new(),
             taken_over: None,
             heirs: Vec::new(),
+            noted: None,
+            left: None,
         }
     }
 
@@ -211,10 +229,7 @@ impl Track {
     /// What is saved for `photo`, this one.
     pub fn as_before(&self, photo: &Path, reason: Reason) -> Option<Before> {
         let saved = self.confirmed.as_ref()?;
-        let mut pending = Change::default();
-        for change in [&self.sent, &self.held, &self.later] {
-            add(&mut pending, change);
-        }
+        let pending = self.pending();
         let label = label_in(saved);
         (saved.rating.is_some() || label.is_some()).then(|| Before {
             photo: photo.to_owned(),
@@ -342,6 +357,26 @@ impl Track {
             || self.load == Load::Loaded && self.is_pending();
         let has_before = self.is_regrouped || !self.before.is_empty();
         !self.is_gone && has_before && !self.is_frozen && is_coming
+    }
+
+    /// Everything that is still to be saved.
+    pub fn pending(&self) -> Change {
+        let mut change = Change::default();
+        for part in [&self.sent, &self.held, &self.later] {
+            add(&mut change, part);
+        }
+        change
+    }
+
+    /// What the sidecar will say while `later` waits, if that is known.
+    pub fn settled_marks(&self) -> Option<Marks> {
+        let is_known = self.load == Load::Loaded && !self.is_doubtful;
+        is_known.then(|| {
+            let mut data = self.confirmed.clone().unwrap_or_default();
+            apply(&mut data, &self.sent);
+            apply(&mut data, &self.held);
+            Marks::of(&data)
+        })
     }
 
     pub fn is_held(&self) -> bool {

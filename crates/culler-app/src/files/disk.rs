@@ -735,7 +735,7 @@ fn copy_times(from: &Metadata, to: &File) {
 }
 
 /// Whether `copy` can be the time `source` as another drive keeps it.
-fn is_same_time(source: Option<SystemTime>, copy: Option<SystemTime>) -> bool {
+pub(crate) fn is_same_time(source: Option<SystemTime>, copy: Option<SystemTime>) -> bool {
     let (Some(source), Some(copy)) = (source, copy) else {
         return false;
     };
@@ -883,6 +883,11 @@ pub(crate) fn is_same_folder(a: &Path, b: &Path) -> io::Result<bool> {
 /// What lasts: the answer, until a drive is unplugged. Ask again before each
 /// piece of work.
 pub(crate) fn is_same_drive(a: &Path, b: &Path) -> io::Result<bool> {
+    // A stand-in for another drive.
+    #[cfg(test)]
+    if a.ends_with("other drive") != b.ends_with("other drive") {
+        return Ok(false);
+    }
     Ok(fs::metadata(a)?.dev() == fs::metadata(b)?.dev())
 }
 

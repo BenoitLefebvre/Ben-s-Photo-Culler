@@ -295,9 +295,14 @@ fn keys_rate_the_photo_on_screen_while_it_is_moved_or_copied() {
         desk.press(Key::Num2);
         desk.press(Key::ArrowLeft);
         assert_eq!(desk.highlighted(), "b.cr3");
+        let is_move = matches!(how, How::Move);
+        // The originals of a copy stay where they are, so nothing has to wait.
+        let waiting = if is_move { 2 } else { 0 };
+        desk.until("the ratings", move |app| {
+            app.library.pending_saves() == waiting
+        });
         stop.open();
         desk.settled();
-        let is_move = matches!(how, How::Move);
         let rated = [("a.cr3", Some(3)), ("b.cr3", Some(4))];
         let others = [("c.cr3", Some(2)), ("d.cr3", None)];
         if is_move {
@@ -365,8 +370,13 @@ fn the_highlight_goes_to_the_pair_that_a_repair_brings_together() {
             let mut desk = Desk::new(&names, 2, hook, &broken.repairing);
             let ids = desk.ids();
             desk.start(&ids[..1], Order::Rename([(ids[0], "b".to_owned())].into()));
-            desk.until("the end", |app| !app.library.is_working_on_files());
+            // Whatever fails is tried again at once.
+            let is_over = |app: &mut CullerApp| {
+                !app.library.is_working_on_files() && !app.library.is_repairing_files()
+            };
+            desk.until("the end", is_over);
             desk.app().library.refocused();
+            desk.until("the second try", is_over);
             desk.harness.run_steps(6);
             let is_half = desk.path("in/a.cr3").exists() != desk.path("in/a.jpg").exists();
             if desk.app().library.leftover().is_none() || !is_half {

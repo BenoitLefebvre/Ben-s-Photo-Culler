@@ -24,13 +24,16 @@ pub(super) use moved::{Follow, follow};
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use crossbeam_channel::Sender;
 use culler_core::{Photo, PhotoId, Values};
 use culler_xmp::{Change, XmpData};
 
-use super::track::{Before, Embedded, Load, Retry, Source, Track, add, label_in, remove_settled};
+use super::held::{Held, Marks, Waiting};
+use super::track::{
+    Before, Embedded, Load, Noted, Retry, Source, Track, add, label_in, remove_settled,
+};
 use crate::sidecars::{SidecarEvent, SidecarStore};
 
 /// How many loads the store has at a time. Few enough that a photo the user is
@@ -72,6 +75,8 @@ pub(super) struct Ratings {
     inherited: HashMap<PathBuf, Vec<Before>>,
     /// Photos with other marks than before, and what to say about them.
     differences: Vec<(PathBuf, String)>,
+    /// Some track may have `noted` or `left`.
+    has_waiting: bool,
     news: News,
 }
 
@@ -103,6 +108,7 @@ impl Ratings {
             lost: BTreeMap::new(),
             inherited: HashMap::new(),
             differences: Vec::new(),
+            has_waiting: false,
             news: News::default(),
         }
     }
@@ -224,7 +230,8 @@ impl Ratings {
         }
         let is_held = track.is_held();
         // One of a folder that is not open any more is still compared.
-        if !track.is_listed && !is_held && !track.is_frozen && !track.is_comparing() {
+        let is_needed = is_held || track.is_frozen || track.is_comparing() || track.left.is_some();
+        if !track.is_listed && !is_needed {
             let path = track.path.clone();
             if self.by_sidecar.get(&path).is_some_and(|p| p == primary) {
                 self.by_sidecar.remove(&path);
@@ -590,8 +597,153 @@ impl Ratings {
                 }
             }
         }
+        self.give_up_left(&primary);
+        self.use_left(&primary);
         self.compare(&primary);
         self.tidy(&primary);
+    }
+
+    /// The user has just changed this photo. If that waits for file work, it is for the
+    /// note. `file` is the size and date of its main file.
+    pub fn note_waiting(&mut self, primary: &Path, file: (u64, SystemTime)) {
+        if let Some(track) = self.by_photo.get_mut(primary)
+            && track.is_frozen
+            && track.later != Change::default()
+        {
+            let before = track.settled_marks();
+            track.noted.get_or_insert(Noted {
+                since: Some(Instant::now()),
+                file,
+                before,
+            });
+            self.has_waiting = true;
+        }
+    }
+
+    /// All that is for the note, with the time from which it waits. `None` for what
+    /// has been in it before.
+    pub fn waiting(&mut self) -> Vec<Waiting> {
+        let mut waiting = Vec::new();
+        if !self.has_waiting {
+            return waiting;
+        }
+        for (primary, track) in &mut self.by_photo {
+            waiting.extend(track.left.clone().map(|left| (left, None)));
+            let change = track.pending();
+            // It is saved, or the user was told.
+            track.noted.take_if(|_| change == Change::default());
+            if let Some(noted) = &track.noted {
+                let held = Held::new(primary, noted.file, noted.before.clone(), &change);
+                waiting.push((held, noted.since));
+            }
+        }
+        self.has_waiting = !waiting.is_empty();
+        waiting
+    }
+
+    /// The app ends, and the user is told of what is not saved.
+    pub fn forget_waiting(&mut self) {
+        self.by_photo
+            .values_mut()
+            .for_each(|track| track.noted = None);
+    }
+
+    /// Saves what a run before this one has left for a photo, unless its sidecar has
+    /// something newer.
+    pub fn take_back(&mut self, id: PhotoId, photo: &Photo, mut left: Held) {
+        let primary = &photo.primary;
+        left.follow(photo);
+        if !self.by_photo.contains_key(primary) {
+            self.list(id, photo);
+            if let Some(track) = self.by_photo.get_mut(primary) {
+                track.is_listed = false;
+            }
+        }
+        let Some(track) = self.by_photo.get_mut(primary) else {
+            return;
+        };
+        track.left = Some(match track.left.take() {
+            Some(older) => older.with(left),
+            None => left,
+        });
+        self.has_waiting = true;
+        if track.load == Load::Failed {
+            self.load_again(primary);
+        } else {
+            self.hurry(primary);
+        }
+        self.use_left(primary);
+        self.tidy(primary);
+    }
+
+    /// Changes the photo as a run before this one has left it, once it is known what
+    /// its sidecar says.
+    fn use_left(&mut self, primary: &Path) {
+        let Some(track) = self.by_photo.get_mut(primary) else {
+            return;
+        };
+        if track.load != Load::Loaded || track.is_frozen || track.is_stale {
+            return;
+        }
+        let Some(left) = track.left.take() else {
+            return;
+        };
+        let now = Marks::of(&track.confirmed.clone().unwrap_or_default());
+        // Without a sidecar, there is nothing newer.
+        let before = left
+            .before
+            .clone()
+            .or((now == Marks::default()).then(Marks::default));
+        let before = before.map(|before| before.change());
+        let (now, given, newer) = (now.change(), left.change(), track.pending());
+        let (mut change, mut refused) = (Change::default(), Change::default());
+        // What was given in this run counts, and what is there already is saved.
+        if given.rating.is_some() && newer.rating.is_none() && given.rating != now.rating {
+            let is_same = before.as_ref().is_some_and(|b| b.rating == now.rating);
+            let to = if is_same { &mut change } else { &mut refused };
+            to.rating = given.rating;
+        }
+        if given.label.is_some() && newer.label.is_none() && given.label != now.label {
+            let is_same = before.as_ref().is_some_and(|b| b.label == now.label);
+            let to = if is_same { &mut change } else { &mut refused };
+            to.label.clone_from(&given.label);
+        }
+        if change != Change::default() {
+            track.noted = Some(Noted {
+                since: None,
+                file: left.file(),
+                before: left.before.clone(),
+            });
+            self.add_change(primary, &change);
+        }
+        let reason = "This was given before the app was cut off. The sidecar has something else \
+                      since then, which stays.";
+        self.refuse(primary, &refused, reason);
+    }
+
+    /// The sidecar cannot be read, also not later.
+    fn give_up_left(&mut self, primary: &Path) {
+        if let Some(track) = self.by_photo.get_mut(primary)
+            && track.load == Load::Failed
+            && track.retry == Retry::Used
+            // Else the next start tries again.
+            && !self.is_closing
+            && let Some(left) = track.left.take()
+        {
+            let problem = track.problem.clone().unwrap_or_default();
+            let reason = format!("This was given before the app was cut off. {problem}");
+            self.refuse(primary, &left.change(), &reason);
+        }
+    }
+
+    /// Tells the user that a change is not saved, and why.
+    pub fn refuse(&mut self, primary: &Path, change: &Change, reason: &str) {
+        if *change != Change::default() {
+            let marks = crate::unsaved::marks_of(change);
+            let line = error_line(primary, &format!("{marks}. {reason}"));
+            self.news.errors.push(line);
+            lose(&mut self.lost, primary, change, reason);
+        }
     }
 
     /// The sidecar at `path` is not that of this photo, and says `data`, if that is
@@ -632,10 +784,15 @@ impl Ratings {
     /// One text about all photos that have other marks than before, once there is
     /// nothing more to be compared soon.
     pub fn take_differences(&mut self) -> Option<String> {
-        let (first, _) = self.differences.first()?;
-        if self.is_comparing() {
-            return None;
+        match self.is_comparing() {
+            true => None,
+            false => self.take_differences_so_far(),
         }
+    }
+
+    /// The same without those still to be compared.
+    pub fn take_differences_so_far(&mut self) -> Option<String> {
+        let (first, _) = self.differences.first()?;
         let (own, others): (Vec<_>, Vec<_>) =
             (self.differences.iter()).partition(|(photo, _)| photo == first);
         let others: HashSet<_> = others.into_iter().map(|(photo, _)| photo).collect();
@@ -655,6 +812,12 @@ impl Ratings {
     /// The number of photos with changes that are neither saved nor given up.
     pub fn pending(&self) -> usize {
         self.by_photo.values().filter(|t| t.is_pending()).count()
+    }
+
+    /// Whether there are some in `folder` or below it.
+    pub fn is_pending_in(&self, folder: &Path) -> bool {
+        let mut pending = self.by_photo.iter().filter(|(_, track)| track.is_pending());
+        pending.any(|(primary, _)| primary.starts_with(folder))
     }
 
     /// What is not on disk: changes given up, until `forget_lost`, and those

@@ -1,5 +1,6 @@
 //! Carries a plan out.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
@@ -9,15 +10,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use culler_core::files::{Done, FilePlan, NEEDED, Role, Skipped, Stamp, Step, Unit, Work};
+use culler_core::files::{Done, FilePlan, NEEDED, OnClash, Role, Skipped, Stamp, Step, Unit, Work};
 use culler_core::{Photo, PhotoId};
 
 use super::disk::{self, Copied, Moment, Placed, Problem, folder};
 use super::journal::Journal;
-use super::prepare::{before, has_new_sidecar, is_simple, photos_in, why_kept};
+use super::prepare::{before, has_new_sidecar, is_simple, photos_in, prepare, why_kept};
 use super::{
-    CHANGED, FileEvent, HAS_NO_TRASH, INTERNAL, Lot, Mover, Moves, NO_TRASH, NOT_REJECTED, Outcome,
-    Rejected, STOPPED, Tools, is_copy, name, repair,
+    CHANGED, FileEvent, HAS_NO_TRASH, INTERNAL, Lot, Mover, Moves, NO_TRASH, NOT_REJECTED, Order,
+    Outcome, Rejected, STOPPED, Tools, is_copy, name, repair,
 };
 
 /// How many photos the journal is flushed for at once. A copy is slow enough to
@@ -34,6 +35,8 @@ const UNFINISHED: &str = "the files of another photo must be put right first";
 /// Units with more steps than this report how far they are, each time that so
 /// many are done.
 const MANY_STEPS: usize = 64;
+/// How often a photo is copied again since its sidecar was saved meanwhile.
+const TRIES: usize = 4;
 
 pub(super) struct Runner<'a> {
     pub tools: &'a Tools,
@@ -45,6 +48,9 @@ pub(super) struct Runner<'a> {
     /// If only photos that are still rejected may go: what is known of that.
     pub rejected: Option<HashMap<PhotoId, Rejected>>,
     pub spared: Spared,
+    /// What the plan was made from, if photos are only copied. They are not held, so
+    /// their sidecars can change until their turn comes.
+    pub order: Option<(Order, OnClash)>,
     settle: Settle<'a>,
     pub events: &'a dyn Fn(FileEvent),
     pub outcome: Outcome,
@@ -77,6 +83,8 @@ struct Failure {
     is_unfinished: bool,
     /// A folder went away in the middle of it.
     is_away: bool,
+    /// Only a sidecar was not as planned, and nothing was done.
+    is_other_sidecar: bool,
     /// If all of it was copied.
     copied: Option<Box<Done>>,
 }
@@ -91,12 +99,30 @@ impl From<Problem> for Failure {
 }
 
 impl Failure {
+    /// The files are not as they were planned.
+    fn changed() -> Self {
+        Self {
+            is_other_sidecar: true,
+            ..Self::new(CHANGED, false)
+        }
+    }
+
+    /// While the file of this step was read or copied.
+    fn at(step: &Step, problem: Problem) -> Self {
+        let is_other_sidecar = matches!(problem, Problem::Changed) && step.role == Role::Sidecar;
+        Self {
+            is_other_sidecar,
+            ..problem.into()
+        }
+    }
+
     fn new(reason: impl Into<String>, ends_all: bool) -> Self {
         Self {
             reason: reason.into(),
             ends_all,
             is_unfinished: false,
             is_away: false,
+            is_other_sidecar: false,
             copied: None,
         }
     }
@@ -121,6 +147,7 @@ impl<'a> Runner<'a> {
             photos: HashMap::new(),
             rejected: None,
             spared: Spared::default(),
+            order: None,
             settle,
             events,
             outcome: Outcome::nothing(work),
@@ -367,8 +394,8 @@ impl<'a> Runner<'a> {
                 }
             }
         });
-        let indices: Vec<usize> = begun.iter().map(|(index, _)| *index).collect();
-        self.end_lot(journal, plan, &indices);
+        let units = begun.iter().map(|(index, _)| (*index, &plan.units[*index]));
+        self.end_lot(journal, &units.collect::<Vec<_>>());
     }
 
     fn why_spared(&self, unit: &Unit) -> Option<&'static str> {
@@ -389,8 +416,8 @@ impl<'a> Runner<'a> {
         lot.unit(&mains, work);
     }
 
-    fn end_lot(&mut self, journal: &mut Journal, plan: &FilePlan, indices: &[usize]) {
-        let units = || indices.iter().map(|&index| (index, &plan.units[index]));
+    fn end_lot(&mut self, journal: &mut Journal, units: &[(usize, &Unit)]) {
+        let units = || units.iter().copied();
         flush_folders(units().flat_map(|(_, unit)| &unit.steps));
         if self.outcome.needs_repair {
             return;
@@ -487,22 +514,70 @@ impl<'a> Runner<'a> {
 
     /// Copies the files of a unit, and removes the originals if they are to move.
     fn copy(&mut self, journal: &mut Journal, mover: &Mover, plan: &FilePlan, index: usize) {
-        let unit = &plan.units[index];
-        if !self.can_start(unit, &(0..0)) {
-            return self.report(index, unit, Err(Failure::new(NEEDED, false)));
+        let mut unit = Cow::Borrowed(&plan.units[index]);
+        for number in 1.. {
+            let result = self.copy_once(journal, mover, plan.work, index, &unit);
+            let Some(result) = result else { return };
+            let is_changed = result
+                .as_ref()
+                .is_err_and(|failure| failure.is_other_sidecar && !failure.is_unfinished);
+            // The user can have rated it since the plan was made, or just now.
+            if is_changed
+                && number < TRIES
+                && !self.stop.load(Ordering::Relaxed)
+                && let Some(fresh) = self.planned_again(&unit)
+            {
+                unit = Cow::Owned(fresh);
+                continue;
+            }
+            self.report(index, &unit, result);
+            return self.end_lot(journal, &[(index, &unit)]);
         }
-        let Some(stamps) = self.look(index, unit) else {
-            return;
+    }
+
+    /// The unit of a photo that is only copied, with its sidecars as they are now.
+    /// `None` if anything else about it is different.
+    fn planned_again(&self, unit: &Unit) -> Option<Unit> {
+        let (order, on_clash) = self.order.as_ref()?;
+        let [id] = unit.photos[..] else { return None };
+        let photo = self.photos.get(&id)?.clone();
+        let found = prepare(&[photo], order, *on_clash);
+        let mut units = found.plan.units;
+        let is_same_work = found.problem.is_none() && found.plan.work == Work::Copy;
+        let fresh = units.pop().filter(|_| is_same_work && units.is_empty())?;
+        let others = |unit: &Unit| {
+            let steps = unit.steps.iter().filter(|step| step.role != Role::Sidecar);
+            steps.cloned().collect::<Vec<_>>()
+        };
+        (others(&fresh) == others(unit)).then_some(fresh)
+    }
+
+    /// Returns how it ended, unless the work has to end here.
+    fn copy_once(
+        &mut self,
+        journal: &mut Journal,
+        mover: &Mover,
+        work: Work,
+        index: usize,
+        unit: &Unit,
+    ) -> Option<Result<Done, Failure>> {
+        if !self.can_start(unit, &(0..0)) {
+            return Some(Err(Failure::new(NEEDED, false)));
+        }
+        let stamps = match before(unit) {
+            Ok(stamps) => stamps,
+            Err((reason, _)) if reason == CHANGED => return Some(Err(Failure::changed())),
+            Err((reason, ends_all)) => return Some(Err(Failure::new(reason, ends_all))),
         };
         if has_new_sidecar(unit) {
-            return self.report(index, unit, Err(Failure::new(CHANGED, false)));
+            return Some(Err(Failure::changed()));
         }
         let targets: Vec<&Path> = unit.steps.iter().filter_map(|s| s.to.as_deref()).collect();
         let temporary = targets.iter().map(|to| disk::temporary_path(to));
         let temporary: Vec<PathBuf> = temporary.collect();
         if journal.lot([(index, unit)], &temporary).is_err() {
             self.end = Some(NO_JOURNAL.to_owned());
-            return;
+            return None;
         }
         // Outside of the lot: nothing can be seen of it yet, and it takes long.
         let mut result = None;
@@ -511,7 +586,7 @@ impl<'a> Runner<'a> {
             Ok(copied) => run_lot(mover, |lot| {
                 let mut kept = Vec::new();
                 self.unit(lot, unit, || {
-                    let (moves, unit) = self.place(plan.work, unit, copied, &stamps);
+                    let (moves, unit) = self.place(work, unit, copied, &stamps);
                     kept = unfinished(&moves, &unit);
                     result = Some(unit);
                     moves
@@ -526,10 +601,7 @@ impl<'a> Runner<'a> {
         {
             failure.is_unfinished = true;
         }
-        if let Some(result) = result {
-            self.report(index, unit, result);
-        }
-        self.end_lot(journal, plan, &[index]);
+        result
     }
 
     fn copy_files(
@@ -545,7 +617,8 @@ impl<'a> Runner<'a> {
         for ((step, to), temporary) in unit.steps.iter().zip(targets).zip(temporary) {
             let from = &step.from;
             hook(Moment::Step, from).map_err(|error| Problem::new(error, &[from]))?;
-            copied.push(disk::copy(from, to, temporary, self.stop, &bytes, hook)?);
+            let copy = disk::copy(from, to, temporary, self.stop, &bytes, hook);
+            copied.push(copy.map_err(|problem| Failure::at(step, problem))?);
         }
         let numbers = copied.iter().map(Copied::number).collect();
         let noted = journal.verified(numbers);
@@ -568,7 +641,8 @@ impl<'a> Runner<'a> {
             match result {
                 Ok(copy) => placed.push(copy),
                 Err(problem) => {
-                    let mut failure = Failure::from(problem);
+                    let mut failure = Failure::at(step, problem);
+                    failure.is_other_sidecar &= placed.is_empty();
                     let stayed = self.trash_copies(&unit.steps[..placed.len()]);
                     if let Some(first) = stayed.first() {
                         failure.reason = format!(

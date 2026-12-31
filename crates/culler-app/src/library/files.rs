@@ -23,19 +23,25 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use culler_core::files::{Done, FilePlan, OnClash, Role, Skipped, Step, Work};
 use culler_core::{Entry, Photo, PhotoId, composed_path};
 use culler_xmp::Rating;
 
+use super::held::HeldNote;
 use super::{FolderChange, Library};
 use crate::files::{
     CHANGED_ELSEWHERE, FileEvent, FileWorker, Order, Outcome, Prepared, Rejected, STOPPED,
-    follow_steps, name,
+    follow_steps, is_copy, name,
 };
+use crate::jobs::Outbox;
 use crate::moved::{Moved, Mover};
 use crate::numbers::{count as count_of, plural};
+
+/// The name of the note about ratings that wait, beside the one about the work.
+const HELD: &str = "held-ratings.json";
 
 /// While work runs, for everything that has to wait for it.
 pub const STILL_MOVING: &str = "Files are still being moved.";
@@ -113,6 +119,8 @@ pub(super) struct FileWork {
     is_repair_asked: bool,
     /// Where the note about work going on is kept.
     note: Option<PathBuf>,
+    /// About ratings that wait for all this. None without `worker`.
+    pub(super) held_note: Option<HeldNote>,
     /// The open folder is scanned once the repair is over.
     is_scan_due: bool,
 }
@@ -157,6 +165,8 @@ pub(super) struct Job {
     moved: HashMap<PhotoId, Photo>,
     /// By their main files before.
     ids: HashMap<PathBuf, PhotoId>,
+    /// Where the plan puts each file.
+    targets: HashMap<PathBuf, PathBuf>,
     /// Those in the plan.
     planned: HashSet<PhotoId>,
     /// Those that the plan leaves out.
@@ -209,7 +219,9 @@ struct Label {
 }
 
 impl FileWork {
-    pub fn new(worker: Option<FileWorker>, note: Option<PathBuf>) -> Self {
+    pub fn new(worker: Option<FileWorker>, note: Option<PathBuf>, outbox: &Arc<Outbox>) -> Self {
+        let held_file = worker.as_ref().and(note.as_ref());
+        let held_file = held_file.map(|note| note.with_file_name(HELD));
         if let Some(worker) = &worker {
             worker.repair();
         }
@@ -238,8 +250,33 @@ impl FileWork {
             is_repairable: false,
             is_repair_asked: false,
             note,
+            held_note: held_file.map(|file| HeldNote::open(file, Arc::clone(outbox))),
             is_scan_due: false,
         }
+    }
+
+    /// Nothing is known of a run that was cut off, or it is put right, as far as that
+    /// is possible now.
+    pub(super) fn is_repair_over(&self) -> bool {
+        matches!(self.repair, Repair::Over)
+    }
+
+    /// Where the work going on can put the photo with this main file, and whether it
+    /// is copied there.
+    pub(super) fn places_of(&self, photo: &Path) -> (Vec<PathBuf>, bool) {
+        if let Some(job) = &self.job
+            && let Some(to) = job.targets.get(photo)
+        {
+            return (vec![to.clone()], is_copy(job.work));
+        }
+        if self.job.is_some() || self.leftover.is_none() && self.is_repair_over() {
+            return (Vec::new(), false);
+        }
+        // One of those before and after the repair.
+        let others = self.leftover_photos.iter();
+        let others =
+            others.filter(|other| *other != photo && other.extension() == photo.extension());
+        (others.cloned().collect(), false)
     }
 
     fn new_number(&mut self) -> u64 {
@@ -255,7 +292,7 @@ impl Library {
         let to = std::sync::Arc::clone(&self.tools.outbox);
         let events = move |event| to.send(crate::jobs::Finished::Files(event));
         let worker = FileWorker::with_tools(journal.clone(), Box::new(events), tools);
-        self.files = FileWork::new(Some(worker), Some(journal));
+        self.files = FileWork::new(Some(worker), Some(journal), &self.tools.outbox);
     }
 
     /// The same, as right after a run that has left the files of all photos in the
@@ -268,7 +305,7 @@ impl Library {
         let to = std::sync::Arc::clone(&self.tools.outbox);
         let events = move |event| to.send(crate::jobs::Finished::Files(event));
         let worker = FileWorker::holding(journal.clone(), Box::new(events), tools, held);
-        self.files = FileWork::new(Some(worker), Some(journal));
+        self.files = FileWork::new(Some(worker), Some(journal), &self.tools.outbox);
     }
 
     /// Finds out what `order` would do to these photos, without doing any of it.
@@ -652,7 +689,7 @@ impl Library {
                 if let Some(job) = &mut self.files.job {
                     job.together = None;
                     job.progress.0 += count(&done);
-                    if !crate::files::is_copy(job.work) {
+                    if !is_copy(job.work) {
                         job.bytes.0 += done.unit.bytes;
                     }
                 }
@@ -692,6 +729,7 @@ impl Library {
                 self.files.is_repairable = can_repair;
                 self.take_repair(found, left, is_over);
                 self.start_due_scan();
+                self.look_for_held();
             }
         }
         true
@@ -748,6 +786,14 @@ impl Library {
         if !job.waiting.as_ref().is_some_and(is_settled) {
             return;
         }
+        // Copying takes nothing away, so ratings can go to the originals at any time.
+        // The thread takes the sidecar of each as it is when its turn comes.
+        if job.work == Work::Copy
+            && let Some(mover) = job.mover
+        {
+            self.thaw(mover);
+        }
+        let Some(job) = &self.files.job else { return };
         let rejected = job.rejected.is_some().then(|| self.rejected(job));
         let mut now = Vec::new();
         for main in job.waiting.iter().flat_map(|waiting| &waiting.mains) {
@@ -1061,6 +1107,7 @@ impl Job {
             ids: ids.collect(),
             photos,
             moved: HashMap::new(),
+            targets: HashMap::new(),
             planned: HashSet::new(),
             skipped: Vec::new(),
             mover: None,
@@ -1078,6 +1125,16 @@ impl Job {
         self.planned = plan.units.iter().flat_map(|u| &u.photos).copied().collect();
         self.progress.1 = plan.units.iter().map(|unit| unit.photos.len().max(1)).sum();
         self.bytes.1 = plan.units.iter().map(|unit| unit.bytes).sum();
+        // By where they are after the steps so far, which can park them.
+        let mut starts: HashMap<PathBuf, PathBuf> = HashMap::new();
+        for step in plan.units.iter().flat_map(|unit| &unit.steps) {
+            if let Some(to) = &step.to {
+                let start = starts.remove(&step.from);
+                let start = start.unwrap_or_else(|| step.from.clone());
+                starts.insert(to.clone(), start);
+            }
+        }
+        self.targets = starts.into_iter().map(|(to, from)| (from, to)).collect();
     }
 
     /// What happens to the photos.

@@ -18,6 +18,7 @@ use crate::library::LibraryConfig;
 use crate::watch::Changes;
 
 mod edges;
+mod held;
 
 const LIMIT: Duration = Duration::from_secs(120);
 
@@ -193,6 +194,14 @@ impl Desk {
             to: self.path("out"),
             how,
         }
+    }
+
+    /// A move to a folder that counts as one on another drive.
+    fn to_other_drive(&self) -> Order {
+        let to = self.path("other drive");
+        fs::create_dir_all(&to).unwrap();
+        let how = How::Move;
+        Order::Transfer { to, how }
     }
 
     fn names(&self, folder: &str) -> Vec<String> {
@@ -689,7 +698,7 @@ fn the_app_can_end_while_a_drive_does_not_answer() {
     let mut desk = Desk::with(&["a.cr3", "b.cr3", "c.cr3"], Box::new(hook));
     desk.stops.push(stop.clone());
     let ids = desk.listed(3);
-    desk.start(&ids[..2], desk.to_out(How::Copy), false);
+    desk.start(&ids[..2], desk.to_other_drive(), false);
     desk.until(|_| stop.is_reached().then_some(()));
     desk.library.mark(&ids, rate(4));
     let limits = (Duration::from_millis(500), Duration::from_millis(500));
@@ -1077,7 +1086,11 @@ fn a_rating_given_during_a_repair_follows_the_photo_also_when_the_app_ends() {
 #[test]
 fn a_folder_is_shown_without_a_thread_for_files_and_after_a_panic_in_it() {
     let mut desk = Desk::new(&["a.cr3"]);
-    desk.library.files = FileWork::new(Some(FileWorker::without_thread()), None);
+    desk.library.files = FileWork::new(
+        Some(FileWorker::without_thread()),
+        None,
+        &desk.library.tools.outbox,
+    );
     desk.library.open(desk.path("in"), false);
     let ids = desk.listed(1);
     let order = desk.to_out(How::Move);
