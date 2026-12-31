@@ -34,7 +34,7 @@ use crate::unsaved::{self, Unsaved};
 const SORT_INTERVAL: Duration = Duration::from_millis(300);
 /// News from other threads within this time share a frame.
 const WAKE_DELAY: Duration = Duration::from_millis(20);
-const DECODER: &str = "culler-decoder";
+pub(crate) const DECODER: &str = "culler-decoder";
 
 /// Where things are. Tests give temporary folders.
 pub struct Config {

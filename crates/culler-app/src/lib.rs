@@ -3,6 +3,7 @@
 #![deny(unsafe_code)]
 
 pub mod app;
+pub mod bench;
 mod cache;
 pub mod command;
 pub mod icons;
