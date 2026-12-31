@@ -91,7 +91,10 @@ impl Config {
             settings_file,
             places,
             volumes: Arc::new(platform::volumes),
-            choose_folder: Arc::new(platform::choose_folder),
+            choose_folder: Arc::new(|start, chosen| {
+                let message = "Choose the folder that takes the place of this favorite.";
+                platform::choose_folder(&start, message, chosen);
+            }),
             icons: system(),
         }
     }
