@@ -13,6 +13,7 @@ mod focus;
 mod heif;
 mod helper;
 mod iptc;
+mod kept;
 mod meta;
 mod pages;
 mod protocol;
@@ -24,9 +25,11 @@ mod tiff;
 pub use client::{DecoderPool, Modest};
 pub use decode::{LARGE as LARGE_IMAGE, usual_bytes};
 pub use helper::helper_main;
+pub use kept::{KeepError, KeptRaw};
 pub use pages::{returnable, returnable_size};
 pub use sensor::{
-    MAX_SENSOR_PART, NEARLY_FULL, SENSOR_BLACK, SENSOR_RANGE, Sensor, SensorBuf, clipped_level,
+    FileStamp, MAX_PIECE, MAX_SENSOR_PART, NEARLY_FULL, SENSOR_BLACK, SENSOR_RANGE, Sensor,
+    SensorBuf, clipped_level,
 };
 
 /// Tightly packed 8-bit RGB pixels.

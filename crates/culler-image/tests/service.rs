@@ -1,6 +1,6 @@
 use culler_image::{
-    Decoded, DecoderPool, Frame, ImageError, LARGE_IMAGE, Modest, PixelBuf, Sensor, Want,
-    usual_bytes,
+    Decoded, DecoderPool, FileStamp, Frame, ImageError, KeepError, KeptRaw, LARGE_IMAGE, Modest,
+    PixelBuf, Sensor, Want, usual_bytes,
 };
 use image::{ExtendedColorType, ImageEncoder, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use std::io::Cursor;
@@ -2530,5 +2530,288 @@ fn reading_sensor_data_takes_modest_memory() {
         let peak = peak_of(&f, &part_request(path, [1000, 1000, 5200, 3500]));
         println!("photo {place}, a part: {peak} MB");
         assert!((50..450).contains(&peak), "photo {place}: {peak} MB");
+    }
+}
+
+const WHITE: [f32; 3] = [2.0, 1.0, 1.5];
+
+/// A mosaic with a different reading at each place, and a pattern in its black.
+fn varied() -> Vec<u8> {
+    let mosaic = Mosaic {
+        size: (240, 170),
+        active: (6, 8, 220, 150),
+        crop: (3, 2, 210, 141),
+        black: (3, 5, (0..15).map(|i| 1000 + 8 * i).collect()),
+        ..Mosaic::new(240, 170)
+    };
+    // Some of it is clipped.
+    mosaic.dng(|c, x, y| ((x * 97 + y * 61) % 12_500) as i32 + i32::from(c) * 200)
+}
+
+fn kept(pool: &DecoderPool, path: &Path) -> KeptRaw {
+    KeptRaw::new(pool, path.into(), FileStamp::of(path).unwrap())
+}
+
+const PLACE: Frame = Frame {
+    left: 8,
+    top: 4,
+    width: 100,
+    height: 60,
+};
+
+fn assert_failed(result: Result<Sensor, KeepError>, is_right: fn(&ImageError) -> bool) {
+    match result {
+        Err(KeepError::Failed(err)) if is_right(&err) => {}
+        _ => panic!("{result:?}"),
+    }
+}
+
+#[test]
+fn a_kept_photo_gives_pieces_without_its_file() {
+    let f = Fixture::new();
+    let path = f.write("a.dng", varied());
+    let kept = kept(&f.pool, &path);
+    let about = kept.keep().unwrap();
+    assert_eq!(about, f.pool.sensor_colors(&path).unwrap());
+    let piece = kept.piece(PLACE, 1, WHITE).unwrap();
+    let mut raw = culler_image::raw::RawFile::open(&path).unwrap();
+    assert_eq!(piece.pixels, raw.piece(PLACE, WHITE, 1).unwrap());
+    assert_eq!((piece.origin, piece.reduced), ((8, 4), 1));
+    assert_eq!(piece.neutral_for, Some(WHITE));
+
+    // Reduced pieces are parts of the reduced photo.
+    for by in [2, 4] {
+        let all = raw.sensor_for(by, WHITE).unwrap();
+        let reduced = kept.piece(PLACE, by, WHITE).unwrap();
+        assert_eq!((reduced.origin, reduced.reduced), ((8, 4), by));
+        assert_eq!(reduced.pixels.width, 100 / by);
+        let rows = reduced.pixels.rgb.chunks_exact(300 / by as usize);
+        for (y, row) in (4 / by..).zip(rows) {
+            let start = ((y * all.width + 8 / by) * 3) as usize;
+            assert_eq!(row, &all.rgb[start..start + row.len()], "{by}: {y}");
+        }
+    }
+
+    // The file does not matter any more.
+    let moved = f.dir.path().join("b.dng");
+    std::fs::rename(&path, &moved).unwrap();
+    assert_eq!(kept.piece(PLACE, 1, WHITE).unwrap(), piece);
+    f.write("a.dng", "another file");
+    assert_eq!(kept.piece(PLACE, 1, WHITE).unwrap(), piece);
+    std::fs::remove_file(&moved).unwrap();
+    let frames = [PLACE, Frame { left: 10, ..PLACE }];
+    let several = kept.pieces(&frames, 1, WHITE).unwrap();
+    assert_eq!(several[0], piece);
+    assert_eq!(several[1].origin, (10, 4));
+
+    // What makes no sense is refused, and harms nothing.
+    let is_refused = |err: &ImageError| matches!(err, ImageError::Unsupported(_));
+    for (frame, by) in [
+        (Frame { left: 9, ..PLACE }, 1),
+        (Frame { left: 200, ..PLACE }, 1),
+        (
+            Frame {
+                width: 101,
+                ..PLACE
+            },
+            2,
+        ),
+        (PLACE, 3),
+        (PLACE, 0),
+    ] {
+        assert_failed(kept.piece(frame, by, WHITE), is_refused);
+    }
+    assert_failed(kept.piece(PLACE, 1, [0.0, 1.0, 1.0]), is_refused);
+    assert_eq!(kept.piece(PLACE, 1, WHITE).unwrap(), piece);
+}
+
+/// Or a drive could not be ejected while one of its photos is looked at.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_file_of_a_kept_photo_is_closed() {
+    let f = Fixture::new();
+    let path = f.write("a.dng", varied());
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    let kept = kept(&pool, &path);
+    kept.keep().unwrap();
+    let pid = pids(f.dir.path()).remove(0);
+    let output = Command::new("/usr/sbin/lsof").args(["-p", &pid]).output();
+    let files = String::from_utf8_lossy(&output.unwrap().stdout).into_owned();
+    assert!(files.contains("culler-decoder"), "{files}");
+    assert!(!files.contains("a.dng"), "{files}");
+}
+
+#[test]
+fn a_kept_photo_does_not_occupy_the_pool() {
+    let f = Fixture::new();
+    let path = f.write("a.dng", varied());
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    let kept = kept(&pool, &path);
+    kept.keep().unwrap();
+    pool.metadata(&path).unwrap();
+    pool.metadata(&path).unwrap();
+    kept.piece(PLACE, 1, WHITE).unwrap();
+    let pids = pids(f.dir.path());
+    assert_eq!(pids.len(), 2);
+    drop(kept);
+    wait_for_end(&pids[0]);
+    assert!(is_running(&pids[1]));
+}
+
+fn kill(pid: &str) {
+    let status = Command::new("kill").args(["-9", pid]).status().unwrap();
+    assert!(status.success());
+    // Its number stays until the app looks at it.
+    std::thread::sleep(Duration::from_millis(200));
+}
+
+#[test]
+fn a_changed_file_is_not_kept() {
+    let f = Fixture::new();
+    let path = f.write("a.dng", varied());
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    let first = kept(&pool, &path);
+    let piece = first.piece(PLACE, 1, WHITE).unwrap();
+    // Replaced, and the helper crashes: the new file is not taken for the old one.
+    let mut other = varied();
+    other.push(0);
+    f.write("a.dng", other);
+    assert_eq!(first.piece(PLACE, 1, WHITE).unwrap(), piece);
+    kill(&pids(f.dir.path())[0]);
+    let result = first.piece(PLACE, 1, WHITE);
+    assert!(matches!(result, Err(KeepError::Changed)), "{result:?}");
+    // Also if only the time differs.
+    let second = kept(&pool, &path);
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    let day = Duration::from_secs(24 * 60 * 60);
+    file.set_modified(second.stamp().modified - day).unwrap();
+    assert!(matches!(second.keep(), Err(KeepError::Changed)));
+    // It is looked at again each time, so nothing is lost for good.
+    file.set_modified(second.stamp().modified).unwrap();
+    second.keep().unwrap();
+}
+
+#[test]
+fn a_kept_helper_that_ends_is_started_once_more() {
+    let f = Fixture::new();
+    let path = f.write("a.dng", varied());
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    let kept = kept(&pool, &path);
+    let piece = kept.piece(PLACE, 1, WHITE).unwrap();
+    // The photo was moved meanwhile, which only matters now.
+    let moved = f.dir.path().join("b.dng");
+    std::fs::rename(&path, &moved).unwrap();
+    kill(&pids(f.dir.path())[0]);
+    let is_gone = |err: &ImageError| matches!(err, ImageError::Io(err) if err.kind() == std::io::ErrorKind::NotFound);
+    assert_failed(kept.piece(PLACE, 1, WHITE), is_gone);
+    // That is no crash: once the file is found, it goes on.
+    kept.moved_to(moved);
+    assert_eq!(kept.piece(PLACE, 1, WHITE).unwrap(), piece);
+    let before = pids(f.dir.path());
+    kill(before.last().unwrap());
+    for _ in 0..3 {
+        let is_crash = |err: &ImageError| matches!(err, ImageError::Crashed(_));
+        assert_failed(kept.piece(PLACE, 1, WHITE), is_crash);
+    }
+    assert_eq!(pids(f.dir.path()), before);
+}
+
+#[test]
+fn a_piece_that_crashes_or_hangs_is_tried_twice() {
+    for name in ["piece-abort", "piece-hang"] {
+        let f = Fixture::new();
+        let path = f.write(&format!("{name}.test-command"), varied());
+        let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1)
+            .with_time_limit(Duration::from_secs(2));
+        let kept = kept(&pool, &path);
+        kept.keep().unwrap();
+        for _ in 0..2 {
+            assert_failed(kept.piece(PLACE, 1, WHITE), |err| {
+                matches!(err, ImageError::Crashed(_) | ImageError::Io(_))
+            });
+        }
+        let pids = pids(f.dir.path());
+        assert_eq!(pids.len(), 2, "{name}");
+        pids.iter().for_each(|pid| wait_for_end(pid));
+    }
+}
+
+#[test]
+fn damaged_and_foreign_files_are_not_kept() {
+    let f = Fixture::new();
+    let bytes = varied();
+    let png = encoded(&red_blue(16, 16), ImageFormat::Png);
+    for (name, bytes) in [
+        ("cut.dng", &bytes[..bytes.len() / 2]),
+        ("a.png", &png),
+        ("empty.cr3", &[]),
+    ] {
+        let kept = kept(&f.pool, &f.write(name, bytes));
+        assert!(matches!(kept.keep(), Err(KeepError::Failed(_))), "{name}");
+    }
+    let path = f.write("abort.test-command", &bytes);
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    assert_failed(kept(&pool, &path).keep(), |err| {
+        matches!(err, ImageError::Crashed(_))
+    });
+    assert_eq!(pids(f.dir.path()).len(), 2);
+}
+
+/// The user goes on while the helper hangs: nobody is held up, nothing is left,
+/// and nothing is started again.
+#[test]
+fn ending_does_not_wait_for_what_hangs() {
+    for name in ["hang", "piece-hang"] {
+        let f = Fixture::new();
+        let path = f.write(&format!("{name}.test-command"), varied());
+        let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+        let kept = kept(&pool, &path);
+        std::thread::scope(|scope| {
+            // The second waits for the first.
+            let ask = || (kept.piece(PLACE, 1, WHITE), Instant::now());
+            let waiting = [scope.spawn(ask), scope.spawn(ask)];
+            std::thread::sleep(Duration::from_millis(1500));
+            let start = Instant::now();
+            kept.end();
+            let took = start.elapsed();
+            assert!(took < Duration::from_millis(50), "{took:?}");
+            for thread in waiting {
+                let (result, at) = thread.join().unwrap();
+                assert!(matches!(result, Err(KeepError::Ended)), "{result:?}");
+                // 0.1 seconds, and some for a busy Mac.
+                let took = at.saturating_duration_since(start);
+                assert!(took < Duration::from_millis(500), "{name}: {took:?}");
+            }
+        });
+        assert!(matches!(kept.keep(), Err(KeepError::Ended)));
+        let pids = pids(f.dir.path());
+        assert_eq!(pids.len(), 1, "{name}");
+        wait_for_end(&pids[0]);
+    }
+}
+
+/// Also when it comes while the helper is only being started.
+#[test]
+fn ending_at_any_moment_leaves_no_helper() {
+    let f = Fixture::new();
+    let path = f.write("a.dng", varied());
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    for wait in 0..12 {
+        let kept = kept(&pool, &path);
+        std::thread::scope(|scope| {
+            let thread = scope.spawn(|| kept.piece(PLACE, 1, WHITE));
+            std::thread::sleep(Duration::from_millis(wait * 5));
+            kept.end();
+            let result = thread.join().unwrap();
+            assert!(
+                matches!(result, Ok(_) | Err(KeepError::Ended)),
+                "{result:?}"
+            );
+        });
+        // Kept until here, so that it is not its end that ends the helper.
+        std::thread::sleep(Duration::from_millis(100));
+        if f.dir.path().join("pids").exists() {
+            pids(f.dir.path()).iter().for_each(|pid| wait_for_end(pid));
+        }
     }
 }

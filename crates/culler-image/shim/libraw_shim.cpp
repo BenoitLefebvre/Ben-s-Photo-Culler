@@ -54,7 +54,9 @@ struct shim_raw {
   Reader lib;
   shim_info info{}; // as the file was opened
   bool unpacked = false;
-  int sensor_by = 0; // set once shim_sensor has checked everything
+  // Set once shim_sensor has checked everything.
+  int sensor_by = 0;
+  uint32_t sensor_left = 0, sensor_top = 0, sensor_width = 0, sensor_height = 0;
 };
 
 namespace {
@@ -214,13 +216,15 @@ struct Mosaic {
     return cblack[6 + size_t((top + row) % cblack[4]) * cblack[5] + (left + column) % cblack[5]];
   }
 
-  // The part of black that a pattern adds, for the pixels of one row.
-  void add_black_pattern(uint32_t row, uint32_t by, std::vector<uint64_t> &sums) const {
+  // The part of black that a pattern adds, for the pixels of one row from an even
+  // column on.
+  void add_black_pattern(uint32_t row, uint32_t column, uint32_t by,
+                         std::vector<uint64_t> &sums) const {
     const unsigned *cblack = data.color.cblack;
     const unsigned columns = cblack[5];
     const unsigned *line = cblack + 6 + size_t((top + row) % cblack[4]) * columns;
     uint64_t *sum = sums.data() + (row & 1) * 2;
-    uint32_t at = left % columns;
+    uint32_t at = (left + column) % columns;
     for (size_t x = 0; x < sums.size() / 4; x++, sum += 4)
       for (uint32_t i = 0; i < by; i++) {
         sum[i & 1] += line[at];
@@ -386,19 +390,34 @@ int shim_decode_rows(shim_raw *raw, uint32_t top, uint32_t rows, uint16_t *dst) 
 
 void shim_decode_free(shim_raw *raw) { raw->lib.free_image(); }
 
-int shim_sensor(shim_raw *raw, int by, uint32_t *width, uint32_t *height) {
+int shim_keep(shim_raw *raw) {
+  return guarded([&]() -> int {
+    if (int err = open_mosaic(raw))
+      return err;
+    raw->lib.recycle_datastream();
+    return 0;
+  });
+}
+
+int shim_sensor(shim_raw *raw, int by, uint32_t left, uint32_t top, uint32_t *width,
+                uint32_t *height) {
   return guarded([&]() -> int {
     raw->sensor_by = 0;
     const shim_info &info = raw->info;
-    if (by < 2 || by % 2)
+    if (by < 2 || by % 2 || left % 2 || top % 2 || left >= info.frame_width ||
+        top >= info.frame_height)
       return LIBRAW_NOT_IMPLEMENTED;
     if (int err = open_mosaic(raw))
       return err;
-    *width = info.frame_width / by;
-    *height = info.frame_height / by;
+    *width = std::min(*width, (info.frame_width - left) / by);
+    *height = std::min(*height, (info.frame_height - top) / by);
     if (!*width || !*height)
       return LIBRAW_NOT_IMPLEMENTED;
     raw->sensor_by = by;
+    raw->sensor_left = left;
+    raw->sensor_top = top;
+    raw->sensor_width = *width;
+    raw->sensor_height = *height;
     return 0;
   });
 }
@@ -411,8 +430,8 @@ int shim_sensor_copy(shim_raw *raw, const float *multipliers, float limit, float
     const Mosaic mosaic(*raw);
     const auto &levels = mosaic.data.color;
     const uint32_t by = raw->sensor_by;
-    const uint32_t width = raw->info.frame_width / by;
-    const uint32_t height = raw->info.frame_height / by;
+    const uint32_t left = raw->sensor_left, top = raw->sensor_top;
+    const uint32_t width = raw->sensor_width, height = raw->sensor_height;
     const double count = double(by / 2) * (by / 2);
     const double white = levels.maximum;
 
@@ -433,10 +452,10 @@ int shim_sensor_copy(shim_raw *raw, const float *multipliers, float limit, float
       double level[3] = {};
       for (int place = 0; place < 4; place++) {
         const uint32_t y = row + (place >> 1), x = column + (place & 1);
-        const double dark = black[place] + (pattern.empty() ? 0 : mosaic.black_pattern(y, x));
+        const double dark = black[place] + (pattern.empty() ? 0 : mosaic.black_pattern(y, left + x));
         if (!(white > dark))
           return; // found again below
-        level[color[place]] += (mosaic.row(y)[x] - dark) / (white - dark);
+        level[color[place]] += (mosaic.row(y)[left + x] - dark) / (white - dark);
       }
       level[1] /= 2;
       const double most = std::max({level[0], level[1], level[2]});
@@ -452,8 +471,9 @@ int shim_sensor_copy(shim_raw *raw, const float *multipliers, float limit, float
     for (uint32_t y = 0; y < height; y++) {
       std::fill(sums.begin(), sums.end(), 0);
       std::fill(pattern.begin(), pattern.end(), 0);
-      for (uint32_t row = y * by; row < (y + 1) * by; row++) {
-        const uint16_t *from = mosaic.row(row);
+      const uint32_t first = top + y * by;
+      for (uint32_t row = first; row < first + by; row++) {
+        const uint16_t *from = mosaic.row(row) + left;
         uint64_t *sum = sums.data() + (row & 1) * 2;
         for (uint32_t x = 0; x < width; x++, sum += 4) {
           uint64_t even = 0, odd = 0;
@@ -465,13 +485,13 @@ int shim_sensor_copy(shim_raw *raw, const float *multipliers, float limit, float
           sum[1] += odd;
         }
         if (!pattern.empty())
-          mosaic.add_black_pattern(row, by, pattern);
+          mosaic.add_black_pattern(row, left, by, pattern);
       }
       if (multipliers) {
         std::fill(neutral.begin(), neutral.end(), 0);
         const uint32_t columns = width * by;
-        for (uint32_t row = y * by; row < (y + 1) * by; row += 2) {
-          const uint16_t *upper = mosaic.row(row), *lower = mosaic.row(row + 1);
+        for (uint32_t row = first; row < first + by; row += 2) {
+          const uint16_t *upper = mosaic.row(row) + left, *lower = mosaic.row(row + 1) + left;
           // Quick to find out, and true for few rows.
           uint16_t most = 0;
           for (uint32_t x = 0; x < columns; x++)

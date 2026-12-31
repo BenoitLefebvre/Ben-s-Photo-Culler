@@ -1,7 +1,8 @@
 //! The messages between the app and its helper process.
 //!
 //! A request is its length (u32), its number (u64), what is wanted (u8), the
-//! smallest long edge (u32), whether the image may be large (u8) and the path.
+//! smallest long edge (u32), whether the image may be large (u8), what else that
+//! kind of request needs, and the path.
 //! A reply is its length (u32), the number of the request it answers (u64),
 //! perhaps with `SPENT`, and its content; the pixels of an image or of sensor
 //! data come after that, uncounted, because their number follows from its size.
@@ -11,12 +12,13 @@
 //! before anything is read into memory.
 
 use crate::pages;
-use crate::sensor::Extent;
+use crate::sensor::{Extent, FileStamp, Piece};
 use crate::{
     ColorMode, Decoded, FocusArea, Frame, ImageError, Metadata, PixelBuf, Sensor, SensorBuf, Want,
 };
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
 /// Longer than any path a system accepts.
 const MAX_REQUEST: usize = 8 << 10;
@@ -44,6 +46,14 @@ pub(crate) enum Request {
     },
     /// Only to see whether the helper works.
     Ping,
+    /// Keep the sensor data of a RAW photo, for `Piece`. Answered by what is known
+    /// about it, without pixels.
+    Keep {
+        path: PathBuf,
+        stamp: FileStamp,
+    },
+    /// A piece of the photo that is kept.
+    Piece(Piece),
 }
 
 #[derive(Debug)]
@@ -55,6 +65,8 @@ pub(crate) enum Reply {
     Pong,
     /// Decoding would take about so many bytes, and the request did not allow that.
     Large(u64),
+    /// The file is not the one that was meant.
+    Changed,
 }
 
 fn malformed(what: &str) -> io::Error {
@@ -85,6 +97,8 @@ pub(crate) fn write_request(to: &mut impl Write, id: u64, request: &Request) -> 
         },
         Request::Metadata(path) => (2, 0, false, path.as_path()),
         Request::Ping => (3, 0, false, nowhere),
+        Request::Keep { path, .. } => (8, 0, false, path.as_path()),
+        Request::Piece(piece) => (9, piece.by, false, nowhere),
         Request::Sensor {
             path,
             extent,
@@ -106,9 +120,21 @@ pub(crate) fn write_request(to: &mut impl Write, id: u64, request: &Request) -> 
             extent: Extent::Part(part),
             ..
         } => {
-            for number in [part.left, part.top, part.width, part.height] {
-                body.extend(number.to_le_bytes());
-            }
+            put_frame(&mut body, part);
+        }
+        Request::Keep { stamp, .. } => {
+            body.extend(stamp.size.to_le_bytes());
+            let (is_before, time) = match stamp.modified.duration_since(UNIX_EPOCH) {
+                Ok(since) => (false, since),
+                Err(before) => (true, before.duration()),
+            };
+            body.push(is_before.into());
+            body.extend(time.as_secs().to_le_bytes());
+            body.extend(time.subsec_nanos().to_le_bytes());
+        }
+        Request::Piece(piece) => {
+            put_frame(&mut body, &piece.frame);
+            put_three(&mut body, &piece.multipliers);
         }
         Request::Sensor {
             extent: Extent::WholeFor { multipliers, .. },
@@ -136,12 +162,7 @@ pub(crate) fn read_request(from: &mut impl Read) -> io::Result<Option<(u64, Requ
     let allow_large = f.u8()? == 1;
     let modest = if code < 2 { f.u64()? } else { 0 };
     let extent = match code {
-        5 => Extent::Part(Frame {
-            left: f.u32()?,
-            top: f.u32()?,
-            width: f.u32()?,
-            height: f.u32()?,
-        }),
+        5 => Extent::Part(f.frame()?),
         6 => Extent::WholeFor {
             min_edge,
             multipliers: f.three()?,
@@ -149,7 +170,20 @@ pub(crate) fn read_request(from: &mut impl Read) -> io::Result<Option<(u64, Requ
         7 => Extent::Nothing,
         _ => Extent::Whole { min_edge },
     };
+    if code == 9 {
+        let piece = Piece {
+            by: min_edge,
+            frame: f.frame()?,
+            multipliers: f.three()?,
+        };
+        f.end()?;
+        return Ok(Some((id, Request::Piece(piece))));
+    }
+    let stamp = if code == 8 { Some(f.stamp()?) } else { None };
     let path = path_from_bytes(f.0);
+    if let Some(stamp) = stamp {
+        return Ok(Some((id, Request::Keep { path, stamp })));
+    }
     let image = |want| Request::Image {
         path: path.clone(),
         want,
@@ -206,6 +240,7 @@ pub(crate) fn write_reply(to: &mut impl Write, id: u64, reply: &Reply) -> io::Re
             body.push(4);
             body.extend(bytes.to_le_bytes());
         }
+        Reply::Changed => body.push(6),
         Reply::Sensor(sensor) => {
             let rgb = &sensor.pixels.rgb;
             if sensor_samples(sensor) != Some(rgb.len()) {
@@ -279,6 +314,10 @@ pub(crate) fn read_reply(from: &mut impl Read) -> io::Result<(u64, Reply)> {
             sensor.pixels.rgb = read_samples(from, count)?;
             Reply::Sensor(Box::new(sensor))
         }
+        6 => {
+            f.end()?;
+            Reply::Changed
+        }
         _ => return Err(malformed("reply")),
     };
     Ok((id, reply))
@@ -288,24 +327,22 @@ pub(crate) fn read_reply(from: &mut impl Read) -> io::Result<(u64, Reply)> {
 fn sensor_samples(sensor: &Sensor) -> Option<usize> {
     let SensorBuf { width, height, .. } = sensor.pixels;
     let ((left, top), full_size) = (sensor.origin, sensor.full_size);
+    let by = sensor.reduced;
+    if by == 0 {
+        return ((width, height, left, top) == (0, 0, 0, 0)).then_some(0);
+    }
     let part = Frame {
         left,
         top,
-        width,
-        height,
+        width: width.checked_mul(by)?,
+        height: height.checked_mul(by)?,
     };
-    if sensor.reduced == 0 {
-        return ((width, height, left, top) == (0, 0, 0, 0)).then_some(0);
-    }
-    let makes_sense = match sensor.reduced {
-        1 => part.is_inside(full_size) && left.is_multiple_of(2) && top.is_multiple_of(2),
-        by => {
-            by.is_multiple_of(2)
-                && (left, top) == (0, 0)
-                && (width, height) == (full_size.0 / by, full_size.1 / by)
-        }
-    };
-    if !makes_sense {
+    let squares = if by == 1 { 2 } else { by };
+    if !squares.is_multiple_of(2)
+        || !part.is_inside(full_size)
+        || !left.is_multiple_of(squares)
+        || !top.is_multiple_of(squares)
+    {
         return None;
     }
     let count = (u64::from(width) * u64::from(height)).checked_mul(3)?;
@@ -392,6 +429,12 @@ fn put_option<T>(out: &mut Vec<u8>, value: Option<T>, put: impl Fn(&mut Vec<u8>,
     out.push(value.is_some().into());
     if let Some(value) = value {
         put(out, value);
+    }
+}
+
+fn put_frame(out: &mut Vec<u8>, frame: &Frame) {
+    for number in [frame.left, frame.top, frame.width, frame.height] {
+        out.extend(number.to_le_bytes());
     }
 }
 
@@ -533,6 +576,30 @@ impl<'a> Fields<'a> {
             .ok_or_else(|| malformed("message"))?;
         self.0 = rest;
         Ok(taken)
+    }
+
+    fn frame(&mut self) -> io::Result<Frame> {
+        Ok(Frame {
+            left: self.u32()?,
+            top: self.u32()?,
+            width: self.u32()?,
+            height: self.u32()?,
+        })
+    }
+
+    fn stamp(&mut self) -> io::Result<FileStamp> {
+        let size = self.u64()?;
+        let is_before = self.u8()? == 1;
+        let (seconds, nanos) = (self.u64()?, self.u32()?);
+        let time = Duration::from_secs(seconds).checked_add(Duration::from_nanos(nanos.into()));
+        let modified = time.and_then(|time| match is_before {
+            true => UNIX_EPOCH.checked_sub(time),
+            false => UNIX_EPOCH.checked_add(time),
+        });
+        Ok(FileStamp {
+            size,
+            modified: modified.ok_or_else(|| malformed("time"))?,
+        })
     }
 
     fn array<const N: usize>(&mut self) -> io::Result<[u8; N]> {
@@ -806,6 +873,30 @@ mod tests {
                 allow_large: false,
             },
             Request::Ping,
+            Request::Keep {
+                path: "g".into(),
+                stamp: FileStamp {
+                    size: 1 << 40,
+                    modified: UNIX_EPOCH + Duration::new(1_800_000_000, 123_456_789),
+                },
+            },
+            Request::Keep {
+                path: "h".into(),
+                stamp: FileStamp {
+                    size: 0,
+                    modified: UNIX_EPOCH - Duration::new(5, 7),
+                },
+            },
+            Request::Piece(Piece {
+                by: 2,
+                frame: Frame {
+                    left: 2,
+                    top: 70_000,
+                    width: 1024,
+                    height: 4,
+                },
+                multipliers: [1.9, 1.0, 1.5],
+            }),
         ];
         let mut bytes = Vec::new();
         for (id, request) in (1..).zip(&requests) {
@@ -839,6 +930,10 @@ mod tests {
         assert!(matches!(
             read_reply(&mut &sent(&Reply::Large(9))[..]),
             Ok((7, Reply::Large(9)))
+        ));
+        assert!(matches!(
+            read_reply(&mut &sent(&Reply::Changed)[..]),
+            Ok((7, Reply::Changed))
         ));
     }
 
@@ -889,6 +984,13 @@ mod tests {
         assert_arrives(Sensor {
             origin: (100, 6),
             full_size: (105, 9),
+            ..sensor(5, 3)
+        });
+        // A part of a reduced photo.
+        assert_arrives(Sensor {
+            origin: (100, 6),
+            reduced: 2,
+            full_size: (111, 13),
             ..sensor(5, 3)
         });
         // Longer than is sent at once.
@@ -952,8 +1054,9 @@ mod tests {
         refused(&[(6, 2)]);
         refused(&[(5, u32::MAX - 1)]);
         refused(&[(5, 1), (0, 2)]);
-        // Only every sensor pixel is read in parts.
+        // The same with squares of 2 x 2, or of 4 x 4 at an odd place for them.
         refused(&[(2, 2), (0, 2), (1, 2), (5, 2), (3, 5), (4, 5)]);
+        refused(&[(2, 4), (0, 1), (1, 1), (5, 2), (3, 8), (4, 8)]);
         // Consistent, but nothing or more than any image.
         refused(&[(0, 0), (3, 0)]);
         refused(&[(0, 20_000), (3, 20_000), (1, 20_000), (4, 20_000)]);
@@ -992,7 +1095,7 @@ mod tests {
     fn other_replies_keep_their_limit() {
         let mut bytes = (MAX_REPLY as u32 + 1).to_le_bytes().to_vec();
         bytes.extend(7u64.to_le_bytes());
-        for code in 0..6 {
+        for code in 0..7 {
             bytes.truncate(12);
             bytes.push(code);
             let err = read_reply(&mut (&bytes[..]).chain(io::repeat(0))).unwrap_err();

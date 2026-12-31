@@ -2,8 +2,10 @@
 //! the helper process.
 
 use crate::decode::{Budget, Kind, Stop, identify};
+use crate::raw::RawFile;
 use crate::{Frame, ImageError, RawInfo};
 use std::path::Path;
+use std::time::SystemTime;
 
 /// 16-bit camera color: 2000 is black, 62000 the level at which the sensor is full.
 ///
@@ -53,13 +55,35 @@ pub(crate) enum Extent {
     Nothing,
 }
 
+impl Extent {
+    /// Whether this is what was asked for.
+    pub fn is_answer(&self, sensor: &Sensor) -> bool {
+        let SensorBuf { width, height, .. } = sensor.pixels;
+        let by = sensor.reduced;
+        match *self {
+            Extent::Whole { .. } | Extent::WholeFor { .. } => {
+                let (full_width, full_height) = sensor.full_size;
+                by > 1
+                    && sensor.origin == (0, 0)
+                    && (width, height) == (full_width / by, full_height / by)
+            }
+            Extent::Part(part) => {
+                by == 1
+                    && sensor.origin == (part.left, part.top)
+                    && (width, height) == (part.width, part.height)
+            }
+            Extent::Nothing => by == 0,
+        }
+    }
+}
+
 /// The sensor data of a RAW photo, and what is needed to develop it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sensor {
-    /// Unrotated and uncropped: the whole photo, or a part of it if
-    /// [`Self::reduced`] is 1.
+    /// Unrotated and uncropped: the whole photo or a part of it.
     pub pixels: SensorBuf,
-    /// Where the part starts in the photo. Even numbers, 0 for the whole.
+    /// Where the part starts in the photo, in sensor pixels. Even numbers, 0 for
+    /// the whole.
     pub origin: (u32, u32),
     /// Sensor pixels per pixel along each edge, 1 or even. What does not fill
     /// a pixel at the right and the bottom is left out. 0 if there are no
@@ -118,17 +142,39 @@ pub(crate) fn check_part(part: Frame, full_size: (u32, u32)) -> Result<(), Image
     Ok(())
 }
 
-pub(crate) fn sensor(path: &Path, extent: Extent, budget: &Budget) -> Result<Sensor, Stop> {
-    let mut raw = match identify(path)? {
-        Kind::Raw(raw, _) => raw,
-        Kind::RejectedRaw(err, _) => return Err(err.into()),
-        _ => return Err(ImageError::Unsupported("not a RAW photo".into()).into()),
-    };
-    let info = raw.info().clone();
-    let full_size = (info.frame.width, info.frame.height);
+/// Everything that [`Sensor`] says except for the pixels.
+fn about(info: &RawInfo) -> Result<Sensor, ImageError> {
     let multipliers = multipliers(info.as_shot_mul)
         .filter(|_| is_usable(&info.cam_xyz))
         .ok_or_else(|| ImageError::Unsupported("the camera's colors are not known".into()))?;
+    Ok(Sensor {
+        pixels: SensorBuf::default(),
+        origin: (0, 0),
+        reduced: 0,
+        neutral_for: None,
+        full_size: (info.frame.width, info.frame.height),
+        orientation: info.orientation,
+        multipliers,
+        cam_xyz: info.cam_xyz,
+        as_shot: info.as_shot_kelvin.zip(info.as_shot_tint),
+        model: info.model.clone(),
+        lens: info.lens.clone(),
+    })
+}
+
+fn open(path: &Path) -> Result<Box<RawFile>, Stop> {
+    match identify(path)? {
+        Kind::Raw(raw, _) => Ok(raw),
+        Kind::RejectedRaw(err, _) => Err(err.into()),
+        _ => Err(ImageError::Unsupported("not a RAW photo".into()).into()),
+    }
+}
+
+pub(crate) fn sensor(path: &Path, extent: Extent, budget: &Budget) -> Result<Sensor, Stop> {
+    let mut raw = open(path)?;
+    let info = raw.info().clone();
+    let about = about(&info)?;
+    let full_size = about.full_size;
     let mut neutral_for = None;
     let (pixels, origin, reduced) = match extent {
         Extent::Nothing => (SensorBuf::default(), (0, 0), 0),
@@ -150,7 +196,7 @@ pub(crate) fn sensor(path: &Path, extent: Extent, budget: &Budget) -> Result<Sen
             check_part(part, full_size)?;
             let result = 6 * u64::from(part.width) * u64::from(part.height);
             budget.check(mosaic_bytes(&info) + result)?;
-            let pixels = raw.sensor_part(part, multipliers)?;
+            let pixels = raw.sensor_part(part, about.multipliers)?;
             (pixels, (part.left, part.top), 1)
         }
     };
@@ -159,14 +205,121 @@ pub(crate) fn sensor(path: &Path, extent: Extent, budget: &Budget) -> Result<Sen
         origin,
         reduced,
         neutral_for,
-        full_size,
-        orientation: info.orientation,
-        multipliers,
-        cam_xyz: info.cam_xyz,
-        as_shot: info.as_shot_kelvin.zip(info.as_shot_tint),
-        model: info.model,
-        lens: info.lens,
+        ..about
     })
+}
+
+/// How a file was when the app looked at it last.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FileStamp {
+    pub size: u64,
+    pub modified: SystemTime,
+}
+
+impl FileStamp {
+    pub fn of(path: &Path) -> std::io::Result<FileStamp> {
+        let metadata = std::fs::metadata(path)?;
+        Ok(FileStamp {
+            size: metadata.len(),
+            modified: metadata.modified()?,
+        })
+    }
+}
+
+/// A part of a photo that is kept in memory: every sensor pixel, or averages of
+/// `by` x `by` with an even `by`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Piece {
+    pub by: u32,
+    /// In sensor pixels, and in multiples of `by`, or of 2 if that is 1.
+    pub frame: Frame,
+    /// The white balance for which clipped highlights are neutral.
+    pub multipliers: [f32; 3],
+}
+
+/// The most pixels that a piece may have. More is asked for in several.
+pub const MAX_PIECE: u64 = 16_000_000;
+
+/// The sensor data of one photo in memory, with its file closed.
+pub(crate) struct Kept {
+    raw: Box<RawFile>,
+    pub about: Sensor,
+}
+
+impl Kept {
+    /// `None` if the file is not, or no longer, as `stamp` says.
+    pub fn new(path: &Path, stamp: &FileStamp) -> Result<Option<Kept>, ImageError> {
+        /// More than any camera's. The rest of what the helper may take is for
+        /// pieces.
+        const MOST: u64 = 500_000_000;
+        if FileStamp::of(path)? != *stamp {
+            return Ok(None);
+        }
+        let refused = |stop| match stop {
+            Stop::Failed(err) => err,
+            Stop::Large(_) => ImageError::Unsupported("the photo is too large".into()),
+        };
+        let mut raw = open(path).map_err(refused)?;
+        if mosaic_bytes(raw.info()) > MOST {
+            return Err(refused(Stop::Large(0)));
+        }
+        let about = about(raw.info())?;
+        raw.keep()?;
+        if FileStamp::of(path)? != *stamp {
+            return Ok(None);
+        }
+        Ok(Some(Kept { raw, about }))
+    }
+
+    pub fn piece(&mut self, piece: &Piece) -> Result<Sensor, ImageError> {
+        /// For filling in colors.
+        const THREADS: usize = 4;
+        let Piece {
+            by,
+            frame,
+            multipliers,
+        } = *piece;
+        check_piece(piece, self.about.full_size)?;
+        let pixels = match by {
+            1 => self.raw.piece(frame, multipliers, THREADS)?,
+            _ => self.raw.sensor_for_part(by, frame, multipliers)?,
+        };
+        Ok(Sensor {
+            pixels,
+            origin: (frame.left, frame.top),
+            reduced: by,
+            neutral_for: Some(multipliers),
+            ..self.about.clone()
+        })
+    }
+}
+
+/// Whether a photo of this size has such a piece, and it is not too large.
+pub(crate) fn check_piece(piece: &Piece, full_size: (u32, u32)) -> Result<(), ImageError> {
+    let wrong = |what: &str| Err(ImageError::Unsupported(what.into()));
+    let Piece { by, frame, .. } = *piece;
+    if !frame.is_inside(full_size) {
+        return wrong("this is not a part of the photo");
+    }
+    let is_whole = |number: u32| number.is_multiple_of(by);
+    let is_even = frame.left.is_multiple_of(2) && frame.top.is_multiple_of(2);
+    let is_sound = match by {
+        1 => is_even,
+        _ => {
+            by != 0
+                && by.is_multiple_of(2)
+                && [frame.left, frame.top, frame.width, frame.height]
+                    .into_iter()
+                    .all(is_whole)
+        }
+    };
+    if !is_sound {
+        return wrong("a piece must consist of whole squares");
+    }
+    if u64::from(frame.width / by) * u64::from(frame.height / by) > MAX_PIECE {
+        return wrong("this piece of the photo is too large");
+    }
+    Ok(())
 }
 
 fn multipliers([red, green, blue, _]: [f32; 4]) -> Option<[f32; 3]> {
@@ -255,6 +408,32 @@ mod tests {
         assert!(!check(0, 0, 0, 4) && !check(0, 0, 4, 0));
         assert!(!check(1, 0, 4, 4) && !check(0, 1, 4, 4));
         assert!(!check(0, 0, 11_648, 8_736) && check(0, 0, 5_000, 5_600));
+    }
+
+    #[test]
+    fn pieces_consist_of_whole_squares() {
+        let full = (11_648, 8_736);
+        let check = |by, left, top, width, height| {
+            let piece = Piece {
+                by,
+                frame: Frame {
+                    left,
+                    top,
+                    width,
+                    height,
+                },
+                multipliers: [1.0; 3],
+            };
+            check_piece(&piece, full).is_ok()
+        };
+        assert!(check(1, 2, 4, 5, 7) && check(2, 2, 4, 6, 8) && check(4, 4, 8, 4, 12));
+        assert!(!check(1, 1, 4, 5, 7) && !check(2, 2, 4, 5, 8) && !check(4, 2, 8, 4, 4));
+        assert!(!check(0, 0, 0, 4, 4) && !check(3, 0, 0, 6, 6));
+        // Past an edge, nothing, and too much.
+        assert!(!check(2, 11_646, 0, 4, 4) && !check(2, u32::MAX - 1, 0, 4, 4));
+        assert!(!check(2, 0, 0, 0, 4) && !check(4, 0, 0, 4, 0));
+        assert!(check(1, 0, 0, 4_000, 4_000) && !check(1, 0, 0, 4_002, 4_000));
+        assert!(check(2, 0, 0, 8_000, 8_000) && !check(2, 0, 0, 11_648, 8_736));
     }
 
     #[test]

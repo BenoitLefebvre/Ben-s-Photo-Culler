@@ -5,11 +5,13 @@ use crate::decode::{Budget, Stop};
 use crate::protocol::{
     MAX_REPLY, Reply, Request, SPENT, TOO_LARGE_STATUS, read_request, write_reply,
 };
-use crate::{decode, meta, sensor};
+use crate::sensor::Kept;
+use crate::{ImageError, decode, meta, sensor};
 use std::fs::File;
 use std::io::{self, BufWriter};
 use std::os::fd::AsFd;
 use std::os::unix::process::parent_id;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -26,6 +28,9 @@ pub fn helper_main() -> ! {
         std::process::exit(1)
     };
     let mut output = BufWriter::new(output);
+    let mut kept = None;
+    // Only for test commands.
+    let mut kept_path = PathBuf::new();
     // A broken stream means the app is gone, as does its end.
     while let Ok(Some((id, request))) = read_request(&mut input) {
         let allow_large = matches!(
@@ -40,9 +45,12 @@ pub fn helper_main() -> ! {
         );
         ALLOW_LARGE.store(allow_large, Ordering::Relaxed);
         if allow_test_commands {
-            run_test_command(&request);
+            run_test_command(&request, &kept_path);
+            if let Request::Keep { path, .. } = &request {
+                kept_path.clone_from(path);
+            }
         }
-        let reply = answer(&request);
+        let reply = answer(&request, &mut kept);
         let id = if is_spent() { id | SPENT } else { id };
         if write_reply(&mut output, id, &reply).is_err() {
             break;
@@ -125,7 +133,7 @@ fn private_output() -> io::Result<File> {
     Ok(private.into())
 }
 
-fn answer(request: &Request) -> Reply {
+fn answer(request: &Request, kept: &mut Option<Kept>) -> Reply {
     match request {
         Request::Image {
             path,
@@ -162,6 +170,23 @@ fn answer(request: &Request) -> Reply {
             }
         }
         Request::Ping => Reply::Pong,
+        Request::Keep { path, stamp } => {
+            // Before the next one takes its memory.
+            *kept = None;
+            match Kept::new(path, stamp) {
+                Ok(Some(new)) => Reply::Sensor(Box::new(kept.insert(new).about.clone())),
+                Ok(None) => Reply::Changed,
+                Err(err) => Reply::Failed(err),
+            }
+        }
+        Request::Piece(piece) => {
+            let nothing = || ImageError::Decoder("no photo is kept".into());
+            let sensor = kept.as_mut().ok_or_else(nothing);
+            match sensor.and_then(|kept| kept.piece(piece)) {
+                Ok(sensor) => Reply::Sensor(Box::new(sensor)),
+                Err(err) => Reply::Failed(err),
+            }
+        }
     }
 }
 
@@ -181,9 +206,20 @@ fn take(bytes: usize, leaks: bool) {
     }
 }
 
-fn run_test_command(request: &Request) {
-    let (Request::Image { path, .. } | Request::Metadata(path) | Request::Sensor { path, .. }) =
-        request
+fn run_test_command(request: &Request, kept_path: &std::path::Path) {
+    if let Request::Piece(_) = request {
+        if kept_path.ends_with("piece-abort.test-command") {
+            std::process::abort();
+        }
+        if kept_path.ends_with("piece-hang.test-command") {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+        return;
+    }
+    let (Request::Image { path, .. }
+    | Request::Metadata(path)
+    | Request::Sensor { path, .. }
+    | Request::Keep { path, .. }) = request
     else {
         return;
     };
