@@ -429,6 +429,18 @@ mod tests {
         }
     }
 
+    /// A gray ramp from 2^-12 to 2^2, encoded, after checking its order.
+    fn ordered_ramp(p: &Params) -> Vec<f32> {
+        let tone = Tone::new(p, 0.0);
+        let ramp: Vec<f32> = (0..512)
+            .map(|i| -12.0 + 14.0 * i as f32 / 511.0)
+            .map(|log| tone.finish([(log + tone.area_gain(log)).exp2(); 3])[1])
+            .map(encode)
+            .collect();
+        assert!(ramp.windows(2).all(|w| w[0] <= w[1]), "{p:?}");
+        ramp
+    }
+
     #[test]
     fn tones_keep_their_order_at_the_extremes() {
         // Every slider at an end or untouched.
@@ -438,14 +450,56 @@ mod tests {
                 let choice = combination / 3_usize.pow(i as u32) % 3;
                 *field(&mut p) = [0.0, -100.0, 100.0][choice];
             }
-            let tone = Tone::new(&p, 0.0);
-            let ramp: Vec<f32> = (0..512)
-                .map(|i| -12.0 + 14.0 * i as f32 / 511.0)
-                .map(|log| tone.finish([(log + tone.area_gain(log)).exp2(); 3])[1])
-                .collect();
-            assert!(ramp.windows(2).all(|w| w[0] <= w[1]), "{p:?}");
+            let ramp = ordered_ramp(&p);
             // Not all one tone either.
-            assert!(encode(ramp[511]) - encode(ramp[0]) > 0.3, "{p:?}");
+            assert!(ramp[511] - ramp[0] > 0.3, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn curves_keep_the_order_of_tones() {
+        let curves = [
+            vec![],
+            // Soft, steep in the middle, and faded.
+            vec![(0.0, 0.0), (64.0, 50.0), (190.0, 205.0), (255.0, 255.0)],
+            vec![(0.0, 0.0), (120.0, 5.0), (135.0, 250.0), (255.0, 255.0)],
+            vec![(0.0, 40.0), (128.0, 128.0), (255.0, 215.0)],
+        ];
+        // The parametric sliders at their ends, and the others all down, up,
+        // or untouched.
+        for ends in 0..16 {
+            let end = |i: usize| if ends >> i & 1 == 0 { -100.0 } else { 100.0 };
+            for others in [0.0, -100.0, 100.0] {
+                for curve in &curves {
+                    let mut p = Params {
+                        parametric: Parametric {
+                            shadows: end(0),
+                            darks: end(1),
+                            lights: end(2),
+                            highlights: end(3),
+                            ..Parametric::default()
+                        },
+                        curve: curve.clone(),
+                        ..Params::default()
+                    };
+                    for (_, field) in &TONES[..5] {
+                        *field(&mut p) = others;
+                    }
+                    let ramp = ordered_ramp(&p);
+                    assert!(ramp[511] > ramp[0], "{p:?}");
+                }
+            }
+        }
+        // Each parametric slider alone.
+        for field in [
+            (|p| &mut p.parametric.shadows) as Field,
+            |p| &mut p.parametric.darks,
+            |p| &mut p.parametric.highlights,
+        ] {
+            for value in [-100.0, 100.0] {
+                let ramp = ordered_ramp(&set(field, value));
+                assert!(ramp[511] - ramp[0] > 0.3, "{value}");
+            }
         }
     }
 
@@ -575,7 +629,14 @@ mod tests {
     #[test]
     fn edges_have_no_halo() {
         let (width, height) = (400, 300);
-        for (dark, bright) in [(0.01, 0.3), (0.003, 0.8)] {
+        // Edges of 1, 2, 3, about 5 and about 8 stops.
+        for (dark, bright) in [
+            (0.05, 0.1),
+            (0.05, 0.2),
+            (0.05, 0.4),
+            (0.01, 0.3),
+            (0.003, 0.8),
+        ] {
             let own = |x: usize, y: usize| {
                 let is_inside = (120..280).contains(&x) && (70..230).contains(&y);
                 if is_inside { bright } else { dark }
@@ -597,7 +658,10 @@ mod tests {
                 (level(200, 70 - 13), level(200, 5)),
                 (level(280 + 12, 150), level(395, 150)),
             ] {
-                assert!((near / far - 1.0).abs() < 0.02, "{near} {far}");
+                assert!(
+                    (near / far - 1.0).abs() < 0.02,
+                    "{near} {far} for {dark} to {bright}"
+                );
             }
         }
     }
