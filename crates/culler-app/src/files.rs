@@ -1,5 +1,150 @@
-//! Moving, copying and renaming photos.
+//! Moving, copying, renaming and trashing photos.
+//!
+//! `culler_core::files` decides what happens to which file. [`FileWorker`] looks
+//! at the disk for it and carries the plan out on a thread of its own, one photo
+//! with all its files at a time: all of them arrive, or all stay. Before it
+//! touches anything it notes in a journal what it is about to do. That file is
+//! there only while work is going on, so one found at the start of the app means
+//! that it was cut off: see [`leftover`] and [`repair_leftover`].
 
-// Until the worker that carries these steps out is there.
-#[cfg_attr(not(test), expect(dead_code))]
 mod disk;
+mod journal;
+mod mover;
+mod prepare;
+mod repair;
+mod run;
+#[cfg(test)]
+mod tests;
+mod worker;
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use culler_core::PhotoId;
+use culler_core::files::{Done, FilePlan, Skipped, Work};
+
+pub use mover::{Lot, Mover, Moves};
+pub use repair::{Leftover, Repaired, forget_leftover, leftover, repair_leftover};
+pub use worker::FileWorker;
+
+use disk::Moment;
+
+/// What the user wants.
+#[derive(Debug, Clone)]
+pub enum Order {
+    Transfer {
+        to: PathBuf,
+        how: How,
+    },
+    /// The new base names, without extension.
+    Rename(Vec<(PhotoId, String)>),
+    Trash,
+    /// Makes "New folder", with a number if there is one.
+    NewFolder {
+        parent: PathBuf,
+    },
+    /// Gives a folder that was just made its name. What it reports takes the
+    /// place of the new folder in the history: undoing it removes the folder.
+    NameFolder {
+        folder: PathBuf,
+        name: String,
+    },
+    /// Takes back what an earlier [`Outcome`] says was done, also that of an undo.
+    Undo {
+        work: Work,
+        done: Vec<Done>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// Moves within a drive and copies to another.
+    Auto,
+    Copy,
+    Move,
+}
+
+/// What an order would do.
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    pub plan: FilePlan,
+    /// Photos whose name is taken in the target folder.
+    pub clashes: usize,
+    /// The size of all files in the plan.
+    pub bytes: u64,
+    /// The free space on the drive of the target folder.
+    pub free: Option<u64>,
+    /// Why nothing can be done, as a sentence. The plan is not to be run then.
+    pub problem: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum FileEvent {
+    Prepared(Prepared),
+    /// The work begins. Freeze the photos with these main files, all at once,
+    /// and answer with `FileWorker::settled` as soon as they are settled.
+    Freeze(Vec<PathBuf>),
+    /// The next lot begins. Answer as before, also to give a scan that waits its
+    /// turn.
+    Settle(Mover),
+    /// So many more bytes were copied. Reading them back takes as long again.
+    Copied(u64),
+    UnitDone(Done),
+    UnitFailed {
+        photos: Vec<PathBuf>,
+        reason: String,
+    },
+    /// Comes once for each `run`, whatever happened, after the `Mover` was
+    /// dropped.
+    Finished(Outcome),
+}
+
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub work: Work,
+    /// In the order in which it was done.
+    pub done: Vec<Done>,
+    /// Photos that should have moved to another drive and are complete there,
+    /// but whose originals are not all gone. They are in `failed` as well. To
+    /// undo them is to undo a `Work::Copy`.
+    pub copied: Vec<Done>,
+    pub failed: Vec<Skipped>,
+    pub is_stopped: bool,
+    /// The files of a photo are in two places and could not be put together
+    /// again. The journal is still there: offer `leftover`. No other work can
+    /// start before that.
+    pub needs_repair: bool,
+}
+
+type Trash = dyn Fn(&Path) -> Result<PathBuf, String> + Send + Sync;
+type Step = dyn Fn(Moment, &Path) -> io::Result<()> + Send + Sync;
+
+/// What the tests replace: they must not reach the user's Trash, and step in at
+/// certain moments.
+struct Tools {
+    trash: Box<Trash>,
+    hook: Box<Step>,
+}
+
+impl Default for Tools {
+    fn default() -> Self {
+        Self {
+            trash: Box::new(crate::platform::trash),
+            hook: Box::new(|_, _| Ok(())),
+        }
+    }
+}
+
+const STOPPED: &str = "it was stopped";
+const CHANGED: &str = "its files have just changed; try again";
+const INTERNAL: &str = "this app made an internal error";
+
+/// The name of a file or folder, for a message.
+fn name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
+fn is_copy(work: Work) -> bool {
+    matches!(work, Work::Copy | Work::CopyThenRemove)
+}

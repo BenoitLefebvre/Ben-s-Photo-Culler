@@ -1,0 +1,344 @@
+//! The note about file work that is going on, so that it can be put right if
+//! the app or the Mac goes down in the middle.
+//!
+//! One JSON value per line. The first says what is done; then, for each lot of
+//! photos, one line names every step before the first is taken, and one says
+//! that all of them have ended. Only the last lot can need a repair.
+
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use culler_core::PhotoId;
+use culler_core::files::{Begun, Role, Step, Unit, Work};
+use serde::{Deserialize, Serialize};
+
+use super::disk::{Hook, Moment, flush, folder};
+
+const VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Line {
+    Work {
+        version: u32,
+        #[serde(with = "WorkName")]
+        work: Work,
+        /// How many there are in all.
+        photos: usize,
+    },
+    /// These units are about to be carried out.
+    Lot(Vec<UnitLine>),
+    /// A unit of the lot that was not begun, since it needs one that failed.
+    Passed(usize),
+    /// Where the Trash put a file.
+    Trashed {
+        unit: usize,
+        step: usize,
+        to: PathBuf,
+    },
+    /// All copies of the only unit in the lot are complete and compared, and will
+    /// now get their names. These are their file numbers.
+    Verified(Vec<u64>),
+    /// Each unit of the lot is done or was put back. So many photos were done.
+    Ended(usize),
+}
+
+#[derive(Serialize, Deserialize)]
+struct UnitLine {
+    index: usize,
+    photos: Vec<u32>,
+    steps: Vec<StepLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    needs: Vec<usize>,
+    /// The hidden file that each step of a copy is written to first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    temporary: Vec<PathBuf>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StepLine {
+    from: PathBuf,
+    to: Option<PathBuf>,
+    #[serde(with = "RoleName")]
+    role: Role,
+    size: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Work", rename_all = "snake_case")]
+enum WorkName {
+    Move,
+    CopyThenRemove,
+    Copy,
+    Rename,
+    Trash,
+    NewFolder,
+    RemoveFolder,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Role", rename_all = "snake_case")]
+enum RoleName {
+    Photo,
+    Sidecar,
+    Companion,
+}
+
+pub(super) struct Journal<'a> {
+    path: PathBuf,
+    /// Locked, so that a second instance of the app does not take this work for
+    /// one that was cut off.
+    file: File,
+    length: u64,
+    hook: Hook<'a>,
+}
+
+impl<'a> Journal<'a> {
+    /// Fails with `AlreadyExists` if there is one.
+    pub fn begin(path: &Path, work: Work, photos: usize, hook: Hook<'a>) -> io::Result<Self> {
+        fs::create_dir_all(folder(path))?;
+        let file = File::create_new(path)?;
+        if !lock(&file)? || fs::metadata(path)?.ino() != file.metadata()?.ino() {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        let mut journal = Self {
+            path: path.to_owned(),
+            file,
+            length: 0,
+            hook,
+        };
+        let version = VERSION;
+        journal.write(&Line::Work {
+            version,
+            work,
+            photos,
+        })?;
+        Ok(journal)
+    }
+
+    /// Safely on the disk before it returns. `temporary` has one path for each
+    /// step of a copy.
+    pub fn lot<'u>(
+        &mut self,
+        units: impl IntoIterator<Item = (usize, &'u Unit)>,
+        temporary: &[PathBuf],
+    ) -> io::Result<()> {
+        let units = units.into_iter().map(|(index, unit)| UnitLine {
+            index,
+            photos: unit.photos.iter().map(|id| id.0).collect(),
+            steps: unit.steps.iter().map(StepLine::from).collect(),
+            needs: unit.needs.clone(),
+            temporary: temporary.to_vec(),
+        });
+        self.write(&Line::Lot(units.collect()))?;
+        self.flush()
+    }
+
+    pub fn passed(&mut self, unit: usize) -> io::Result<()> {
+        self.write(&Line::Passed(unit))
+    }
+
+    /// Not flushed for each file: only a power cut could lose it, and then the
+    /// user is told that the file is probably in the Trash.
+    pub fn trashed(&mut self, unit: usize, step: usize, to: &Path) -> io::Result<()> {
+        let to = to.to_owned();
+        self.write(&Line::Trashed { unit, step, to })
+    }
+
+    /// Safely on the disk before it returns.
+    pub fn verified(&mut self, numbers: Vec<u64>) -> io::Result<()> {
+        self.write(&Line::Verified(numbers))?;
+        self.flush()
+    }
+
+    pub fn ended(&mut self, photos: usize) -> io::Result<()> {
+        self.write(&Line::Ended(photos))
+    }
+
+    /// The work has ended well.
+    pub fn remove(self) -> io::Result<()> {
+        fs::remove_file(&self.path)
+    }
+
+    fn write(&mut self, line: &Line) -> io::Result<()> {
+        let mut text = serde_json::to_vec(line)?;
+        text.push(b'\n');
+        if let Err(error) = self.file.write_all(&text) {
+            // Half a line would make the next one unreadable.
+            let _ = self.file.set_len(self.length);
+            return Err(error);
+        }
+        self.length += text.len() as u64;
+        (self.hook)(Moment::Noted, &self.path)
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        flush(&self.file)?;
+        // Its name, too. Some drives do not offer this.
+        let _ = File::open(folder(&self.path)).and_then(|folder| flush(&folder));
+        (self.hook)(Moment::Noted, &self.path)
+    }
+}
+
+/// Whether the lock could be had. Drives without locks count as if it was.
+fn lock(file: &File) -> io::Result<bool> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(fs::TryLockError::Error(_)) => Ok(true),
+    }
+}
+
+impl From<&Step> for StepLine {
+    fn from(step: &Step) -> Self {
+        Self {
+            from: step.from.clone(),
+            to: step.to.clone(),
+            role: step.role,
+            size: step.size,
+        }
+    }
+}
+
+/// What a journal says about work that was cut off.
+#[derive(Debug)]
+pub(super) struct Record {
+    pub work: Work,
+    pub photos: usize,
+    /// Photos finished in the lots before the last.
+    pub done: usize,
+    /// The last lot, if it did not end.
+    pub lot: Vec<Started>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Started {
+    pub begun: Begun,
+    /// For each step of a copy.
+    pub temporary: Vec<PathBuf>,
+    /// Whether these files are complete and compared.
+    pub is_verified: bool,
+}
+
+/// A journal that nobody is writing.
+pub(super) struct Left {
+    /// `None` if nothing was begun.
+    pub record: Option<Record>,
+    path: PathBuf,
+    /// Keeps the lock.
+    _file: File,
+}
+
+impl Left {
+    /// `None` if there is no journal, or another instance is at work. An error
+    /// if it cannot be understood.
+    pub fn open(path: &Path) -> io::Result<Option<Self>> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !lock(&file)? {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            record: parse(&fs::read(path)?)?,
+            path: path.to_owned(),
+            _file: file,
+        }))
+    }
+
+    pub fn remove(self) -> io::Result<()> {
+        fs::remove_file(&self.path)
+    }
+}
+
+fn parse(text: &[u8]) -> io::Result<Option<Record>> {
+    // The end of the last line is missing if it was cut off while writing. What
+    // it says was not begun yet, or is found out by looking.
+    let end = text.iter().rposition(|&byte| byte == b'\n').unwrap_or(0);
+    let mut record: Option<Record> = None;
+    for line in text[..end].split(|&byte| byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let line: Line = serde_json::from_slice(line)?;
+        let Some(record) = &mut record else {
+            let Line::Work {
+                version: VERSION,
+                work,
+                photos,
+            } = line
+            else {
+                return Err(ErrorKind::InvalidData.into());
+            };
+            record = Some(Record {
+                work,
+                photos,
+                done: 0,
+                lot: Vec::new(),
+            });
+            continue;
+        };
+        record.add(line)?;
+    }
+    Ok(record)
+}
+
+impl Record {
+    fn add(&mut self, line: Line) -> io::Result<()> {
+        let unknown = || io::Error::from(ErrorKind::InvalidData);
+        match line {
+            Line::Work { .. } => return Err(unknown()),
+            Line::Lot(units) => self.lot = units.into_iter().map(Started::from).collect(),
+            Line::Passed(index) => self.lot.retain(|unit| unit.begun.index != index),
+            Line::Trashed { unit, step, to } => {
+                let mut units = self.lot.iter_mut();
+                let unit = units.find(|started| started.begun.index == unit);
+                let step = unit.and_then(|unit| unit.begun.unit.steps.get_mut(step));
+                step.ok_or_else(unknown)?.to = Some(to);
+            }
+            Line::Verified(numbers) => {
+                let [unit] = &mut self.lot[..] else {
+                    return Err(unknown());
+                };
+                unit.begun.placed = numbers.into_iter().map(Some).collect();
+                unit.is_verified = true;
+            }
+            Line::Ended(photos) => {
+                self.done += photos;
+                self.lot.clear();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl From<UnitLine> for Started {
+    fn from(line: UnitLine) -> Self {
+        let steps = line.steps.into_iter().map(|step| Step {
+            from: step.from,
+            to: step.to,
+            role: step.role,
+            size: step.size,
+        });
+        let steps: Vec<Step> = steps.collect();
+        Self {
+            begun: Begun {
+                index: line.index,
+                placed: vec![None; steps.len()],
+                unit: Unit {
+                    photos: line.photos.into_iter().map(PhotoId).collect(),
+                    bytes: steps.iter().map(|step| step.size).sum(),
+                    steps,
+                    needs: line.needs,
+                    beside: Vec::new(),
+                },
+            },
+            temporary: line.temporary,
+            is_verified: false,
+        }
+    }
+}

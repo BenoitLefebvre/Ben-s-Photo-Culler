@@ -10,10 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
-#[path = "../../../tests/support/drive.rs"]
-mod drive;
-
-use drive::Drive;
+use crate::files::tests::drive::Drive;
 
 const NO_HOOK: Hook<'static> = &|_, _| Ok(());
 /// Without a hook.
