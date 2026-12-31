@@ -408,9 +408,10 @@ fn after_a_photo_that_is_gone_comes_the_next_of_its_burst() {
         delete(&fixture, &mut window, "c");
         assert_eq!(seen(&mut window), "d 2 of 2");
         delete(&fixture, &mut window, "d");
-        assert_eq!(seen(&mut window), "b");
+        // That was the last one, so the user goes on.
+        assert_eq!(seen(&mut window), "e");
         assert_eq!(window.app().mode, Mode::Loupe);
-        assert_eq!(ratings(&mut window, ["b"]), [STARS(5)]);
+        assert_eq!(ratings(&mut window, ["b", "e"]), [STARS(5), None]);
     }
 }
 
@@ -947,12 +948,11 @@ fn the_photos_that_the_arrows_lead_to_are_loaded_ahead() {
             .current_image(id, Size::Large, Look::Edited)
             .is_some()
     };
-    let c = window.id("c");
-    window.until("the next photo", |app| {
-        let image = app.library.current_image(c, Size::Large, Look::Edited);
-        image.is_some()
+    let beside = ["a", "c"].map(|name| window.id(name));
+    window.until("the photos on both sides", |app| {
+        let is_there = |id| app.library.has_image(id, Size::Large, Look::Edited);
+        beside.into_iter().all(is_there)
     });
-    assert!(is_there(&mut window, "a"));
     // The next cell of the grid is not the next photo.
     assert!(!is_there(&mut window, "e"));
 }
@@ -997,7 +997,10 @@ fn the_count_is_at_the_bottom_and_covers_nothing() {
         let zoom = texts.map(|text| text.rect()).find(|it| it.height() > 28.0);
         assert!(zoom.expect("the zoom").bottom() < count.top());
         window.press(Key::G);
-        let text = window.harness.get_by_label_contains("The grid now").rect();
+        let text = window
+            .harness
+            .get_by_label_contains("The gallery now")
+            .rect();
         assert!(text.bottom() < count.top());
     }
 }
