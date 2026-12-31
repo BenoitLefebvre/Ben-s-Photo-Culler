@@ -283,13 +283,12 @@ fn straight_crop<T: Channel>(
     // Same scale: copy whole pixels, which keeps them exact.
     let left = (frame.left.round() as u32).min(src.width - width) as usize;
     let top = (frame.top.round() as u32).min(src.height - height) as usize;
-    src.pixels
-        .chunks_exact(src.width as usize)
-        .skip(top)
-        .take(height as usize)
-        .flat_map(|row| &row[left..left + width as usize])
-        .copied()
-        .collect()
+    let (width, from) = (width as usize, src.width as usize);
+    let mut out = vec![[T::default(); 3]; width * height as usize];
+    out.par_chunks_exact_mut(width)
+        .zip(src.pixels.par_chunks_exact(from).skip(top))
+        .for_each(|(out, row)| out.copy_from_slice(&row[left..left + width]));
+    out
 }
 
 fn turned_crop<T: Channel>(
