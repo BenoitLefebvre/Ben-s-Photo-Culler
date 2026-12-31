@@ -889,6 +889,10 @@ mod tests {
             problems("x", &photos(&["a.jpg"]), &["a.CR3"]),
             [not_given("a.CR3")]
         );
+        assert_eq!(
+            problems("x", &photos(&["a.jpg"]), &["a.CR3", "a.dng"]),
+            [[not_given("a.CR3"), not_given("a.dng")].concat()]
+        );
         let two = plan("x", &raw, &["a.acr", "a.CR3.xmp"]).remove(0);
         assert_eq!(
             two.problems,
@@ -922,8 +926,12 @@ mod tests {
             stays(&["a.CR3.2.xmp", "a.txt"])
         );
         // These belong to others.
+        // The JPEG is the pair of one of the RAW files.
         let second_raw = photos(&["a.dng"]);
-        assert_eq!(staying(&second_raw, &["a.CR3", "a.jpg"]), []);
+        assert_eq!(
+            staying(&second_raw, &["a.CR3", "a.jpg", "a.psd"]),
+            stays(&["a.jpg"])
+        );
         assert_eq!(staying(&raw, &["a.CR3.jpg", "a.CR3.jpg.xmp"]), []);
         assert_eq!(staying(&raw, &["a.psd", "a.psd.xmp"]), []);
         assert_eq!(

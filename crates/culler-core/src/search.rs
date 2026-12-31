@@ -43,9 +43,10 @@ use crate::{PhotoId, kind_of};
 /// they are a camera's name for a photo: `img 0412`. The latter is one entry
 /// even if there is no such photo, since `img` alone would find them all.
 /// A range such as `0412 - 0415` is one entry too, and as a rule a missing one:
-/// it does not stand for the photos between. `0412/0413`, also with `+` or `|`,
-/// are two numbers. Signs alone are looked for as they are, but dashes, bullets
-/// and the numbers of a numbered list (`1.`, `2)`) are skipped.
+/// it does not stand for the photos between. Three or more numbers with dashes
+/// are a list, and so are `0412/0413`, also with `+` or `|`. An emoji or another
+/// symbol is looked for as it is, but punctuation, dashes, bullets and the
+/// numbers of a numbered list (`1.`, `2)`) are skipped.
 #[derive(Debug, Clone, Default)]
 pub struct NameIndex {
     files: Vec<IndexedFile>,
@@ -177,13 +178,30 @@ impl NameIndex {
     fn search_line(&self, line: &Line, found: &mut Found) {
         let count = line.pieces.len();
         let mut at = 0;
+        // Where the last numbers joined by dashes end.
+        let mut joined_until = 0;
         while at < count {
             let most = self.longest.clamp(1, count - at);
             let entry = |length: usize| line.folded(at, length);
             let together = line.together(at);
-            let range = (1..=together.min(LONGEST_RANGE))
+            let mut range = (1..=together.min(LONGEST_RANGE))
                 .rev()
-                .find(|&length| is_range(entry(length)));
+                .find(|&length| at >= joined_until && joined_frames(entry(length)) == 2);
+            if let Some(mut length) = range {
+                let mut frames = 2;
+                // A dash, a word and its number at most.
+                while let Some(longer) = (length + 1..=together.min(length + 3))
+                    .rev()
+                    .find(|&longer| joined_frames(entry(longer)) > frames)
+                {
+                    frames = joined_frames(entry(longer));
+                    length = longer;
+                }
+                if frames > 2 {
+                    joined_until = at + length;
+                    range = None;
+                }
+            }
             // The first photo of a range alone is not what was meant.
             let least = range.unwrap_or(1);
             if let Some((length, files)) = (least..=most).rev().find_map(|length| {
@@ -199,10 +217,11 @@ impl NameIndex {
                 continue;
             }
             if let Some(length) = range {
-                match self.phrase(entry(length)) {
-                    Some(files) => found.files.extend(files),
-                    None => found.miss(line.typed(at, length), entry(length)),
+                let files = self.containing(&words(without_extension(entry(length))));
+                if files.is_empty() {
+                    found.miss(line.typed(at, length), entry(length));
                 }
+                found.files.extend(files);
                 at += length;
                 continue;
             }
@@ -211,8 +230,14 @@ impl NameIndex {
                 at += 1;
                 continue;
             }
-            let together = together.min(most.max(2));
-            if let Some((length, files)) = (2..=together).rev().find_map(|length| {
+            // Where the words after this one are. Signs between them do not count.
+            let is_word = |&i: &usize| !is_ignored(line.folded(at + i, 1));
+            let following: Vec<usize> = (1..together)
+                .filter(is_word)
+                .take(most.max(2) - 1)
+                .collect();
+            let phrase = following.last().map_or(1, |last| last + 1);
+            if let Some((length, files)) = (2..=phrase).rev().find_map(|length| {
                 let files = self.phrase(entry(length))?;
                 Some((length, files))
             }) {
@@ -220,13 +245,14 @@ impl NameIndex {
                 at += length;
                 continue;
             }
-            if together > 1 && self.is_camera_name(entry(1), line.folded(at + 1, 1)) {
-                found.miss(line.typed(at, 2), entry(2));
-                at += 2;
+            if let Some(&next) = following.first()
+                && self.is_camera_name(entry(1), line.folded(at + next, 1))
+            {
+                found.miss(line.typed(at, next + 1), entry(next + 1));
+                at += next + 1;
                 continue;
             }
-            let numbers = entry(1).split(NUMBER_SIGNS);
-            if numbers.clone().count() > 1 && numbers.clone().all(is_number) {
+            if let Some(numbers) = joined_numbers(entry(1)) {
                 for number in numbers {
                     self.search_word(number, number, found);
                 }
@@ -251,18 +277,10 @@ impl NameIndex {
         found.files.extend(files);
     }
 
-    /// Looks for a piece without letters and digits, unless it only marks or
-    /// joins entries.
+    /// Looks for a piece without letters and digits: an emoji or another symbol.
     fn search_signs(&self, line: &Line, at: usize, found: &mut Found) {
         let signs = line.folded(at, 1);
-        let is_number_at = |at: usize| is_number(&words(line.folded(at, 1)));
-        let is_between = at > 0 && at + 1 < line.pieces.len();
-        let is_mark = matches!(signs, "-" | "\u{2013}" | "\u{2014}")
-            || (at == 0 && BULLETS.contains(&signs))
-            || (is_between
-                && [at - 1, at + 1].into_iter().all(is_number_at)
-                && signs.chars().all(|c| NUMBER_SIGNS.contains(&c)));
-        if is_mark {
+        if is_ignored(signs) {
             return;
         }
         let files = (0..).zip(&self.files);
@@ -292,7 +310,8 @@ impl NameIndex {
             return None;
         }
         // Two numbers are two photos.
-        if pieces
+        let words_only: Vec<&String> = pieces.iter().filter(|p| !p.is_empty()).collect();
+        if words_only
             .windows(2)
             .any(|pair| pair.iter().all(|p| is_number(p)))
         {
@@ -359,40 +378,67 @@ impl NameIndex {
 
 /// Signs that can stand between numbers of a list without spaces.
 const NUMBER_SIGNS: [char; 3] = ['/', '+', '|'];
-/// Signs before the entries of a list with one entry per line. A dash is one,
-/// too.
-const BULLETS: [&str; 10] = [
-    "*", "+", ">", "\u{b7}", "\u{2022}", "\u{2023}", "\u{25aa}", "\u{25cf}", "\u{25cb}", "\u{25e6}",
+/// Signs before the entries of a list with one entry per line, besides ASCII
+/// ones.
+const BULLETS: [char; 7] = [
+    '\u{b7}', '\u{2022}', '\u{2023}', '\u{25aa}', '\u{25cf}', '\u{25cb}', '\u{25e6}',
 ];
+const DASHES: [char; 3] = ['-', '\u{2013}', '\u{2014}'];
 /// The first character of the scripts written without spaces.
 const FIRST_EAST_ASIAN: char = '\u{2e80}';
 /// `img 0412 - img 0415`, in pieces.
 const LONGEST_RANGE: usize = 5;
 
-/// Whether `entry` is two frames, the first and last of a series, with a dash
-/// and a space between them. Without the space it is one entry anyway.
-fn is_range(entry: &str) -> bool {
-    let is_frame = |text: &str| {
-        let text = text.trim();
-        let words = words(without_extension(text));
-        let mut words = words.rsplit(' ');
-        let is_numbered = words.next().is_some_and(is_number);
-        let is_short = match text.split_once(' ') {
-            None => true,
-            // A word and its number.
-            Some((word, number)) => {
-                word.chars().all(char::is_alphabetic)
-                    && is_number(&self::words(without_extension(number)))
+/// Whether a piece of a list is only punctuation, which joins or marks entries.
+fn is_ignored(piece: &str) -> bool {
+    piece
+        .chars()
+        .all(|c| c.is_ascii_punctuation() || DASHES.contains(&c) || BULLETS.contains(&c))
+}
+
+/// How many frames `entry` joins with dashes, each with a space beside it. 0 if
+/// it contains anything else. Two are a range, more are a list.
+fn joined_frames(entry: &str) -> usize {
+    let mut frames = 0;
+    let mut start = 0;
+    for (at, dash) in entry.match_indices(DASHES) {
+        let end = at + dash.len();
+        if entry[..at].ends_with(' ') || entry[end..].starts_with(' ') {
+            if !is_frame(&entry[start..at]) {
+                return 0;
             }
-        };
-        is_numbered && is_short
-    };
-    entry
-        .match_indices(['-', '\u{2013}', '\u{2014}'])
-        .any(|(at, dash)| {
-            let (first, last) = (&entry[..at], &entry[at + dash.len()..]);
-            (first.ends_with(' ') || last.starts_with(' ')) && is_frame(first) && is_frame(last)
-        })
+            frames += 1;
+            start = end;
+        }
+    }
+    if is_frame(&entry[start..]) {
+        frames + 1
+    } else {
+        0
+    }
+}
+
+/// Whether `text` is a number, or a name that ends in one: `0412`, `IMG_0412` or
+/// `img 0412`.
+fn is_frame(text: &str) -> bool {
+    let text = without_extension(text.trim());
+    match text.split_once(' ') {
+        None => words(text).rsplit(' ').next().is_some_and(is_number),
+        Some((word, number)) => word.chars().all(char::is_alphabetic) && is_number(&words(number)),
+    }
+}
+
+/// The numbers of `0412/0413`, or of `0412-0413-0414`: at least three, all of
+/// one length and longer than those of a date.
+fn joined_numbers(piece: &str) -> Option<Vec<&str>> {
+    let numbers: Vec<&str> = piece.split(NUMBER_SIGNS).collect();
+    if numbers.len() > 1 && numbers.iter().all(|n| is_number(n)) {
+        return Some(numbers);
+    }
+    let numbers: Vec<&str> = piece.split(DASHES).collect();
+    let length = numbers[0].len();
+    let is_alike = |n: &&str| is_number(n) && n.len() == length;
+    (numbers.len() > 2 && length > 2 && numbers.iter().all(is_alike)).then_some(numbers)
 }
 
 /// The names of `photos` for the clipboard, one per line. Give the displayed
@@ -856,18 +902,61 @@ mod tests {
     }
 
     #[test]
-    fn signs_are_looked_for_and_reported() {
-        let names = ["a & b.jpg", "\u{1f338} 1.jpg", "IMG_0412.CR3"];
-        assert_eq!(shown(&names, "0412, &"), ["a & b.jpg", "IMG_0412.CR3"]);
-        assert_eq!(shown(&names, "0412, \u{1f338}"), names[1..]);
+    fn symbols_are_looked_for_and_punctuation_is_not() {
+        let names = [
+            "a & b_1.jpg",
+            "\u{1f338} 1.jpg",
+            "IMG_0412.CR3",
+            "IMG_0413.CR3",
+        ];
+        assert_eq!(shown(&names, "0412, \u{1f338}"), names[1..3]);
         assert_eq!(
-            search(&names, "0412, \u{2764}\u{fe0f}, %").1,
-            ["\u{2764}\u{fe0f}", "%"]
+            search(&names, "0412, \u{2764}\u{fe0f}").1,
+            ["\u{2764}\u{fe0f}"]
         );
-        assert_eq!(
-            shown(&names, "* 0412\n\u{2022}\n0412 - \u{1f338}"),
-            names[1..]
-        );
+        for list in [
+            "0412, 0413 .",
+            "0412 _ 0413",
+            "0412 & 0413",
+            "0412 \u{2022} 0413",
+            "* 0412\n\u{2022}\n0413 %",
+            "0412, &, 0413",
+        ] {
+            assert_eq!(shown(&names, list), names[2..], "{list}");
+        }
+        for name in ["IMG _ 0412", "img - 0412"] {
+            assert_eq!(shown(&names, name), names[2..3], "{name}");
+        }
+        assert_eq!(search(&names, "IMG _ 0499, 0412").1, ["IMG _ 0499"]);
+        let panorama = ["0412-0413_pano_2026.jpg", "IMG_0412.CR3", "IMG_0413.CR3"];
+        assert_eq!(shown(&panorama, "0412 & 0413"), panorama[1..]);
+    }
+
+    #[test]
+    fn three_numbers_with_dashes_are_a_list() {
+        let names = [
+            "IMG_0412.CR3",
+            "IMG_0413.CR3",
+            "IMG_0414.CR3",
+            "IMG_0012.CR3",
+        ];
+        for list in [
+            "0412 - 0413 - 0414",
+            "0412 \u{2013} 0413 \u{2013} 0414",
+            "0412- 0413- 0414",
+            "0412-0413-0414",
+            "img 0412 - img 0413 - img 0414",
+            "IMG_0412 - IMG_0413 - IMG_0414",
+        ] {
+            assert_eq!(shown(&names, list), names[..3], "{list}");
+        }
+        let (found, missing) = search(&names, "0412 - 0413 - 0499 - 0414, 0412 - 0414");
+        assert_eq!(found, names[..3]);
+        assert_eq!(missing, ["0499", "0412 - 0414"]);
+        // A date is not three photos.
+        for date in ["2026-01-12", "26-01-12"] {
+            assert_eq!(search(&names, date), (vec![], vec![date.to_owned()]));
+        }
     }
 
     #[test]

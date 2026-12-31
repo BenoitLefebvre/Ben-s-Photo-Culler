@@ -51,8 +51,10 @@ pub(super) fn left_behind(groups: &[Group], batch: usize) -> Vec<Left> {
         if is_photo(file) {
             let near = owners(&stems, stem).unwrap_or_default();
             for &index in near.iter().filter(|&&index| index < batch) {
-                if is_pair(groups, &near, index, file) {
-                    left[index].own.push(file.clone());
+                match pairing(groups, &near, index, file) {
+                    Pairing::Sure => left[index].own.push(file.clone()),
+                    Pairing::Perhaps => left[index].perhaps.push(file.clone()),
+                    Pairing::No => {}
                 }
             }
             continue;
@@ -83,17 +85,31 @@ pub(super) fn left_behind(groups: &[Group], batch: usize) -> Vec<Left> {
     left
 }
 
-/// Whether the scan would show `file` and the photo at `index` as one. `near`
-/// are all photos of that name.
-fn is_pair(groups: &[Group], near: &[usize], index: usize, file: &str) -> bool {
+/// Whether the scan would show two files as one photo.
+enum Pairing {
+    Sure,
+    /// There are several RAW files that it could go with.
+    Perhaps,
+    No,
+}
+
+/// Compares `file` with the photo at `index`. `near` are all photos of that name.
+fn pairing(groups: &[Group], near: &[usize], index: usize, file: &str) -> Pairing {
     let kind = |file: &str| kind_of(Path::new(file));
     let is_raw = |file: &str| kind(file) == Some(FileKind::Raw);
     let is_second = |file: &str| matches!(kind(file), Some(FileKind::Jpeg | FileKind::Heif));
     let first = |index: usize| groups[index].old.files[0].as_str();
-    if is_raw(file) {
-        return is_second(first(index));
+    let photo = first(index);
+    if is_raw(file) && is_second(photo) {
+        return Pairing::Sure;
     }
-    // With several RAW files, it goes with one that this photo may not be.
+    if !(is_second(file) && is_raw(photo)) {
+        return Pairing::No;
+    }
     let raws = near.iter().filter(|&&other| is_raw(first(other))).count();
-    is_second(file) && is_raw(first(index)) && raws == 1
+    if raws > 1 {
+        Pairing::Perhaps
+    } else {
+        Pairing::Sure
+    }
 }
