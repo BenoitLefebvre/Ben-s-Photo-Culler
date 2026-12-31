@@ -2,7 +2,7 @@
 //! needs none of that is in `tests/file_work.rs`.
 
 #[path = "../../tests/support/drive.rs"]
-pub(super) mod drive;
+pub(crate) mod drive;
 mod kill;
 mod left;
 
@@ -40,7 +40,10 @@ impl Desk {
     /// Each photo is a raw file, with a sidecar and a companion. Every file has
     /// a content of its own.
     fn new(names: &[&str]) -> Self {
-        let folder = tempfile::tempdir().unwrap();
+        Self::within(tempfile::tempdir().unwrap(), names)
+    }
+
+    fn within(folder: tempfile::TempDir, names: &[&str]) -> Self {
         fs::create_dir(folder.path().join("in")).unwrap();
         fs::create_dir(folder.path().join("out")).unwrap();
         let mut desk = Self {

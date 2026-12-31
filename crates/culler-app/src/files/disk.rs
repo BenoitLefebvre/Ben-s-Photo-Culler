@@ -550,7 +550,7 @@ impl Placed<'_> {
 /// Removes the file. On exFAT, macOS finds it for this only by the form of
 /// accents in which it was named, which nobody can tell: the drive lists the
 /// other one. For everything else either form will do.
-fn remove(path: &Path) -> io::Result<()> {
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
     let Err(error) = fs::remove_file(path) else {
         return Ok(());
     };

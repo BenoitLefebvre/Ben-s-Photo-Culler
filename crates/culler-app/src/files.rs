@@ -13,7 +13,7 @@ mod prepare;
 mod repair;
 mod run;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod worker;
 
 use std::io;
@@ -26,7 +26,7 @@ pub(crate) use crate::moved::{Lot, Mover};
 pub use repair::{Leftover, Repaired, forget_leftover, leftover, repair_leftover};
 pub use worker::FileWorker;
 
-pub(crate) use disk::Moment;
+pub(crate) use disk::{Moment, remove};
 
 /// What the user wants.
 #[derive(Debug, Clone)]

@@ -236,7 +236,8 @@ fn check_sidecars(begun: &Begun, at_end: bool, known: &HashSet<PathBuf>) -> Resu
     let mut ends: Vec<String> = ends.map(|path| path.display().to_string()).collect();
     ends.sort_unstable();
     ends.dedup();
-    Err(Trouble::Unclear(format!(
+    // Once the user has dealt with it, the rest can be done.
+    Err(Trouble::Failed(format!(
         "{} was written after the work was cut off, so nothing of {} was changed. Its files \
          must be put together by hand: {}.",
         new.display(),
@@ -476,8 +477,8 @@ fn settle_temporary(
                 Err(problem) => return Err(failed(problem)),
             }
         }
-        return match fs::remove_file(temporary) {
-            Err(error) if error.kind() != ErrorKind::NotFound => {
+        return match disk::remove(temporary) {
+            Err(error) if error.kind() != ErrorKind::NotFound || !is_gone(temporary) => {
                 Err(failed(Problem::new(error, &[temporary])))
             }
             _ => Ok(()),
@@ -528,8 +529,9 @@ fn carry_out(
                 // Something can have been written into it meanwhile.
                 match found(claim) {
                     None => {}
-                    Some(file) if file.size == 0 => fs::remove_file(claim)
-                        .map_err(|e| failed(claim, Problem::new(e, &[claim])))?,
+                    Some(file) if file.size == 0 => {
+                        disk::remove(claim).map_err(|e| failed(claim, Problem::new(e, &[claim])))?
+                    }
                     Some(_) => {
                         return Err(Trouble::Unclear(unclear(
                             &photo,

@@ -558,13 +558,19 @@ impl<'a> Runner<'a> {
                 failure.copied = Some(Box::new(done));
                 return failure;
             }
-            let stayed = sources.iter().copied().filter(|source| !is_gone(source));
-            failure.reason = format!(
-                "it was copied, but not all of the original could be removed. Still in “{}”: \
-                 {}. The reason: {reason}",
-                folder(sources[0]).display(),
-                list(stayed)
-            );
+            // The last ones go first. Of a drive that is away, nothing else is known.
+            let rest = sources[..sources.len() - removed].iter().copied();
+            let mut stayed = rest.filter(|source| !is_surely_gone(source)).peekable();
+            failure.reason = if stayed.peek().is_some() {
+                format!(
+                    "it was copied, but not all of the original could be removed. Still in \
+                     “{}”: {}. The reason: {reason}",
+                    folder(sources[0]).display(),
+                    list(stayed)
+                )
+            } else {
+                format!("it was copied, and then files of the original went away: {reason}")
+            };
             failure.is_unfinished = true;
             failure
         });
