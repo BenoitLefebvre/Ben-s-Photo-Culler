@@ -165,15 +165,19 @@ fn answer(request: &Request) -> Reply {
     }
 }
 
-/// Takes memory for good, as a C library may.
-fn leak(bytes: usize) {
+/// Takes memory as a C library does, and frees it unless it `leaks`.
+fn take(bytes: usize, leaks: bool) {
     // SAFETY: the block is written to only if there is one, and within its size.
+    // It is freed at most once, and not used after that.
     unsafe {
         let block = libc::malloc(bytes);
         if !block.is_null() {
             libc::memset(block, 1, bytes);
         }
-        std::hint::black_box(block);
+        let block = std::hint::black_box(block);
+        if !leaks {
+            libc::free(block);
+        }
     }
 }
 
@@ -190,8 +194,15 @@ fn run_test_command(request: &Request) {
         std::thread::sleep(Duration::from_secs(3600));
     }
     if path.ends_with("fill.test-command") {
-        leak(1_500_000_000);
+        take(1_500_000_000, true);
         std::thread::sleep(Duration::from_secs(1));
+    }
+    if path.ends_with("free.test-command") {
+        take(600_000_000, false);
+    }
+    if path.ends_with("again.test-command") {
+        take(600_000_000, false);
+        take(600_000_000, true);
     }
     if path.ends_with("slow.test-command") {
         let memory = vec![1_u8; 400_000_000];

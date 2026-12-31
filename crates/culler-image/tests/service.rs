@@ -1216,6 +1216,24 @@ fn a_helper_that_takes_too_much_memory_ends() {
     assert_eq!(pids(f.dir.path()).len(), 3);
 }
 
+/// Such memory may lie where the one before was, which must not hide it.
+#[cfg(target_os = "macos")]
+#[test]
+fn memory_that_a_library_frees_and_takes_again_counts() {
+    let f = Fixture::new();
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    let photo = encoded(&red_blue(16, 16), ImageFormat::Png);
+    let free = f.write("free.test-command", &photo);
+    let again = f.write("again.test-command", &photo);
+    // What was freed goes back to the system, so the helper stays.
+    for _ in 0..3 {
+        pool.image(&free, FULL).unwrap();
+    }
+    assert_eq!(pids(f.dir.path()).len(), 1);
+    pool.image(&again, FULL).unwrap();
+    wait_for_end(&pids(f.dir.path())[0]);
+}
+
 /// The memory of an image that was sent does not go back to the system.
 #[cfg(target_os = "macos")]
 #[test]
