@@ -19,6 +19,11 @@ const LABELS: [(Label, u8); 4] = [
     (Label::Blue, 9),
 ];
 
+/// Five stars and the cross.
+const STARS: f32 = 5.0 * 20.0 + 22.0;
+const SPACE: f32 = 8.0;
+const LABELS_WIDTH: f32 = 4.0 * 21.0;
+
 /// Shows the rating and label of `id`. A click does the same as the key: it
 /// counts for `targets`, which are those that a key changes.
 pub fn show(ui: &mut Ui, app: &mut CullerApp, id: PhotoId, targets: &[PhotoId]) {
@@ -28,20 +33,26 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp, id: PhotoId, targets: &[PhotoId]) 
     let (rating, label) = (photo.xmp.rating, photo.xmp.label.clone());
     let many = (targets.len() > 1).then(|| status::plural(targets.len(), "photo"));
     let mut command = None;
+    // Next to the stars if all of them fit there, else in a row of their own.
+    let is_wide = ui.available_width() >= STARS + SPACE + LABELS_WIDTH;
+    let spacing = std::mem::replace(&mut ui.spacing_mut().item_spacing, vec2(0.0, 4.0));
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            command = stars(ui, app, rating, targets, many.as_deref());
-        });
-        ui.add_space(8.0);
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 1.0;
+        ui.scope(|ui| command = stars(ui, app, rating, targets, many.as_deref()));
+        if is_wide {
+            ui.add_space(SPACE);
+            command = command
+                .take()
+                .or(labels(ui, label.as_ref(), many.as_deref()));
+        }
+    });
+    if !is_wide {
+        ui.horizontal_wrapped(|ui| {
             command = command
                 .take()
                 .or(labels(ui, label.as_ref(), many.as_deref()));
         });
-    });
+    }
+    ui.spacing_mut().item_spacing = spacing;
     // What was clicked is what the last frame showed.
     if let Some(command) = command.filter(|_| app.is_focus_seen() && !app.is_dismissing) {
         app.run(command);
@@ -94,6 +105,7 @@ fn stars(
 }
 
 fn labels(ui: &mut Ui, current: Option<&Label>, many: Option<&str>) -> Option<Command> {
+    ui.spacing_mut().item_spacing.x = 1.0;
     let mut command = None;
     for (label, key) in LABELS {
         let is_set = current == Some(&label);

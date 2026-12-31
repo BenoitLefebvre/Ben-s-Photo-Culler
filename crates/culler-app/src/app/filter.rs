@@ -30,7 +30,8 @@ impl CullerApp {
         }
     }
 
-    /// Counts the photos, and finds those that pass all conditions.
+    /// Counts the photos, and finds those that pass the filter. The search
+    /// comes later, in `arrange`: it changes with every letter typed.
     pub(super) fn sift(&self) -> (Summary, Vec<PhotoId>) {
         let mut tally = Tally::new(&self.filter);
         let mut summary = Summary::default();
@@ -38,9 +39,7 @@ impl CullerApp {
         for photo in self.library.photos() {
             let facts = facts(&self.library, photo);
             let is_match = tally.add(photo, &facts);
-            summary.count_rated(photo);
-            // For another condition besides the filter, such as a search by
-            // name, this is the place.
+            summary.count_reviewed(photo);
             if is_match {
                 passing.push(photo.id);
             }

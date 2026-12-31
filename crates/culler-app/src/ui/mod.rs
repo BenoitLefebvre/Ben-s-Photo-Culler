@@ -7,13 +7,17 @@ pub mod filter_bar;
 pub mod folders;
 pub mod grid;
 mod icon;
+mod inspect;
 mod loupe;
 mod loupe_bar;
 mod marks;
 mod message;
+mod name_bar;
 mod path_bar;
 mod rating;
-mod status;
+pub(crate) mod search;
+mod stacks;
+pub(crate) mod status;
 mod tile;
 mod toolbar;
 
@@ -36,12 +40,14 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         status::quit_dialog(ui, app);
         return;
     }
+    name_bar::show(ui);
     let bar = Frame::new()
         .fill(theme::PANEL)
         .inner_margin(Margin::symmetric(8, 5));
     Panel::top("toolbar")
         .frame(bar)
         .show(ui, |ui| toolbar::show(ui, app));
+    search::show(ui, app);
     filter_bar::show(ui, app);
     Panel::top("path")
         .frame(bar.inner_margin(Margin::symmetric(8, 3)))
@@ -171,12 +177,19 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
         return message(ui, "No photos here", &text);
     }
     let has_match = app.library.photos().is_empty() || !app.selection.visible().is_empty();
+    let is_not_found = search::finds_nothing(app);
     let no_match = match app.undecided() {
+        _ if is_not_found => "No photo has this in its name".to_owned(),
+        0 if app.search.is_on() => "The filter hides what was found".to_owned(),
         0 => "No photos match the filter".to_owned(),
         left => format!(
             "No matches yet, {} left to read",
             status::plural(left, "photo")
         ),
+    };
+    let clear = match is_not_found {
+        true => "Clear search",
+        false => "Clear filter",
     };
     if !has_match && app.tiles.is_empty() {
         let count = status::plural(app.library.photos().len(), "photo");
@@ -184,24 +197,14 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
         message(ui, &no_match, &text);
         ui.vertical_centered(|ui| {
             ui.add_space(8.0);
-            if ui.button("Clear filter").clicked() {
-                app.filter = Default::default();
-                app.view_changed();
+            if ui.button(clear).clicked() {
+                show_again(app, is_not_found);
             }
         });
         return;
     }
-    if !has_match
-        && note(
-            ui,
-            "filtered",
-            &no_match,
-            "Clear filter",
-            "Show all photos again",
-        )
-    {
-        app.filter = Default::default();
-        app.view_changed();
+    if !has_match && note(ui, "filtered", &no_match, clear, "Show all photos again") {
+        show_again(app, is_not_found);
     }
     let has_note = app.look == Look::Original;
     if has_note
@@ -215,9 +218,22 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
     {
         app.run(Command::ToggleLook);
     }
+    if app.inspection.shows_warnings && app.mode == Mode::Grid {
+        inspect::note(ui, app);
+    }
     match app.mode {
         Mode::Grid => grid::show(ui, app),
         Mode::Loupe => loupe::show(ui, app),
+    }
+}
+
+/// Ends the search or else the filter, whichever hides all photos.
+fn show_again(app: &mut CullerApp, is_not_found: bool) {
+    if is_not_found {
+        app.end_search();
+    } else {
+        app.filter = Default::default();
+        app.view_changed();
     }
 }
 

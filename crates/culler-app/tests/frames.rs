@@ -19,6 +19,7 @@ use eframe::egui::{
     accesskit::Role, pos2, vec2,
 };
 use egui_kittest::kittest::Queryable;
+use support::exif::Exif;
 use support::*;
 use window::{CMD, Window};
 
@@ -628,13 +629,13 @@ fn folders_and_paths() {
         fixture.folder.path().to_owned(),
     ];
     window.harness.run_ok();
-    window.harness.hover_at(pos2(120.0, 178.0));
+    window.harness.hover_at(pos2(120.0, 222.0));
     save(&mut window, "34-favorites-2x");
-    window.harness.drag_at(pos2(120.0, 178.0));
+    window.harness.drag_at(pos2(120.0, 222.0));
     window.harness.step();
-    window.harness.hover_at(pos2(120.0, 215.0));
+    window.harness.hover_at(pos2(120.0, 259.0));
     window.harness.step();
-    window.harness.hover_at(pos2(120.0, 243.0));
+    window.harness.hover_at(pos2(120.0, 287.0));
     save(&mut window, "35-moving-a-favorite-2x");
     window.harness.drop_at(pos2(900.0, 400.0));
     window.harness.input_mut().hovered_files = vec![HoveredFile::default()];
@@ -796,6 +797,189 @@ fn folders_and_problems() {
     save(&mut window, "47-tiles-and-problems-1x");
 }
 
+/// Pictures of a ball that flies on through each burst.
+fn bursts() -> Fixture {
+    let fixture = Fixture::new();
+    let mut number = 1000;
+    for (burst, count) in [1, 5, 1, 112, 2, 1, 4, 1, 3, 1, 1].into_iter().enumerate() {
+        for shot in 0..count {
+            let (width, height) = if burst == 6 { (400, 600) } else { (600, 400) };
+            let hue = (burst * 53 % 160) as u8;
+            let flown = (shot % 12) as f32 / 12.0;
+            let ball = (width as f32 * (0.15 + flown * 0.7), height as f32 * 0.4);
+            let image = RgbImage::from_fn(width, height, |x, y| {
+                let away = (x as f32 - ball.0).hypot(y as f32 - ball.1);
+                let light = (y * 120 / height) as u8;
+                if away < 38.0 {
+                    Rgb([230, 200, 90])
+                } else if y > height * 2 / 3 {
+                    Rgb([50 + hue / 3, 90, 50 + light / 4])
+                } else {
+                    Rgb([light + hue / 2, 90 + light / 2, 200 - hue / 2])
+                }
+            });
+            let exif = Exif::at(burst as u32 * 20_000 + shot * 120).bytes();
+            let name = format!("20260102_IMG_{number}");
+            number += 1;
+            fixture.write(&format!("{name}.jpg"), jpeg(&image, Some(exif)));
+            let attributes = match (burst, shot) {
+                (0, _) => r#"xmp:Rating="3""#,
+                (1, 2) => r#"xmp:Rating="4" xmp:Label="Green""#,
+                (1, 0) | (6, 3) => r#"xmp:Rating="-1""#,
+                (6, 1) => r#"xmp:Rating="2""#,
+                _ => continue,
+            };
+            fixture.write(&format!("{name}.xmp"), sidecar(attributes));
+        }
+    }
+    fixture
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn stacks() {
+    for (size, scale, name) in [
+        ((900.0, 600.0), 1.0, "60-small-1x"),
+        ((900.0, 600.0), 2.0, "61-small-2x"),
+        ((1440.0, 900.0), 1.0, "62-usual-1x"),
+        ((1440.0, 900.0), 2.0, "63-usual-2x"),
+    ] {
+        let fixture = bursts();
+        let volume = Root {
+            path: fixture.folder.path().to_owned(),
+            name: "Photos".into(),
+        };
+        let volumes = Arc::new(move || vec![volume.clone()]);
+        let mut window = on_volumes(&fixture, size, scale, volumes);
+        if size.0 < 1000.0 {
+            window.app().settings.thumbnail_size = 130.0;
+        }
+        window.until("everything", all_loaded);
+        save(&mut window, &format!("{name}-closed"));
+        window.press(Key::ArrowRight);
+        window.press(Key::ArrowRight);
+        window.press(Key::G);
+        window.press_with(Modifiers::SHIFT, Key::ArrowRight);
+        save(&mut window, &format!("{name}-open"));
+        let label = "Open the stack of 112 at “20260102_IMG_1007.jpg”";
+        window.harness.get_by_label(label).hover();
+        save(&mut window, &format!("{name}-number"));
+        window.press_with(Modifiers::SHIFT, Key::X);
+        window
+            .harness
+            .get_by_label("Close the stack of 5 at “20260102_IMG_1005.jpg”")
+            .hover();
+        save(&mut window, &format!("{name}-rejected"));
+        window.click("Options for stacks");
+        save(&mut window, &format!("{name}-options"));
+        window.press(Key::Escape);
+        window.press_with(CMD, Key::A);
+        save(&mut window, &format!("{name}-all"));
+        window.click("Open all stacks");
+        save(&mut window, &format!("{name}-all-open"));
+    }
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn stacks_with_the_toolbar() {
+    for (size, scale, name) in [
+        ((900.0, 600.0), 1.0, "900-1x"),
+        ((900.0, 600.0), 2.0, "900-2x"),
+        ((1440.0, 900.0), 1.0, "1440-1x"),
+        ((1440.0, 900.0), 2.0, "1440-2x"),
+    ] {
+        let fixture = bursts();
+        let volume = Root {
+            path: fixture.folder.path().to_owned(),
+            name: "Photos".into(),
+        };
+        let volumes = Arc::new(move || vec![volume.clone()]);
+        let mut window = on_volumes(&fixture, size, scale, volumes);
+        if size.0 < 1000.0 {
+            window.app().settings.thumbnail_size = 130.0;
+        }
+        window.filter_by(&[(Section::Ratings, Value::Missing)]);
+        window.press(Key::ArrowRight);
+        window.press(Key::G);
+        save(&mut window, &format!("70-one-open-one-filter-{name}"));
+        window.click("Options for stacks");
+        save(&mut window, &format!("71-options-{name}"));
+        window.press(Key::Escape);
+        window.filter_by(&[(Section::FileType, Value::Type("JPEG".into()))]);
+        save(&mut window, &format!("72-other-filter-{name}"));
+    }
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn the_search_with_stacks() {
+    for (size, scale, name) in [
+        ((900.0, 600.0), 1.0, "900-1x"),
+        ((900.0, 600.0), 2.0, "900-2x"),
+        ((1440.0, 900.0), 1.0, "1440-1x"),
+        ((1440.0, 900.0), 2.0, "1440-2x"),
+    ] {
+        let fixture = bursts();
+        let mut window = window(&fixture, size, scale);
+        window.until("the photos", all_loaded);
+        window.harness.run_ok();
+        let all: Vec<_> = window.app().library.photos().iter().collect();
+        let names = all.iter().step_by(2).take(9).map(|photo| {
+            let name = photo.primary.file_stem().unwrap();
+            name.to_string_lossy().into_owned()
+        });
+        let names: Vec<_> = names.collect();
+        window.press_with(CMD, Key::F);
+        let list = names.join(", ") + ", 9998, 9999";
+        window.harness.event(Event::Text(list));
+        window.harness.run_ok();
+        window.press(Key::Enter);
+        window.press_with(CMD | Modifiers::SHIFT, Key::C);
+        save(&mut window, &format!("80-search-and-stacks-{name}"));
+        window.press(Key::N);
+        window.press(Key::Num3);
+        window.press(Key::N);
+        save(&mut window, &format!("81-next-in-a-stack-{name}"));
+    }
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn everything_together() {
+    for (size, scale, name) in [
+        ((900.0, 600.0), 1.0, "900-1x"),
+        ((900.0, 600.0), 2.0, "900-2x"),
+        ((1440.0, 900.0), 1.0, "1440-1x"),
+        ((1440.0, 900.0), 2.0, "1440-2x"),
+    ] {
+        let fixture = Fixture::new();
+        for number in 0..12_u32 {
+            // Three of every four are a burst.
+            let at = number / 4 * 5_000 + number % 4 * 200 + number % 4 / 3 * 2_000;
+            let exif = support::exif::Exif::at(at).focus((600, 480), [60, 60, -120, 60]);
+            let image = RgbImage::from_fn(600, 480, |x, y| match (x, y) {
+                (400.., 0..160) => Rgb([255; 3]),
+                (0..180, 400..) => Rgb([0; 3]),
+                _ => Rgb([70, 90 + (y / 5) as u8, 60 + (number * 12) as u8]),
+            });
+            let bytes = jpeg(&image, Some(exif.bytes()));
+            fixture.write(&format!("IMG_{:04}.jpg", 1000 + number), bytes);
+        }
+        let mut window = window(&fixture, size, scale);
+        window.until("the photos", all_loaded);
+        window.filter_by(&[(Section::Ratings, Value::Missing)]);
+        window.press_with(CMD, Key::F);
+        window.harness.event(Event::Text("IMG".into()));
+        window.harness.run_ok();
+        window.press(Key::Enter);
+        window.press(Key::A);
+        window.press(Key::W);
+        window.harness.run_steps(10);
+        save(&mut window, &format!("90-everything-{name}"));
+    }
+}
+
 #[test]
 #[ignore = "needs CULLER_SAMPLES and CULLER_FRAMES"]
 fn real_photos() {
@@ -817,4 +1001,54 @@ fn real_photos() {
     save(&mut window, "20-samples-2x");
     window.app().settings.thumbnail_size = 320.0;
     save(&mut window, "21-samples-large-2x");
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn the_search_by_name() {
+    let paste = |window: &mut Window, text: &str| {
+        window.press_with(CMD, Key::F);
+        window.harness.event(Event::Paste(text.to_owned()));
+        window.harness.run_ok();
+    };
+    for (name, size, scale) in [
+        ("large", (1440.0, 900.0), 2.0),
+        ("large-1x", (1440.0, 900.0), 1.0),
+        ("small", (900.0, 600.0), 1.0),
+        ("small-2x", (900.0, 600.0), 2.0),
+    ] {
+        let fixture = mixed(60);
+        let mut window = window(&fixture, size, scale);
+        window.until("the photos", all_loaded);
+        window.press_with(CMD, Key::F);
+        save(&mut window, &format!("search-{name}-1-empty"));
+        paste(
+            &mut window,
+            "IMG_1000\nIMG_1003\nIMG_1004\nIMG_1007\nIMG_1012\nIMG_1014\nIMG_1031\n\
+             IMG_1072\nIMG_1075\n1090",
+        );
+        window.press(Key::Enter);
+        save(&mut window, &format!("search-{name}-2-list"));
+        window.harness.get_by_label_contains("3 not found").click();
+        window.harness.run_ok();
+        save(&mut window, &format!("search-{name}-3-missing"));
+        window.press(Key::Escape);
+        window.filter_by(&[(Section::Ratings, Value::Stars(5))]);
+        window.app().settings.shows_filter = true;
+        save(&mut window, &format!("search-{name}-4-filter"));
+        paste(&mut window, "IMG_1004");
+        save(&mut window, &format!("search-{name}-5-hidden"));
+        window.app().set_filter(Default::default());
+        paste(&mut window, "beach");
+        save(&mut window, &format!("search-{name}-6-nothing"));
+        window.click("End the search");
+        for _ in 0..2 {
+            window.press(Key::N);
+        }
+        let photo = format!("{}.jpg", window.selected()[0]);
+        window.harness.run_steps(30);
+        window.cell(&photo).click_secondary();
+        window.harness.run_ok();
+        save(&mut window, &format!("search-{name}-7-menu"));
+    }
 }

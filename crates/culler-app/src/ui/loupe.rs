@@ -7,9 +7,9 @@ use eframe::egui::{
     Role, Sense, Ui, WidgetInfo, pos2, vec2,
 };
 
-use super::{loupe_bar, message};
+use super::{inspect, loupe_bar, message};
 use crate::app::{Around, CullerApp, Said};
-use crate::library::{ImageState, Size};
+use crate::library::{Focus, ImageState, Size};
 use crate::theme;
 use crate::zoom::{View, Zoom, full_size};
 
@@ -56,11 +56,14 @@ fn photo(ui: &mut Ui, app: &mut CullerApp) {
         return;
     };
     let now = ui.input(|input| input.time);
+    // As the histogram knew it, which is drawn before this.
+    let was_full = app.loupe.shows_full;
     if app.loupe.photo != Some(id) {
         app.loupe.change(id, app.settings.keeps_zoom, now);
     }
     if let Some(photo) = app.photo(id) {
-        let name = format!("Photo {}", crate::tree::name(&photo.primary));
+        let name = crate::tree::name(&photo.primary);
+        let name = format!("Photo {name}{}", inspect::suffix(app, id));
         response.widget_info(|| WidgetInfo::labeled(Role::Image, true, &name));
     }
     let near = neighbours(app, id);
@@ -105,6 +108,27 @@ fn photo(ui: &mut Ui, app: &mut CullerApp) {
     }
     app.loupe.view = Some(view);
     paint(ui, app, id, &images, &view, rect, &near);
+    if app.loupe.shows_full != was_full {
+        ui.ctx().request_repaint();
+    }
+    if images.is_current {
+        let painter = ui.painter().with_clip_rect(rect);
+        inspect::marks(ui, app, &painter, id, inspect::IN_LOUPE, view.rect());
+        inspect::legend(ui, app, id, rect);
+    }
+    look_ahead(app, &near);
+}
+
+/// The next photo is looked at too, so that its histogram is there at once.
+fn look_ahead(app: &mut CullerApp, near: &[PhotoId]) {
+    if !app.settings.shows_details || app.is_full_screen() {
+        return;
+    }
+    for &id in near {
+        if let Some(image) = app.library.current_image(id, Size::Large, app.look) {
+            app.inspection.exposures.get(&image);
+        }
+    }
 }
 
 /// The size that the photo has with every pixel, and whether that is certain.
@@ -166,6 +190,14 @@ fn toggle(ui: &Ui, app: &mut CullerApp, response: &Response, view: &View) -> Opt
     }
     let at = match app.loupe.toggle.take()? {
         Around::Click(at) => at,
+        Around::Focus => {
+            let focus = app.library.focus(app.loupe.photo?);
+            if focus == Focus::Unread {
+                app.loupe.toggle = Some(Around::Focus);
+                return None;
+            }
+            return view.centered(app.settings.default_zoom, &focus);
+        }
         Around::Pointer => {
             let pointer = ui.ctx().pointer_hover_pos();
             let pointer = pointer.filter(|_| response.contains_pointer());
@@ -287,6 +319,7 @@ fn paint(
             }
         }
     }
+    app.loupe.shows_full = app.loupe.full.is_shown();
     mark(ui, app, rect, is_waiting, shortcoming.as_deref());
 }
 
