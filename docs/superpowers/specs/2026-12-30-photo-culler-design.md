@@ -123,7 +123,7 @@ A virtualized grid with adjustable size. Each cell shows the image, name, stars,
 - The pin keeps the checks when another folder is opened. Without it, opening another folder clears them. Clear removes all checks.
 - Builder's calls: Counts cover the whole open folder and follow new ratings. A checked option stays listed even when its count falls to 0, so it can be unchecked. The active choices are named beside the Filter button while the bar is hidden and there is room. A column with many options has a search field.
 - Orientation and aspect ratio are those of the photo as shown, after rotation and crop. A RAW+JPEG pair counts under both of its types. Keywords and copyright come from the sidecar, or from the file when the sidecar has none.
-- Color mode, keywords, copyright, capture date, orientation, aspect ratio, camera, lens and ISO need each photo to be read first. Until that is done the section says how many are left, and photos not yet read stay hidden while a check in that section is on.
+- Edits, color mode, keywords, copyright, capture date, orientation, aspect ratio, camera, lens, ISO, aperture, shutter speed and focal length need each photo to be read first. Until that is done the section says how many are left, and photos not yet read stay hidden while a check in that section is on.
 
 **Subfolders in the grid** (requested by the user): when the open folder has subfolders, each appears as a folder icon with its name, before the photos and in name order. The builder's calls:
 
