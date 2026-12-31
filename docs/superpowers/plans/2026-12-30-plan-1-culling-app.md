@@ -316,6 +316,15 @@ Requirements: "Filter bar" in the spec. Matching, counting, the pin and the keyw
 - [ ] **Step 2:** Implement. Details follows the spec's Details section, with clickable stars and labels and selectable text. The loupe shows the best image already available, then `Large`, then `Full` when the zoom needs more pixels than `Large` has, with a loading mark and without a jump when it arrives; it prefetches one photo each way. Zoom, full screen and their options follow the spec's "Full-screen and compare". `Full` images wider than the GPU texture limit are drawn in tiles.
 - [ ] **Step 3:** Tests pass. Commit.
 
+### Task 11f: Zoom in steps, with the percentage shown
+
+**Files:** modify `crates/culler-app/src/{zoom,app/loupe,ui/loupe,ui/message}.rs`; tests in `zoom.rs` and `crates/culler-app/tests/loupe.rs`.
+
+Requirements: "Scroll to zoom" and "Zoom shown" in the spec's "Full-screen and compare".
+
+- [ ] **Step 1:** Write failing tests: the next and previous step from fit, between steps (after a pinch or Fill) and at both ends; fit just below, at and above a step, and above 100% for a small photo; one notch is one step; many small trackpad movements add up to a step, a change of direction starts again, and coasting after a flick adds none; the point under the pointer stays; pinching is smooth; the percentage appears in full screen and in the loupe, goes away by itself, and does not cover the message about unsaved ratings.
+- [ ] **Step 2:** Implement. Tests pass. Look at frames of both views. Commit.
+
 ### Task 11e: Camera display in the details panel
 
 **Files:** create `crates/culler-app/src/ui/display.rs` (the look, drawn with egui's painter, no font or image file); modify `src/ui/{details,facts}.rs`; tests beside them and in `crates/culler-app/tests/loupe.rs`.
