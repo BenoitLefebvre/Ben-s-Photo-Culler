@@ -10,9 +10,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use culler_develop::{Geometry, Params, develop_raw_in_steps, sensor_part, uses_lens_profile};
+use culler_develop::{
+    Geometry, Params, WhitePoint, develop_preview, develop_raw_in_steps, into_geometry,
+    match_tones, sensor_part, uses_lens_profile,
+};
 use culler_image::raw::RawFile;
-use culler_image::{DecoderPool, Frame, Sensor, SensorBuf};
+use culler_image::{DecoderPool, Frame, Sensor, SensorBuf, Want};
 use culler_xmp::{Crop, Develop};
 
 use crate::bench::sample;
@@ -345,4 +348,39 @@ fn of_a_cr3() {
 #[ignore = "measures with the photos in CULLER_SAMPLES and the program CULLER_DECODER"]
 fn of_a_raf() {
     measure("raf");
+}
+
+/// What the app does today for every pixel of a RAF, as `Tools::make` does it: all
+/// that comes after the decoder is counted in `pace` as the rest.
+#[test]
+#[ignore = "measures with the photos in CULLER_SAMPLES and the program CULLER_DECODER"]
+fn of_a_raf_as_today() {
+    let photo = Photo::find("raf");
+    let pool = DecoderPool::new(path("CULLER_DECODER"), 1);
+    let params = Params::from_develop(&photo.develop);
+    let mut steps = Steps::new();
+    for _ in 0..ROUNDS {
+        steps.begin();
+        let mut decoded = pool.image(&photo.path, Want::Full).unwrap();
+        steps.end("decoder");
+        let small = Want::Preview { min_edge: 512 };
+        let preview = pool.image(&photo.path, small).unwrap();
+        steps.end("camera's small JPEG");
+        assert!(match_tones(&mut decoded.pixels, &preview.pixels));
+        steps.end("tones of the camera");
+        let geometry = Geometry {
+            orientation: decoded.orientation,
+            crop: photo.develop.crop,
+        };
+        let picture = into_geometry(decoded.pixels, &geometry, None);
+        steps.end("crop and turn");
+        let white = decoded.as_shot_kelvin.map(|kelvin| WhitePoint {
+            kelvin,
+            tint: decoded.as_shot_tint,
+        });
+        let image = develop_preview(picture, &params, white);
+        steps.end("edits");
+        drop(image);
+    }
+    steps.report();
 }
