@@ -961,7 +961,8 @@ fn folders_stay_in_view_and_focused_while_problems_come_and_go() {
         let name = format!("Shoot {number}/In");
         fs::create_dir_all(problems.fixture.path(&name)).unwrap();
     }
-    problems.window.until_text("Shoot 0, folder");
+    // The last one: the focused photo stays in view, below all folders.
+    problems.window.until_text("Shoot 39, folder");
     problems.undo();
     problems.window.press(Key::ArrowUp);
     assert_folder_in_view(&mut problems.window);
