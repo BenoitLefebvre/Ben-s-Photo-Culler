@@ -1,7 +1,7 @@
 //! What the window shows. Each part draws from [`CullerApp`] and changes it.
 
 pub mod details;
-mod filter;
+pub mod filter;
 pub mod folders;
 pub mod grid;
 mod icon;
@@ -157,10 +157,17 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
         return message(ui, "No photos here", &text);
     }
     let has_match = app.library.photos().is_empty() || !app.selection.visible().is_empty();
+    let no_match = match app.undecided() {
+        0 => "No photos match the filter".to_owned(),
+        left => format!(
+            "No matches yet, {} left to read",
+            status::plural(left, "photo")
+        ),
+    };
     if !has_match && app.tiles.is_empty() {
         let count = status::plural(app.library.photos().len(), "photo");
         let text = format!("The folder “{folder}” has {count}.");
-        message(ui, "No photos match the filter", &text);
+        message(ui, &no_match, &text);
         ui.vertical_centered(|ui| {
             ui.add_space(8.0);
             if ui.button("Clear filter").clicked() {
@@ -174,7 +181,7 @@ fn photos_or_message(ui: &mut Ui, app: &mut CullerApp) {
         && note(
             ui,
             "filtered",
-            "No photos match the filter",
+            &no_match,
             "Clear filter",
             "Show all photos again",
         )

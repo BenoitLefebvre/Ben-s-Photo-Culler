@@ -5,10 +5,10 @@ mod support;
 mod window;
 
 use chrono::{Days, Local, NaiveTime};
-use culler_core::{Section, Value};
+use culler_core::{Section, SortKey, Value};
 use eframe::egui::{
-    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, TouchPhase, pos2,
-    vec2,
+    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Popup, Pos2,
+    TouchPhase, accesskit::Role, pos2, vec2,
 };
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
@@ -47,7 +47,6 @@ fn has(window: &Window, text: &str) -> bool {
 
 /// The check boxes in the menu, from the top.
 fn options(window: &Window) -> Vec<String> {
-    use eframe::egui::accesskit::Role;
     let boxes = window.harness.query_all_by_role(Role::CheckBox);
     let mut boxes: Vec<_> = boxes
         .filter_map(|node| {
@@ -134,8 +133,14 @@ fn a_new_rating_is_counted_and_its_photo_stays_until_the_focus_moves() {
     let listed = options(&window);
     assert!(listed.contains(&"5 stars (2)".into()), "{listed:?}");
     assert!(listed.contains(&"3 stars (0)".into()), "{listed:?}");
-    // Without photos and without a check, it is gone.
     window.click("3 stars (0)");
+    assert!(
+        has(&window, "3 stars (0)"),
+        "not while it is under the pointer"
+    );
+    window.press(Key::Escape);
+    // Without photos and without a check, it is gone.
+    window.click("Filter");
     let listed = options(&window);
     assert!(!listed.iter().any(|text| text.starts_with("3 stars")));
     assert_eq!(window.shown().len(), 5);
@@ -154,6 +159,72 @@ fn the_checked_photos_go_when_the_focus_moves() {
     assert_eq!(window.shown(), ["b", "c"]);
     window.press(Key::ArrowRight);
     assert_eq!(window.shown(), ["c"]);
+}
+
+#[test]
+fn photos_are_counted_only_when_something_has_changed() {
+    let fixture = five();
+    let mut window = wide(&fixture, 5);
+    window.app().sort.key = SortKey::Name;
+    window.filter_by(&[
+        (Section::Ratings, Value::Stars(3)),
+        (Section::Ratings, Value::Stars(4)),
+        (Section::Ratings, Value::Stars(5)),
+    ]);
+    let counted = window.app().recounts();
+    window.press(Key::ArrowRight);
+    window.press(Key::ArrowRight);
+    window.press(Key::Num1);
+    assert_eq!(window.rating("b"), STARS(1));
+    assert!(window.app().recounts() > counted, "for the rating");
+    std::thread::sleep(Duration::from_millis(400));
+    window.harness.run();
+    assert_eq!(window.shown(), ["a", "b", "c"]);
+    let counted = window.app().recounts();
+    window.press(Key::ArrowRight);
+    assert_eq!(window.shown(), ["a", "c"], "the rated photo is let go");
+    window.click("Ascending order. Click for descending.");
+    assert_eq!(window.shown(), ["c", "a"]);
+    assert_eq!(window.app().recounts(), counted);
+    window.filter_by(&[(Section::Ratings, Value::Stars(5))]);
+    assert_eq!(window.app().recounts(), counted + 1);
+}
+
+#[test]
+fn rows_do_not_move_under_the_pointer() {
+    let fixture = five();
+    let mut window = wide(&fixture, 5);
+    window.click("Filter");
+    let row = window.harness.get_by_label("3 stars (1)").rect();
+    window.harness.hover_at(row.center());
+    window.harness.run();
+    fixture.write("e.xmp", sidecar(r#"xmp:Rating="2" xmp:Label="Yellow""#));
+    window.until_text("No rating (0)");
+    let listed = options(&window);
+    let is_new = |text: &&String| text.starts_with("Yellow") || text.starts_with("2 stars");
+    assert_eq!(listed.iter().find(is_new), None);
+    assert_eq!(window.harness.get_by_label("3 stars (1)").rect(), row);
+    window.click("3 stars (1)");
+    assert_eq!(window.shown(), ["c"]);
+
+    window.harness.hover_at(pos2(900.0, 500.0));
+    window.harness.run();
+    let expected = [
+        "Red (1)",
+        "Yellow (1)",
+        "No label (3)",
+        "5 stars (1)",
+        "4 stars (1)",
+        "3 stars (1)",
+        "2 stars (1)",
+        "No rating (0)",
+        "Rejected (1)",
+        "JPEG (5)",
+    ];
+    assert_eq!(options(&window), expected);
+    window.press(Key::Escape);
+    window.click("Filter");
+    assert!(!has(&window, "No rating (0)"));
 }
 
 #[test]
@@ -257,6 +328,94 @@ fn clicks_and_scrolling_in_the_menu_do_not_reach_the_photos() {
     assert_eq!(window.cell("20.jpg").rect(), place);
 }
 
+/// Clicks on a star of `photo`, where no menu is.
+#[track_caller]
+fn click_star(window: &mut Window, photo: &str, star: &str) {
+    window.harness.run_steps(40);
+    let cell = window.cell(photo).rect();
+    window.harness.hover_at(cell.center());
+    window.harness.run();
+    let star = window.harness.get_by_label(star).rect().center();
+    click_at(window, star);
+    window.harness.run();
+}
+
+#[test]
+fn the_click_that_closes_a_menu_does_nothing_else() {
+    let fixture = Fixture::with(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"]);
+    fs::create_dir(fixture.path("sub")).unwrap();
+    let mut window = fixture.loaded_window(4);
+    window.until("the folder", |app| app.library.folders().len() == 1);
+    window.press(Key::ArrowRight);
+    window.press(Key::ArrowRight);
+    assert_eq!(window.selected(), ["a"]);
+    let is_open = |window: &Window| Popup::is_any_open(&window.harness.ctx);
+    type Open = fn(&mut Window);
+    let menus: [(&str, Open); 5] = [
+        ("filter", |window| window.click("Filter")),
+        ("sort", |window| {
+            window.harness.run_steps(40);
+            window.harness.get_by_role(Role::ComboBox).click();
+            window.harness.run();
+        }),
+        ("folder in the grid", |window| {
+            window.right_click("sub, folder");
+        }),
+        ("folder in the tree", |window| {
+            window.harness.run_steps(40);
+            let folder = window.cell("Photos");
+            folder.click_secondary();
+            window.harness.run();
+        }),
+        ("path", |window| window.right_click("var")),
+    ];
+    for (name, open) in menus {
+        open(&mut window);
+        assert!(is_open(&window), "{name}");
+        click_star(&mut window, "d.jpg", "4 stars (4)");
+        assert!(!is_open(&window), "{name}");
+        assert_eq!(window.rating("d"), None, "{name}");
+        assert_eq!(window.selected(), ["a"], "{name}");
+
+        open(&mut window);
+        window.harness.run_steps(40);
+        let folder = window.cell("sub, folder").rect().center();
+        // Its own menu can cover a part of it.
+        click_at(&mut window, folder - vec2(40.0, 40.0));
+        window.harness.run();
+        assert_eq!(window.focused_tile(), None, "{name}");
+        assert_eq!(window.selected(), ["a"], "{name}");
+        window.press(Key::Escape);
+    }
+    // Nor does it reach the folders in the tree.
+    window.right_click("sub, folder");
+    window.click("Open the folder Photos");
+    assert!(!is_open(&window));
+    window.click("Open the folder Photos");
+    assert!(has(&window, "Close the folder Photos"));
+
+    // Both halves of the click in one frame.
+    window.click("Filter");
+    window.harness.run_steps(40);
+    let name = window.cell("d.jpg").rect().center();
+    window.harness.hover_at(name);
+    window.harness.run();
+    let click = [true, false].map(|pressed| Event::PointerButton {
+        pos: name,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    });
+    window.harness.input_mut().events.extend(click);
+    window.harness.run();
+    assert!(!is_open(&window));
+    assert_eq!(window.selected(), ["a"]);
+
+    // The next click counts again.
+    click_star(&mut window, "d.jpg", "4 stars (4)");
+    assert_eq!(window.rating("d"), STARS(4));
+}
+
 #[test]
 fn a_new_filter_shows_which_photo_the_next_key_rates() {
     let names: Vec<String> = (10..70).map(|number| format!("{number}.jpg")).collect();
@@ -319,6 +478,12 @@ fn photos_that_are_not_read_yet_wait_for_checks_that_need_it() {
     window.harness.get_by_label("Ratings");
     window.filter_by(&[(Section::Orientation, Value::Portrait)]);
     assert!(window.shown().is_empty());
+    let message = "No matches yet, 3 photos left to read";
+    window.harness.get_by_label(message);
+    // A check that needs no reading is decided.
+    window.filter_by(&[(Section::Ratings, Value::Stars(5))]);
+    window.harness.get_by_label("No photos match the filter");
+    window.filter_by(&[(Section::Orientation, Value::Portrait)]);
     gate.open();
     window.until("the photo", |app| app.selection.visible().len() == 1);
     assert_eq!(window.shown(), ["b"]);
@@ -329,6 +494,8 @@ fn photos_that_are_not_read_yet_wait_for_checks_that_need_it() {
     window.harness.get_by_label("Orientation");
     let expected = ["Landscape (1)", "Portrait (1)", "Unknown (1)"];
     assert_eq!(options(&window), expected);
+    window.filter_by(&[(Section::Orientation, Value::Square)]);
+    window.harness.get_by_label("No photos match the filter");
 }
 
 #[test]

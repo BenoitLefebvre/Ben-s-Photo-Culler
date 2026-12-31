@@ -203,7 +203,7 @@ fn tree(ui: &mut Ui, app: &mut CullerApp) {
     });
     let offset = output.state.clamped_offset().y;
     app.panel.offsets.insert(tab, offset);
-    match action {
+    match action.filter(|_| !app.is_dismissing) {
         Some(Action::Open(path)) => app.open(path),
         Some(Action::Expand(path, is_open)) => app.tree.set_open(&path, is_open),
         Some(Action::Pin(path)) => app.toggle_favorite(&path),

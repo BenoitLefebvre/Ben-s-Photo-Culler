@@ -1,7 +1,9 @@
 //! The filter button, its menu, and what the filter is set to.
 
+use std::collections::BTreeMap;
+
 use chrono::DateTime;
-use culler_core::{Filter, Section, Value};
+use culler_core::{Filter, Options, Section, Value};
 use eframe::egui::{
     Align2, Color32, CornerRadius, Label, Painter, Popup, PopupCloseBehavior, Pos2, Rect, Response,
     RichText, Role, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
@@ -9,7 +11,7 @@ use eframe::egui::{
 
 use super::marks;
 use super::status::count;
-use crate::app::CullerApp;
+use crate::app::{CullerApp, Summary};
 use crate::theme;
 
 const MENU_WIDTH: f32 = 270.0;
@@ -22,6 +24,33 @@ const CHECK_BOX: f32 = 14.0;
 const SWATCH: f32 = 11.0;
 const GAP: f32 = 7.0;
 
+/// What the menu lists while it is open. A row must not move away from under the
+/// pointer, so none is taken out until the menu is shut, and new ones wait while
+/// the pointer is on the list.
+#[derive(Default)]
+pub struct MenuState {
+    rows: BTreeMap<Section, Options>,
+    /// Which count all of them are from.
+    number: Option<usize>,
+    /// Where the list was in the last frame.
+    list: Option<Rect>,
+}
+
+impl MenuState {
+    /// `may_add` says whether a section can take in new rows.
+    fn follow(&mut self, summary: &Summary, may_add: impl Fn(Section) -> bool) {
+        if self.number == Some(summary.number) {
+            return;
+        }
+        let mut is_complete = true;
+        for (&section, options) in &summary.options {
+            let rows = self.rows.entry(section).or_default();
+            is_complete &= rows.follow(options, may_add(section));
+        }
+        self.number = is_complete.then_some(summary.number);
+    }
+}
+
 /// The button that opens the menu, and while a filter is on, the one that
 /// clears it.
 pub fn button(ui: &mut Ui, app: &mut CullerApp) {
@@ -29,7 +58,9 @@ pub fn button(ui: &mut Ui, app: &mut CullerApp) {
     let button = menu_button(ui, is_on);
     let menu = Popup::menu(&button).close_behavior(PopupCloseBehavior::CloseOnClickOutside);
     let top = button.rect.bottom();
-    menu.show(|ui| show_menu(ui, app, top));
+    if menu.show(|ui| show_menu(ui, app, top)).is_none() {
+        app.filter_menu = MenuState::default();
+    }
     if is_on {
         let clear = marks::button(ui, vec2(22.0, 22.0), "Clear the filter", false, draw_cross);
         if clear.clicked() {
@@ -79,7 +110,12 @@ fn show_menu(ui: &mut Ui, app: &mut CullerApp, top: f32) {
     // Below the sections: a line, the footer, and the edge of the menu.
     let room = ui.ctx().content_rect().bottom() - top - FOOTER - 36.0;
     let room = room.max(100.0);
-    ScrollArea::vertical()
+    let list = app.filter_menu.list;
+    let is_on_list = list.is_some_and(|list| ui.rect_contains_pointer(list));
+    let open = Section::ALL.map(|section| (section, app.is_section_open(section)));
+    let may_add = |section| !is_on_list || !open.contains(&(section, true));
+    app.filter_menu.follow(&app.summary, may_add);
+    let list = ScrollArea::vertical()
         .auto_shrink([false, true])
         .max_height(room)
         // Else it stays as high as the menu was in the last frame.
@@ -92,6 +128,7 @@ fn show_menu(ui: &mut Ui, app: &mut CullerApp, top: f32) {
                 show_section(ui, app, section);
             }
         });
+    app.filter_menu.list = Some(list.inner_rect);
     line(ui);
     footer(ui, app);
 }
@@ -136,7 +173,7 @@ fn footer(ui: &mut Ui, app: &mut CullerApp) {
 fn show_section(ui: &mut Ui, app: &mut CullerApp, section: Section) {
     let is_open = app.is_section_open(section);
     let (checked, unread) = {
-        let options = app.summary.options.get(&section);
+        let options = app.filter_menu.rows.get(&section);
         let unread = options.map_or(0, |options| options.unread);
         (app.filter.checked(section).len(), unread)
     };
@@ -154,7 +191,7 @@ fn show_section(ui: &mut Ui, app: &mut CullerApp, section: Section) {
         return;
     }
     let mut toggled = None;
-    let options = app.summary.options.get(&section);
+    let options = app.filter_menu.rows.get(&section);
     for (value, count) in options.iter().flat_map(|options| &options.values) {
         let is_checked = app.filter.is_checked(section, value);
         if row(ui, section, value, *count, is_checked).clicked() {

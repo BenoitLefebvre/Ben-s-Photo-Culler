@@ -93,8 +93,10 @@ impl Gate {
     pub fn new() -> Self {
         let folder = tempfile::tempdir().unwrap();
         let script = format!(
-            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.02; done\nexec '{DECODER}'\n",
-            folder.path().join("open").display()
+            // A test that failed takes the folder along.
+            "#!/bin/sh\nwhile [ ! -e '{0}/open' ]; do [ -d '{0}' ] || exit; sleep 0.02; done\n\
+             exec '{DECODER}'\n",
+            folder.path().display()
         );
         let path = folder.path().join("decoder");
         fs::write(&path, script).unwrap();

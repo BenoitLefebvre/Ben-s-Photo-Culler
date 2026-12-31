@@ -1,9 +1,7 @@
 //! What the grid shows of the folder.
 
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Local, TimeZone};
 use culler_core::{Facts, Filter, Photo, PhotoId, ReadFacts, Section, Tally};
 use culler_image::Metadata;
 
@@ -43,6 +41,20 @@ impl CullerApp {
         (summary, passing)
     }
 
+    /// How often that was done, which is only when something has changed.
+    pub fn recounts(&self) -> usize {
+        self.summary.number
+    }
+
+    /// How many photos may still turn out to pass, once they are read.
+    pub(crate) fn undecided(&self) -> usize {
+        let checked = Section::ALL
+            .into_iter()
+            .filter(|section| !self.filter.checked(*section).is_empty());
+        let unread = checked.filter_map(|section| Some(self.summary.options.get(&section)?.unread));
+        unread.max().unwrap_or(0)
+    }
+
     /// Every condition on what the grid shows. For another one besides the
     /// filter, such as a search by name, this is the place.
     fn passes(&self, photo: &Photo, facts: &Facts) -> bool {
@@ -72,45 +84,5 @@ fn facts<'a>(library: &Library, photo: &Photo, metadata: Option<&'a Metadata>) -
         });
         read.unwrap_or_default()
     });
-    Facts {
-        modified_day: day_of(photo.modified, &Local),
-        read,
-    }
-}
-
-/// The calendar day of `time` in `zone`, in days since the start of 1970.
-fn day_of(time: SystemTime, zone: &impl TimeZone) -> i64 {
-    let seconds = match time.duration_since(UNIX_EPOCH) {
-        Ok(after) => i64::try_from(after.as_secs()).unwrap_or(i64::MAX),
-        // Rounded down, to the second that has begun.
-        Err(before) => {
-            let before = before.duration();
-            let whole = i64::try_from(before.as_secs()).unwrap_or(i64::MAX);
-            -whole - i64::from(before.subsec_nanos() > 0)
-        }
-    };
-    let local = DateTime::from_timestamp(seconds, 0)
-        .map(|time| time.with_timezone(zone).naive_local().and_utc().timestamp());
-    local.unwrap_or(seconds).div_euclid(24 * 60 * 60)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use chrono::FixedOffset;
-
-    use super::*;
-
-    #[test]
-    fn a_day_begins_at_local_midnight() {
-        let hour = 60 * 60;
-        let east = FixedOffset::east_opt(2 * hour as i32).unwrap();
-        let west = FixedOffset::west_opt(5 * hour as i32).unwrap();
-        let at = |hours: u64| UNIX_EPOCH + Duration::from_secs(hours * hour);
-        assert_eq!((day_of(at(21), &east), day_of(at(22), &east)), (0, 1));
-        assert_eq!((day_of(at(28), &west), day_of(at(29), &west)), (0, 1));
-        let before = UNIX_EPOCH - Duration::from_millis(1);
-        assert_eq!((day_of(before, &west), day_of(before, &east)), (-1, 0));
-    }
+    Facts { read }
 }

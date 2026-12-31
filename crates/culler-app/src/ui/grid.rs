@@ -269,7 +269,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     });
     app.grid.offset = output.state.clamped_offset().y;
 
-    match action {
+    match action.filter(|_| !app.is_dismissing) {
         Some(Action::Select(id, modifiers)) => app.click(id, modifiers),
         Some(Action::Open(id)) => app.double_click(Cell::Photo(id)),
         Some(Action::Focus(folder, modifiers)) => app.click_folder(folder, modifiers),

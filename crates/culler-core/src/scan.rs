@@ -280,6 +280,7 @@ fn unpaired(path: PathBuf, kind: FileKind, metadata: io::Result<fs::Metadata>) -
         kind,
         size,
         modified,
+        modified_day: 0,
         xmp: XmpData::default(),
         captured: None,
         captured_nanos: None,

@@ -27,6 +27,7 @@ use crate::textures::Textures;
 use crate::theme;
 use crate::tree::{ListVolumes, Root, Tree};
 use crate::ui;
+use crate::ui::filter::MenuState;
 use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
@@ -120,6 +121,8 @@ pub(crate) enum Cell {
 /// What the toolbar and the status bar say about the folder.
 #[derive(Default)]
 pub(crate) struct Summary {
+    /// How often the photos have been counted.
+    pub number: usize,
     pub rated: usize,
     /// What the filter menu lists.
     pub options: BTreeMap<Section, Options>,
@@ -143,6 +146,7 @@ pub struct CullerApp {
     pub quit: Quit,
     pub(crate) grid: GridState,
     pub(crate) panel: PanelState,
+    pub(crate) filter_menu: MenuState,
     pub(crate) icons: Icons,
     /// The folders in the open one that the grid shows, before the photos.
     pub(crate) tiles: Arc<[PathBuf]>,
@@ -165,6 +169,9 @@ pub struct CullerApp {
     /// where it is, and nothing takes the place of a photo that a key is meant
     /// for.
     held: HashMap<PhotoId, Photo>,
+    /// The photos that passed the filter when last counted, and that filter.
+    passing: HashSet<PhotoId>,
+    counted_for: Filter,
     /// The photo that was clicked last, even if that took it out of the
     /// selection. It is held until the focus moves.
     clicked: Option<PhotoId>,
@@ -173,6 +180,9 @@ pub struct CullerApp {
     /// The same for the click before the one in this frame: the first half, if
     /// this is a double click.
     first_click: Option<Cell>,
+    /// The button went down beside an open menu, so the click closes that menu and
+    /// does nothing to photos or folders.
+    pub(crate) is_dismissing: bool,
     /// The pointer was used, and another click may follow. Until then nothing
     /// that a click causes may move the cells: see `settle`.
     is_settling: bool,
@@ -212,6 +222,7 @@ impl CullerApp {
             quit: Quit::No,
             grid: GridState::default(),
             panel: PanelState::default(),
+            filter_menu: MenuState::default(),
             icons,
             tiles: Arc::default(),
             tile: None,
@@ -224,9 +235,12 @@ impl CullerApp {
             unsaved: config.unsaved,
             is_unsaved: Arc::default(),
             held: HashMap::new(),
+            passing: HashSet::new(),
+            counted_for: Filter::default(),
             clicked: None,
             last_click: None,
             first_click: None,
+            is_dismissing: false,
             is_settling: false,
             is_release_due: false,
             is_reveal_due: false,
@@ -367,6 +381,24 @@ impl CullerApp {
     /// anything reacts to a click: one on a button or in a menu counts too, so
     /// that it is not taken for one on the photo clicked before.
     fn notice_click(&mut self, ctx: &egui::Context) {
+        let press = |event: &egui::Event| match event {
+            egui::Event::PointerButton {
+                pos, pressed: true, ..
+            } => Some(*pos),
+            _ => None,
+        };
+        let (pressed, is_over) = ctx.input(|input| {
+            let pointer = &input.pointer;
+            let is_over = !pointer.any_down() && !pointer.any_released();
+            (input.events.iter().find_map(press), is_over)
+        });
+        self.is_dismissing &= !is_over;
+        // Now, because a menu that is drawn before the photos has closed by then.
+        if let Some(at) = pressed {
+            let layer = ctx.layer_id_at(at);
+            let is_beside = layer.is_none_or(|layer| layer.order == egui::Order::Background);
+            self.is_dismissing = is_beside && egui::Popup::is_any_open(ctx);
+        }
         let (is_click, count) = ctx.input(|input| {
             let is_release = |event: &&egui::Event| {
                 matches!(event, egui::Event::PointerButton { pressed: false, .. })
@@ -427,7 +459,7 @@ impl CullerApp {
         self.held
             .retain(|&id, _| selection.contains(id) || clicked == Some(id));
         if self.held.len() != count {
-            self.refresh();
+            self.arrange();
         }
     }
 
@@ -577,11 +609,15 @@ impl CullerApp {
         self.settings_file.problem()
     }
 
-    /// Shows the photos that pass the filter now, in the order of now.
+    /// Counts the photos, and shows those that pass the filter now, in the order
+    /// of now. For when photos, their ratings or the filter have changed: with
+    /// thousands of photos, this takes a while.
     fn refresh(&mut self) {
-        let (summary, passing) = self.sift();
+        let (mut summary, passing) = self.sift();
+        summary.number = self.summary.number + 1;
         self.summary = summary;
-        let passing: HashSet<_> = passing.into_iter().collect();
+        self.passing = passing.into_iter().collect();
+        self.counted_for = self.filter.clone();
         let photos = self.library.photos();
         self.index = photos.iter().map(|photo| photo.id).zip(0..).collect();
         self.held.retain(|id, held| {
@@ -595,8 +631,15 @@ impl CullerApp {
             }
             photo.is_some()
         });
-        let passes = |photo: &Photo| passing.contains(&photo.id);
-        let shown = visible(photos, passes, self.sort, &self.held);
+        self.arrange();
+        self.is_stale = false;
+        self.sorted_at = Instant::now();
+    }
+
+    /// Shows the photos that passed when last counted, and those that are held.
+    fn arrange(&mut self) {
+        let passes = |photo: &Photo| self.passing.contains(&photo.id);
+        let shown = visible(self.library.photos(), passes, self.sort, &self.held);
         if shown != self.selection.visible() {
             self.selection.set_visible(shown);
             self.grid.list_changed();
@@ -605,15 +648,16 @@ impl CullerApp {
         if self.selection.focused().is_none() {
             self.mode = Mode::Grid;
         }
-        self.is_stale = false;
-        self.sorted_at = Instant::now();
     }
 
     /// To be called when the user has changed the filter or the order.
     pub(crate) fn view_changed(&mut self) {
         self.held.clear();
         self.settings.sort = self.sort;
-        self.refresh();
+        match self.filter == self.counted_for {
+            true => self.arrange(),
+            false => self.refresh(),
+        }
         self.grid.start_over(self.focused_cell().is_some());
     }
 

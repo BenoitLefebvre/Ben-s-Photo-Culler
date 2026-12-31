@@ -10,10 +10,12 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use chrono::Local;
 use crossbeam_channel::{RecvTimeoutError, Sender, unbounded};
 use culler_core::{Photo, PhotoId, file_name_key, scan};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
+use crate::day::day_of;
 use crate::tree::folders_in;
 
 /// How long a folder must be quiet before it is scanned again.
@@ -243,13 +245,16 @@ impl FolderWatcher {
 
     /// The photos, and unless those in subfolders are among them, the folders.
     fn list(&self) -> std::io::Result<(Vec<Photo>, Vec<PathBuf>)> {
-        let photos = scan(&self.folder, self.recursive)?;
+        let mut photos = scan(&self.folder, self.recursive)?;
         let folders = match self.recursive {
             true => Vec::new(),
             false => folders_in(&self.folder)?,
         };
         // A drive can go in the middle of a scan, which then finds less.
         std::fs::read_dir(&self.folder)?;
+        for photo in &mut photos {
+            photo.modified_day = day_of(photo.modified, &Local);
+        }
         Ok((photos, folders))
     }
 
@@ -391,6 +396,21 @@ mod tests {
         assert_eq!(photo_names(&changes.changed), ["a.jpg"]);
         assert_eq!(names(&changes.removed), ["b.jpg"]);
         assert!(!changes.returned);
+    }
+
+    #[test]
+    fn photos_come_with_their_local_day() {
+        let fixture = watched(&["a.jpg"], false);
+        let photo = fixture.changes().added.remove(0);
+        assert_eq!(photo.modified_day, day_of(photo.modified, &Local));
+        assert!(photo.modified_day > 20_000);
+        // Also when the file has changed since.
+        let file = fs::File::options().write(true).open(&photo.primary);
+        let earlier = photo.modified - 10 * Duration::from_secs(24 * 60 * 60);
+        file.unwrap().set_modified(earlier).unwrap();
+        fixture.watch.rescan();
+        let changed = fixture.changes().changed.remove(0);
+        assert_eq!(changed.modified_day, day_of(earlier, &Local));
     }
 
     #[test]

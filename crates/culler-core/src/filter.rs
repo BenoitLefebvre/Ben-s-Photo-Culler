@@ -127,9 +127,6 @@ impl Eq for Name {}
 /// What the filter has to know about a photo besides what [`Photo`] says.
 #[derive(Debug, Clone, Default)]
 pub struct Facts<'a> {
-    /// The local calendar day of the last change, in days since the start of
-    /// 1970.
-    pub modified_day: i64,
     /// `None` until the photo has been read.
     pub read: Option<ReadFacts<'a>>,
 }
@@ -199,6 +196,29 @@ pub struct Options {
     pub values: Vec<(Value, usize)>,
     /// How many photos have to be read before they can be counted here.
     pub unread: usize,
+}
+
+impl Options {
+    /// Takes over the counts of `now`. What is listed stays listed, also when no
+    /// photo is left, and new values are added only if `may_add`. False if some
+    /// are still to be added.
+    pub fn follow(&mut self, now: &Self, may_add: bool) -> bool {
+        self.unread = now.unread;
+        let counts = now.values.iter().map(|(value, count)| (value, *count));
+        let mut counts: BTreeMap<_, _> = counts.collect();
+        for (value, count) in &mut self.values {
+            *count = counts.remove(value).unwrap_or(0);
+        }
+        if counts.is_empty() || !may_add {
+            return counts.is_empty();
+        }
+        let added = counts
+            .into_iter()
+            .map(|(value, count)| (value.clone(), count));
+        self.values.extend(added);
+        self.values.sort_by(|(a, _), (b, _)| menu_order(a, b));
+        true
+    }
 }
 
 /// Counts the photos of a folder.
@@ -271,7 +291,7 @@ fn each_value(
             Some(_) => Value::Edited,
             None => Value::NotEdited,
         }),
-        Section::DateModified => visit(Value::Day(facts.modified_day)),
+        Section::DateModified => visit(Value::Day(photo.modified_day)),
         Section::DateCreated
         | Section::Orientation
         | Section::AspectRatio
@@ -399,7 +419,6 @@ mod tests {
     fn matching(photos: &[Photo], filter: &Filter) -> Vec<u32> {
         let read = Facts {
             read: Some(ReadFacts::default()),
-            ..Facts::default()
         };
         let matches = photos.iter().filter(|photo| filter.matches(photo, &read));
         matches.map(|photo| photo.id.0).collect()
@@ -420,10 +439,7 @@ mod tests {
 
     fn read(facts: Vec<ReadFacts>) -> Vec<(Photo, Facts)> {
         let photos = (0..).zip(facts).map(|(id, facts)| {
-            let facts = Facts {
-                read: Some(facts),
-                ..Facts::default()
-            };
+            let facts = Facts { read: Some(facts) };
             (photo(id, &format!("{id}.jpg")), facts)
         });
         photos.collect()
@@ -552,9 +568,9 @@ mod tests {
     fn days_are_listed_newest_first() {
         let mut photos = read(vec![ReadFacts::default(); 4]);
         let captured = [Some(20 * DAY), Some(21 * DAY - 1), Some(-1), None];
-        for ((photo, facts), captured) in photos.iter_mut().zip(captured) {
+        for ((photo, _), captured) in photos.iter_mut().zip(captured) {
             photo.captured = captured;
-            facts.modified_day = captured.map_or(30, |seconds| seconds / DAY);
+            photo.modified_day = captured.map_or(30, |seconds| seconds / DAY);
         }
         let none = Filter::default();
         let created = options(&photos, &none, Section::DateCreated);
@@ -683,5 +699,23 @@ mod tests {
         // Also when there is no photo at all.
         let listed = options(&[], &checked, Section::Ratings);
         assert_eq!(listed.values, [(Value::Stars(5), 0), (Value::Stars(3), 0)]);
+    }
+
+    #[test]
+    fn an_open_menu_keeps_its_rows() {
+        let iso = |values: &[(u32, usize)], unread| Options {
+            values: values.iter().map(|&(v, n)| (Value::Iso(v), n)).collect(),
+            unread,
+        };
+        let mut listed = Options::default();
+        assert!(listed.follow(&iso(&[(200, 1), (800, 2)], 5), true));
+        assert_eq!(listed, iso(&[(200, 1), (800, 2)], 5));
+        let now = iso(&[(100, 4), (400, 3), (800, 1)], 2);
+        assert!(!listed.follow(&now, false));
+        assert_eq!(listed, iso(&[(200, 0), (800, 1)], 2));
+        assert!(listed.follow(&now, true));
+        let all = iso(&[(100, 4), (200, 0), (400, 3), (800, 1)], 2);
+        assert_eq!(listed, all);
+        assert!(listed.follow(&now, false), "nothing is left to add");
     }
 }

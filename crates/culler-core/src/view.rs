@@ -141,6 +141,7 @@ pub(crate) mod tests {
             kind: FileKind::Raw,
             size: 0,
             modified: SystemTime::UNIX_EPOCH,
+            modified_day: 0,
             sidecar: SidecarPath {
                 path: PathBuf::new(),
                 exists: false,

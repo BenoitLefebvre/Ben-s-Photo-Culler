@@ -115,6 +115,7 @@ fn photo_carries_the_primary_files_details() {
         [Photo {
             id: PhotoId(0),
             modified: fs::metadata(&primary).unwrap().modified().unwrap(),
+            modified_day: 0,
             primary,
             paired: vec![dir.path().join("A.JPG")],
             kind: FileKind::Raw,
