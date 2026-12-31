@@ -174,6 +174,7 @@ fn try_save(
     hook: &dyn Fn(Step),
 ) -> Result<XmpData, Problem> {
     let mut problem = Problem::Busy;
+    let mut was_gone = false;
     for attempt in 0..ATTEMPTS {
         thread::sleep(PAUSE * attempt);
         let existing = Existing::open(path)?;
@@ -206,7 +207,15 @@ fn try_save(
         let data = parse(&new)?;
         let temporary = write_temporary(path, &new, existing.as_ref())?;
         hook(Step::BeforeCommit);
-        check_photo(&owner.photo)?;
+        match check_photo(&owner.photo) {
+            // An app that saves the photo in two steps leaves a short gap.
+            Err(gone @ Problem::PhotoGone) if !was_gone => {
+                was_gone = true;
+                problem = gone;
+                continue;
+            }
+            result => result?,
+        }
         let committed = match &existing {
             Some(existing) => replace(temporary, path, &existing.version)?,
             None => create(temporary, path)?,
@@ -466,6 +475,7 @@ fn folder(path: &Path) -> &Path {
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
+    use std::time::Instant;
 
     use culler_xmp::{Label, Rating};
 
@@ -802,15 +812,16 @@ mod tests {
         assert_eq!(count(folder.path()), 0);
     }
 
-    /// Saves five stars for `photo`, and runs `act` when all is ready.
+    /// Saves five stars for `photo`, and runs `act` when all is first ready.
     fn save_for(photo: &Path, act: impl Fn()) -> Result<XmpData, Problem> {
         let owner = Owner {
             photo: photo.to_owned(),
             ..owner()
         };
         let path = photo.with_extension("xmp");
+        let acted = Cell::new(false);
         save(&path, &owner, &FIVE, AGE, &|step| {
-            if step == Step::BeforeCommit {
+            if step == Step::BeforeCommit && !acted.replace(true) {
                 act();
             }
         })
@@ -824,6 +835,35 @@ mod tests {
         let result = save_for(&photo, || fs::remove_file(&photo).unwrap());
         assert!(matches!(result, Err(Problem::PhotoGone)), "{result:?}");
         assert_eq!(count(folder.path()), 0);
+    }
+
+    /// As by an app that saves the photo in two steps.
+    #[test]
+    fn a_photo_that_is_gone_for_a_moment_is_rated() {
+        let folder = tempfile::tempdir().unwrap();
+        let photo = folder.path().join("A.CR3");
+        let aside = folder.path().join("aside");
+        fs::write(&photo, "").unwrap();
+        let owner = Owner {
+            photo: photo.clone(),
+            ..owner()
+        };
+        let gone_at = Cell::new(None);
+        let path = sidecar(folder.path());
+        let result = save(&path, &owner, &FIVE, AGE, &|step| match step {
+            Step::BeforeCommit if gone_at.get().is_none() => {
+                fs::rename(&photo, &aside).unwrap();
+                gone_at.set(Some(Instant::now()));
+            }
+            Step::BeforeApply if aside.exists() => {
+                assert!(gone_at.get().unwrap().elapsed() >= PAUSE);
+                fs::rename(&aside, &photo).unwrap();
+            }
+            _ => {}
+        });
+        assert_eq!(result.unwrap().rating, FIVE.rating);
+        assert_eq!(read(&path, AGE).unwrap().rating, FIVE.rating);
+        assert_eq!(count(folder.path()), 2);
     }
 
     #[test]

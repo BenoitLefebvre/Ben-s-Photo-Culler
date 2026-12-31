@@ -655,8 +655,9 @@ fn a_new_folder_does_not_wait_for_the_scan_of_the_one_before() {
     drop(scan);
 }
 
-#[test]
-fn a_sidecar_read_in_the_middle_of_a_move_is_read_again() {
+/// Two photos with 1 and 2 stars in their sidecars. The folder is listed, but
+/// no sidecar is asked for yet.
+fn just_listed(freeze: impl FnOnce(&mut ByHand)) -> ByHand {
     let mut by_hand = ByHand::with(2, |folder| {
         for (name, stars) in [("0000.xmp", 1), ("0001.xmp", 2)] {
             let sidecar = culler_xmp::apply(None, &rate(stars), "2026", "JPG").unwrap();
@@ -665,32 +666,42 @@ fn a_sidecar_read_in_the_middle_of_a_move_is_read_again() {
     });
     let folder = by_hand.folder.path().to_owned();
     let elsewhere = tempfile::tempdir().unwrap();
-    let paths = by_hand.paths();
     by_hand.open(elsewhere.path(), 0);
-    let mover = by_hand.library.freeze(&paths);
-    assert!(by_hand.library.settled(&mover));
-    // The folder is listed, but no sidecar is asked for yet.
+    freeze(&mut by_hand);
     by_hand.kept.clear();
-    by_hand.library.open(folder.clone(), false);
+    by_hand.library.open(folder, false);
     while by_hand.library.photos.is_empty() {
         let news = by_hand.library.finished.recv_timeout(LIMIT).unwrap();
         by_hand.library.apply(news);
     }
-    let ids = by_hand.ids();
+    by_hand
+}
+
+/// The photos swap their names, and each sidecar is first read in the middle of
+/// that, so that it is the one of the other photo. `before` and `after` run
+/// before and after the answer.
+fn swap_while_loading(before: impl Fn(&mut ByHand), after: impl Fn(&mut ByHand)) -> ByHand {
+    let mut mover = None;
+    let mut by_hand = just_listed(|by_hand| {
+        let paths = [0, 1].map(|n| by_hand.folder.path().join(format!("{n:04}.jpg")));
+        let frozen = by_hand.library.freeze(&paths);
+        assert!(by_hand.library.settled(&frozen));
+        mover = Some(frozen);
+    });
+    let mover = mover.unwrap();
+    let paths = by_hand.paths();
     let photos = by_hand.library.photos.clone();
     for extension in ["xmp", "jpg"] {
         let [a, b] = [0, 1].map(|n: usize| paths[n].with_extension(extension));
-        let aside = folder.join("aside");
+        let aside = by_hand.folder.path().join("aside");
         fs::rename(&a, &aside).unwrap();
         fs::rename(&b, &a).unwrap();
         fs::rename(&aside, &b).unwrap();
     }
-    // So each gets the sidecar of the other.
+    before(&mut by_hand);
     by_hand.library.ratings.load_more();
     by_hand.until(|library| library.states.values().all(|state| state.is_answered));
-    assert_eq!(by_hand.library.photos[0].xmp.rating, Some(Rating::Stars(2)));
-    // That is what the other sidecar says, but not its own.
-    by_hand.library.mark(&ids[..1], rate(2));
+    after(&mut by_hand);
     let moved = |from: usize, to: usize| {
         let to = Photo {
             primary: photos[to].primary.clone(),
@@ -704,6 +715,72 @@ fn a_sidecar_read_in_the_middle_of_a_move_is_read_again() {
     drop(mover);
     by_hand.until(|library| library.frozen.is_empty());
     by_hand.until_saved();
+    by_hand
+}
+
+#[test]
+fn a_sidecar_read_in_the_middle_of_a_move_is_read_again() {
+    let by_hand = swap_while_loading(
+        |_| {},
+        |by_hand| {
+            assert_eq!(by_hand.library.photos[0].xmp.rating, Some(Rating::Stars(2)));
+            // That is what the other sidecar says, but not its own.
+            let ids = by_hand.ids();
+            by_hand.library.mark(&ids[..1], rate(2));
+        },
+    );
     assert_eq!(by_hand.on_disk("0001.jpg"), Some(Rating::Stars(2)));
     assert_eq!(by_hand.on_disk("0000.jpg"), Some(Rating::Stars(2)));
+}
+
+fn rate_first(by_hand: &mut ByHand) {
+    let ids = by_hand.ids();
+    by_hand.library.mark(&ids[..1], rate(5));
+}
+
+#[track_caller]
+fn assert_undo_finds_one_star(mut by_hand: ByHand, name: &str) {
+    assert_eq!(by_hand.on_disk(name), Some(Rating::Stars(5)));
+    // As `poll` does.
+    by_hand.library.update_history();
+    by_hand.library.undo();
+    by_hand.until_saved();
+    assert_eq!(by_hand.library.notice(), None);
+    assert_eq!(by_hand.on_disk(name), Some(Rating::Stars(1)));
+}
+
+#[test]
+fn undo_does_not_go_back_to_the_rating_of_another_photo() {
+    let by_hand = swap_while_loading(rate_first, |_| {});
+    assert_undo_finds_one_star(by_hand, "0001.jpg");
+}
+
+#[test]
+fn metadata_does_not_make_undo_trust_a_sidecar_in_doubt() {
+    let by_hand = swap_while_loading(
+        |_| {},
+        |by_hand| {
+            rate_first(by_hand);
+            let primary = by_hand.library.photos[0].primary.clone();
+            by_hand.library.ratings.set_embedded(&primary, None);
+            by_hand.library.apply_sidecar_news();
+        },
+    );
+    assert_undo_finds_one_star(by_hand, "0001.jpg");
+}
+
+#[test]
+fn undo_knows_the_rating_from_before_one_given_just_before_a_move() {
+    let mut by_hand = just_listed(|_| {});
+    rate_first(&mut by_hand);
+    let paths = by_hand.paths();
+    let mover = by_hand.library.freeze(&paths);
+    assert!(!by_hand.library.settled(&mover));
+    while !by_hand.library.settled(&mover) {
+        by_hand.step();
+    }
+    drop(mover);
+    by_hand.until(|library| library.frozen.is_empty());
+    by_hand.until_saved();
+    assert_undo_finds_one_star(by_hand, "0000.jpg");
 }

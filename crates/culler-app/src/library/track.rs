@@ -178,9 +178,11 @@ impl Track {
         }
     }
 
-    /// The rating and label on disk, in the sidecar or else in the photo.
+    /// The rating and label on disk, in the sidecar or else in the photo. Nothing
+    /// is known of a sidecar in doubt: a rating that equals the one of another
+    /// photo is a change, and undo must not go back to that one.
     pub fn on_disk(&self) -> Values {
-        if self.load != Load::Loaded {
+        if self.load != Load::Loaded || self.is_doubtful {
             return Values::default();
         }
         let sidecar = self.confirmed.clone().unwrap_or_default();
@@ -224,11 +226,7 @@ impl Track {
 
     /// The rating and label with all changes by the user.
     pub fn current(&self) -> Values {
-        // Else a rating that equals the one of another photo would be no change.
-        let mut on_disk = match self.is_doubtful {
-            true => Values::default(),
-            false => self.on_disk(),
-        };
+        let mut on_disk = self.on_disk();
         // While the sidecar is loaded again, it is not known what it says. But
         // the photo can answer only for the time before the first change, so for
         // later ones the last known value has to do.

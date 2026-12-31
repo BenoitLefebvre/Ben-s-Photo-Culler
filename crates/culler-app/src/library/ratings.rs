@@ -451,7 +451,8 @@ impl Ratings {
                 if is_answer && matches!(track.load, Load::Asked | Load::Failed) {
                     track.load = Load::Loaded;
                     track.retry = Retry::Unused;
-                    track.is_doubtful = track.is_frozen;
+                    // With a change from before the freeze, nothing was moved yet.
+                    track.is_doubtful = track.is_frozen && !track.is_held();
                     self.send(&primary);
                 }
             }
