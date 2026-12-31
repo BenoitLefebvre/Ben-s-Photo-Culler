@@ -210,6 +210,9 @@ pub struct CullerApp {
     /// The focused one of them. A folder is never selected: while one has the
     /// focus, no photo is.
     tile: Option<PathBuf>,
+    /// The one that had the focus when that was given up. The arrow keys go on from
+    /// there.
+    last_tile: Option<PathBuf>,
     /// The folder to focus once those in the open one are known.
     arriving: Option<PathBuf>,
     pub(crate) textures: Textures,
@@ -321,6 +324,7 @@ impl CullerApp {
             choose_folder: config.choose_folder,
             tiles: Arc::default(),
             tile: None,
+            last_tile: None,
             arriving: None,
             textures: Textures::default(),
             tree,
@@ -443,6 +447,7 @@ impl CullerApp {
                     self.change_selection(Selection::select_all);
                 }
             }
+            Command::UnselectAll => self.unselect_all(),
             Command::Search => self.open_search(),
             Command::NextUnreviewed => self.go_to_unreviewed(),
             Command::CopyNames => self.copy_names_by_key(),
@@ -629,6 +634,7 @@ impl CullerApp {
         change(&mut self.selection);
         if self.selection.focused().is_some() {
             self.tile = None;
+            self.last_tile = None;
         }
         self.hold(&self.selection.ids());
         if self.selection.focused() != before {
@@ -988,11 +994,13 @@ impl eframe::App for CullerApp {
                 // Neither changes a photo, and what is typed next is for a text field.
                 // Without that, it would be keys for the photos.
                 let opens_field = matches!(command, Command::Search | Command::Rename);
+                // With nothing selected, the keys after it can only do less.
+                let is_always_used = opens_field || command == Command::UnselectAll;
                 let is_for_photo = command.is_mark() || command == Command::Trash;
                 is_too_early |= (is_unseen || is_replaced) && is_for_photo;
                 // Nothing after it is used either: its photo stays on screen, so that
                 // the key can be pressed again.
-                if is_too_early && !opens_field {
+                if is_too_early && !is_always_used {
                     continue;
                 }
                 is_unseen |= match command {
@@ -1001,7 +1009,7 @@ impl eframe::App for CullerApp {
                     _ => false,
                 };
                 let is_search = command == Command::Search;
-                if is_replaced && !opens_field {
+                if is_replaced && !is_always_used {
                     continue;
                 }
                 let of = |app: &Self| (app.is_comparing(), app.mode, app.selection.focused());

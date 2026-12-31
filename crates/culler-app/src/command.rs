@@ -28,6 +28,8 @@ pub enum Command {
     /// Opens the folder that the open one is in.
     OpenParent,
     SelectAll,
+    /// Selects nothing, and nothing has the focus.
+    UnselectAll,
     /// Switches between the whole photo and the default zoom.
     ToggleZoom,
     /// Shows the focused photo alone on the whole screen, or ends that.
@@ -79,6 +81,7 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
             Key::Z => Some(Command::Undo),
             Key::ArrowUp if !mods.shift => Some(Command::OpenParent),
             Key::A if !mods.shift => Some(Command::SelectAll),
+            Key::D if !mods.shift => Some(Command::UnselectAll),
             Key::F if !mods.shift => Some(Command::Search),
             Key::C if mods.shift => Some(Command::CopyNames),
             Key::R if mods.shift => Some(Command::Rename),
@@ -256,6 +259,7 @@ mod tests {
             (Key::Enter, none, Command::OpenFolder),
             (Key::ArrowUp, CMD, Command::OpenParent),
             (Key::A, CMD, Command::SelectAll),
+            (Key::D, CMD, Command::UnselectAll),
             (Key::Z, CMD, Command::Undo),
             (Key::Z, CMD | shift, Command::Redo),
             (Key::F, CMD, Command::Search),
@@ -289,6 +293,11 @@ mod tests {
             (Key::Enter, Modifiers::SHIFT),
             (Key::ArrowUp, CMD | Modifiers::SHIFT),
             (Key::A, CMD | Modifiers::SHIFT),
+            (Key::D, Modifiers::NONE),
+            (Key::D, Modifiers::SHIFT),
+            (Key::D, CMD | Modifiers::SHIFT),
+            (Key::D, CMD | Modifiers::ALT),
+            (Key::D, Modifiers::CTRL),
         ] {
             assert_eq!(command_for(key, mods), None, "{key:?} {mods:?}");
         }

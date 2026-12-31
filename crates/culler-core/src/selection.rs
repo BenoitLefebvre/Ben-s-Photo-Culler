@@ -35,6 +35,8 @@ impl Selection {
             |id: PhotoId| still_selected(id).or_else(|| self.nearest(id, |id| shown.contains(&id)));
         let focus = self.focus.and_then(nearest);
         let anchor = self.anchor.and_then(still_selected).or(focus);
+        // With nothing selected, a range can still start where the focus was.
+        let anchor = anchor.or_else(|| self.anchor.and_then(nearest));
         self.last_focus = self.last_focus.and_then(nearest);
         self.focus = focus;
         self.anchor = anchor;
@@ -113,12 +115,20 @@ impl Selection {
         }
     }
 
-    /// Selects every photo in the list. The focus stays, or if there was none,
-    /// goes to the first one.
+    /// Selects every photo in the list. The focus stays. If there is none, it
+    /// goes back to where it was last, or else to the first one.
     pub fn select_all(&mut self) {
         self.selected = self.visible.iter().copied().collect();
-        self.focus = self.focus.or(self.visible.first().copied());
+        let first = self.visible.first().copied();
+        self.focus = self.focus.or(self.last_focus).or(first);
         self.anchor = self.anchor.or(self.focus);
+    }
+
+    /// Selects nothing. The arrow keys, and a range, go on from where the focus was.
+    pub fn unselect_all(&mut self) {
+        self.selected.clear();
+        self.last_focus = self.focus.take().or(self.last_focus);
+        self.anchor = self.last_focus;
     }
 
     /// Selects nothing, as at the start.
@@ -446,6 +456,50 @@ mod tests {
         let mut empty = Selection::default();
         empty.select_all();
         assert_eq!(empty.focused(), None);
+    }
+
+    #[test]
+    fn after_nothing_is_selected_all_goes_on_from_the_last_focus() {
+        let unselected = || {
+            let mut s = ten();
+            s.click(PhotoId(3));
+            s.extend_to(PhotoId(5));
+            s.unselect_all();
+            assert_eq!((s.focused(), s.ids()), (None, vec![]));
+            s
+        };
+        let mut s = unselected();
+        s.unselect_all();
+        s.move_by(1, 0, 4, false);
+        assert_is(&s, 6, &[6]);
+        s = unselected();
+        s.move_by(1, 0, 4, true);
+        assert_is(&s, 6, &[5, 6]);
+        s = unselected();
+        s.extend_to(PhotoId(8));
+        assert_is(&s, 8, &[5, 6, 7, 8]);
+        s = unselected();
+        s.select_all();
+        assert_is(&s, 5, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        s.extend_to(PhotoId(6));
+        assert_is(&s, 6, &[5, 6]);
+        // Also when that photo is hidden in the meantime.
+        s = unselected();
+        s.set_visible(list(&[0, 1, 2, 7, 8, 9]));
+        assert_eq!((s.focused(), s.ids()), (None, vec![]));
+        s.extend_to(PhotoId(9));
+        assert_is(&s, 9, &[7, 8, 9]);
+        // Or when it had been taken out of the selection before.
+        s = ten();
+        s.click(PhotoId(3));
+        s.toggle(PhotoId(3));
+        s.unselect_all();
+        s.extend_to(PhotoId(5));
+        assert_is(&s, 5, &[3, 4, 5]);
+        let mut fresh = ten();
+        fresh.unselect_all();
+        fresh.move_by(1, 0, 4, false);
+        assert_is(&fresh, 0, &[0]);
     }
 
     #[test]

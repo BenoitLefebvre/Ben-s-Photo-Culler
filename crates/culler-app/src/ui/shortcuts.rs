@@ -60,6 +60,7 @@ const LEFT: &[Group] = &[
             (Keys::Arrows(NONE), "Go to another photo"),
             (Keys::Arrows(SHIFT), "Select more photos"),
             (Keys::One(CMD, Key::A), "Select all photos"),
+            (Keys::One(CMD, Key::D), "Unselect all photos"),
             (Keys::One(NONE, Key::N), "Next photo not reviewed"),
             (Keys::One(NONE, Key::G), "Open or close a stack"),
             (

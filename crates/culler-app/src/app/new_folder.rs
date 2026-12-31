@@ -531,8 +531,10 @@ impl CullerApp {
                     }
                 }
                 self.settings.clocks = self.library.clocks().clone();
-                if self.tile.as_ref() == Some(from) {
-                    self.tile = Some(to.clone());
+                for tile in [&mut self.tile, &mut self.last_tile] {
+                    if tile.as_ref() == Some(from) {
+                        *tile = Some(to.clone());
+                    }
                 }
                 if let Some((parent, _)) = &mut self.new_folder.next
                     && let Some(now) = moved(parent, from, to)
