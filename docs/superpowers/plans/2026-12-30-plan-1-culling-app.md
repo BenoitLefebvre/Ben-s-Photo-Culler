@@ -394,6 +394,17 @@ Approach: `Photo::captured` holds the corrected time, so that sorting, bursts, f
 - [ ] **Step 2:** Write failing window tests: two cameras 80 seconds apart interleave after "Taken at the same moment…"; focus and selection stay; the capture date filter and bursts follow; photos read after the change are corrected too; details shows both times; the correction is there after a restart and in a subfolder, and not in another folder; undo; no key rates while the window is open; no file or sidecar changes.
 - [ ] **Step 3:** Implement. Tests pass. Look at frames of the menu, the window and the question. Measure a change with 6,000 photos. Commit.
 
+### Task 11j: Name bar
+
+**Files:** create `crates/culler-app/src/ui/name_bar.rs`, `crates/culler-app/assets/icon-128.png`; modify `ui/mod.rs`, `theme.rs` if a color is missing, `packaging/README.md`; test `crates/culler-app/tests/name_bar.rs`.
+
+**Interfaces:** `pub fn show(ui: &mut Ui)` in `ui/name_bar.rs`, called first in `ui::show` after the full screen case. Uses `app::TITLE`.
+
+Requirements: "Name bar" in the spec. Values: panel id "name", exactly 44 points high, fill black, inner margin 16 left and right; icon 28 by 28 points; 10 points between icon and name; name in the app's bold style, size 17, white. The PNG is 128 by 128 pixels with transparency, made from the same SVG files and in the same way as the small sizes in `packaging/bundle.sh`; `packaging/README.md` says how to make it again. The texture is loaded once, not in every frame, and drawn smoothly at 1x and 2x.
+
+- [ ] **Step 1:** Write failing tests: the bar shows `TITLE` in the grid and in the loupe, above the toolbar and 44 points high; in full screen it is not there; at 900 by 600 every toolbar button is still inside the window; the embedded PNG decodes to 128 by 128 with transparent corners.
+- [ ] **Step 2:** Implement. Tests pass. Look at frames at 1x and 2x, 900 by 600 and 1440 by 900. Commit.
+
 ### Task 11h: Shortcut sheet
 
 **Files:** create `crates/culler-app/src/ui/shortcuts.rs`; modify `command.rs`, `app.rs`, `ui/toolbar.rs`; test `crates/culler-app/tests/shortcuts.rs`. Comes after Tasks 11b, 11c, 11d and 11g are merged, since each adds keys.
