@@ -1691,6 +1691,35 @@ fn both_accent_forms_of_a_name_are_one_place() {
 }
 
 #[test]
+fn accent_forms_are_found_on_a_drive_that_tells_them_apart() {
+    let names = ["A.jpg", "\u{e9}.jpg"];
+    let changes = [("A.jpg", "e\u{301}"), ("\u{e9}.jpg", "A")];
+    let plan = renamed(&names, &changes).unwrap();
+    let size = UNCLAIMED.len() as u64;
+    let judged = |disk: &[(&str, u64)]| {
+        repair_unit(&plan.units[0], Work::Rename, |path| {
+            let (name, size) = disk.iter().find(|(name, _)| *name == name_of(path))?;
+            Some(found(name, *size, 1))
+        })
+    };
+    let end = [("A.jpg", size), ("e\u{301}.jpg", size)];
+    assert_eq!(judged(&end), Repair::Nothing);
+    // The claim has the new form.
+    let claimed = [
+        ("A (renaming).jpg", size),
+        ("A.jpg", size),
+        ("e\u{301}.jpg", 0),
+    ];
+    let Repair::Back { claims, .. } = judged(&claimed) else {
+        panic!("not taken back");
+    };
+    assert_eq!(claims, [Path::new("/p/e\u{301}.jpg")]);
+    // Somebody else has a file in the other form.
+    let both = [end[0], end[1], ("\u{e9}.jpg", size)];
+    assert!(matches!(judged(&both), Repair::Unclear(_)));
+}
+
+#[test]
 fn a_finished_copy_is_in_both_places() {
     let mut disk = vec![
         ("A.xmp", 5, 1),

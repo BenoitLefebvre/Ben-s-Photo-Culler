@@ -546,6 +546,20 @@ impl<'a> Disk<'a> {
     fn look(&mut self, path: &'a Path, find: impl Fn(&Path) -> Option<Found>) -> usize {
         let key = spelled(path);
         if let Some(&known) = self.index.get(&key) {
+            // Some drives tell the two accent forms apart.
+            if self.paths[known] != path
+                && let Some(found) = find(path)
+            {
+                match &mut self.found[known] {
+                    // Two files where there should be one: no size fits.
+                    Some(other) if other.name != found.name => other.size = u64::MAX,
+                    Some(_) => {}
+                    none => {
+                        *none = Some(found);
+                        self.paths[known] = path;
+                    }
+                }
+            }
             return known;
         }
         let place = self.paths.len();
