@@ -106,6 +106,43 @@ fn rate(desk: &Desk, which: usize) -> Vec<(String, Vec<String>)> {
     ratings
 }
 
+/// What is said of a photo names its rating, and no other sidecar as its own.
+fn check_places(
+    case: Case,
+    desk: &Desk,
+    repaired: &Repaired,
+    ratings: &[(String, Vec<String>)],
+    at: &dyn Fn() -> String,
+) {
+    let files = desk.files();
+    for line in &repaired.lines {
+        let Some((of, places)) = line.split_once("Its files: ") else {
+            continue;
+        };
+        // Before the first path.
+        let of = of.split('/').next().unwrap();
+        for (name, _) in case.names {
+            if !of.contains(&format!("{name}.cr3")) {
+                continue;
+            }
+            // A mixed set of files can be rated for either.
+            let own = ratings.iter().filter(|(_, owners)| owners == &[*name]);
+            let own: Vec<&String> = own.map(|(rating, _)| rating).collect();
+            for (path, content) in &files {
+                let path = desk.path().join(path).display().to_string();
+                if own.contains(&content) {
+                    assert!(places.contains(&path), "{path} is not named, {}", at());
+                }
+                if places.contains(&format!("{name}.xmp is at {path}")) {
+                    let is_old = *content == format!("sidecar of {name}");
+                    let is_right = own.contains(&content) || own.is_empty() && is_old;
+                    assert!(is_right, "{path} is not that of {name}, {}", at());
+                }
+            }
+        }
+    }
+}
+
 /// `Ok` if all is whole, `Err` if it was told that it is not.
 fn check(
     case: Case,
@@ -140,6 +177,7 @@ fn check(
     }
     if !repaired.is_over {
         assert!(!repaired.lines.is_empty(), "{}", at());
+        check_places(case, desk, repaired, ratings, &at);
         return Err(());
     }
     assert_eq!(repaired.lines, Vec::<String>::new(), "{}", at());

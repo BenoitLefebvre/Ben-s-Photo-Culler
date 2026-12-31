@@ -738,7 +738,14 @@ fn a_rating_saved_after_a_repair_that_failed_goes_back_with_the_photo() {
         fs::write(desk.output().join("a.xmp"), "a rating, much longer").unwrap();
         // It fails once more, with that rating there.
         let again = repair_with(&desk.journal(), &failing);
-        assert_eq!(again, repaired);
+        let problem = |repaired: &Repaired| {
+            assert!(!repaired.is_over);
+            let (problem, places) = repaired.lines[0].split_once(" Its files: ").unwrap();
+            (problem.to_owned(), places.to_owned())
+        };
+        assert_eq!(problem(&again).0, problem(&repaired).0);
+        let new = desk.output().join("a.xmp").display().to_string();
+        assert!(problem(&again).1.contains(&new), "{again:?}");
         let repaired = repair_with(&desk.journal(), &plain());
         assert!(repaired.is_over, "{has_sidecar}: {repaired:?}");
         assert_eq!(names(&desk.output()), Vec::<String>::new());
@@ -1011,6 +1018,101 @@ fn every_file_of_a_photo_that_cannot_be_repaired_is_named() {
     assert!(told(&repaired.lines).contains(&rest), "{repaired:?}");
 }
 
+/// The rating is in a new file, and the old one is still there.
+#[test]
+fn of_two_sidecars_both_are_named_and_the_one_changed_last() {
+    let desk = Desk::new(&["a"]);
+    cut_off(&desk, &desk.plan(&desk.transfer(How::Move)), "out/a.cr3");
+    let [new, old] = [desk.input(), desk.output()].map(|folder| folder.join("a.xmp"));
+    changed_later(&new, "a rating, much longer");
+    let text = format!(
+        "a.xmp is maybe at {0} or {1} ({0} was changed last)",
+        new.display(),
+        old.display()
+    );
+    let left = leftover(&desk.journal()).unwrap();
+    assert!(
+        left.lines.iter().any(|line| line.contains(&text)),
+        "{text}: {left:?}"
+    );
+    let line = repair_with(&desk.journal(), &plain()).lines.remove(0);
+    assert!(line.contains(&text), "{text}: {line}");
+    assert!(!line.contains("a.xmp is at"), "{line}");
+
+    // Of the same size, too.
+    changed_later(&new, "rating of a!");
+    let line = repair_with(&desk.journal(), &plain()).lines.remove(0);
+    assert!(line.contains(&text), "{text}: {line}");
+}
+
+fn changed_later(path: &Path, text: &str) {
+    fs::write(path, text).unwrap();
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::now() + Duration::from_secs(60))
+        .unwrap();
+}
+
+/// Its new name is still that of another photo, with a sidecar just as long.
+#[test]
+fn the_sidecar_of_another_photo_is_not_given_as_that_of_this_one() {
+    let desk = Desk::new(&["a", "b", "c"]);
+    // `c` goes first, then `b`, then `a`.
+    let plan = desk.plan(&desk.rename(&["b", "c", "d"]));
+    cut_off(&desk, &plan, "in/d.xmp");
+    let [a, b] = ["a.xmp", "b.xmp"].map(|name| desk.input().join(name));
+    changed_later(&a, "a rating, much longer");
+    let of_a = |lines: Vec<String>| {
+        let line = lines.into_iter().find(|line| line.starts_with("a.cr3 "));
+        line.unwrap()
+    };
+    let line = of_a(repair_with(&desk.journal(), &plain()).lines);
+    let text = format!(
+        "a.xmp is maybe at {0} or {1} ({0} was changed last)",
+        a.display(),
+        b.display()
+    );
+    assert!(line.contains(&text), "{text}: {line}");
+    // Without its own, that of the other one is still no fact.
+    fs::remove_file(&a).unwrap();
+    let line = of_a(repair_with(&desk.journal(), &plain()).lines);
+    assert!(
+        line.contains(&format!("a.xmp is maybe at {}", b.display())),
+        "{line}"
+    );
+}
+
+/// The work does not know of it.
+#[test]
+fn a_new_sidecar_beside_a_photo_is_named_with_its_files() {
+    for has_sidecar in [true, false] {
+        let mut desk = Desk::new(&["a"]);
+        if !has_sidecar {
+            fs::remove_file(desk.input().join("a.xmp")).unwrap();
+            desk.photos[0] = photo(0, &desk.input().join("a.cr3"));
+        }
+        cut_off(
+            &desk,
+            &desk.plan(&desk.transfer(How::Move)),
+            "out/a.cr3.dop",
+        );
+        fs::remove_file(desk.input().join("a.cr3.dop")).unwrap();
+        let new = desk.output().join("a.cr3.xmp");
+        changed_later(&new, "a rating");
+        let line = repair_with(&desk.journal(), &plain()).lines.remove(0);
+        let text = if has_sidecar {
+            let old = desk.output().join("a.xmp");
+            format!(
+                "a.xmp is maybe at {0} or {1} ({1} was changed last)",
+                old.display(),
+                new.display()
+            )
+        } else {
+            format!("a new sidecar is at {}", new.display())
+        };
+        assert!(line.contains(&text), "{text}: {line}");
+    }
+}
+
 /// In a ring, a name says nothing about whose file it is.
 #[test]
 fn a_file_that_can_be_at_two_places_is_said_to_be_at_one_of_them() {
@@ -1018,10 +1120,12 @@ fn a_file_that_can_be_at_two_places_is_said_to_be_at_one_of_them() {
     let plan = desk.plan(&desk.rename(&["b", "a"]));
     cut_off(&desk, &plan, "in/a.cr3.dop");
     fs::remove_file(desk.input().join("b.cr3.dop")).unwrap();
-    let repaired = repair_with(&desk.journal(), &plain());
-    let line = &repaired.lines[0];
-    let a = format!("a.xmp is at {}", desk.input().join("a.xmp").display());
-    assert!(line.contains(&format!("{a} or ")), "{line}");
+    let line = repair_with(&desk.journal(), &plain()).lines.remove(0);
+    for (name, place) in [("a.xmp", "a.xmp"), ("a.cr3", "a (renaming).cr3")] {
+        let place = desk.input().join(place);
+        let text = format!("{name} is maybe at {} or ", place.display());
+        assert!(line.contains(&text), "{text}: {line}");
+    }
     assert!(line.contains("b.cr3.dop was not found"), "{line}");
 }
 
