@@ -147,7 +147,7 @@ pub(crate) fn encode(v: f32) -> f32 {
 }
 
 /// From the square root of linear light to stored levels.
-fn encode_table() -> Vec<u8> {
+pub(crate) fn encode_table() -> Vec<u8> {
     (0..=TABLE_SIZE)
         .map(|i| i as f32 / TABLE_SIZE as f32)
         .map(|v| (encode(v * v) * 255.0).round() as u8)
@@ -162,7 +162,7 @@ fn root_luma(c: [f32; 3]) -> f32 {
     luma(c.map(|v| v * v)).sqrt()
 }
 
-const TABLE_SIZE: usize = 4096;
+pub(crate) const TABLE_SIZE: usize = 4096;
 
 /// A function from 0..1 to 0..1.
 struct Table(Vec<f32>);

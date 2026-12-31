@@ -6,19 +6,8 @@
 //! colors stop at edges.
 
 use super::camera::Balance;
+use culler_image::{SENSOR_BLACK, SENSOR_RANGE, SensorBuf};
 use rayon::prelude::*;
-
-/// The sensor data that the helper sends: 2000 is black, 62000 a full sensor.
-/// Stands in for the same type of `culler-image` until that has it.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub(crate) struct SensorBuf {
-    pub width: u32,
-    pub height: u32,
-    pub rgb: Vec<u16>,
-}
-
-pub(crate) const SENSOR_BLACK: f32 = 2000.0;
-pub(crate) const SENSOR_RANGE: f32 = 60000.0;
 
 /// A part of a picture, in its pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]

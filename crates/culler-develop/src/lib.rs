@@ -2,7 +2,8 @@
 //!
 //! Pixels in and out are 8-bit Display P3 with the sRGB transfer curve. Call
 //! [`apply_geometry`] first, then [`develop_preview`], so that fewer pixels
-//! are developed.
+//! are developed. [`develop_raw`] starts from sensor data instead, and does
+//! all of it.
 
 #![forbid(unsafe_code)]
 
@@ -16,4 +17,7 @@ pub use cpu::{WhitePoint, develop_preview};
 pub use exposure::{Clip, ClipMask, Histogram, clip_mask, histogram};
 pub use geometry::{Geometry, apply_geometry, map_area, map_point, output_size};
 pub use params::{Badge, Hsl, Parametric, Params, badge, not_shown};
-pub use raw::{Camera, LensLight, camera, corner_light, is_developed};
+pub use raw::{
+    Camera, LensLight, camera, corner_light, develop_raw, is_developed, sensor_edge,
+    uses_lens_profile,
+};

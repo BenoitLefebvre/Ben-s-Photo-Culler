@@ -3,20 +3,236 @@
 //! The values and formulas come from comparing RAW photos with their exports
 //! from Lightroom. They hold only for the cameras listed in [`camera`].
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "nothing develops RAW photos yet")
-)]
 mod camera;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "nothing develops RAW photos yet")
-)]
 mod noise;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "nothing develops RAW photos yet")
-)]
 mod tone;
 
 pub use camera::{Camera, LensLight, camera, corner_light, is_developed};
+
+use crate::cpu::{TABLE_SIZE, encode_table};
+use crate::geometry::{Frame, Geometry, View, crop_and_scale, orient};
+use crate::params::Params;
+use camera::{Balance, CameraColor};
+use culler_image::{PixelBuf, Sensor};
+use culler_xmp::Develop;
+use noise::{Part, smooth_color};
+use rayon::prelude::*;
+use tone::{Area, PROPHOTO_TO_P3, Tone, log_brightness, times};
+
+/// Develops the sensor data of a RAW photo, cropped and turned upright.
+/// `max_edge` limits the longer side of the result, which is never enlarged.
+/// `with_lens` makes up for the light that the lens loses in the corners.
+///
+/// `None` if there are no values for the camera, or if the data makes no sense.
+pub fn develop_raw(
+    s: &Sensor,
+    g: &Geometry,
+    p: &Params,
+    max_edge: Option<u32>,
+    with_lens: bool,
+) -> Option<PixelBuf> {
+    let camera = camera(&s.model)?;
+    let white = chosen_white(p, camera, s.as_shot);
+    let color = CameraColor::new(camera, s.multipliers, s.cam_xyz, white, s.as_shot)?;
+    let framed = Framed::new(s, g, max_edge, color.balance())?;
+    let stops = p.exposure.clamp(-5.0, 5.0) + camera.offset;
+    let corner = if with_lens {
+        corner_light(&s.model, &s.lens)
+    } else {
+        0.0
+    };
+    Some(orient(
+        framed.develop(&color, &Tone::new(p, stops), stops, corner),
+        g.orientation,
+    ))
+}
+
+/// The white balance set by hand, on Adobe's scale. If only one half of it is
+/// set, the other is as shot.
+fn chosen_white(p: &Params, camera: &Camera, as_shot: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    let (kelvin, tint) = as_shot?;
+    if p.temperature.is_none() && p.tint.is_none() {
+        return None;
+    }
+    let kelvin = 1e6 / (1e6 / kelvin + camera.mired);
+    Some((
+        p.temperature.unwrap_or(kelvin),
+        p.tint.unwrap_or(tint + camera.tint),
+    ))
+}
+
+/// The part of a photo to show, in balanced camera color, not yet upright.
+struct Framed {
+    width: u32,
+    height: u32,
+    pixels: Vec<[f32; 3]>,
+    /// Where it is in the whole photo.
+    frame: Frame,
+    full_size: (u32, u32),
+}
+
+impl Framed {
+    /// Smooths color noise, then cuts, turns and scales. `None` if the sizes
+    /// make no sense.
+    fn new(s: &Sensor, g: &Geometry, max_edge: Option<u32>, balance: &Balance) -> Option<Framed> {
+        let src = &s.pixels;
+        let size = (src.width, src.height);
+        let count = src.width as usize * src.height as usize;
+        let is_reduced = |full: u32, pixels: u32| full.checked_div(s.reduced) == Some(pixels);
+        if count == 0
+            || src.rgb.len() != count * 3
+            || !is_reduced(s.full_size.0, size.0)
+            || !is_reduced(s.full_size.1, size.1)
+        {
+            return None;
+        }
+        let whole = Frame::new(s.full_size, g.crop.as_ref());
+        let longest = ((whole.long_edge() / f64::from(s.reduced)).round() as u32).max(1);
+        let (width, height) = whole.size(Some(max_edge.unwrap_or(longest).min(longest)));
+
+        // What the reader left out at the right and bottom is missing here.
+        let frame = whole.reduced(s.reduced).inside(size);
+        let part = part_around(&frame, (width, height), size);
+        let mut pixels = smooth_color(src, s.reduced, balance, part);
+        if frame.is_turned() || (part.width, part.height) != (width as usize, height as usize) {
+            let view = View {
+                width: part.width as u32,
+                height: part.height as u32,
+                pixels: &pixels,
+            };
+            let frame = frame.moved(part.left as u32, part.top as u32);
+            pixels = crop_and_scale(view, &frame, (width, height));
+        }
+        Some(Framed {
+            width,
+            height,
+            pixels,
+            frame: whole,
+            full_size: s.full_size,
+        })
+    }
+
+    /// `stops` is the exposure, and `corner` how much brighter corners get.
+    fn develop(&self, color: &CameraColor, tone: &Tone, stops: f32, corner: f32) -> PixelBuf {
+        let (width, height) = (self.width as usize, self.height as usize);
+        let (area, covered) = self.area(color);
+        let encode = encode_table();
+        let mut rgb = vec![0; width * height * 3];
+        rgb.par_chunks_exact_mut(width * 3)
+            .zip(self.pixels.par_chunks_exact(width))
+            .enumerate()
+            .for_each(|(y, (out, row))| {
+                let v = (y as f32 + 0.5) / covered.1;
+                for (x, (out, &pixel)) in out.as_chunks_mut::<3>().0.iter_mut().zip(row).enumerate()
+                {
+                    let u = (x as f32 + 0.5) / covered.0;
+                    let around = area.at(u, v, color.brightness(pixel));
+                    let mut gain = (stops + tone.area_gain(around)).exp2();
+                    if corner != 0.0 {
+                        gain *= 1.0 + corner * self.distance(x, y);
+                    }
+                    let c = tone.finish(color.apply(pixel).map(|v| v * gain));
+                    *out = times(&PROPHOTO_TO_P3, c).map(|v| {
+                        let root = v.clamp(0.0, 1.0).sqrt();
+                        encode[(root * TABLE_SIZE as f32 + 0.5) as usize]
+                    });
+                }
+            });
+        PixelBuf {
+            width: self.width,
+            height: self.height,
+            rgb,
+        }
+    }
+
+    /// From the center of the whole photo, squared: 1 in its corners.
+    fn distance(&self, x: usize, y: usize) -> f32 {
+        let (x, y) = self.frame.point(
+            (x as f64 + 0.5) / f64::from(self.width),
+            (y as f64 + 0.5) / f64::from(self.height),
+        );
+        let (cx, cy) = (
+            f64::from(self.full_size.0) / 2.0,
+            f64::from(self.full_size.1) / 2.0,
+        );
+        (((x - cx).powi(2) + (y - cy).powi(2)) / (cx * cx + cy * cy)) as f32
+    }
+
+    /// The brightness of areas, from a few samples of each square of pixels,
+    /// and the width and height in pixels that those squares cover.
+    fn area(&self, color: &CameraColor) -> (Area, (f32, f32)) {
+        const CELLS: usize = 512;
+        let (width, height) = (self.width as usize, self.height as usize);
+        let cell = width.max(height).div_ceil(CELLS);
+        let (columns, rows) = (width.div_ceil(cell), height.div_ceil(cell));
+        let step = cell.div_ceil(3);
+        let small: Vec<f32> = (0..rows * columns)
+            .into_par_iter()
+            .map(|i| {
+                let (left, top) = (i % columns * cell, i / columns * cell);
+                let (mut sum, mut count) = (0.0, 0.0);
+                for y in (top..(top + cell).min(height)).step_by(step) {
+                    for x in (left..(left + cell).min(width)).step_by(step) {
+                        sum += log_brightness(color.brightness(self.pixels[y * width + x]));
+                        count += 1.0;
+                    }
+                }
+                (sum / count).exp2()
+            })
+            .collect();
+        let covered = ((columns * cell) as f32, (rows * cell) as f32);
+        (Area::new(&small, columns), covered)
+    }
+}
+
+/// The pixels of a picture of this `size` that a frame needs when it is scaled
+/// to `target`.
+fn part_around(frame: &Frame, target: (u32, u32), size: (u32, u32)) -> Part {
+    if !frame.is_turned() && target == size {
+        return Part {
+            left: 0,
+            top: 0,
+            width: size.0 as usize,
+            height: size.1 as usize,
+        };
+    }
+    let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(u, v)| frame.point(u, v));
+    let (across, down) = frame.steps(target);
+    let span = |values: [f64; 4], limit: u32| {
+        // Enough for the filters that turn and scale.
+        let margin = 6.0 * across.max(down).max(1.0) + 2.0;
+        let limit = f64::from(limit);
+        let low = values.into_iter().fold(f64::INFINITY, f64::min) - margin;
+        let high = values.into_iter().fold(f64::NEG_INFINITY, f64::max) + margin;
+        let low = low.floor().clamp(0.0, limit - 1.0);
+        (
+            low as usize,
+            (high.ceil().clamp(low + 1.0, limit) - low) as usize,
+        )
+    };
+    let (left, width) = span(corners.map(|c| c.0), size.0);
+    let (top, height) = span(corners.map(|c| c.1), size.1);
+    Part {
+        left,
+        top,
+        width,
+        height,
+    }
+}
+
+/// Whether Lightroom corrects the lens of this photo.
+pub fn uses_lens_profile(d: &Develop) -> bool {
+    d.number("LensProfileEnable") == Some(1.0)
+}
+
+/// What to ask the reader for as its `min_edge`, which is for the whole photo
+/// of size `full`, so that the crop is `edge` pixels long.
+pub fn sensor_edge(full: (u32, u32), g: &Geometry, edge: u32) -> u32 {
+    let long = full.0.max(full.1);
+    if long == 0 {
+        return edge;
+    }
+    let part = Frame::new(full, g.crop.as_ref()).long_edge() / f64::from(long);
+    // Not one more because of rounding.
+    ((f64::from(edge) / part - 1e-3).ceil() as u32).min(long)
+}

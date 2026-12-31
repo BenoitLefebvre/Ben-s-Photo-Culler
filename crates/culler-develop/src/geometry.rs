@@ -51,7 +51,7 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
-    fn new((width, height): (u32, u32), crop: Option<&Crop>) -> Frame {
+    pub(crate) fn new((width, height): (u32, u32), crop: Option<&Crop>) -> Frame {
         let (w, h) = (f64::from(width), f64::from(height));
         crop.and_then(|c| Frame::cropped(w, h, c)).unwrap_or(Frame {
             left: 0.0,
@@ -84,12 +84,71 @@ impl Frame {
         has_area.then_some(frame)
     }
 
-    fn is_turned(&self) -> bool {
+    pub(crate) fn is_turned(&self) -> bool {
         self.sin != 0.0
     }
 
+    /// Pixels of the picture per pixel of the result.
+    pub(crate) fn steps(&self, (width, height): (u32, u32)) -> (f64, f64) {
+        (
+            self.width / f64::from(width),
+            self.height / f64::from(height),
+        )
+    }
+
+    pub(crate) fn long_edge(&self) -> f64 {
+        self.width.max(self.height)
+    }
+
+    /// The same frame on a picture that is `by` times smaller.
+    pub(crate) fn reduced(&self, by: u32) -> Frame {
+        let by = f64::from(by);
+        Frame {
+            left: self.left / by,
+            top: self.top / by,
+            width: self.width / by,
+            height: self.height / by,
+            ..*self
+        }
+    }
+
+    /// Seen from a part of the picture that starts at `left`, `top`.
+    pub(crate) fn moved(&self, left: u32, top: u32) -> Frame {
+        Frame {
+            left: self.left - f64::from(left),
+            top: self.top - f64::from(top),
+            ..*self
+        }
+    }
+
+    /// Cut off at the edges of a picture, unless the frame is turned.
+    pub(crate) fn inside(&self, (width, height): (u32, u32)) -> Frame {
+        if self.is_turned() {
+            return Frame { ..*self };
+        }
+        let left = self.left.min(f64::from(width) - 1.0);
+        let top = self.top.min(f64::from(height) - 1.0);
+        Frame {
+            left,
+            top,
+            width: self.width.min(f64::from(width) - left),
+            height: self.height.min(f64::from(height) - top),
+            ..*self
+        }
+    }
+
+    /// Where a point of the frame is in the picture. `u` and `v` are fractions
+    /// of the frame.
+    pub(crate) fn point(&self, u: f64, v: f64) -> (f64, f64) {
+        let (u, v) = (u * self.width, v * self.height);
+        (
+            self.left + u * self.cos - v * self.sin,
+            self.top + u * self.sin + v * self.cos,
+        )
+    }
+
     /// The size in pixels, reduced to fit `max_edge`.
-    fn size(&self, max_edge: Option<u32>) -> (u32, u32) {
+    pub(crate) fn size(&self, max_edge: Option<u32>) -> (u32, u32) {
         let long = self.width.max(self.height);
         let scale = max_edge.map_or(1.0, |max| (f64::from(max) / long).min(1.0));
         let pixels = |length: f64| ((length * scale).round() as u32).max(1);

@@ -114,11 +114,6 @@ impl Balance {
         }
     }
 
-    /// What each channel is multiplied by.
-    pub fn multipliers(&self) -> [f32; 3] {
-        self.multipliers
-    }
-
     /// Balances a pixel, 0 for black and 1 for a full sensor.
     pub fn apply(&self, raw: [f32; 3]) -> [f32; 3] {
         // Full channels stop at different levels once balanced, which would
@@ -137,7 +132,9 @@ impl Balance {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CameraColor {
     balance: Balance,
-    /// From balanced camera color.
+    /// From balanced camera color, by LibRaw's matrix alone.
+    plain: [[f32; 3]; 3],
+    /// The same, with the camera's correction.
     matrix: [[f32; 3]; 3],
 }
 
@@ -146,13 +143,19 @@ impl CameraColor {
     /// takes XYZ to its colors. `white` is a temperature and tint chosen in
     /// Lightroom, `as_shot` what the multipliers stand for on our own scale.
     /// Without either, or if they make no sense, the multipliers stay.
+    ///
+    /// `None` if the camera's own numbers cannot be used.
     pub fn new(
         camera: &Camera,
         multipliers: [f32; 3],
         cam_xyz: [[f32; 3]; 3],
         white: Option<(f32, f32)>,
         as_shot: Option<(f32, f32)>,
-    ) -> CameraColor {
+    ) -> Option<CameraColor> {
+        if !multipliers.iter().all(|m| m.is_finite() && *m > 0.0) {
+            return None;
+        }
+        let plain = to_prophoto(cam_xyz)?;
         let mut balance = Balance::new(multipliers);
         let is_known =
             |&(kelvin, tint): &(f32, f32)| kelvin.is_finite() && kelvin > 0.0 && tint.is_finite();
@@ -166,10 +169,13 @@ impl CameraColor {
             let own = balance.multipliers;
             balance = Balance::new([0, 1, 2].map(|i| own[i] * (gains[i] / gains[1])));
         }
-        CameraColor {
+        let correction = camera.correction.map(|row| row.map(f64::from));
+        let narrow = |m: Matrix| m.map(|row| row.map(|v| v as f32));
+        Some(CameraColor {
             balance,
-            matrix: to_prophoto(cam_xyz, camera.correction),
-        }
+            plain: narrow(plain),
+            matrix: narrow(product(correction, plain)),
+        })
     }
 
     /// What to do to a pixel before [`CameraColor::apply`].
@@ -179,17 +185,28 @@ impl CameraColor {
 
     /// Turns a balanced pixel into linear ProPhoto, never negative.
     pub fn apply(&self, balanced: [f32; 3]) -> [f32; 3] {
-        // Far beyond what a sensor gives, but keeps infinity out of the sums.
-        let [r, g, b] = balanced.map(|v| {
-            if v.is_nan() {
-                0.0
-            } else {
-                v.clamp(-1000.0, 1000.0)
-            }
-        });
-        self.matrix
-            .map(|row| (row[0] * r + row[1] * g + row[2] * b).max(0.0))
+        convert(&self.matrix, balanced)
     }
+
+    /// The luminance of a balanced pixel, for the brightness of areas. The
+    /// strengths of shadows and highlights were measured without the camera's
+    /// correction, so it is left out.
+    pub fn brightness(&self, balanced: [f32; 3]) -> f32 {
+        let [r, g, b] = convert(&self.plain, balanced);
+        r * LUMA[0] + g * LUMA[1] + b * LUMA[2]
+    }
+}
+
+fn convert(matrix: &[[f32; 3]; 3], balanced: [f32; 3]) -> [f32; 3] {
+    // Far beyond what a sensor gives, but keeps infinity out of the sums.
+    let [r, g, b] = balanced.map(|v| {
+        if v.is_nan() {
+            0.0
+        } else {
+            v.clamp(-1000.0, 1000.0)
+        }
+    });
+    matrix.map(|row| (row[0] * r + row[1] * g + row[2] * b).max(0.0))
 }
 
 /// From here on, a channel may have lost some of its light.
@@ -201,17 +218,15 @@ const LOWEST_WHITE: f32 = 0.5;
 /// Temperatures that Lightroom offers.
 const KELVIN: (f32, f32) = (2000.0, 50000.0);
 
-/// From balanced camera color to linear ProPhoto, gray staying gray. Without
-/// a usable `cam_xyz`, camera color counts as ProPhoto.
-fn to_prophoto(cam_xyz: [[f32; 3]; 3], correction: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
-    const IDENTITY: Matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+/// From balanced camera color to linear ProPhoto, gray staying gray. `None`
+/// without a usable `cam_xyz`.
+fn to_prophoto(cam_xyz: [[f32; 3]; 3]) -> Option<Matrix> {
     let from_prophoto = product(cam_xyz.map(|row| row.map(f64::from)), PROPHOTO_TO_XYZ);
     let balanced = from_prophoto.map(|row| {
         let sum: f64 = row.iter().sum();
         row.map(|v| v / sum)
     });
-    let base = inverse(balanced).unwrap_or(IDENTITY);
-    product(correction.map(|row| row.map(f64::from)), base).map(|row| row.map(|v| v as f32))
+    inverse(balanced)
 }
 
 fn product(a: Matrix, b: Matrix) -> Matrix {
@@ -260,7 +275,7 @@ mod tests {
             white: Option<(f32, f32)>,
             as_shot: Option<(f32, f32)>,
         ) -> CameraColor {
-            CameraColor::new(&self.camera, self.multipliers, self.cam_xyz, white, as_shot)
+            CameraColor::new(&self.camera, self.multipliers, self.cam_xyz, white, as_shot).unwrap()
         }
     }
 
@@ -374,7 +389,7 @@ mod tests {
     #[test]
     fn the_as_shot_white_balance_changes_nothing_when_set_by_hand() {
         for shot in shots() {
-            let by_hand = shot.color(Some(shot.adobe)).balance().multipliers();
+            let by_hand = shot.color(Some(shot.adobe)).balance().multipliers;
             let off = change(by_hand, shot.multipliers);
             assert!(off < 0.01, "{}: {off}", shot.camera.model);
             assert_eq!(by_hand[1], 1.0);
@@ -391,7 +406,7 @@ mod tests {
             ..fuji
         };
         let off = change(
-            shot.color(Some(shot.adobe)).balance().multipliers(),
+            shot.color(Some(shot.adobe)).balance().multipliers,
             shot.multipliers,
         );
         assert!((0.04..0.07).contains(&off), "{off}");
@@ -428,7 +443,7 @@ mod tests {
             for (white, as_shot) in unknown {
                 let color = shot.color_from(white, as_shot);
                 assert_eq!(
-                    color.balance().multipliers(),
+                    color.balance().multipliers,
                     shot.multipliers,
                     "{white:?} {as_shot:?}"
                 );
@@ -451,15 +466,11 @@ mod tests {
         for shot in shots() {
             for kelvin in [2000.0, 2300.0, 2600.0, 4000.0, 20000.0, 50000.0] {
                 let color = shot.color(Some((kelvin, 10.0)));
-                let lowest = color
-                    .balance()
-                    .multipliers()
-                    .into_iter()
-                    .fold(1.0, f32::min);
+                let lowest = color.balance().multipliers.into_iter().fold(1.0, f32::min);
                 assert_gray(develop(&color, [1.0; 3]), lowest, shot.camera.model);
             }
             let color = shot.color(Some((2000.0, 10.0)));
-            assert!(color.balance().multipliers()[0] < 0.8);
+            assert!(color.balance().multipliers[0] < 0.8);
         }
     }
 
@@ -522,7 +533,7 @@ mod tests {
         for shot in shots() {
             for white in whites {
                 let color = shot.color(Some(white));
-                for m in color.balance().multipliers() {
+                for m in color.balance().multipliers {
                     assert!((0.1..50.0).contains(&m), "{m} at {white:?}");
                 }
                 for r in odd {
@@ -536,13 +547,36 @@ mod tests {
                 }
             }
         }
-        // Not from any camera, but it must not end in a panic or in NaN.
-        let [canon, _] = shots();
-        for matrix in [[[0.0; 3]; 3], [[f32::NAN; 3]; 3]] {
-            let multipliers = [f32::NAN, 0.0, -1.0];
-            let color = CameraColor::new(&canon.camera, multipliers, matrix, None, None);
-            assert_eq!(color.balance().multipliers(), [1.0; 3]);
-            assert_gray(develop(&color, [0.5; 3]), 0.5, "no matrix");
+    }
+
+    #[test]
+    fn unusable_numbers_are_refused() {
+        let [shot, _] = shots();
+        let new =
+            |multipliers, matrix| CameraColor::new(&shot.camera, multipliers, matrix, None, None);
+        assert!(new(shot.multipliers, shot.cam_xyz).is_some());
+        for matrix in [[[0.0; 3]; 3], [[1.0; 3]; 3], [[f32::NAN; 3]; 3]] {
+            assert_eq!(new(shot.multipliers, matrix), None);
         }
+        for wrong in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(new([1.9, 1.0, wrong], shot.cam_xyz), None);
+        }
+    }
+
+    #[test]
+    fn brightness_leaves_the_correction_out() {
+        let [_, fuji] = shots();
+        let color = fuji.color(None);
+        assert!((color.brightness([0.3; 3]) - 0.3).abs() < 1e-4);
+        let camera = Camera {
+            correction: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            ..fuji.camera
+        };
+        let plain = Shot { camera, ..fuji }.color(None);
+        let red = [0.4, 0.1, 0.05];
+        let [r, g, b] = plain.apply(red);
+        let expected = r * LUMA[0] + g * LUMA[1] + b * LUMA[2];
+        assert!((color.brightness(red) - expected).abs() < 1e-6);
+        assert!((color.brightness(red) - plain.brightness(red)).abs() < 1e-6);
     }
 }

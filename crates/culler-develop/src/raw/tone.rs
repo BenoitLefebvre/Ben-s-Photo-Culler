@@ -147,7 +147,7 @@ impl Table {
 type Matrix = [[f32; 3]; 3];
 
 /// Linear, adapted from D50 to D65 with the Bradford method.
-const PROPHOTO_TO_P3: Matrix = [
+pub(super) const PROPHOTO_TO_P3: Matrix = [
     [1.632_576, -0.379_772, -0.252_804],
     [-0.153_700, 1.166_703, -0.013_002],
     [0.010_393, -0.062_807, 1.052_414],
@@ -159,7 +159,7 @@ const P3_TO_PROPHOTO: Matrix = [
     [-0.001_273, 0.050_755, 0.950_518],
 ];
 
-fn times(m: &Matrix, v: [f32; 3]) -> [f32; 3] {
+pub(super) fn times(m: &Matrix, v: [f32; 3]) -> [f32; 3] {
     m.map(|row| row[0] * v[0] + row[1] * v[1] + row[2] * v[2])
 }
 
@@ -169,7 +169,7 @@ fn smooth(e: f32, a: f32, b: f32) -> f32 {
 }
 
 /// Log2, with very dark and very bright limited to what makes a difference.
-fn log_brightness(v: f32) -> f32 {
+pub(super) fn log_brightness(v: f32) -> f32 {
     v.max(2.0_f32.powi(-13)).min(MAX_LOG.exp2()).log2()
 }
 
@@ -277,8 +277,9 @@ impl Area {
 mod tests {
     use super::*;
     use crate::params::{Hsl, Parametric};
-    use crate::raw::camera::{Camera, CameraColor, camera};
-    use crate::raw::noise::{Part, SENSOR_BLACK, SENSOR_RANGE, SensorBuf, smooth_color};
+    use crate::raw::camera::{CameraColor, camera};
+    use crate::raw::noise::{Part, smooth_color};
+    use culler_image::{SENSOR_BLACK, SENSOR_RANGE, SensorBuf};
 
     type Field = fn(&mut Params) -> &mut f32;
 
@@ -349,7 +350,6 @@ mod tests {
     /// and the order of the steps.
     #[test]
     fn levels_match_the_study() {
-        const UNCORRECTED: Matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let canon = (
             camera("EOS R5 Mark II").unwrap(),
             [1935.0 / 1024.0, 1.0, 1572.0 / 1024.0],
@@ -397,13 +397,7 @@ mod tests {
             (&fuji, b, [[152, 86, 63], [211, 126, 98], [204, 120, 93], [223, 129, 97]]),
         ];
         for (&(camera, multipliers, matrix), pixel, levels) in expected {
-            let color = CameraColor::new(camera, multipliers, matrix, None, None);
-            // The study measured areas before the camera's correction.
-            let plain = Camera {
-                correction: UNCORRECTED,
-                ..*camera
-            };
-            let plain = CameraColor::new(&plain, multipliers, matrix, None, None);
+            let color = CameraColor::new(camera, multipliers, matrix, None, None).unwrap();
             let level = |v: f32| (v * SENSOR_RANGE + SENSOR_BLACK).round() as u16;
             let src = SensorBuf {
                 width: 8,
@@ -417,7 +411,7 @@ mod tests {
                 height: 1,
             };
             let pixel = smooth_color(&src, 2, color.balance(), part)[0];
-            let own = brightness(plain.apply(pixel));
+            let own = color.brightness(pixel);
             for (p, levels) in edits.iter().zip(levels) {
                 let c = develop_in(own, color.apply(pixel), p, p.exposure + camera.offset);
                 let p3 = times(&PROPHOTO_TO_P3, c).map(|v| encode(v.clamp(0.0, 1.0)) * 255.0);
