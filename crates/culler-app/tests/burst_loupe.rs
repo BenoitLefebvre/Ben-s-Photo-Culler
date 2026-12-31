@@ -8,7 +8,7 @@ mod window;
 use culler_app::app::{CullerApp, Mode};
 use culler_core::{Filter, Section, SortKey, Value};
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Event, Key, Modifiers, OutputCommand, Rect, pos2, vec2};
+use eframe::egui::{Event, Key, Modifiers, OutputCommand, PointerButton, Rect, pos2, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::exif::Exif;
 use support::*;
@@ -561,6 +561,81 @@ fn whatever_key_came_too_early_nothing_after_it_is_used() {
     assert_eq!(ratings(&mut window, ["a", "b"]), [STARS(3), None]);
 }
 
+/// As for the search, or the name typed next would be keys for the photos.
+#[test]
+fn a_name_typed_after_a_key_that_came_too_early_changes_no_photo() {
+    for is_gone in [false, true] {
+        let fixture = two_bursts();
+        let mut window = at(&fixture, 7, "a", Key::Space);
+        let mut keys = vec![
+            (Modifiers::NONE, Key::ArrowRight),
+            (Modifiers::NONE, Key::Num4),
+            (CMD | SHIFT, Key::R),
+        ];
+        if is_gone {
+            // Its place is taken by another in the frame of the keys.
+            fs::remove_file(fixture.path("a.jpg")).unwrap();
+            window.app().library.refocused();
+            let start = Instant::now();
+            while window.app().library.photos().len() == 7 {
+                window.app().library.poll();
+                assert!(start.elapsed() < LIMIT);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            keys.remove(0);
+        }
+        for (modifiers, key) in keys {
+            window.harness.input_mut().events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+        }
+        window.harness.step();
+        for (key, text) in [(Key::X, "x"), (Key::Num5, "5"), (Key::Num6, "6")] {
+            window.harness.key_press(key);
+            window.harness.event(Event::Text(text.into()));
+        }
+        window.harness.run();
+        assert!(window.harness.query_by_label("Rename 1 photo").is_some());
+        assert_eq!(ratings(&mut window, ["b", "c", "d"]), [None; 3]);
+        let b = window.id("b");
+        assert_eq!(window.app().photo(b).unwrap().xmp.label, None);
+    }
+}
+
+/// The button of the mouse is let go in the frame of the arrow key.
+#[test]
+fn a_click_on_a_mark_that_comes_too_early_is_told_too() {
+    for mark in ["3 stars (3)", "Reject (X)", "Red label (6)"] {
+        let fixture = two_bursts();
+        let mut window = at(&fixture, 7, "b", Key::Space);
+        let label = format!("{mark} in the details");
+        let at = place_of(&window, &label).center();
+        window.harness.hover_at(at);
+        window.harness.run();
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        window.harness.event(button(true));
+        window.harness.step();
+        assert!(!is_told(&window));
+        window.harness.input_mut().events.push(button(false));
+        press_at_once(&mut window, &[Key::ArrowRight]);
+        assert_eq!(seen(&mut window), "c 2 of 3");
+        let told = "A click came too early for this photo and was not used. Click again.";
+        assert!(window.harness.query_by_label(told).is_some(), "{mark}");
+        assert_eq!(ratings(&mut window, ["b", "c"]), [None; 2]);
+        let c = window.id("c");
+        assert_eq!(window.app().photo(c).unwrap().xmp.label, None);
+    }
+}
+
 /// The bar over the photo is drawn after it.
 #[test]
 fn a_key_right_after_a_click_in_the_bar_waits_for_the_photo_to_be_drawn() {
@@ -768,7 +843,8 @@ fn everything_else_is_about_the_photo_on_screen_too() {
     assert!(window.harness.query_all_by_label("c.jpg").next().is_some());
     window.right_click("Photo c.jpg");
     window.click("Copy name without extension");
-    window.until_text("1 file name copied");
+    // While the arrows reach the others, they are not hidden.
+    window.until_text("1 file name copied, without extensions.");
     window.press_with(CMD | SHIFT, Key::R);
     window.until_text("Rename 1 photo");
     window.until_text("2 more are hidden in closed stacks and are not renamed.");

@@ -236,6 +236,15 @@ impl CullerApp {
         self.stacks.cells()
     }
 
+    /// What to say after a number of `photos`, about the others in their closed
+    /// stacks. Nothing in the loupe, where the arrows reach them.
+    pub(crate) fn left_out(&self, photos: &[PhotoId]) -> String {
+        match self.mode {
+            Mode::Loupe => String::new(),
+            Mode::Grid | Mode::Compare => self.stacks.left_out(photos),
+        }
+    }
+
     /// What the arrow keys go through: the cells of the grid, or with one photo on
     /// screen all photos, also those that closed stacks hide.
     pub(crate) fn lineup(&self) -> Vec<PhotoId> {

@@ -959,10 +959,13 @@ impl eframe::App for CullerApp {
                 }
                 // Where N leads to has not been seen yet, nor where an arrow does
                 // in a new order.
+                // Neither changes a photo, and what is typed next is for a text field.
+                // Without that, it would be keys for the photos.
+                let opens_field = matches!(command, Command::Search | Command::Rename);
                 is_too_early |= (is_unseen || is_replaced) && command.is_mark();
                 // Nothing after it is used either: its photo stays on screen, so that
                 // the key can be pressed again.
-                if is_too_early && command != Command::Search {
+                if is_too_early && !opens_field {
                     continue;
                 }
                 is_unseen |= match command {
@@ -971,9 +974,7 @@ impl eframe::App for CullerApp {
                     _ => false,
                 };
                 let is_search = command == Command::Search;
-                // The search changes no photo. Without it, the name typed next
-                // would be keys for the photos.
-                if is_replaced && !is_search {
+                if is_replaced && !opens_field {
                     continue;
                 }
                 let of = |app: &Self| (app.is_comparing(), app.mode, app.selection.focused());
@@ -996,8 +997,7 @@ impl eframe::App for CullerApp {
                 }
             }
             if is_too_early && self.selection.focused().is_some() {
-                let text = "A key came too early for this photo and was not used. Press it again.";
-                self.say(Said::Text(text.into()));
+                self.say_too_early("A key", "Press it");
             }
         }
         self.update_loupe(ui.ctx());

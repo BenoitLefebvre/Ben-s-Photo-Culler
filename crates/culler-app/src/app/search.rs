@@ -140,7 +140,7 @@ impl CullerApp {
             let text = "Select photos to copy their names.";
             return self.say(Said::Text(text.into()));
         }
-        let left_out = self.stacks.left_out(photos);
+        let left_out = self.left_out(photos);
         let photos = photos.iter().filter_map(|&id| self.photo(id));
         let paths: Vec<_> = photos.map(|photo| photo.primary.as_path()).collect();
         let how = if with_extensions {

@@ -285,6 +285,14 @@ impl CullerApp {
         self.focused_cell() == self.seen_focus
     }
 
+    /// Says that something was not used which was meant for the photo now on screen,
+    /// or for the one before.
+    pub(crate) fn say_too_early(&mut self, what: &str, again: &str) {
+        self.say(Said::Text(format!(
+            "{what} came too early for this photo and was not used. {again} again."
+        )));
+    }
+
     fn marks_of(&self, id: PhotoId, name: bool) -> Option<Said> {
         let photo = self.photo(id)?;
         Some(Said::Marks {
