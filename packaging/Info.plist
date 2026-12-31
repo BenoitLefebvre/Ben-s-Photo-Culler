@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- bundle.sh adds the versions, and the oldest macOS that all parts run on. -->
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Ben's Photo Culler</string>
+	<key>CFBundleExecutable</key>
+	<string>culler-app</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>app.benphotoculler</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Ben's Photo Culler</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.photography</string>
+	<!-- Two copies at once would overwrite each other's settings. -->
+	<key>LSMultipleInstancesProhibited</key>
+	<true/>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>To show and rate the photos on your Desktop.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>To show and rate the photos in your Documents folder.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>To show and rate the photos in your Downloads folder.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>To show and rate the photos on network drives.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>To show and rate the photos on external drives and memory cards.</string>
+</dict>
+</plist>

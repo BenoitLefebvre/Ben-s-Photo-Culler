@@ -817,6 +817,7 @@ name = "culler-image"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "culler-xmp",
  "fdeflate",
  "image",
  "libc",

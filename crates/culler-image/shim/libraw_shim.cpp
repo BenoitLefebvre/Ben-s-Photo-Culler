@@ -135,6 +135,7 @@ void fill_info(const Reader &lib, shim_info &info) {
       for (int j = 0; j < 3; j++)
         info.cam_xyz[i][j] = data.color.cam_xyz[i][j];
   info.adobe_rgb = data.makernotes.common.ColorSpace == LIBRAW_COLORSPACE_AdobeRGB;
+  info.monochrome = data.idata.colors == 1;
   fill_frame(lib, info);
 }
 
@@ -259,6 +260,7 @@ size_t shim_layout(size_t *out) {
       offsetof(shim_info, frame_top),
       offsetof(shim_info, frame_width),
       offsetof(shim_info, frame_height),
+      offsetof(shim_info, monochrome),
   };
   memcpy(out, values, sizeof(values));
   return sizeof(values) / sizeof(values[0]);

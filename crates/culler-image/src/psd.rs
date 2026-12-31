@@ -2,7 +2,7 @@
 
 use crate::color::{self, Converter, Finisher, Rows, Source};
 use crate::decode::{self, Budget, Stop};
-use crate::{ImageError, PixelBuf, embedded};
+use crate::{ColorMode, ImageError, PixelBuf, embedded, iptc};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
@@ -14,6 +14,7 @@ pub(crate) struct PsdFile {
     /// A TIFF structure, as in other EXIF blocks.
     pub exif: Option<Vec<u8>>,
     pub xmp: Option<Vec<u8>>,
+    pub iptc: Option<Vec<u8>>,
     channels: u16,
     depth: u16,
     mode: u16,
@@ -82,6 +83,7 @@ impl PsdFile {
             icc: None,
             exif: None,
             xmp: None,
+            iptc: None,
             image_at: 0,
             file,
         };
@@ -101,6 +103,17 @@ impl PsdFile {
         Ok(psd)
     }
 
+    pub(crate) fn color_mode(&self) -> ColorMode {
+        match self.mode {
+            GRAY => ColorMode::Grayscale,
+            2 => ColorMode::Indexed,
+            RGB => ColorMode::Rgb,
+            CMYK => ColorMode::Cmyk,
+            9 => ColorMode::Lab,
+            _ => ColorMode::Other,
+        }
+    }
+
     fn read_resources(&mut self, (mut at, len): (u64, u64)) -> Option<()> {
         let end = at.checked_add(len)?;
         for _ in 0..MAX_RESOURCES {
@@ -118,6 +131,7 @@ impl PsdFile {
                 1039 => self.icc = data(),
                 1058 => self.exif = data(),
                 1060 => self.xmp = data(),
+                iptc::RESOURCE => self.iptc = data(),
                 _ => {}
             }
             at += len.next_multiple_of(2);

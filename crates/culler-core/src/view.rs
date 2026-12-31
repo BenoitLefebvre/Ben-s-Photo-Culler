@@ -58,7 +58,9 @@ pub fn visible(
         };
         let by_key = match sort.key {
             SortKey::Captured => match (a.captured, b.captured) {
-                (Some(a), Some(b)) => directed(a.cmp(&b)),
+                (Some(a_time), Some(b_time)) => {
+                    directed((a_time, a.captured_nanos).cmp(&(b_time, b.captured_nanos)))
+                }
                 // Known before unknown, whatever the direction.
                 (a, b) => b.is_some().cmp(&a.is_some()),
             },
@@ -145,6 +147,7 @@ pub(crate) mod tests {
             },
             xmp: XmpData::default(),
             captured: None,
+            captured_nanos: None,
             problem: None,
             sidecar_problem: None,
         }
@@ -222,6 +225,26 @@ pub(crate) mod tests {
         assert_eq!(sorted(&photos, captured, true), ids(&[1, 3, 2, 4, 0]));
         assert_eq!(Sort::default().key, captured);
         assert!(!Sort::default().descending);
+    }
+
+    #[test]
+    fn fractions_order_photos_of_the_same_second() {
+        let mut photos = named(&["a.cr3", "b.cr3", "c.cr3", "d.cr3", "e.cr3"]);
+        let times = [
+            (200, Some(900_000_000)),
+            (200, Some(30_000_000)),
+            (200, None),
+            (201, None),
+            (200, Some(0)),
+        ];
+        for (photo, (seconds, nanos)) in photos.iter_mut().zip(times) {
+            photo.captured = Some(seconds);
+            photo.captured_nanos = nanos;
+        }
+        let captured = SortKey::Captured;
+        // One without a fraction comes at the start of its second.
+        assert_eq!(sorted(&photos, captured, false), ids(&[2, 4, 1, 0, 3]));
+        assert_eq!(sorted(&photos, captured, true), ids(&[3, 0, 1, 4, 2]));
     }
 
     #[test]

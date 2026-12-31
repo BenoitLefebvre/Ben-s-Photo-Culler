@@ -46,6 +46,13 @@ impl HeifFile {
         (self.handle.width(), self.handle.height())
     }
 
+    pub(crate) fn is_grayscale(&self) -> bool {
+        matches!(
+            self.handle.preferred_decoding_colorspace(),
+            Ok(ColorSpace::Monochrome)
+        )
+    }
+
     /// The EXIF block, as a TIFF structure.
     pub(crate) fn exif(&self) -> Option<Vec<u8>> {
         let items = self.handle.all_metadata();

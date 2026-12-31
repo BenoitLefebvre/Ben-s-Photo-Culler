@@ -303,7 +303,10 @@ impl CullerApp {
                 }
             }
             Command::OpenParent => {
-                if let Some(parent) = self.parent() {
+                // In the loupe, up is the previous photo.
+                if self.mode == Mode::Grid
+                    && let Some(parent) = self.parent()
+                {
                     self.go_to(parent);
                 }
             }
@@ -584,7 +587,12 @@ impl CullerApp {
         self.held.retain(|id, held| {
             let photo = self.index.get(id).map(|&index| &photos[index]);
             // One that was not known yet is no place to keep.
-            held.captured = held.captured.or(photo.and_then(|photo| photo.captured));
+            if held.captured.is_none()
+                && let Some(photo) = photo
+            {
+                held.captured = photo.captured;
+                held.captured_nanos = photo.captured_nanos;
+            }
             photo.is_some()
         });
         let passes = |photo: &Photo| passing.contains(&photo.id);

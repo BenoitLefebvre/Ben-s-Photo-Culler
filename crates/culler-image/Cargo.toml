@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+culler-xmp = { path = "../culler-xmp" }
 fdeflate.workspace = true
 image.workspace = true
 libc.workspace = true

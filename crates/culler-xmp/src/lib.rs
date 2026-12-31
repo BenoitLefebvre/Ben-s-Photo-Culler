@@ -9,7 +9,7 @@ mod write;
 use std::collections::BTreeMap;
 use std::fmt;
 
-pub use read::{merge, parse};
+pub use read::{copyright_notice, keyword_list, merge, parse};
 pub use write::{Change, apply};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -75,6 +75,11 @@ pub struct XmpData {
     pub develop: Option<Develop>,
     /// The extension of the photo this sidecar belongs to.
     pub sidecar_for_extension: Option<String>,
+    /// `dc:subject`: at most 1000 different ones of at most 256 characters,
+    /// without surrounding spaces, in file order. Longer ones are cut.
+    pub keywords: Vec<String>,
+    /// `dc:rights` in its default language, at most 1000 characters of it.
+    pub copyright: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

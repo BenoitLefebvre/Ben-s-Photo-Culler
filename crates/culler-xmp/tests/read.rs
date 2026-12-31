@@ -39,6 +39,8 @@ fn reads_the_attribute_form() {
             orientation: Some(6),
             develop: None,
             sidecar_for_extension: Some("CR3".into()),
+            keywords: Vec::new(),
+            copyright: None,
         }
     );
 }
