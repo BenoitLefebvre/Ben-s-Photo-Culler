@@ -218,6 +218,14 @@ fn files_differing_only_in_case_are_refused() {
 }
 
 #[test]
+fn two_sidecars_differing_only_in_case_keep_their_photos_where_they_are() {
+    let files = files(&["A.CR3", "a.psd", "A.xmp", "a.xmp"]);
+    for group in groups(&scanned(&files), &entries(&files)) {
+        assert!(group.unwrap_err().starts_with("it is not clear"));
+    }
+}
+
+#[test]
 fn a_sidecar_of_nobody_keeps_its_photos_where_they_are() {
     // It names a DNG that is gone. Once one of these left, the other would get
     // its rating.
