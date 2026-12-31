@@ -414,6 +414,16 @@ Requirements: "Shortcut sheet" in the spec. `?` is a typed character, not a key:
 - [ ] **Step 1:** Write failing tests: `?` opens and closes it, also on a French keyboard, in the grid, loupe and full screen, and not in a text field; no rating key works while it is open; every key that has a command is listed and every listed key has one; it fits a window of 900 by 600 or scrolls.
 - [ ] **Step 2:** Implement. Tests pass. Look at frames. Commit.
 
+### Task 11k: Go through a burst in the loupe
+
+**Files:** modify `crates/culler-app/src/app/{stacks,loupe}.rs`, `app.rs`, `ui/loupe.rs`; test `crates/culler-app/tests/burst_loupe.rs`.
+
+Requirements: "Bursts in the loupe and in full screen" in the spec. The grid's own list and its arrows stay as they are; the loupe steps through `photos()` of the stacks, which holds all photos that pass the filter, in order. The text is "3 of 8", at the bottom center of the photo area, on a dark, half-transparent ground, readable on any photo.
+
+- [ ] **Step 1:** Write failing tests, in the loupe and in full screen, with closed and with open stacks: right from the photo before a burst shows its first photo, then each one, then the photo after it; left the same way back, entering a burst at its last photo; the count at each step, and none for a single photo; a star, label or `X` changes only the photo shown, also for one hidden in the grid; auto-advance and `N` reach hidden photos; a photo that a rating takes out of the filter, or that is deleted, while shown; Esc leads back to the grid with the stack still closed, in view and focused, and the next rating key there changes only the photo the cell shows; Space on a closed stack starts at the photo it shows; in full screen from compare the arrows still stay among the compared photos; with stacks turned off nothing changes.
+- [ ] **Step 2:** Implement. The neighbors loaded ahead are those the arrows lead to. The count does not cover the zoom percentage, the rating shown briefly, or a message.
+- [ ] **Step 3:** Look at frames at 900 by 600 and 1440 by 900, in the loupe and in full screen, fit and zoomed. Tests pass. Commit.
+
 ### Task 11d: Search, copy names and progress
 
 **Files:** `crates/culler-core/src/view.rs`, `crates/culler-app/src/{app,command}.rs`, `src/ui/{toolbar,status}.rs`; tests beside each.
