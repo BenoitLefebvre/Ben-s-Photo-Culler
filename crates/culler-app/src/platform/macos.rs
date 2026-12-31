@@ -31,6 +31,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::Folders;
 use crate::icons::IconSize;
+use crate::quit::calls_off;
 use crate::tree::Root;
 
 pub use apps::{apps_for, open_in, show_in_finder};
@@ -63,6 +64,7 @@ pub fn name_app(name: &str) {
 pub fn prepare_window(
     cc: &CreationContext<'_>,
     is_unsaved: Arc<AtomicBool>,
+    is_handing_over: Arc<AtomicBool>,
     is_logout: Arc<AtomicBool>,
 ) {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -72,6 +74,7 @@ pub fn prepare_window(
     let quitting = Quitting {
         ctx,
         is_unsaved,
+        is_handing_over,
         is_logout,
     };
     let handler = QuitHandler::new(mtm, quitting);
@@ -107,6 +110,7 @@ const NO_REPLY: u32 = u32::from_be_bytes(*b"null");
 struct Quitting {
     ctx: egui::Context,
     is_unsaved: Arc<AtomicBool>,
+    is_handing_over: Arc<AtomicBool>,
     is_logout: Arc<AtomicBool>,
 }
 
@@ -136,15 +140,19 @@ define_class!(
         /// window then says what it waits for, and closes when it is done.
         #[unsafe(method(handleQuit:reply:))]
         fn handle_quit(&self, event: &NSAppleEventDescriptor, reply: &NSAppleEventDescriptor) {
-            let is_unsaved = self.ivars().is_unsaved.load(Ordering::SeqCst);
-            if is_unsaved && reply.descriptorType() != NO_REPLY {
+            let quitting = self.ivars();
+            let is_unsaved = quitting.is_unsaved.load(Ordering::SeqCst);
+            let is_handing_over = quitting.is_handing_over.load(Ordering::SeqCst);
+            let is_logout = is_logout(event);
+            let calls_off = calls_off(is_unsaved, is_handing_over, is_logout);
+            if calls_off && reply.descriptorType() != NO_REPLY {
                 let canceled = NSAppleEventDescriptor::descriptorWithInt32(USER_CANCELED);
                 reply.setParamDescriptor_forKeyword(&canceled, ERROR_NUMBER);
             }
-            if is_logout(event) {
-                self.ivars().is_logout.store(true, Ordering::SeqCst);
+            if is_logout {
+                quitting.is_logout.store(true, Ordering::SeqCst);
             }
-            self.ivars().ask_window();
+            quitting.ask_window();
         }
     }
 );

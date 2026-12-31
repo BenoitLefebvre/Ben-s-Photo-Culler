@@ -330,3 +330,62 @@ fn photos_renamed_from_the_menu_are_told_and_taken_back() {
     assert!(mac.fixture.path("a.jpg").exists() && mac.fixture.path("b.jpg").exists());
     assert!(!has(&window, "photos renamed."));
 }
+
+/// Photos are on their way to an app, which has a problem with them while the
+/// app quits.
+#[track_caller]
+fn fail_while_quitting(mac: &Mac, window: &mut Window) {
+    let done = mac.asked.lock().unwrap().done.pop().unwrap();
+    done(Some("It is damaged.".into()));
+    window.until_text("It is damaged.");
+    window.harness.run_steps(4);
+}
+
+#[test]
+fn a_problem_answers_no_question_about_files() {
+    let mac = five();
+    let mut window = window(&mac, 5);
+    open_list(&mut window, "c");
+    window.click("Studio");
+    mac.until_opened(&mut window, 1);
+    let mover = begin(&mut window, &mac, &[("a", "x")]);
+    ask_to_close(&mut window);
+    window.harness.run_steps(2);
+    fail_while_quitting(&mac, &mut window);
+    assert_asks(&window, BUSY);
+    window.click("Wait");
+    ask_to_close(&mut window);
+    assert!(sent(&window, &ViewportCommand::CancelClose));
+    assert_asks(&window, BUSY);
+    // The app does not close by itself with something nobody may have read.
+    drop(mover);
+    until_done(&mut window);
+    assert_eq!(window.app().quit, Quit::No);
+    assert!(has(&window, "It is damaged."));
+    ask_to_close(&mut window);
+    assert_eq!(window.app().quit, Quit::Now);
+}
+
+#[test]
+fn a_problem_answers_no_question_about_ratings() {
+    let mac = five();
+    let mut window = window(&mac, 5);
+    for quit in [Quit::AskUnsaved { errors: 0 }, Quit::AskFailed] {
+        let slow = mac.fixture.path("d.xmp");
+        // Refused for 10 seconds, because another app may be writing it.
+        fs::write(&slow, "").unwrap();
+        select(&mut window, &["d"]);
+        window.press(Key::Num2);
+        open_list(&mut window, "c");
+        window.click("Studio");
+        window.until("the photo to be handed over", |_| {
+            !mac.asked.lock().unwrap().done.is_empty()
+        });
+        window.app().quit = quit;
+        fail_while_quitting(&mac, &mut window);
+        assert_eq!(window.app().quit, quit);
+        window.app().quit = Quit::No;
+        window.harness.run_steps(2);
+        window.click("Close this message");
+    }
+}

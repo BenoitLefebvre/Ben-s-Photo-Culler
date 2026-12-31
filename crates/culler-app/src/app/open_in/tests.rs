@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::tests::config_in;
 
 fn paths(names: &[&str]) -> Vec<PathBuf> {
     names.iter().map(PathBuf::from).collect()
@@ -41,4 +42,17 @@ fn photos_that_are_gone_are_left_out_with_a_word() {
     assert_eq!(open_in.question.unwrap().files, paths(&["a", "e"]));
     assert!(open_in.waiting.is_empty());
     assert_eq!(open_in.choosing[&7], paths(&["e", "d"]));
+}
+
+#[test]
+fn a_photo_on_its_way_does_not_count_as_not_saved() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = CullerApp::new(&egui::Context::default(), config_in(folder.path()));
+    app.send(Some("Studio.app".into()), paths(&["a"]));
+    app.note_unsaved();
+    assert!(!app.is_unsaved.load(Ordering::SeqCst));
+    assert!(app.is_handing_over.load(Ordering::SeqCst));
+    app.open_in.waiting.clear();
+    app.note_unsaved();
+    assert!(!app.is_handing_over.load(Ordering::SeqCst));
 }

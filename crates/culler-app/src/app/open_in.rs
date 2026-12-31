@@ -162,6 +162,8 @@ pub(crate) struct OpenIn {
     last_number: usize,
     /// The app quits because the user logs out or shuts the Mac down.
     is_logout: bool,
+    /// A problem came while the app was quitting.
+    is_unread: bool,
     /// Apps of which it is not known yet whether they are gone.
     checking: HashSet<PathBuf>,
     sender: Sender<News>,
@@ -184,6 +186,7 @@ impl OpenIn {
             flights: HashMap::new(),
             last_number: 0,
             is_logout: false,
+            is_unread: false,
             checking: HashSet::new(),
             sender,
             news,
@@ -394,6 +397,12 @@ impl OpenIn {
         self.problems.drain(..too_many);
     }
 
+    /// Whether the app must not close by itself, as there is a problem that perhaps
+    /// nobody has read yet.
+    pub fn has_unread(&self) -> bool {
+        self.is_unread && !self.is_logout
+    }
+
     /// How many requests the app must not quit before.
     pub fn on_their_way(&self) -> usize {
         self.waiting.len() + self.flights.len()
@@ -574,6 +583,7 @@ impl CullerApp {
             let is_logout = self.is_logout.swap(false, Ordering::SeqCst);
             let was_logout = self.quit.is_open() && self.open_in.is_logout;
             self.open_in.is_logout = is_logout || was_logout;
+            self.open_in.is_unread &= self.quit.is_open();
         }
         let mut problems = self.open_in.follow(&self.library.take_places());
         while let Ok(news) = self.open_in.news.try_recv() {
@@ -611,7 +621,8 @@ impl CullerApp {
             self.open_in.add_problem(text);
             // Else nobody would ever see it. A logout goes on all the same.
             if self.quit.is_open() && !self.open_in.is_logout {
-                self.quit = Quit::No;
+                self.open_in.is_unread = true;
+                self.quit.interrupt(self.library.errors().len());
             }
         }
         let is_quitting = self.quit != Quit::No;

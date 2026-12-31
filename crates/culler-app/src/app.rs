@@ -209,6 +209,8 @@ pub struct CullerApp {
     /// Something is not saved yet, for those who may end the app.
     /// Also while files are being moved.
     pub(crate) is_unsaved: Arc<AtomicBool>,
+    /// The same for photos on their way to other apps, see `quit::calls_off`.
+    pub(crate) is_handing_over: Arc<AtomicBool>,
     /// Set by the system before it asks the window to close for a logout, a restart
     /// or a shutdown.
     #[doc(hidden)]
@@ -312,6 +314,7 @@ impl CullerApp {
             settings_file: config.settings_file,
             unsaved: config.unsaved,
             is_unsaved: Arc::default(),
+            is_handing_over: Arc::default(),
             is_logout: Arc::default(),
             held: HashMap::new(),
             passing: HashSet::new(),
@@ -889,6 +892,9 @@ impl CullerApp {
             }
         } else if self.quit.is_open() {
             self.quit.update(left, now);
+            if self.quit == Quit::Now && self.open_in.has_unread() {
+                self.quit = Quit::No;
+            }
             if self.quit == Quit::Now {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
@@ -899,12 +905,16 @@ impl CullerApp {
     }
 
     fn note_unsaved(&self) {
-        let is_unsaved = self.library.pending_saves() > 0
-            || self.library.is_working_on_files()
-            || self.open_in.on_their_way() > 0;
+        let is_unsaved = self.library.pending_saves() > 0 || self.library.is_working_on_files();
+        let is_handing_over = self.open_in.on_their_way() > 0;
         // Else a drive that never answers would call off every logout.
-        let is_unsaved = is_unsaved && !self.quit.is_late(Instant::now());
-        self.is_unsaved.store(is_unsaved, Ordering::SeqCst);
+        let is_late = self.quit.is_late(Instant::now());
+        for (flag, is_so) in [
+            (&self.is_unsaved, is_unsaved),
+            (&self.is_handing_over, is_handing_over),
+        ] {
+            flag.store(is_so && !is_late, Ordering::SeqCst);
+        }
     }
 
     fn notice_focus(&mut self, ctx: &egui::Context) {
@@ -1043,7 +1053,12 @@ pub fn run(config: Config) -> eframe::Result {
         window_options(),
         Box::new(|cc| {
             let app = CullerApp::new(&cc.egui_ctx, config);
-            platform::prepare_window(cc, Arc::clone(&app.is_unsaved), Arc::clone(&app.is_logout));
+            platform::prepare_window(
+                cc,
+                Arc::clone(&app.is_unsaved),
+                Arc::clone(&app.is_handing_over),
+                Arc::clone(&app.is_logout),
+            );
             Ok(Box::new(app))
         }),
     )

@@ -72,7 +72,12 @@ mod other {
 
     pub fn name_app(_: &str) {}
 
-    pub fn prepare_window(_: &eframe::CreationContext<'_>, _: Arc<AtomicBool>, _: Arc<AtomicBool>) {
+    pub fn prepare_window(
+        _: &eframe::CreationContext<'_>,
+        _: Arc<AtomicBool>,
+        _: Arc<AtomicBool>,
+        _: Arc<AtomicBool>,
+    ) {
     }
 
     pub fn tag_display_p3(_: &eframe::Frame) {}
