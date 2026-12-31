@@ -294,9 +294,9 @@ impl Queue {
     /// only one worker at a time does such work on a photo that takes much
     /// memory. So one of two such photos can still be started for the user,
     /// except while a RAW is developed at `Size::Large`, which is done alone. That
-    /// gives way to the photo being viewed once it is read. Of those that take much, no more are given than the decoder does
-    /// at once. Developing a RAW leaves one worker free as well, even if the
-    /// user waits for it.
+    /// gives way to the photo being viewed once it is read. Of those that take
+    /// much, no more are given than the decoder does at once. Developing a RAW
+    /// leaves one worker free as well, even if the user waits for it.
     pub fn next(&self) -> Option<(Job, Place)> {
         let mut state = self.lock();
         loop {
