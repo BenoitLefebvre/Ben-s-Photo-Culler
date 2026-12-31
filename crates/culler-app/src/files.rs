@@ -18,6 +18,7 @@ mod worker;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 use std::{fmt, io};
 
 use culler_core::files::{Done, FilePlan, Skipped, Work};
@@ -52,6 +53,9 @@ pub enum Order {
     /// The new base names, without extension.
     Rename(Vec<(PhotoId, String)>),
     Trash,
+    /// The same for photos that are rejected, and only as long as they are: see
+    /// `Rejected`.
+    TrashRejects,
     /// Makes "New folder", with a number if there is one.
     NewFolder {
         parent: PathBuf,
@@ -68,6 +72,18 @@ pub enum Order {
         done: Vec<Done>,
     },
 }
+
+/// The state of a file when it was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    pub size: u64,
+    pub modified: SystemTime,
+}
+
+/// The files that say that a photo is rejected, as they were when the app read
+/// that. Another app may have changed the rating since. Or why the photo has to
+/// stay.
+pub type Rejected = Result<Vec<(PathBuf, Seen)>, &'static str>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum How {
@@ -230,6 +246,8 @@ impl Default for Tools {
 
 pub(crate) const STOPPED: &str = "it was stopped";
 const CHANGED: &str = "its files have just changed; try again";
+pub(crate) const CHANGED_ELSEWHERE: &str = "it was changed by another app";
+pub(crate) const NOT_REJECTED: &str = "it is not rejected any more";
 const INTERNAL: &str = "this app made an internal error";
 
 /// The name of a file or folder, for a message.

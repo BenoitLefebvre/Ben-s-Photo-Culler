@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, unbounded};
+use culler_app::files::Seen;
 use culler_app::sidecars::{Owner, SidecarEvent, SidecarStore};
 use culler_core::PhotoId;
 use culler_xmp::{Change, Label, Rating, XmpData, parse};
@@ -126,6 +127,14 @@ fn names(folder: &Path) -> Vec<String> {
     names
 }
 
+fn seen(path: &Path) -> Seen {
+    let now = fs::metadata(path).unwrap();
+    Seen {
+        size: now.len(),
+        modified: now.modified().unwrap(),
+    }
+}
+
 fn on_disk(path: &Path) -> XmpData {
     parse(&fs::read(path).unwrap()).unwrap()
 }
@@ -194,6 +203,7 @@ fn the_last_of_many_rapid_saves_wins() {
             id: ID,
             change,
             data: on_disk(&path),
+            seen: Some(seen(&path)),
         },
         SidecarEvent::Saved {
             path,

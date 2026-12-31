@@ -13,10 +13,10 @@ use culler_core::{Photo, PhotoId};
 
 use super::disk::{self, Copied, Moment, Placed, Problem, folder};
 use super::journal::Journal;
-use super::prepare::{before, has_new_sidecar, is_simple, photos_in};
+use super::prepare::{before, has_new_sidecar, is_simple, photos_in, why_kept};
 use super::{
-    CHANGED, FileEvent, HAS_NO_TRASH, INTERNAL, Lot, Mover, Moves, NO_TRASH, Outcome, STOPPED,
-    Tools, is_copy, name, repair,
+    CHANGED, FileEvent, HAS_NO_TRASH, INTERNAL, Lot, Mover, Moves, NO_TRASH, Outcome, Rejected,
+    STOPPED, Tools, is_copy, name, repair,
 };
 
 /// How many photos the journal is flushed for at once. A copy is slow enough to
@@ -41,6 +41,8 @@ pub(super) struct Runner<'a> {
     pub mover: Option<Mover>,
     /// As they were when they were last asked for.
     pub photos: HashMap<PhotoId, Photo>,
+    /// If only photos that are still rejected may go: what is known of that.
+    pub rejected: Option<HashMap<PhotoId, Rejected>>,
     settle: Settle<'a>,
     pub events: &'a dyn Fn(FileEvent),
     pub outcome: Outcome,
@@ -51,7 +53,14 @@ pub(super) struct Runner<'a> {
 }
 
 /// Waits until the photos can be moved. `None` if that was stopped.
-pub(super) type Settle<'a> = &'a mut dyn FnMut(Mover) -> Option<(Vec<Photo>, Mover)>;
+pub(super) type Settle<'a> = &'a mut dyn FnMut(Mover) -> Option<Settled>;
+
+/// The answer to `FileEvent::Freeze` and `FileEvent::Settle`.
+pub(super) struct Settled {
+    pub photos: Vec<Photo>,
+    pub rejected: HashMap<PhotoId, Rejected>,
+    pub mover: Mover,
+}
 
 /// Why a unit was not done.
 struct Failure {
@@ -104,6 +113,7 @@ impl<'a> Runner<'a> {
             stop,
             mover: None,
             photos: HashMap::new(),
+            rejected: None,
             settle,
             events,
             outcome: Outcome::nothing(work),
@@ -160,11 +170,15 @@ impl<'a> Runner<'a> {
 
     fn settle(&mut self) {
         let settled = self.mover.take().and_then(|mover| (self.settle)(mover));
-        let Some((photos, mover)) = settled else {
+        let Some(settled) = settled else {
             return self.stopped();
         };
-        self.photos.extend(photos.into_iter().map(|p| (p.id, p)));
-        self.mover = Some(mover);
+        let photos = settled.photos.into_iter();
+        self.photos.extend(photos.map(|p| (p.id, p)));
+        if let Some(rejected) = &mut self.rejected {
+            rejected.extend(settled.rejected);
+        }
+        self.mover = Some(settled.mover);
     }
 
     fn begin(&self, plan: &FilePlan, path: &Path) -> Result<Journal<'a>, &'static str> {
@@ -321,6 +335,13 @@ impl<'a> Runner<'a> {
                 if has_new_sidecar(unit) {
                     self.pass(journal, index);
                     self.report(index, unit, Err(Failure::new(CHANGED, false)));
+                    continue;
+                }
+                let why_kept =
+                    (self.rejected.as_ref()).and_then(|rejected| why_kept(unit, rejected));
+                if let Some(reason) = why_kept {
+                    self.pass(journal, index);
+                    self.report(index, unit, Err(Failure::new(reason, false)));
                     continue;
                 }
                 let mut result = None;

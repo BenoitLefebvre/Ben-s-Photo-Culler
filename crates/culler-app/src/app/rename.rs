@@ -286,6 +286,10 @@ fn new_names(names: &Names) -> Vec<(PhotoId, String)> {
 impl CullerApp {
     /// Opens the window for new names of `photos`.
     pub(crate) fn open_rename(&mut self, photos: Vec<PhotoId>) {
+        // What was ordered may still wait, without a window.
+        if self.is_file_dialog_open() {
+            return;
+        }
         if photos.is_empty() {
             return self.say(Said::Text("Select photos to rename them.".into()));
         }

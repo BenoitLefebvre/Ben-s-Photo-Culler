@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use culler_app::app::{Config, CullerApp, Mode};
 use culler_app::command::Command;
-use culler_app::files::{How, Order};
+use culler_app::files::{How, Order, TrashCan};
 use culler_core::{Correction, PhotoId, Section, Value};
 use culler_xmp::Label;
 use eframe::egui::accesskit::Role;
@@ -753,6 +753,54 @@ fn a_photo_that_is_no_longer_rejected_stays() {
         let other = if then == "b.xmp" { "c" } else { "b" };
         let gone = [format!("{other}.jpg"), format!("{other}.xmp")];
         assert_eq!(names(&desk.trash), gone);
+    }
+}
+
+/// Some apps write the rating into the photo, in place.
+#[test]
+fn a_reject_whose_photo_another_app_has_just_rated_stays() {
+    let rated = |stars: &str| {
+        let photo = jpeg(&RgbImage::from_pixel(60, 40, Rgb([90, 60, 30])), None);
+        with_xmp(&photo, &sidecar(&format!(r#"xmp:Rating="{stars}""#)))
+    };
+    let (reject, three) = (rated("-1"), rated(" 3"));
+    assert_eq!(reject.len(), three.len());
+    for is_after in [false, true] {
+        let desk = four();
+        for name in ["b.jpg", "c.jpg"] {
+            desk.fixture.write(name, &reject);
+        }
+        let mut config = desk.config();
+        let (trash, now) = (desk.trash.clone(), three.clone());
+        let other = desk.fixture.path("c.jpg");
+        config.library.trash = TrashCan::new(move |file| {
+            // The second one is rated while the first one goes.
+            if is_after && file.ends_with("b.jpg") {
+                fs::write(&other, &now).unwrap();
+            }
+            let place = trash.join(file.file_name().unwrap());
+            fs::rename(file, &place).unwrap();
+            Ok(place)
+        });
+        let mut window = desk.window_with(config, 4);
+        choose(&mut window, "a", "Move 2 rejects to Trash…");
+        until_button(&mut window, "Move to Trash");
+        window.harness.run_steps(30);
+        let button = window
+            .harness
+            .get_by_role_and_label(Role::Button, "Move to Trash");
+        button.click();
+        if !is_after {
+            // There is no time to notice it before the click arrives.
+            desk.fixture.write("c.jpg", &three);
+        }
+        window.harness.step();
+        until_done(&mut window);
+        assert_eq!(names(&desk.trash), ["b.jpg"]);
+        assert_eq!(fs::read(desk.fixture.path("c.jpg")).unwrap(), three);
+        let line = "“c.jpg” was not moved to the Trash: it was changed by another app.";
+        assert_has(&window, line);
+        assert_has(&window, "1 of 2 photos moved to the Trash. 1 was not.");
     }
 }
 
@@ -1882,6 +1930,11 @@ fn frames() {
         window.click(MENU);
         window.harness.run_steps(4);
         save(&mut window, "14-menu-without-photos");
+
+        let desk = Desk::new(Fixture::new());
+        let mut window = desk.window_of(0, width, height, scale);
+        click_at(&mut window, EMPTY, PointerButton::Secondary);
+        save(&mut window, "16-new-folder-without-photos");
 
         // Too many for a line that names them all. Slow to draw in a large window.
         if width > 900.0 {

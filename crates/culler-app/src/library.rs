@@ -56,6 +56,7 @@ mod marks;
 mod memory;
 mod moved;
 mod ratings;
+mod rejects;
 mod shown;
 mod track;
 

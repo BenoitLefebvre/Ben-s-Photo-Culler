@@ -559,6 +559,10 @@ impl CullerApp {
 
     fn open_files_in(&mut self, app: PathBuf, files: Vec<PathBuf>) {
         if files.len() > MANY {
+            // What was ordered may still wait, without a window.
+            if self.is_file_dialog_open() {
+                return;
+            }
             self.open_in.question = Some(Question {
                 app,
                 files,

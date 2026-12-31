@@ -17,8 +17,10 @@ use super::prepare::{photos_in, prepare};
 use super::repair::{
     Leftover, contents, forget_leftover, is_away, is_readable, leftover, repair_noting,
 };
-use super::run::{Runner, mains};
-use super::{CHANGED, FileEvent, INTERNAL, Mover, Order, Outcome, Prepared, STOPPED, Tools};
+use super::run::{Runner, Settled, mains};
+use super::{
+    CHANGED, FileEvent, INTERNAL, Mover, Order, Outcome, Prepared, Rejected, STOPPED, Tools,
+};
 
 /// How often to look whether the drive is back that a repair needs.
 const LOOK: Duration = Duration::from_secs(2);
@@ -45,7 +47,7 @@ pub struct FileWorker {
 enum Command {
     Prepare(Vec<Photo>, Order, OnClash),
     Run(FilePlan, Arc<AtomicBool>),
-    Settled(Vec<Photo>, Mover),
+    Settled(Settled),
     Repair,
     Forget,
     /// Only wakes the thread.
@@ -116,7 +118,22 @@ impl FileWorker {
     /// they are now, with their sidecars, and what freezing them returned. Those
     /// that are not listed any more can be left out.
     pub fn settled(&self, photos: Vec<Photo>, mover: Mover) {
-        self.send(Command::Settled(photos, mover));
+        self.settled_rejects(photos, HashMap::new(), mover);
+    }
+
+    /// The same for `Order::TrashRejects`, with what is known now of each of the
+    /// photos. One about which nothing was ever told here stays.
+    pub fn settled_rejects(
+        &self,
+        photos: Vec<Photo>,
+        rejected: HashMap<PhotoId, Rejected>,
+        mover: Mover,
+    ) {
+        self.send(Command::Settled(Settled {
+            photos,
+            rejected,
+            mover,
+        }));
     }
 
     /// Ends the last run after the photo that it is at. A photo that is only
@@ -358,17 +375,21 @@ impl Thread {
         };
         let mut now = plan.clone();
         if is_about_photos {
-            let Some((fresh, mover)) = settled else {
+            let Some(settled) = settled else {
                 runner.photos = photos;
                 runner.stopped();
                 runner.fail_rest(plan, STOPPED);
                 return runner.outcome;
             };
             // The folder may not be open any more. Then the photos are as they were.
-            photos.extend(fresh.into_iter().map(|photo| (photo.id, photo)));
+            let fresh = settled.photos.into_iter();
+            photos.extend(fresh.map(|photo| (photo.id, photo)));
             let again = again(plan, &photos, &last.order, last.on_clash);
             runner.photos = photos;
-            runner.mover = Some(mover);
+            runner.mover = Some(settled.mover);
+            if let Order::TrashRejects = last.order {
+                runner.rejected = Some(settled.rejected);
+            }
             match again {
                 Ok((plan, lost)) => {
                     now = plan;
@@ -422,10 +443,10 @@ fn wait(
     received: &Receiver<Command>,
     waiting: &mut VecDeque<Command>,
     stop: &AtomicBool,
-) -> Option<(Vec<Photo>, Mover)> {
+) -> Option<Settled> {
     while !stop.load(Ordering::Relaxed) {
         match received.recv() {
-            Ok(Command::Settled(photos, mover)) => return Some((photos, mover)),
+            Ok(Command::Settled(settled)) => return Some(settled),
             Ok(Command::Stop) => {}
             Ok(command) => waiting.push_back(command),
             Err(_) => return None,

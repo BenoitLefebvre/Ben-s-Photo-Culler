@@ -84,7 +84,9 @@ impl CullerApp {
             }
             return;
         }
-        let has_dialog = ctx.memory(|memory| memory.top_modal_layer().is_some());
+        // One about files may wait, still without a window.
+        let has_dialog =
+            self.is_file_dialog_open() || ctx.memory(|memory| memory.top_modal_layer().is_some());
         if is_for_field || has_dialog || Popup::is_any_open(ctx) {
             return;
         }

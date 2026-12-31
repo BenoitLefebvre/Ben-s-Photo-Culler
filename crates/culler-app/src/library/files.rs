@@ -28,7 +28,10 @@ use culler_core::files::{Done, FilePlan, OnClash, Role, Skipped, Step, Work};
 use culler_core::{Entry, Photo, PhotoId, composed_path};
 
 use super::{FolderChange, Library};
-use crate::files::{FileEvent, FileWorker, Order, Outcome, Prepared, STOPPED, follow_steps, name};
+use crate::files::{
+    CHANGED_ELSEWHERE, FileEvent, FileWorker, Order, Outcome, Prepared, Rejected, STOPPED,
+    follow_steps, name,
+};
 use crate::moved::{Moved, Mover};
 use crate::numbers::{count as count_of, plural};
 
@@ -76,6 +79,8 @@ pub(super) struct FileWork {
     pub(super) asked: VecDeque<Asked>,
     /// What the user asked for last.
     photos: Vec<Photo>,
+    /// Those are to go only while they are rejected.
+    is_about_rejects: bool,
     prepared: Option<Prepared>,
     /// The same for `prepare_folder`.
     pub(super) prepared_folder: Option<Prepared>,
@@ -131,7 +136,7 @@ enum Purpose {
 }
 
 /// The work going on, from the order until its end.
-struct Job {
+pub(super) struct Job {
     number: u64,
     purpose: Purpose,
     work: Work,
@@ -149,6 +154,9 @@ struct Job {
     planned: HashSet<PhotoId>,
     /// Those that the plan leaves out.
     skipped: Vec<Skipped>,
+    /// If they are to go only while they are rejected: what is known of that,
+    /// from the last time that they were in the list.
+    rejected: Option<HashMap<PhotoId, Rejected>>,
     /// Those that wait to be moved have the number of a mover.
     mover: Option<u64>,
     waiting: Option<Waiting>,
@@ -200,6 +208,7 @@ impl FileWork {
             worker,
             asked: VecDeque::new(),
             photos: Vec::new(),
+            is_about_rejects: false,
             prepared: None,
             prepared_folder: None,
             folder_changes: Vec::new(),
@@ -251,6 +260,7 @@ impl Library {
         let files = &mut self.files;
         files.prepared = None;
         files.photos.clone_from(&photos);
+        files.is_about_rejects = matches!(order, Order::TrashRejects);
         files.asked.push_back(Asked::User);
         if let Some(worker) = &files.worker {
             worker.prepare(photos, order, on_clash);
@@ -264,9 +274,13 @@ impl Library {
             return Err(STILL_MOVING.to_owned());
         }
         if let Some(lines) = &self.files.leftover {
+            // They can be longer than the window that shows this.
+            let below = match lines.len() {
+                0 | 1 => "See the message below.".to_owned(),
+                many => format!("See the {} messages below.", count_of(many)),
+            };
             return Err(format!(
-                "Earlier file work has to be put right first. {}",
-                lines.join(" ")
+                "Earlier file work has to be put right first. {below}"
             ));
         }
         match &self.files.worker {
@@ -302,6 +316,9 @@ impl Library {
         let mut job = Job::new(number, Purpose::Do, plan.work, photos, &label);
         job.start(&plan);
         job.text = label.text(job.progress.1);
+        if plan.work == Work::Trash && self.files.is_about_rejects {
+            job.rejected = Some(self.rejected(&job));
+        }
         // For renaming, the user has been told which photos cannot.
         if matches!(
             plan.work,
@@ -665,6 +682,7 @@ impl Library {
         if !job.waiting.as_ref().is_some_and(is_settled) {
             return;
         }
+        let rejected = job.rejected.is_some().then(|| self.rejected(job));
         let mut now = Vec::new();
         for main in job.waiting.iter().flat_map(|waiting| &waiting.mains) {
             let listed = self.ids.get(main).and_then(|id| self.index.get(id));
@@ -676,9 +694,13 @@ impl Library {
             }
         }
         let files = &mut self.files;
-        let waiting = files.job.as_mut().and_then(|job| job.waiting.take());
-        if let (Some(waiting), Some(worker)) = (waiting, &files.worker) {
-            worker.settled(now, waiting.mover);
+        let Some(job) = &mut files.job else { return };
+        if let (Some(known), Some(rejected)) = (&mut job.rejected, rejected) {
+            known.extend(rejected);
+        }
+        let known = job.rejected.clone().unwrap_or_default();
+        if let (Some(waiting), Some(worker)) = (job.waiting.take(), &files.worker) {
+            worker.settled_rejects(now, known, waiting.mover);
         }
     }
 
@@ -750,6 +772,12 @@ impl Library {
         };
         // What it still holds is released.
         job.waiting = None;
+        for failed in &outcome.failed {
+            // What the app knows of it is not true any more.
+            if failed.reason == CHANGED_ELSEWHERE {
+                self.ratings.reload(&failed.photo);
+            }
+        }
         self.tell_outcome(&job, &outcome);
         self.note_folders(&outcome);
         let last_done = self.remember(&mut job, &mut outcome);
@@ -922,6 +950,11 @@ impl Library {
 }
 
 impl Job {
+    /// The photos by their main files before.
+    pub(super) fn ids(&self) -> impl Iterator<Item = (&PathBuf, PhotoId)> {
+        self.ids.iter().map(|(main, id)| (main, *id))
+    }
+
     fn new(
         number: u64,
         purpose: Purpose,
@@ -946,6 +979,7 @@ impl Job {
             skipped: Vec::new(),
             mover: None,
             waiting: None,
+            rejected: None,
             progress: (0, 0),
             bytes: (0, 0),
             together: None,

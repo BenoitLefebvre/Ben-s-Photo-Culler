@@ -486,7 +486,8 @@ impl CullerApp {
                 to: to.clone(),
                 how,
             },
-            _ => Order::Trash,
+            (What::TrashRejects, _) => Order::TrashRejects,
+            (What::Trash, _) => Order::Trash,
         };
         // The list of photos has the last news, and the plan goes by it.
         if let Stage::Saving = dialog.stage
@@ -680,5 +681,49 @@ mod tests {
         assert!(app.renew_file_dialog(&mut dialog));
         assert_eq!(dialog.count(), 1);
         assert!(dialog.prepared().is_none());
+    }
+
+    #[test]
+    fn no_other_window_opens_over_a_move_that_still_waits() {
+        const COUNT: usize = 30;
+        let folder = tempfile::tempdir().unwrap();
+        for name in ["in", "out"] {
+            std::fs::create_dir(folder.path().join(name)).unwrap();
+        }
+        for number in 0..COUNT {
+            let file = folder.path().join(format!("in/{number}.jpg"));
+            std::fs::write(file, "photo").unwrap();
+        }
+        let mut config = config_in(folder.path());
+        config.other_apps.open = Arc::new(|_, _, _| panic!("nobody asked to open photos"));
+        let mut harness = Harness::builder()
+            .with_size([1200.0, 800.0])
+            .build_eframe(|cc| CullerApp::new(&cc.egui_ctx, config));
+        harness.state_mut().open(folder.path().join("in"));
+        let start = Instant::now();
+        while harness.state_mut().library.photos().len() < COUNT {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            harness.step();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let photos = harness.state_mut().library.photos().iter();
+        let ids: Vec<PhotoId> = photos.map(|photo| photo.id).collect();
+        let to = folder.path().join("out");
+        let app = harness.state_mut();
+        app.transfer(ids[..1].to_vec(), to, How::Move);
+        app.open_rename(ids.clone());
+        assert!(!app.is_renaming());
+        app.open_clocks();
+        app.ask_same_moment(&ids[..2]);
+        assert!(!app.is_correcting_clocks());
+        app.open_in.menu.photos = ids;
+        app.open_in_app("/Applications/Other.app".into());
+        assert!(app.open_in.question.is_none());
+        // The keys come before the window for the move can be drawn.
+        app.files.dialog.as_mut().unwrap().opened += Duration::from_secs(60);
+        harness.event(eframe::egui::Event::Text("?".into()));
+        harness.step();
+        let app = harness.state_mut();
+        assert!(!app.shortcuts.is_open && app.is_file_dialog_open());
     }
 }
