@@ -13,7 +13,9 @@ pub fn clashes(groups: &[Group], target: &[Entry]) -> usize {
     let mut skipped = Vec::new();
     let groups = distinct(groups, &mut skipped);
     let places = arrange(&groups, folder, target, OnClash::Skip);
-    places.iter().filter(|p| matches!(p, Place::Taken)).count()
+    let places = groups.iter().zip(places);
+    let taken = places.filter(|(_, place)| matches!(place, Place::Taken));
+    taken.map(|(group, _)| 1 + group.with.len()).sum()
 }
 
 /// Moves or copies `groups` into `folder`, whose files are `target`. The caller
@@ -39,17 +41,19 @@ pub fn plan_transfer(
             Place::Named(names) => {
                 let to: Vec<_> = names.iter().map(|n| folder.join(n)).collect();
                 plan.units.push(Unit {
-                    photos: vec![group.id],
+                    photos: group.ids(),
                     steps: group.steps(&group.paths(), &to),
                     bytes: group.bytes(),
+                    needs: Vec::new(),
+                    beside: group.beside.clone(),
                 });
                 plan.left.extend(group.left.iter().cloned());
             }
-            Place::Taken => plan.skipped.push(group.skipped(format!(
+            Place::Taken => plan.skipped.extend(group.skipped(format!(
                 "a photo or sidecar named {} is already there",
                 group.base()
             ))),
-            Place::Refused(reason) => plan.skipped.push(group.skipped(reason)),
+            Place::Refused(reason) => plan.skipped.extend(group.skipped(reason)),
         }
     }
     plan
@@ -60,28 +64,31 @@ pub fn plan_transfer(
 pub fn plan_trash(groups: &[Group]) -> FilePlan {
     let mut skipped = Vec::new();
     let groups = distinct(groups, &mut skipped);
-    let units = groups.iter().map(|group| {
-        let (photos, others): (Vec<_>, Vec<_>) =
-            group.members.iter().partition(|m| m.role == Role::Photo);
-        let steps = photos.into_iter().chain(others.into_iter().rev());
-        Unit {
-            photos: vec![group.id],
-            steps: steps
-                .map(|m| Step {
-                    from: m.path.clone(),
-                    to: None,
-                    role: m.role,
-                    size: m.size,
-                })
-                .collect(),
-            bytes: group.bytes(),
-        }
-    });
     FilePlan {
         work: Work::Trash,
-        units: units.collect(),
+        units: groups.iter().map(to_trash).collect(),
         skipped,
         left: groups.iter().flat_map(|g| g.left.clone()).collect(),
+    }
+}
+
+pub(super) fn to_trash(group: &Group) -> Unit {
+    let (photos, others): (Vec<_>, Vec<_>) =
+        group.members.iter().partition(|m| m.role == Role::Photo);
+    let steps = photos.into_iter().chain(others.into_iter().rev());
+    Unit {
+        photos: group.ids(),
+        steps: steps
+            .map(|m| Step {
+                from: m.path.clone(),
+                to: None,
+                role: m.role,
+                size: m.size,
+            })
+            .collect(),
+        bytes: group.bytes(),
+        needs: Vec::new(),
+        beside: group.beside.clone(),
     }
 }
 
@@ -123,12 +130,12 @@ impl Target<'_> {
 }
 
 fn arrange(
-    groups: &[&Group],
+    groups: &[Group],
     folder: Option<&Path>,
     target: &[Entry],
     on_clash: OnClash,
 ) -> Vec<Place> {
-    let before: Vec<Names> = groups.iter().map(|g| Names::before(g)).collect();
+    let before: Vec<Names> = groups.iter().map(Names::before).collect();
     let present = target.iter().flat_map(|e| occupied("", name_of(&e.path)));
     let mut target = Target {
         before: &before,
@@ -142,7 +149,7 @@ fn arrange(
     }
     // The names of one photo with this suffix, for people and for comparison.
     let named = |index: usize, suffix: Option<usize>| {
-        let group = groups[index];
+        let group = &groups[index];
         let base = suffix.map(|n| format!("{}-{n}", group.base()));
         let is_apart = spellings.is_mixed(&folder_key(group.primary()), group.base());
         let names = group.renamed(base.as_deref(), is_apart)?;

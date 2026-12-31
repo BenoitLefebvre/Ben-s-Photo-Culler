@@ -1,10 +1,13 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use super::{
-    Entry, FilePlan, Group, Names, Skipped, Spellings, Step, Unit, Work, distinct, folder_key,
-    has_extension, is_compatible, is_photo, is_same_spelling, name_of, occupied, stem_of,
+    Entry, FilePlan, Group, Names, Role, Skipped, Spellings, Step, Unit, Work, distinct,
+    folder_key, has_extension, is_compatible, is_photo, is_same_spelling, name_of, occupied,
+    stem_of, unclear,
 };
+use unicode_normalization::UnicodeNormalization;
+
 use crate::PhotoId;
 
 /// Gives photos new base names, without extension. `listing` holds all files of
@@ -29,17 +32,23 @@ pub fn plan_rename(
         wanted.entry(*id).or_default().push(name);
     }
     let mut accepted = Vec::new();
-    for group in distinct(groups, &mut wrong) {
-        let Some(names) = wanted.get(&group.id) else {
-            continue;
-        };
-        let base = names[0];
-        if names.iter().any(|n| *n != base) {
-            wrong.push(group.skipped("it was given two names"));
+    let selected = groups.iter().filter(|g| wanted.contains_key(&g.id));
+    let groups = distinct(selected, &mut wrong);
+    for group in &groups {
+        let mut names = group.ids().into_iter().flat_map(|id| &wanted[&id]);
+        let base = names.next().copied().unwrap_or_default();
+        if wanted[&group.id].iter().any(|n| *n != base) {
+            wrong.extend(group.skipped("it was given two names"));
+        } else if names.any(|n| *n != base) {
+            // They can only go on together.
+            let sidecar = group.members.iter().find(|m| m.role == Role::Sidecar);
+            let name = sidecar.map_or("", |m| name_of(&m.path));
+            wrong.extend(group.skipped(unclear(name)));
         } else if base.is_empty() || base.starts_with('.') || base.contains(['/', '\0']) {
-            wrong.push(group.skipped(format!("\"{base}\" cannot be used as a name")));
+            wrong.extend(group.skipped(format!("\"{base}\" cannot be used as a name")));
         } else if is_same_spelling(group.base(), base) {
-            plan.skipped.push(group.skipped("it already has this name"));
+            plan.skipped
+                .extend(group.skipped("it already has this name"));
         } else {
             accepted.push((group, base));
         }
@@ -59,44 +68,113 @@ pub fn plan_rename(
         return Err(wrong);
     }
 
-    let needs = needs(&changes);
-    let mut parking = Parking::new(&changes, listing);
-    for ring in in_order(&needs) {
-        let steps = match ring[..] {
-            [only] => changes[only].steps(),
-            _ => around(&ring, &changes, &needs, &mut parking),
-        };
-        plan.units.push(Unit {
-            photos: ring.iter().map(|&i| changes[i].group.id).collect(),
-            steps,
-            bytes: ring.iter().map(|&i| changes[i].group.bytes()).sum(),
-        });
-    }
+    plan.units = units(&changes, &needs(&changes), &[], listing);
     let left = changes.iter().flat_map(|c| c.group.left.clone());
     plan.left = left.collect();
     Ok(plan)
 }
 
-struct Change<'a> {
-    group: &'a Group,
-    base: &'a str,
-    old: Names,
-    new: Names,
-    to: Vec<PathBuf>,
+/// The units for `changes`, each after those that it needs. The two changes of
+/// each pair in `ties` come in one unit.
+pub(super) fn units(
+    changes: &[Change],
+    needs: &[Vec<usize>],
+    ties: &[(usize, usize)],
+    listing: &[Entry],
+) -> Vec<Unit> {
+    let mut links = needs.to_vec();
+    for &(a, b) in ties {
+        links[a].push(b);
+        links[b].push(a);
+    }
+    let mut parking = Parking::new(changes, listing);
+    let rings = in_order(&links);
+    let mut unit_of = vec![0; changes.len()];
+    for (unit, ring) in rings.iter().enumerate() {
+        for &index in ring {
+            unit_of[index] = unit;
+        }
+    }
+    let units = rings.iter().enumerate().map(|(unit, ring)| {
+        let members = || ring.iter().map(|&i| &changes[i]);
+        let mut photos = Vec::new();
+        let mut known = HashSet::new();
+        photos.extend(
+            members()
+                .flat_map(|c| &c.ids)
+                .filter(|id| known.insert(**id)),
+        );
+        let needed: BTreeSet<usize> = ring
+            .iter()
+            .flat_map(|&i| &needs[i])
+            .map(|&need| unit_of[need])
+            .filter(|&need| need != unit)
+            .collect();
+        Unit {
+            photos,
+            steps: match ring[..] {
+                [only] => changes[only].steps(),
+                _ => around(ring, changes, needs, &mut parking),
+            },
+            bytes: members().map(|c| c.group.bytes()).sum(),
+            needs: needed.into_iter().collect(),
+            beside: members().flat_map(Change::beside).collect(),
+        }
+    });
+    units.collect()
+}
+
+/// New names for one photo, maybe in another folder.
+pub(super) struct Change<'a> {
+    pub ids: Vec<PhotoId>,
+    pub group: &'a Group,
+    pub base: &'a str,
+    pub old: Names,
+    pub new: Names,
+    pub to: Vec<PathBuf>,
 }
 
 impl<'a> Change<'a> {
     fn new(group: &'a Group, base: &'a str, is_apart: bool) -> Result<Self, String> {
         let names = group.renamed(Some(base), is_apart)?;
         let folder = folder_key(group.primary());
-        let new = names.iter().map(String::as_str);
-        Ok(Self {
+        Ok(Self::to(group, base, &folder, in_folder(group, &names)))
+    }
+
+    /// `folder` is the key of the one that all of `to` are in.
+    pub fn to(group: &'a Group, base: &'a str, folder: &str, to: Vec<PathBuf>) -> Self {
+        let names = to.iter().map(|path| name_of(path));
+        Self {
+            ids: group.ids(),
             group,
             base,
             old: Names::before(group),
-            new: Names::new(&folder, base, &group.members, new),
-            to: in_folder(group, &names),
-        })
+            new: Names::new(folder, base, &group.members, names),
+            to,
+        }
+    }
+
+    /// What is named like the photo and is not moved: files of others, and its
+    /// own that are spelled the new way already.
+    fn beside(&self) -> impl Iterator<Item = PathBuf> {
+        let own = self.group.members.iter().zip(&self.to);
+        let unmoved = own.filter(|(member, to)| {
+            member.path.parent() == to.parent()
+                && is_same_spelling(name_of(&member.path), name_of(to))
+        });
+        let unmoved = unmoved.map(|(member, _)| member.path.clone());
+        self.group.beside.iter().cloned().chain(unmoved)
+    }
+
+    /// The new name of the photo.
+    pub fn name(&self) -> &str {
+        self.to.first().map_or("", |p| name_of(p))
+    }
+
+    /// The new base name, not folded.
+    pub fn spelling(&self) -> String {
+        let folder = self.to.first().map_or(String::new(), |p| folder_key(p));
+        Spellings::key(&folder, self.base)
     }
 
     /// Only the spelling changes, so the photos beside it stay beside it.
@@ -125,7 +203,7 @@ impl<'a> Change<'a> {
     }
 }
 
-fn occupied_by(path: &Path) -> Vec<String> {
+pub(super) fn occupied_by(path: &Path) -> Vec<String> {
     occupied(&folder_key(path), name_of(path))
 }
 
@@ -155,10 +233,14 @@ fn changes<'a>(
         let is_apart = spellings.is_mixed(&folder_key(group.primary()), base);
         match Change::new(group, base, is_apart) {
             Ok(change) => changes.push(change),
-            Err(reason) => wrong.push(group.skipped(reason)),
+            Err(reason) => wrong.extend(group.skipped(reason)),
         }
     }
     changes
+}
+
+pub(super) fn taken(name: &str) -> String {
+    format!("the name {name} is taken")
 }
 
 fn check_targets(changes: &[Change], staying: &[&Entry], wrong: &mut Vec<Skipped>) {
@@ -175,8 +257,7 @@ fn check_targets(changes: &[Change], staying: &[&Entry], wrong: &mut Vec<Skipped
             is_wrong[index] = true;
         }
         // Spelled like the sidecar of a photo beside it, it would take that over.
-        let folder = folder_key(change.group.primary());
-        if sidecars.contains(&Spellings::key(&folder, change.base)) {
+        if sidecars.contains(&change.spelling()) {
             is_wrong[index] = true;
         }
         for key in change.new.keys() {
@@ -194,23 +275,33 @@ fn check_targets(changes: &[Change], staying: &[&Entry], wrong: &mut Vec<Skipped
         }
     }
     for (change, _) in changes.iter().zip(is_wrong).filter(|(_, wrong)| *wrong) {
-        let name = change.to.first().map_or("", |p| name_of(p));
-        let reason = format!("the name {name} is taken");
-        wrong.push(change.group.skipped(reason));
+        let reason = taken(change.name());
+        wrong.extend(change.group.skipped(reason));
     }
 }
 
 /// For each change, the others that must have left before it.
-fn needs(changes: &[Change]) -> Vec<Vec<usize>> {
+pub(super) fn needs(changes: &[Change]) -> Vec<Vec<usize>> {
     let mut holders: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut sidecars: HashMap<String, Vec<usize>> = HashMap::new();
     for (index, change) in changes.iter().enumerate() {
         for key in change.occupied() {
             holders.entry(key).or_default().push(index);
+        }
+        let own = change.group.members.iter();
+        for sidecar in own.filter(|m| m.role == Role::Sidecar) {
+            let key = Spellings::key(&folder_key(&sidecar.path), stem_of(name_of(&sidecar.path)));
+            sidecars.entry(key).or_default().push(index);
         }
     }
     let needs = changes.iter().enumerate().map(|(index, change)| {
         let holders = change.needed().filter_map(|key| holders.get(key));
         let mut found: Vec<usize> = holders.flatten().copied().collect();
+        if change.keeps_base() {
+            // Spelled like the sidecar of a photo beside it, it would take that
+            // over.
+            found.extend(sidecars.get(&change.spelling()).into_iter().flatten());
+        }
         found.retain(|&other| other != index);
         found.sort_unstable();
         found.dedup();
@@ -291,10 +382,11 @@ impl Parking {
             let mut keys = HashSet::new();
             let mut places = Vec::new();
             for group in groups {
-                let base = match number {
-                    1 => format!("{} (renaming)", group.base()),
-                    _ => format!("{} (renaming {number})", group.base()),
+                let addition = match number {
+                    1 => " (renaming)".to_owned(),
+                    _ => format!(" (renaming {number})"),
                 };
+                let base = format!("{}{addition}", shortened(group, addition.len()));
                 // Already done once for the new name, so this cannot fail.
                 let names = group.renamed(Some(&base), false).unwrap_or_default();
                 let folder = folder_key(group.primary());
@@ -310,6 +402,23 @@ impl Parking {
             number += 1;
         }
     }
+}
+
+/// The base name, cut off if a drive could not hold the names made from it with
+/// an addition of this length.
+fn shortened(group: &Group, addition: usize) -> &str {
+    const LONGEST: usize = 255;
+    let base = group.base();
+    // The longest form of a name counts.
+    let length = |name: &str| name.nfd().map(char::len_utf8).sum::<usize>();
+    let names = group.members.iter().map(|m| length(name_of(&m.path)));
+    let endings = names.max().unwrap_or(0).saturating_sub(length(base));
+    let room = LONGEST.saturating_sub(endings + addition);
+    let mut end = base.len();
+    while length(&base[..end]) > room {
+        end = base.floor_char_boundary(end - 1);
+    }
+    &base[..end]
 }
 
 /// The steps for photos that take each other's names: some are parked, so that
@@ -330,6 +439,9 @@ fn around(
         }
         waiting.insert(index, inside.count());
     }
+    // Only those that come along without needing a name.
+    let ready = ring.iter().copied().filter(|index| waiting[index] == 0);
+    let mut ready: VecDeque<usize> = ready.collect();
     let mut families: HashMap<&str, Vec<usize>> = HashMap::new();
     for &index in ring {
         let base = changes[index].old.base.as_str();
@@ -339,7 +451,6 @@ fn around(
     let mut steps = Vec::new();
     let mut parked: HashMap<usize, Vec<PathBuf>> = HashMap::new();
     let mut done = HashSet::new();
-    let mut ready = VecDeque::new();
     let mut leave = |index: usize, ready: &mut VecDeque<usize>| {
         for waiter in waiters.remove(&index).unwrap_or_default() {
             let count = waiting.entry(waiter).or_default();

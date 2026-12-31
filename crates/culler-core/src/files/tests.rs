@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -6,7 +6,7 @@ use culler_xmp::XmpData;
 
 use super::*;
 use crate::scan::arrange;
-use crate::{Photo, SidecarPath};
+use crate::{Photo, SharedSidecar, SidecarPath};
 
 mod random;
 
@@ -36,6 +36,7 @@ fn scanned(files: &[(PathBuf, String)]) -> Vec<Photo> {
                     path: PathBuf::new(),
                     exists: false,
                 },
+                shared_sidecar: SharedSidecar::None,
                 xmp: XmpData::default(),
                 captured: None,
                 problem: None,
@@ -59,6 +60,8 @@ fn entries(files: &[(PathBuf, String)]) -> Vec<Entry> {
     let entry = |(path, content): &(PathBuf, String)| Entry {
         path: path.clone(),
         size: content.len() as u64,
+        modified: SystemTime::UNIX_EPOCH,
+        file: (1, 1),
         is_link: false,
     };
     files.iter().map(entry).collect()
@@ -226,16 +229,8 @@ fn two_sidecars_differing_only_in_case_keep_their_photos_where_they_are() {
 }
 
 #[test]
-fn a_sidecar_of_nobody_keeps_its_photos_where_they_are() {
-    // It names a DNG that is gone. Once one of these left, the other would get
-    // its rating.
+fn a_shared_sidecar_goes_with_the_photo_that_it_names() {
     let mut files = files(&["A.JPG", "A.PSD", "A.PSD.xmp", "A.xmp"]);
-    files[3].1 = random::sidecar(1, "dng");
-    for photo in scanned(&files) {
-        let reason = group(&photo, &entries(&files)).unwrap_err();
-        assert_eq!(reason, "it is not clear which photo A.xmp belongs to");
-    }
-    // It names the PSD, so the JPEG can go.
     files[3].1 = random::sidecar(1, "psd");
     let groups = groups(&scanned(&files), &entries(&files));
     assert_eq!(members(groups[0].as_ref().unwrap()), ["A.JPG"]);
@@ -258,19 +253,21 @@ fn links_are_refused() {
 }
 
 #[test]
-fn a_sidecar_that_may_be_anothers_is_refused() {
-    let mut files = files(&["A.CR3", "A.PSD", "A.xmp"]);
-    files[2].1 = "damaged".to_owned();
-    for photo in scanned(&files) {
-        let reason = group(&photo, &entries(&files)).unwrap_err();
-        assert_eq!(reason, "it is not clear which photo A.xmp belongs to");
+fn a_damaged_sidecar_of_one_photo_goes_along() {
+    let names = ["A.CR3", "A.xmp", "B.JPG", "B.PSD", "B.PSD.xmp"];
+    for (primary, sidecar) in [("A.CR3", "A.xmp"), ("B.PSD", "B.PSD.xmp")] {
+        let mut photo = photo(&names, primary);
+        photo.sidecar_problem = Some("damaged".to_owned());
+        let group = group(&photo, &listing(&names)).unwrap();
+        assert_eq!(members(&group), [primary, sidecar]);
     }
 }
 
 #[test]
-fn a_damaged_sidecar_of_one_photo_goes_along() {
-    let names = ["A.CR3", "A.xmp", "B.JPG", "B.PSD", "B.PSD.xmp"];
-    for (primary, sidecar) in [("A.CR3", "A.xmp"), ("B.PSD", "B.PSD.xmp")] {
+fn a_problem_with_its_own_sidecar_does_not_stop_a_photo() {
+    // Both are clear, so what is wrong with the content does not matter.
+    let names = ["A.CR3", "A.xmp", "A.PSD", "A.PSD.xmp"];
+    for (primary, sidecar) in [("A.CR3", "A.xmp"), ("A.PSD", "A.PSD.xmp")] {
         let mut photo = photo(&names, primary);
         photo.sidecar_problem = Some("damaged".to_owned());
         let group = group(&photo, &listing(&names)).unwrap();
@@ -295,9 +292,11 @@ fn files_that_changed_since_the_scan_are_refused_or_included() {
         CHANGED
     );
     // Nobody has read which of two photos a new sidecar names.
-    let two = photo(&["A.JPG", "A.PSD"], "A.JPG");
-    let now = listing(&["A.JPG", "A.PSD", "A.xmp"]);
-    assert_eq!(group(&two, &now).unwrap_err(), CHANGED);
+    let now = listing(&["A.CR3", "A.PSD", "A.xmp"]);
+    for primary in ["A.CR3", "A.PSD"] {
+        let one = photo(&["A.CR3", "A.PSD"], primary);
+        assert_eq!(group(&one, &now).unwrap_err(), CHANGED, "{primary}");
+    }
     assert_eq!(group(&alone, &[]).unwrap_err(), "it is no longer there");
 }
 
@@ -481,6 +480,53 @@ fn trash_takes_the_photo_first_and_its_sidecar_last() {
     );
 }
 
+#[test]
+fn photos_of_a_sidecar_of_nobody_go_together_or_not_at_all() {
+    let mut files = files(&["A.JPG", "A.PSD", "A.xmp"]);
+    let listing = entries(&files);
+    for content in [random::sidecar(1, "dng"), "damaged".to_owned()] {
+        files[2].1 = content;
+        let groups = groups(&scanned(&files), &listing);
+        let groups: Vec<Group> = groups.into_iter().map(Result::unwrap).collect();
+        let unclear = "it is not clear which photo A.xmp belongs to";
+        let plan = plan_trash(&groups);
+        assert_eq!(
+            all_steps(&plan),
+            [["A.JPG > Trash", "A.PSD > Trash", "A.xmp > Trash"]]
+        );
+        assert_eq!(plan.units[0].photos, [PhotoId(0), PhotoId(1)]);
+        let to = Path::new("/p/t");
+        let all = plan_transfer(&groups, to, &[], Work::Move, OnClash::Skip);
+        assert_eq!(
+            all_steps(&all),
+            [["A.xmp > t/A.xmp", "A.PSD > t/A.PSD", "A.JPG > t/A.JPG"]]
+        );
+        let target = entries(&[("/p/t/A.png".into(), String::new())]);
+        assert_eq!(clashes(&groups, &target), 2);
+        let none = plan_transfer(&groups, to, &target, Work::Move, OnClash::Skip);
+        assert_eq!(none.skipped.len(), 2);
+        let name = |id, name: &str| (PhotoId(id), name.to_owned());
+        let plan = plan_rename(&groups, &[name(0, "B"), name(1, "B")], &listing).unwrap();
+        assert_eq!(plan.units.len(), 1);
+        assert_eq!(steps(&plan.units[0])[0], "A.xmp > B.xmp");
+        // Apart, one of them would adopt it.
+        for names in [vec![name(0, "B")], vec![name(0, "B"), name(1, "C")]] {
+            let wrong = plan_rename(&groups, &names, &listing).unwrap_err();
+            assert_eq!(wrong.len(), names.len());
+            assert_eq!(wrong[0].reason, unclear);
+        }
+        for one in [&groups[..1], &groups[1..]] {
+            let plan = plan_trash(one);
+            assert!(plan.units.is_empty());
+            assert_eq!(plan.skipped[0].reason, unclear);
+            let plan = plan_transfer(one, to, &[], Work::Copy, OnClash::Skip);
+            assert!(plan.units.is_empty());
+            assert_eq!(plan.skipped[0].reason, unclear);
+            assert_eq!(clashes(one, &[]), 0);
+        }
+    }
+}
+
 // Rename.
 
 #[test]
@@ -504,6 +550,35 @@ fn a_photo_waits_until_all_of_the_old_name_is_gone() {
     let changes = [("A.CR3", "B"), ("B.jpg", "C"), ("B.psd", "D")];
     let plan = renamed(&names, &changes).unwrap();
     assert_eq!(steps(&plan.units[2]), ["A.CR3 > B.CR3"]);
+}
+
+#[test]
+fn a_photo_does_not_follow_one_that_failed() {
+    // If B stayed where it is, A would become its RAW and get its rating.
+    let names = ["A.CR3", "B.jpg", "B.xmp", "X.CR3"];
+    let changes = [("A.CR3", "B"), ("B.jpg", "C"), ("X.CR3", "A")];
+    let plan = renamed(&names, &changes).unwrap();
+    assert_eq!(steps(&plan.units[1]), ["A.CR3 > B.CR3"]);
+    let needs: Vec<_> = plan.units.iter().map(|u| u.needs.as_slice()).collect();
+    assert_eq!(needs, [&[][..], &[0], &[1]]);
+    let can_start = |index: usize, finished: &[bool]| plan.units[index].can_start(finished);
+    assert!(can_start(0, &[]));
+    assert!(can_start(1, &[true]));
+    assert!(!can_start(1, &[false]));
+    // It was passed over itself, which is as if it had failed.
+    assert!(!can_start(2, &[false, false]));
+    assert!(can_start(2, &[true, true]));
+    // What a unit needs must be known to have finished.
+    assert!(!can_start(2, &[true]));
+}
+
+#[test]
+fn a_new_spelling_waits_for_the_sidecar_with_that_spelling() {
+    // a.xmp belongs to a.dng. Called a.CR3, the RAW before it would get it.
+    let names = ["A.CR3", "a.dng", "a.xmp"];
+    let plan = renamed(&names, &[("A.CR3", "a"), ("a.dng", "x")]).unwrap();
+    assert_eq!(steps(&plan.units[1]), ["A.CR3 > a.CR3"]);
+    assert_eq!(plan.units[1].needs, [0]);
 }
 
 #[test]
@@ -544,6 +619,23 @@ fn a_ring_of_three_is_one_unit_with_one_parking_name() {
             "A (renaming 2).CR3 > B.CR3"
         ]
     );
+}
+
+#[test]
+fn a_parking_name_is_not_too_long_for_a_drive() {
+    for long in ["x".repeat(250), "\u{e9}".repeat(80)] {
+        // First in the ring, so the one that steps aside.
+        let long = format!("A{long}");
+        let names = [format!("{long}.CR3"), format!("{long}.xmp"), "B.CR3".into()];
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let changes = [(names[0], "B"), ("B.CR3", long.as_str())];
+        let plan = renamed(&names, &changes).unwrap();
+        for step in &plan.units[0].steps {
+            let to = name_of(step.to.as_deref().unwrap());
+            let length = to.nfd().collect::<String>().len();
+            assert!(length <= 255, "{length} {to}");
+        }
+    }
 }
 
 #[test]
@@ -691,6 +783,23 @@ fn a_long_chain_and_a_long_ring_take_no_time() {
     assert_eq!(plan.units.len(), COUNT);
     assert_eq!(steps(&plan.units[0]), ["04999.CR3 > 05000.CR3"]);
     assert_eq!(steps(&plan.units[COUNT - 1]), ["00000.CR3 > 00001.CR3"]);
+    let undo = undone(&names, &plan);
+    assert_eq!(undo.units.len(), COUNT);
+    assert_eq!(steps(&undo.units[0]), ["00001.CR3 > 00000.CR3"]);
+    // Cut off in the middle of a lot far longer than any.
+    let lot = begun_all(&plan);
+    let half = names.iter().take(COUNT / 2).copied();
+    let rest = (COUNT / 2 + 1..=COUNT).map(|i| format!("{i:05}.CR3"));
+    let disk: HashSet<PathBuf> = half
+        .map(str::to_owned)
+        .chain(rest)
+        .map(|n| Path::new("/p").join(n))
+        .collect();
+    let found = repair(&lot, Work::Rename, |path| {
+        let size = UNCLAIMED.len() as u64;
+        disk.contains(path).then_some(Found { size, file: (1, 1) })
+    });
+    assert!(found.iter().all(|f| *f == Repair::Nothing));
     let plan = plan_rename(&groups, &to(|i| (i + 1) % COUNT), &listing).unwrap();
     assert_eq!(plan.units.len(), 1);
     assert_eq!(plan.units[0].steps.len(), COUNT + 1);
@@ -707,26 +816,71 @@ fn a_long_chain_and_a_long_ring_take_no_time() {
 
 // Undo.
 
-fn done(unit: &Unit) -> Done {
-    let stamp = |s: &Step| Stamp {
-        size: s.size + 1,
+fn stamp(content: &str) -> Stamp {
+    Stamp {
+        size: content.len() as u64,
         modified: SystemTime::UNIX_EPOCH,
         file: (1, 1),
-    };
-    Done {
-        stamps: unit.steps.iter().map(stamp).collect(),
-        unit: unit.clone(),
     }
 }
 
-fn undone(plan: &FilePlan) -> FilePlan {
-    plan_undo(plan.work, &plan.units.iter().map(done).collect::<Vec<_>>())
+/// Carries out the units of a plan and returns them with the files there are
+/// then. What goes to the Trash gets a place in `/bin`.
+fn done(names: &[&str], plan: &FilePlan) -> (Vec<Done>, Vec<(PathBuf, String)>) {
+    let mut disk = files(names);
+    let paths = disk.iter().map(|(path, _)| path.clone());
+    let mut index: HashMap<PathBuf, usize> = paths.zip(0..).collect();
+    let mut done = Vec::new();
+    for unit in &plan.units {
+        let mut unit = unit.clone();
+        for step in &mut unit.steps {
+            let to = step.to.get_or_insert_with(|| {
+                let name = format!("{} {}", disk.len(), name_of(&step.from));
+                Path::new("/bin").join(name)
+            });
+            let place = if plan.work == Work::Copy {
+                let content = disk[index[&step.from]].1.clone();
+                disk.push((to.clone(), content));
+                disk.len() - 1
+            } else {
+                let place = index.remove(&step.from).unwrap();
+                disk[place].0.clone_from(to);
+                place
+            };
+            assert!(index.insert(to.clone(), place).is_none());
+        }
+        done.push(Done {
+            stamps: vec![stamp(UNCLAIMED); unit.steps.len()],
+            unit,
+        });
+    }
+    (done, disk)
+}
+
+/// The plan to undo `plan`, which was carried out on `names`, when the files in
+/// `changes` were written since. No content stands for a removed file.
+fn undone_after(names: &[&str], plan: &FilePlan, changes: &[(&str, Option<&str>)]) -> FilePlan {
+    let (done, mut disk) = done(names, plan);
+    for (name, content) in changes {
+        let path = Path::new("/p").join(name);
+        disk.retain(|(p, _)| *p != path);
+        disk.extend(content.map(|c| (path, c.to_owned())));
+    }
+    disk.retain(|(p, _)| !p.starts_with("/bin"));
+    plan_undo(plan.work, &done, &entries(&disk))
+}
+
+fn undone(names: &[&str], plan: &FilePlan) -> FilePlan {
+    undone_after(names, plan, &[])
 }
 
 #[test]
 fn undoing_a_chain_runs_in_reverse() {
     let names = ["A.CR3", "A.xmp", "B.CR3"];
-    let undo = undone(&renamed(&names, &[("A.CR3", "B"), ("B.CR3", "C")]).unwrap());
+    let undo = undone(
+        &names,
+        &renamed(&names, &[("A.CR3", "B"), ("B.CR3", "C")]).unwrap(),
+    );
     assert_eq!(undo.work, Work::Rename);
     assert_eq!(
         all_steps(&undo),
@@ -735,55 +889,56 @@ fn undoing_a_chain_runs_in_reverse() {
             vec!["C.CR3 > B.CR3"]
         ]
     );
-    // A sidecar that has changed goes back as it is now.
-    assert_eq!(undo.units[0].steps[0].size, UNCLAIMED.len() as u64 + 1);
+    assert_eq!(undo.units[1].needs, [0]);
 }
 
 #[test]
 fn undoing_a_swap_parks_again() {
     let names = ["A.CR3", "A.xmp", "B.CR3"];
-    let undo = undone(&renamed(&names, &[("A.CR3", "B"), ("B.CR3", "A")]).unwrap());
+    let plan = renamed(&names, &[("A.CR3", "B"), ("B.CR3", "A")]).unwrap();
+    let undo = undone(&names, &plan);
     assert_eq!(
         all_steps(&undo),
         [[
-            "B.xmp > A (renaming).xmp",
-            "B.CR3 > A (renaming).CR3",
-            "A.CR3 > B.CR3",
-            "A (renaming).xmp > A.xmp",
-            "A (renaming).CR3 > A.CR3"
+            "A.CR3 > A (renaming).CR3",
+            "B.xmp > A.xmp",
+            "B.CR3 > A.CR3",
+            "A (renaming).CR3 > B.CR3"
         ]]
     );
+    assert_eq!(undo.units[0].photos.len(), 2);
 }
 
 #[test]
 fn undoing_a_copy_trashes_the_copies() {
-    let groups = all_groups(&["A.CR3", "A.xmp"]);
-    let to = Path::new("/p/t");
-    let undo = undone(&plan_transfer(&groups, to, &[], Work::Copy, OnClash::Skip));
+    let names = ["A.CR3", "A.xmp"];
+    let undo = undone(&names, &transferred(&names, Work::Copy));
     assert_eq!(undo.work, Work::Trash);
     assert_eq!(all_steps(&undo), [["t/A.CR3 > Trash", "t/A.xmp > Trash"]]);
-    let undo = undone(&plan_transfer(
-        &groups,
-        to,
-        &[],
-        Work::CopyThenRemove,
-        OnClash::Skip,
-    ));
+    let undo = undone(&names, &transferred(&names, Work::CopyThenRemove));
     assert_eq!(undo.work, Work::CopyThenRemove);
     assert_eq!(all_steps(&undo), [["t/A.xmp > A.xmp", "t/A.CR3 > A.CR3"]]);
 }
 
+fn transferred(names: &[&str], work: Work) -> FilePlan {
+    let groups = all_groups(names);
+    plan_transfer(&groups, Path::new("/p/t"), &[], work, OnClash::Skip)
+}
+
 #[test]
 fn undoing_trash_needs_the_places_there() {
-    let mut plan = plan_trash(&all_groups(&["A.CR3", "A.xmp", "B.CR3"]));
-    for step in &mut plan.units[0].steps {
-        step.to = Some(Path::new("/bin").join(name_of(&step.from)));
-    }
-    let undo = undone(&plan);
+    let names = ["A.CR3", "A.xmp", "B.CR3"];
+    let (mut done, disk) = done(&names, &plan_trash(&all_groups(&names)));
+    done[1].unit.steps[0].to = None;
+    let undo = plan_undo(Work::Trash, &done, &[]);
     assert_eq!(undo.work, Work::Move);
+    let places: Vec<_> = disk[..2].iter().map(|(p, _)| p.display()).collect();
     assert_eq!(
         all_steps(&undo),
-        [["/bin/A.xmp > A.xmp", "/bin/A.CR3 > A.CR3"]]
+        [[
+            format!("{} > A.xmp", places[1]),
+            format!("{} > A.CR3", places[0])
+        ]]
     );
     assert_eq!(
         reasons(&undo.skipped),
@@ -797,11 +952,343 @@ fn a_new_folder_is_removed_again() {
         photos: Vec::new(),
         steps: vec![step("/p/new", None, 0)],
         bytes: 0,
+        needs: Vec::new(),
+        beside: Vec::new(),
     };
-    let undo = plan_undo(Work::NewFolder, &[done(&unit)]);
+    let done = Done {
+        unit: unit.clone(),
+        stamps: vec![stamp("")],
+    };
+    let undo = plan_undo(Work::NewFolder, &[done], &[]);
     assert_eq!(undo.work, Work::RemoveFolder);
     assert_eq!(undo.units[0].steps[0].from, Path::new("/p/new"));
-    assert_eq!(repair(&unit, Work::NewFolder, |_| None), Repair::Nothing);
+    assert_eq!(
+        repair_unit(&unit, Work::NewFolder, |_| None),
+        Repair::Nothing
+    );
+}
+
+#[test]
+fn a_rating_given_after_a_move_goes_back_too() {
+    let names = ["A.CR3"];
+    let plan = moved(&names, &[], OnClash::Skip);
+    let new = [("t/A.xmp", Some("rated")), ("t/A.CR3.dop", Some("new"))];
+    let undo = undone_after(&names, &plan, &new);
+    assert_eq!(
+        all_steps(&undo),
+        [[
+            "t/A.xmp > A.xmp",
+            "t/A.CR3.dop > A.CR3.dop",
+            "t/A.CR3 > A.CR3"
+        ]]
+    );
+    // With the sizes of now, by which a repair knows the files.
+    let sizes: Vec<u64> = undo.units[0].steps.iter().map(|s| s.size).collect();
+    assert_eq!(sizes, [5, 3, UNCLAIMED.len() as u64]);
+    assert_eq!(undo.units[0].bytes, sizes.iter().sum::<u64>());
+    // Also when the photo had another name there, or its sidecar changed.
+    let plan = moved(&names, &["t/A.jpg"], OnClash::Suffix);
+    let undo = undone_after(&names, &plan, &[("t/A-2.xmp", Some("rated"))]);
+    assert_eq!(steps(&undo.units[0])[0], "t/A-2.xmp > A.xmp");
+    let names = ["A.CR3", "A.xmp"];
+    let plan = renamed(&names, &[("A.CR3", "B")]).unwrap();
+    let undo = undone_after(&names, &plan, &[("B.xmp", Some("rated"))]);
+    assert_eq!(undo.units[0].steps[0].size, 5);
+    // One that is gone stays gone.
+    let undo = undone_after(&names, &plan, &[("B.xmp", None)]);
+    assert_eq!(all_steps(&undo), [["B.CR3 > A.CR3"]]);
+    let undo = undone_after(&names, &plan, &[("B.CR3", None)]);
+    assert!(undo.units.is_empty());
+    assert_eq!(
+        reasons(&undo.skipped),
+        [("B.CR3".into(), "it is no longer there")]
+    );
+}
+
+#[test]
+fn a_new_sidecar_of_one_of_two_photos_goes_back_with_both() {
+    // Which of them it belongs to is not known, but it stays beside both.
+    let names = ["A.JPG", "A.PSD"];
+    let plan = moved(&names, &[], OnClash::Skip);
+    let new = [("t/A.xmp", Some("rated"))];
+    let undo = undone_after(&names, &plan, &new);
+    assert_eq!(
+        all_steps(&undo),
+        [["t/A.xmp > A.xmp", "t/A.JPG > A.JPG", "t/A.PSD > A.PSD"]]
+    );
+    assert_eq!(undo.units[0].photos.len(), 2);
+    // Beside a stranger it may be the stranger's.
+    let new = [("t/A.xmp", Some("rated")), ("t/A.png", Some("new"))];
+    let undo = undone_after(&names, &plan, &new);
+    assert!(undo.units.is_empty());
+    let unclear = "it is not clear which photo A.xmp belongs to";
+    assert_eq!(
+        reasons(&undo.skipped),
+        [("t/A.PSD".into(), unclear), ("t/A.JPG".into(), unclear)]
+    );
+}
+
+#[test]
+fn a_new_sidecar_goes_back_to_its_own_photo_only() {
+    // A.PSD never left. Named A.xmp, the sidecar could become that one's.
+    let names = ["A.JPG", "A.PSD"];
+    let plan = plan_transfer(
+        &all_groups(&names)[..1],
+        Path::new("/p/t"),
+        &[],
+        Work::Move,
+        OnClash::Skip,
+    );
+    let undo = undone_after(&names, &plan, &[("t/A.xmp", Some("rated"))]);
+    assert_eq!(
+        all_steps(&undo),
+        [["t/A.xmp > A.JPG.xmp", "t/A.JPG > A.JPG"]]
+    );
+    // A.PSD was rated meanwhile, and A.JPG could take that.
+    let undo = undone_after(&names, &plan, &[("A.xmp", Some("rated"))]);
+    assert_eq!(
+        reasons(&undo.skipped),
+        [("t/A.JPG".into(), "the name A.JPG is taken")]
+    );
+    // Its own long sidecar disturbs nobody.
+    let undo = undone_after(&names, &plan, &[("A.PSD.xmp", Some("rated"))]);
+    assert_eq!(all_steps(&undo), [["t/A.JPG > A.JPG"]]);
+    // A photo that is only named like such a sidecar does.
+    let names = ["A.CR3", "A.CR3.jpg"];
+    let plan = plan_trash(&all_groups(&names)[1..]);
+    assert_eq!(undone(&names, &plan).units.len(), 1);
+    let undo = undone_after(&names, &plan, &[("A.CR3.dng", Some("new"))]);
+    assert_eq!(undo.skipped.len(), 1);
+}
+
+#[test]
+fn a_changed_copy_stays() {
+    let names = ["A.CR3", "A.xmp", "B.CR3"];
+    let plan = transferred(&names, Work::Copy);
+    for changed in ["t/A.xmp", "t/A.CR3", "t/A.CR3.xmp", "t/A.acr"] {
+        let undo = undone_after(&names, &plan, &[(changed, Some("changed"))]);
+        assert_eq!(all_steps(&undo), [["t/B.CR3 > Trash"]], "{changed}");
+        assert_eq!(
+            reasons(&undo.skipped),
+            [("t/A.CR3".into(), "it has changed since")],
+            "{changed}"
+        );
+    }
+    // Of the same size, but written later, or another file.
+    let (done, disk) = done(&names, &plan);
+    for change in [
+        |e: &mut Entry| e.modified += Duration::from_secs(1),
+        |e: &mut Entry| e.file = (1, 7),
+    ] {
+        let mut now = entries(&disk);
+        let copy = now.iter_mut().find(|e| e.path.ends_with("t/A.xmp"));
+        change(copy.unwrap());
+        let undo = plan_undo(Work::Copy, &done, &now);
+        assert_eq!(all_steps(&undo), [["t/B.CR3 > Trash"]]);
+    }
+}
+
+#[test]
+fn undo_never_makes_a_pair_of_strangers() {
+    let taken = |names: &[&str], plan: &FilePlan, new: &str| {
+        let undo = undone_after(names, plan, &[(new, Some("new"))]);
+        assert!(undo.units.is_empty(), "{new}: {undo:?}");
+        undo.skipped[0].reason.clone()
+    };
+    let names = ["A.JPG"];
+    let plans = [
+        moved(&names, &[], OnClash::Skip),
+        renamed(&names, &[("A.JPG", "B")]).unwrap(),
+        plan_trash(&all_groups(&names)),
+    ];
+    for plan in &plans {
+        for new in ["A.CR3", "a.xmp", "A.JPG", "A.JPG.xmp", "A.acr", "A.JPG.dng"] {
+            assert_eq!(taken(&names, plan, new), "the name A.JPG is taken");
+        }
+    }
+    // At its present place it became one of a pair.
+    for (plan, new) in plans.iter().zip(["t/A.CR3", "B.CR3"]) {
+        assert_eq!(
+            taken(&names, plan, new),
+            "another photo has the same name now"
+        );
+    }
+    let names = ["A.CR3"];
+    let plan = moved(&names, &[], OnClash::Skip);
+    assert_eq!(
+        taken(&names, &plan, "t/A.JPG"),
+        "another photo has the same name now"
+    );
+}
+
+#[test]
+fn a_new_file_with_the_name_of_an_old_neighbour_is_a_stranger() {
+    // A.xmp went with A.PSD. The one that is there now is of someone else.
+    let names = ["A.JPG", "A.PSD", "A.png", "A.xmp"];
+    let files = files_for(&names, "psd");
+    let groups = groups(&scanned(&files), &entries(&files));
+    let groups: Vec<Group> = groups.into_iter().map(Result::unwrap).collect();
+    let plan = plan_trash(&groups[..2]);
+    let undo = undone_after(&names, &plan, &[("A.xmp", Some("new"))]);
+    assert!(undo.units.is_empty(), "{undo:?}");
+    assert_eq!(undone(&names, &plan).units.len(), 2);
+}
+
+#[test]
+fn a_jpeg_that_lost_its_raw_does_not_get_another() {
+    let names = ["A.CR3", "A.JPG", "A.dng"];
+    let plan = renamed(&names, &[("A.CR3", "B")]).unwrap();
+    let undo = undone_after(&names, &plan, &[("B.CR3", None)]);
+    assert_eq!(
+        reasons(&undo.skipped),
+        [("B.JPG".into(), "the name A.JPG is taken")]
+    );
+}
+
+#[test]
+fn undoing_a_spelling_leaves_the_sidecar_beside_it() {
+    let names = ["a.jpg", "a.psd", "a.xmp"];
+    let files = files_for(&names, "psd");
+    let groups = groups(&scanned(&files), &entries(&files));
+    let jpeg = groups.into_iter().next().unwrap().unwrap();
+    let change = [(jpeg.id, "A".to_owned())];
+    let plan = plan_rename(&[jpeg], &change, &entries(&files)).unwrap();
+    assert_eq!(all_steps(&undone(&names, &plan)), [["A.jpg > a.jpg"]]);
+    // A newcomer spelled a would take a.xmp from its photo.
+    let names = ["a.png", "a.xmp"];
+    let plan = renamed(&names, &[("a.png", "A")]).unwrap();
+    let undo = undone_after(&names, &plan, &[("a.jpg", Some("new"))]);
+    assert_eq!(
+        reasons(&undo.skipped),
+        [("A.png".into(), "the name a.png is taken")]
+    );
+}
+
+#[test]
+fn a_shared_sidecar_does_not_go_back_with_one_of_two() {
+    let names = ["A.CR3", "A.dng", "A.xmp"];
+    let mut files = files(&names);
+    files[2].1 = "damaged".to_owned();
+    let groups = groups(&scanned(&files), &entries(&files));
+    let groups: Vec<Group> = groups.into_iter().map(Result::unwrap).collect();
+    let to = Path::new("/p/t");
+    let plan = plan_transfer(&groups, to, &[], Work::Move, OnClash::Skip);
+    assert_eq!(undone(&names, &plan).units.len(), 1);
+    // The CR3 cannot go back any more, so the others stay, too.
+    let undo = undone_after(&names, &plan, &[("t/A.JPG", Some("new"))]);
+    assert!(undo.units.is_empty(), "{undo:?}");
+    assert_eq!(undo.skipped.len(), 2);
+}
+
+#[test]
+fn undoing_a_spelling_works_beside_a_partner_spelled_that_way() {
+    let names = ["IMG.CR3", "img.JPG", "img.xmp"];
+    let plan = renamed(&names, &[("IMG.CR3", "img")]).unwrap();
+    assert_eq!(all_steps(&plan), [["IMG.CR3 > img.CR3"]]);
+    assert_eq!(all_steps(&undone(&names, &plan)), [["img.CR3 > IMG.CR3"]]);
+}
+
+#[test]
+fn photos_beside_the_sidecar_of_a_lost_one_go_back_together() {
+    let names = ["A.png", "A.psd", "A.tif", "A.xmp"];
+    let files = files_for(&names, "tif");
+    let groups = groups(&scanned(&files), &entries(&files));
+    let groups: Vec<Group> = groups.into_iter().map(Result::unwrap).collect();
+    let to = Path::new("/p/t");
+    let plan = plan_transfer(&groups, to, &[], Work::Move, OnClash::Skip);
+    assert_eq!(undone(&names, &plan).units.len(), 3);
+    let undo = undone_after(&names, &plan, &[("t/A.tif", None)]);
+    assert_eq!(
+        all_steps(&undo),
+        [["t/A.xmp > A.xmp", "t/A.png > A.png", "t/A.psd > A.psd"]]
+    );
+}
+
+/// Moves the first photo, whose shared sidecar names its JPEG.
+fn moved_pair(names: &[&str]) -> FilePlan {
+    let files = files_for(names, "jpg");
+    let groups = groups(&scanned(&files), &entries(&files));
+    let pair = groups.into_iter().next().unwrap().unwrap();
+    let to = Path::new("/p/t");
+    plan_transfer(&[pair], to, &[], Work::Move, OnClash::Skip)
+}
+
+#[test]
+fn a_sidecar_that_names_a_lost_partner_stays_with_its_photo() {
+    let names = ["A.CR3", "A.JPG", "A.psd", "A.xmp"];
+    let plan = moved_pair(&names);
+    assert_eq!(plan.units[0].steps.len(), 3);
+    let undo = undone_after(&names, &plan, &[("t/A.JPG", None)]);
+    assert_eq!(
+        all_steps(&undo),
+        [["t/A.xmp > A.CR3.xmp", "t/A.CR3 > A.CR3"]]
+    );
+    // Unless it has one of that name, too.
+    let names = ["A.CR3", "A.JPG", "A.psd", "A.CR3.xmp", "A.xmp"];
+    let undo = undone_after(&names, &moved_pair(&names), &[("t/A.JPG", None)]);
+    let reason = "two of its files would get the same name";
+    assert_eq!(reasons(&undo.skipped), [("t/A.CR3".into(), reason)]);
+}
+
+/// `files` with the last one a sidecar for this type of file.
+fn files_for(names: &[&str], extension: &str) -> Vec<(PathBuf, String)> {
+    let mut files = files(names);
+    files.last_mut().unwrap().1 = random::sidecar(1, extension);
+    files
+}
+
+#[test]
+fn undoing_a_swap_of_two_photos_with_one_name_gives_back_every_name() {
+    let names = ["A.CR3", "A.psd", "B.png", "A.xmp"];
+    let changes = [("A.CR3", "B"), ("A.psd", "B"), ("B.png", "A")];
+    let plan = renamed(&names, &changes).unwrap();
+    let (done, disk) = done(&names, &plan);
+    let undo = plan_undo(Work::Rename, &done, &entries(&disk));
+    let mut disk = disk;
+    for step in undo.units.iter().flat_map(|u| &u.steps) {
+        let file = disk.iter_mut().find(|(path, _)| *path == step.from);
+        file.unwrap().0 = step.to.clone().unwrap();
+    }
+    disk.sort_unstable();
+    let mut before = files(&names);
+    before.sort_unstable();
+    assert_eq!(disk, before);
+}
+
+#[test]
+fn a_neighbour_that_was_there_before_does_not_prevent_undo() {
+    let names = ["A.JPG", "A.PSD", "A.xmp", "A.acr"];
+    let groups = all_groups(&names);
+    let to = Path::new("/p/t");
+    let only = plan_transfer(&groups[1..], to, &[], Work::Move, OnClash::Skip);
+    assert_eq!(all_steps(&undone(&names, &only)), [["t/A.PSD > A.PSD"]]);
+    let trash = plan_trash(&groups[1..]);
+    assert_eq!(undone(&names, &trash).units.len(), 1);
+    let plan = renamed(&names, &[("A.JPG", "B"), ("A.PSD", "C")]).unwrap();
+    assert_eq!(undone(&names, &plan).units.len(), 2);
+    // Without A.JPG, its sidecar would now go to the PSD.
+    let undo = undone_after(&names, &only, &[("A.JPG", None)]);
+    assert_eq!(
+        reasons(&undo.skipped),
+        [("t/A.PSD".into(), "the name A.PSD is taken")]
+    );
+}
+
+#[test]
+fn a_refused_undo_keeps_back_those_that_need_its_name() {
+    let names = ["A.CR3", "B.jpg", "C.png"];
+    let changes = [("A.CR3", "B"), ("B.jpg", "C"), ("C.png", "D")];
+    let plan = renamed(&names, &changes).unwrap();
+    let undo = undone_after(&names, &plan, &[("A.jpg", Some("new"))]);
+    assert!(undo.units.is_empty());
+    assert_eq!(
+        reasons(&undo.skipped),
+        [
+            ("B.CR3".into(), "the name A.CR3 is taken"),
+            ("C.jpg".into(), NEEDED),
+            ("D.png".into(), NEEDED)
+        ]
+    );
 }
 
 // Repair.
@@ -824,19 +1311,49 @@ fn on_the_way() -> Unit {
             step("/p/A.CR3", Some("/p/B.CR3"), 100),
         ],
         bytes: 105,
+        needs: Vec::new(),
+        beside: Vec::new(),
     }
 }
 
-/// Repairs with these files on the disk, given as name, size, file number.
-fn repaired(unit: &Unit, work: Work, disk: &[(&str, u64, u64)]) -> Repair {
-    let disk: HashMap<PathBuf, Found> = disk
-        .iter()
-        .map(|&(name, size, number)| {
-            let file = (1, number);
-            (Path::new("/p").join(name), Found { size, file })
+fn begun(unit: &Unit) -> Begun {
+    Begun {
+        index: 0,
+        unit: unit.clone(),
+        placed: Vec::new(),
+    }
+}
+
+fn begun_all(plan: &FilePlan) -> Vec<Begun> {
+    let units = plan.units.iter().enumerate();
+    units
+        .map(|(index, unit)| Begun {
+            index,
+            ..begun(unit)
         })
-        .collect();
-    repair(unit, work, |path| disk.get(path).copied())
+        .collect()
+}
+
+/// `repair` for a unit that ran alone.
+fn repair_unit(unit: &Unit, work: Work, find: impl Fn(&Path) -> Option<Found>) -> Repair {
+    let mut found = repair(&[begun(unit)], work, find);
+    assert_eq!(found.len(), 1);
+    found.remove(0)
+}
+
+/// Files given as name, size, file number.
+fn on_disk(files: &[(&str, u64, u64)]) -> HashMap<PathBuf, Found> {
+    let file = |&(name, size, number): &(&str, u64, u64)| {
+        let file = (1, number);
+        (Path::new("/p").join(name), Found { size, file })
+    };
+    files.iter().map(file).collect()
+}
+
+/// Repairs with these files on the disk.
+fn repaired(unit: &Unit, work: Work, disk: &[(&str, u64, u64)]) -> Repair {
+    let disk = on_disk(disk);
+    repair_unit(unit, work, |path| disk.get(path).copied())
 }
 
 #[test]
@@ -954,14 +1471,18 @@ fn a_finished_copy_is_in_both_places() {
     let unit = on_the_way();
     assert_eq!(
         repaired(&unit, Work::CopyThenRemove, &disk),
-        Repair::InBothPlaces
+        Repair::InBothPlaces {
+            to_compare: unit.steps.clone()
+        }
     );
     // For a plain copy that is how it should be.
     assert_eq!(repaired(&unit, Work::Copy, &disk), Repair::Nothing);
     disk.remove(0);
     assert_eq!(
         repaired(&unit, Work::CopyThenRemove, &disk),
-        Repair::InBothPlaces
+        Repair::InBothPlaces {
+            to_compare: unit.steps[1..].to_vec()
+        }
     );
     // The same file by another path is no copy: its source must stay.
     let one = [
@@ -975,14 +1496,164 @@ fn a_finished_copy_is_in_both_places() {
 
 #[test]
 fn half_a_copy_goes_to_the_trash() {
-    let disk = [("A.xmp", 5, 1), ("A.CR3", 100, 2), ("B.xmp", 5, 3)];
+    let disk = on_disk(&[("A.xmp", 5, 1), ("A.CR3", 100, 2), ("B.xmp", 5, 3)]);
     let back = Repair::Back {
         claims: vec![],
         steps: vec![step("/p/B.xmp", None, 5)],
     };
+    let begun = Begun {
+        placed: vec![Some((1, 3)), None],
+        ..begun(&on_the_way())
+    };
     for work in [Work::Copy, Work::CopyThenRemove] {
-        assert_eq!(repaired(&on_the_way(), work, &disk), back);
+        let find = |path: &Path| disk.get(path).copied();
+        assert_eq!(
+            repair(std::slice::from_ref(&begun), work, find),
+            std::slice::from_ref(&back)
+        );
     }
+}
+
+#[test]
+fn a_foreign_file_of_the_same_size_is_no_copy() {
+    let unit = on_the_way();
+    let judged = |placed: [Option<u64>; 2], disk: &[(&str, u64, u64)]| {
+        let begun = Begun {
+            index: 0,
+            unit: unit.clone(),
+            placed: placed.map(|n| n.map(|n| (1, n))).to_vec(),
+        };
+        let disk = on_disk(disk);
+        let find = |path: &Path| disk.get(path).copied();
+        repair(&[begun], Work::CopyThenRemove, find).remove(0)
+    };
+    // While A.CR3 was copied, another B.CR3 appeared.
+    let disk = [
+        ("A.xmp", 5, 1),
+        ("A.CR3", 100, 2),
+        ("B.xmp", 5, 3),
+        ("B.CR3", 100, 9),
+    ];
+    let back = Repair::Back {
+        claims: vec![],
+        steps: vec![step("/p/B.xmp", None, 5)],
+    };
+    assert_eq!(judged([Some(3), Some(4)], &disk), back);
+    assert_eq!(judged([Some(3), None], &disk[..3]), back);
+    assert_eq!(judged([Some(8), Some(4)], &disk), Repair::Nothing);
+    // Its source is gone, so this can only be the user's doing.
+    assert!(matches!(
+        judged([Some(3), Some(4)], &disk[2..]),
+        Repair::Unclear(_)
+    ));
+    // Not known to be the app's, so it is not for the Trash.
+    let unclear = Repair::Unclear(vec!["/p/A.xmp".into(), "/p/B.xmp".into()]);
+    assert_eq!(judged([None, None], &disk[..3]), unclear);
+    // The app's own can have been changed later, too.
+    let both = Repair::InBothPlaces {
+        to_compare: unit.steps.clone(),
+    };
+    assert_eq!(judged([Some(3), Some(9)], &disk), both);
+}
+
+/// Photos called 0, 1 and so on, each renamed to the next number.
+fn renumbered(count: usize) -> Vec<Begun> {
+    let names: Vec<String> = (0..count).map(|i| format!("{i}.CR3")).collect();
+    let to: Vec<String> = (1..=count).map(|i| i.to_string()).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let changes: Vec<_> = names
+        .iter()
+        .copied()
+        .zip(to.iter().map(String::as_str))
+        .collect();
+    let plan = renamed(&names, &changes).unwrap();
+    begun_all(&plan)
+}
+
+#[test]
+fn a_chain_is_judged_as_a_whole_wherever_it_was_cut_off() {
+    for is_alike in [false, true] {
+        let mut lot = renumbered(6);
+        // Each photo comes with a sidecar that goes first.
+        for (index, begun) in lot.iter_mut().enumerate() {
+            let size = if is_alike { 100 } else { 100 + index as u64 };
+            begun.unit.steps[0].size = size;
+            let mut sidecar = begun.unit.steps[0].clone();
+            sidecar.size = size / 10;
+            sidecar.from.set_extension("xmp");
+            sidecar.to.as_mut().unwrap().set_extension("xmp");
+            begun.unit.steps.insert(0, sidecar);
+        }
+        let mut disk = HashMap::new();
+        for (number, step) in (0..).zip(lot.iter().flat_map(|b| &b.unit.steps)) {
+            let file = (1, number);
+            let size = step.size;
+            disk.insert(step.from.clone(), Found { size, file });
+        }
+        for cut_off in 0..=12 {
+            let found = repair(&lot, Work::Rename, |path| disk.get(path).copied());
+            for (index, found) in found.iter().enumerate() {
+                let expected = if cut_off == 2 * index + 1 {
+                    let step = &lot[index].unit.steps[0];
+                    let from = step.to.clone().unwrap();
+                    let to = Some(step.from.clone());
+                    let steps = vec![Step { from, to, ..*step }];
+                    let claims = vec![];
+                    Repair::Back { claims, steps }
+                } else {
+                    Repair::Nothing
+                };
+                assert_eq!(*found, expected, "{index} at {cut_off}");
+            }
+            if cut_off < 12 {
+                let step = &lot[cut_off / 2].unit.steps[cut_off % 2];
+                let file = disk.remove(&step.from).unwrap();
+                assert!(disk.insert(step.to.clone().unwrap(), file).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_missing_from_a_chain_leaves_the_others_clear() {
+    let mut lot = renumbered(6);
+    for (size, begun) in (100..).zip(&mut lot) {
+        begun.unit.steps[0].size = size;
+    }
+    // 5 and 4 were renamed, then something took away the 2.
+    let disk = on_disk(&[
+        ("6.CR3", 100, 1),
+        ("5.CR3", 101, 2),
+        ("3.CR3", 102, 3),
+        ("1.CR3", 104, 5),
+        ("0.CR3", 105, 6),
+    ]);
+    let found = repair(&lot, Work::Rename, |path| disk.get(path).copied());
+    let lost = Repair::Unclear(vec!["/p/2.CR3".into(), "/p/3.CR3".into()]);
+    for (index, found) in found.iter().enumerate() {
+        let expected = if index == 3 { &lost } else { &Repair::Nothing };
+        assert_eq!(found, expected, "{index}");
+    }
+}
+
+#[test]
+fn two_photos_that_one_file_could_be_are_both_unclear() {
+    // Either the 1 went to 2 and is lost, or the 0 is.
+    let mut lot = renumbered(3);
+    for begun in &mut lot {
+        begun.unit.steps[0].size = 100;
+    }
+    lot.remove(0);
+    let begun = on_the_way();
+    lot.push(Begun {
+        index: 9,
+        ..self::begun(&begun)
+    });
+    let disk = on_disk(&[("1.CR3", 100, 1), ("A.CR3", 100, 2), ("B.xmp", 5, 3)]);
+    let found = repair(&lot, Work::Rename, |path| disk.get(path).copied());
+    assert!(matches!(found[0], Repair::Unclear(_)), "{found:?}");
+    assert!(matches!(found[1], Repair::Unclear(_)), "{found:?}");
+    assert!(matches!(found[2], Repair::Back { .. }), "{found:?}");
 }
 
 #[test]

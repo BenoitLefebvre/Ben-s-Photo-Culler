@@ -203,7 +203,7 @@ pub(crate) mod tests {
     use culler_xmp::{Develop, XmpData};
 
     use super::*;
-    use crate::SidecarPath;
+    use crate::{SharedSidecar, SidecarPath};
 
     fn photo(id: u32, name: &str) -> Photo {
         Photo {
@@ -217,6 +217,7 @@ pub(crate) mod tests {
                 path: PathBuf::new(),
                 exists: false,
             },
+            shared_sidecar: SharedSidecar::None,
             xmp: XmpData::default(),
             captured: None,
             problem: None,

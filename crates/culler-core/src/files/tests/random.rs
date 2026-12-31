@@ -1,5 +1,8 @@
-//! Carries out random plans on a disk made up in memory, and cuts them off at
-//! every point.
+//! Carries out random plans on a disk made up in memory, lets units fail, cuts
+//! the work off at every point, and has others write files before it is undone.
+//!
+//! What may happen is not judged by the rules of the code under test, but by what
+//! a scan ties to each photo, and by the contents of all files.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,7 +10,7 @@ use std::rc::Rc;
 
 use super::*;
 
-const ROUNDS: u64 = 100;
+const ROUNDS: u64 = 150;
 const SOURCES: [&str; 2] = ["/d/x", "/d/y"];
 const TARGET: &str = "/d/t";
 const TRASH: &str = "/bin";
@@ -37,6 +40,8 @@ struct File {
     path: PathBuf,
     content: String,
     number: u64,
+    /// Counts up like the file numbers.
+    written: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -84,12 +89,17 @@ impl MadeUpDisk {
     /// Creates a file, but never over another.
     fn create(&mut self, path: &Path, content: String) {
         let number = self.number();
+        self.create_as(path, content, number);
+    }
+
+    fn create_as(&mut self, path: &Path, content: String, number: u64) {
         self.put(
             path,
             File {
                 path: path.to_owned(),
                 content,
                 number,
+                written: number,
             },
         );
     }
@@ -126,6 +136,41 @@ impl MadeUpDisk {
                 },
             ),
         })
+    }
+
+    fn stamp(&self, path: &Path) -> Stamp {
+        let found = self.find(path).unwrap();
+        let written = self.files[self.key(path).as_str()].written;
+        Stamp {
+            size: found.size,
+            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(written),
+            file: found.file,
+        }
+    }
+
+    fn content(&self, path: &Path) -> &str {
+        &self.files[self.key(path).as_str()].content
+    }
+
+    /// What the app finds in these folders.
+    fn entries(&self, folders: &[&str]) -> Vec<Entry> {
+        let files = self.list(folders).into_iter();
+        files
+            .map(|(path, _)| {
+                let Stamp {
+                    size,
+                    modified,
+                    file,
+                } = self.stamp(&path);
+                Entry {
+                    path,
+                    size,
+                    modified,
+                    file,
+                    is_link: false,
+                }
+            })
+            .collect()
     }
 
     fn must_claim(&self, from: &Path, to: &Path) -> bool {
@@ -193,20 +238,42 @@ fn claim<'a>(disk: &MadeUpDisk, unit: &'a Unit, index: usize) -> Option<&'a Path
     disk.must_claim(&step.from, to).then_some(to)
 }
 
-fn change(disk: &mut MadeUpDisk, unit: &mut Unit, work: Work, index: usize) {
-    let count = unit.steps.len();
-    let step = &mut unit.steps[index % count];
+/// Says which file number a copy will have, before it has its name.
+fn note(disk: &MadeUpDisk, begun: &mut Begun, work: Work, index: usize) {
+    let count = begun.unit.steps.len();
+    if matches!(work, Work::Copy | Work::CopyThenRemove) && index < count {
+        begun.placed.resize(count, None);
+        begun.placed[index] = Some((1, disk.number()));
+    }
+}
+
+fn change(disk: &mut MadeUpDisk, begun: &mut Begun, work: Work, index: usize) {
+    let count = begun.unit.steps.len();
+    let step = &mut begun.unit.steps[index % count];
     match work {
         Work::Move | Work::Rename => disk.rename(&step.from, step.to.as_ref().unwrap()),
         Work::Trash => step.to = Some(disk.trash(&step.from)),
         Work::Copy | Work::CopyThenRemove if index < count => {
-            let content = disk.files[disk.key(&step.from).as_str()].content.clone();
-            disk.create(step.to.as_ref().unwrap(), content);
+            let content = disk.content(&step.from).to_owned();
+            let (_, number) = begun.placed[index].unwrap();
+            disk.create_as(step.to.as_ref().unwrap(), content, number);
         }
         Work::CopyThenRemove => {
             disk.remove(&step.from);
         }
         _ => unreachable!(),
+    }
+}
+
+/// Takes back a single change of a unit that failed.
+fn change_back(disk: &mut MadeUpDisk, unit: &Unit, work: Work, index: usize) {
+    let step = &unit.steps[index];
+    let to = step.to.as_ref().unwrap();
+    match work {
+        Work::Copy | Work::CopyThenRemove => {
+            disk.trash(to);
+        }
+        _ => disk.rename(to, &step.from),
     }
 }
 
@@ -242,25 +309,70 @@ fn repair_until(disk: &mut MadeUpDisk, repair: &Repair, end: usize, with_claim: 
     false
 }
 
-/// Repairs a unit that was cut off, also when the repair itself is cut off: at
-/// every point if that takes little, else at a few.
-fn check_repair(disk: &MadeUpDisk, unit: &Unit, work: Work, start: &MadeUpDisk, context: &str) {
+/// Repairs after the unit at `at` was cut off, also when the repair itself is cut
+/// off: at every point if that takes little, else at a few. All other units must
+/// be left as they are.
+fn check_repair(
+    disk: &MadeUpDisk,
+    lot: &[Begun],
+    at: usize,
+    work: Work,
+    start: &MadeUpDisk,
+    context: &str,
+) {
+    let unit = &lot[at].unit;
+    let judged = |disk: &MadeUpDisk| {
+        let mut found = repair(lot, work, |path| disk.find(path));
+        assert_eq!(found.len(), lot.len());
+        let one = found.remove(at);
+        let others = lot.iter().filter(|b| b.index != at);
+        for (other, found) in others.zip(&found) {
+            let is_respelled = |s: &Step| {
+                s.to.as_ref()
+                    .is_some_and(|t| disk.key(t) == disk.key(&s.from))
+            };
+            if other.unit.steps.iter().any(is_respelled) && matches!(found, Repair::Back { .. }) {
+                // Whether that was done leaves no trace, but going back is safe.
+                let mut disk = disk.clone();
+                repair_until(&mut disk, found, usize::MAX, false);
+                assert!(
+                    other
+                        .unit
+                        .steps
+                        .iter()
+                        .all(|s| disk.find(&s.from).is_some())
+                );
+                continue;
+            }
+            assert!(
+                *found == Repair::Nothing,
+                "{} while at {at}: {found:?}\n{context}\n{lot:?}\n{:?}",
+                other.index,
+                disk.all()
+            );
+        }
+        one
+    };
     let is_right = |disk: &MadeUpDisk, found: &Repair| {
         let targets = unit.steps.iter().all(|step| {
-            let source = &start.files[start.key(&step.from).as_str()].content;
+            let source = start.content(&step.from);
             let to = step.to.as_deref().map(|to| disk.key(to));
             let copy = to.and_then(|to| disk.files.get(to.as_str()));
             copy.is_some_and(|c| c.content == *source)
         });
         let is_whole = match found {
-            Repair::InBothPlaces => work == Work::CopyThenRemove && targets,
+            Repair::InBothPlaces { to_compare } => {
+                let left = unit.steps.iter().filter(|s| disk.find(&s.from).is_some());
+                work == Work::CopyThenRemove && targets && left.eq(to_compare)
+            }
             Repair::Unclear(_) => false,
             Repair::Nothing if !disk.is_like(start) => {
                 // A ring ends on names that it began with.
                 let mut end = start.clone();
-                let mut unit = unit.clone();
-                for index in 0..count(&unit, work) {
-                    change(&mut end, &mut unit, work, index);
+                let mut begun = lot[at].clone();
+                for index in 0..count(unit, work) {
+                    note(&end, &mut begun, work, index);
+                    change(&mut end, &mut begun, work, index);
                 }
                 disk.is_like(&end)
             }
@@ -269,7 +381,7 @@ fn check_repair(disk: &MadeUpDisk, unit: &Unit, work: Work, start: &MadeUpDisk, 
         assert!(is_whole, "{found:?}\n{context}\n{unit:?}\n{:?}", disk.all());
         assert!(disk.contents() == start.contents(), "{context}");
     };
-    let found = repair(unit, work, |path| disk.find(path));
+    let found = judged(disk);
     let is_long = matches!(&found, Repair::Back { steps, .. } if steps.len() > 6);
     for end in (0..).step_by(if is_long { 5 } else { 1 }) {
         let mut is_cut_off = false;
@@ -277,7 +389,7 @@ fn check_repair(disk: &MadeUpDisk, unit: &Unit, work: Work, start: &MadeUpDisk, 
             let mut disk = disk.clone();
             is_cut_off = repair_until(&mut disk, &found, end, with_claim);
             if is_cut_off {
-                let again = repair(unit, work, |path| disk.find(path));
+                let again = judged(&disk);
                 repair_until(&mut disk, &again, usize::MAX, false);
                 is_right(&disk, &again);
             } else {
@@ -296,6 +408,7 @@ fn is_claim_only(repair: &Repair) -> bool {
 
 /// What a scan ties to a photo, by content, and the group made from it.
 struct Shown {
+    path: PathBuf,
     photo: String,
     pair: Vec<String>,
     sidecar: Option<String>,
@@ -305,9 +418,10 @@ struct Shown {
 fn photos(disk: &MadeUpDisk) -> Vec<Shown> {
     let files = disk.all();
     let photos = scanned(&files);
-    let content = |path: &Path| disk.files[disk.key(path).as_str()].content.clone();
+    let content = |path: &Path| disk.content(path).to_owned();
     let groups = groups(&photos, &entries(&files));
     let found = photos.iter().zip(groups).map(|(photo, group)| Shown {
+        path: photo.primary.clone(),
         photo: content(&photo.primary),
         pair: photo.paired.iter().map(|p| content(p)).collect(),
         sidecar: photo.sidecar.exists.then(|| content(&photo.sidecar.path)),
@@ -321,66 +435,211 @@ fn photos(disk: &MadeUpDisk) -> Vec<Shown> {
 
 /// A scan ties the same files to every photo as before, moved or not. Only of
 /// companions such as `A.acr` it can depend on the other photos whose they are.
-fn check_photos(before: &MadeUpDisk, disk: &MadeUpDisk, context: &str) {
+/// `earlier` has the photos that were in the Trash before.
+fn check_photos(before: &MadeUpDisk, earlier: &MadeUpDisk, disk: &MadeUpDisk, context: &str) {
     let now = photos(disk);
+    let old = photos(before);
+    let earlier = photos(earlier);
     let trash: Vec<String> = disk.list(&[TRASH]).into_iter().map(|(_, c)| c).collect();
-    for old in photos(before) {
-        let context = || format!("{}\n{context}\n{:?}", old.photo, disk.all());
-        let mut same = now.iter().filter(|new| new.photo == old.photo).peekable();
-        if same.peek().is_none() {
-            let (members, _) = old.group.as_ref().unwrap();
+    for old in &old {
+        if now.iter().all(|new| new.photo != old.photo) {
+            let group = old.group.as_ref();
             assert!(
-                members.iter().all(|m| trash.contains(m)),
-                "gone: {}",
-                context()
+                group.is_some_and(|(members, _)| members.iter().all(|m| trash.contains(m))),
+                "gone: {}\n{context}\n{:?}",
+                old.photo,
+                disk.all()
             );
         }
-        for new in same {
-            assert_eq!(new.sidecar, old.sidecar, "{}", context());
-            assert_eq!(new.pair, old.pair, "{}", context());
-            if let Some((members, _)) = &old.group {
-                let (now, left) = new
-                    .group
-                    .as_ref()
-                    .unwrap_or_else(|| panic!("{}", context()));
-                let is_known = |m| now.contains(m) || left.contains(m);
-                assert!(members.iter().all(is_known), "{}", context());
-            }
+    }
+    for new in &now {
+        // A copy can have got another sidecar than the original.
+        let mut same: Vec<&Shown> = old.iter().filter(|o| o.photo == new.photo).collect();
+        if same.is_empty() {
+            same.extend(earlier.iter().filter(|o| o.photo == new.photo));
         }
+        if let Some(index) = same.iter().position(|o| o.path == new.path) {
+            same = vec![same[index]];
+        }
+        let is_same = |old: &&Shown| {
+            let has_all = old.group.as_ref().is_none_or(|(members, _)| {
+                let known = new.group.as_ref();
+                let is_known = |m: &String| {
+                    known.is_some_and(|(now, left)| now.contains(m) || left.contains(m))
+                };
+                members.iter().all(is_known)
+            });
+            // A newcomer can only lose a sidecar that it took from a photo of the
+            // plan, which goes back with that.
+            let is_newcomer = earlier.iter().all(|e| e.photo != new.photo);
+            let is_given_back = is_newcomer && new.sidecar.is_none();
+            let is_regained = earlier.iter().any(|e| {
+                let sidecar = e.sidecar.as_ref().zip(new.sidecar.as_ref());
+                e.photo == new.photo && sidecar.is_some_and(|(old, new)| new.starts_with(old))
+            });
+            let is_same = old.sidecar == new.sidecar || is_regained;
+            old.pair == new.pair && (is_given_back || (is_same && has_all))
+        };
+        assert!(
+            same.iter().any(is_same),
+            "{}: {:?} {:?} {:?}, was {:?}\n{context}\n{:?}",
+            new.photo,
+            new.sidecar,
+            new.pair,
+            new.group,
+            same.iter()
+                .map(|o| (&o.sidecar, &o.pair, &o.group))
+                .collect::<Vec<_>>(),
+            disk.all()
+        );
     }
 }
 
-/// Carries out `plan`, trying out before each change what a crash would do.
-fn carry_out(disk: &mut MadeUpDisk, plan: &FilePlan, context: &str) -> Vec<Done> {
+/// Carries out `plan`, trying out before each change what a crash would do. With
+/// `fails`, some units fail and are put back. Returns what was done and how many
+/// units were not.
+fn carry_out(
+    disk: &mut MadeUpDisk,
+    plan: &FilePlan,
+    random: &mut Random,
+    fails: bool,
+    earlier: &MadeUpDisk,
+    context: &str,
+) -> (Vec<Done>, usize) {
     let context = &format!("{context}\n{plan:?}");
+    let work = plan.work;
     let before = disk.clone();
     let mut done = Vec::new();
-    for unit in &plan.units {
-        let mut unit = unit.clone();
+    let mut finished = Vec::new();
+    let units = plan.units.iter().enumerate();
+    let mut lot: Vec<Begun> = units
+        .map(|(index, unit)| Begun {
+            index,
+            unit: unit.clone(),
+            placed: Vec::new(),
+        })
+        .collect();
+    for at in 0..lot.len() {
+        assert!(lot[at].unit.needs.iter().all(|&need| need < at));
+        if !lot[at].unit.can_start(&finished) {
+            finished.push(false);
+            continue;
+        }
         let start = disk.clone();
-        for index in 0..=count(&unit, plan.work) {
-            check_repair(disk, &unit, plan.work, &start, context);
-            if let Some(path) = claim(disk, &unit, index) {
+        let count = count(&lot[at].unit, work);
+        // Once the first source is removed, a copy is not put back.
+        let end = count.min(lot[at].unit.steps.len());
+        let failing = (fails && random.one_in(4)).then(|| random.below(end));
+        for index in 0..=count {
+            check_repair(disk, &lot, at, work, &start, context);
+            if failing == Some(index) {
+                break;
+            }
+            note(disk, &mut lot[at], work, index);
+            if let Some(path) = claim(disk, &lot[at].unit, index) {
                 let mut disk = disk.clone();
                 disk.create(path, String::new());
-                check_repair(&disk, &unit, plan.work, &start, context);
+                check_repair(&disk, &lot, at, work, &start, context);
             }
-            if index < count(&unit, plan.work) {
-                change(disk, &mut unit, plan.work, index);
+            if index < count {
+                change(disk, &mut lot[at], work, index);
             }
         }
-        check_photos(&before, disk, context);
-        let stamp = |step: &Step| Stamp {
-            size: step.size,
-            modified: SystemTime::UNIX_EPOCH,
-            file: (0, 0),
-        };
-        done.push(Done {
-            stamps: unit.steps.iter().map(stamp).collect(),
-            unit,
-        });
+        if let Some(index) = failing {
+            for index in (0..index).rev() {
+                change_back(disk, &lot[at].unit, work, index);
+                check_repair(disk, &lot, at, work, &start, context);
+            }
+            assert!(disk.is_like(&start), "{context}");
+        }
+        finished.push(failing.is_none());
+        check_photos(&before, earlier, disk, context);
+        if failing.is_none() {
+            let unit = lot[at].unit.clone();
+            let mut stamps: Vec<Stamp> = Vec::new();
+            for (index, step) in unit.steps.iter().enumerate() {
+                // A ring puts some files at two places, one after the other.
+                let mut last = step.to.as_ref().unwrap();
+                for later in &unit.steps[index + 1..] {
+                    if later.from == *last {
+                        last = later.to.as_ref().unwrap();
+                    }
+                }
+                stamps.push(disk.stamp(last));
+            }
+            done.push(Done { unit, stamps });
+        }
     }
-    done
+    (done, finished.iter().filter(|f| !**f).count())
+}
+
+/// The folder and the name up to the first dot: what all files of a photo, and
+/// all that could be mistaken for one, have in common.
+fn word(path: &Path) -> (PathBuf, String) {
+    let name = name_of(path).nfc().collect::<String>().to_lowercase();
+    let word = name.split('.').next().unwrap_or_default();
+    (path.parent().unwrap().to_owned(), word.to_owned())
+}
+
+/// Lets others write, replace and remove files, mostly near those in `done`.
+/// Returns the words of the files.
+fn meddle(
+    disk: &mut MadeUpDisk,
+    random: &mut Random,
+    done: &[Done],
+) -> BTreeSet<(PathBuf, String)> {
+    const NEW: [&str; 10] = [
+        "xmp", "xmp", "CR3.xmp", "jpg.xmp", "acr", "CR3", "JPG", "dng", "psd", "CR3.dop",
+    ];
+    let mut words = BTreeSet::new();
+    for _ in 0..random.below(4) {
+        let count = 500 + disk.number();
+        let files = disk.all();
+        let (path, content) = random.pick(&files).clone();
+        match random.below(6) {
+            0..4 => {
+                let steps = done.iter().flat_map(|d| &d.unit.steps);
+                let places: Vec<&Path> = steps
+                    .flat_map(|s| [Some(s.from.as_path()), s.to.as_deref()])
+                    .flatten()
+                    .filter(|p| !p.starts_with(TRASH))
+                    .collect();
+                let near = if places.is_empty() {
+                    &path
+                } else {
+                    *random.pick(&places)
+                };
+                let base = stem_of(name_of(near));
+                let new = near.with_file_name(format!("{base}.{}", random.pick(&NEW)));
+                if disk.find(&new).is_some() {
+                    continue;
+                }
+                let content = if !has_extension(name_of(&new), &["xmp"]) {
+                    // As long as those of other photos.
+                    format!("{count}")
+                } else if random.one_in(3) {
+                    format!("{UNCLAIMED}<!--{count}-->")
+                } else {
+                    let extension = near.extension().and_then(|e| e.to_str()).unwrap();
+                    sidecar(count as usize, extension)
+                };
+                disk.create(&new, content);
+                words.insert(word(&new));
+            }
+            // A rating.
+            4 if has_extension(name_of(&path), &["xmp"]) && !content.is_empty() => {
+                disk.remove(&path);
+                disk.create(&path, format!("{content}<!--{count}-->"));
+                words.insert(word(&path));
+            }
+            5 => {
+                disk.remove(&path);
+                words.insert(word(&path));
+            }
+            _ => {}
+        }
+    }
+    words
 }
 
 fn random_disk(random: &mut Random, drive: Drive) -> MadeUpDisk {
@@ -493,12 +752,12 @@ fn random_names(random: &mut Random, groups: &[Group]) -> Vec<(PhotoId, String)>
 fn random_work_loses_nothing_wherever_it_is_cut_off() {
     let mut random = Random(0x2026_1230_5eed);
     let mut units: HashMap<Work, usize> = HashMap::new();
-    let mut rings = 0;
+    let (mut rings, mut failed, mut refused, mut brought_back) = (0, 0, 0, 0);
     let drives = [Drive::Apfs, Drive::ExFat, Drive::CaseSensitive];
     for round in 0..ROUNDS {
         let before = random_disk(&mut random, drives[(round % 3) as usize]);
         let files = before.list(&SOURCES);
-        let listing = entries(&files);
+        let listing = before.entries(&SOURCES);
         let photos: Vec<Photo> = scanned(&files)
             .into_iter()
             .filter(|_| !random.one_in(6))
@@ -536,9 +795,10 @@ fn random_work_loses_nothing_wherever_it_is_cut_off() {
             }
             Work::Trash => plan_trash(&groups),
             _ => {
-                let target = entries(&before.list(&[TARGET]));
+                let target = before.entries(&[TARGET]);
                 let plan = plan_transfer(&groups, Path::new(TARGET), &target, work, on_clash);
-                assert_eq!(plan.units.len() + plan.skipped.len(), groups.len());
+                let photos = plan.units.iter().map(|u| u.photos.len()).sum::<usize>();
+                assert_eq!(photos + plan.skipped.len(), groups.len());
                 // The rest have two files that only a drive like theirs can hold.
                 let taken = plan.skipped.iter().filter(|s| s.reason.contains("already"));
                 let clashes = clashes(&groups, &target);
@@ -553,21 +813,64 @@ fn random_work_loses_nothing_wherever_it_is_cut_off() {
         };
         let context = format!("round {round}: {:?}", before.all());
         let mut disk = before.clone();
-        let done = carry_out(&mut disk, &plan, &context);
+        let fails = random.one_in(2);
+        let (done, count) = carry_out(&mut disk, &plan, &mut random, fails, &before, &context);
         assert!(disk.contents() == before.contents(), "{context}");
         *units.entry(work).or_default() += plan.units.len();
         rings += plan.units.iter().filter(|u| u.photos.len() > 1).count();
+        failed += count;
 
-        let undo = plan_undo(work, &done);
-        assert!(undo.skipped.is_empty());
-        carry_out(&mut disk, &undo, &format!("undo of {context}"));
-        assert_eq!(disk.all(), before.all(), "{context}");
-        assert!(disk.contents() == before.contents(), "{context}");
+        let words = if random.one_in(2) {
+            meddle(&mut disk, &mut random, &done)
+        } else {
+            BTreeSet::new()
+        };
+        let middle = disk.clone();
+        let undo = plan_undo(
+            work,
+            &done,
+            &disk.entries(&[SOURCES[0], SOURCES[1], TARGET]),
+        );
+        let context = format!("undo of {context}\nafter {:?}", middle.all());
+        assert!(
+            !words.is_empty() || undo.skipped.is_empty(),
+            "{undo:?}\n{context}"
+        );
+        refused += undo.skipped.len();
+        let fails = random.one_in(3);
+        let (_, count) = carry_out(&mut disk, &undo, &mut random, fails, &before, &context);
+        failed += count;
+        assert!(disk.contents() == middle.contents(), "{context}");
+        if count > 0 {
+            continue;
+        }
+        if words.is_empty() {
+            assert_eq!(disk.all(), before.all(), "{context}");
+        }
+        // What nobody came near goes back.
+        for step in done.iter().filter(|_| work != Work::Rename).flat_map(|d| {
+            let places = d
+                .unit
+                .steps
+                .iter()
+                .flat_map(|s| [Some(&s.from), s.to.as_ref()]);
+            let is_near = places.flatten().any(|p| words.contains(&word(p)));
+            if is_near { &[][..] } else { &d.unit.steps }
+        }) {
+            brought_back += usize::from(!words.is_empty());
+            let content = before.content(&step.from);
+            assert_eq!(disk.content(&step.from), content, "{undo:?}\n{context}");
+            let is_gone = disk.find(step.to.as_ref().unwrap()).is_none();
+            assert!(is_gone, "{undo:?}\n{context}");
+        }
     }
     // The rounds must not have become trivial.
     assert!(
-        units.len() == 5 && units.values().all(|&n| n > 20),
+        units.len() == 5 && units.values().all(|&n| n > 10),
         "{units:?}"
     );
-    assert!(rings > 10, "{rings}");
+    assert!(
+        rings > 10 && failed > 20 && refused > 10 && brought_back > 20,
+        "{rings} {failed} {refused} {brought_back}"
+    );
 }

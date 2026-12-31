@@ -2,10 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::{
-    BASE_COMPANIONS, CHANGED, Entry, FILE_COMPANIONS, Group, Member, Role, fold, folder_key,
-    has_extension, is_photo, is_same_spelling, name_of, stem_of,
+    BASE_COMPANIONS, CHANGED, Entry, FILE_COMPANIONS, Group, Member, Role, Unclear, claims, fold,
+    folder_key, has_extension, is_photo, is_same_spelling, name_of, stem_of, unclear,
 };
-use crate::{FileKind, Photo, file_name_key, kind_of};
+use crate::{FileKind, Photo, SharedSidecar, file_name_key, kind_of};
 
 /// All files of `photo`, found in the listing of its folder. `Err` says why it
 /// must not be touched.
@@ -24,10 +24,10 @@ pub fn groups<'a>(
 }
 
 /// The visible files, by their names up to each dot and by their whole names.
-struct Listing<'a>(HashMap<String, Vec<&'a Entry>>);
+pub(super) struct Listing<'a>(HashMap<String, Vec<&'a Entry>>);
 
 impl<'a> Listing<'a> {
-    fn new(entries: &'a [Entry]) -> Self {
+    pub fn new(entries: &'a [Entry]) -> Self {
         let mut found: HashMap<String, Vec<&Entry>> = HashMap::new();
         for entry in entries {
             let name = name_of(&entry.path);
@@ -44,7 +44,7 @@ impl<'a> Listing<'a> {
         Self(found)
     }
 
-    fn group(&self, photo: &Photo) -> Result<Group, String> {
+    pub fn group(&self, photo: &Photo) -> Result<Group, String> {
         let primary = photo.primary.as_path();
         let is_readable = |p: &Path| p.file_name().is_some_and(|n| n.to_str().is_some());
         if !std::iter::once(primary)
@@ -72,7 +72,7 @@ impl<'a> Listing<'a> {
         check_variants(&photos, &others)?;
         check_pairs(&photos, &others)?;
 
-        let sidecars = own_sidecars(photo, near, &photos, &others)?;
+        let (sidecars, shared) = own_sidecars(photo, near, &photos, &others)?;
         let mut companions = Vec::new();
         let mut left = Vec::new();
         for entry in near {
@@ -90,36 +90,57 @@ impl<'a> Listing<'a> {
             }
         }
 
+        let mut members: Vec<Member> = Vec::new();
+        let mut unclear = None;
+        if let Some(entry) = shared {
+            unclear = Some(Unclear {
+                sidecar: member(entry, Role::Sidecar, main)?,
+                others: others.iter().map(|e| e.path.clone()).collect(),
+            });
+        }
         let roles = [
             (Role::Photo, photos),
             (Role::Sidecar, sidecars),
             (Role::Companion, companions),
         ];
-        let mut members: Vec<Member> = Vec::new();
         for (role, entries) in roles {
             for entry in entries {
-                if entry.is_link {
-                    return Err(if entry.path == main.path {
-                        "it is a link".to_owned()
-                    } else {
-                        format!("{} is a link", name_of(&entry.path))
-                    });
-                }
+                let member = member(entry, role, main)?;
                 if members.iter().all(|m| m.path != entry.path) {
-                    members.push(Member {
-                        path: entry.path.clone(),
-                        role,
-                        size: entry.size,
-                    });
+                    members.push(member);
                 }
             }
         }
+        let is_member = |path: &Path| members.iter().any(|m| m.path == path);
+        let beside = near.iter().filter(|e| {
+            let is_shared = shared.is_some_and(|s| s.path == e.path);
+            !is_shared && !is_member(&e.path) && !claims("", name_of(&e.path)).is_empty()
+        });
         Ok(Group {
             id: photo.id,
+            beside: beside.map(|e| e.path.clone()).collect(),
             members,
             left,
+            unclear,
+            with: Vec::new(),
         })
     }
+}
+
+/// `entry` as a file of the photo whose main file is `main`.
+fn member(entry: &Entry, role: Role, main: &Entry) -> Result<Member, String> {
+    if entry.is_link {
+        return Err(if entry.path == main.path {
+            "it is a link".to_owned()
+        } else {
+            format!("{} is a link", name_of(&entry.path))
+        });
+    }
+    Ok(Member {
+        path: entry.path.clone(),
+        role,
+        size: entry.size,
+    })
 }
 
 /// The entry called `path`. A drive may list accents in another form than the
@@ -176,13 +197,14 @@ fn check_pairs(photos: &[&Entry], others: &[&Entry]) -> Result<(), String> {
     Ok(())
 }
 
-/// The sidecar in use, then the others that are named after the photo.
+/// The sidecar in use, then the others that are named after the photo. The
+/// second is one that the photo may have to share.
 fn own_sidecars<'a>(
     photo: &Photo,
     near: &[&'a Entry],
     photos: &[&Entry],
     others: &[&Entry],
-) -> Result<Vec<&'a Entry>, String> {
+) -> Result<(Vec<&'a Entry>, Option<&'a Entry>), String> {
     let sidecars: Vec<&Entry> = near
         .iter()
         .copied()
@@ -200,27 +222,26 @@ fn own_sidecars<'a>(
     let in_use = find(&sidecars, &photo.sidecar.path);
     if others.is_empty() {
         let own = sidecars.iter().filter(|e| is_long(e) || is_short(e));
-        return Ok(in_use.into_iter().chain(own.copied()).collect());
+        return Ok((in_use.into_iter().chain(own.copied()).collect(), None));
     }
-    // Only on a drive that has both `A.xmp` and `a.xmp`.
-    let has_two = sidecars.iter().filter(|e| is_short(e)).count() > 1;
-    let known = in_use.filter(|_| photo.sidecar.exists);
-    for entry in sidecars.iter().filter(|e| is_short(e)) {
-        if known.is_some_and(|s| s.path == entry.path) {
-            continue;
-        }
-        let is_wanted = file_name_key(&entry.path) == file_name_key(&photo.sidecar.path);
-        if is_wanted && known.is_none() {
-            // New since the scan, so nobody has read whose it is.
-            return Err(CHANGED.to_owned());
-        }
-        if photo.sidecar_problem.is_some() || has_two {
-            // Left with only one of the photos beside it, it would become that
-            // one's, whoever it belongs to.
-            let name = name_of(&entry.path);
-            return Err(format!("it is not clear which photo {name} belongs to"));
-        }
-    }
+    let in_use = in_use.filter(|e| photo.sidecar.exists || !is_short(e));
     let own = sidecars.iter().filter(|e| is_long(e));
-    Ok(in_use.into_iter().chain(own.copied()).collect())
+    let own = in_use.into_iter().chain(own.copied()).collect();
+    let mut short = sidecars.iter().copied().filter(|e| is_short(e));
+    let Some(shared) = short.next() else {
+        return Ok((own, None));
+    };
+    if short.next().is_some() {
+        // Only on a drive that has both `A.xmp` and `a.xmp`.
+        return Err(unclear(name_of(&shared.path)));
+    }
+    if in_use.is_some_and(|e| e.path == shared.path) {
+        return Ok((own, None));
+    }
+    match photo.shared_sidecar {
+        // New since the scan, so nobody has read whose it is.
+        SharedSidecar::None => Err(CHANGED.to_owned()),
+        SharedSidecar::Known => Ok((own, None)),
+        SharedSidecar::Unclear => Ok((own, Some(shared))),
+    }
 }

@@ -12,12 +12,13 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use unicode_normalization::UnicodeNormalization;
 
 pub use group::{group, groups};
 pub use rename::plan_rename;
-pub use repair::{Found, Repair, repair};
+pub use repair::{Begun, Found, Repair, repair};
 pub use transfer::{clashes, plan_transfer, plan_trash};
 pub use undo::{Done, Stamp, plan_undo};
 
@@ -28,6 +29,9 @@ use crate::{PhotoId, file_name_key, kind_of};
 pub struct Entry {
     pub path: PathBuf,
     pub size: u64,
+    pub modified: SystemTime,
+    /// Drive and file number.
+    pub file: (u64, u64),
     pub is_link: bool,
 }
 
@@ -54,6 +58,32 @@ pub struct Group {
     pub members: Vec<Member>,
     /// Companions that stay, because another photo has the same base name.
     pub left: Vec<PathBuf>,
+    /// Files of others that are named like the photo, `left` among them.
+    beside: Vec<PathBuf>,
+    unclear: Option<Unclear>,
+    /// The other photos that must go together with this one, whose files are
+    /// among `members`. Only `distinct` puts photos together.
+    with: Vec<(PhotoId, PathBuf)>,
+}
+
+/// A sidecar that one of several photos called NAME may own. Left with only some
+/// of them, it could become the sidecar of the wrong one, so it goes with all of
+/// them or they stay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unclear {
+    sidecar: Member,
+    /// The files of the other photos.
+    others: Vec<PathBuf>,
+}
+
+impl Unclear {
+    fn reason(&self) -> String {
+        unclear(name_of(&self.sidecar.path))
+    }
+}
+
+fn unclear(name: &str) -> String {
+    format!("it is not clear which photo {name} belongs to")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -85,7 +115,27 @@ pub struct Unit {
     pub steps: Vec<Step>,
     /// The size of all its files together.
     pub bytes: u64,
+    /// The units of the same plan, by their index, that must have finished
+    /// before this one: they hold a name that it needs. See `can_start`.
+    pub needs: Vec<usize>,
+    /// The files at the old place that are named like the photo and are not
+    /// moved. When the unit is taken back, only these may be there.
+    pub beside: Vec<PathBuf>,
 }
+
+impl Unit {
+    /// Whether the unit may be carried out, given for each unit before it
+    /// whether that finished. One that failed, was put back or was itself
+    /// passed over did not. If this is `false`, pass the unit over for the
+    /// reason `NEEDED`, and go on with the next.
+    pub fn can_start(&self, finished: &[bool]) -> bool {
+        let is_finished = |&need: &usize| finished.get(need).copied().unwrap_or(false);
+        self.needs.iter().all(is_finished)
+    }
+}
+
+/// Why a unit was passed over because of another one.
+pub const NEEDED: &str = "another photo still has the name that it needs";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skipped {
@@ -260,10 +310,50 @@ impl Group {
         self.members.iter().map(|m| m.size).sum()
     }
 
-    fn skipped(&self, reason: impl Into<String>) -> Skipped {
-        Skipped {
-            photo: self.primary().to_owned(),
-            reason: reason.into(),
+    fn ids(&self) -> Vec<PhotoId> {
+        let others = self.with.iter().map(|(id, _)| *id);
+        std::iter::once(self.id).chain(others).collect()
+    }
+
+    /// One for each of its photos.
+    fn skipped(&self, reason: impl Into<String>) -> Vec<Skipped> {
+        let reason = reason.into();
+        let others = self.with.iter().map(|(_, path)| path.as_path());
+        std::iter::once(self.primary())
+            .chain(others)
+            .map(|photo| Skipped {
+                photo: photo.to_owned(),
+                reason: reason.clone(),
+            })
+            .collect()
+    }
+
+    /// Makes one of photos that must go together.
+    fn joined(groups: &[&Group]) -> Group {
+        let first = groups[0];
+        let sidecars = groups.iter().filter_map(|g| g.unclear.as_ref());
+        let mut members: Vec<Member> = Vec::new();
+        for role in [Role::Photo, Role::Sidecar, Role::Companion] {
+            let own = groups.iter().flat_map(|g| &g.members);
+            let shared = sidecars.clone().map(|u| &u.sidecar);
+            for member in own.chain(shared).filter(|m| m.role == role) {
+                if !members.contains(member) {
+                    members.push(member.clone());
+                }
+            }
+        }
+        let mut beside: Vec<PathBuf> = groups.iter().flat_map(|g| g.beside.clone()).collect();
+        beside.retain(|path| members.iter().all(|m| m.path != *path));
+        beside.sort_unstable();
+        beside.dedup();
+        let others = groups[1..].iter();
+        Group {
+            id: first.id,
+            members,
+            left: first.left.clone(),
+            beside,
+            unclear: None,
+            with: others.map(|g| (g.id, g.primary().to_owned())).collect(),
         }
     }
 
@@ -271,6 +361,8 @@ impl Group {
     /// if one is given. With `is_apart`, `A.xmp` becomes `A.CR3.xmp`; see
     /// `Spellings`. `Err` if two files would then be one.
     fn renamed(&self, base: Option<&str>, is_apart: bool) -> Result<Vec<String>, String> {
+        // One that several photos may own must stay beside all of them.
+        let is_apart = is_apart && self.with.is_empty();
         let old = fold(self.base());
         let mut names = Vec::new();
         for member in &self.members {
@@ -374,20 +466,45 @@ fn free_first(mut steps: Vec<Step>) -> Vec<Step> {
 }
 
 /// `groups` without photos named twice or sharing a file with an earlier one.
-fn distinct<'a>(groups: &'a [Group], skipped: &mut Vec<Skipped>) -> Vec<&'a Group> {
+/// Those that must go together are made one, if all of them are there.
+fn distinct<'a>(
+    groups: impl IntoIterator<Item = &'a Group>,
+    skipped: &mut Vec<Skipped>,
+) -> Vec<Group> {
     let mut photos = HashSet::new();
     let mut files = HashSet::new();
-    let mut kept = Vec::new();
+    let mut kept: Vec<&Group> = Vec::new();
     for group in groups {
         if group.members.is_empty() || !photos.insert(group.primary()) {
             continue;
         }
         if group.members.iter().any(|m| files.contains(&m.path)) {
-            skipped.push(group.skipped(CHANGED));
+            skipped.extend(group.skipped(CHANGED));
             continue;
         }
         files.extend(group.members.iter().map(|m| &m.path));
         kept.push(group);
     }
-    kept
+
+    let mut families: HashMap<&Path, Vec<&Group>> = HashMap::new();
+    for group in &kept {
+        if let Some(unclear) = &group.unclear {
+            let family = families.entry(&unclear.sidecar.path).or_default();
+            family.push(group);
+        }
+    }
+    let mut found = Vec::new();
+    for group in kept {
+        let Some(unclear) = &group.unclear else {
+            found.push(group.clone());
+            continue;
+        };
+        let family = &families[unclear.sidecar.path.as_path()];
+        if !unclear.others.iter().all(|other| files.contains(other)) {
+            skipped.extend(group.skipped(unclear.reason()));
+        } else if family[0].primary() == group.primary() {
+            found.push(Group::joined(family));
+        }
+    }
+    found
 }

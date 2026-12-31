@@ -16,6 +16,18 @@ pub struct SidecarPath {
     pub exists: bool,
 }
 
+/// What a scan found out about `NAME.xmp`, for several photos called NAME.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SharedSidecar {
+    /// There is none, or only one photo has this name.
+    #[default]
+    None,
+    /// It belongs to one of them.
+    Known,
+    /// It cannot be read, or names a file type that none of them has.
+    Unclear,
+}
+
 /// One cell of the grid: a file, together with the files paired to it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Photo {
@@ -30,6 +42,7 @@ pub struct Photo {
     /// Modification time of `primary`.
     pub modified: SystemTime,
     pub sidecar: SidecarPath,
+    pub shared_sidecar: SharedSidecar,
     pub xmp: XmpData,
     /// Capture time in seconds, once the metadata has been read.
     pub captured: Option<i64>,
