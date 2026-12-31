@@ -10,6 +10,7 @@
 //! Neither side trusts the other: every length is checked against a limit
 //! before anything is read into memory.
 
+use crate::pages;
 use crate::sensor::Extent;
 use crate::{
     ColorMode, Decoded, FocusArea, Frame, ImageError, Metadata, PixelBuf, Sensor, SensorBuf, Want,
@@ -232,7 +233,8 @@ pub(crate) fn read_reply(from: &mut impl Read) -> io::Result<(u64, Reply)> {
                 .checked_mul(3)
                 .filter(|&len| len <= MAX_PIXEL_BYTES)
                 .ok_or_else(|| malformed("reply"))?;
-            let rgb = read_exactly(from, len as usize)?;
+            let mut rgb = pages::zeroed(len as usize);
+            from.read_exact(&mut rgb)?;
             Reply::Image(Decoded {
                 pixels: PixelBuf { width, height, rgb },
                 full_size,

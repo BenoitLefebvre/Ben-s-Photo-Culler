@@ -145,7 +145,7 @@ impl Shot {
             tint: decoded.as_shot_tint,
         });
         (
-            develop_preview(&image, &self.params(), white),
+            develop_preview(image, &self.params(), white),
             decoded.full_size,
         )
     }

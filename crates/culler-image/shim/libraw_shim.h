@@ -67,6 +67,11 @@ int shim_decode(shim_raw *raw, int half, uint32_t *width, uint32_t *height,
                 uint32_t *channels);
 int shim_decode_copy(shim_raw *raw, uint16_t *dst, size_t row_bytes);
 
+// The same for some rows only, always with 3 channels, and as often as needed.
+// shim_decode_free then frees the developed image.
+int shim_decode_rows(shim_raw *raw, uint32_t top, uint32_t rows, uint16_t *dst);
+void shim_decode_free(shim_raw *raw);
+
 // Reads the sensor data and gives the size of the photo's frame, averaged over
 // squares of `by` x `by` pixels; `by` must be even. shim_sensor_copy then writes
 // width * height * 3 samples to `dst`: the sensor's own red, green and blue, with

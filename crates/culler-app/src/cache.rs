@@ -218,6 +218,24 @@ impl Cache {
         full_for.is_some_and(|full| Arc::ptr_eq(full, root))
     }
 
+    /// Fills all the room, as if with images of another folder.
+    #[cfg(test)]
+    pub fn fill(&self) {
+        const EACH: usize = 1_000_000;
+        let source = Arc::new(Source {
+            path: "/elsewhere/a.jpg".into(),
+            root: Path::new("/elsewhere").into(),
+            is_recursive: false,
+            size: 0,
+            modified: SystemTime::UNIX_EPOCH,
+        });
+        for n in 0..self.limit / EACH {
+            let key = blake3::hash(&n.to_le_bytes());
+            let jpeg = vec![1; EACH].into();
+            self.lock().insert(key, jpeg, Arc::clone(&source));
+        }
+    }
+
     /// How many images there are, and their bytes.
     pub fn usage(&self) -> (usize, usize) {
         let state = self.lock();

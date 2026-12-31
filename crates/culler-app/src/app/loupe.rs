@@ -71,6 +71,10 @@ struct WindowState {
 }
 
 impl LoupeState {
+    pub fn texture_bytes(&self) -> usize {
+        self.large.bytes() + self.full.bytes()
+    }
+
     /// Another photo is shown from now on.
     pub fn change(&mut self, photo: PhotoId, keeps_zoom: bool, now: f64) {
         self.leave(keeps_zoom);

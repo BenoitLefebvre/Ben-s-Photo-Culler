@@ -13,6 +13,7 @@ mod heif;
 mod helper;
 mod iptc;
 mod meta;
+mod pages;
 mod protocol;
 mod psd;
 pub mod raw;

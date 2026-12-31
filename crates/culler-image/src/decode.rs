@@ -6,7 +6,7 @@ use crate::heif::HeifFile;
 use crate::psd::PsdFile;
 use crate::raw::RawFile;
 use crate::tiff::{self, Contents};
-use crate::{ColorMode, Decoded, Frame, ImageError, LinearBuf, PixelBuf, RawInfo, Want, meta};
+use crate::{ColorMode, Decoded, Frame, ImageError, PixelBuf, RawInfo, Want, meta, pages};
 use image::codecs::png::PngDecoder;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use std::fs::File;
@@ -514,10 +514,12 @@ fn jpeg(
     };
     budget.check(bytes.len() as u64 + area((width, height)) * 3 + coefficients)?;
 
-    let mut rgb = decoder.decode().map_err(jpeg_error)?;
-    if rgb.len() as u64 != area((width, height)) * 3 {
+    let len = area((width, height)) * 3;
+    if decoder.output_buffer_size().map(|size| size as u64) != Some(len) {
         return Err(jpeg_error("the JPEG has an unexpected number of pixels").into());
     }
+    let mut rgb = pages::zeroed(len as usize);
+    decoder.decode_into(&mut rgb).map_err(jpeg_error)?;
     let source = match decoder.icc_profile() {
         Some(icc) => Source::Icc(icc),
         None if is_adobe_rgb => Source::AdobeRgb,
@@ -727,22 +729,19 @@ fn raw(mut raw: RawFile, min_edge: Option<u32>, budget: &Budget) -> Result<Decod
     }
 
     let is_half = min_edge.is_some();
-    // LibRaw 0.22 was measured at 6.3 and 19.7. The second is rounded down so
-    // that the largest sensors, with 151 megapixels, are not refused.
+    // LibRaw 0.22 was measured at 6.3 and, with what is made here, 13.9. The
+    // second counts as more, so that beyond the largest sensors, with 151
+    // megapixels, photos are refused: they would leave no room for the app.
     let bytes_per_pixel = if is_half { 7 } else { 19 };
     let developed = match budget.check(area((info.width, info.height)) * bytes_per_pixel) {
         // Half-size decoding is slow and uses every core, whatever its size.
         Ok(()) if !budget.allow_large => return Err(Stop::Large),
-        Ok(()) => raw.decode(is_half),
+        Ok(()) => raw.decode_p3(is_half, |size| frame_in(size, &info, is_half)),
         Err(Stop::Large) => return Err(Stop::Large),
         Err(Stop::Failed(err)) => Err(err),
     };
     match developed {
-        Ok(linear) => {
-            drop(raw);
-            let frame = frame_in(&linear, &info, is_half);
-            Ok(decoded(color::linear_to_p3(&linear, frame), false))
-        }
+        Ok(pixels) => Ok(decoded(pixels, false)),
         // Damaged sensor data, a kind that LibRaw cannot decode, or too much.
         Err(err) => {
             let found = in_order_of_use(previews(&mut raw, true), min_edge);
@@ -754,7 +753,7 @@ fn raw(mut raw: RawFile, min_edge: Option<u32>, budget: &Budget) -> Result<Decod
 }
 
 /// The photo's frame in a decoded RAW image, which may be at half size.
-fn frame_in(linear: &LinearBuf, info: &RawInfo, is_half: bool) -> Frame {
+fn frame_in((image_width, image_height): (u32, u32), info: &RawInfo, is_half: bool) -> Frame {
     let by = if is_half { 2 } else { 1 };
     let Frame {
         left,
@@ -764,20 +763,20 @@ fn frame_in(linear: &LinearBuf, info: &RawInfo, is_half: bool) -> Frame {
     } = info.frame;
     let is_everything = (width, height) == (info.width, info.height);
     let expected = (info.width.div_ceil(by), info.height.div_ceil(by));
-    if is_everything || (linear.width, linear.height) != expected {
+    if is_everything || (image_width, image_height) != expected {
         return Frame {
             left: 0,
             top: 0,
-            width: linear.width,
-            height: linear.height,
+            width: image_width,
+            height: image_height,
         };
     }
     let (left, top) = (left / by, top / by);
     Frame {
         left,
         top,
-        width: width.div_ceil(by).min(linear.width - left),
-        height: height.div_ceil(by).min(linear.height - top),
+        width: width.div_ceil(by).min(image_width - left),
+        height: height.div_ceil(by).min(image_height - top),
     }
 }
 
@@ -818,22 +817,43 @@ mod tests {
             width,
             height,
         };
-        let linear = |width, height| LinearBuf {
-            width,
-            height,
-            rgb: Vec::new(),
-        };
         let mut info = RawInfo {
             width: 11,
             height: 9,
             frame: frame(3, 2, 7, 6),
             ..Default::default()
         };
-        assert_eq!(frame_in(&linear(11, 9), &info, false), info.frame);
-        assert_eq!(frame_in(&linear(6, 5), &info, true), frame(1, 1, 4, 3));
+        assert_eq!(frame_in((11, 9), &info, false), info.frame);
+        assert_eq!(frame_in((6, 5), &info, true), frame(1, 1, 4, 3));
         // Everything, even where halving rounds differently.
         info.frame = frame(0, 0, 11, 9);
-        assert_eq!(frame_in(&linear(5, 4), &info, true), frame(0, 0, 5, 4));
+        assert_eq!(frame_in((5, 4), &info, true), frame(0, 0, 5, 4));
+    }
+
+    /// LibRaw's own copy of the image is the measure.
+    #[test]
+    #[ignore = "needs CULLER_SAMPLES"]
+    fn a_raw_image_taken_row_by_row_is_the_same() {
+        let folder = std::env::var_os("CULLER_SAMPLES").expect("CULLER_SAMPLES");
+        let mut extensions = std::collections::HashSet::new();
+        for file in std::fs::read_dir(folder).unwrap() {
+            let path = file.unwrap().path();
+            let extension = path.extension().unwrap().to_ascii_lowercase();
+            if extension == "xmp" || !extensions.insert(extension) {
+                continue;
+            }
+            let mut raw = RawFile::open(&path).unwrap();
+            let info = raw.info().clone();
+            for is_half in [true, false] {
+                let linear = raw.decode(is_half).unwrap();
+                let frame = frame_in((linear.width, linear.height), &info, is_half);
+                let expected = color::linear_to_p3(&linear, frame);
+                drop(linear);
+                let found = raw.decode_p3(is_half, |size| frame_in(size, &info, is_half));
+                assert!(found.unwrap() == expected);
+            }
+        }
+        assert!(extensions.len() > 1);
     }
 
     #[test]

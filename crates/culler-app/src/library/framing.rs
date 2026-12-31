@@ -33,7 +33,7 @@ impl Library {
     /// `image`, this does not ask for it, and gives no earlier one.
     pub fn current_image(&mut self, id: PhotoId, size: Size, look: Look) -> Option<Arc<PixelBuf>> {
         let state = self.states.get(&id)?;
-        let (image, revision) = self.memory.get((id, size, state.look(look)))?;
+        let (image, revision) = self.tools.images().get((id, size, state.look(look)))?;
         (revision == state.image_revision).then_some(image)
     }
 
@@ -41,7 +41,7 @@ impl Library {
     #[doc(hidden)]
     pub fn has_image(&mut self, id: PhotoId, size: Size, look: Look) -> bool {
         let look = self.states.get(&id).map_or(look, |state| state.look(look));
-        self.memory.get((id, size, look)).is_some()
+        self.tools.images().get((id, size, look)).is_some()
     }
 
     /// Whether an image has been asked for and is not here yet. For tests.

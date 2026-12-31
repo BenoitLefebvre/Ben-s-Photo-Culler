@@ -207,6 +207,10 @@ impl Library {
 
     fn apply_image(&mut self, job: &Job, result: Result<Made, Problem>, decoded: bool) -> bool {
         self.tools.queue.received(job);
+        if let Ok(Made::Pixels { image, .. }) = &result {
+            let bytes = image.rgb.len();
+            self.tools.change_images(|images| images.arrived(bytes));
+        }
         let Task::Image(size, look) = job.task else {
             return false;
         };
@@ -226,8 +230,9 @@ impl Library {
                 state.is_shown = true;
                 photo.problem = None;
                 if let Made::Pixels { image, look } = made {
-                    self.memory
-                        .insert((job.photo, size, look), image, job.revision);
+                    let key = (job.photo, size, look);
+                    self.tools
+                        .change_images(|images| images.insert(key, image, job.revision));
                 }
                 if decoded {
                     self.decoder_works();
@@ -281,7 +286,8 @@ impl Library {
                 self.states.remove(id);
                 self.tools.queue.forget(**id);
             }
-            self.memory.retain(|(id, ..)| !ids.contains(&id));
+            self.tools
+                .change_images(|images| images.retain(|(id, ..)| !ids.contains(&id)));
             for primary in &changes.removed {
                 self.ratings.unlist(primary);
             }

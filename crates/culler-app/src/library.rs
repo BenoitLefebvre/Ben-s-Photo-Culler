@@ -47,7 +47,7 @@
 mod apply;
 mod framing;
 mod marks;
-mod memory;
+pub(crate) mod memory;
 mod ratings;
 mod shown;
 mod track;
@@ -55,7 +55,7 @@ mod track;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -76,11 +76,6 @@ use ratings::{DueRetry, Ratings};
 /// The most that one `poll` applies, by number and by time.
 const POLL_COUNT: usize = 500;
 const POLL_TIME: Duration = Duration::from_millis(4);
-
-/// The most bytes of pixels to hold while a RAW is developed, which itself takes
-/// about 1 GB. What is on screen or next to it stays even if it is more. The rest
-/// is still there compressed.
-pub(crate) const DEVELOPING_LIMIT: usize = 600_000_000;
 
 /// How long `shutdown` waits for each save, within its limits.
 const SAVE_TIME: Duration = Duration::from_millis(50);
@@ -145,7 +140,6 @@ pub struct Library {
     ids: HashMap<PathBuf, PhotoId>,
     next_id: u32,
     last_revision: u64,
-    memory: Memory,
     ratings: Ratings,
     undo: UndoStack,
     /// What undo is still to be told, see `update_history`.
@@ -177,6 +171,7 @@ impl Library {
             queue: Queue::new(workers),
             decoder: Box::new(DecoderPool::new(cfg.decoder, workers)),
             cache: Cache::new(cfg.compressed_limit),
+            images: Mutex::new(Memory::new(cfg.memory_limit)),
             outbox: Arc::clone(&outbox),
         });
         for _ in 0..workers {
@@ -214,7 +209,6 @@ impl Library {
             ids: HashMap::new(),
             next_id: 0,
             last_revision: 0,
-            memory: Memory::new(cfg.memory_limit),
             ratings: Ratings::new(store, retries),
             undo: UndoStack::default(),
             learned: HashMap::new(),
@@ -244,7 +238,7 @@ impl Library {
         self.index.clear();
         self.states.clear();
         self.ids.clear();
-        self.memory.retain(|_| false);
+        self.tools.change_images(|images| images.retain(|_| false));
         self.undo = UndoStack::default();
         self.ratings.take_news();
         self.learned.clear();
@@ -280,32 +274,12 @@ impl Library {
                 break;
             }
         }
-        if let Some(size) = self.tools.queue.developing() {
-            self.make_room(size);
-        }
         self.update_history();
         if !self.finished.is_empty() {
             self.tools.outbox.wake();
         }
         self.ratings.load_more();
         has_changed
-    }
-
-    /// Drops images from memory while a RAW is developed at this size. Those of
-    /// photos on screen stay, or they would be loaded again at once.
-    fn make_room(&mut self, developing: Size) {
-        let (focused, visible, near) = (self.focused, &self.visible, &self.near);
-        let is_on_screen = |id| focused == Some(id) || visible.contains(&id);
-        if developing == Size::Large {
-            // Three could take more than the whole limit. They are asked for
-            // again, but wait until this is done, unlike beside a thumbnail.
-            self.memory
-                .retain(|(id, size, _)| size != Size::Full || is_on_screen(id));
-        }
-        // The large images of the photos next to it are asked for in every frame.
-        self.memory.trim(DEVELOPING_LIMIT, |(id, ..)| {
-            is_on_screen(id) || near.contains(&id)
-        });
     }
 
     /// The photos of the folder, sorted by path.
@@ -331,7 +305,7 @@ impl Library {
             return ImageState::Missing;
         };
         let look = state.look(look);
-        let mut image = self.memory.get((id, size, look));
+        let mut image = self.tools.images().get((id, size, look));
         if let Some((image, revision)) = &image
             && *revision == state.image_revision
         {
@@ -343,7 +317,7 @@ impl Library {
                 Look::Edited | Look::Developed => Look::Original,
                 Look::Original => Look::Edited,
             };
-            let earlier = self.memory.get((id, size, other));
+            let earlier = self.tools.images().get((id, size, other));
             image = earlier.filter(|(_, revision)| *revision != state.image_revision);
         }
         let missing = match state.failed.get(&(size, look)) {
@@ -374,10 +348,18 @@ impl Library {
         visible: &[PhotoId],
         near: &[PhotoId],
     ) {
-        self.memory.retain(|(id, size, _)| {
-            size != Size::Full || focused == Some(id) || near.contains(&id)
+        let is_same = (focused, visible, near) == (self.focused, &self.visible[..], &self.near[..]);
+        // Before the queue learns of it, so that it knows how much room there is.
+        self.tools.change_images(|images| {
+            images.retain(|(id, size, _)| {
+                size != Size::Full || focused == Some(id) || near.contains(&id)
+            });
+            if !is_same {
+                let photos = focused.iter().chain(visible).chain(near);
+                images.set_shown(photos.copied());
+            }
         });
-        if (focused, visible, near) == (self.focused, &self.visible[..], &self.near[..]) {
+        if is_same {
             return;
         }
         self.focused = focused;
@@ -536,5 +518,9 @@ impl Drop for Library {
     }
 }
 
+#[cfg(test)]
+mod limits;
+#[cfg(test)]
+mod pace;
 #[cfg(test)]
 mod tests;

@@ -1,7 +1,8 @@
 //! RAW files, read through LibRaw.
 
 use crate::{
-    Frame, ImageError, LinearBuf, NEARLY_FULL, RawInfo, SensorBuf, ThumbInfo, clipped_level, color,
+    Frame, ImageError, LinearBuf, NEARLY_FULL, PixelBuf, RawInfo, SensorBuf, ThumbInfo,
+    clipped_level, color,
 };
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
@@ -82,6 +83,8 @@ mod ffi {
             channels: *mut u32,
         ) -> c_int;
         pub fn shim_decode_copy(raw: *mut Raw, dst: *mut u16, row_bytes: usize) -> c_int;
+        pub fn shim_decode_rows(raw: *mut Raw, top: u32, rows: u32, dst: *mut u16) -> c_int;
+        pub fn shim_decode_free(raw: *mut Raw);
         pub fn shim_sensor(raw: *mut Raw, by: c_int, width: *mut u32, height: *mut u32) -> c_int;
         pub fn shim_sensor_copy(
             raw: *mut Raw,
@@ -174,6 +177,58 @@ impl RawFile {
     /// `half` halves both dimensions and is much faster.
     pub fn decode(&mut self, half: bool) -> Result<LinearBuf, ImageError> {
         self.attempt(|raw| raw.develop(half))
+    }
+
+    /// The same, but ready for display. `frame` tells which part of an image of
+    /// the given size to take. The image is never there twice, which would take
+    /// hundreds of megabytes more.
+    pub(crate) fn decode_p3(
+        &mut self,
+        half: bool,
+        frame: impl Fn((u32, u32)) -> Frame,
+    ) -> Result<PixelBuf, ImageError> {
+        self.attempt(|raw| {
+            let (width, height, channels) = raw.start_develop(half)?;
+            let image = match channels {
+                1 | 3 => raw.finish_p3(width, frame((width, height))),
+                n => Err(ImageError::Unsupported(format!("{n} color channels"))),
+            };
+            // SAFETY: the handle is open.
+            unsafe { ffi::shim_decode_free(raw.handle.as_ptr()) };
+            image
+        })
+    }
+
+    fn finish_p3(&mut self, width: u32, frame: Frame) -> Result<PixelBuf, ImageError> {
+        /// Enough for every core to have something to do.
+        const ROWS: u32 = 1024;
+        let mut rgb = Vec::with_capacity(frame.width as usize * frame.height as usize * 3);
+        let mut strip = LinearBuf {
+            width,
+            height: ROWS.min(frame.height),
+            rgb: Vec::new(),
+        };
+        strip.rgb = vec![0; width as usize * strip.height as usize * 3];
+        for done in (0..frame.height).step_by(ROWS as usize) {
+            let rows = ROWS.min(frame.height - done);
+            let samples = strip.rgb.as_mut_ptr();
+            // SAFETY: `strip` has room for at least `rows` rows of 3 samples for
+            // each pixel. The shim refuses rows that the image does not have.
+            check(unsafe {
+                ffi::shim_decode_rows(self.handle.as_ptr(), frame.top + done, rows, samples)
+            })?;
+            let part = Frame {
+                top: 0,
+                height: rows,
+                ..frame
+            };
+            rgb.extend(color::linear_to_p3(&strip, part).rgb);
+        }
+        Ok(PixelBuf {
+            width: frame.width,
+            height: frame.height,
+            rgb,
+        })
     }
 
     /// What the sensor measured inside [`RawInfo::frame`], unrotated, averaged
@@ -286,7 +341,8 @@ impl RawFile {
         Ok(SensorBuf { width, height, rgb })
     }
 
-    fn develop(&mut self, half: bool) -> Result<LinearBuf, ImageError> {
+    /// Gives the width, height and number of channels.
+    fn start_develop(&mut self, half: bool) -> Result<(u32, u32, u32), ImageError> {
         let (mut width, mut height, mut channels) = (0, 0, 0);
         // SAFETY: the handle is open and all outputs are writable.
         check(unsafe {
@@ -298,6 +354,11 @@ impl RawFile {
                 &mut channels,
             )
         })?;
+        Ok((width, height, channels))
+    }
+
+    fn develop(&mut self, half: bool) -> Result<LinearBuf, ImageError> {
+        let (width, height, channels) = self.start_develop(half)?;
         let row = width as usize * channels as usize;
         let mut samples = vec![0u16; row * height as usize];
         // SAFETY: `samples` holds `height` rows of `row` 16-bit samples, the

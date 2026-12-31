@@ -1,5 +1,6 @@
 //! What the worker threads have to do, and in what order.
 
+mod estimate;
 mod queue;
 mod render;
 

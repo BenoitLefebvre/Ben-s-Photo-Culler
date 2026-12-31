@@ -99,11 +99,12 @@ impl Textures {
     }
 
     /// To be called after the last `get` of each frame. Frees what has not been
-    /// drawn for longest, if there is too much.
-    pub fn end_frame(&mut self) {
+    /// drawn for longest, if there is too much together with `others` bytes of
+    /// textures that are held elsewhere.
+    pub fn end_frame(&mut self, others: usize) {
         let limit = self.memory_limit.unwrap_or(MEMORY_LIMIT);
         let bytes = |entry: &Entry| entry.texture.byte_size();
-        let mut total: usize = self.entries.values().map(bytes).sum();
+        let mut total = others + self.entries.values().map(bytes).sum::<usize>();
         if total <= limit {
             return;
         }
@@ -204,11 +205,25 @@ mod tests {
             ids
         };
         textures.frame = 3;
-        textures.end_frame();
+        textures.end_frame(0);
         assert_eq!(left(&textures), [2, 3]);
+        textures.end_frame(100);
+        assert_eq!(left(&textures), [3], "together with other textures");
+        let texture = textures.entries[&(PhotoId(3), Size::Grid, Look::Edited)]
+            .texture
+            .clone();
+        let entry = Entry {
+            texture,
+            source: Weak::new(),
+            is_halved: false,
+            last_frame: 2,
+        };
+        textures
+            .entries
+            .insert((PhotoId(2), Size::Grid, Look::Edited), entry);
         // What is on screen stays, even if it is too much.
         textures.memory_limit = Some(1);
-        textures.end_frame();
+        textures.end_frame(0);
         assert_eq!(left(&textures), [3]);
     }
 }

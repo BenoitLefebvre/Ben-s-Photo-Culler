@@ -20,48 +20,35 @@ pub struct WhitePoint {
     pub tint: Option<f32>,
 }
 
-/// Applies the settings to a preview. `as_shot` is the camera's white balance;
-/// without it, white balance changes are left out.
-pub fn develop_preview(src: &PixelBuf, p: &Params, as_shot: Option<WhitePoint>) -> PixelBuf {
+/// Applies the settings to a preview, in place. `as_shot` is the camera's white
+/// balance; without it, white balance changes are left out.
+pub fn develop_preview(mut src: PixelBuf, p: &Params, as_shot: Option<WhitePoint>) -> PixelBuf {
     if p.is_identity() || src.rgb.is_empty() {
-        return src.clone();
+        return src;
     }
     let develop = Developer::new(p, as_shot);
-    let area = AreaTone::new(src, p, &develop);
+    let area = AreaTone::new(&src, p, &develop);
     let encode = encode_table();
     let width = src.width as usize;
 
-    let mut rgb = vec![0; src.rgb.len()];
-    rgb.par_chunks_exact_mut(width * 3)
-        .zip(src.rgb.par_chunks_exact(width * 3))
-        .enumerate()
-        .for_each(|(y, (out, row))| {
-            let gains = area.as_ref().map(|area| area.row(y));
-            for (x, (out, pixel)) in out
-                .as_chunks_mut::<3>()
-                .0
-                .iter_mut()
-                .zip(row.as_chunks::<3>().0)
-                .enumerate()
-            {
-                let mut c = develop.exposed(pixel);
-                if let Some(gains) = &gains {
-                    // Up to where the first channel is full: beyond that, the
-                    // others would catch up and the color would fade.
-                    let room = c[0].max(c[1]).max(c[2]).recip();
-                    let gain = gains.at(x, root_luma(c)).min(room);
-                    c = c.map(|v| (v * gain).min(1.0));
-                }
-                for (out, v) in out.iter_mut().zip(develop.finished(c)) {
-                    *out = encode[(v * TABLE_SIZE as f32 + 0.5) as usize];
-                }
+    let rows = src.rgb.par_chunks_exact_mut(width * 3).enumerate();
+    rows.for_each(|(y, row)| {
+        let gains = area.as_ref().map(|area| area.row(y));
+        for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let mut c = develop.exposed(pixel);
+            if let Some(gains) = &gains {
+                // Up to where the first channel is full: beyond that, the
+                // others would catch up and the color would fade.
+                let room = c[0].max(c[1]).max(c[2]).recip();
+                let gain = gains.at(x, root_luma(c)).min(room);
+                c = c.map(|v| (v * gain).min(1.0));
             }
-        });
-    PixelBuf {
-        width: src.width,
-        height: src.height,
-        rgb,
-    }
+            for (out, v) in pixel.iter_mut().zip(develop.finished(c)) {
+                *out = encode[(v * TABLE_SIZE as f32 + 0.5) as usize];
+            }
+        }
+    });
+    src
 }
 
 /// Everything that depends on the settings but not on the picture. Colors
@@ -655,7 +642,7 @@ mod tests {
     }
 
     fn develop(src: &PixelBuf, p: &Params) -> PixelBuf {
-        let out = develop_preview(src, p, None);
+        let out = develop_preview(src.clone(), p, None);
         assert_eq!((out.width, out.height), (src.width, src.height));
         assert_eq!(out.rgb.len(), src.rgb.len());
         out
@@ -670,7 +657,7 @@ mod tests {
     }
 
     fn color_at(src: [u8; 3], p: &Params, as_shot: Option<WhitePoint>) -> [f32; 3] {
-        let out = develop_preview(&flat(src), p, as_shot);
+        let out = develop_preview(flat(src), p, as_shot);
         [0, 1, 2].map(|i| f32::from(out.rgb[i]))
     }
 
@@ -997,7 +984,7 @@ mod tests {
                 ..Params::default()
             };
             for src in [ramp(), flat(SKIN), flat([3, 200, 90])] {
-                let out = develop_preview(&src, &same, as_shot);
+                let out = develop_preview(src.clone(), &same, as_shot);
                 let close = src
                     .rgb
                     .iter()

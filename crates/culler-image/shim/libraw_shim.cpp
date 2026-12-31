@@ -1,6 +1,8 @@
 #include "libraw_shim.h"
 
 #include <libraw.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -144,6 +146,21 @@ void fill_info(const Reader &lib, shim_info &info) {
   fill_frame(lib, info);
 }
 
+// To be called just before a large block is freed. The allocator of macOS keeps
+// such blocks, and the system goes on charging the process for their content,
+// which can be a gigabyte.
+void discard(void *block, size_t size) {
+#ifdef MADV_FREE_REUSABLE
+  const uintptr_t page = getpagesize();
+  const uintptr_t start = (reinterpret_cast<uintptr_t>(block) + page - 1) / page * page;
+  const uintptr_t end = (reinterpret_cast<uintptr_t>(block) + size) / page * page;
+  if (block && end > start)
+    madvise(reinterpret_cast<void *>(start), end - start, MADV_FREE_REUSABLE);
+#else
+  (void)block, (void)size;
+#endif
+}
+
 int unpack(shim_raw *raw) {
   if (raw->unpacked)
     return 0;
@@ -275,6 +292,9 @@ int shim_open(const char *path, shim_raw **out, shim_info *info) {
 
 void shim_close(shim_raw *raw) {
   guarded([&] {
+    const auto &data = raw->lib.imgdata.rawdata;
+    if (data.raw_image)
+      discard(data.raw_image, size_t(data.sizes.raw_pitch) * data.sizes.raw_height);
     delete raw;
     return 0;
   });
@@ -337,6 +357,32 @@ int shim_decode_copy(shim_raw *raw, uint16_t *dst, size_t row_bytes) {
     raw->lib.free_image();
     return err;
   });
+}
+
+// What copy_mem_image does with the settings of shim_decode: nothing is turned,
+// and the curve is a straight line.
+int shim_decode_rows(shim_raw *raw, uint32_t top, uint32_t rows, uint16_t *dst) {
+  return guarded([&]() -> int {
+    const auto &data = raw->lib.imgdata;
+    const uint32_t width = data.sizes.width;
+    if (!data.image || data.sizes.flip)
+      return LIBRAW_OUT_OF_ORDER_CALL;
+    if (top > data.sizes.height || rows > data.sizes.height - top)
+      return LIBRAW_BAD_CROP;
+    const bool is_gray = data.idata.colors == 1;
+    const ushort(*from)[4] = data.image + size_t(top) * width;
+    for (size_t left = size_t(rows) * width; left; left--, from++, dst += 3) {
+      for (int c = 0; c < 3; c++)
+        dst[c] = (*from)[is_gray ? 0 : c];
+    }
+    return 0;
+  });
+}
+
+void shim_decode_free(shim_raw *raw) {
+  const auto &data = raw->lib.imgdata;
+  discard(data.image, size_t(data.sizes.width) * data.sizes.height * sizeof(*data.image));
+  raw->lib.free_image();
 }
 
 int shim_sensor(shim_raw *raw, int by, uint32_t *width, uint32_t *height) {

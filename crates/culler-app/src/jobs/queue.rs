@@ -5,7 +5,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use culler_core::PhotoId;
 
-use super::{Job, Look, Size, TASKS, Task};
+use super::{Job, Look, Size, TASKS, Task, estimate};
 
 /// Lower is sooner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -31,6 +31,13 @@ type JobKey = (PhotoId, Task);
 /// that it is done alone: two would go over the app's limit of 4 GB once the
 /// images held in memory have reached theirs.
 const LARGE_LIMIT: usize = 2;
+
+/// The bytes for images held in memory and for all work together. The app is to
+/// stay below 4 GB with its helpers. Of that, 1 GB goes to compressed images,
+/// 0.5 GB to textures, 0.2 GB to the programs themselves, and 0.2 GB is spare.
+const ROOM: usize = 2_100_000_000;
+/// The most bytes of images to hold while a RAW is developed at `Size::Large`.
+const DEVELOPING_LIMIT: usize = 600_000_000;
 
 /// The jobs waiting to be done. Every image or metadata is in it at most once,
 /// from the time it is asked for until the library has the result.
@@ -64,7 +71,16 @@ struct State {
     /// Those that develop a RAW, and whether one does so at `Size::Large`.
     developing: usize,
     developing_large: bool,
+    /// What each job being done takes.
+    taken: HashMap<(JobKey, u64), Taken>,
+    /// The bytes of images that must stay in memory.
+    held: usize,
     closed: bool,
+}
+
+struct Taken {
+    bytes: usize,
+    is_quick: bool,
 }
 
 struct Waiting {
@@ -72,6 +88,8 @@ struct Waiting {
     wanted: bool,
     /// It is known to take much memory.
     large: bool,
+    /// What it takes, by estimate.
+    bytes: usize,
 }
 
 /// How a job counts while it is being done.
@@ -139,6 +157,8 @@ impl State {
     /// The first job that can be done now.
     fn first_allowed(&self, ahead_limit: usize) -> Option<(Order, Place)> {
         let mut room = LARGE_LIMIT - self.large;
+        let free = ROOM.saturating_sub(self.held + self.work());
+        let is_quick_free = !self.taken.values().any(|taken| taken.is_quick);
         for (&order, waiting) in &self.waiting {
             let is_ahead = matches!(order.0, Rank::Near | Rank::Background);
             let place = waiting.place(is_ahead);
@@ -158,9 +178,22 @@ impl State {
                 // finish instead of starting what comes after this.
                 return None;
             }
+            // The photo being viewed gets its quick images one by one even
+            // beside work that leaves no room, or moving on would have to wait
+            // for that. And what never fits is done alone.
+            let is_urgent = order.0 == Rank::Focused && place.share() == 0 && is_quick_free;
+            if waiting.bytes > free && self.busy > 0 && !is_urgent {
+                // Smaller ones must not pass it either.
+                return None;
+            }
             return Some((order, place));
         }
         None
+    }
+
+    /// The bytes that all work takes.
+    fn work(&self) -> usize {
+        self.taken.values().map(|taken| taken.bytes).sum()
     }
 
     fn enter(&mut self, place: Place) {
@@ -181,7 +214,8 @@ impl State {
         self.large_ahead &= !(place.is_ahead() && place.share() > 0);
     }
 
-    fn insert(&mut self, new: Waiting) {
+    fn insert(&mut self, mut new: Waiting) {
+        new.bytes = estimate::bytes(&new.job, new.large);
         let Waiting { job, wanted, .. } = &new;
         let wanted = *wanted;
         let (rank, position) = match self.ranks.get(&job.photo) {
@@ -238,6 +272,7 @@ impl Queue {
             job,
             wanted: wanted || old.as_ref().is_some_and(|old| old.wanted),
             large: old.is_some_and(|old| old.large),
+            bytes: 0,
         });
         drop(state);
         self.changed.notify_one();
@@ -297,6 +332,8 @@ impl Queue {
     /// gives way to the photo being viewed once it is read. Of those that take
     /// much, no more are given than the decoder does at once. Developing a RAW
     /// leaves one worker free as well, even if the user waits for it.
+    ///
+    /// All of it together, with the images that must stay, keeps within `ROOM`.
     pub fn next(&self) -> Option<(Job, Place)> {
         let mut state = self.lock();
         loop {
@@ -304,13 +341,21 @@ impl Queue {
                 return None;
             }
             if let Some((order, place)) = state.first_allowed(self.ahead_limit)
-                && let Some(Waiting { job, wanted, .. }) = state.waiting.remove(&order)
+                && let Some(waiting) = state.waiting.remove(&order)
             {
+                let Waiting {
+                    job, wanted, bytes, ..
+                } = waiting;
                 let key = (job.photo, job.task);
                 state.orders.remove(&key);
                 state.started.insert((key, job.revision), wanted);
                 state.enter(place);
-                if place.share() > 0 {
+                let taken = Taken {
+                    bytes,
+                    is_quick: place.share() == 0,
+                };
+                state.taken.insert((key, job.revision), taken);
+                if place.share() > 0 || state.first_allowed(self.ahead_limit).is_some() {
                     // There may be room for one more, or others may have waited
                     // for this to go first.
                     self.changed.notify_all();
@@ -324,9 +369,33 @@ impl Queue {
         }
     }
 
+    /// How many bytes of images can be held beside the work being done. Those
+    /// that must stay may be more.
+    pub fn room_for_images(&self) -> usize {
+        let state = self.lock();
+        let room = ROOM.saturating_sub(state.work());
+        match state.developing_large {
+            true => room.min(DEVELOPING_LIMIT),
+            false => room,
+        }
+    }
+
+    /// Says how many bytes of images must stay in memory. Work has to do with
+    /// the rest.
+    pub fn set_held(&self, bytes: usize) {
+        let mut state = self.lock();
+        let has_more_room = bytes < std::mem::replace(&mut state.held, bytes);
+        drop(state);
+        if has_more_room {
+            self.changed.notify_all();
+        }
+    }
+
     /// Ends a job that `next` gave.
-    pub fn done(&self, place: Place) {
-        self.lock().leave(place);
+    pub fn done(&self, job: &Job, place: Place) {
+        let mut state = self.lock();
+        state.leave(place);
+        state.taken.remove(&((job.photo, job.task), job.revision));
         // The worker itself looks for more, and there is room for only one.
     }
 
@@ -339,6 +408,7 @@ impl Queue {
         let mut state = self.lock();
         state.leave(place);
         let key = (job.photo, job.task);
+        state.taken.remove(&(key, job.revision));
         // As in `prioritize`, what the user has left is no longer wanted.
         let is_left = !state.ranks.is_empty() && !state.ranks.contains_key(&job.photo);
         // If neither is true, it is out of date.
@@ -351,12 +421,13 @@ impl Queue {
                 job,
                 wanted,
                 large: true,
+                bytes: 0,
             });
         }
     }
 
-    /// The largest size at which a RAW is being developed, which takes much
-    /// memory.
+    /// The largest size at which a RAW is being developed.
+    #[cfg(test)]
     pub fn developing(&self) -> Option<Size> {
         let state = self.lock();
         match state.developing {
@@ -427,6 +498,8 @@ impl Queue {
             large: state.large,
             developing: state.developing,
             developing_large: state.developing_large,
+            taken: std::mem::take(&mut state.taken),
+            held: state.held,
             ..State::default()
         };
         drop(state);
@@ -481,8 +554,16 @@ mod tests {
     /// The next job, which then no longer counts against the limits.
     fn start(queue: &Queue) -> Job {
         let (job, place) = queue.next().unwrap();
-        queue.done(place);
+        queue.done(&job, place);
         job
+    }
+
+    /// Ends some job of this kind. Its bytes no longer count, nor do those of the
+    /// others, which matters only to tests that call `done`.
+    fn end(queue: &Queue, place: Place) {
+        let mut state = queue.lock();
+        state.leave(place);
+        state.taken.clear();
     }
 
     /// Everything waiting, in the order in which it would be done.
@@ -607,7 +688,7 @@ mod tests {
             let (job, place) = third.join().unwrap();
             assert_eq!((job.photo, place), (PhotoId(4), Place::Now));
         });
-        queue.done(Place::Ahead);
+        end(&queue, Place::Ahead);
         assert_eq!(queue.next().unwrap().0.photo, PhotoId(3));
         // A single worker has to do everything.
         let queue = Queue::new(1);
@@ -633,7 +714,7 @@ mod tests {
         queue.prioritize(Some(PhotoId(3)), &[], &[]);
         let (focused, place) = queue.next().unwrap();
         assert_eq!((focused.photo, place), (PhotoId(3), Place::LargeNow));
-        queue.done(Place::LargeAhead);
+        end(&queue, Place::LargeAhead);
         let (second, place) = queue.next().unwrap();
         assert_eq!((second.photo, place), (PhotoId(2), Place::LargeAhead));
     }
@@ -655,7 +736,7 @@ mod tests {
         queue.put(job(8, LARGE), true);
         assert_eq!(start(&queue).task, LARGE);
         let (_, place) = busy.remove(0);
-        queue.done(place);
+        end(&queue, place);
         let (next, _) = queue.next().unwrap();
         assert_eq!((next.photo, next.task), (PhotoId(8), FULL));
         assert_eq!(order(&queue), [], "the others are not wanted any more");
@@ -694,7 +775,7 @@ mod tests {
         queue.put_back(large, Place::Ahead);
         let (large, place) = queue.next().unwrap();
         assert!(queue.is_wanted(&large));
-        queue.done(place);
+        end(&queue, place);
 
         queue.put(job(2, GRID), false);
         let (old, _) = queue.next().unwrap();
@@ -797,9 +878,9 @@ mod tests {
         queue.prioritize(Some(PhotoId(4)), &ids(&[1, 2, 3, 4, 5]), &[]);
         queue.put(job(4, RAW_LARGE), true);
         queue.put(job(5, RAW_LARGE), true);
-        queue.done(first);
+        end(&queue, first);
         assert_eq!(take(&queue), None);
-        queue.done(second);
+        end(&queue, second);
         let (photo, task, large) = take(&queue).unwrap();
         assert_eq!((photo, task), (4, RAW_LARGE));
         assert_eq!(queue.developing(), Some(Size::Large));
@@ -807,7 +888,7 @@ mod tests {
         // Quick work goes on beside it.
         queue.put(job(5, LARGE), true);
         assert_eq!(take(&queue).unwrap(), (5, LARGE, Place::Now));
-        queue.done(large);
+        end(&queue, large);
         assert_eq!(queue.developing(), None);
         assert_eq!(take(&queue).unwrap().0, 3);
         assert_eq!(take(&queue), None);
@@ -822,13 +903,13 @@ mod tests {
         let (_, _, full) = take(&queue).unwrap();
         queue.put(job(1, RAW_LARGE), true);
         assert_eq!(take(&queue), None);
-        queue.done(full);
+        end(&queue, full);
         let (_, task, place) = take(&queue).unwrap();
         assert_eq!(task, RAW_LARGE);
         queue.put(job(1, FULL), true);
         queue.put(job(2, FULL), true);
         assert_eq!(take(&queue).map(|job| job.1), None);
-        queue.done(place);
+        end(&queue, place);
         assert_eq!(take(&queue).unwrap().1, FULL);
     }
 
@@ -845,7 +926,7 @@ mod tests {
         assert_eq!(take(&queue), None);
         queue.prioritize(None, &ids(&[3]), &[]);
         assert_eq!(take(&queue).unwrap().0, 3);
-        queue.done(place);
+        end(&queue, place);
         assert_eq!(take(&queue).unwrap().0, 2);
     }
 
@@ -866,11 +947,11 @@ mod tests {
         queue.put(job(3, GRID), true);
         let (photo, task, place) = take(&queue).unwrap();
         assert_eq!((photo, task), (3, GRID));
-        queue.done(place);
+        end(&queue, place);
         std::thread::scope(|scope| {
             // Waits, although there is something to do.
             let idle = scope.spawn(|| queue.next().unwrap().0);
-            queue.done(busy.pop().unwrap());
+            end(&queue, busy.pop().unwrap());
             let (first, _) = queue.next().unwrap();
             let second = idle.join().unwrap();
             let mut both = [(first.photo.0, first.task), (second.photo.0, second.task)];
@@ -898,7 +979,7 @@ mod tests {
         assert!(!queue.is_waited_for(&started));
         queue.put(job(1, RAW_LARGE), true);
         assert!(queue.is_waited_for(&started), "it is back");
-        queue.done(place);
+        end(&queue, place);
         queue.received(&started);
         assert_eq!(order(&queue), []);
     }
@@ -940,5 +1021,116 @@ mod tests {
         assert!(found.recv_timeout(wait(200)).is_err());
         queue.forget(PhotoId(1));
         assert_eq!(found.recv_timeout(wait(20_000)), Ok(Some(PhotoId(2))));
+    }
+
+    /// Of a RAW photo with this many megapixels.
+    fn sized(photo: u32, task: Task, megapixels: u32) -> Job {
+        let plain = job(photo, task);
+        Job {
+            source: Arc::new(Source {
+                path: "a.raf".into(),
+                root: Arc::clone(&plain.source.root),
+                ..*plain.source
+            }),
+            dimensions: Some((megapixels * 1000, 1000)),
+            ..plain
+        }
+    }
+
+    /// Takes all that can be done now.
+    fn take_all(queue: &Queue) -> Vec<(Job, Place)> {
+        let is_free = || queue.lock().first_allowed(queue.ahead_limit).is_some();
+        std::iter::from_fn(|| is_free().then(|| queue.next().unwrap())).collect()
+    }
+
+    fn photos(taken: &[(Job, Place)]) -> Vec<u32> {
+        taken.iter().map(|(job, _)| job.photo.0).collect()
+    }
+
+    #[test]
+    fn work_and_images_stay_within_their_room() {
+        let queue = Queue::new(8);
+        queue.prioritize(None, &ids(&[1, 2, 3]), &[]);
+        for photo in 1..4 {
+            queue.put(sized(photo, FULL, 50), true);
+        }
+        let two = take_all(&queue);
+        assert_eq!(photos(&two), [1, 2]);
+        assert!(queue.lock().work() < ROOM);
+        assert_eq!(queue.room_for_images(), ROOM - 2 * 50_000_000 * 14);
+        for (job, place) in &two {
+            queue.done(job, *place);
+        }
+        assert_eq!(queue.room_for_images(), ROOM);
+        queue.clear();
+        // The largest fit only one by one.
+        for photo in 1..4 {
+            queue.put(sized(photo, FULL, 102), true);
+        }
+        let one = take_all(&queue);
+        assert_eq!(photos(&one), [1]);
+        queue.done(&one[0].0, one[0].1);
+        assert_eq!(photos(&take_all(&queue)), [2]);
+    }
+
+    #[test]
+    fn work_waits_for_images_that_must_stay() {
+        let queue = Arc::new(Queue::new(8));
+        queue.prioritize(Some(PhotoId(1)), &[], &ids(&[2]));
+        queue.set_held(1_000_000_000);
+        queue.put(job(9, GRID), false);
+        let small = take_all(&queue);
+        queue.put(sized(2, FULL, 102), true);
+        queue.put(job(8, GRID), false);
+        assert!(take_all(&queue).is_empty(), "nothing smaller passes");
+        // A sleeping worker is woken when an image goes.
+        let (sender, found) = std::sync::mpsc::channel();
+        let idle = Arc::clone(&queue);
+        std::thread::spawn(move || sender.send(idle.next().unwrap()));
+        let wait = std::time::Duration::from_millis;
+        assert!(found.recv_timeout(wait(200)).is_err());
+        queue.set_held(400_000_000);
+        let (first, place) = found.recv_timeout(wait(20_000)).expect("not woken");
+        assert_eq!(first.photo, PhotoId(2));
+        queue.done(&first, place);
+        let (job, place) = &small[0];
+        queue.done(job, *place);
+        // What never fits is done alone.
+        queue.set_held(2 * ROOM);
+        queue.clear();
+        queue.put(sized(1, FULL, 200), true);
+        queue.put(sized(1, GRID, 200), true);
+        assert_eq!(take_all(&queue).len(), 1);
+    }
+
+    #[test]
+    fn moving_on_does_not_wait_for_room() {
+        let queue = Queue::new(8);
+        queue.prioritize(Some(PhotoId(1)), &[], &[]);
+        queue.set_held(800_000_000);
+        queue.put(sized(1, FULL, 102), true);
+        assert_eq!(take_all(&queue).len(), 1);
+        queue.prioritize(Some(PhotoId(2)), &[], &ids(&[3]));
+        for photo in [2, 3] {
+            queue.put(sized(photo, LARGE, 102), true);
+        }
+        queue.put(sized(2, GRID, 102), true);
+        // One at a time, or they would add up while somebody steps along.
+        let first = take_all(&queue);
+        assert_eq!((photos(&first), first[0].0.task), (vec![2], GRID));
+        queue.done(&first[0].0, first[0].1);
+        let second = take_all(&queue);
+        assert_eq!((photos(&second), second[0].0.task), (vec![2], LARGE));
+    }
+
+    #[test]
+    fn a_large_photo_being_developed_leaves_less_room_for_images() {
+        let queue = Queue::new(8);
+        queue.prioritize(Some(PhotoId(1)), &[], &[]);
+        queue.put(sized(1, RAW_LARGE, 45), true);
+        let (job, place) = queue.next().unwrap();
+        assert_eq!(queue.room_for_images(), DEVELOPING_LIMIT);
+        queue.done(&job, place);
+        assert_eq!(queue.room_for_images(), ROOM);
     }
 }

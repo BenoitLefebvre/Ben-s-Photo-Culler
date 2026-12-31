@@ -14,7 +14,7 @@ use culler_core::PhotoId;
 
 use crate::app;
 use crate::library::{LibraryConfig, Size};
-use memory::Sampler;
+pub(crate) use memory::Sampler;
 pub use report::{FirstImages, Memory, Report, Times};
 use view::{Found, View};
 

@@ -7,7 +7,7 @@ use culler_xmp::{Change, Rating, XmpData, parse};
 use tempfile::TempDir;
 
 use super::*;
-use crate::jobs::{Job, Source};
+use crate::jobs::{Job, Made, Source};
 use crate::sidecars::SidecarEvent;
 use crate::watch::Changes;
 
@@ -344,6 +344,7 @@ fn room_for_developing_is_not_made_on_screen() {
         decoder: Box::new(DecoderPool::new("/does/not/exist".into(), 1)),
         cache: Cache::new(1),
         outbox: Arc::clone(&library.tools.outbox),
+        images: Mutex::new(Memory::new(1_500_000_000)),
     });
     library.set_priority(Some(ids[0]), &ids[1..2], &ids[2..3]);
     // Each counts, but the test itself needs the memory only once.
@@ -363,10 +364,12 @@ fn room_for_developing_is_not_made_on_screen() {
         // Used last, but not to be seen.
         (ids[3], Size::Large, &big),
     ];
-    let mut kept_while = |developing: Option<Size>| {
+    let kept_while = |developing: Option<Size>| {
         for (id, size, image) in &images {
             let key = (*id, *size, Look::Original);
-            library.memory.insert(key, Arc::clone(image), 1);
+            library
+                .tools
+                .change_images(|images| images.insert(key, Arc::clone(image), 1));
         }
         let place = developing.map(|size| {
             let source = Source {
@@ -386,25 +389,60 @@ fn room_for_developing_is_not_made_on_screen() {
                 dimensions: None,
             };
             library.tools.queue.put(job, true);
-            let (job, place) = library.tools.queue.next().unwrap();
+            let (job, place) = library.tools.next().unwrap();
             library.tools.queue.received(&job);
-            place
+            (job, place)
         });
-        library.poll();
         let kept = images.map(|(id, size, _)| {
             let key = (id, size, Look::Original);
-            library.memory.get(key).is_some()
+            library.tools.images().get(key).is_some()
         });
-        if let Some(place) = place {
-            library.tools.queue.done(place);
+        if let Some((job, place)) = place {
+            library.tools.queue.done(&job, place);
         }
         kept
     };
-    // Every pixel of the neighbour is only a head start.
-    let large = [true, true, true, false, true, false];
+    // Those next to it are asked for in every frame too.
+    let large = [true, true, true, true, true, false];
     assert_eq!(kept_while(Some(Size::Large)), large);
-    // Beside a thumbnail it would be decoded again at once.
-    let small = [true, true, true, true, true, false];
-    assert_eq!(kept_while(Some(Size::Grid)), small);
+    assert_eq!(kept_while(Some(Size::Grid)), [true; 6]);
     assert_eq!(kept_while(None), [true; 6]);
+}
+
+#[test]
+fn an_image_that_has_arrived_is_no_longer_on_its_way() {
+    let folder = tempfile::tempdir().unwrap();
+    let config = LibraryConfig::new("/does/not/exist".into());
+    let mut library = Library::new(config, Arc::new(|| {}));
+    library.open(folder.path().to_owned(), false);
+    let image = Arc::new(PixelBuf {
+        rgb: vec![0; 300],
+        ..PixelBuf::default()
+    });
+    library.tools.change_images(|images| images.expect(300));
+    assert_eq!(library.tools.images().held(), 300);
+    // Also if the photo is gone.
+    library.apply(Finished::Image {
+        job: Job {
+            photo: PhotoId(7),
+            task: Task::Image(Size::Full, Look::Original),
+            revision: 1,
+            fill: false,
+            source: Arc::new(Source {
+                path: PathBuf::new(),
+                root: Path::new("").into(),
+                is_recursive: false,
+                size: 0,
+                modified: SystemTime::UNIX_EPOCH,
+            }),
+            recipe: Arc::default(),
+            dimensions: None,
+        },
+        result: Ok(Made::Pixels {
+            image,
+            look: Look::Original,
+        }),
+        decoded: true,
+    });
+    assert_eq!(library.tools.images().held(), 0);
 }

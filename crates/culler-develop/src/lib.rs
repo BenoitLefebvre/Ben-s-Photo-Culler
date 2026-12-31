@@ -16,7 +16,7 @@ mod tones;
 
 pub use cpu::{WhitePoint, develop_preview};
 pub use exposure::{Clip, ClipMask, Histogram, clip_mask, histogram};
-pub use geometry::{Geometry, apply_geometry, map_area, map_point, output_size};
+pub use geometry::{Geometry, apply_geometry, into_geometry, map_area, map_point, output_size};
 pub use params::{Badge, Hsl, Parametric, Params, Sharpening, badge, not_shown};
 pub use raw::{
     Camera, LensLight, camera, corner_light, develop_raw, is_developed, sensor_edge, sensor_part,

@@ -246,6 +246,15 @@ pub fn apply_geometry(src: &PixelBuf, g: &Geometry, max_edge: Option<u32>) -> Pi
     orient(cropped, g.orientation)
 }
 
+/// The same, without a copy of the pixels where they stay as they are.
+pub fn into_geometry(src: PixelBuf, g: &Geometry, max_edge: Option<u32>) -> PixelBuf {
+    let frame = Frame::new((src.width, src.height), g.crop.as_ref());
+    if g.crop.is_none() && frame.size(max_edge) == (src.width, src.height) {
+        return orient(src, g.orientation);
+    }
+    apply_geometry(&src, g, max_edge)
+}
+
 /// Cuts out the frame, turns it straight and scales it to `size`.
 pub(crate) fn crop_and_scale<T: Channel>(
     src: View<T>,
@@ -480,6 +489,23 @@ mod tests {
 
     fn reds(image: &PixelBuf) -> Vec<u8> {
         image.rgb.chunks(3).map(|p| p[0]).collect()
+    }
+
+    #[test]
+    fn an_image_given_away_comes_out_the_same() {
+        let source = image(40, 30, |x, y| [x as u8 * 5, y as u8 * 7, 90]);
+        let mut all: Vec<_> = (0..=9).map(plain).collect();
+        all.push(crop(0.0, 0.0, 1.0, 1.0, 0.0));
+        all.push(crop(0.2, 0.1, 0.8, 0.9, 3.0));
+        for geometry in all {
+            for edge in [None, Some(100), Some(40), Some(17)] {
+                let expected = apply_geometry(&source, &geometry, edge);
+                let found = into_geometry(source.clone(), &geometry, edge);
+                assert_eq!(found, expected, "{geometry:?} {edge:?}");
+            }
+        }
+        let nothing = into_geometry(PixelBuf::default(), &plain(6), Some(9));
+        assert_eq!(nothing, PixelBuf::default());
     }
 
     /// The crop of a rectangle turned by `angle` around `centre`, from the

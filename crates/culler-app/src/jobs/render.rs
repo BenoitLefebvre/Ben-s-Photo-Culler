@@ -4,18 +4,19 @@
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use culler_core::{FileKind, kind_of};
 use culler_develop::{
-    Geometry, Params, WhitePoint, apply_geometry, develop_preview, develop_raw, match_tones,
-    output_size, sensor_edge, sensor_part, uses_lens_profile, white_balance,
+    Geometry, Params, WhitePoint, apply_geometry, develop_preview, develop_raw, into_geometry,
+    match_tones, output_size, sensor_edge, sensor_part, uses_lens_profile, white_balance,
 };
 use culler_image::{Decoded, DecoderPool, Frame, ImageError, Metadata, PixelBuf, Sensor, Want};
 use culler_xmp::XmpData;
 
 use super::{Finished, Job, Look, Made, Outbox, Place, Problem, Queue, Recipe, Size, Source, Task};
 use crate::cache::{self, Cache};
+use crate::library::memory::Memory;
 
 /// Reads photo files. See [`DecoderPool`], which tests replace.
 pub(crate) trait Decoder: Send + Sync {
@@ -69,11 +70,14 @@ pub(crate) struct Tools {
     pub decoder: Box<dyn Decoder>,
     pub cache: Cache,
     pub outbox: Arc<Outbox>,
+    /// Shared with the library, so that work makes room for itself. The library
+    /// cannot do that while the window is hidden.
+    pub images: Mutex<Memory>,
 }
 
 /// Does jobs until the queue is closed.
 pub(crate) fn work(tools: &Tools) {
-    while let Some((job, place)) = tools.queue.next() {
+    while let Some((job, place)) = tools.next() {
         let finished = match job.task {
             Task::Metadata => Finished::Metadata {
                 result: guarded(|| tools.metadata(&job.source)),
@@ -84,6 +88,7 @@ pub(crate) fn work(tools: &Tools) {
                 let image = guarded(|| tools.make(&job, size, look, place, &mut decoded));
                 let Some(image) = image.transpose() else {
                     tools.queue.put_back(job, place);
+                    tools.fit_images();
                     continue;
                 };
                 let image = match image {
@@ -102,7 +107,7 @@ pub(crate) fn work(tools: &Tools) {
                 }
             }
         };
-        tools.queue.done(place);
+        tools.done(&finished, place);
         tools.outbox.send(finished);
     }
 }
@@ -115,6 +120,47 @@ fn guarded<T>(work: impl FnOnce() -> Result<T, Problem>) -> Result<T, Problem> {
 }
 
 impl Tools {
+    /// The next job, once there is room for it.
+    pub fn next(&self) -> Option<(Job, Place)> {
+        let next = self.queue.next();
+        self.fit_images();
+        next
+    }
+
+    /// Ends a job that `next` gave.
+    pub fn done(&self, finished: &Finished, place: Place) {
+        let (Finished::Metadata { job, .. } | Finished::Image { job, .. }) = finished else {
+            return;
+        };
+        if let Finished::Image { result, .. } = finished
+            && let Ok(Made::Pixels { image, .. }) = result
+        {
+            self.change_images(|images| images.expect(image.rgb.len()));
+        }
+        self.queue.done(job, place);
+        self.fit_images();
+    }
+
+    fn fit_images(&self) {
+        self.change_images(|images| images.set_limit(self.queue.room_for_images()));
+    }
+
+    /// To look at the images held in memory. Only ever for a moment.
+    pub fn images(&self) -> MutexGuard<'_, Memory> {
+        self.images.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// To add or remove some.
+    pub fn change_images(&self, change: impl FnOnce(&mut Memory)) {
+        let mut images = self.images();
+        change(&mut images);
+        self.queue.set_held(images.held());
+        let dropped = images.take_dropped();
+        drop(images);
+        // Freeing hundreds of megabytes takes time.
+        drop(dropped);
+    }
+
     fn metadata(&self, source: &Source) -> Result<(Arc<Metadata>, Option<XmpData>), Problem> {
         let metadata = self.decoder.metadata(&source.path);
         let metadata = metadata.map_err(|error| problem(source, &error))?;
@@ -172,15 +218,17 @@ impl Tools {
         if size == Size::Full {
             self.give_camera_tones(source, &mut decoded);
         }
-        let mut image = apply_geometry(
-            &decoded.pixels,
+        let as_shot = as_shot(&decoded);
+        // This ends the pixels as they were, which can be far more.
+        let mut image = into_geometry(
+            decoded.pixels,
             &geometry(&job.recipe, decoded.orientation),
             size.max_edge(),
         );
         if look == Look::Edited
             && let Some(params) = &job.recipe.params
         {
-            image = develop_preview(&image, params, as_shot(&decoded));
+            image = develop_preview(image, params, as_shot);
         }
         // A file that changed meanwhile is not the one the key names. The
         // folder watch reports it, and then it is decoded again.
@@ -206,8 +254,6 @@ impl Tools {
             // Not offered yet: it would take far more memory than is planned for.
             return Ok(Some(Made::NotDevelopable));
         };
-        // So that the library makes room.
-        self.outbox.wake();
         // Also if it fails: that this cannot be developed is a result as well,
         // which is worth nothing if the file was not the photo.
         *used_decoder = true;
@@ -336,7 +382,7 @@ fn geometry(recipe: &Recipe, orientation: u8) -> Geometry {
 
 /// How long the longer side of a photo of these proportions must be so that
 /// its crop has a side of `edge`.
-fn source_edge((width, height): (u32, u32), recipe: &Recipe, edge: u32) -> u32 {
+pub(super) fn source_edge((width, height): (u32, u32), recipe: &Recipe, edge: u32) -> u32 {
     /// Large, so that rounding to pixels does not matter.
     const LONG: u64 = 900_000;
     let long = u64::from(width.max(height)).max(1);
@@ -374,7 +420,6 @@ fn problem(source: &Source, error: &ImageError) -> Problem {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
     use std::time::Duration;
@@ -526,7 +571,6 @@ mod tests {
         tools: Arc<Tools>,
         decoder: Arc<StandIn>,
         finished: Receiver<Finished>,
-        wakes: Receiver<()>,
         file: NamedTempFile,
     }
 
@@ -534,15 +578,12 @@ mod tests {
         fn new(decoder: StandIn) -> Self {
             let decoder = Arc::new(decoder);
             let (sender, finished) = unbounded();
-            let (wake, wakes) = unbounded();
-            let wake = move || {
-                let _ = wake.send(());
-            };
             let tools = Arc::new(Tools {
                 queue: Queue::new(8),
                 decoder: Box::new(Arc::clone(&decoder)),
                 cache: Cache::new(1 << 30),
-                outbox: Arc::new(Outbox::new(sender, Arc::new(wake))),
+                outbox: Arc::new(Outbox::new(sender, Arc::new(|| {}))),
+                images: Mutex::new(Memory::new(1 << 30)),
             });
             for _ in 0..8 {
                 let tools = Arc::clone(&tools);
@@ -553,7 +594,6 @@ mod tests {
                 tools,
                 decoder,
                 finished,
-                wakes,
                 file,
             }
         }
@@ -827,14 +867,10 @@ mod tests {
             let job = bench.job(1, Size::Grid, Look::Developed, &bright());
             queue.put(Job { fill, ..job }, true);
             reading.recv_timeout(Duration::from_secs(60)).unwrap();
-            // The library is told that memory is needed.
-            assert!(bench.wakes.try_recv().is_ok() && queue.developing().is_some());
-            bench.tools.outbox.rearm();
+            assert!(queue.developing().is_some());
             queue.prioritize(Some(PhotoId(2)), &[], &[]);
             left.send(()).unwrap();
             assert_eq!(bench.result(), Ok(expected));
-            bench.wakes.try_iter().for_each(drop);
-            bench.tools.outbox.rearm();
         }
     }
 
@@ -893,6 +929,31 @@ mod tests {
         go.send(()).unwrap();
         assert_eq!(next(), (1, large));
         assert_eq!(next(), (1, Task::Image(Size::Full, Look::Edited)));
+    }
+
+    /// The library looks for results only when the window draws.
+    #[test]
+    fn results_that_nobody_takes_make_other_images_go() {
+        let bench = Bench::new(StandIn::default());
+        let tools = &bench.tools;
+        let limit = 1 << 30;
+        let other = |photo| (PhotoId(photo), Size::Large, Look::Original);
+        let half = PixelBuf {
+            rgb: vec![0; limit / 2],
+            ..PixelBuf::default()
+        };
+        let half = Arc::new(half);
+        tools.change_images(|images| images.insert(other(8), Arc::clone(&half), 1));
+        tools.change_images(|images| images.insert(other(9), half, 1));
+        tools
+            .queue
+            .put(bench.job(1, Size::Full, Look::Original, &bright()), true);
+        let Ok(Made::Pixels { image, .. }) = bench.result() else {
+            panic!("no image");
+        };
+        assert_eq!(tools.images().held(), image.rgb.len());
+        assert!(tools.images().get(other(8)).is_none());
+        assert!(tools.images().get(other(9)).is_some());
     }
 
     #[test]
