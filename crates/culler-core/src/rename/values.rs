@@ -28,6 +28,7 @@ pub(super) fn render(
     let clock = values.captured.and_then(Clock::new);
     let mut name = String::new();
     let mut problems = Vec::new();
+    let mut notices = Vec::new();
     let mut replaced = Vec::new();
     let mut is_missing = false;
     for part in &pattern.parts {
@@ -50,7 +51,12 @@ pub(super) fn render(
                 .map(|nanos| format!("{nanos:09}")[..*digits].to_owned()),
             (_, Format::Counter { start, digits }) => {
                 let number = start + index as u64;
-                Some(format!("{number:0digits$}"))
+                let number = format!("{number:0digits$}");
+                if number.len() > *digits {
+                    let digits = number.len();
+                    add(&mut notices, RenameNotice::CounterTooShort { digits });
+                }
+                Some(number)
             }
             (Variable::Name, _) => Some(current.to_owned()),
             (Variable::Original, _) => camera_part(current).map(str::to_owned),
@@ -86,7 +92,6 @@ pub(super) fn render(
             );
         }
     }
-    let mut notices = Vec::new();
     if clock.is_some_and(|clock| is_dated(pattern, &clock, current)) {
         notices.push(RenameNotice::AlreadyDated);
     }

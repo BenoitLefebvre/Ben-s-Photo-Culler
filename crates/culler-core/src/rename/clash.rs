@@ -1,6 +1,6 @@
 //! Finds new names that meet another file, or that would tie a photo to one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use unicode_normalization::UnicodeNormalization;
@@ -72,6 +72,9 @@ pub(super) struct Folder<'a> {
     groups: &'a [Group],
     /// By key: the groups that use the name, and as what.
     uses: HashMap<String, Vec<(usize, Use)>>,
+    /// The groups that had a photo whose name differed from that of another one
+    /// only in case or accents.
+    had_variant: HashSet<usize>,
 }
 
 impl<'a> Folder<'a> {
@@ -87,7 +90,20 @@ impl<'a> Folder<'a> {
                 file.push((index, Use::File(number)));
             }
         }
-        Self { groups, uses }
+        let mut had_variant = HashSet::new();
+        let mut photos: HashMap<String, usize> = HashMap::new();
+        for (index, group) in groups.iter().enumerate() {
+            for file in group.old.files.iter().filter(|file| is_photo(file)) {
+                if let Some(other) = photos.insert(key(file), index) {
+                    had_variant.extend([other, index]);
+                }
+            }
+        }
+        Self {
+            groups,
+            uses,
+            had_variant,
+        }
     }
 
     /// What is wrong with the new names of the group at `index`.
@@ -116,8 +132,11 @@ impl<'a> Folder<'a> {
 
         let joined = |other: usize| {
             let other_group = &self.groups[other];
-            (other != index && !are_tied(&group.old, &other_group.old))
-                .then(|| other_group.old.files[0].clone())
+            // Which of two photos has `NAME.xmp` can depend on such a variant,
+            // which does not come along.
+            let had_variant = [index, other].iter().any(|i| self.had_variant.contains(i));
+            let is_new = come_closer(group, other_group) || (had_variant && changes(other));
+            (other != index && is_new).then(|| other_group.old.files[0].clone())
         };
         let by_stem = names.stem.iter().flat_map(|stem| uses(stem));
         let by_stem = by_stem.filter(|&(other, r#use)| match r#use {
@@ -134,21 +153,50 @@ impl<'a> Folder<'a> {
     }
 }
 
-/// Whether two groups count as one photo or can share a sidecar: they have the
-/// same name except for the extension, or one is named after a whole file name
-/// of the other, as `A.CR3.xmp` and `A.CR3.jpg` are after `A.CR3`.
-fn are_tied(a: &Names, b: &Names) -> bool {
-    let stem = |names: &Names| names.stem.as_deref().map(key);
-    let (Some(a_stem), Some(b_stem)) = (stem(a), stem(b)) else {
-        return false;
-    };
-    let has_photo = |names: &Names, name: &str| {
-        let mut files = names.files.iter();
-        files.any(|file| is_photo(file) && key(file) == name)
-    };
-    a_stem == b_stem || has_photo(a, &b_stem) || has_photo(b, &a_stem)
+/// How the names of two photos can make the scan pair them or give one the
+/// other's sidecar.
+#[derive(PartialEq)]
+enum Tie {
+    /// The same name except for the extension.
+    SameStem,
+    /// The second is named after this file of the first, as `A.CR3.xmp` and
+    /// `A.CR3.jpg` are after `A.CR3`.
+    AfterFirst(usize),
+    AfterSecond(usize),
 }
 
-fn is_photo(file: &str) -> bool {
+/// The ties of two groups. `true` if the names are spelled the same, which the
+/// scan prefers to a difference in case or accents.
+fn ties(a: &Names, b: &Names) -> Vec<(Tie, bool)> {
+    let (Some(a_stem), Some(b_stem)) = (&a.stem, &b.stem) else {
+        return Vec::new();
+    };
+    let mut ties = Vec::new();
+    let mut compare = |tie: Tie, a: &str, b: &str| {
+        if key(a) == key(b) {
+            ties.push((tie, a == b));
+        }
+    };
+    compare(Tie::SameStem, a_stem, b_stem);
+    for (number, file) in a.files.iter().enumerate().filter(|(_, f)| is_photo(f)) {
+        compare(Tie::AfterFirst(number), file, b_stem);
+    }
+    for (number, file) in b.files.iter().enumerate().filter(|(_, f)| is_photo(f)) {
+        compare(Tie::AfterSecond(number), file, a_stem);
+    }
+    ties
+}
+
+/// Whether two groups are tied in a way in which they were not before.
+fn come_closer(a: &Group, b: &Group) -> bool {
+    let before = ties(&a.old, &b.old);
+    let was_there = |(tie, is_exact): &(Tie, bool)| {
+        let mut before = before.iter();
+        before.any(|(t, was_exact)| t == tie && (*was_exact || !is_exact))
+    };
+    !ties(a.names(), b.names()).iter().all(was_there)
+}
+
+pub(super) fn is_photo(file: &str) -> bool {
     kind_of(Path::new(file)).is_some()
 }

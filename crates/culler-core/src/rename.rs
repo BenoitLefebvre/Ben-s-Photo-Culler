@@ -2,6 +2,9 @@
 //! Nothing here touches the disk or says in which order to rename.
 
 mod clash;
+#[cfg(test)]
+mod generated;
+mod left;
 mod pattern;
 mod values;
 
@@ -71,7 +74,8 @@ pub enum RenameProblem {
     LeadingDot,
     /// Windows keeps this word for itself.
     Reserved(String),
-    /// The longest of the photo's new file names has this many bytes.
+    /// The longest of the photo's new file names, or of the sidecars it may get,
+    /// has this many bytes.
     TooLong { bytes: usize },
     /// Another file of the batch, now called `file`, gets the same name, perhaps
     /// with other case or accents.
@@ -85,6 +89,11 @@ pub enum RenameProblem {
     JoinsOther { file: String },
     /// This companion is not named after the photo, or is in another folder.
     NotItsFile { file: String },
+    /// This file was given more than once, for this photo or for another as well.
+    Shared { file: String },
+    /// `file` is in the folder and belongs to this photo, but was not given. It
+    /// would be left behind.
+    NotGiven { file: String },
     /// The files of the photo's folder were not given, so that clashes cannot be
     /// ruled out.
     FolderUnknown,
@@ -122,6 +131,11 @@ impl fmt::Display for RenameProblem {
                 "It would be taken for the same photo as \"{file}\" and share its rating."
             ),
             Self::NotItsFile { file } => write!(f, "\"{file}\" does not belong to this photo."),
+            Self::Shared { file } => write!(f, "\"{file}\" is listed more than once."),
+            Self::NotGiven { file } => write!(
+                f,
+                "\"{file}\" belongs to this photo and would be left behind."
+            ),
             Self::FolderUnknown => f.write_str("The folder has not been read yet."),
             Self::NotText => f.write_str("The current name cannot be read as text."),
         }
@@ -138,6 +152,13 @@ pub enum RenameNotice {
     AlreadyDated,
     /// These characters were replaced as asked.
     Replaced(Vec<char>),
+    /// These files in the folder are named after the photo and keep their names.
+    /// Another photo of the same name could own them, or their kind is not one
+    /// that is known to belong to photos.
+    LeftBehind(Vec<String>),
+    /// The photo's number has `digits` digits, more than the pattern's counter,
+    /// so that sorting by name may not follow the numbers.
+    CounterTooShort { digits: usize },
 }
 
 impl fmt::Display for RenameNotice {
@@ -146,6 +167,14 @@ impl fmt::Display for RenameNotice {
             Self::Unchanged => f.write_str("The name stays the same."),
             Self::AlreadyDated => f.write_str("The name already begins with this date and time."),
             Self::Replaced(characters) => write!(f, "Replaced: {}.", listed(characters)),
+            Self::LeftBehind(files) => {
+                let files: Vec<String> = files.iter().map(|file| format!("\"{file}\"")).collect();
+                write!(f, "Not renamed along: {}.", files.join(", "))
+            }
+            Self::CounterTooShort { digits } => write!(
+                f,
+                "The counter needs {digits} digits here. Start it with more zeros."
+            ),
         }
     }
 }
@@ -206,6 +235,7 @@ pub fn plan_names(
     folders: &HashMap<PathBuf, Vec<String>>,
     replacement: Option<char>,
 ) -> RenameBatch {
+    let shared = shared_files(photos);
     let mut renamed = Vec::with_capacity(photos.len());
     // For each folder, the names of its photos and their places in `photos`.
     let mut by_folder: HashMap<&Path, (Vec<Group>, Vec<usize>)> = HashMap::new();
@@ -239,8 +269,7 @@ pub fn plan_names(
                         .map(|(_, end)| format!("{name}{end}"))
                         .collect();
                     check_name(&name, &names, &mut result.problems);
-                    let from = [&photo.file].into_iter().chain(&photo.companions);
-                    result.files = from
+                    result.files = files_of(photo)
                         .zip(&names)
                         .map(|(from, to)| RenamedFile {
                             from: from.clone(),
@@ -270,6 +299,14 @@ pub fn plan_names(
             }
             Err(problem) => result.problems.push(problem),
         }
+        for path in files_of(photo).filter(|path| shared.contains(path)) {
+            let file = path.file_name().unwrap_or_default();
+            let file = file.to_string_lossy().into_owned();
+            let problem = RenameProblem::Shared { file };
+            if !result.problems.contains(&problem) {
+                result.problems.push(problem);
+            }
+        }
         renamed.push(result);
     }
 
@@ -286,14 +323,38 @@ pub fn plan_names(
             new: None,
             is_in_batch: false,
         }));
+        let left = left::left_behind(&groups, places.len());
         let folder = clash::Folder::new(&groups);
-        for (group, index) in places.into_iter().enumerate() {
-            if renamed[index].name.is_some() {
-                renamed[index].problems.extend(folder.problem(group));
+        for ((group, index), left) in places.into_iter().enumerate().zip(left) {
+            let photo = &mut renamed[index];
+            let is_shared =
+                |problem: &RenameProblem| matches!(problem, RenameProblem::Shared { .. });
+            if photo.name.is_none() || photo.problems.iter().any(is_shared) {
+                continue;
+            }
+            photo.problems.extend(folder.problem(group));
+            if groups[group].new.is_none() {
+                continue;
+            }
+            let not_given = |file| RenameProblem::NotGiven { file };
+            photo.problems.extend(left.own.into_iter().map(not_given));
+            if !left.perhaps.is_empty() {
+                photo.notices.push(RenameNotice::LeftBehind(left.perhaps));
             }
         }
     }
     RenameBatch { photos: renamed }
+}
+
+fn files_of(photo: &RenamePhoto) -> impl Iterator<Item = &PathBuf> {
+    [&photo.file].into_iter().chain(&photo.companions)
+}
+
+/// The files that are given more than once.
+fn shared_files(photos: &[RenamePhoto]) -> HashSet<&PathBuf> {
+    let mut seen = HashSet::new();
+    let files = photos.iter().flat_map(files_of);
+    files.filter(|file| !seen.insert(*file)).collect()
 }
 
 /// The photo's name without extension, and each of its file names with the part
@@ -338,8 +399,8 @@ fn check_name(name: &str, files: &[String], problems: &mut Vec<RenameProblem>) {
     if is_reserved(word.trim_end()) {
         problems.push(RenameProblem::Reserved(word.to_owned()));
     }
-    // The photo may get a sidecar later.
-    let sidecar = name.len() + ".xmp".len();
+    // The photo may get a sidecar called NAME.EXT.xmp later.
+    let sidecar = files[0].len() + ".xmp".len();
     let longest = files.iter().map(String::len).fold(sidecar, usize::max);
     if longest > LONGEST_NAME {
         problems.push(RenameProblem::TooLong { bytes: longest });
@@ -351,7 +412,8 @@ fn is_reserved(word: &str) -> bool {
     let word = word.to_ascii_uppercase();
     let is_port = |port: &str| {
         let number = word.strip_prefix(port);
-        number.is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+        let is_digit = |c: char| matches!(c, '1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}');
+        number.is_some_and(|n| n.chars().count() == 1 && n.chars().all(is_digit))
     };
     matches!(word.as_str(), "CON" | "PRN" | "AUX" | "NUL") || is_port("COM") || is_port("LPT")
 }
@@ -677,7 +739,14 @@ mod tests {
             problems(".{name}", &one, &[]),
             [[RenameProblem::LeadingDot]]
         );
-        for word in ["con", "LPT1", "aux.1"] {
+        for word in [
+            "con",
+            "LPT1",
+            "aux.1",
+            "COM\u{b9}",
+            "com\u{b2}",
+            "lpt\u{b3}.x",
+        ] {
             let reserved = word.split('.').next().unwrap().to_owned();
             assert_eq!(
                 problems(word, &one, &[]),
@@ -690,17 +759,18 @@ mod tests {
     #[test]
     fn the_longest_file_name_decides_whether_a_name_is_too_long() {
         // Two bytes each.
-        let long = "\u{e9}".repeat(125);
+        let long = "\u{e9}".repeat(123);
         let pattern = |more: &str| format!("{long}{more}");
-        let pair = [photo(1, &["a.jpg", "a.jpg.xmp"])];
+        // It may get a sidecar called NAME.jpg.xmp later.
         assert_eq!(problems(&pattern("1"), &photos(&["a.jpg"]), &[]), [[]]);
         assert_eq!(
             problems(&pattern("12"), &photos(&["a.jpg"]), &[]),
             [[RenameProblem::TooLong { bytes: 256 }]]
         );
+        let numbered = [photo(1, &["a.jpg", "a.jpg.2.xmp"])];
         assert_eq!(
-            problems(&pattern("1"), &pair, &[]),
-            [[RenameProblem::TooLong { bytes: 259 }]]
+            problems(&pattern("1"), &numbered, &[]),
+            [[RenameProblem::TooLong { bytes: 257 }]]
         );
     }
 
@@ -756,6 +826,123 @@ mod tests {
             problems("x.CR3", &photos(&["a.jpg"]), &["x.CR3"]),
             [joins("x.CR3")]
         );
+    }
+
+    /// `A.CR3.jpg` is a photo of its own beside `A.CR3`, but `X.jpg` is not
+    /// beside `X.CR3`.
+    #[test]
+    fn photos_do_not_come_closer_than_they_were() {
+        let near = [
+            photo(1, &["A.CR3", "A.xmp"]),
+            photo(2, &["A.CR3.jpg", "A.CR3.jpg.xmp"]),
+        ];
+        assert_eq!(
+            problems("{date}_{time}", &near, &[]),
+            [joins("A.CR3.jpg"), joins("A.CR3")]
+        );
+        assert_eq!(problems("x{name}", &near, &[]), [[], []]);
+        // The JPEG called `A.jpg` made the scan give `a.xmp` to the PSD.
+        let beside_variant = [
+            photo(1, &["a.jpg", "a.jpg.xmp"]),
+            photo(2, &["a.psd", "a.xmp"]),
+        ];
+        assert_eq!(
+            problems("x", &beside_variant, &["A.jpg"]),
+            [joins("a.psd"), joins("a.jpg")]
+        );
+        // `a.xmp` is the PSD's by its spelling, which would no longer tell.
+        let by_case = [photo(1, &["A.jpg"]), photo(2, &["a.psd", "a.xmp"])];
+        assert_eq!(
+            problems("x", &by_case, &[]),
+            [joins("a.psd"), joins("A.jpg")]
+        );
+    }
+
+    #[test]
+    fn a_file_belongs_to_one_photo() {
+        let shared = |file: &str| RenameProblem::Shared { file: file.into() };
+        let two = [photo(1, &["a.CR3", "a.xmp"]), photo(2, &["a.psd", "a.xmp"])];
+        for pattern in ["x{name}", "{counter}"] {
+            assert_eq!(
+                problems(pattern, &two, &[]),
+                [[shared("a.xmp")], [shared("a.xmp")]]
+            );
+        }
+        let twice = photos(&["a.jpg", "a.jpg"]);
+        assert_eq!(
+            problems("{counter}", &twice, &[]),
+            [[shared("a.jpg")], [shared("a.jpg")]]
+        );
+        let in_itself = [photo(1, &["a.jpg", "a.xmp", "a.xmp"])];
+        assert_eq!(problems("x", &in_itself, &[]), [[shared("a.xmp")]]);
+    }
+
+    #[test]
+    fn files_that_belong_to_a_photo_but_were_not_given_are_named() {
+        let not_given = |file: &str| vec![RenameProblem::NotGiven { file: file.into() }];
+        let raw = [photo(1, &["a.CR3", "a.xmp"])];
+        for file in ["A.CR3.xmp", "a.acr", "a.WAV", "a.CR3.dop", "a.jpg"] {
+            assert_eq!(problems("x", &raw, &[file]), [not_given(file)], "{file}");
+            assert_eq!(problems("{name}", &raw, &[file]), [[]], "{file}");
+        }
+        assert_eq!(
+            problems("x", &photos(&["a.jpg"]), &["a.CR3"]),
+            [not_given("a.CR3")]
+        );
+        let two = plan("x", &raw, &["a.acr", "a.CR3.xmp"]).remove(0);
+        assert_eq!(
+            two.problems,
+            [not_given("a.CR3.xmp"), not_given("a.acr")].concat()
+        );
+        for file in ["b.xmp", "ab.xmp", "a.psd", "a", ".a.xmp"] {
+            assert_eq!(problems("x", &raw, &[file]), [[]], "{file}");
+        }
+    }
+
+    #[test]
+    fn files_that_may_belong_to_a_photo_are_pointed_out() {
+        let staying = |photos: &[RenamePhoto], others: &[&str]| {
+            let mut renamed = plan("x", photos, others);
+            let renamed = renamed.remove(0);
+            assert_eq!(renamed.problems, [], "{others:?}");
+            renamed.notices
+        };
+        let stays = |files: &[&str]| {
+            let files = files.iter().map(|&file| file.to_owned()).collect();
+            [RenameNotice::LeftBehind(files)]
+        };
+        let raw = [photo(1, &["a.CR3", "a.CR3.xmp"])];
+        // Whose they are is not known, or what they are.
+        assert_eq!(
+            staying(&raw, &["a.psd", "a.xmp", "a.acr"]),
+            stays(&["a.acr", "a.xmp"])
+        );
+        assert_eq!(
+            staying(&raw, &["a.txt", "a.CR3.2.xmp"]),
+            stays(&["a.CR3.2.xmp", "a.txt"])
+        );
+        // These belong to others.
+        let second_raw = photos(&["a.dng"]);
+        assert_eq!(staying(&second_raw, &["a.CR3", "a.jpg"]), []);
+        assert_eq!(staying(&raw, &["a.CR3.jpg", "a.CR3.jpg.xmp"]), []);
+        assert_eq!(staying(&raw, &["a.psd", "a.psd.xmp"]), []);
+        assert_eq!(
+            staying(&photos(&["a.CR3.jpg"]), &["a.CR3", "a.CR3.xmp"]),
+            []
+        );
+    }
+
+    #[test]
+    fn a_counter_that_runs_out_of_digits_is_pointed_out() {
+        let photos = photos(&["a.jpg", "b.jpg", "c.jpg"]);
+        let notices = |pattern: &str| -> Vec<Vec<RenameNotice>> {
+            let renamed = plan(pattern, &photos, &[]);
+            renamed.into_iter().map(|photo| photo.notices).collect()
+        };
+        let short = vec![RenameNotice::CounterTooShort { digits: 3 }];
+        assert_eq!(notices("x{counter:98}"), [vec![], vec![], short]);
+        assert_eq!(notices("x{counter:97}"), [[], [], []]);
+        assert_eq!(notices("x{counter:098}"), [[], [], []]);
     }
 
     #[test]
