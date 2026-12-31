@@ -233,7 +233,7 @@ impl FolderWatcher {
     fn scan(&mut self) {
         // Until the end, also of the report: see `moved`.
         let gate = Arc::clone(&self.gate);
-        gate.wait_for_earlier();
+        gate.wait_for_lots_before();
         let mut lots = gate.hold();
         for lot in lots.drain(..) {
             self.follow(lot);

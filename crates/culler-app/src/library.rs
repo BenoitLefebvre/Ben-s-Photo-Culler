@@ -59,7 +59,7 @@ mod track;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -70,7 +70,7 @@ use culler_image::{DecoderPool, Metadata, PixelBuf};
 use crate::cache::Cache;
 use crate::jobs::{Finished, Outbox, Problem, Queue, Task, Tools, work};
 pub use crate::jobs::{Look, Size};
-use crate::moved::{Gate, SharedGate};
+use crate::moved::{Shared, lock};
 use crate::sidecars::SidecarStore;
 use crate::watch::Watch;
 use apply::State;
@@ -133,11 +133,13 @@ pub struct Library {
     tools: Arc<Tools>,
     finished: Receiver<Finished>,
     watch: Option<Watch>,
-    /// That of the open folder, for the thread that moves photos.
-    gate: SharedGate,
-    /// Where the photos are that wait for being moved. They may be of a folder
-    /// that is no longer open.
-    frozen: HashMap<PhotoId, moved::Frozen>,
+    /// With the thread that moves photos.
+    shared: Shared,
+    /// The main files of photos that wait for being moved, and the numbers of the
+    /// movers, the one whose turn it is first. They may be of a folder that is no
+    /// longer open. When it is opened again, they get new ids, so this goes by
+    /// path.
+    frozen: HashMap<PathBuf, Vec<u64>>,
     last_mover: u64,
     /// The list has to be put in order, see `finish_list`.
     is_unsorted: bool,
@@ -215,7 +217,7 @@ impl Library {
             tools,
             finished,
             watch: None,
-            gate: SharedGate::default(),
+            shared: Shared::default(),
             frozen: HashMap::new(),
             last_mover: 0,
             is_unsorted: false,
@@ -278,11 +280,7 @@ impl Library {
         self.is_recursive = recursive;
         let (opened, outbox) = (self.opened, Arc::clone(&self.tools.outbox));
         let report = move |found| outbox.send(Finished::Folder { opened, found });
-        // This lock is held only to read or replace what is in it.
-        let mut shared = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
-        let gate = Arc::new(Gate::after(&shared, folder.clone()));
-        *shared = Arc::clone(&gate);
-        drop(shared);
+        let gate = lock(&self.shared).open(|mover| self.moves_in(mover, &folder));
         self.watch = Some(Watch::start(folder, recursive, gate, Box::new(report)));
     }
 

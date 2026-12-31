@@ -7,7 +7,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::jobs::{Job, Made};
-use crate::moved::{Lot, Moved};
+use crate::moved::{Lot, Moved, Mover};
 use crate::sidecars::SidecarEvent;
 use crate::watch::Changes;
 
@@ -348,9 +348,45 @@ fn swap(by_hand: &mut ByHand) {
 impl ByHand {
     /// Tells the library of a lot in the open folder.
     fn lot(&mut self, moved: Vec<Moved>) {
-        let gate = Arc::clone(&self.library.gate.lock().unwrap());
+        let gate = Arc::clone(&lock(&self.library.shared).gate);
         let mover = self.library.last_mover;
         self.library.apply(Finished::Moved { mover, gate, moved });
+    }
+
+    fn paths(&self) -> Vec<PathBuf> {
+        let photos = self.library.photos.iter();
+        photos.map(|photo| photo.primary.clone()).collect()
+    }
+
+    /// All photos.
+    fn freeze(&mut self) -> Mover {
+        self.library.freeze(&self.paths())
+    }
+
+    /// Opens a folder, waits until all in it is loaded, and applies metadata
+    /// without a rating.
+    fn open(&mut self, folder: &Path, count: usize) {
+        self.kept.clear();
+        self.library.open(folder.to_owned(), false);
+        self.until(|library| {
+            let is_loaded = |state: &State| state.is_answered;
+            library.states.len() == count && library.states.values().all(is_loaded)
+        });
+        self.until_kept(count);
+        for result in self.metadata(&Ok((Arc::default(), None))) {
+            self.library.apply(result);
+        }
+    }
+
+    /// Whether a rating of the first photo waits for the end of a move, instead
+    /// of being saved.
+    fn holds(&mut self, stars: u8) -> bool {
+        let ids = self.ids();
+        self.library.mark(&ids[..1], rate(stars));
+        let path = &self.library.photos[0].primary;
+        let track = self.library.ratings.get(path).unwrap();
+        assert_eq!(self.library.pending_saves(), 1);
+        !track.is_sent()
     }
 
     /// The first photo with another name.
@@ -414,7 +450,7 @@ fn results_from_where_a_photo_was_do_not_count() {
 fn a_photo_that_was_not_moved_after_all_is_read_again_if_in_doubt() {
     let mut by_hand = ByHand::new(2);
     let ids = by_hand.ids();
-    let mover = by_hand.library.freeze(&ids);
+    let mover = by_hand.freeze();
     for result in by_hand.metadata(&Ok((Arc::default(), None))) {
         by_hand.library.apply(result);
     }
@@ -432,7 +468,7 @@ fn a_photo_that_was_not_moved_after_all_is_read_again_if_in_doubt() {
 fn what_was_read_in_doubt_does_not_count_while_a_photo_moves() {
     let mut by_hand = ByHand::new(1);
     let ids = by_hand.ids();
-    let mover = by_hand.library.freeze(&ids);
+    let mover = by_hand.freeze();
     by_hand.library.tools.queue.doubt(ids[0]);
     // It has the rating of the photo that took the name.
     let embedded = XmpData {
@@ -523,8 +559,8 @@ fn a_photo_waits_for_the_mover_before() {
     for result in by_hand.metadata(&Ok((Arc::default(), None))) {
         by_hand.library.apply(result);
     }
-    let first = by_hand.library.freeze(&ids);
-    let second = by_hand.library.freeze(&ids);
+    let first = by_hand.freeze();
+    let second = by_hand.freeze();
     assert!(by_hand.library.settled(&first));
     assert!(!by_hand.library.settled(&second));
     by_hand.library.mark(&ids, rate(4));
@@ -536,4 +572,81 @@ fn a_photo_waits_for_the_mover_before() {
     drop(second);
     by_hand.until(|library| library.pending_saves() == 0);
     assert_eq!(by_hand.on_disk("0000.jpg"), Some(Rating::Stars(4)));
+}
+
+#[test]
+fn a_photo_waits_for_the_mover_before_also_when_listed_again() {
+    let mut by_hand = ByHand::new(1);
+    let folder = by_hand.folder.path().to_owned();
+    let first = by_hand.freeze();
+    by_hand.open(&folder, 1);
+    let second = by_hand.freeze();
+    assert!(!by_hand.library.settled(&second));
+    drop(first);
+    by_hand.until(|library| library.settled(&second));
+    assert!(by_hand.holds(4));
+    drop(second);
+    by_hand.until(|library| library.pending_saves() == 0);
+    assert_eq!(by_hand.on_disk("0000.jpg"), Some(Rating::Stars(4)));
+}
+
+#[test]
+fn a_photo_can_be_frozen_while_another_folder_is_open() {
+    let mut by_hand = ByHand::new(1);
+    let folder = by_hand.folder.path().to_owned();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let paths = by_hand.paths();
+    by_hand.open(elsewhere.path(), 0);
+    let mover = by_hand.library.freeze(&paths);
+    assert!(by_hand.library.settled(&mover));
+    by_hand.open(&folder, 1);
+    assert!(by_hand.library.settled(&mover));
+    assert!(by_hand.holds(4));
+    let moved = by_hand.renamed("b.jpg");
+    fs::rename(&moved.from, folder.join("b.jpg")).unwrap();
+    let mut to = moved.to.unwrap();
+    to.sidecar.path = folder.join("b.xmp");
+    let photo = vec![(moved.from, Some(to))];
+    mover.run(|lot| lot.unit(&[&paths[0]], || photo)).unwrap();
+    while by_hand.library.pending_saves() > 0 {
+        by_hand.step();
+        // If a worker looked for it just now, it is read again.
+        for result in by_hand.metadata(&Ok((Arc::default(), None))) {
+            by_hand.library.apply(result);
+        }
+    }
+    assert_eq!(by_hand.on_disk("b.jpg"), Some(Rating::Stars(4)));
+    assert_eq!(by_hand.on_disk("0000.jpg"), None);
+}
+
+#[test]
+fn what_was_read_in_doubt_does_not_count_also_when_listed_again() {
+    let mut by_hand = ByHand::new(1);
+    let folder = by_hand.folder.path().to_owned();
+    let mover = by_hand.freeze();
+    by_hand.kept.clear();
+    by_hand.library.open(folder, false);
+    by_hand.until_kept(1);
+    let id = by_hand.ids()[0];
+    by_hand.library.tools.queue.doubt(id);
+    for result in by_hand.metadata(&Ok((Arc::default(), None))) {
+        by_hand.library.apply(result);
+    }
+    assert!(!by_hand.library.is_read(id));
+    drop(mover);
+    by_hand.until_kept(1);
+}
+
+#[test]
+fn a_new_folder_does_not_wait_for_the_scan_of_the_one_before() {
+    let mut by_hand = ByHand::with(1, |folder| {
+        fs::create_dir(folder.join("sub")).unwrap();
+        fs::write(folder.join("sub/a.jpg"), "").unwrap();
+    });
+    let gate = Arc::clone(&lock(&by_hand.library.shared).gate);
+    // As a scan does that takes long.
+    let scan = gate.hold();
+    let folder = by_hand.folder.path().join("sub");
+    by_hand.open(&folder, 1);
+    drop(scan);
 }

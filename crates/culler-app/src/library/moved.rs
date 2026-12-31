@@ -1,47 +1,35 @@
 //! Following photos that the app moves.
 
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::{Arc, PoisonError};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use culler_core::{Photo, PhotoId};
 
 use super::Library;
 use crate::cache;
 use crate::jobs::{Look, Size};
-use crate::moved::{Gate, Moved, Mover};
-
-/// A photo that is held for one or more movers.
-pub(super) struct Frozen {
-    /// Where it is. The folder may no longer be open.
-    primary: PathBuf,
-    /// The one whose turn it is comes first.
-    movers: Vec<u64>,
-}
+use crate::moved::{Gate, Moved, Mover, lock};
 
 impl Library {
-    /// Gets photos ready to be moved: from now on, ratings and labels are shown
-    /// but not saved, until each was moved or the mover is dropped. Wait with the
-    /// move until they are `settled`, and take the place of each photo and
-    /// sidecar from `photos` only then.
+    /// Gets the photos with these main files ready to be moved: from now on,
+    /// ratings and labels are shown but not saved, until each was moved or the
+    /// mover is dropped. That also holds for photos of a folder that is not open,
+    /// should it be opened meanwhile.
+    ///
+    /// Wait with the move until they are `settled`, and take the place of each
+    /// photo and sidecar from `photos` only then.
     #[doc(hidden)]
-    pub fn freeze(&mut self, ids: &[PhotoId]) -> Mover {
+    pub fn freeze(&mut self, photos: &[PathBuf]) -> Mover {
         self.last_mover += 1;
         let number = self.last_mover;
-        for id in ids {
-            if let Some(&index) = self.index.get(id) {
-                let primary = &self.photos[index].primary;
-                let frozen = self.frozen.entry(*id).or_insert_with(|| Frozen {
-                    primary: primary.clone(),
-                    movers: Vec::new(),
-                });
-                frozen.movers.push(number);
-                self.ratings.freeze(primary);
-            }
+        for primary in photos {
+            self.frozen.entry(primary.clone()).or_default().push(number);
+            self.ratings.freeze(primary);
         }
         self.apply_sidecar_news();
         self.ratings.load_more();
-        Mover::new(number, self.gate.clone(), self.tools.outbox.clone())
+        Mover::new(number, self.shared.clone(), self.tools.outbox.clone())
     }
 
     /// Whether the photos of this mover can be moved: nothing given to them
@@ -49,29 +37,40 @@ impl Library {
     /// after another folder was opened.
     #[doc(hidden)]
     pub fn settled(&self, mover: &Mover) -> bool {
-        let mut frozen = self.frozen.values();
-        frozen.all(|frozen| {
-            !frozen.movers.contains(&mover.number())
-                || frozen.movers.first() == Some(&mover.number())
-                    && self.ratings.is_settled(&frozen.primary)
+        self.frozen.iter().all(|(primary, movers)| {
+            !movers.contains(&mover.number())
+                || movers.first() == Some(&mover.number()) && self.ratings.is_settled(primary)
+        })
+    }
+
+    /// Whether a mover has photos that are listed with this folder, or lie above
+    /// or below it.
+    pub(super) fn moves_in(&self, mover: u64, folder: &Path) -> bool {
+        self.frozen.iter().any(|(primary, movers)| {
+            let its_folder = primary.parent().unwrap_or(primary);
+            movers.contains(&mover)
+                && (its_folder.starts_with(folder) || folder.starts_with(its_folder))
         })
     }
 
     /// The photos that this mover has not moved are saved again.
     pub(super) fn thaw(&mut self, mover: u64) {
-        let is_of = |frozen: &Frozen| frozen.movers.contains(&mover);
-        let ids = self.frozen.iter().filter(|(_, frozen)| is_of(frozen));
-        let ids: Vec<_> = ids.map(|(id, _)| *id).collect();
-        self.release(mover, &ids);
+        let photos = self.frozen.iter();
+        let photos = photos.filter(|(_, movers)| movers.contains(&mover));
+        let photos: Vec<_> = photos.map(|(primary, _)| primary.clone()).collect();
+        self.release(mover, &photos);
         self.apply_sidecar_news();
-        for id in ids {
+        for primary in &photos {
             let revision = self.new_revision();
+            let Some(&id) = self.ids.get(primary) else {
+                continue;
+            };
             // What was read in between may be of another file, see `follow`.
-            if let (Some(state), Some(&index)) = (self.states.get_mut(&id), self.index.get(&id))
+            if let Some(state) = self.states.get_mut(&id)
                 && self.tools.queue.take_doubt(id)
             {
                 state.start_over(revision);
-                self.ratings.await_embedded(&self.photos[index].primary);
+                self.ratings.await_embedded(primary);
             }
             self.fill(id);
         }
@@ -79,15 +78,15 @@ impl Library {
     }
 
     /// Thaws those of these photos that no other mover waits for.
-    fn release(&mut self, mover: u64, ids: &[PhotoId]) {
-        for id in ids {
-            let Some(frozen) = self.frozen.get_mut(id) else {
+    fn release(&mut self, mover: u64, photos: &[PathBuf]) {
+        for primary in photos {
+            let Some(movers) = self.frozen.get_mut(primary) else {
                 continue;
             };
-            frozen.movers.retain(|other| *other != mover);
-            if frozen.movers.is_empty() {
-                self.ratings.thaw(&frozen.primary);
-                self.frozen.remove(id);
+            movers.retain(|other| *other != mover);
+            if movers.is_empty() {
+                self.ratings.thaw(primary);
+                self.frozen.remove(primary);
             }
         }
     }
@@ -97,17 +96,14 @@ impl Library {
         self.relocate(moved);
         // The scan did not wait for a lot that was begun in another folder. And a
         // photo that was given up may still be there.
-        let current = Arc::clone(&self.gate.lock().unwrap_or_else(PoisonError::into_inner));
-        let is_unsure = !Arc::ptr_eq(gate, &current) || moved.iter().any(|m| m.to.is_none());
+        let is_current = Arc::ptr_eq(gate, &lock(&self.shared).gate);
+        let is_unsure = !is_current || moved.iter().any(|m| m.to.is_none());
         if let Some(watch) = self.watch.as_ref().filter(|_| is_unsure) {
             watch.rescan();
         }
         let arrived = moved.iter().filter_map(|moved| moved.to.as_ref());
-        let arrived: HashSet<_> = arrived.map(|to| &to.primary).collect();
-        let ids = self.frozen.iter();
-        let ids = ids.filter(|(_, frozen)| arrived.contains(&frozen.primary));
-        let ids: Vec<_> = ids.map(|(id, _)| *id).collect();
-        self.release(mover, &ids);
+        let arrived: Vec<_> = arrived.map(|to| to.primary.clone()).collect();
+        self.release(mover, &arrived);
         self.apply_sidecar_news();
         self.ratings.load_more();
     }
@@ -119,17 +115,14 @@ impl Library {
         self.apply_sidecar_news();
         self.ratings.relocate(moved);
         self.apply_sidecar_news();
-        let places: HashMap<_, _> = moved.iter().map(|m| (&m.from, &m.to)).collect();
-        self.frozen
-            .retain(|_, frozen| match places.get(&frozen.primary) {
-                Some(Some(to)) => {
-                    frozen.primary.clone_from(&to.primary);
-                    true
-                }
-                Some(None) => false,
-                None => true,
-            });
         // First all out, then all in, since photos may have swapped their names.
+        let frozen: Vec<_> = moved.iter().map(|m| self.frozen.remove(&m.from)).collect();
+        for (Moved { to, .. }, movers) in moved.iter().zip(frozen) {
+            if let (Some(to), Some(movers)) = (to, movers) {
+                let known = self.frozen.entry(to.primary.clone()).or_default();
+                known.extend(movers);
+            }
+        }
         let ids: Vec<_> = moved.iter().map(|m| self.ids.remove(&m.from)).collect();
         let mut gone = HashSet::new();
         let mut followed = Vec::new();

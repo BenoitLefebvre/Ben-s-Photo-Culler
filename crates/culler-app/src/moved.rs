@@ -8,9 +8,9 @@
 //! whatever the library hears about a folder comes in the order it happened.
 //!
 //! Each open folder has a gate of its own: a scan that is stuck on a dead drive
-//! must not hold up another folder. Only if two folders have photos in common,
-//! the first scan of the later one waits for a lot begun before. The window's
-//! thread never takes a gate.
+//! must not hold up another folder. If a lot is moving photos of a folder that is
+//! just being opened, its first scan waits for the end of that lot, whichever
+//! folder the lot began in. The window's thread never waits for either.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -30,7 +30,9 @@ pub(crate) struct Moved {
     pub from: PathBuf,
     /// Its files now, also if they are no longer in the open folder: ratings not
     /// saved yet go there. `None` if that is not known. Then they are given up,
-    /// which the user is told, and what is found there later is a new photo. What the photo looks like and how it is rated is not taken from this.
+    /// which the user is told, and what is found there later is a new photo.
+    ///
+    /// What the photo looks like and how it is rated is not taken from this.
     pub to: Option<Photo>,
 }
 
@@ -38,41 +40,53 @@ pub(crate) struct Moved {
 /// within a lot can photos swap their names.
 #[derive(Default)]
 pub(crate) struct Gate {
-    folder: PathBuf,
     lots: Mutex<Vec<Vec<Moved>>>,
-    /// Those of folders open before, in which a lot may still be going on.
-    earlier: Mutex<Vec<Arc<Gate>>>,
+    /// The lots that were moving photos of this folder when it was opened.
+    before: Vec<Running>,
 }
 
-/// The gate of the folder that is open now.
-pub(crate) type SharedGate = Arc<Mutex<Arc<Gate>>>;
+/// Locked until the library has been sent what the lot has moved.
+type Running = Arc<Mutex<()>>;
+
+/// What the window and the thread that moves photos share. Its lock is only ever
+/// held for a moment.
+#[derive(Default)]
+pub(crate) struct Current {
+    /// That of the folder that is open now.
+    pub gate: Arc<Gate>,
+    /// The lots going on, with the number of the mover. A lot belongs to the
+    /// folder that was open when it began, which may be another one by now.
+    running: Vec<(u64, Running)>,
+}
+
+pub(crate) type Shared = Arc<Mutex<Current>>;
+
+pub(crate) fn lock(shared: &Shared) -> MutexGuard<'_, Current> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Current {
+    /// Makes the gate for a folder that is being opened. `is_of` says whether a
+    /// mover has photos in it.
+    pub fn open(&mut self, is_of: impl Fn(u64) -> bool) -> Arc<Gate> {
+        let before = self.running.iter().filter(|(mover, _)| is_of(*mover));
+        let before = before.map(|(_, running)| Arc::clone(running)).collect();
+        self.gate = Arc::new(Gate {
+            before,
+            ..Gate::default()
+        });
+        Arc::clone(&self.gate)
+    }
+}
 
 impl Gate {
-    /// For a folder that is opened after that of `last`.
-    pub fn after(last: &Arc<Self>, folder: PathBuf) -> Self {
-        let mut earlier = last.earlier().clone();
-        earlier.push(Arc::clone(last));
-        earlier.retain(|gate| folder.starts_with(&gate.folder) || gate.folder.starts_with(&folder));
-        Self {
-            folder,
-            lots: Mutex::default(),
-            earlier: Mutex::new(earlier),
+    /// Waits for lots begun before the folder was opened. Else a scan could list
+    /// an old name that the library hears of after the move. Not to be called
+    /// while the gate is held, as the next lot could need it.
+    pub fn wait_for_lots_before(&self) {
+        for running in &self.before {
+            drop(running.lock().unwrap_or_else(PoisonError::into_inner));
         }
-    }
-
-    /// This lock is held only for a moment.
-    fn earlier(&self) -> MutexGuard<'_, Vec<Arc<Self>>> {
-        self.earlier.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Waits for lots begun before the folder was opened.
-    pub fn wait_for_earlier(&self) {
-        // They stay in the list meanwhile, for a folder that is opened next.
-        let earlier = self.earlier().clone();
-        for gate in &earlier {
-            drop(gate.hold());
-        }
-        self.earlier().clear();
     }
 
     pub fn hold(&self) -> MutexGuard<'_, Vec<Vec<Moved>>> {
@@ -91,15 +105,15 @@ impl Gate {
 #[must_use = "dropping it means that the photos can be saved again"]
 pub struct Mover {
     number: u64,
-    gate: SharedGate,
+    shared: Shared,
     outbox: Arc<Outbox>,
 }
 
 impl Mover {
-    pub(crate) fn new(number: u64, gate: SharedGate, outbox: Arc<Outbox>) -> Self {
+    pub(crate) fn new(number: u64, shared: Shared, outbox: Arc<Outbox>) -> Self {
         Self {
             number,
-            gate,
+            shared,
             outbox,
         }
     }
@@ -116,16 +130,20 @@ impl Mover {
     /// Returns the panic if there was one in `work`. What was done until then is
     /// known all the same.
     pub fn run(&self, work: impl FnOnce(&mut Lot)) -> thread::Result<()> {
-        let current = || Arc::clone(&self.gate.lock().unwrap_or_else(PoisonError::into_inner));
-        let mut gate = current();
+        let running = Running::default();
+        let is_running = running.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut gate = Arc::clone(&lock(&self.shared).gate);
         let mut lots = gate.hold();
-        // Another folder may have been opened while this waited. Its scan does
-        // not wait for a lot that begins only now.
+        // Another folder may have been opened while this waited. From here on, a
+        // folder that is opened knows of the lot.
         loop {
-            let now = current();
-            if Arc::ptr_eq(&now, &gate) {
+            let mut current = lock(&self.shared);
+            if Arc::ptr_eq(&current.gate, &gate) {
+                current.running.push((self.number, Arc::clone(&running)));
                 break;
             }
+            let now = Arc::clone(&current.gate);
+            drop(current);
             drop(lots);
             gate = now;
             lots = gate.hold();
@@ -139,6 +157,9 @@ impl Mover {
             gate: Arc::clone(&gate),
             moved,
         });
+        drop(is_running);
+        let is_other = |(_, other): &(u64, Running)| !Arc::ptr_eq(other, &running);
+        lock(&self.shared).running.retain(is_other);
         result
     }
 }

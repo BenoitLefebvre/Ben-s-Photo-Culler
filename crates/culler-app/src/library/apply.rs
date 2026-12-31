@@ -291,7 +291,11 @@ impl Library {
     /// Whether a result may be that of another file, or of none, because the app
     /// is moving the photo.
     fn is_doubtful(&self, id: PhotoId, has_failed: bool) -> bool {
-        self.frozen.contains_key(&id) && (has_failed || self.tools.queue.is_doubtful(id))
+        let Some(&index) = self.index.get(&id) else {
+            return false;
+        };
+        self.frozen.contains_key(&self.photos[index].primary)
+            && (has_failed || self.tools.queue.is_doubtful(id))
     }
 
     /// For a result from where the photo was before the app moved it. By then,
@@ -375,6 +379,9 @@ impl Library {
             };
             self.states.insert(photo.id, state);
             self.ratings.list(photo.id, &photo);
+            if self.frozen.contains_key(&photo.primary) {
+                self.ratings.freeze(&photo.primary);
+            }
             self.ratings.await_embedded(&photo.primary);
             refreshed.push(photo.id);
             self.photos.push(photo);
