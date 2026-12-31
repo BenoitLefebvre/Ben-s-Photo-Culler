@@ -46,7 +46,11 @@ Creating or changing develop edits, cloud sync, AI picking, a catalog to import 
 ## What the user sees
 
 ```
-┌ Folders ───┬ Filter: ★3+  Label  Rejects  Sort ┬ Details ────┐
+┌ Filter ▾ ───────────────────────────────────────────── Sort ─┐
+│ ☆ ★1 ★2 ★3 ★4 ★5  ✕  ■■■■■  Edited                           │
+│ File type │ Camera │ Lens │ ISO │ +             Pin   Clear  │
+├ Drive › Photos › 2026 › Shoot1 ──────────────────────────────┤
+├ Folders ───┬───────────────────────────────────┬ Details ────┤
 │ ▾ Pictures │ [img] [img] [img] [img]           │ [ preview ] │
 │   ▾ 2026   │ ★★★   ★     ✕     ★★★★★           │ name, size  │
 │     Shoot1 │ [img] [img] [img] [img]           │ camera,lens │
@@ -81,7 +85,14 @@ Each row shows the icon macOS has for that folder or volume (requested by the us
 ### Thumbnails
 A virtualized grid with adjustable size. Each cell shows the image, name, stars, label color, reject mark, RAW+JPEG mark and edited badge. Sort by capture time (default), name, rating, size or date modified. Filters are described below. When a rating makes a photo leave the active filter, it stays until the selection moves on.
 
-**Filter menu** (requested by the user, modeled on BridgeCraft's filter panel; replaces the minimum-rating filter and the separate filter buttons): one Filter button opens a panel of sections that fold open and shut. Each section lists checkboxes with their number of photos, for example "5 stars (158)".
+**Filter bar** (requested by the user, after BridgeCraft's filter panel; replaces the filter menu of the first builds): the Filter button at the top shows or hides a bar across the window, directly above the path bar. The photos stay visible and change while options are checked.
+
+- **Top row, one click each:** no rating and each star rating, rejected, each label and no label, edited and not edited, with their number of photos in the tooltip and beside them where there is room.
+- **Columns below:** one per section, listing its options with checkboxes and their number of photos. The user picks which columns are shown and in which place: a click on a column's title changes its section or removes it, and "+" adds one. File type, Camera, Lens and ISO come first. The choice is remembered.
+- **At the bottom right:** how many of the photos are shown, the pin, and Clear.
+- The bottom edge can be dragged to change the height, which is remembered. Each column scrolls by itself; when they do not fit side by side, the row of columns scrolls sideways.
+- Hiding the bar keeps the filter on. The Filter button always shows whether a filter is on and with how many checks.
+- Builder's calls: the bar starts hidden, and the app remembers whether it is shown. Removing or changing a column clears its checks, so no check is ever out of sight in an open bar. In a small window the bar takes at most half of the height that is left for the photos. The bar is not shown in the loupe or in full screen.
 
 | Section | Options |
 |---|---|
@@ -102,10 +113,9 @@ A virtualized grid with adjustable size. Each cell shows the image, name, stars,
 
 - Only values that occur in the open folder are listed.
 - Any combination can be checked, for example 3 and 5 stars without 4. Checks within a section add up; sections narrow each other. Nothing checked in a section means no limit.
-- "All keywords", at the bottom, shows only photos that have every checked keyword instead of any of them.
-- The pin keeps the checks when another folder is opened. Without it, opening another folder clears them. The X clears all checks.
-- The menu stays open while checking, and the grid updates at once.
-- Builder's calls: Labels, Ratings and File type start open, the others shut, and the app remembers this. A shut section with a check in it says so. Counts cover the whole open folder and follow new ratings. A checked option stays listed even when its count falls to 0, so it can be unchecked. The button shows clearly that a filter is on, with the active choices named beside it where there is room. A long section scrolls with the panel.
+- "All keywords", in the Keywords column, shows only photos that have every checked keyword instead of any of them.
+- The pin keeps the checks when another folder is opened. Without it, opening another folder clears them. Clear removes all checks.
+- Builder's calls: Counts cover the whole open folder and follow new ratings. A checked option stays listed even when its count falls to 0, so it can be unchecked. The active choices are named beside the Filter button while the bar is hidden and there is room. A column with many options has a search field.
 - Orientation and aspect ratio are those of the photo as shown, after rotation and crop. A RAW+JPEG pair counts under both of its types. Keywords and copyright come from the sidecar, or from the file when the sidecar has none.
 - Color mode, keywords, copyright, capture date, orientation, aspect ratio, camera, lens and ISO need each photo to be read first. Until that is done the section says how many are left, and photos not yet read stay hidden while a check in that section is on.
 

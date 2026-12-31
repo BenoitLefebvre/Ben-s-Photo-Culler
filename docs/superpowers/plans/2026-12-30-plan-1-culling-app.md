@@ -296,6 +296,16 @@ Interfaces: `XmpData` gains `keywords: Vec<String>` (`dc:subject`) and `copyrigh
 - [ ] **Step 1:** Write failing tests: keywords and copyright from a sidecar, from embedded XMP and from EXIF; the sidecar wins; no keywords; any and all of the checked keywords; duplicate and differently cased keywords; very long or very many values stay within the reading limits; color mode of RGB, grayscale and CMYK files and of a RAW file; writing a rating leaves keywords and copyright byte-identical.
 - [ ] **Step 2:** Implement. **Step 3:** Render frames with many keywords and look at them. Tests pass. Commit.
 
+### Task 10g: Filter bar instead of the filter menu
+
+**Files:** create `crates/culler-app/src/ui/filter_bar.rs` (more files beside it as needed), replacing `src/ui/filter.rs`; modify `src/ui/{mod,toolbar}.rs`, `src/app/filter.rs`, `src/settings.rs`; test `crates/culler-app/tests/filter_bar.rs`, and move the tests of `tests/filter.rs` that still apply.
+
+Requirements: "Filter bar" in the spec. Matching, counting, the pin and the keyword search stay as they are.
+
+- [ ] **Step 1:** Write failing tests: the button shows and hides the bar and the filter stays on; 3 and 5 stars together from the top row; a check in a column and one in the top row narrow each other; choosing, adding, removing and moving columns, remembered after a restart, with an older settings file and with unknown section names in it; removing a column clears its checks; the height is remembered and kept within limits at 900x600; keys typed in the search field rate nothing; Space, arrows and rating keys after a click in the bar act on the photos, not on the bar; Tab reaches the checkboxes; the scroll position of the grid and the focused photo stay when the bar opens or closes; rows do not move under the pointer while a folder is read.
+- [ ] **Step 2:** Implement. Only rows in view are laid out, so hundreds of options stay fast. Remove the menu and what only it used.
+- [ ] **Step 3:** Render frames at 1x and 2x, 900x600, 1440x900 and wider, with no filter, several checks, 400 keywords and while reading, and look at them. Tests pass. Commit.
+
 ### Task 11: Details and loupe
 
 **Files:** `crates/culler-app/src/ui/{details,loupe}.rs`, `src/{app,command,settings}.rs`, a zoom module without egui drawing in it; extend `tests/ui.rs`.
