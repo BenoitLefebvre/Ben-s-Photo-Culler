@@ -54,8 +54,11 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp, id: PhotoId, targets: &[PhotoId]) 
     }
     ui.spacing_mut().item_spacing = spacing;
     // What was clicked is what the last frame showed.
-    if let Some(command) = command.filter(|_| app.is_focus_seen() && !app.is_dismissing) {
-        app.run(command);
+    if let Some(command) = command.filter(|_| !app.is_dismissing) {
+        match app.is_focus_seen() {
+            true => app.run(command),
+            false => app.say_too_early("A click", "Click"),
+        }
     }
 }
 

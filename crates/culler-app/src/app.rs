@@ -507,7 +507,7 @@ impl CullerApp {
             Mode::Grid => self.move_in_grid(dx, dy, extend),
             // Here up and down are the previous and next photo too.
             Mode::Loupe if !self.is_comparing() => {
-                self.change_selection(|selection| selection.move_by(dx + dy, 0, 1, false));
+                self.step_in_loupe(dx + dy);
             }
             Mode::Loupe | Mode::Compare => self.move_in_compare(dx + dy),
         }
@@ -774,14 +774,14 @@ impl CullerApp {
         self.library.mark(targets, change);
         self.refresh();
         if let Some(next) = next {
-            self.change_selection(|selection| selection.click(next));
+            self.turn_to(next);
         }
         next.is_some()
     }
 
     /// The next photo on screen that has not been deleted meanwhile.
     fn after(&self, id: PhotoId) -> Option<PhotoId> {
-        let shown = self.selection.visible();
+        let shown = self.lineup();
         let at = shown.iter().position(|&other| other == id)?;
         let mut others = shown[at + 1..].iter().copied();
         others.find(|&id| self.photo(id).is_some())
@@ -978,13 +978,21 @@ impl eframe::App for CullerApp {
             // The field opened by a click has the keyboard from this frame on.
             let is_typing = self.was_typing || self.search.wants_keyboard;
             let mut is_unseen = false;
+            let mut is_too_early = false;
             for command in command::pressed(ui.ctx(), is_typing) {
                 if command == Command::Back && is_dragging {
                     continue;
                 }
                 // Where N leads to has not been seen yet, nor where an arrow does
                 // in a new order.
-                if is_unseen && (command.is_mark() || command == Command::Trash) {
+                // Neither changes a photo, and what is typed next is for a text field.
+                // Without that, it would be keys for the photos.
+                let opens_field = matches!(command, Command::Search | Command::Rename);
+                let is_for_photo = command.is_mark() || command == Command::Trash;
+                is_too_early |= (is_unseen || is_replaced) && is_for_photo;
+                // Nothing after it is used either: its photo stays on screen, so that
+                // the key can be pressed again.
+                if is_too_early && !opens_field {
                     continue;
                 }
                 is_unseen |= match command {
@@ -993,9 +1001,7 @@ impl eframe::App for CullerApp {
                     _ => false,
                 };
                 let is_search = command == Command::Search;
-                // The search changes no photo. Without it, the name typed next
-                // would be keys for the photos.
-                if is_replaced && !is_search {
+                if is_replaced && !opens_field {
                     continue;
                 }
                 let of = |app: &Self| (app.is_comparing(), app.mode, app.selection.focused());
@@ -1005,6 +1011,9 @@ impl eframe::App for CullerApp {
                 // Which photos the keys are for changes with the compare view, and
                 // in it with the focus.
                 is_unseen |= before != after && (before.0 || after.0);
+                // Nor is the next photo on screen yet while one is alone there, and
+                // back in the grid a stack may show another one.
+                is_unseen |= before.1 == Mode::Loupe && before.2 != after.2;
                 if is_search {
                     // The keys after it are for the field.
                     break;
@@ -1013,6 +1022,9 @@ impl eframe::App for CullerApp {
                     // From here on, no key is for the photos.
                     break;
                 }
+            }
+            if is_too_early && self.selection.focused().is_some() {
+                self.say_too_early("A key", "Press it");
             }
         }
         self.update_loupe(ui.ctx());
@@ -1028,7 +1040,12 @@ impl eframe::App for CullerApp {
         self.inspection.end_frame();
         self.textures.end_frame();
         // One that got the focus meanwhile may not be among the photos drawn.
-        self.seen_focus = self.focused_cell().filter(|_| self.is_focus_compared());
+        let drawn = self.loupe.drawn.take().map(Cell::Photo);
+        let focused = || self.focused_cell().filter(|_| self.is_focus_compared());
+        self.seen_focus = drawn.or_else(focused);
+        if self.seen_focus != self.focused_cell() {
+            ui.ctx().request_repaint();
+        }
         self.end_folder_name(ui.ctx());
         self.was_typing = ui.ctx().text_edit_focused();
         if let Some(text) = self.copied.take() {

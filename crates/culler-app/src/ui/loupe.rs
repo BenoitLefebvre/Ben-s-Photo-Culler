@@ -7,7 +7,7 @@ use eframe::egui::{
     Role, Sense, Ui, WidgetInfo, pos2, vec2,
 };
 
-use super::{inspect, loupe_bar, message, photo_menu};
+use super::{burst, inspect, loupe_bar, message, photo_menu};
 use crate::app::{Around, CullerApp, Said, why_no_focus};
 use crate::library::{Focus, ImageState, Size};
 use crate::theme;
@@ -82,18 +82,35 @@ fn photo(ui: &mut Ui, app: &mut CullerApp) {
     let Some(id) = app.selection.focused() else {
         return;
     };
+    app.loupe.drawn = Some(id);
+    let count = burst::count(ui, app, id, rect);
+    picture(ui, app, id, rect, &response, count.as_ref());
+    if let Some(count) = count {
+        count.show(ui, app, rect);
+    }
+}
+
+fn picture(
+    ui: &mut Ui,
+    app: &mut CullerApp,
+    id: PhotoId,
+    rect: Rect,
+    response: &Response,
+    count: Option<&burst::Count>,
+) {
     let now = ui.input(|input| input.time);
     // As the histogram knew it, which is drawn before this.
     let was_full = app.loupe.shows_full;
     if app.loupe.photo != Some(id) {
         app.loupe.change(id, app.settings.keeps_zoom, now);
     }
+    app.loupe.count = count.map(burst::Count::plate);
     if let Some(photo) = app.photo(id) {
         let name = crate::tree::name(&photo.primary);
         let name = format!("Photo {name}{}", inspect::suffix(app, id));
         response.widget_info(|| WidgetInfo::labeled(Role::Image, true, &name));
     }
-    photo_menu::on_right_click(&response, app, |_| vec![id]);
+    photo_menu::on_right_click(response, app, |_| vec![id]);
     let near = neighbours(app, id);
     app.library.set_priority(Some(id), &[], &near);
     for &neighbour in &near {
@@ -109,7 +126,7 @@ fn photo(ui: &mut Ui, app: &mut CullerApp) {
 
     let scale = ui.pixels_per_point();
     let mut view = View::new(size, rect, scale, app.loupe.zoom);
-    if is_known && let Some(zoom) = interact(ui, app, &response, &view) {
+    if is_known && let Some(zoom) = interact(ui, app, response, &view) {
         app.loupe.zoom = zoom;
         let before = (view.is_fit(), view.factor());
         view = View::new(size, rect, scale, zoom);
@@ -384,12 +401,12 @@ fn mark(ui: &Ui, app: &mut CullerApp, rect: Rect, is_waiting: bool, shortcoming:
     }
 }
 
-/// The next and the previous photo.
+/// The next and the previous photo, as the arrows go.
 fn neighbours(app: &CullerApp, id: PhotoId) -> Vec<PhotoId> {
     if app.is_comparing() {
         return app.compared_beside(id);
     }
-    let shown = app.selection.visible();
+    let shown = app.lineup();
     let Some(at) = shown.iter().position(|&other| other == id) else {
         return Vec::new();
     };

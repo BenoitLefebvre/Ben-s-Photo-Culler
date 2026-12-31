@@ -1,5 +1,6 @@
 //! What the window shows. Each part draws from [`CullerApp`] and changes it.
 
+mod burst;
 mod clocks;
 mod compare;
 pub mod details;

@@ -66,7 +66,7 @@ fn show(popup: Popup<'_>, app: &mut CullerApp) {
 
 fn contents(ui: &mut Ui, app: &mut CullerApp) {
     let photos = app.open_in.menu.photos.clone();
-    let left_out = app.stacks.left_out(&photos);
+    let left_out = app.left_out(&photos);
     let text = match photos.len() {
         0 => "No photo selected".to_owned(),
         many => format!("{}{left_out}", plural(many, "photo")),

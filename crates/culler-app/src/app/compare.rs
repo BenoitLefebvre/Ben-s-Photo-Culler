@@ -59,8 +59,9 @@ impl CullerApp {
             return self.say(Said::Text(text.into()));
         }
         // It has the panels beside it.
-        if self.is_full_screen() {
-            self.step_back();
+        if let Some(before) = self.loupe.full_screen.take() {
+            // Not `step_back`: in the grid, a stack might show another photo.
+            self.mode = before;
         }
         let pane = |id| Pane {
             id,

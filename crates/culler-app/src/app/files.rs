@@ -369,7 +369,11 @@ impl CullerApp {
     }
 
     fn with_hidden(&self, photos: Vec<PhotoId>) -> Scope {
-        let hidden = self.stacks.hidden_behind(&photos);
+        // In the loupe, the arrows go through those too.
+        let hidden = match self.mode {
+            Mode::Loupe => Vec::new(),
+            Mode::Grid | Mode::Compare => self.stacks.hidden_behind(&photos),
+        };
         let known: HashSet<PhotoId> = photos.iter().copied().collect();
         Scope {
             hidden: hidden

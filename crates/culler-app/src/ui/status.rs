@@ -81,7 +81,7 @@ fn summary(app: &CullerApp, has_selection_first: bool) -> String {
     }
     let selected = app.selection.ids();
     if !selected.is_empty() {
-        let left_out = app.stacks.left_out(&selected);
+        let left_out = app.left_out(&selected);
         let place = if has_selection_first { 0 } else { parts.len() };
         parts.insert(
             place,

@@ -13,7 +13,9 @@ use culler_app::files::{How, Order, TrashCan};
 use culler_core::{Correction, PhotoId, Section, Value};
 use culler_xmp::Label;
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Event, Key, Modifiers, OutputCommand, PointerButton, Pos2, Rect, Shape, vec2};
+use eframe::egui::{
+    Event, Key, Modifiers, OutputCommand, PointerButton, Pos2, Rect, Shape, pos2, vec2,
+};
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::exif::Exif;
 use support::*;
@@ -1104,6 +1106,142 @@ fn a_large_photo_is_followed_by_the_next_one() {
         until_done(&mut window);
         assert_eq!(desk.names().len(), 6);
     }
+}
+
+/// `a`, and a burst of seven photos from `b` to `h`.
+fn long_burst() -> Desk {
+    let fixture = Fixture::new();
+    let image = RgbImage::from_pixel(60, 40, Rgb(RED));
+    for (name, millis) in ["a", "b", "c", "d", "e", "f", "g", "h"].iter().zip(0..) {
+        let millis = if millis == 0 { 0 } else { 9_000 + millis * 200 };
+        let bytes = jpeg(&image, Some(Exif::at(millis).bytes()));
+        fixture.write(&format!("{name}.jpg"), bytes);
+    }
+    Desk::new(fixture)
+}
+
+/// The photo on screen, and what stands on it about its burst.
+#[track_caller]
+fn assert_on_screen(window: &mut Window, name: &str, count: &str) {
+    assert_eq!(window.app().mode, Mode::Loupe);
+    assert_eq!(window.selected(), [name]);
+    assert_has(window, &format!("Photo {name}.jpg"));
+    assert!(window.harness.query_by_label(count).is_some(), "{count}");
+}
+
+/// Takes this entry in the menu of the photo that is alone on the screen.
+#[track_caller]
+fn choose_in_view(window: &mut Window, entry: &str) {
+    click_at(window, pos2(400.0, 300.0), PointerButton::Secondary);
+    window.harness.get_by_label_contains(entry).click();
+    window.harness.run_steps(3);
+}
+
+#[test]
+fn from_the_large_view_exactly_the_photo_on_screen_goes_also_a_hidden_one() {
+    for way in [Key::Space, Key::F] {
+        for what in ["Trash", "Move", "Copy"] {
+            let desk = long_burst();
+            let before = desk.names();
+            let mut window = desk.window(8);
+            assert_eq!(window.shown(), ["a", "b"]);
+            select(&mut window, &["b"]);
+            window.press(way);
+            window.press(Key::ArrowRight);
+            window.press(Key::ArrowRight);
+            assert_on_screen(&mut window, "d", "3 of 7");
+            let (place, button) = match what {
+                "Trash" => {
+                    trash(&mut window);
+                    (&desk.trash, "Move to Trash")
+                }
+                _ => {
+                    choose_in_view(&mut window, &format!("{what} to…"));
+                    desk.answer(&mut window, Some(&desk.out));
+                    match what {
+                        "Move" => (&desk.out, "Move 1 photo"),
+                        _ => (&desk.out, "Copy 1 photo"),
+                    }
+                }
+            };
+            until_button(&mut window, button);
+            assert_has(&window, "“d.jpg” from");
+            // The arrows reach the others.
+            assert!(!has(&window, "hidden in"));
+            click_button(&mut window, button);
+            until_done(&mut window);
+            assert_eq!(names(place), ["d.jpg"]);
+            if what == "Copy" {
+                assert_eq!(desk.names(), before);
+                assert_on_screen(&mut window, "d", "3 of 7");
+                continue;
+            }
+            window.until("the next one", |app| app.library.photos().len() == 7);
+            window.harness.run_steps(6);
+            assert_on_screen(&mut window, "e", "3 of 6");
+            window.press_with(CMD, Key::Z);
+            until_done(&mut window);
+            assert_eq!(desk.names(), before);
+            window.until("it to be back", |app| all_read(app, 8));
+            // Its time is read again first.
+            window.until_text("4 of 7");
+            assert_on_screen(&mut window, "e", "4 of 7");
+            window.press(Key::ArrowLeft);
+            assert_on_screen(&mut window, "d", "3 of 7");
+            window.press(Key::Escape);
+            assert_eq!(window.shown().len(), 2, "still closed");
+        }
+    }
+}
+
+#[test]
+fn keys_for_the_trash_that_come_too_early_trash_nothing() {
+    for way in [Key::Space, Key::F] {
+        let desk = long_burst();
+        let mut window = desk.window(8);
+        select(&mut window, &["b"]);
+        window.press(way);
+        together(
+            &mut window,
+            &[(Modifiers::NONE, Key::ArrowRight), (CMD, Key::Backspace)],
+        );
+        window.harness.run_steps(3);
+        assert_on_screen(&mut window, "c", "2 of 7");
+        assert!(!window.app().is_file_dialog_open());
+        assert_has(
+            &window,
+            "A key came too early for this photo and was not used.",
+        );
+        assert_eq!(names(&desk.trash), [""; 0]);
+        // Pressed again, it is for the photo on screen.
+        window.harness.event(Event::Key {
+            key: Key::Backspace,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: CMD,
+        });
+        window.harness.step();
+        trash(&mut window);
+        until_button(&mut window, "Move to Trash");
+        assert_has(&window, "“c.jpg” from");
+    }
+}
+
+#[test]
+fn the_menu_of_the_large_view_calls_nothing_hidden() {
+    let desk = long_burst();
+    let mut window = desk.window(8);
+    select(&mut window, &["b"]);
+    window.click(MENU);
+    window.harness.run_steps(3);
+    assert_has(&window, "1 photo, not the 6 hidden in their stacks");
+    window.press(Key::Escape);
+    window.press(Key::Space);
+    window.click(MENU);
+    window.harness.run_steps(3);
+    assert!(has(&window, "Move to…"));
+    assert!(!has(&window, "hidden in"));
 }
 
 #[test]
