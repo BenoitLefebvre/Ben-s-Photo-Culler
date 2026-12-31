@@ -95,8 +95,9 @@ pub(super) fn render(
     if clock.is_some_and(|clock| is_dated(pattern, &clock, current)) {
         notices.push(RenameNotice::AlreadyDated);
     }
-    if !replaced.is_empty() {
-        notices.push(RenameNotice::Replaced(replaced));
+    if let Some(by) = replacement.filter(|_| !replaced.is_empty()) {
+        let characters = replaced;
+        notices.push(RenameNotice::Replaced { characters, by });
     }
     Rendered {
         name: (!is_missing).then_some(name),

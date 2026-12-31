@@ -1,6 +1,8 @@
 //! The window for new names.
 
-use culler_core::{Correction, DATE_FORMATS, PhotoId, RenamedPhoto, TIME_FORMATS, Variable};
+use culler_core::{
+    Correction, DATE_FORMATS, PhotoId, RenameNotice, RenamedPhoto, TIME_FORMATS, Variable,
+};
 use eframe::egui::text::{CCursor, CCursorRange, LayoutJob, TextWrapping};
 use eframe::egui::text_edit::TextEditState;
 use eframe::egui::{
@@ -21,8 +23,15 @@ const LARGEST: (f32, f32) = (1120.0, 840.0);
 /// What is left of the app around it.
 const AROUND: f32 = 12.0;
 const ROW: f32 = 22.0;
-/// The parts of a row for the name of now, the new one, and what there is to say.
-const COLUMNS: [f32; 3] = [0.25, 0.35, 0.4];
+/// The part of a row that the names of now get at most, and the new ones at
+/// least. What there is to say gets the rest, if there is any.
+const COLUMNS: [f32; 2] = [0.25, 0.35];
+const COLUMN_GAP: f32 = 12.0;
+/// Where the notes begin at the latest, from the right.
+const NOTE: f32 = 90.0;
+/// What a note keeps if a new name is longer than that: room for the sign of a
+/// problem.
+const SIGN: f32 = 17.0;
 /// How many letters of a sample a button shows.
 const SAMPLE: usize = 16;
 
@@ -381,11 +390,11 @@ fn insert(ctx: &Context, window: &mut RenameWindow, text: &str) {
     window.text_changed();
 }
 
-/// Which times the names get, if they have any.
+/// Which clocks the times in the names and the order of the counter come from.
 fn clocks(ui: &mut Ui, app: &mut CullerApp, window: &mut RenameWindow) {
-    let is_timed = |variable| match &window.pattern {
-        Ok(pattern) => pattern.uses(variable),
-        // While it is typed, the line stays.
+    let is_timed = match &window.pattern {
+        Ok(pattern) => pattern.uses(Variable::Date) || pattern.uses(Variable::Time),
+        // While it is typed, the switch stays.
         Err(_) => true,
     };
     let About {
@@ -393,9 +402,6 @@ fn clocks(ui: &mut Ui, app: &mut CullerApp, window: &mut RenameWindow) {
         corrections,
         ..
     } = &window.about;
-    if !(is_timed(Variable::Date) || is_timed(Variable::Time)) {
-        return;
-    }
     if corrections.is_empty() {
         if *cameras > 1 {
             ui.horizontal(|ui| {
@@ -422,9 +428,12 @@ fn clocks(ui: &mut Ui, app: &mut CullerApp, window: &mut RenameWindow) {
     };
     ui.horizontal_wrapped(|ui| {
         ui.label(text);
-        let name = "Use the camera's own time";
-        if ui.checkbox(&mut window.uses_own_time, name).changed() {
-            window.choices_changed();
+        // The counter follows the grid in any case.
+        if is_timed {
+            let name = "Use the camera's own time";
+            if ui.checkbox(&mut window.uses_own_time, name).changed() {
+                window.choices_changed();
+            }
         }
     });
 }
@@ -448,7 +457,7 @@ fn list(ui: &mut Ui, window: &RenameWindow, height: f32) {
     frame.show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-        let columns = columns(ui, rect);
+        let columns = columns(ui, rect, names);
         for (text, column) in ["Now", "New name", ""].into_iter().zip(columns) {
             let at = column.left_center();
             ui.painter().text(
@@ -481,16 +490,36 @@ fn list(ui: &mut Ui, window: &RenameWindow, height: f32) {
     });
 }
 
-/// The columns of the list, with a gap between them, beside the scroll bar.
-fn columns(ui: &Ui, header: Rect) -> [Rect; 3] {
-    let mut left = header.left() + 4.0;
-    let width = header.width() - 4.0 - ui.spacing().scroll.allocated_width();
-    COLUMNS.map(|part| {
-        let size = vec2(part * width - 12.0, header.height());
-        let column = Rect::from_min_size(pos2(left, header.top()), size);
-        left += part * width;
-        column
-    })
+/// The columns of the list, with a gap between them, beside the scroll bar. The
+/// new names get the room they need, before the notes do.
+fn columns(ui: &Ui, header: Rect, names: Option<&Names>) -> [Rect; 3] {
+    let left = header.left() + 4.0;
+    let right = header.right() - ui.spacing().scroll.allocated_width();
+    let width = right - left;
+    let [old, new] = COLUMNS.map(|part| part * width);
+    let (old, new) = names.map_or((old, new), |names| {
+        let [longest_old, longest_new] = &names.longest;
+        let old = old.min(width_of(ui, longest_old) + COLUMN_GAP);
+        let most = width - old - NOTE;
+        (
+            old,
+            new.max(width_of(ui, longest_new) + COLUMN_GAP).min(most),
+        )
+    });
+    let column = |from: f32, to: f32| Rect::from_x_y_ranges(from..=to, header.y_range());
+    let (second, third) = (left + old, left + old + new);
+    [
+        column(left, second - COLUMN_GAP),
+        column(second, third - COLUMN_GAP),
+        column(third, right),
+    ]
+}
+
+fn width_of(ui: &Ui, text: &str) -> f32 {
+    let font = theme::body();
+    // The glyphs are placed on whole pixels, which can add a little.
+    let width = |letter| ui.fonts_mut(|fonts| fonts.glyph_width(&font, letter));
+    text.chars().map(width).sum::<f32>().ceil() + 1.0
 }
 
 /// The same columns in another row.
@@ -512,16 +541,19 @@ fn state_of(window: &RenameWindow, photo: &RenamedPhoto) -> State {
         "Still being read…".to_owned()
     } else if !photo.problems.is_empty() {
         joined(photo.problems.iter().map(ToString::to_string).collect())
-    } else if !photo.notices.is_empty() {
+    } else if photo.notices.contains(&RenameNotice::Unchanged) {
         joined(photo.notices.iter().map(ToString::to_string).collect())
     } else {
         // The files that go along, by the ends of their names.
         let start = photo.name.as_deref().unwrap_or_default();
         let ends = photo.files.iter().skip(1);
         let ends = ends.map(|file| file.to.strip_prefix(start).unwrap_or(&file.to));
-        match ends.collect::<Vec<_>>().join(", ") {
-            none if none.is_empty() => none,
-            ends => format!("with {ends}"),
+        let ends = ends.collect::<Vec<_>>().join(", ");
+        let notices = photo.notices.iter().map(ToString::to_string);
+        match (ends.is_empty(), photo.notices.is_empty()) {
+            (true, _) => joined(notices.collect()),
+            (false, true) => format!("with {ends}"),
+            (false, false) => format!("with {ends}. {}", joined(notices.collect())),
         }
     };
     State {
@@ -547,7 +579,14 @@ fn draw_row(ui: &mut Ui, columns: [Rect; 3], from: &str, photo: &RenamedPhoto, s
         };
         WidgetInfo::labeled(Role::Label, true, text)
     });
-    let [first, second, mut third] = in_row(columns, rect);
+    let [first, mut second, mut third] = in_row(columns, rect);
+    // The longest name is not always the widest, and some are wider than their
+    // column can be.
+    let end = (second.left() + width_of(ui, to)).min(third.right() - SIGN - COLUMN_GAP);
+    if end > second.right() {
+        second.max.x = end;
+        third.min.x = end + COLUMN_GAP;
+    }
     let color = |usual| if state.is_old { theme::DIMMED } else { usual };
     column(ui, first, from, color(theme::WEAK_TEXT));
     column(ui, second, to, color(theme::TEXT));
@@ -556,7 +595,7 @@ fn draw_row(ui: &mut Ui, columns: [Rect; 3], from: &str, photo: &RenamedPhoto, s
         note_color = theme::WARNING;
         let at = third.left_center() + vec2(6.0, 0.0);
         marks::warning(ui.painter(), at, 5.0, color(note_color));
-        third.min.x += 17.0;
+        third.min.x += SIGN;
     }
     let mut job = LayoutJob::simple_singleline(note.clone(), theme::body(), color(note_color));
     job.wrap = TextWrapping::truncate_at_width(third.width());
@@ -586,7 +625,7 @@ fn column(ui: &Ui, rect: Rect, text: &str, color: Color32) {
 /// What there is to say about all names, and the buttons.
 fn end(ui: &mut Ui, window: &mut RenameWindow) -> Option<Decision> {
     summary(ui, window);
-    let from_lightroom = window.about.from_lightroom;
+    let from_lightroom = window.from_lightroom();
     match from_lightroom {
         0 => {
             let text = "Lightroom Classic loses track of photos renamed outside it. \
@@ -656,7 +695,7 @@ fn summary(ui: &mut Ui, window: &mut RenameWindow) {
                 ui.label(weak(tip));
             }
         } else if let Some(names) = window.names() {
-            ui.label(outcome(names));
+            ui.add(Label::new(outcome(names)).truncate());
         }
         if problems > 0 {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -669,19 +708,11 @@ fn summary(ui: &mut Ui, window: &mut RenameWindow) {
 /// What becomes of names that have no problem.
 fn outcome(names: &Names) -> String {
     let new = names.photos.len() - names.unchanged;
-    match (names.unchanged, names.dated) {
+    let mut text = match names.unchanged {
         _ if new == 0 => "All names stay as they are.".to_owned(),
-        (_, 1..) => {
-            let begin = match names.dated {
-                1 => "1 name already begins".to_owned(),
-                many => format!("{} names already begin", count(many)),
-            };
-            let original = title(Variable::Original);
-            format!("{begin} with this date and time. “{original}” leaves that out.")
-        }
-        (0, _) if new == 1 => "1 photo gets a new name.".to_owned(),
-        (0, _) => format!("{} get a new name.", plural(new, "photo")),
-        (unchanged, _) => {
+        0 if new == 1 => "1 photo gets a new name.".to_owned(),
+        0 => format!("{} get a new name.", plural(new, "photo")),
+        unchanged => {
             let get = if new == 1 { "gets" } else { "get" };
             let stay = if unchanged == 1 {
                 "stays as it is"
@@ -691,5 +722,14 @@ fn outcome(names: &Names) -> String {
             let (new, unchanged) = (plural(new, "photo"), count(unchanged));
             format!("{new} {get} a new name, {unchanged} {stay}.")
         }
+    };
+    if new > 0 && names.dated > 0 {
+        let begin = match names.dated {
+            1 => "1 name already begins".to_owned(),
+            many => format!("{} names already begin", count(many)),
+        };
+        let original = title(Variable::Original);
+        text += &format!(" {begin} with this date and time. “{original}” leaves that out.");
     }
+    text
 }

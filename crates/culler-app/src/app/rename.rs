@@ -58,8 +58,8 @@ pub(crate) struct About {
     /// Which of the cameras have a correction. A camera has several if folders
     /// inside the open one have their own.
     pub corrections: Vec<(String, Correction)>,
-    /// How many have been in Lightroom.
-    pub from_lightroom: usize,
+    /// Those that have been in Lightroom.
+    from_lightroom: Arc<HashSet<PhotoId>>,
     /// What each variable gives for the first photo.
     pub samples: Vec<(Variable, Option<String>)>,
 }
@@ -124,6 +124,13 @@ impl RenameWindow {
         self.maker.as_ref()?.made.as_ref()
     }
 
+    /// How many photos Lightroom will miss. Those that keep their names it will
+    /// not.
+    pub fn from_lightroom(&self) -> usize {
+        let all = self.about.from_lightroom.len();
+        self.names().map_or(all, |names| names.from_lightroom)
+    }
+
     /// Whether `names` are for the pattern and the values of now.
     pub fn is_current(&self) -> bool {
         self.pattern.is_ok() && self.maker.as_ref().is_some_and(Maker::is_done)
@@ -163,8 +170,8 @@ impl CullerApp {
 
     /// Takes in names that were made, and photos that have come, gone or been
     /// read since the window was last drawn. Returns whether there is still
-    /// something to rename.
-    pub(crate) fn renew_rename(&self, window: &mut RenameWindow, ctx: &egui::Context) -> bool {
+    /// something to rename, and says so if not.
+    pub(crate) fn renew_rename(&mut self, window: &mut RenameWindow, ctx: &egui::Context) -> bool {
         if let Some(maker) = &mut window.maker {
             maker.poll();
         }
@@ -177,7 +184,12 @@ impl CullerApp {
             }
             window.order_names();
         }
-        !window.about.photos.is_empty()
+        let is_any_left = !window.about.photos.is_empty();
+        if !is_any_left {
+            let text = "Nothing was renamed: the photos are not in the folder any more.";
+            self.say(Said::Text(text.into()));
+        }
+        is_any_left
     }
 
     fn about(&self, window: &RenameWindow) -> About {
@@ -194,14 +206,16 @@ impl CullerApp {
         let names: HashMap<_, _> = names.map(|known| (known.camera, known.name)).collect();
         let mut about = About::default();
         let mut photos = Vec::with_capacity(ids.len());
-        let mut unread = HashSet::new();
+        let (mut unread, mut from_lightroom) = (HashSet::new(), HashSet::new());
         let mut clocks: HashMap<&CameraKey, BTreeSet<Correction>> = HashMap::new();
         for photo in ids.into_iter().filter_map(|id| self.photo(id)) {
             let id = photo.id;
             if !self.library.is_read(id) || self.library.sidecar(id) == Sidecar::Awaited {
                 unread.insert(id);
             }
-            about.from_lightroom += usize::from(photo.xmp.is_from_lightroom);
+            if photo.xmp.is_from_lightroom {
+                from_lightroom.insert(id);
+            }
             photos.push(self.to_rename(photo, window.uses_own_time));
             if let Some(reading) = self.library.reading(id).filter(|it| it.own.is_some()) {
                 let corrections = clocks.entry(&reading.camera).or_default();
@@ -219,6 +233,7 @@ impl CullerApp {
         about.corrections.sort();
         about.photos = photos.into();
         about.unread = Arc::new(unread);
+        about.from_lightroom = Arc::new(from_lightroom);
         let sample = |variable: Variable| {
             let text = about.sample(&format!("{{{}}}", variable.key()));
             (variable, text)

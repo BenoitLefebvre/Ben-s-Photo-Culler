@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use culler_app::app::CullerApp;
 use culler_core::SortKey;
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Event, Key, Modifiers, vec2};
+use eframe::egui::{Event, Key, Modifiers, Shape, vec2};
 use egui_kittest::Node;
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::exif::Exif;
@@ -134,6 +134,25 @@ fn rows(window: &Window) -> Vec<String> {
         .collect();
     rows.sort();
     rows.into_iter().map(|(_, label)| label).collect()
+}
+
+/// Every text that is painted, as it is painted.
+fn painted(window: &Window) -> Vec<String> {
+    fn add(shape: &Shape, all: &mut Vec<String>) {
+        match shape {
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| add(shape, all)),
+            Shape::Text(text) => {
+                let rows = text.galley.rows.iter();
+                all.extend(rows.map(|row| row.row.glyphs.iter().map(|it| it.chr).collect()));
+            }
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    for clipped in &window.harness.output().shapes {
+        add(&clipped.shape, &mut all);
+    }
+    all
 }
 
 /// The new names in the list.
@@ -308,14 +327,22 @@ fn escape_in_the_clocks_leads_back_to_the_names() {
 }
 
 #[test]
-fn clocks_matter_only_to_names_with_a_time() {
+fn the_clocks_matter_to_the_counter_too() {
     let fixture = event();
     let mut window = loaded(&fixture, 6);
     open_for_all(&mut window);
-    type_valid(&mut window, "{counter}");
-    assert!(!has(&window, "cameras"));
-    type_valid(&mut window, "{counter}_{date}");
+    type_valid(&mut window, "{counter:1}_{name}");
     assert!(has(&window, "They are from 2 cameras."));
+    assert_eq!(names(&window)[0], "1_f1.jpg");
+    window.click("Camera clocks…");
+    correct(&mut window);
+    until_named(&mut window);
+    assert_eq!(names(&window)[0], "1_c1.jpg");
+    assert!(has(&window, "The clock of the X-T5 is corrected by"));
+    let own = "Use the camera's own time";
+    assert!(!has(&window, own), "it would change nothing");
+    type_valid(&mut window, "{counter:1}_{time}");
+    assert!(has(&window, own));
 }
 
 #[test]
@@ -464,12 +491,62 @@ fn a_slash_is_replaced_in_a_lens_and_refused_in_a_pattern() {
     let mut window = loaded(&fixture, 1);
     open_for_all(&mut window);
     type_valid(&mut window, "{lens}_{name}");
-    let row = "a.jpg becomes 35 mm f-2.8_a.jpg: Replaced: \"/\".";
+    let row = "a.jpg becomes 35 mm f-2.8_a.jpg: \"/\" written as \"-\".";
     assert_eq!(rows(&window), [row]);
     assert!(can_rename(&window));
     type_pattern(&mut window, "{lens}/{name}");
     assert!(has(&window, "\"/\" is not allowed in file names."));
     assert!(!can_rename(&window));
+}
+
+#[test]
+fn a_note_does_not_hide_which_files_go_along() {
+    let fixture = Fixture::new();
+    let exif = Exif::at(0).lens("35 mm f/2.8");
+    photo(&fixture, "a.CR3", &exif);
+    photo(&fixture, "a.JPG", &exif);
+    let mut window = loaded(&fixture, 1);
+    open_for_all(&mut window);
+    type_valid(&mut window, "{lens}_{name}");
+    let row = "a.CR3 becomes 35 mm f-2.8_a.CR3: with .JPG. \"/\" written as \"-\".";
+    assert_eq!(rows(&window), [row]);
+}
+
+#[test]
+fn a_long_new_name_can_be_read_in_a_small_window() {
+    let fixture = Fixture::new();
+    let lens = "XF 16-55 mm f/2.8 R LM WR";
+    photo(&fixture, "DSCF1200.JPG", &Exif::at(0).lens(lens));
+    let mut window = Window::new(fixture.window_config(), vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    settle(&mut window, 1);
+    open_for_all(&mut window);
+    type_valid(
+        &mut window,
+        "{date:YYYY-MM-DD}_{time}_{lens}_{name}_{iso|none}",
+    );
+    let name = "2024-02-03_040000_XF 16-55 mm f-2.8 R LM WR_DSCF1200_none.JPG";
+    let texts = painted(&window);
+    assert!(texts.iter().any(|text| text == name), "{texts:?}");
+
+    // One that fits nowhere takes the room of the note, and is shown in full
+    // when the pointer is on it.
+    type_valid(
+        &mut window,
+        "{date:YYYY-MM-DD}_{lens}_{lens}_{lens}_{lens}_{name}",
+    );
+    let name = &names(&window)[0];
+    assert!(name.len() > 100);
+    let texts = painted(&window);
+    let cut = texts
+        .iter()
+        .find(|text| text.starts_with("2024-02-03_XF") && text.contains('…'));
+    assert!(cut.unwrap().chars().count() > 80, "{cut:?}");
+    let row = window.harness.get_by_label_contains(" becomes ").rect();
+    window.harness.hover_at(row.center());
+    window.harness.run_steps(90);
+    let tip = format!("DSCF1200.JPG becomes {name}");
+    assert!(window.harness.query_by_label(&tip).is_some());
 }
 
 #[test]
@@ -669,6 +746,28 @@ fn a_warning_about_photos_that_have_been_in_lightroom() {
     assert_eq!(asked(&mut window).len(), 4);
 }
 
+#[test]
+fn only_photos_that_get_a_new_name_are_lost_to_lightroom() {
+    let fixture = Fixture::new();
+    photo(&fixture, "20240203_040000_IMG_0001.jpg", &Exif::at(0));
+    photo(&fixture, "IMG_0002.jpg", &Exif::at(1000));
+    for name in ["20240203_040000_IMG_0001", "IMG_0002"] {
+        fixture.write(&format!("{name}.xmp"), sidecar(LIGHTROOM));
+    }
+    let mut window = loaded(&fixture, 2);
+    open_for_all(&mut window);
+    assert!(has(&window, "2 of these photos have been in Lightroom."));
+    type_valid(&mut window, "{date}_{time}_{original}");
+    assert!(has(&window, "1 of these photos has been in Lightroom."));
+    // While nothing can be made of the pattern, the lines below stay.
+    type_pattern(&mut window, "{date}_{time}_{original");
+    assert!(has(&window, "1 of these photos has been in Lightroom."));
+    type_valid(&mut window, "{name}");
+    assert!(has(&window, "All names stay as they are."));
+    assert!(!has(&window, "in Lightroom."));
+    assert!(!can_rename(&window));
+}
+
 /// As a button shows it.
 fn folder_name(fixture: &Fixture) -> String {
     let name = fixture.folder.path().file_name().unwrap();
@@ -733,7 +832,7 @@ fn names_that_have_the_date_already_are_pointed_out() {
     assert!(rows(&window)[0].contains("The name already begins with this date and time."));
     assert!(has(
         &window,
-        "1 name already begins with this date and time."
+        "2 photos get a new name. 1 name already begins with this date and time."
     ));
     assert!(can_rename(&window));
     type_valid(&mut window, "{date}_{time}_{original}");
@@ -764,6 +863,77 @@ fn photos_that_go_are_left_out() {
     until_named(&mut window);
     assert!(has(&window, "Rename 3 photos"));
     assert_eq!(names(&window).len(), 3);
+}
+
+#[test]
+fn the_window_says_why_it_has_closed_when_all_photos_are_gone() {
+    let fixture = four();
+    let mut window = loaded(&fixture, 4);
+    window.click_cell("b.jpg", Modifiers::NONE);
+    window.click_cell("c.jpg", CMD);
+    open(&mut window);
+    for name in ["b.jpg", "c.jpg"] {
+        fs::remove_file(fixture.path(name)).unwrap();
+    }
+    window.until("the change", |app| app.library.photos().len() == 2);
+    window.harness.run_ok();
+    assert!(!is_open(&window));
+    assert!(has(
+        &window,
+        "Nothing was renamed: the photos are not in the folder any more."
+    ));
+}
+
+#[test]
+fn another_folder_closes_the_window() {
+    let (fixture, other) = (four(), four());
+    let mut window = loaded(&fixture, 4);
+    open_for_all(&mut window);
+    window.app().open(other.folder.path().to_owned());
+    settle(&mut window, 4);
+    assert!(!is_open(&window));
+    assert!(!has(&window, "Nothing was renamed"));
+}
+
+#[test]
+fn a_stack_that_forms_meanwhile_changes_nothing() {
+    let fixture = Fixture::new();
+    for (name, millis) in [("a", 0), ("d", 5000), ("e", 9000)] {
+        photo(&fixture, &format!("{name}.jpg"), &Exif::at(millis));
+    }
+    let mut window = loaded(&fixture, 3);
+    assert_eq!(window.shown(), ["a", "d", "e"]);
+    window.click_cell("a.jpg", Modifiers::NONE);
+    window.click_cell("e.jpg", CMD);
+    open(&mut window);
+    type_valid(&mut window, "x-{name}");
+    // This one goes into a closed stack with e, but was never highlighted.
+    photo(&fixture, "new.jpg", &Exif::at(9400));
+    window.until("the stack", |app| {
+        all_read(app, 4) && app.selection.visible().len() == 3
+    });
+    window.harness.run_ok();
+    until_named(&mut window);
+    assert_eq!(names(&window), ["x-a.jpg", "x-e.jpg"]);
+    assert!(has(&window, "Rename 2 photos"));
+    window.click("Rename");
+    let expected = pairs(&[("a.jpg", "x-a"), ("e.jpg", "x-e")]);
+    assert_eq!(asked(&mut window), expected);
+}
+
+#[test]
+fn one_of_two_photos_with_the_same_name() {
+    let fixture = Fixture::new();
+    photo(&fixture, "a.jpg", &Exif::at(0));
+    fixture.write("a.psd", "not a picture");
+    fixture.write("a.xmp", sidecar(r#"xmp:Rating="3""#));
+    let mut window = loaded(&fixture, 2);
+    window.click_cell("a.jpg, 3 stars", Modifiers::NONE);
+    open(&mut window);
+    type_valid(&mut window, "x-{name}");
+    assert_eq!(rows(&window), ["a.jpg becomes x-a.jpg: with .xmp"]);
+    window.click("Rename");
+    assert_eq!(asked(&mut window), pairs(&[("a.jpg", "x-a")]));
 }
 
 #[test]

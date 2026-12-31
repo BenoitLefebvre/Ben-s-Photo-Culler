@@ -30,6 +30,10 @@ pub(crate) struct Names {
     pub dated: usize,
     /// How many names stay as they are.
     pub unchanged: usize,
+    /// How many of those that get another name have been in Lightroom.
+    pub from_lightroom: usize,
+    /// The current and the new name with the most letters.
+    pub longest: [String; 2],
     pub is_ready: bool,
     /// Why a folder could not be looked through.
     pub fault: Option<String>,
@@ -40,6 +44,7 @@ struct Order {
     pattern: RenamePattern,
     photos: Arc<[RenamePhoto]>,
     unread: Arc<HashSet<PhotoId>>,
+    from_lightroom: Arc<HashSet<PhotoId>>,
 }
 
 pub(super) struct Maker {
@@ -72,6 +77,7 @@ impl Maker {
             pattern: pattern.clone(),
             photos: Arc::clone(&about.photos),
             unread: Arc::clone(&about.unread),
+            from_lightroom: Arc::clone(&about.from_lightroom),
         };
         // Fails only if the thread has died, which `poll` tells.
         let _ = self.orders.send(order);
@@ -151,6 +157,11 @@ fn listed(folder: &Path) -> io::Result<Vec<String>> {
     fs::read_dir(folder)?.map(name).collect()
 }
 
+fn longest(names: impl Iterator<Item = String>) -> String {
+    let longest = names.max_by_key(|name| name.chars().count());
+    longest.unwrap_or_default()
+}
+
 fn work(orders: &Receiver<Order>, results: &Sender<Names>, wake: impl Fn()) {
     let mut looked = Looked::default();
     while let Ok(order) = orders.recv() {
@@ -172,11 +183,19 @@ fn work(orders: &Receiver<Order>, results: &Sender<Names>, wake: impl Fn()) {
             let photos = photos.iter();
             photos.filter(|it| it.notices.contains(&notice)).count()
         };
+        let lost = photos.iter().filter(|photo| {
+            order.from_lightroom.contains(&photo.id)
+                && !photo.notices.contains(&RenameNotice::Unchanged)
+        });
+        let from_lightroom = lost.count();
         let mut all = photos.iter().flat_map(|photo| &photo.problems);
         let missing = all.find_map(|problem| match problem {
             RenameProblem::Missing(variable) => Some(*variable),
             _ => None,
         });
+        let old = looked.photos.iter().map(|it| crate::tree::name(&it.file));
+        let files = photos.iter().filter_map(|photo| photo.files.first());
+        let new = files.map(|file| file.to.clone());
         let problems = (0..photos.len()).filter(|&at| !photos[at].problems.is_empty());
         let names = Names {
             number: order.number,
@@ -185,6 +204,8 @@ fn work(orders: &Receiver<Order>, results: &Sender<Names>, wake: impl Fn()) {
             missing,
             dated: having(RenameNotice::AlreadyDated),
             unchanged: having(RenameNotice::Unchanged),
+            from_lightroom,
+            longest: [longest(old), longest(new)],
             photos,
             is_ready,
             fault: looked.fault.clone(),

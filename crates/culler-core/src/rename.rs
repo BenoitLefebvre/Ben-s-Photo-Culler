@@ -151,7 +151,7 @@ pub enum RenameNotice {
     /// if the pattern has no time, that the pattern puts before it again.
     AlreadyDated,
     /// These characters were replaced as asked.
-    Replaced(Vec<char>),
+    Replaced { characters: Vec<char>, by: char },
     /// These files in the folder are named after the photo and keep their names.
     /// Another photo of the same name could own them, or their kind is not one
     /// that is known to belong to photos.
@@ -166,7 +166,12 @@ impl fmt::Display for RenameNotice {
         match self {
             Self::Unchanged => f.write_str("The name stays the same."),
             Self::AlreadyDated => f.write_str("The name already begins with this date and time."),
-            Self::Replaced(characters) => write!(f, "Replaced: {}.", listed(characters)),
+            Self::Replaced { characters, by } => write!(
+                f,
+                "{} written as {}.",
+                listed(characters),
+                pattern::shown(*by)
+            ),
             Self::LeftBehind(files) => {
                 let files: Vec<String> = files.iter().map(|file| format!("\"{file}\"")).collect();
                 write!(f, "Not renamed along: {}.", files.join(", "))
@@ -831,7 +836,10 @@ mod tests {
         assert_eq!(renamed.problems, []);
         assert_eq!(
             renamed.notices,
-            [RenameNotice::Replaced(vec!['?', '/', ':'])]
+            [RenameNotice::Replaced {
+                characters: vec!['?', '/', ':'],
+                by: '-'
+            }]
         );
         let renamed = plan_replacing("{name}", &photos, &[], Some(':')).remove(0);
         assert_eq!(renamed.problems, [not_allowed(Variable::Name, &['?'])]);
@@ -1175,8 +1183,12 @@ mod tests {
             "The new name is too long: 260 bytes of at most 255."
         );
         assert_eq!(
-            RenameNotice::Replaced(vec!['/']).to_string(),
-            "Replaced: \"/\"."
+            RenameNotice::Replaced {
+                characters: vec!['?', '/'],
+                by: '-'
+            }
+            .to_string(),
+            "\"?\", \"/\" written as \"-\"."
         );
     }
 
