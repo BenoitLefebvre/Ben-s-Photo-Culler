@@ -324,11 +324,14 @@ impl<'a> Runner<'a> {
                     continue;
                 }
                 let mut result = None;
+                let mut kept = Vec::new();
                 self.unit(moved, unit, || {
                     let (moves, unit) = self.move_unit(journal, index, unit, &stamps);
+                    kept = unfinished(&moves, &unit);
                     result = Some(unit);
                     moves
                 });
+                moved.keep(kept);
                 if let Some(result) = result {
                     self.report(index, unit, result);
                 }
@@ -470,11 +473,14 @@ impl<'a> Runner<'a> {
         match self.copy_files(journal, unit, &targets, &temporary) {
             Err(failure) => result = Some(Err(failure)),
             Ok(copied) => run_lot(mover, |lot| {
+                let mut kept = Vec::new();
                 self.unit(lot, unit, || {
                     let (moves, unit) = self.place(plan.work, unit, copied, &stamps);
+                    kept = unfinished(&moves, &unit);
                     result = Some(unit);
                     moves
                 });
+                lot.keep(kept);
             }),
         }
         // The one that failed has a temporary file. So this also finds out that the
@@ -654,6 +660,14 @@ pub(super) fn mains(unit: &Unit, photos: &HashMap<PhotoId, Photo>) -> Vec<PathBu
     } else {
         files
     }
+}
+
+/// The photos that a repair will look at, where they are now.
+fn unfinished(moves: &Moves, result: &Result<Done, Failure>) -> Vec<PathBuf> {
+    let is_unfinished = result.as_ref().is_err_and(|failure| failure.is_unfinished);
+    let now = moves.iter().filter(|_| is_unfinished);
+    now.filter_map(|(_, now)| Some(now.as_ref()?.primary.clone()))
+        .collect()
 }
 
 /// Lets the library and the folder watcher know of all moves in `work`.

@@ -222,6 +222,8 @@ impl CullerApp {
     pub(super) fn update_loupe(&mut self, ctx: &egui::Context) {
         let state = &mut self.loupe;
         ctx.input(|input| state.turn_wheel(&input.events, input.time));
+        // What comes after that is news.
+        self.loupe.knew_leftover &= self.library.leftover().is_some();
         // What it says is about a part of the window that is hidden.
         if self.is_full_screen() && self.quit.is_open() {
             self.step_back();

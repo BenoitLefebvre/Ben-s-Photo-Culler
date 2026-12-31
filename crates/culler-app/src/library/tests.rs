@@ -350,7 +350,13 @@ impl ByHand {
     fn lot(&mut self, moved: Vec<Moved>) {
         let gate = Arc::clone(&lock(&self.library.shared).gate);
         let mover = self.library.last_mover;
-        self.library.apply(Finished::Moved { mover, gate, moved });
+        let kept = Vec::new();
+        self.library.apply(Finished::Moved {
+            mover,
+            gate,
+            moved,
+            kept,
+        });
     }
 
     fn paths(&self) -> Vec<PathBuf> {
@@ -550,6 +556,7 @@ fn a_lot_from_before_the_folder_was_opened_makes_it_scan_again() {
         mover: 1,
         gate: Arc::default(),
         moved: Vec::new(),
+        kept: Vec::new(),
     });
     // A scan that was asked for reads all sidecars again. Nothing else has
     // happened in the folder.

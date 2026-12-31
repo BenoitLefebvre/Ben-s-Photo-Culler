@@ -3,7 +3,8 @@
 
 use culler_core::files::Work;
 use eframe::egui::{
-    Align, Button, CornerRadius, Label, Layout, ProgressBar, RichText, Stroke, Ui, vec2,
+    Align, Button, CornerRadius, Label, Layout, ProgressBar, RichText, ScrollArea, Stroke,
+    TextStyle, Ui, vec2,
 };
 
 use super::marks;
@@ -13,8 +14,8 @@ use crate::library::FileProgress;
 use crate::theme;
 
 const BAR: f32 = 72.0;
-/// More lines about work that was cut off are scrolled.
-const ROWS: usize = 4;
+/// More text about work that was cut off is scrolled.
+const ROWS: f32 = 6.0;
 /// "Undo" appears about where "Stop" was, so it takes no click for so many
 /// seconds: it could be the second one of a double click.
 const PAUSE: f64 = 0.6;
@@ -42,7 +43,7 @@ pub fn status(ui: &mut Ui, app: &mut CullerApp) {
 
 fn going_on(ui: &mut Ui, app: &mut CullerApp, progress: &FileProgress) {
     let (tip, now) = match progress.can_stop {
-        true => ("Stop after this photo", "Stopping…"),
+        true => ("Stop after the photos being worked on now", "Stopping…"),
         false => (
             "These photos take over each other's names, so it can only stop after the last of them",
             "Stops after the last…",
@@ -153,7 +154,18 @@ pub fn leftover_buttons(ui: &mut Ui, app: &CullerApp, lines: &[String]) -> Optio
 
 /// The text about work that was cut off and is not put right.
 pub fn leftover(ui: &mut Ui, app: &CullerApp, lines: &[String]) {
-    status::list(ui, "lines", lines, ROWS);
+    // Each names the places of several files, so that it needs a few rows.
+    let height = ui.text_style_height(&TextStyle::Body) * ROWS;
+    ScrollArea::vertical()
+        .id_salt("lines")
+        .min_scrolled_height(height)
+        .max_height(height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for line in lines {
+                ui.add(Label::new(line).wrap());
+            }
+        });
     let mut text = "Dismissing this changes no file.".to_owned();
     if !app.library.can_repair_files()
         && let Some(folder) = app.library.note_folder()

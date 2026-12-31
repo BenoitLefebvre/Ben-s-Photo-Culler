@@ -94,9 +94,9 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             ui.ctx().request_repaint();
         }
         Some(Decision::RenameRest) => {
-            if !app.rename_rest(&mut window) {
-                app.rename = Some(window);
-            }
+            window.confirm_rest();
+            app.rename = Some(window);
+            ui.ctx().request_repaint();
         }
     }
 }
@@ -735,7 +735,7 @@ fn summary(ui: &mut Ui, window: &mut RenameWindow) {
             ui.add(Label::new(RichText::new(text).color(theme::WARNING)).wrap());
         } else if let Stage::Saving(_) = window.stage {
             ui.label("Saving the ratings first…");
-        } else if let Stage::Checking = window.stage {
+        } else if let Stage::Checking(_) = window.stage {
             ui.label("Checking the files…");
         } else if let Some(fault) = window.names().and_then(|names| names.fault.clone()) {
             warning_sign(ui);

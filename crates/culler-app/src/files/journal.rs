@@ -45,6 +45,26 @@ enum Line {
     Verified(Vec<u64>),
     /// Each unit of the lot is done or was put back. So many photos were done.
     Ended(usize),
+    /// After a repair that could not put everything right.
+    Repaired {
+        /// Units that are whole. Nothing is expected of them any more.
+        passed: Vec<usize>,
+        known: Vec<Known>,
+    },
+}
+
+/// How a repair has left a unit. From then on, its sidecars can change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Known {
+    pub unit: usize,
+    /// So many of its steps are done.
+    pub done: usize,
+    /// All its files are together. It is still here since it shares names with
+    /// one that is not.
+    pub is_whole: bool,
+    /// There was no sidecar that the steps do not know. If there is one later, it
+    /// was made for the photo where it is now.
+    pub was_alone: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -252,6 +272,7 @@ pub(super) struct Started {
     pub temporary: Vec<PathBuf>,
     /// Whether these files are complete and compared.
     pub is_verified: bool,
+    pub known: Option<Known>,
 }
 
 /// A journal that nobody is writing.
@@ -260,14 +281,19 @@ pub(super) struct Left {
     pub record: Option<Record>,
     path: PathBuf,
     /// Keeps the lock.
-    _file: File,
+    file: File,
 }
 
 impl Left {
     /// `None` if there is no journal, or another instance is at work. An error
     /// if it cannot be understood.
     pub fn open(path: &Path) -> io::Result<Option<Self>> {
-        let file = match File::open(path) {
+        let open = |can_write| File::options().read(true).write(can_write).open(path);
+        let file = open(true).or_else(|error| match error.kind() {
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => open(false),
+            _ => Err(error),
+        });
+        let file = match file {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
@@ -284,12 +310,39 @@ impl Left {
         Ok(Some(Self {
             record: parse(&fs::read(path)?)?,
             path: path.to_owned(),
-            _file: file,
+            file,
         }))
     }
 
     pub fn remove(self) -> io::Result<()> {
         fs::remove_file(&self.path)
+    }
+
+    /// Notes what a repair has found out, in one line at the end. A line that is
+    /// cut off does not count, so at any moment either all of it is noted or
+    /// nothing.
+    pub fn repaired(
+        &mut self,
+        passed: Vec<usize>,
+        known: Vec<Known>,
+        hook: Hook,
+    ) -> io::Result<()> {
+        let text = fs::read(&self.path)?;
+        let end = text.iter().rposition(|&byte| byte == b'\n');
+        // Not a part of a line that was cut off before.
+        let length = end.map_or(0, |end| end as u64 + 1);
+        self.file.set_len(length)?;
+        self.file.seek(SeekFrom::Start(length))?;
+        let mut journal = Journal {
+            path: self.path.clone(),
+            file: self.file.try_clone()?,
+            length,
+            is_damaged: false,
+            hook,
+        };
+        let line = Line::Repaired { passed, known };
+        journal.write(&line)?;
+        journal.flush()
     }
 }
 
@@ -345,6 +398,13 @@ impl Record {
                 unit.begun.placed = numbers.into_iter().map(Some).collect();
                 unit.is_verified = true;
             }
+            Line::Repaired { passed, known } => {
+                self.lot.retain(|unit| !passed.contains(&unit.begun.index));
+                for unit in &mut self.lot {
+                    let now = known.iter().find(|known| known.unit == unit.begun.index);
+                    unit.known = now.cloned().or(unit.known.take());
+                }
+            }
             Line::Ended(photos) => {
                 self.done += photos;
                 self.lot.clear();
@@ -377,6 +437,7 @@ impl From<UnitLine> for Started {
             },
             temporary: line.temporary,
             is_verified: false,
+            known: None,
         }
     }
 }

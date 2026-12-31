@@ -158,12 +158,14 @@ impl Mover {
         }
         let mut lot = Lot::default();
         let result = catch_unwind(AssertUnwindSafe(|| work(&mut lot)));
+        let kept = std::mem::take(&mut lot.kept);
         let moved = lot.finish();
         lots.push(moved.clone());
         self.outbox.send(Finished::Moved {
             mover: self.number,
             gate: Arc::clone(&gate),
             moved,
+            kept,
         });
         drop(is_running);
         let is_other = |(_, other): &(u64, Running)| !Arc::ptr_eq(other, &running);
@@ -190,9 +192,16 @@ pub struct Lot {
     done: Vec<Moved>,
     /// Of the unit begun but not ended.
     begun: Vec<PathBuf>,
+    kept: Vec<PathBuf>,
 }
 
 impl Lot {
+    /// Photos with these main files, as they are now, are not finished: they can
+    /// be moved once more, and until then nothing is saved.
+    pub(crate) fn keep(&mut self, photos: impl IntoIterator<Item = PathBuf>) {
+        self.kept.extend(photos);
+    }
+
     /// Moves the photos with these main files, all or none. `work` returns for
     /// each that was moved the main file before and the photo now, as in
     /// [`Moved`]; what it leaves out must be where it was. If it panics, nobody

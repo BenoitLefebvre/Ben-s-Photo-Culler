@@ -30,7 +30,7 @@ use culler_core::{Entry, Photo, PhotoId, composed_path};
 use super::Library;
 use crate::files::{FileEvent, FileWorker, Order, Outcome, Prepared, STOPPED, follow_steps, name};
 use crate::moved::{Moved, Mover};
-use crate::ui::status::{count as count_of, plural};
+use crate::numbers::{count as count_of, plural};
 
 /// While work runs, for everything that has to wait for it.
 pub const STILL_MOVING: &str = "Files are still being moved.";

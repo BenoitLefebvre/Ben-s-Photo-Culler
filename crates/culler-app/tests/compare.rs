@@ -1061,8 +1061,10 @@ fn the_second_half_of_a_double_click_that_closes_a_window_reaches_no_photo() {
     window.app().settings.shows_details = false;
     window.app().settings.shows_folders = false;
     window.app().settings.last_pattern = "new_{name}".into();
+    // Each frame counts as 0.25 s here, and renaming can wait up to 0.3 s of real
+    // time for the list, which is many frames.
     let slowly = |options: &mut eframe::egui::Options| {
-        options.input_options.max_double_click_delay = 1.0;
+        options.input_options.max_double_click_delay = 20.0;
     };
     window.harness.ctx.options_mut(slowly);
     select(&mut window, &["b", "c"]);
@@ -1081,7 +1083,7 @@ fn the_second_half_of_a_double_click_that_closes_a_window_reaches_no_photo() {
                     window.until("the names", |app| app.has_names());
                 }
             }
-            window.harness.run_steps(80);
+            window.harness.run_steps(100);
             // The title of the sheet is not over a photo.
             let clicked = match button_name {
                 "Keyboard shortcuts" => "Go through photos",
@@ -1132,7 +1134,7 @@ fn the_second_half_of_a_double_click_that_closes_a_window_reaches_no_photo() {
             assert_eq!(marked(&window), [other], "{what}");
             assert!(views(&mut window).iter().all(View::is_fit), "{what}");
             // A later one counts.
-            window.harness.run_steps(60);
+            window.harness.run_steps(100);
             click(&mut window);
             window.harness.run_steps(2);
             assert_eq!(marked(&window), [under], "{what}");
