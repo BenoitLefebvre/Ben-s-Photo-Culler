@@ -176,8 +176,8 @@ fn a_photo_without_a_focus_point_says_why() {
     window.harness.run_steps(4);
     let reasons = [
         "The focus point was cropped away",
-        "Focus point not recorded",
-        "Focus point not recorded. It is known for Canon EOS and Fujifilm cameras only.",
+        "No focus point known for this photo",
+        "No focus point known for this photo. It can be read for Canon EOS and Fujifilm cameras only.",
     ];
     for reason in reasons {
         assert!(window.harness.query_by_label(reason).is_some(), "{reason}");
@@ -186,14 +186,14 @@ fn a_photo_without_a_focus_point_says_why() {
         settled(&mut window);
     }
     // The marks stay on for the next photo.
-    assert!(!says(&window, "Focus point not"));
+    assert!(!says(&window, "No focus point"));
     assert!(says(&window, "Photo d.jpg, focus point marked"));
     // Also in the grid, for the photo with the focus.
     window.press(Key::Space);
     window.press(Key::A);
     window.press(Key::ArrowLeft);
     window.press(Key::A);
-    window.until_text("Focus point not recorded. It is known");
+    window.until_text("this photo. It can be read");
 }
 
 #[test]
@@ -231,18 +231,24 @@ fn a_raw_photo_says_that_the_cameras_jpeg_is_judged() {
     let mut window = opened(&fixture, 2);
     window.press(Key::W);
     window.harness.run_steps(4);
-    let text = "This is the camera\u{2019}s JPEG. The RAW data may still have detail there.";
+    let text = "Pure white and black in the camera\u{2019}s JPEG, before edits. \
+        The RAW data may still have detail there.";
     assert!(!says(&window, text));
-    assert!(window.harness.query_by_label("Histogram").is_some());
+    assert!(says(&window, "The photo as it is"));
     window.press(Key::ArrowRight);
     settled(&mut window);
     assert!(says(&window, text));
-    assert!(says(&window, "Histogram: camera\u{2019}s JPEG"));
-    // With all pixels, it is the RAW data.
+    assert!(
+        window
+            .harness
+            .query_by_label("Camera\u{2019}s JPEG")
+            .is_some()
+    );
+    // With all pixels, that is made from the RAW data. The marks stay the same.
     window.press(Key::Z);
-    window.until_text("These are the RAW data.");
-    window.until_text("Histogram: RAW data");
-    assert!(!says(&window, text));
+    window.until_text("From the RAW data");
+    window.until_text("25% pure black in the camera\u{2019}s JPEG");
+    assert!(says(&window, text));
     window.press(Key::Z);
     window.harness.run_steps(4);
     assert!(says(&window, text));
@@ -250,11 +256,159 @@ fn a_raw_photo_says_that_the_cameras_jpeg_is_judged() {
     window.press(Key::Space);
     window.press(Key::ArrowRight);
     window.harness.run_steps(4);
-    assert!(says(&window, "Histogram: camera\u{2019}s JPEG"));
+    assert!(
+        window
+            .harness
+            .query_by_label("Camera\u{2019}s JPEG")
+            .is_some()
+    );
     assert!(
         says(&window, "usually the camera\u{2019}s JPEG"),
         "in the grid"
     );
+}
+
+const RED: fn([u8; 3]) -> bool = |[r, _, b]| r > 200 && b < 120;
+const BLUE: fn([u8; 3]) -> bool = |[r, _, b]| b > 200 && r < 120;
+
+/// Whether the marks are over what is white and black in the picture on screen,
+/// and over nothing else. The warnings have to be off.
+fn check_marks(window: &mut Window) {
+    window.harness.run_steps(4);
+    let area = window.app().loupe_view().unwrap().rect().shrink(3.0);
+    // The legend covers the corner.
+    let legend = area.min + vec2(330.0, 80.0);
+    let picture = window.harness.render().unwrap();
+    window.press(Key::W);
+    window.harness.run_steps(4);
+    let marked = window.harness.render().unwrap();
+    window.press(Key::W);
+    let mut counts = [0; 3];
+    for y in area.top() as u32..area.bottom() as u32 {
+        for x in area.left() as u32..area.right() as u32 {
+            if (x as f32) < legend.x && (y as f32) < legend.y {
+                continue;
+            }
+            let near = (0..25).map(|n| picture.get_pixel(x + n % 5 - 2, y + n / 5 - 2).0);
+            let [r, g, b, _] = marked.get_pixel(x, y).0;
+            let at = format!("at {x}, {y}: {:?} {r} {g} {b}", picture.get_pixel(x, y));
+            let is_all = |level: fn(u8) -> bool| {
+                near.clone()
+                    .all(|[r, g, b, _]| [r, g, b].into_iter().all(level))
+            };
+            if is_all(|v| v >= 254) {
+                counts[0] += 1;
+                assert!(RED([r, g, b]), "white {at}");
+            } else if is_all(|v| v == 0) {
+                counts[1] += 1;
+                assert!(BLUE([r, g, b]), "black {at}");
+            } else if is_all(|v| (10..245).contains(&v)) {
+                counts[2] += 1;
+                assert!(!RED([r, g, b]) && !BLUE([r, g, b]), "neither {at}");
+            }
+        }
+    }
+    assert!(counts.iter().all(|&count| count > 500), "{counts:?}");
+}
+
+/// Gray with a white and a black area, neither in the middle nor alike.
+fn patches(orientation: u8) -> Vec<u8> {
+    let image = RgbImage::from_fn(1800, 1200, |x, y| match (x, y) {
+        (900..1300, 300..500) => Rgb([255; 3]),
+        (600..800, 500..900) => Rgb([0; 3]),
+        _ => Rgb(GRAY),
+    });
+    jpeg(
+        &image,
+        Some(focus_exif(EOS, orientation, (1800, 1200), &[])),
+    )
+}
+
+const TURNED: &str = r#"crs:HasCrop="True" crs:CropLeft="0.25" crs:CropRight="0.85"
+    crs:CropTop="0.1" crs:CropBottom="0.9" crs:CropAngle="7""#;
+
+#[test]
+fn the_marks_are_where_the_picture_is_cropped_and_turned() {
+    let fixture = Fixture::new();
+    fixture.write("a.jpg", patches(1));
+    fixture.write("b.jpg", patches(6));
+    fixture.write("c.jpg", patches(1));
+    fixture.write("c.xmp", sidecar(TURNED));
+    fixture.write("d.jpg", patches(8));
+    fixture.write("d.xmp", sidecar(TURNED));
+    let mut window = opened(&fixture, 4);
+    for _ in 0..4 {
+        check_marks(&mut window);
+        // The camera's picture is cropped and turned as well.
+        window.press(Key::O);
+        settled(&mut window);
+        check_marks(&mut window);
+        window.press(Key::O);
+        window.press(Key::ArrowRight);
+        settled(&mut window);
+    }
+}
+
+#[test]
+fn the_marks_follow_a_new_crop() {
+    let fixture = Fixture::new();
+    fixture.write("a.jpg", patches(1));
+    let mut window = opened(&fixture, 1);
+    check_marks(&mut window);
+    let id = window.app().selection.focused().unwrap();
+    fixture.write("a.xmp", sidecar(TURNED));
+    window.until("the new crop", |app| {
+        app.library.framing(id).unwrap().crop.is_some()
+    });
+    settled(&mut window);
+    window.until("the new image", |app| {
+        let look = app.look;
+        app.library.current_image(id, Size::Large, look).is_some()
+    });
+    check_marks(&mut window);
+}
+
+#[test]
+fn the_marks_are_for_the_picture_before_edits() {
+    let settings = |edit: &str| {
+        let edit = format!(r#"crs:HasSettings="True" crs:ProcessVersion="15.4" {edit}"#);
+        sidecar(&edit)
+    };
+    let fixture = Fixture::new();
+    for (name, edit) in [
+        ("a", r#"crs:Exposure2012="-1.00""#),
+        ("b", r#"crs:Exposure2012="-0.30""#),
+    ] {
+        fixture.write(&format!("{name}.jpg"), extremes(1200, 800));
+        fixture.write(&format!("{name}.xmp"), settings(edit));
+    }
+    // As white as paper, and brighter than white with the edit.
+    let paper = RgbImage::from_pixel(1200, 800, Rgb([240; 3]));
+    fixture.write("c.jpg", jpeg(&paper, None));
+    fixture.write("c.xmp", settings(r#"crs:Exposure2012="+2.80""#));
+    let mut window = opened(&fixture, 3);
+    for _ in 0..2 {
+        let places = [100.0, 1100.0, 600.0].map(|x| on_screen(&mut window, x, 400.0));
+        let before = places.map(|at| color(&mut window, at));
+        assert!(before[0].iter().all(|&v| v < 253), "{before:?}");
+        window.press(Key::W);
+        window.harness.run_steps(4);
+        let [white, black, gray] = places.map(|at| color(&mut window, at));
+        assert!(RED(white) && BLUE(black), "{white:?} {black:?}");
+        assert_eq!(gray, before[2]);
+        assert!(says(&window, ", before edits"));
+        assert!(says(&window, "ith edits"));
+        window.until_text("Histogram: 25% pure white, 25% pure black before edits");
+        window.press(Key::W);
+        window.press(Key::ArrowRight);
+        settled(&mut window);
+    }
+    let at = on_screen(&mut window, 600.0, 400.0);
+    let before = color(&mut window, at);
+    assert!(before[0] > 245, "{before:?}");
+    window.press(Key::W);
+    window.harness.run_steps(4);
+    assert_eq!(color(&mut window, at), before);
 }
 
 #[test]
@@ -365,9 +519,16 @@ fn frames_of_marks_on_a_drawing() {
         std::thread::sleep(std::time::Duration::from_secs(2));
         save(&mut window, &format!("drawing-{width}"));
     }
+    // Darker, so that the sun is gray, and the marks still where it is white.
+    let edit = r#"crs:HasSettings="True" crs:ProcessVersion="15.4" crs:Exposure2012="-1.00""#;
+    fixture.write("drawing.xmp", sidecar(edit));
     let mut window = opened(&fixture, 1);
-    window.press(Key::A);
+    save(&mut window, "drawing-darker");
     window.press(Key::W);
+    window.until_text("in the photo, before edits");
+    window.harness.run_steps(8);
+    save(&mut window, "drawing-darker-warnings");
+    window.press(Key::A);
     window.press(Key::F);
     window.until("all pixels", |app| {
         let (id, look) = (app.selection.focused().unwrap(), app.look);

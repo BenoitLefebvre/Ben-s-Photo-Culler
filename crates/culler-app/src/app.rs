@@ -800,9 +800,9 @@ impl eframe::App for CullerApp {
         self.note_drag(ui.ctx(), frame);
         self.icons.begin_frame(ui.ctx());
         self.textures.begin_frame(self.grid.image_pixels());
-        self.inspection.exposures.begin_frame();
+        self.inspection.begin_frame();
         ui::show(ui, self);
-        self.inspection.exposures.end_frame();
+        self.inspection.end_frame();
         self.textures.end_frame();
         self.seen_focus = self.focused_cell();
         self.note_unsaved();

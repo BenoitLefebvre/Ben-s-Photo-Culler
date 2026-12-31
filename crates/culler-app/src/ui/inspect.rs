@@ -10,15 +10,18 @@ use eframe::egui::{
 
 use crate::app::{CullerApp, Mode, why_no_focus};
 use crate::command::Command;
-use crate::exposure::{BARS, Found};
+use crate::exposure::{BARS, Bars};
 use crate::library::{Focus, Origin, Size};
 use crate::theme;
 
 const HISTOGRAM: f32 = 56.0;
 
+/// Where to look for the marks of a photo in the loupe. Those of the image with
+/// all pixels are not made, as it would take a second one in memory.
+pub const IN_LOUPE: &[Size] = &[Size::Large, Size::Grid];
+
 /// Draws all marks that are on over `rect`, where all of the photo is drawn.
-/// `sizes` are the images that they may be for: first the one drawn, then others
-/// that will do until that one has been looked at.
+/// `sizes` are the images whose marks will do, the best first.
 pub fn marks(
     ui: &Ui,
     app: &mut CullerApp,
@@ -27,15 +30,11 @@ pub fn marks(
     sizes: &[Size],
     rect: Rect,
 ) {
-    if app.inspection.shows_warnings {
-        for &size in sizes {
-            if let Some(image) = app.library.current_image(id, size, app.look) {
-                let exposures = &mut app.inspection.exposures;
-                if exposures.paint(ui.ctx(), painter, &image, rect) {
-                    break;
-                }
-            }
-        }
+    if app.inspection.shows_warnings
+        && let Some((marks, _)) = app.library.marks(id, sizes, app.look)
+    {
+        let textures = &mut app.inspection.marks;
+        textures.paint(ui.ctx(), painter, &marks, rect);
     }
     // Else what is drawn is from before a change of the crop.
     let is_current = |&size: &Size| app.library.current_image(id, size, app.look).is_some();
@@ -75,7 +74,7 @@ pub fn suffix(app: &CullerApp, id: PhotoId) -> &'static str {
 
 /// In the upper left corner of the photo, what the marks mean, and why there are
 /// none. Nothing if no marks are on.
-pub fn legend(ui: &mut Ui, app: &CullerApp, id: PhotoId, drawn: Size, rect: Rect) {
+pub fn legend(ui: &mut Ui, app: &mut CullerApp, id: PhotoId, rect: Rect) {
     let focus = app.inspection.shows_focus.then(|| app.library.focus(id));
     let reason = focus.as_ref().and_then(why_no_focus);
     if reason.is_none() && !app.inspection.shows_warnings {
@@ -93,14 +92,7 @@ pub fn legend(ui: &mut Ui, app: &CullerApp, id: PhotoId, drawn: Size, rect: Rect
             ui.spacing_mut().item_spacing.y = 3.0;
             if app.inspection.shows_warnings {
                 ui.horizontal(colors);
-                let text = match app.library.origin(id, drawn, app.look) {
-                    Some(Origin::CameraJpeg) => {
-                        "This is the camera’s JPEG. The RAW data may still have detail there."
-                    }
-                    Some(Origin::RawData) => "These are the RAW data.",
-                    Some(Origin::File) | None => "",
-                };
-                if !text.is_empty() {
+                if let Some(text) = source_of_marks(app, id) {
                     line(ui, text);
                 }
             }
@@ -109,6 +101,24 @@ pub fn legend(ui: &mut Ui, app: &CullerApp, id: PhotoId, drawn: Size, rect: Rect
             }
         });
     });
+}
+
+/// `None` if the marks are for the picture as shown.
+fn source_of_marks(app: &mut CullerApp, id: PhotoId) -> Option<&'static str> {
+    let (_, origin) = app.library.marks(id, IN_LOUPE, app.look)?;
+    match origin {
+        Origin::CameraJpeg => Some(
+            "Pure white and black in the camera’s JPEG, before edits. The RAW data may still \
+             have detail there.",
+        ),
+        Origin::RawData => {
+            Some("Pure white and black in the picture made from the RAW data, before edits.")
+        }
+        Origin::File => {
+            let is_edited = app.library.is_edited(id, app.look);
+            is_edited.then_some("Pure white and black in the photo, before edits.")
+        }
+    }
 }
 
 /// Not to be selected: a click there is for the photo.
@@ -142,7 +152,7 @@ pub fn note(ui: &mut Ui, app: &mut CullerApp) {
             colors(ui);
             line(
                 ui,
-                "For RAW photos, this is usually the camera’s JPEG, not the RAW data.",
+                "Before edits. For RAW photos, this is usually the camera’s JPEG, not the RAW data.",
             );
             let button = ui.button("Hide warnings");
             if button.on_hover_text("Stop marking them (W)").clicked() {
@@ -155,32 +165,34 @@ pub fn note(ui: &mut Ui, app: &mut CullerApp) {
 /// How bright the pixels of the photo are, as shown. It has its height also as
 /// long as that is not known.
 pub fn histogram(ui: &mut Ui, app: &mut CullerApp, id: PhotoId) {
+    let shows_full = app.loupe.shows_full && app.loupe.photo == Some(id);
     let sizes: &[Size] = match app.mode {
-        Mode::Loupe if app.loupe.shows_full => &[Size::Full, Size::Large, Size::Grid],
-        Mode::Loupe => &[Size::Large, Size::Grid],
+        Mode::Loupe if shows_full => &[Size::Full, Size::Large, Size::Grid],
+        Mode::Loupe => IN_LOUPE,
         // The image of the loupe may be in memory or not. It would give slightly
         // other bars.
         Mode::Grid => &[Size::Grid],
     };
-    let mut known = None;
-    for &size in sizes {
-        if let Some(image) = app.library.current_image(id, size, app.look)
-            && let Some(found) = app.inspection.exposures.get(&image)
-        {
-            known = app
-                .library
-                .origin(id, size, app.look)
-                .map(|origin| (found, origin));
-            break;
-        }
-    }
-    let title = match &known {
-        Some((_, Origin::CameraJpeg)) => "Histogram: camera’s JPEG",
-        Some((_, Origin::RawData)) => "Histogram: RAW data",
-        Some((_, Origin::File)) | None => "Histogram",
+    let known = sizes.iter().find_map(|&size| {
+        let image = app.library.current_image(id, size, app.look)?;
+        let bars = app.inspection.exposures.get(&image)?;
+        Some((bars, app.library.origin(id, size, app.look)?))
+    });
+    let is_edited = app.library.is_edited(id, app.look);
+    let source = match (known.as_ref().map(|(_, origin)| *origin), is_edited) {
+        (None, _) => " ",
+        (Some(Origin::CameraJpeg), false) => "Camera’s JPEG",
+        (Some(Origin::CameraJpeg), true) => "Camera’s JPEG with edits",
+        (Some(Origin::RawData), false) => "From the RAW data",
+        (Some(Origin::RawData), true) => "From the RAW data, with edits",
+        (Some(Origin::File), false) => "The photo as it is",
+        (Some(Origin::File), true) => "With edits",
     };
     ui.add_space(6.0);
-    ui.label(RichText::new(title).small().color(theme::WEAK_TEXT));
+    ui.label(RichText::new("Histogram").small().color(theme::WEAK_TEXT));
+    // In one line, so that it always has the same height.
+    let source = RichText::new(source).small().color(theme::WEAK_TEXT);
+    ui.add(Label::new(source).truncate());
     let size = vec2(ui.available_width(), HISTOGRAM);
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect_filled(rect, 3.0, theme::GRID);
@@ -190,20 +202,32 @@ pub fn histogram(ui: &mut Ui, app: &mut CullerApp, id: PhotoId) {
         return;
     };
     bars(ui.painter(), &found, rect.shrink2(vec2(3.0, 3.0)));
-    let shares = format!(
-        "{} pure white, {} pure black",
-        share(found.white),
-        share(found.black)
-    );
+    let marks = app.library.marks(id, sizes, app.look);
+    let shares = marks.map(|(marks, of)| {
+        let (white, black) = (share(marks.white), share(marks.black));
+        // Zoomed in, the bars can be for the RAW data, but the marks are not.
+        let place = if of == origin {
+            ""
+        } else {
+            " in the camera’s JPEG"
+        };
+        let before = if is_edited { " before edits" } else { "" };
+        format!("{white} pure white, {black} pure black{place}{before}")
+    });
+    let shares = shares.unwrap_or_default();
     let name = format!("Histogram: {shares}");
     response.widget_info(|| WidgetInfo::labeled(Role::Image, true, &name));
+    let edits = match is_edited {
+        true => " with your edits (approx.)",
+        false => "",
+    };
     let of = match origin {
-        Origin::CameraJpeg => {
-            "Counted in the camera’s JPEG, which is what you see. The RAW data may still have \
-             detail where this is pure white or black."
-        }
-        Origin::RawData => "Counted in the picture made from the RAW data.",
-        Origin::File => "Counted in the picture as shown.",
+        Origin::CameraJpeg => format!(
+            "Counted in the camera’s JPEG{edits}, which is what you see. The RAW data may still \
+             have detail where the JPEG is pure white or black."
+        ),
+        Origin::RawData => format!("Counted in the picture made from the RAW data{edits}."),
+        Origin::File => format!("Counted in the photo{edits}."),
     };
     response.on_hover_text(format!("{shares}\n{of}"));
 }
@@ -219,12 +243,12 @@ fn share(part: f32) -> String {
 }
 
 /// Gray where all three channels reach, and a quiet color where one or two do.
-fn bars(painter: &Painter, found: &Found, rect: Rect) {
+fn bars(painter: &Painter, bars: &Bars, rect: Rect) {
     const HIGH: f32 = 138.0;
     const LOW: f32 = 98.0;
     let mut mesh = Mesh::default();
     let width = rect.width() / BARS as f32;
-    for (bar, heights) in found.bars.iter().enumerate() {
+    for (bar, heights) in bars.iter().enumerate() {
         let left = rect.left() + bar as f32 * width;
         let mut from = 0.0;
         while let Some(to) = heights

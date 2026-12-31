@@ -2,6 +2,7 @@
 //! or pure black.
 
 use super::{Around, CullerApp, Mode, Said};
+use crate::clipping::MarkTextures;
 use crate::exposure::Exposures;
 use crate::library::Focus;
 
@@ -9,14 +10,26 @@ pub(crate) struct Inspection {
     pub shows_focus: bool,
     pub shows_warnings: bool,
     pub exposures: Exposures,
+    pub marks: MarkTextures,
 }
 
 impl Inspection {
+    pub fn begin_frame(&mut self) {
+        self.exposures.begin_frame();
+        self.marks.begin_frame();
+    }
+
+    pub fn end_frame(&mut self) {
+        self.exposures.end_frame();
+        self.marks.end_frame();
+    }
+
     pub fn new(exposures: Exposures) -> Self {
         Self {
             shows_focus: false,
             shows_warnings: false,
             exposures,
+            marks: MarkTextures::default(),
         }
     }
 }
@@ -25,10 +38,11 @@ impl Inspection {
 pub(crate) fn why_no_focus(focus: &Focus) -> Option<&'static str> {
     match focus {
         Focus::Unread | Focus::At(_) => None,
-        Focus::NotRecorded => Some("Focus point not recorded"),
-        Focus::UnknownCamera => {
-            Some("Focus point not recorded. It is known for Canon EOS and Fujifilm cameras only.")
-        }
+        Focus::NotRecorded => Some("No focus point known for this photo"),
+        Focus::UnknownCamera => Some(
+            "No focus point known for this photo. It can be read for Canon EOS and Fujifilm cameras \
+             only.",
+        ),
         Focus::CroppedAway => Some("The focus point was cropped away"),
     }
 }

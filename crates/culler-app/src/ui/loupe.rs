@@ -56,6 +56,8 @@ fn photo(ui: &mut Ui, app: &mut CullerApp) {
         return;
     };
     let now = ui.input(|input| input.time);
+    // As the histogram knew it, which is drawn before this.
+    let was_full = app.loupe.shows_full;
     if app.loupe.photo != Some(id) {
         app.loupe.change(id, app.settings.keeps_zoom, now);
     }
@@ -105,30 +107,21 @@ fn photo(ui: &mut Ui, app: &mut CullerApp) {
         }
     }
     app.loupe.view = Some(view);
-    let was_full = app.loupe.shows_full;
     paint(ui, app, id, &images, &view, rect, &near);
     if app.loupe.shows_full != was_full {
-        // The histogram is drawn before this.
         ui.ctx().request_repaint();
     }
-    let drawn = match app.loupe.shows_full {
-        true => Size::Full,
-        false => best,
-    };
     if images.is_current {
         let painter = ui.painter().with_clip_rect(rect);
-        let sizes = [drawn, Size::Large, Size::Grid];
-        inspect::marks(ui, app, &painter, id, &sizes, view.rect());
-        inspect::legend(ui, app, id, drawn, rect);
+        inspect::marks(ui, app, &painter, id, inspect::IN_LOUPE, view.rect());
+        inspect::legend(ui, app, id, rect);
     }
     look_ahead(app, &near);
 }
 
-/// The next photo is looked at too, so that its marks and its histogram are there
-/// at once.
+/// The next photo is looked at too, so that its histogram is there at once.
 fn look_ahead(app: &mut CullerApp, near: &[PhotoId]) {
-    let has_histogram = app.settings.shows_details && !app.is_full_screen();
-    if !app.inspection.shows_warnings && !has_histogram {
+    if !app.settings.shows_details || app.is_full_screen() {
         return;
     }
     for &id in near {

@@ -5,6 +5,7 @@
 pub mod app;
 pub mod bench;
 mod cache;
+mod clipping;
 pub mod command;
 mod day;
 mod exposure;
