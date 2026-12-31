@@ -6,6 +6,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use culler_core::FileKind;
+
 use super::*;
 
 /// How often each sample is in the folder.
@@ -33,6 +35,11 @@ impl Viewer {
         let start = Instant::now();
         loop {
             self.library.poll();
+            // As the window does.
+            let awaits = wanted.iter().any(|&(id, size)| {
+                size == Size::Full && self.library.is_full_missing(id, Look::Edited)
+            });
+            self.library.await_full(awaits);
             let mut is_done = true;
             for &(id, size) in wanted {
                 let image = self.library.image(id, size, Look::Edited);
@@ -96,6 +103,50 @@ fn is_raf(photo: &Photo) -> bool {
 #[ignore = "measures with the photos in CULLER_SAMPLES and the program CULLER_DECODER"]
 fn first_page() {
     report("first page", vec![open().2]);
+}
+
+/// How long after an edited RAW has been opened its quick image is there, and how
+/// long after that it has been developed. The rest of the folder is being worked
+/// on.
+fn develop(name: &str, is_wanted: impl Fn(&Photo) -> bool) {
+    let (mut viewer, _folder, _) = open();
+    let mut ids = viewer.ids(|photo| is_wanted(photo) && photo.kind == FileKind::Raw);
+    // The first ones may have been developed for the grid.
+    ids.reverse();
+    let (mut quick, mut developed) = (Vec::new(), Vec::new());
+    for id in ids {
+        if developed.len() == 6 {
+            break;
+        }
+        viewer.library.set_priority(Some(id), &[], &[]);
+        let start = Instant::now();
+        let first = viewer.wait(&[(id, Size::Large)]);
+        if !viewer.library.awaits_developed(id, Size::Large) {
+            continue;
+        }
+        while viewer.library.awaits_developed(id, Size::Large) {
+            viewer.wait(&[(id, Size::Large)]);
+            assert!(start.elapsed() < Duration::from_secs(120), "too slow");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(viewer.library.is_developed(id, Size::Large));
+        quick.push(first);
+        developed.push(start.elapsed());
+    }
+    report(&format!("{name}, quick"), quick);
+    report(&format!("{name}, developed"), developed);
+}
+
+#[test]
+#[ignore = "measures with the photos in CULLER_SAMPLES and the program CULLER_DECODER"]
+fn developing() {
+    develop("edited RAW", |photo| !is_raf(photo));
+}
+
+#[test]
+#[ignore = "measures with the photos in CULLER_SAMPLES and the program CULLER_DECODER"]
+fn developing_the_largest() {
+    develop("largest edited RAW", is_raf);
 }
 
 /// Goes to photos that nothing was prepared for, and from there to the next.

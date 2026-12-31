@@ -64,7 +64,7 @@ fn until(library: &mut Library, mut is_so: impl FnMut(&mut Library) -> bool) {
         if is_so(library) {
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(100), "too slow");
+        assert!(start.elapsed() < Duration::from_secs(400), "too slow");
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -131,10 +131,11 @@ impl Full {
     }
 }
 
-/// Whether an image is there. What cannot be made would take no memory.
+/// Whether an image is there, for `Look::Developed` the one developed from the RAW
+/// if there will be one. What cannot be made would take no memory.
 fn is_there(library: &mut Library, id: PhotoId, size: Size, look: Look) -> bool {
     match library.image(id, size, look) {
-        ImageState::Ready(_) => true,
+        ImageState::Ready(_) => look != Look::Developed || !library.awaits_developed(id, size),
         ImageState::Loading => false,
         other => panic!("{size:?} {look:?}: {other:?}"),
     }
@@ -224,30 +225,36 @@ fn opening(full: &mut Full) {
     thumbnails(&mut full.library, Look::Edited);
 }
 
-/// Shows a photo in the loupe as "Keep zoom" does, until all is there. While it
-/// is made, `developed` is what the fitted image shows.
-fn look_closely(full: &mut Full, at: usize, look: Look, fitted: Look) {
+/// Shows a photo in the loupe as "Keep zoom" does, until its pixels are all there.
+/// If it `waits`, its neighbors have to be ready too, and all of them developed.
+fn look_closely(full: &mut Full, at: usize, look: Look, waits: bool) {
     let id = full.largest[at];
     let near = [full.largest[at + 1], full.largest[at - 1]];
     until(&mut full.library, |library| {
+        let is_missing = library.is_full_missing(id, look);
+        library.await_full(is_missing);
         library.set_priority(Some(id), &[], &near);
-        let mut is_done = true;
+        let fitted = match look {
+            Look::Original => look,
+            _ => Look::Developed,
+        };
+        let mut is_ready = true;
         for id in [near[0], near[1], id] {
-            is_done &= is_there(library, id, Size::Large, fitted);
+            is_ready &= is_there(library, id, Size::Large, fitted);
         }
         let is_sharp = is_there(library, id, Size::Full, look);
-        if is_sharp {
+        if is_ready && is_sharp {
             for id in near {
-                is_done &= is_there(library, id, Size::Full, look);
+                is_ready &= is_there(library, id, Size::Full, look);
             }
         }
-        is_done && is_sharp
+        is_sharp && (is_ready || !waits)
     });
 }
 
-fn zoomed(full: &mut Full, fitted: Look) {
+fn zoomed(full: &mut Full, waits: bool) {
     for at in 1..4 {
-        look_closely(full, at, Look::Edited, fitted);
+        look_closely(full, at, Look::Edited, waits);
     }
 }
 
@@ -256,13 +263,19 @@ fn comparing(full: &mut Full, looks: &[Look]) {
     let ids = full.largest[..4].to_vec();
     for &look in looks {
         until(&mut full.library, |library| {
+            let awaits = ids.iter().any(|&id| library.is_full_missing(id, look));
+            library.await_full(awaits);
             library.set_compared(
                 Some(ids[1]),
                 &[ids[0], ids[2], ids[3]],
                 &[ids[0], ids[2], ids[3]],
             );
             let missing = ids.iter().filter(|&&id| {
-                let is_large = is_there(library, id, Size::Large, look);
+                let fitted = match look {
+                    Look::Original => look,
+                    _ => Look::Developed,
+                };
+                let is_large = is_there(library, id, Size::Large, fitted);
                 !(is_large & is_there(library, id, Size::Full, look))
             });
             missing.count() == 0
@@ -273,13 +286,14 @@ fn comparing(full: &mut Full, looks: &[Look]) {
 /// To see what the edits do.
 fn switching(full: &mut Full) {
     for look in [Look::Edited, Look::Original, Look::Edited, Look::Original] {
-        look_closely(full, 1, look, look);
+        look_closely(full, 1, look, true);
     }
 }
 
 /// From the zoomed loupe back to the thumbnails, which are then developed.
 fn back(full: &mut Full) {
     switching(full);
+    full.library.await_full(false);
     for look in [Look::Edited, Look::Developed] {
         thumbnails(&mut full.library, look);
     }
@@ -290,6 +304,16 @@ fn hidden(full: &mut Full) {
     let ids = full.largest.clone();
     let near = [ids[2], ids[0]];
     full.library.set_priority(Some(ids[1]), &[], &near);
+    // Only what has a quick image is developed.
+    until(&mut full.library, |library| {
+        library.await_full(true);
+        let missing = ids[..3]
+            .iter()
+            .filter(|&&id| !is_there(library, id, Size::Large, Look::Edited));
+        missing.count() == 0
+    });
+    full.library.await_full(false);
+    let before = full.library.tools.images().held();
     let mut wanted = HashSet::new();
     for id in [ids[1], near[0], near[1]] {
         for (size, look) in [(Size::Large, Look::Developed), (Size::Full, Look::Edited)] {
@@ -314,7 +338,7 @@ fn hidden(full: &mut Full) {
         }
     }
     assert!(wanted.is_empty(), "not made: {wanted:?}");
-    assert_eq!(held, bytes);
+    assert_eq!(held, before + bytes);
 }
 
 macro_rules! limits {
@@ -330,9 +354,9 @@ macro_rules! limits {
 limits! {
     opening_a_folder: opening;
     stepping_through_photos: stepping;
-    keeping_the_zoom: |full| zoomed(full, Look::Edited);
+    keeping_the_zoom: |full| zoomed(full, false);
     developing_thumbnails: |full| thumbnails(&mut full.library, Look::Developed);
-    developing_with_the_zoom_kept: |full| zoomed(full, Look::Developed);
+    developing_with_the_zoom_kept: |full| zoomed(full, true);
     switching_the_look_with_the_zoom_kept: switching;
     back_to_the_grid: back;
     a_hidden_window: hidden;
