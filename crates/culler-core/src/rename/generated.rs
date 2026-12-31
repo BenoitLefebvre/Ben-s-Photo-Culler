@@ -60,6 +60,7 @@ fn scanned(files: &BTreeMap<String, String>) -> Vec<Photo> {
         },
         xmp: XmpData::default(),
         captured: None,
+        captured_nanos: None,
         problem: None,
         sidecar_problem: None,
     };
