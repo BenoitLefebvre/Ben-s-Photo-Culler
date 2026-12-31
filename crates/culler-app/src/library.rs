@@ -607,6 +607,13 @@ impl Library {
         all_saved
     }
 
+    /// The user can read of what is in `unsaved` at the next start. Only then, and
+    /// after `shutdown`, it may leave the app's own note, or else a crash in between
+    /// would lose it.
+    pub fn unsaved_are_noted(&mut self) {
+        self.close_held();
+    }
+
     /// What the user should know of but was told only by `shutdown`. A rating that
     /// was not saved is in `unsaved` instead.
     pub fn told_at_end(&self) -> &[String] {
@@ -655,7 +662,7 @@ impl Library {
         }
         self.leave_files();
         all_saved &= self.ratings.pending() == 0;
-        self.close_held();
+        self.note_held();
         if let Some(text) = self.ratings.take_differences_so_far() {
             self.errors.push(text.clone());
             self.told_at_end.push(text);

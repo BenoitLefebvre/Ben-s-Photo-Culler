@@ -1,11 +1,13 @@
 //! A note for the next start about ratings that could not be saved at the end.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 
 use culler_xmp::{Change, Rating};
 
+use crate::files::flush;
 use crate::library::UnsavedChange;
 use crate::theme::label_name;
 
@@ -48,8 +50,8 @@ impl Unsaved {
     }
 
     /// To be called last. `lost` is what could not be saved now, if anything.
-    /// It is added to what has not been dismissed.
-    pub fn close(&mut self, lost: Option<&[String]>) {
+    /// It is added to what has not been dismissed. Returns whether it is safe there.
+    pub fn close(&mut self, lost: Option<&[String]>) -> bool {
         if let Some(removal) = self.removal.take() {
             let _ = removal.join();
         }
@@ -58,8 +60,10 @@ impl Unsaved {
             lines.extend(lost.iter().map(|line| line.replace('\n', " ")));
             if let Err(error) = write(&self.file, lines) {
                 eprintln!("Ratings were not saved, and no note could be left: {error}");
+                return false;
             }
         }
+        true
     }
 }
 
@@ -93,5 +97,8 @@ fn write(file: &Path, lines: &[String]) -> std::io::Result<()> {
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder)?;
     }
-    fs::write(file, lines.join("\n"))
+    let mut file = fs::File::create(file)?;
+    file.write_all(lines.join("\n").as_bytes())?;
+    flush(&file)?;
+    Ok(())
 }

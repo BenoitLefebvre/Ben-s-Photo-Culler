@@ -335,7 +335,7 @@ impl Library {
     }
 
     /// Fails with a sentence for the user if no file work can start now.
-    pub(super) fn check_files(&self) -> Result<(), String> {
+    pub(crate) fn check_files(&self) -> Result<(), String> {
         if self.files.job.is_some() {
             return Err(STILL_MOVING.to_owned());
         }

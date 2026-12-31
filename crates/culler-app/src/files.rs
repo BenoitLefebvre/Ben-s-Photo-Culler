@@ -30,7 +30,7 @@ pub(crate) use prepare::is_in_trash;
 pub use repair::{Leftover, Repaired, forget_leftover, leftover, repair_leftover};
 pub use worker::FileWorker;
 
-pub(crate) use disk::{Moment, is_same_time, remove, stamp};
+pub(crate) use disk::{Moment, flush, is_same_time, remove, stamp};
 pub(crate) use run::follow_steps;
 
 /// Why no folder can be made in `folder`, as a sentence. Reads the disk.

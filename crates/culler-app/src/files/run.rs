@@ -535,13 +535,12 @@ impl<'a> Runner<'a> {
         }
     }
 
-    /// The unit of a photo that is only copied, with its sidecars as they are now.
-    /// `None` if anything else about it is different.
+    /// The unit of photos that are only copied, with their sidecars as they are now.
+    /// `None` if anything else about them is different.
     fn planned_again(&self, unit: &Unit) -> Option<Unit> {
         let (order, on_clash) = self.order.as_ref()?;
-        let [id] = unit.photos[..] else { return None };
-        let photo = self.photos.get(&id)?.clone();
-        let found = prepare(&[photo], order, *on_clash);
+        let photos = unit.photos.iter().map(|id| self.photos.get(id).cloned());
+        let found = prepare(&photos.collect::<Option<Vec<_>>>()?, order, *on_clash);
         let mut units = found.plan.units;
         let is_same_work = found.problem.is_none() && found.plan.work == Work::Copy;
         let fresh = units.pop().filter(|_| is_same_work && units.is_empty())?;
@@ -635,7 +634,12 @@ impl<'a> Runner<'a> {
     ) -> (Moves, Result<Done, Failure>) {
         let mut placed: Vec<Placed> = Vec::new();
         for (step, copied) in unit.steps.iter().zip(copied) {
-            let result = (self.tools.hook)(Moment::Step, &step.from)
+            let result = (self.tools.hook)(Moment::Step, &step.from);
+            // The photo was rated for the first time since the copying began.
+            if work == Work::Copy && result.is_ok() && placed.is_empty() && has_new_sidecar(unit) {
+                return (Vec::new(), Err(Failure::changed()));
+            }
+            let result = result
                 .map_err(|error| Problem::new(error, &[&step.from]))
                 .and_then(|()| copied.place());
             match result {

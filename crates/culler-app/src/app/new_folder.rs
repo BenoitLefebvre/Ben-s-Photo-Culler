@@ -23,6 +23,8 @@ const OUT_OF_SIGHT: f64 = 0.5;
 const LATEST: f64 = 5.0;
 /// How long nothing is typed once the user has seen that the field is gone.
 const QUIET: f64 = 1.0;
+/// After so many seconds, the user is told what a name is waiting for.
+const PATIENCE: f64 = 1.0;
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
 /// Where the name is typed.
@@ -73,6 +75,8 @@ pub(crate) struct Naming {
     is_leaving: bool,
     /// The same, but the field still has to take what was typed before.
     is_leaving_due: bool,
+    /// Since when the name waits for something else, and what the user was told.
+    waits: Option<(f64, Option<String>)>,
 }
 
 #[derive(Default)]
@@ -258,6 +262,7 @@ impl CullerApp {
             since: None,
             is_leaving: false,
             is_leaving_due: false,
+            waits: None,
         });
     }
 
@@ -282,15 +287,7 @@ impl CullerApp {
         let step = self.new_folder.naming.as_ref().map(|naming| naming.step);
         match step {
             Some(Step::Preparing) => self.take_prepared_folder(),
-            Some(Step::Checking) => {
-                // Else a rating that is just being saved in it would miss its photo.
-                // There is hardly ever a photo in it yet, so this takes no time.
-                let naming = self.new_folder.naming.as_ref();
-                match naming.is_some_and(|naming| self.library.is_saving_in(&naming.folder)) {
-                    true => ctx.request_repaint_after(LOOK_AGAIN),
-                    false => self.take_prepared_folder(),
-                }
-            }
+            Some(Step::Checking) => self.wait_with_name(ctx),
             // If it failed, that is among the errors.
             Some(Step::Making) if !self.library.is_working_on_files() => match made {
                 Some(folder) => self.name_new_folder(folder, ctx.input(|input| input.time)),
@@ -315,6 +312,44 @@ impl CullerApp {
         {
             self.new_folder_in(parent, place);
         }
+    }
+
+    /// Gives the folder its name, as soon as nothing is in the way.
+    fn wait_with_name(&mut self, ctx: &egui::Context) {
+        let Some(naming) = &mut self.new_folder.naming else {
+            return;
+        };
+        let progress = self.library.file_progress();
+        // Else a rating that is just being saved in it would miss its photo.
+        // There is hardly ever a photo in it yet, so this takes no time.
+        let reason = if self.library.is_saving_in(&naming.folder) {
+            "the ratings in it are saved"
+        } else if progress.is_some_and(|progress| !is_for_folder(progress.work)) {
+            "the other files are done"
+        } else {
+            if let Some((_, Some(text))) = naming.waits.take()
+                && self.library.notice() == Some(&*text)
+            {
+                self.library.dismiss_notice();
+            }
+            // Other work was cut off meanwhile.
+            if self.library.leftover().is_some()
+                && let Err(problem) = self.library.check_files()
+            {
+                self.library.take_prepared_folder();
+                return self.refuse_name(problem);
+            }
+            return self.take_prepared_folder();
+        };
+        let now = ctx.input(|input| input.time);
+        let (since, told) = naming.waits.get_or_insert((now, None));
+        if told.is_none() && now - *since >= PATIENCE {
+            let (old, new) = (tree::name(&naming.folder), naming.name.trim());
+            let text = format!("“{old}” gets the name “{new}” once {reason}.");
+            self.library.notify(text.clone());
+            *told = Some(text);
+        }
+        ctx.request_repaint_after(LOOK_AGAIN);
     }
 
     fn take_prepared_folder(&mut self) {
@@ -501,6 +536,7 @@ impl CullerApp {
             name: name.to_owned(),
         };
         naming.problem = None;
+        naming.waits = None;
         naming.step = Step::Checking;
         if let Err(problem) = self.library.prepare_folder(order) {
             self.refuse_name(problem);

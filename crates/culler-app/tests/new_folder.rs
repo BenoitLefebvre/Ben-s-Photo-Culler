@@ -8,9 +8,11 @@ use std::os::unix::fs::PermissionsExt;
 
 use culler_app::app::{Config, Mode};
 use culler_app::command::Command;
+use culler_app::files::{How, Order};
 use culler_app::library::UndoHint;
 use culler_app::quit::Quit;
 use culler_app::tree::{Root, Tab};
+use culler_core::files::OnClash;
 use culler_core::{CameraKey, Correction};
 use eframe::egui::accesskit::Role;
 use eframe::egui::{
@@ -622,12 +624,11 @@ fn a_drive_that_goes_away_while_a_name_is_typed_is_told() {
     assert!(!path.exists());
 }
 
-/// Else the rating would be for a photo that is not at that place any more.
-#[test]
-fn a_folder_gets_its_name_after_the_rating_of_a_photo_in_it_is_saved() {
-    let fixture = shoot();
-    let slow = Gate::new();
-    let mut config = working(&fixture);
+/// "Mine" was typed for a folder with a rated photo. The rating is not saved until
+/// the decoder answers.
+#[track_caller]
+fn named_with_a_rating(fixture: &Fixture, slow: &Gate) -> Window {
+    let mut config = working(fixture);
     config.settings.include_subfolders = true;
     config.library.decoder = slow.decoder();
     let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
@@ -656,18 +657,74 @@ fn a_folder_gets_its_name_after_the_rating_of_a_photo_in_it_is_saved() {
     assert_eq!(window.app().library.pending_saves(), 1);
     type_name(&mut window, "Mine");
     window.press(Key::Enter);
+    window
+}
+
+fn stars_in(sidecar: &Path) -> Option<Rating> {
+    let saved = fs::read(sidecar).unwrap();
+    culler_xmp::parse(&saved).unwrap().rating
+}
+
+/// Else the rating would be for a photo that is not at that place any more.
+#[test]
+fn a_folder_gets_its_name_after_the_rating_of_a_photo_in_it_is_saved() {
+    let fixture = shoot();
+    let slow = Gate::new();
+    let mut window = named_with_a_rating(&fixture, &slow);
+    let made = fixture.path("Web/New folder");
     let start = Instant::now();
     while start.elapsed() < Duration::from_millis(500) {
         window.harness.step();
         assert!(made.is_dir(), "it did not wait");
         std::thread::sleep(Duration::from_millis(5));
     }
+    // Each frame counts as a quarter of a second.
+    assert!(has(&window, "gets the name “Mine” once"));
     slow.open();
     let named = fixture.path("Web/Mine");
     until_named(&mut window, &named);
-    let saved = fs::read(named.join("z.xmp")).unwrap();
-    let saved = culler_xmp::parse(&saved).unwrap();
-    assert_eq!(saved.rating, Some(Rating::Stars(4)));
+    assert_eq!(stars_in(&named.join("z.xmp")), Some(Rating::Stars(4)));
+    assert_eq!(window.app().library.errors(), [""; 0]);
+    assert!(!has(&window, "gets the name “Mine” once"));
+}
+
+/// Such as an undo.
+#[test]
+fn a_folder_gets_its_name_after_other_work_that_began_while_it_waited() {
+    let fixture = shoot();
+    let slow = Gate::new();
+    let mut window = named_with_a_rating(&fixture, &slow);
+    window.harness.run_steps(4);
+    let id = window.id("b");
+    let order = Order::Transfer {
+        to: fixture.path("Selects"),
+        how: How::Copy,
+    };
+    let library = &mut window.app().library;
+    library.prepare_files(&[id], order, OnClash::Skip).unwrap();
+    let start = Instant::now();
+    let poll = |library: &mut culler_app::library::Library| {
+        assert!(start.elapsed() < LIMIT);
+        library.poll();
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let plan = loop {
+        poll(library);
+        if let Some(prepared) = library.take_prepared() {
+            break prepared.plan;
+        }
+    };
+    slow.open();
+    while library.pending_saves() > 0 {
+        poll(library);
+    }
+    // No frame was drawn since the rating is saved.
+    library.run_files(plan);
+    assert!(library.is_working_on_files());
+    let named = fixture.path("Web/Mine");
+    until_named(&mut window, &named);
+    assert!(fixture.path("Selects/b.jpg").exists());
+    assert_eq!(stars_in(&named.join("z.xmp")), Some(Rating::Stars(4)));
     assert_eq!(window.app().library.errors(), [""; 0]);
 }
 

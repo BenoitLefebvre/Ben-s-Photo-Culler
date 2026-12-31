@@ -39,7 +39,7 @@ use super::Library;
 use super::ratings::file_in;
 use super::track::{add, label_in};
 use crate::files::is_in_trash;
-use crate::files::{is_same_time, stamp};
+use crate::files::{flush, is_same_time, stamp};
 use crate::jobs::{Finished, Outbox};
 use crate::moved::Moved;
 use crate::unsaved::marks_of;
@@ -725,13 +725,17 @@ fn reason(error: &io::Error) -> String {
 
 /// Replaces the file as a whole, or removes it if there is nothing to note.
 fn write(file: &Path, held: &[Held]) -> io::Result<()> {
+    let folder = file.parent().unwrap_or(file);
     if held.is_empty() {
         return match fs::remove_file(file) {
-            Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+            Ok(()) => {
+                flush_folder(folder);
+                Ok(())
+            }
         };
     }
-    let folder = file.parent().unwrap_or(file);
     // A stand-in for a full disk.
     #[cfg(test)]
     if folder.join("disk is full").exists() {
@@ -744,9 +748,16 @@ fn write(file: &Path, held: &[Held]) -> io::Result<()> {
         ratings: held.to_vec(),
     };
     new.write_all(&serde_json::to_vec_pretty(&content)?)?;
-    new.as_file().sync_all()?;
+    flush(new.as_file())?;
     new.persist(file)?;
+    flush_folder(folder);
     Ok(())
+}
+
+/// Else a power cut can bring the last content of the note back. Not every drive can
+/// do it, and the note is good without it.
+fn flush_folder(folder: &Path) {
+    let _ = File::open(folder).and_then(|folder| flush(&folder));
 }
 
 /// `None` if another instance has the lock.
@@ -807,6 +818,12 @@ impl Library {
         for (mut held, since) in self.ratings.waiting() {
             (held.places, held.is_copied) = self.files.places_of(&held.photo);
             waiting.push((held, since));
+        }
+        if self.is_closed {
+            // There is no later.
+            for (_, since) in &mut waiting {
+                *since = None;
+            }
         }
         // Of two for one photo, the older one stays first.
         waiting.sort_by(|(a, _), (b, _)| a.photo.cmp(&b.photo));
@@ -997,7 +1014,7 @@ impl Library {
         }
     }
 
-    /// The last ratings are saved, or are for the other note, which the user reads.
+    /// The last ratings are saved, or are in the other note, which the user reads.
     pub(super) fn close_held(&mut self) {
         self.ratings.forget_waiting();
         self.note_held();

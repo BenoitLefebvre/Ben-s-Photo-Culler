@@ -1092,8 +1092,10 @@ impl eframe::App for CullerApp {
         let lines = lost.iter().map(unsaved::line);
         let told = self.library.told_at_end().iter().cloned();
         let lines: Vec<_> = lines.chain(told).collect();
-        self.unsaved
-            .close((!is_saved || !lines.is_empty()).then_some(&lines));
+        let lost = (!is_saved || !lines.is_empty()).then_some(&lines[..]);
+        if self.unsaved.close(lost) {
+            self.library.unsaved_are_noted();
+        }
     }
 
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
@@ -1331,6 +1333,8 @@ pub(crate) mod tests {
         eframe::App::on_exit(harness.state_mut());
         let note = fs::read_to_string(path("unsaved.txt")).unwrap();
         assert!(note.contains("a.jpg: 3 stars"), "{note}");
+        // Else the next start would save it too.
+        assert!(!path("held-ratings.json").exists());
         assert!(path("journal").exists());
         assert!(path("in/a.jpg").exists());
     }
