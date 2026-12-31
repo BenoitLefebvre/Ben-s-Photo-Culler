@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::tree::Tab;
+use crate::zoom::DefaultZoom;
 
 pub const THUMBNAIL_SIZES: std::ops::RangeInclusive<f32> = 130.0..=420.0;
 pub const FOLDERS_WIDTHS: std::ops::RangeInclusive<f32> = 160.0..=420.0;
@@ -38,6 +39,12 @@ pub struct Settings {
     pub sort: Sort,
     /// Go on to the next photo after rating a single one.
     pub auto_advance: bool,
+    /// How far a click on a photo zooms in.
+    pub default_zoom: DefaultZoom,
+    /// Keep the zoom and the position when going to another photo.
+    pub keeps_zoom: bool,
+    /// Space opens a photo in full screen at once.
+    pub opens_full_screen: bool,
 }
 
 impl Default for Settings {
@@ -54,6 +61,9 @@ impl Default for Settings {
             thumbnail_size: 200.0,
             sort: Sort::default(),
             auto_advance: false,
+            default_zoom: DefaultZoom::default(),
+            keeps_zoom: false,
+            opens_full_screen: false,
         }
     }
 }
@@ -243,6 +253,9 @@ mod tests {
                 descending: true,
             },
             auto_advance: true,
+            default_zoom: DefaultZoom::Fill,
+            keeps_zoom: true,
+            opens_full_screen: true,
         };
         file.save(&Settings::default());
         file.save(&changed);
@@ -308,6 +321,8 @@ mod tests {
         assert_eq!(settings.last_folder, Some("/p/2026".into()));
         assert_eq!(settings.thumbnail_size, 180.0);
         assert!(settings.auto_advance && settings.sort.descending);
+        assert_eq!(settings.default_zoom, DefaultZoom::Actual);
+        assert!(!settings.keeps_zoom && !settings.opens_full_screen);
         // A tab of a later version loses only itself.
         std::fs::write(&path, r#"{"tab": "Recent", "favorites": ["/a"]}"#).unwrap();
         let settings = Settings::read(&path);

@@ -45,6 +45,7 @@
 //! others wait for the metadata too, unless the sidecar has edits.
 
 mod apply;
+mod framing;
 mod marks;
 mod memory;
 mod ratings;

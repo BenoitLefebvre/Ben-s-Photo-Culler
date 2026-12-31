@@ -1,0 +1,285 @@
+//! What is known about a photo, as text for people.
+
+use std::time::SystemTime;
+
+use chrono::{DateTime, Local};
+use culler_core::Photo;
+use culler_develop::{Params, not_shown};
+use culler_image::Metadata;
+use culler_xmp::Develop;
+
+use crate::zoom::Framing;
+
+/// A name and a value. Values that are not known have no row.
+pub type Row = (&'static str, String);
+
+const TIME: &str = "%-d %b %Y, %H:%M:%S";
+
+/// Tags that `about_photo` says in a better way.
+const SAID: [&str; 14] = [
+    "Make",
+    "Model",
+    "LensModel",
+    "FocalLength",
+    "FNumber",
+    "ExposureTime",
+    "ISOSpeedRatings",
+    "ExposureBiasValue",
+    "Flash",
+    "WhiteBalanceMode",
+    "DateTimeOriginal",
+    "ExifImageWidth",
+    "ExifImageHeight",
+    "Orientation",
+];
+
+pub fn about_file(photo: &Photo, framing: Option<&Framing>) -> Vec<Row> {
+    let mut rows = Vec::new();
+    if let Some(folder) = photo.primary.parent() {
+        rows.push(("Folder", folder.display().to_string()));
+    }
+    if !photo.paired.is_empty() {
+        let names: Vec<_> = photo.paired.iter().map(|p| crate::tree::name(p)).collect();
+        rows.push(("Together with", names.join(", ")));
+    }
+    rows.push(("Size", bytes(photo.size)));
+    if let Some(framing) = framing {
+        let (shown, stored) = (framing.shown_size(), framing.stored);
+        rows.push(("Dimensions", dimensions(shown)));
+        let is_whole = [stored, (stored.1, stored.0)].contains(&shown);
+        if !is_whole {
+            rows.push(("Before crop", dimensions(stored)));
+        }
+    }
+    rows.push(("Modified", local_time(photo.modified)));
+    rows
+}
+
+pub fn about_photo(metadata: &Metadata) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut add = |name, value: Option<String>| {
+        let value = value.filter(|value| !value.trim().is_empty());
+        rows.extend(value.map(|value| (name, value)));
+    };
+    let captured = metadata
+        .captured
+        .and_then(|seconds| DateTime::from_timestamp(seconds, 0));
+    // The camera's own clock, whatever time zone that was in.
+    add("Taken", captured.map(|time| time.format(TIME).to_string()));
+    add("Camera", Some(metadata.camera.clone()));
+    add("Lens", Some(metadata.lens.clone()));
+    add(
+        "Focal length",
+        metadata.focal.map(|mm| format!("{} mm", short(mm))),
+    );
+    add(
+        "Aperture",
+        metadata.aperture.map(|f| format!("f/{}", short(f))),
+    );
+    add("Shutter", metadata.shutter.map(shutter));
+    add("ISO", metadata.iso.map(short));
+    add("Exposure comp.", metadata.exposure_bias.map(exposure));
+    let flash = |fired| if fired { "Fired" } else { "Did not fire" };
+    add("Flash", metadata.flash.map(|fired| flash(fired).to_owned()));
+    add("White balance", metadata.white_balance.clone());
+    add("GPS", metadata.gps.map(position));
+    rows
+}
+
+/// All EXIF tags that have no row of their own.
+pub fn other_tags(metadata: &Metadata) -> Vec<&(String, String)> {
+    let tags = metadata.tags.iter();
+    tags.filter(|(name, _)| !SAID.contains(&name.as_str()))
+        .collect()
+}
+
+/// The edits that the picture shows, and the names of those that it does not.
+pub fn edits(develop: &Develop) -> (Vec<Row>, Vec<&'static str>) {
+    let params = Params::from_develop(develop);
+    let mut rows = Vec::new();
+    let mut add = |name, value: f32, digits: usize| {
+        if value != 0.0 {
+            rows.push((name, format!("{value:+.digits$}")));
+        }
+    };
+    add("Exposure", params.exposure, 2);
+    add("Contrast", params.contrast, 0);
+    add("Highlights", params.highlights, 0);
+    add("Shadows", params.shadows, 0);
+    add("Whites", params.whites, 0);
+    add("Blacks", params.blacks, 0);
+    add("Vibrance", params.vibrance, 0);
+    add("Saturation", params.saturation, 0);
+    if let Some(kelvin) = params.temperature {
+        rows.push(("Temperature", format!("{kelvin:.0} K")));
+    }
+    if let Some(tint) = params.tint {
+        rows.push(("Tint", format!("{tint:+.0}")));
+    }
+    let neutral = Params::from_develop(&Develop::default());
+    let has_curve = params.parametric != neutral.parametric
+        || params.curve != neutral.curve
+        || params.channel_curves != neutral.channel_curves;
+    if has_curve {
+        rows.push(("Tone curve", "Changed".into()));
+    }
+    if params.hsl != neutral.hsl {
+        rows.push(("Color mix", "Changed".into()));
+    }
+    if let Some(crop) = develop.crop {
+        let text = match crop.angle {
+            0.0 => "Yes".to_owned(),
+            angle => format!("Yes, turned by {angle:.1}°"),
+        };
+        rows.push(("Crop", text));
+    }
+    (rows, not_shown(develop))
+}
+
+/// Without decimals that say nothing.
+fn short(value: f32) -> String {
+    let rounded = (value * 10.0).round() / 10.0;
+    rounded.to_string()
+}
+
+/// As cameras write it: fractions for short times.
+pub fn shutter(seconds: f32) -> String {
+    if seconds < 0.26 {
+        let part = 1.0 / seconds;
+        format!(
+            "1/{} s",
+            if part < 10.0 {
+                short(part)
+            } else {
+                short(part.round())
+            }
+        )
+    } else {
+        format!("{} s", short(seconds))
+    }
+}
+
+fn exposure(value: f32) -> String {
+    match (value * 10.0).round() / 10.0 {
+        0.0 => "0 EV".into(),
+        value => format!("{value:+} EV"),
+    }
+}
+
+fn position((latitude, longitude): (f64, f64)) -> String {
+    let north = if latitude < 0.0 { "S" } else { "N" };
+    let east = if longitude < 0.0 { "W" } else { "E" };
+    let (latitude, longitude) = (latitude.abs(), longitude.abs());
+    format!("{latitude:.5}° {north}, {longitude:.5}° {east}")
+}
+
+/// As Finder counts them.
+pub fn bytes(count: u64) -> String {
+    let count = count as f64;
+    match count {
+        0.0..1e3 => format!("{count} bytes"),
+        1e3..1e6 => format!("{:.0} KB", count / 1e3),
+        1e6..1e9 => format!("{:.1} MB", count / 1e6),
+        _ => format!("{:.2} GB", count / 1e9),
+    }
+}
+
+fn dimensions((width, height): (u32, u32)) -> String {
+    let millions = f64::from(width) * f64::from(height) / 1e6;
+    match millions {
+        0.1.. => format!("{width} × {height} ({millions:.1}\u{a0}MP)"),
+        _ => format!("{width} × {height}"),
+    }
+}
+
+fn local_time(time: SystemTime) -> String {
+    DateTime::<Local>::from(time).format(TIME).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use culler_xmp::Crop;
+
+    use super::*;
+
+    #[test]
+    fn shutter_times_read_as_on_a_camera() {
+        for (seconds, text) in [
+            (0.004, "1/250 s"),
+            (2.0, "2 s"),
+            (1.0 / 8000.0, "1/8000 s"),
+            (0.25, "1/4 s"),
+            (0.4, "0.4 s"),
+            (1.3, "1.3 s"),
+            (1.0 / 6.3, "1/6.3 s"),
+            (30.0, "30 s"),
+        ] {
+            assert_eq!(shutter(seconds), text);
+        }
+    }
+
+    #[test]
+    fn numbers_are_short() {
+        assert_eq!(exposure(-0.333), "-0.3 EV");
+        assert_eq!(exposure(1.0), "+1 EV");
+        assert_eq!(exposure(0.0), "0 EV");
+        assert_eq!(exposure(-0.01), "0 EV");
+        assert_eq!(bytes(999), "999 bytes");
+        assert_eq!(bytes(29_747_882), "29.7 MB");
+        assert_eq!(dimensions((8192, 5464)), "8192 × 5464 (44.8\u{a0}MP)");
+        assert_eq!(dimensions((60, 40)), "60 × 40");
+        assert_eq!(position((-33.5, 151.25)), "33.50000° S, 151.25000° E");
+    }
+
+    #[test]
+    fn what_is_not_known_has_no_row() {
+        assert_eq!(about_photo(&Metadata::default()), []);
+        let metadata = Metadata {
+            captured: Some(1_767_225_600),
+            camera: "Canon EOS R5".into(),
+            aperture: Some(2.8),
+            iso: Some(12800.0),
+            flash: Some(false),
+            ..Metadata::default()
+        };
+        let rows = about_photo(&metadata);
+        let expected = [
+            ("Taken", "1 Jan 2026, 00:00:00"),
+            ("Camera", "Canon EOS R5"),
+            ("Aperture", "f/2.8"),
+            ("ISO", "12800"),
+            ("Flash", "Did not fire"),
+        ];
+        assert_eq!(rows, expected.map(|(name, value)| (name, value.to_owned())));
+    }
+
+    #[test]
+    fn edits_are_listed_with_those_not_shown() {
+        let mut develop = Develop {
+            crop: Some(Crop {
+                left: 0.1,
+                top: 0.1,
+                right: 0.9,
+                bottom: 0.9,
+                angle: -1.25,
+            }),
+            has_masks: true,
+            ..Develop::default()
+        };
+        for (name, value) in [
+            ("ProcessVersion", "15.4"),
+            ("Exposure2012", "+0.60"),
+            ("Shadows2012", "-20"),
+        ] {
+            develop.fields.insert(name.into(), value.into());
+        }
+        let (rows, hidden) = edits(&develop);
+        let expected = [
+            ("Exposure", "+0.60"),
+            ("Shadows", "-20"),
+            ("Crop", "Yes, turned by -1.2°"),
+        ];
+        assert_eq!(rows, expected.map(|(name, value)| (name, value.to_owned())));
+        assert_eq!(hidden, ["Masks"]);
+    }
+}

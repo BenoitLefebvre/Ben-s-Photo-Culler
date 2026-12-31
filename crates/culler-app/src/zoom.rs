@@ -1,0 +1,543 @@
+//! Where each point of a photo is on screen, and which part of it is shown.
+//! Nothing here draws.
+//!
+//! There are three kinds of positions:
+//! - *stored*: pixels of the photo as it is in the file, neither cropped nor
+//!   turned. This is what cameras and sidecars speak of.
+//! - *shown*: pixels of the photo after crop and rotation. [`Framing`] goes
+//!   between these two.
+//! - on *screen*: points in the window. [`View`] goes between shown and screen.
+
+use culler_develop::{Geometry, output_size};
+use culler_xmp::Crop;
+use eframe::egui::emath::GuiRounding;
+use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
+use serde::{Deserialize, Serialize};
+
+/// The largest zoom, in physical pixels for each pixel of the photo.
+pub const GREATEST: f32 = 8.0;
+/// Zooms this close to each other look the same.
+const SAME: f32 = 1.001;
+
+/// How far a click zooms in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DefaultZoom {
+    #[serde(rename = "50%")]
+    Half,
+    #[default]
+    #[serde(rename = "100%")]
+    Actual,
+    #[serde(rename = "200%")]
+    Double,
+    #[serde(rename = "300%")]
+    Triple,
+    #[serde(rename = "400%")]
+    Quadruple,
+    /// The photo covers the whole space.
+    Fill,
+}
+
+impl DefaultZoom {
+    pub const ALL: [Self; 6] = [
+        Self::Half,
+        Self::Actual,
+        Self::Double,
+        Self::Triple,
+        Self::Quadruple,
+        Self::Fill,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Half => "50%",
+            Self::Actual => "100%",
+            Self::Double => "200%",
+            Self::Triple => "300%",
+            Self::Quadruple => "400%",
+            Self::Fill => "Fill",
+        }
+    }
+}
+
+/// What the user has chosen to see. It says nothing about one photo or window,
+/// so it can be kept for the next ones.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Zoom {
+    /// Physical pixels for each pixel of the photo. `None` shows all of it.
+    factor: Option<f32>,
+    /// What is in the middle, as fractions of the width and the height.
+    center: Vec2,
+}
+
+impl Zoom {
+    pub const FIT: Self = Self {
+        factor: None,
+        center: Vec2::splat(0.5),
+    };
+}
+
+impl Default for Zoom {
+    fn default() -> Self {
+        Self::FIT
+    }
+}
+
+/// A photo in its place on screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct View {
+    size: Vec2,
+    area: Rect,
+    pixels_per_point: f32,
+    /// As far as this photo and this window allow it.
+    zoom: Zoom,
+    fit: f32,
+    rect: Rect,
+    /// The corner of `rect` before it was rounded, so that the errors of many
+    /// small steps do not add up.
+    corner: Pos2,
+}
+
+impl View {
+    /// `size` is that of the photo as shown, in its own pixels, and `area` the
+    /// space for it.
+    pub fn new(size: Vec2, area: Rect, pixels_per_point: f32, zoom: Zoom) -> Self {
+        let size = size.max(Vec2::splat(1.0));
+        let room = (area.size() * pixels_per_point).max(Vec2::splat(1.0));
+        // A photo with fewer pixels than the screen is not enlarged by itself.
+        let fit = (room / size).min_elem().min(1.0);
+        let factor = zoom.factor.map(|factor| factor.min(GREATEST));
+        let factor = factor.filter(|&factor| factor > fit * SAME);
+        let whole = size * fit / pixels_per_point;
+        let whole = Rect::from_center_size(area.center(), whole);
+        let mut view = Self {
+            size,
+            area,
+            pixels_per_point,
+            zoom: Zoom::FIT,
+            fit,
+            rect: whole,
+            corner: whole.min,
+        };
+        if let Some(factor) = factor {
+            let scaled = size * factor / pixels_per_point;
+            let corner = area.center() - zoom.center * scaled;
+            // An edge comes in no further than it is with the whole photo shown.
+            // So a point under the pointer can stay there from fit to the
+            // greatest zoom and back.
+            let corner = corner.clamp(whole.max - scaled, whole.min);
+            view.zoom = Zoom {
+                factor: Some(factor),
+                center: (area.center() - corner) / scaled,
+            };
+            view.corner = corner;
+            // Whole pixels, so that 100% is as sharp as the photo.
+            let corner = corner.round_to_pixels(pixels_per_point);
+            view.rect = Rect::from_min_size(corner, scaled);
+        }
+        view
+    }
+
+    fn with(&self, zoom: Zoom) -> Zoom {
+        Self::new(self.size, self.area, self.pixels_per_point, zoom).zoom
+    }
+
+    /// The whole photo on screen. When zoomed in, it is larger than the space.
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    /// The size of the photo as shown, in its own pixels.
+    pub fn size(&self) -> Vec2 {
+        self.size
+    }
+
+    pub fn is_fit(&self) -> bool {
+        self.zoom.factor.is_none()
+    }
+
+    /// Physical pixels for each pixel of the photo.
+    pub fn factor(&self) -> f32 {
+        self.zoom.factor.unwrap_or(self.fit)
+    }
+
+    /// From a position in the photo as shown to one on screen.
+    pub fn to_screen(&self, shown: Pos2) -> Pos2 {
+        self.rect.min + shown.to_vec2() / self.size * self.rect.size()
+    }
+
+    /// From a position on screen to one in the photo as shown, which is outside
+    /// of it if `screen` is.
+    pub fn to_shown(&self, screen: Pos2) -> Pos2 {
+        ((screen - self.rect.min) / self.rect.size() * self.size).to_pos2()
+    }
+
+    /// Zooms to `factor`. What is at `at` stays there.
+    pub fn zoomed(&self, factor: f32, at: Pos2) -> Zoom {
+        let at = self.rect.clamp(at);
+        let before = self.size * self.factor() / self.pixels_per_point;
+        let point = (at - self.corner) / before;
+        let factor = factor.min(GREATEST);
+        if factor <= self.fit * SAME {
+            return Zoom::FIT;
+        }
+        let scaled = self.size * factor / self.pixels_per_point;
+        self.with(Zoom {
+            factor: Some(factor),
+            center: point - (at - self.area.center()) / scaled,
+        })
+    }
+
+    /// Moves the photo along with the pointer.
+    pub fn panned(&self, by: Vec2) -> Zoom {
+        let scaled = self.size * self.factor() / self.pixels_per_point;
+        self.with(Zoom {
+            center: self.zoom.center - by / scaled,
+            ..self.zoom
+        })
+    }
+
+    /// Between the whole photo and the default zoom, around `at`. `None` if that
+    /// is no larger than the photo already is.
+    pub fn toggled(&self, default: DefaultZoom, at: Pos2) -> Option<Zoom> {
+        if !self.is_fit() {
+            return Some(Zoom::FIT);
+        }
+        let room = self.area.size() * self.pixels_per_point;
+        let factor = match default {
+            DefaultZoom::Half => 0.5,
+            DefaultZoom::Actual => 1.0,
+            DefaultZoom::Double => 2.0,
+            DefaultZoom::Triple => 3.0,
+            DefaultZoom::Quadruple => 4.0,
+            DefaultZoom::Fill => (room / self.size).max_elem(),
+        };
+        Some(self.zoomed(factor, at)).filter(|zoom| *zoom != Zoom::FIT)
+    }
+}
+
+/// How a photo is cropped and turned.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Framing {
+    /// The size of the photo as stored.
+    pub stored: (u32, u32),
+    /// EXIF orientation, 1 to 8.
+    pub orientation: u8,
+    pub crop: Option<Crop>,
+}
+
+impl Framing {
+    /// The size of the photo as shown.
+    pub fn shown_size(&self) -> (u32, u32) {
+        let geometry = Geometry {
+            orientation: self.orientation,
+            crop: self.crop,
+        };
+        output_size(self.stored, &geometry)
+    }
+
+    /// The corner of the crop, its size and its angle.
+    fn frame(&self) -> (Vec2, Vec2, f32) {
+        let stored = vec2(self.stored.0 as f32, self.stored.1 as f32);
+        let whole = (Vec2::ZERO, stored, 0.0);
+        let Some(crop) = self.crop else {
+            return whole;
+        };
+        let at = |x: f32, y: f32| vec2(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)) * stored;
+        let (start, end) = (at(crop.left, crop.top), at(crop.right, crop.bottom));
+        let angle = crop.angle.to_radians();
+        // The two corners are opposite ones of a turned rectangle.
+        let size = turn(end - start, -angle);
+        let has_area = end.x > start.x && end.y > start.y && size.x > 0.0 && size.y > 0.0;
+        if has_area {
+            (start, size, angle)
+        } else {
+            whole
+        }
+    }
+
+    /// From a position in the photo as stored to one in the photo as shown,
+    /// which is outside of it if the point was cropped away.
+    pub fn to_shown(&self, stored: Pos2) -> Pos2 {
+        let (corner, size, angle) = self.frame();
+        let at = turn(stored.to_vec2() - corner, -angle) / size;
+        let (x, y) = (at.x, at.y);
+        let (x, y) = match self.orientation {
+            2 => (1.0 - x, y),
+            3 => (1.0 - x, 1.0 - y),
+            4 => (x, 1.0 - y),
+            5 => (y, x),
+            6 => (1.0 - y, x),
+            7 => (1.0 - y, 1.0 - x),
+            8 => (y, 1.0 - x),
+            _ => (x, y),
+        };
+        let shown = self.shown_size();
+        pos2(x * shown.0 as f32, y * shown.1 as f32)
+    }
+
+    /// From a position in the photo as shown to one in the photo as stored.
+    pub fn to_stored(&self, shown: Pos2) -> Pos2 {
+        let (corner, size, angle) = self.frame();
+        let shown_size = self.shown_size();
+        let x = shown.x / shown_size.0 as f32;
+        let y = shown.y / shown_size.1 as f32;
+        let (x, y) = match self.orientation {
+            2 => (1.0 - x, y),
+            3 => (1.0 - x, 1.0 - y),
+            4 => (x, 1.0 - y),
+            5 => (y, x),
+            6 => (y, 1.0 - x),
+            7 => (1.0 - y, 1.0 - x),
+            8 => (1.0 - y, x),
+            _ => (x, y),
+        };
+        (corner + turn(vec2(x, y) * size, angle)).to_pos2()
+    }
+}
+
+/// Clockwise on screen, where y goes down.
+fn turn(v: Vec2, angle: f32) -> Vec2 {
+    let (sin, cos) = angle.sin_cos();
+    vec2(v.x * cos - v.y * sin, v.x * sin + v.y * cos)
+}
+
+/// The size in full pixels of the photo that `image` is a smaller version of.
+/// If the photo is known to be of another shape, `image` is of an earlier
+/// state, and keeps its own shape rather than be stretched.
+pub fn full_size(framing: Option<&Framing>, image: (u32, u32)) -> Vec2 {
+    let image = vec2(image.0 as f32, image.1 as f32);
+    let Some(framing) = framing else {
+        return image;
+    };
+    let (width, height) = framing.shown_size();
+    let size = vec2(width as f32, height as f32);
+    // Should the orientation be wrong or missing, the other way may fit.
+    let fitting = [size, size.yx()]
+        .into_iter()
+        .find(|&s| is_same_shape(s, image));
+    fitting.unwrap_or_else(|| image * (size.max_elem() / image.max_elem()).max(1.0))
+}
+
+/// Whether an image of size `image` can be one of `size`, scaled and rounded.
+pub fn is_same_shape(size: Vec2, image: Vec2) -> bool {
+    let scaled = size * (image.max_elem() / size.max_elem());
+    (scaled - image).abs().max_elem() <= 1.0
+}
+
+#[cfg(test)]
+mod tests {
+    use culler_develop::apply_geometry;
+    use culler_image::PixelBuf;
+
+    use super::*;
+
+    const AREA: Rect = Rect {
+        min: pos2(100.0, 50.0),
+        max: pos2(1100.0, 750.0),
+    };
+    const LANDSCAPE: Vec2 = vec2(6000.0, 4000.0);
+    const PORTRAIT: Vec2 = vec2(4000.0, 6000.0);
+
+    fn fit(size: Vec2) -> View {
+        View::new(size, AREA, 2.0, Zoom::FIT)
+    }
+
+    fn view(size: Vec2, zoom: Zoom) -> View {
+        View::new(size, AREA, 2.0, zoom)
+    }
+
+    #[test]
+    fn the_whole_photo_fits_and_small_ones_are_not_enlarged() {
+        let landscape = fit(LANDSCAPE);
+        assert!(landscape.is_fit());
+        assert_eq!(landscape.factor(), 2000.0 / 6000.0);
+        assert_eq!(landscape.rect().width(), 1000.0);
+        assert_eq!(landscape.rect().center(), AREA.center());
+        assert_eq!(fit(PORTRAIT).rect().height(), 700.0);
+        let small = fit(vec2(300.0, 200.0));
+        assert_eq!(small.factor(), 1.0);
+        assert_eq!(small.rect().size(), vec2(150.0, 100.0));
+    }
+
+    #[test]
+    fn a_hundred_percent_is_one_pixel_for_each_on_screen() {
+        let zoom = fit(LANDSCAPE).toggled(DefaultZoom::Actual, AREA.center());
+        let view = view(LANDSCAPE, zoom.unwrap());
+        assert_eq!(view.factor(), 1.0);
+        assert_eq!(view.rect().size() * 2.0, LANDSCAPE);
+        let corner = view.rect().min * 2.0;
+        assert_eq!(corner, corner.round());
+    }
+
+    #[test]
+    fn the_clicked_point_stays_even_at_the_edges() {
+        for size in [LANDSCAPE, PORTRAIT] {
+            let start = fit(size);
+            let rect = start.rect();
+            for at in [
+                rect.min,
+                rect.max,
+                rect.center(),
+                rect.lerp_inside(vec2(0.2, 0.9)),
+            ] {
+                for default in DefaultZoom::ALL {
+                    let point = start.to_shown(at);
+                    let zoom = start.toggled(default, at).unwrap();
+                    let moved = view(size, zoom).to_screen(point) - at;
+                    assert!(
+                        moved.length() < 0.6,
+                        "{size:?} {at:?} {default:?}: {moved:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn default_zooms_and_back() {
+        for (default, factor) in [
+            (DefaultZoom::Half, 0.5),
+            (DefaultZoom::Double, 2.0),
+            (DefaultZoom::Triple, 3.0),
+            (DefaultZoom::Quadruple, 4.0),
+            (DefaultZoom::Fill, 1400.0 / 4000.0),
+        ] {
+            let zoom = fit(LANDSCAPE).toggled(default, AREA.center()).unwrap();
+            let zoomed = view(LANDSCAPE, zoom);
+            assert!((zoomed.factor() - factor).abs() < 1e-5, "{default:?}");
+            assert_eq!(zoomed.toggled(default, AREA.center()), Some(Zoom::FIT));
+        }
+        // Nothing to zoom to.
+        let small = fit(vec2(300.0, 200.0));
+        assert_eq!(small.toggled(DefaultZoom::Actual, AREA.center()), None);
+        assert!(small.toggled(DefaultZoom::Double, AREA.center()).is_some());
+    }
+
+    #[test]
+    fn zooming_step_by_step_stays_in_its_limits_and_around_the_pointer() {
+        let at = pos2(300.0, 600.0);
+        let mut current = fit(LANDSCAPE);
+        let point = current.to_shown(at);
+        for _ in 0..100 {
+            current = view(LANDSCAPE, current.zoomed(current.factor() * 1.05, at));
+            assert!((current.to_screen(point) - at).length() < 1.5);
+        }
+        assert_eq!(current.factor(), GREATEST);
+        for _ in 0..100 {
+            current = view(LANDSCAPE, current.zoomed(current.factor() / 1.05, at));
+        }
+        assert_eq!(current, fit(LANDSCAPE));
+    }
+
+    #[test]
+    fn panning_follows_the_pointer_and_stops_at_the_edges() {
+        let zoom = fit(LANDSCAPE).toggled(DefaultZoom::Actual, AREA.center());
+        let start = view(LANDSCAPE, zoom.unwrap());
+        let moved = view(LANDSCAPE, start.panned(vec2(-120.0, 80.0)));
+        assert_eq!(moved.rect().min - start.rect().min, vec2(-120.0, 80.0));
+        let mut slow = start;
+        for _ in 0..100 {
+            slow = view(LANDSCAPE, slow.panned(vec2(0.1, 0.0)));
+        }
+        let far = slow.rect().left() - start.rect().left();
+        assert!((far - 10.0).abs() < 0.6, "small steps add up: {far}");
+        let end = view(LANDSCAPE, start.panned(vec2(9e4, 9e4)));
+        let far = end.rect().min - fit(LANDSCAPE).rect().min;
+        assert!(far.length() < 0.5, "{far:?}");
+        // Turning around takes effect at once.
+        let back = view(LANDSCAPE, end.panned(vec2(-10.0, 0.0)));
+        assert_eq!(back.rect().left(), end.rect().left() - 10.0);
+    }
+
+    #[test]
+    fn a_kept_zoom_shows_the_same_part_of_the_next_photo() {
+        let start = fit(LANDSCAPE);
+        let at = start.to_screen(pos2(4000.0, 1500.0));
+        let zoom = start.toggled(DefaultZoom::Actual, at).unwrap();
+        let first = view(LANDSCAPE, zoom);
+        let middle = first.to_shown(AREA.center()).to_vec2() / LANDSCAPE;
+        let second = view(PORTRAIT, zoom);
+        assert_eq!(second.factor(), 1.0);
+        let other = second.to_shown(AREA.center()).to_vec2() / PORTRAIT;
+        assert!((middle - other).length() < 1e-3, "{middle:?} {other:?}");
+    }
+
+    #[test]
+    fn screen_and_photo_go_both_ways() {
+        let zoom = fit(LANDSCAPE).toggled(DefaultZoom::Double, pos2(333.0, 444.0));
+        for view in [fit(LANDSCAPE), view(LANDSCAPE, zoom.unwrap())] {
+            let point = pos2(1234.0, 3210.0);
+            let back = view.to_shown(view.to_screen(point));
+            assert!((back - point).length() < 0.01, "{back:?}");
+        }
+    }
+
+    const CROP: Crop = Crop {
+        left: 0.2,
+        top: 0.1,
+        right: 0.9,
+        bottom: 0.8,
+        angle: 7.0,
+    };
+
+    /// A white square on black, drawn by the code that makes the images, is
+    /// where `Framing` says.
+    #[test]
+    fn stored_points_are_where_the_images_have_them() {
+        let (width, height) = (300_u32, 200_u32);
+        let mark = pos2(150.0, 80.0);
+        let pixels = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+        let is_marked = |x: u32, y: u32| {
+            let far = (pos2(x as f32 + 0.5, y as f32 + 0.5) - mark).abs();
+            far.max_elem() < 4.0
+        };
+        let source = PixelBuf {
+            width,
+            height,
+            rgb: pixels
+                .flat_map(|(x, y)| [if is_marked(x, y) { 255 } else { 0 }; 3])
+                .collect(),
+        };
+        for crop in [None, Some(CROP)] {
+            for orientation in 1..=8 {
+                let geometry = Geometry { orientation, crop };
+                let framing = Framing {
+                    stored: (width, height),
+                    orientation,
+                    crop,
+                };
+                let image = apply_geometry(&source, &geometry, None);
+                assert_eq!(framing.shown_size(), (image.width, image.height));
+                let (mut sum, mut weight) = (Vec2::ZERO, 0.0);
+                for (i, pixel) in image.rgb.as_chunks::<3>().0.iter().enumerate() {
+                    let (x, y) = (i as u32 % image.width, i as u32 / image.width);
+                    let light = f32::from(pixel[0]);
+                    sum += light * vec2(x as f32 + 0.5, y as f32 + 0.5);
+                    weight += light;
+                }
+                let found = (sum / weight).to_pos2();
+                let expected = framing.to_shown(mark);
+                let far = (found - expected).length();
+                assert!(far < 0.7, "{orientation} {crop:?}: {found:?} {expected:?}");
+                let back = framing.to_stored(expected);
+                assert!((back - mark).length() < 0.01, "{back:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_smaller_image_tells_the_way_up_and_keeps_its_shape() {
+        let framing = Framing {
+            stored: (6000, 4000),
+            orientation: 1,
+            crop: None,
+        };
+        let size = |image| full_size(Some(&framing), image);
+        assert_eq!(size((512, 341)), LANDSCAPE);
+        // The file says nothing about being upright.
+        assert_eq!(size((341, 512)), PORTRAIT);
+        // Made before a crop that is new.
+        assert_eq!(size((500, 500)), vec2(6000.0, 6000.0));
+        assert_eq!(full_size(None, (60, 40)), vec2(60.0, 40.0));
+    }
+}

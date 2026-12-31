@@ -17,7 +17,7 @@ pub(super) struct State {
     source: Arc<Source>,
     file_revision: u64,
     pub image_revision: u64,
-    recipe: Arc<Recipe>,
+    pub recipe: Arc<Recipe>,
     /// The sidecar has been loaded, or could not be.
     pub is_answered: bool,
     /// Of the current or, until it is read again, the previous file.

@@ -1,12 +1,16 @@
 //! What the window shows. Each part draws from [`CullerApp`] and changes it.
 
 pub mod details;
+mod facts;
 pub mod folders;
 pub mod grid;
 mod icon;
 mod loupe;
+mod loupe_bar;
 mod marks;
+mod message;
 mod path_bar;
+mod rating;
 mod status;
 mod tile;
 mod toolbar;
@@ -23,6 +27,13 @@ use crate::settings::{DETAILS_WIDTHS, FOLDERS_WIDTHS};
 use crate::theme;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
+    if app.is_full_screen() {
+        let rect = ui.max_rect();
+        loupe::show_full_screen(ui, app);
+        message::show(ui, app, rect);
+        status::quit_dialog(ui, app);
+        return;
+    }
     let bar = Frame::new()
         .fill(theme::PANEL)
         .inner_margin(Margin::symmetric(8, 5));
@@ -40,9 +51,10 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     side_panels(ui, app);
 
     let photos = Frame::new().fill(theme::GRID);
-    CentralPanel::default()
+    let shown = CentralPanel::default()
         .frame(photos)
         .show(ui, |ui| photos_or_message(ui, app));
+    message::show(ui, app, shown.response.rect);
     status::quit_dialog(ui, app);
 }
 
