@@ -26,6 +26,7 @@ use std::time::{Duration, SystemTime};
 
 use blake3::{Hash, Hasher};
 use culler_core::file_name_key;
+use culler_core::files::Entry;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use rustix::io::Errno;
 use tempfile::TempPath;
@@ -690,20 +691,14 @@ fn with_created(times: FileTimes, created: SystemTime) -> FileTimes {
     times
 }
 
-/// One file in a folder.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Entry {
-    pub(crate) path: PathBuf,
-    pub(crate) size: u64,
-    pub(crate) is_link: bool,
-}
-
 /// The files in a folder, hidden ones too, with their names as the drive
 /// lists them. Leaves out folders, and the `._` companions: they are no files
 /// of their own and never in the way of one. Fails rather than leave out
 /// anything else.
 ///
-/// What lasts: nothing. Another app may add a file at any moment.
+/// What lasts: nothing. Another app may add a file at any moment. Of the two
+/// numbers in `Entry::file`, that of the drive is another one when it is plugged
+/// in again.
 pub(crate) fn list(folder: &Path) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(folder)? {
@@ -720,6 +715,8 @@ pub(crate) fn list(folder: &Path) -> io::Result<Vec<Entry>> {
             entries.push(Entry {
                 path: entry.path(),
                 size: metadata.len(),
+                modified: metadata.modified()?,
+                file: (metadata.dev(), metadata.ino()),
                 is_link: metadata.is_symlink(),
             });
         }
