@@ -1,6 +1,7 @@
 //! The whole window, drawn off screen.
 #![allow(dead_code)]
 
+use culler_app::app::drag::DragSystem;
 use culler_app::app::open_in::{OtherApps, is_gone};
 use culler_app::app::{Config, CullerApp};
 use culler_app::settings::SettingsFile;
@@ -50,6 +51,16 @@ fn no_apps() -> OtherApps {
     }
 }
 
+/// Nor is anything dragged on the screen.
+fn no_drag() -> DragSystem {
+    DragSystem {
+        start: Box::new(|_, _, _, _| panic!("nobody dragged photos out")),
+        pointer: Box::new(|_| None),
+        modifiers: Box::new(|| panic!("the window knows the keys")),
+        end_input: Box::new(|_| ()),
+    }
+}
+
 pub struct Window {
     pub harness: Harness<'static, WithText>,
 }
@@ -74,6 +85,7 @@ impl Fixture {
             choose_folder: Arc::new(|_, _| panic!("nobody asked for a folder")),
             choose_target: Arc::new(|_, _, _| panic!("nobody asked for a folder")),
             other_apps: no_apps(),
+            drag: no_drag(),
             problem: None,
             unsaved: Unsaved::open(self.config.path().join("unsaved.txt")),
         }

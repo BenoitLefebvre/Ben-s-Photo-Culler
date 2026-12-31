@@ -30,9 +30,3 @@ pub mod unsaved;
 mod watch;
 mod wheel;
 pub mod zoom;
-
-/// For the trial in `examples/drag_trial.rs`, until the window uses it.
-#[doc(hidden)]
-pub mod drag_out {
-    pub use crate::platform::{DragResult, end_drag_input, is_dragging_out, modifiers, start_drag};
-}

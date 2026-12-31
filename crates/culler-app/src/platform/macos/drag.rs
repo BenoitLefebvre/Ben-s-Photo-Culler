@@ -143,7 +143,7 @@ fn begin(
 }
 
 /// Whether macOS still follows a drag of `start_drag`.
-pub fn is_dragging_out() -> bool {
+fn is_dragging_out() -> bool {
     IS_DRAGGING.get()
 }
 

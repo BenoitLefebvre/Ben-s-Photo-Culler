@@ -28,9 +28,9 @@ pub struct DragResult {
 mod macos;
 
 #[cfg(target_os = "macos")]
-pub use macos::{end_drag_input, is_dragging_out, modifiers, start_drag};
+pub use macos::{end_drag_input, modifiers, start_drag};
 #[cfg(not(target_os = "macos"))]
-pub use other::{end_drag_input, is_dragging_out, modifiers, start_drag};
+pub use other::{end_drag_input, modifiers, start_drag};
 
 #[cfg(target_os = "macos")]
 #[allow(
@@ -138,10 +138,6 @@ mod other {
         _: &str,
         _: Box<dyn FnOnce(DragResult)>,
     ) -> bool {
-        false
-    }
-
-    pub fn is_dragging_out() -> bool {
         false
     }
 

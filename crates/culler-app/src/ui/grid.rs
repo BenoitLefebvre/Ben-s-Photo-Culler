@@ -374,7 +374,7 @@ fn show_cell(
     };
     let is_selected = app.selection.contains(id);
     let is_focused = app.selection.focused() == Some(id);
-    let is_hovered = ui.rect_contains_pointer(rect);
+    let is_hovered = ui.rect_contains_pointer(rect) && !app.drag.is_on();
     let is_rejected = photo.xmp.rating == Some(Rating::Rejected);
     let name = crate::tree::name(&photo.primary);
     let stack = app.stacks.about(id);
@@ -442,6 +442,7 @@ fn show_cell(
     } else if response.clicked() {
         *action = Some(Action::Select(id, ui.input(|input| input.modifiers)));
     }
+    app.note_press(&response, id);
     photo_menu::on_right_click(&response, app, |app| app.targets_of_click(id));
 }
 

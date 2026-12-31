@@ -6,6 +6,7 @@
 
 mod clocks;
 mod compare;
+pub mod drag;
 mod file_work;
 pub(crate) mod files;
 mod filter;
@@ -48,6 +49,7 @@ use crate::unsaved::{self, Unsaved};
 pub(crate) use clocks::{AROUND, Cameras, ClockWindow, Draft, Moment};
 use compare::CompareState;
 pub(crate) use compare::Pane;
+use drag::{DragSystem, PhotoDrag};
 use file_work::FileWorkState;
 pub use files::ChooseTarget;
 use files::FileWindow;
@@ -82,6 +84,8 @@ pub struct Config {
     /// For photos that are moved or copied.
     pub choose_target: ChooseTarget,
     pub other_apps: OtherApps,
+    /// For photos that are dragged out of the window.
+    pub drag: DragSystem,
     /// What is wrong with the app as installed.
     pub problem: Option<String>,
     pub unsaved: Unsaved,
@@ -134,6 +138,7 @@ impl Config {
             }),
             icons: system(),
             other_apps: open_in::system(),
+            drag: drag::system(),
         }
     }
 }
@@ -201,6 +206,7 @@ pub struct CullerApp {
     pub(crate) file_work: FileWorkState,
     pub(crate) files: FileWindow,
     pub(crate) new_folder: NewFolders,
+    pub(crate) drag: PhotoDrag,
     pub(crate) inspection: Inspection,
     pub(crate) message: Message,
     pub(crate) icons: Icons,
@@ -315,6 +321,7 @@ impl CullerApp {
             file_work: FileWorkState::default(),
             files,
             new_folder: NewFolders::default(),
+            drag: PhotoDrag::new(config.drag),
             inspection: Inspection::new(exposures),
             message: Message::default(),
             icons,
@@ -961,8 +968,15 @@ impl eframe::App for CullerApp {
         self.settings_file.save(&self.settings);
     }
 
+    /// eframe calls it before each frame.
+    fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
+        (self.drag.system.end_input)(raw);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         platform::tag_display_p3(frame);
+        self.note_drag(ui.ctx(), frame);
+        self.follow_drag(ui.ctx(), frame);
         self.drop_keys_before_question(ui.ctx());
         self.guard_folder_name(ui.ctx());
         self.update_shortcuts(ui.ctx());
@@ -1017,7 +1031,6 @@ impl eframe::App for CullerApp {
         }
         self.update_loupe(ui.ctx());
         self.update_compare();
-        self.note_drag(ui.ctx(), frame);
         self.icons.begin_frame(ui.ctx());
         self.textures.begin_frame(self.grid.image_pixels());
         self.show_stacks();
@@ -1025,6 +1038,7 @@ impl eframe::App for CullerApp {
         // A window drawn over the photos may still change it for the next frame.
         self.is_reordered = false;
         ui::show(ui, self);
+        self.finish_drag(ui.ctx());
         self.inspection.end_frame();
         self.textures.end_frame();
         // One that got the focus meanwhile may not be among the photos drawn.
@@ -1131,6 +1145,7 @@ pub(crate) mod tests {
             choose_folder: Arc::new(|_, _| ()),
             choose_target: Arc::new(|_, _, _| ()),
             other_apps: open_in::system(),
+            drag: drag::system(),
             problem: None,
             unsaved: Unsaved::open(path("unsaved.txt")),
         }

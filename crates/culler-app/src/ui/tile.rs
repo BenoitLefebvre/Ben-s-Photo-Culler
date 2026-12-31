@@ -5,7 +5,7 @@ use std::path::Path;
 use eframe::egui::{Align2, Id, Rect, Role, Sense, Ui, WidgetInfo};
 
 use super::grid::{self, Action};
-use super::{folders, icon, marks, new_folder};
+use super::{drag, folders, icon, marks, new_folder};
 use crate::app::CullerApp;
 use crate::app::new_folder::Place;
 use crate::theme;
@@ -32,7 +32,7 @@ pub fn show(
     let coming = app.new_folder.name_of(folder).map(str::to_owned);
     let name = coming.unwrap_or_else(|| crate::tree::name(folder));
     let is_focused = app.focused_folder() == Some(folder);
-    let is_hovered = ui.rect_contains_pointer(rect);
+    let is_hovered = ui.rect_contains_pointer(rect) && !app.drag.is_on();
     // Not reached with Tab, like the photos.
     let response = ui.interact(rect, Id::unique(("folder", folder)), Sense::CLICK);
     response.widget_info(|| {
@@ -41,6 +41,10 @@ pub fn show(
     });
     if ui.is_rect_visible(rect) {
         grid::paint_plate(ui.painter(), rect, is_focused, is_focused, is_hovered);
+        let absence = app.tree.absence(folder);
+        if app.drag_over(ui, rect, folder, absence) == Some(true) {
+            drag::mark_target(ui.painter(), rect);
+        }
         let (image, name_row) = grid::image_and_name(rect);
         let scale = ui.pixels_per_point();
         let side = side(image.width().min(image.height()) * scale) / scale;

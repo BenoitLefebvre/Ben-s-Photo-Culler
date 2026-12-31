@@ -37,7 +37,7 @@ use crate::tree::Root;
 
 pub use apps::{apps_for, open_in, show_in_finder};
 pub use chooser::{choose_app, choose_folder};
-pub use drag::{end_drag_input, is_dragging_out, modifiers, start_drag};
+pub use drag::{end_drag_input, modifiers, start_drag};
 pub use trash::trash;
 
 /// `None` if the home folder is not known.

@@ -4,6 +4,7 @@ mod clocks;
 mod compare;
 pub mod details;
 mod display;
+mod drag;
 mod facts;
 mod file_work;
 mod files;
@@ -86,6 +87,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     photo_menu::question(ui, app);
     shortcuts::show(ui, app);
     open_in::quit_dialog(ui, app);
+    drag::show(ui, app);
 }
 
 /// The folders and the details, no wider than leaves room for the photos. If

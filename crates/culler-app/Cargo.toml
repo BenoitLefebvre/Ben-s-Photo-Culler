@@ -37,8 +37,3 @@ raw-window-handle.workspace = true
 
 [dev-dependencies]
 egui_kittest.workspace = true
-
-# Its tests run with all others: the trial is done by hand, and once.
-[[example]]
-name = "drag_trial"
-test = true
