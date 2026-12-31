@@ -378,6 +378,16 @@ impl ByHand {
         }
     }
 
+    /// Until then, answers every request for metadata.
+    fn until_saved(&mut self) {
+        while self.library.pending_saves() > 0 {
+            self.step();
+            for result in self.metadata(&Ok((Arc::default(), None))) {
+                self.library.apply(result);
+            }
+        }
+    }
+
     /// Whether a rating of the first photo waits for the end of a move, instead
     /// of being saved.
     fn holds(&mut self, stars: u8) -> bool {
@@ -608,13 +618,7 @@ fn a_photo_can_be_frozen_while_another_folder_is_open() {
     to.sidecar.path = folder.join("b.xmp");
     let photo = vec![(moved.from, Some(to))];
     mover.run(|lot| lot.unit(&[&paths[0]], || photo)).unwrap();
-    while by_hand.library.pending_saves() > 0 {
-        by_hand.step();
-        // If a worker looked for it just now, it is read again.
-        for result in by_hand.metadata(&Ok((Arc::default(), None))) {
-            by_hand.library.apply(result);
-        }
-    }
+    by_hand.until_saved();
     assert_eq!(by_hand.on_disk("b.jpg"), Some(Rating::Stars(4)));
     assert_eq!(by_hand.on_disk("0000.jpg"), None);
 }
@@ -649,4 +653,57 @@ fn a_new_folder_does_not_wait_for_the_scan_of_the_one_before() {
     let folder = by_hand.folder.path().join("sub");
     by_hand.open(&folder, 1);
     drop(scan);
+}
+
+#[test]
+fn a_sidecar_read_in_the_middle_of_a_move_is_read_again() {
+    let mut by_hand = ByHand::with(2, |folder| {
+        for (name, stars) in [("0000.xmp", 1), ("0001.xmp", 2)] {
+            let sidecar = culler_xmp::apply(None, &rate(stars), "2026", "JPG").unwrap();
+            fs::write(folder.join(name), sidecar).unwrap();
+        }
+    });
+    let folder = by_hand.folder.path().to_owned();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let paths = by_hand.paths();
+    by_hand.open(elsewhere.path(), 0);
+    let mover = by_hand.library.freeze(&paths);
+    assert!(by_hand.library.settled(&mover));
+    // The folder is listed, but no sidecar is asked for yet.
+    by_hand.kept.clear();
+    by_hand.library.open(folder.clone(), false);
+    while by_hand.library.photos.is_empty() {
+        let news = by_hand.library.finished.recv_timeout(LIMIT).unwrap();
+        by_hand.library.apply(news);
+    }
+    let ids = by_hand.ids();
+    let photos = by_hand.library.photos.clone();
+    for extension in ["xmp", "jpg"] {
+        let [a, b] = [0, 1].map(|n: usize| paths[n].with_extension(extension));
+        let aside = folder.join("aside");
+        fs::rename(&a, &aside).unwrap();
+        fs::rename(&b, &a).unwrap();
+        fs::rename(&aside, &b).unwrap();
+    }
+    // So each gets the sidecar of the other.
+    by_hand.library.ratings.load_more();
+    by_hand.until(|library| library.states.values().all(|state| state.is_answered));
+    assert_eq!(by_hand.library.photos[0].xmp.rating, Some(Rating::Stars(2)));
+    // That is what the other sidecar says, but not its own.
+    by_hand.library.mark(&ids[..1], rate(2));
+    let moved = |from: usize, to: usize| {
+        let to = Photo {
+            primary: photos[to].primary.clone(),
+            sidecar: photos[to].sidecar.clone(),
+            ..photos[from].clone()
+        };
+        (photos[from].primary.clone(), Some(to))
+    };
+    let unit = |lot: &mut Lot| lot.unit(&[&paths[0], &paths[1]], || vec![moved(0, 1), moved(1, 0)]);
+    mover.run(unit).unwrap();
+    drop(mover);
+    by_hand.until(|library| library.frozen.is_empty());
+    by_hand.until_saved();
+    assert_eq!(by_hand.on_disk("0001.jpg"), Some(Rating::Stars(2)));
+    assert_eq!(by_hand.on_disk("0000.jpg"), Some(Rating::Stars(2)));
 }

@@ -103,6 +103,11 @@ impl Library {
         }
         let arrived = moved.iter().filter_map(|moved| moved.to.as_ref());
         let arrived: Vec<_> = arrived.map(|to| to.primary.clone()).collect();
+        // A folder opened before the move may have made the store read a sidecar in
+        // the middle of it, which could be missing or that of another photo.
+        for primary in &arrived {
+            self.ratings.reload(primary);
+        }
         self.release(mover, &arrived);
         self.apply_sidecar_news();
         self.ratings.load_more();

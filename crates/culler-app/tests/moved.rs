@@ -626,3 +626,18 @@ fn photos_that_swap_names_keep_their_ratings_when_the_folder_is_opened_again() {
     assert_eq!(rating_in(&fixture.path("b.xmp")), Some(Rating::Stars(4)));
     assert!(app.library.errors().is_empty());
 }
+
+#[test]
+fn a_rating_of_a_photo_deleted_by_another_app_is_reported() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let mut app = fixture.open();
+    let ids = app.loaded(1);
+    fs::remove_file(fixture.path("a.jpg")).unwrap();
+    // The folder watch has not noticed yet.
+    app.library.mark(&ids, rate(4));
+    until_saved(&mut app);
+    assert_eq!(app.library.errors().len(), 1);
+    assert_eq!(app.library.unsaved().len(), 1);
+    assert_eq!(app.library.unsaved()[0].photo, fixture.path("a.jpg"));
+    assert!(!fixture.path("a.xmp").exists());
+}

@@ -56,6 +56,8 @@ pub(super) enum Problem {
     Emptied,
     /// The file belongs to another photo.
     Foreign,
+    /// The photo is no longer there, although its folder is.
+    PhotoGone,
     /// Something was not found, although the folder is there.
     TemporaryGone,
     /// A panic: a mistake in this app.
@@ -89,6 +91,7 @@ impl Problem {
             Self::Busy => "another app keeps changing the file",
             Self::Emptied => "the file was just emptied, and another app may be saving it",
             Self::Foreign => "it belongs to another photo",
+            Self::PhotoGone => "the photo was moved, renamed or deleted",
             Self::TemporaryGone => "another app removed the temporary file needed for it",
             Self::Internal => "this app made an internal error",
             Self::Io(error) => match error.kind() {
@@ -203,6 +206,7 @@ fn try_save(
         let data = parse(&new)?;
         let temporary = write_temporary(path, &new, existing.as_ref())?;
         hook(Step::BeforeCommit);
+        check_photo(&owner.photo)?;
         let committed = match &existing {
             Some(existing) => replace(temporary, path, &existing.version)?,
             None => create(temporary, path)?,
@@ -220,6 +224,20 @@ fn try_save(
 fn check_owner(bytes: Option<&[u8]>, owner: &Owner) -> Result<(), Problem> {
     match bytes {
         Some(bytes) if !owner.owns(&parse(bytes)?) => Err(Problem::Foreign),
+        _ => Ok(()),
+    }
+}
+
+/// A sidecar beside no photo helps nobody, and the user would take the rating
+/// for saved. Whether the file has changed does not matter: another app may have
+/// written to it. If looking is not possible, nothing is known.
+fn check_photo(photo: &Path) -> Result<(), Problem> {
+    match fs::symlink_metadata(photo) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            // Without the folder, it is more likely that the drive is gone.
+            fs::metadata(folder(photo))?;
+            Err(Problem::PhotoGone)
+        }
         _ => Ok(()),
     }
 }
@@ -463,6 +481,8 @@ mod tests {
 
     fn owner() -> Owner {
         Owner {
+            // Any file that is there. The folders of the tests stay easy to count.
+            photo: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into(),
             extension: "CR3".into(),
             accepted: Vec::new(),
         }
@@ -780,5 +800,76 @@ mod tests {
         fs::remove_file(&temporary).unwrap();
         assert!(create_in_two_steps(temporary, &path).is_err());
         assert_eq!(count(folder.path()), 0);
+    }
+
+    /// Saves five stars for `photo`, and runs `act` when all is ready.
+    fn save_for(photo: &Path, act: impl Fn()) -> Result<XmpData, Problem> {
+        let owner = Owner {
+            photo: photo.to_owned(),
+            ..owner()
+        };
+        let path = photo.with_extension("xmp");
+        save(&path, &owner, &FIVE, AGE, &|step| {
+            if step == Step::BeforeCommit {
+                act();
+            }
+        })
+    }
+
+    #[test]
+    fn a_photo_that_goes_at_the_last_moment_gets_no_sidecar() {
+        let folder = tempfile::tempdir().unwrap();
+        let photo = folder.path().join("A.CR3");
+        fs::write(&photo, "").unwrap();
+        let result = save_for(&photo, || fs::remove_file(&photo).unwrap());
+        assert!(matches!(result, Err(Problem::PhotoGone)), "{result:?}");
+        assert_eq!(count(folder.path()), 0);
+    }
+
+    #[test]
+    fn a_photo_that_another_app_has_changed_is_still_there() {
+        let folder = tempfile::tempdir().unwrap();
+        let photo = folder.path().join("A.CR3");
+        fs::write(&photo, "").unwrap();
+        save_for(&photo, || fs::write(&photo, "longer").unwrap()).unwrap();
+        assert_eq!(count(folder.path()), 2);
+    }
+
+    /// As when the drive is unplugged.
+    #[test]
+    fn a_folder_that_goes_is_not_taken_for_a_deleted_photo() {
+        let parent = tempfile::tempdir().unwrap();
+        let folder = parent.path().join("drive");
+        fs::create_dir(&folder).unwrap();
+        let photo = folder.join("A.CR3");
+        fs::write(&photo, "").unwrap();
+        let gone = parent.path().join("gone");
+        let problem = save_for(&photo, || fs::rename(&folder, &gone).unwrap()).unwrap_err();
+        assert!(
+            problem.reason().contains("drive was disconnected"),
+            "{problem:?}"
+        );
+        let problem = save_for(&photo, || {}).unwrap_err();
+        assert!(
+            problem.reason().contains("drive was disconnected"),
+            "{problem:?}"
+        );
+    }
+
+    #[test]
+    fn a_photo_that_cannot_be_looked_for_is_not_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let closed = folder.path().join("closed");
+        fs::create_dir(&closed).unwrap();
+        let allow = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o000);
+        let owner = Owner {
+            photo: closed.join("A.CR3"),
+            ..owner()
+        };
+        let result = save(&sidecar(folder.path()), &owner, &FIVE, AGE, &|_| {});
+        allow(0o755);
+        assert_eq!(result.unwrap().rating, FIVE.rating);
     }
 }

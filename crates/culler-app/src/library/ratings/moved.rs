@@ -39,9 +39,13 @@ impl Ratings {
             return;
         };
         track.is_frozen = false;
+        track.is_stale |= track.is_doubtful;
         let later = std::mem::take(&mut track.later);
         add(&mut track.held, &later);
-        if track.is_held() {
+        if track.is_stale {
+            // What is known of the sidecar may be wrong. `tidy` has it read again,
+            // and what is held waits for that.
+        } else if track.is_held() {
             self.save_soon(primary);
         } else if track.load == Load::Failed {
             // A retry may have come and gone.

@@ -100,6 +100,9 @@ pub(super) struct Track {
     pub held: Change,
     /// The files of the photo are about to be moved, or on their way.
     pub is_frozen: bool,
+    /// The sidecar was read since then, perhaps in the middle of the move. So it
+    /// may have been missing or that of another photo.
+    pub is_doubtful: bool,
     /// Changes since then, which wait for the end of that. Newer than `held`.
     pub later: Change,
     /// Changes the store has, but has neither saved nor given up.
@@ -135,6 +138,7 @@ impl Track {
             shown: XmpData::default(),
             held: Change::default(),
             is_frozen: false,
+            is_doubtful: false,
             later: Change::default(),
             sent: Change::default(),
             newest: 0,
@@ -164,6 +168,7 @@ impl Track {
         let stem = |path: &Path| file_name_key(Path::new(path.file_stem().unwrap_or_default()));
         let is_shared = stem(&self.path) == stem(primary);
         Owner {
+            photo: primary.to_owned(),
             extension: self.extension.clone(),
             accepted: if is_shared {
                 self.extensions.clone()
@@ -219,7 +224,11 @@ impl Track {
 
     /// The rating and label with all changes by the user.
     pub fn current(&self) -> Values {
-        let mut on_disk = self.on_disk();
+        // Else a rating that equals the one of another photo would be no change.
+        let mut on_disk = match self.is_doubtful {
+            true => Values::default(),
+            false => self.on_disk(),
+        };
         // While the sidecar is loaded again, it is not known what it says. But
         // the photo can answer only for the time before the first change, so for
         // later ones the last known value has to do.
