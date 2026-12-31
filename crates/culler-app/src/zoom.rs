@@ -81,6 +81,11 @@ impl Zoom {
         center: Vec2::splat(0.5),
     };
 
+    /// Whether all of the photo is asked for.
+    pub fn is_fit(self) -> bool {
+        self.factor.is_none()
+    }
+
     /// `factor` physical pixels for each pixel of the photo, with `center` in the
     /// middle, as fractions of the width and the height.
     pub fn new(factor: f32, center: Vec2) -> Self {

@@ -244,8 +244,15 @@ impl CullerApp {
                 self.step_back();
             }
         }
+        // The next photo opens zoomed in. What it needs for that is known only once
+        // it is drawn, and the details, which are drawn before it, ask for images.
+        let is_next = self.mode == Mode::Loupe && self.loupe.photo != self.selection.focused();
+        if is_next && self.settings.keeps_zoom && !self.loupe.zoom.is_fit() {
+            self.library.await_full(true);
+        }
         // There may be no photo left to show.
         if self.mode == Mode::Grid {
+            self.library.await_full(false);
             self.loupe.full_screen = None;
             if self.loupe.photo.is_some() {
                 self.loupe.leave(self.settings.keeps_zoom);

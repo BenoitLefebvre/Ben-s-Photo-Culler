@@ -9,7 +9,7 @@ use eframe::egui::{
 
 use super::{inspect, loupe_bar, message, photo_menu};
 use crate::app::{Around, CullerApp, Said, why_no_focus};
-use crate::library::{Focus, ImageState, Size};
+use crate::library::{Focus, ImageState, Look, Size};
 use crate::theme;
 use crate::zoom::{View, Zoom, full_size};
 
@@ -120,6 +120,10 @@ fn photo(ui: &mut Ui, app: &mut CullerApp) {
     }
     // The preview was drawn before this.
     if app.loupe.view.replace(view) != Some(view) {
+        ui.ctx().request_repaint();
+    }
+    let awaits = awaits_full(app, id, &images, &view);
+    if app.library.await_full(awaits) {
         ui.ctx().request_repaint();
     }
     paint(ui, app, id, &images, &view, rect, &near);
@@ -282,6 +286,18 @@ pub fn scroll(ui: &Ui, steps: i32, response: &Response, view: &View) -> Option<Z
     (steps != 0).then(|| view.stepped(steps, at))
 }
 
+/// Whether the large image has too few pixels for this.
+fn wants_full(view: &View) -> bool {
+    let on_screen = view.size().max_elem() * view.factor();
+    let largest = Size::Large.max_edge().map_or(f32::MAX, |edge| edge as f32);
+    view.size().max_elem() > largest && on_screen > largest + 1.0
+}
+
+/// Whether the photo waits for all of its pixels, or will once it is at rest.
+pub fn awaits_full(app: &CullerApp, id: PhotoId, images: &Images, view: &View) -> bool {
+    wants_full(view) && images.has_room && app.library.is_full_missing(id, app.look)
+}
+
 pub fn paint(
     ui: &Ui,
     app: &mut CullerApp,
@@ -315,9 +331,7 @@ pub fn paint(
         _ => {}
     }
 
-    let on_screen = view.size().max_elem() * view.factor();
-    let largest = Size::Large.max_edge().map_or(f32::MAX, |edge| edge as f32);
-    let wants_full = view.size().max_elem() > largest && on_screen > largest + 1.0;
+    let wants_full = wants_full(view);
     let rest = REST - (now - app.loupe.since);
     // Not with another image of an earlier state behind it.
     let full = app.library.current_image(id, Size::Full, app.look);
@@ -354,8 +368,14 @@ pub fn paint(
     mark(ui, app, rect, is_waiting, shortcoming.as_deref());
 }
 
-/// With the zoom kept, the next photo needs all of its pixels too.
+/// With the zoom kept, the next photo needs all of its pixels too. They would go
+/// again for each photo that is still to be developed.
 fn prepare_neighbours(app: &mut CullerApp, view: &View, near: &[PhotoId]) {
+    let mut all = app.loupe.photo.iter().chain(near);
+    let is_edited = app.look != Look::Original;
+    if is_edited && all.any(|&id| app.library.awaits_developed(id, Size::Large)) {
+        return;
+    }
     let bytes = view.size().x * view.size().y * 3.0;
     if app.settings.keeps_zoom && !view.is_fit() && bytes < AHEAD {
         for &id in near {

@@ -105,6 +105,11 @@ impl Memory {
         self.images.get(&key).map(|entry| &entry.facts)
     }
 
+    /// Which state of the photo the image under `key` shows.
+    pub fn revision(&self, key: ImageKey) -> Option<u64> {
+        self.images.get(&key).map(|entry| entry.revision)
+    }
+
     /// Adds an image and removes others until all fit. One that is larger than
     /// the limit is kept alone, since it is about to be shown.
     pub fn insert(&mut self, key: ImageKey, image: Arc<PixelBuf>, facts: Facts, revision: u64) {
@@ -208,7 +213,7 @@ impl Memory {
         }
     }
 
-    fn remove(&mut self, key: ImageKey) {
+    pub fn remove(&mut self, key: ImageKey) {
         if let Some(entry) = self.images.remove(&key) {
             self.used -= entry.bytes();
             self.by_age.remove(&entry.last_used);

@@ -144,6 +144,13 @@ fn show_panes(ui: &mut Ui, app: &mut CullerApp, area: Rect, panes: &mut [Pane]) 
     }
 
     limit_full_images(app, panes, focused, &shown);
+    let awaits = panes.iter().zip(&shown).any(|(pane, shown)| {
+        let view = pane.view.as_ref().filter(|_| pane.has_room);
+        view.is_some_and(|view| loupe::awaits_full(app, pane.id, &shown.images, view))
+    });
+    if app.library.await_full(awaits) {
+        ui.ctx().request_repaint();
+    }
     let responses = shown.iter().map(|shown| shown.response.clone()).collect();
     let mut shows_full = false;
     for (pane, mut shown) in panes.iter_mut().zip(shown) {

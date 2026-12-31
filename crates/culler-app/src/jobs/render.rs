@@ -449,7 +449,7 @@ fn render(
 /// The marks on a photo developed from the RAW are those of the result.
 fn developed_facts(image: &PixelBuf) -> Facts {
     Facts {
-        origin: Origin::RawData,
+        origin: Origin::Developed,
         marks: Some(Arc::new(Marks::of(image))),
     }
 }

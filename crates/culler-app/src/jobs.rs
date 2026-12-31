@@ -67,14 +67,18 @@ pub enum Origin {
     /// The JPEG that the camera put inside a RAW file. The RAW data can have
     /// detail where this has none.
     CameraJpeg,
+    /// The RAW data, to which edits are applied as to a JPEG.
     RawData,
+    /// The RAW data, developed with the edits.
+    Developed,
 }
 
 /// What is known of the pixels of an image.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Facts {
     pub origin: Origin,
-    /// Of the picture before edits. Not for `Size::Full`, for which those of the
+    /// Of the picture before edits, or of the result if that was developed from
+    /// the RAW. Not for `Size::Full`, for which those of the
     /// smaller images are good enough.
     pub marks: Option<Arc<Marks>>,
 }
@@ -154,8 +158,10 @@ impl Task {
     /// which would make somebody who zooms in wait for seconds.
     fn step(self) -> u8 {
         match self {
-            Self::Image(Size::Grid, Look::Developed) => 4,
-            Self::Image(_, Look::Developed) => 5,
+            // The large one brings the thumbnail, for which the file would have
+            // to be read once more.
+            Self::Image(Size::Grid, Look::Developed) => 5,
+            Self::Image(_, Look::Developed) => 4,
             Self::Image(Size::Grid, _) => 0,
             Self::Image(Size::Large, _) => 1,
             Self::Metadata => 2,

@@ -1,13 +1,66 @@
 //! RAW files made up for tests.
+#![allow(dead_code)]
 
 /// A DNG with even gray or whatever `level` says, and a JPEG of
 /// `preview_size` inside.
 pub fn dng(
+    size: (u32, u32),
+    level: impl Fn(u32, u32) -> u16,
+    preview: &[u8],
+    preview_size: (u32, u32),
+) -> Vec<u8> {
+    file(
+        ["Foo Cameras", "X-1"],
+        &[],
+        size,
+        level,
+        preview,
+        preview_size,
+    )
+}
+
+/// The same from a camera of this make and model, with the colors of its sensor.
+pub fn dng_from(
+    camera: [&str; 2],
+    size: (u32, u32),
+    level: impl Fn(u32, u32) -> u16,
+    preview: &[u8],
+    preview_size: (u32, u32),
+) -> Vec<u8> {
+    let ratios = |values: &[u32]| -> Vec<u8> {
+        let values = values.iter().flat_map(|&value| [value, 6]);
+        values.flat_map(u32::to_le_bytes).collect()
+    };
+    let colors = [
+        (50721, 5, ratios(&[6, 0, 0, 0, 6, 0, 0, 0, 6])),
+        (50728, 5, ratios(&[3, 6, 4])),
+        (50778, 3, 21_u16.to_le_bytes().to_vec()),
+    ];
+    file(camera, &colors, size, level, preview, preview_size)
+}
+
+/// The same, but it does not say what its colors mean.
+pub fn dng_without_colors(
+    camera: [&str; 2],
+    size: (u32, u32),
+    level: impl Fn(u32, u32) -> u16,
+    preview: &[u8],
+    preview_size: (u32, u32),
+) -> Vec<u8> {
+    file(camera, &[], size, level, preview, preview_size)
+}
+
+type Entry = (u16, u16, Vec<u8>);
+
+fn file(
+    [make, model]: [&str; 2],
+    colors: &[Entry],
     (width, height): (u32, u32),
     level: impl Fn(u32, u32) -> u16,
     preview: &[u8],
     preview_size: (u32, u32),
 ) -> Vec<u8> {
+    let named = |name: &str| [name.as_bytes(), b"\0"].concat();
     const SENSOR_AT: u32 = 1 << 19;
     let mut out = b"II*\0\0\0\0\0".to_vec();
     let jpeg_at = data(&mut out, preview);
@@ -31,31 +84,30 @@ pub fn dng(
             (279, long, words(&[preview.len() as u32])),
         ],
     );
-    let first = directory(
-        &mut out,
-        &[
-            (254, long, words(&[0])),
-            (256, long, words(&[width])),
-            (257, long, words(&[height])),
-            (258, short, halves(&[16])),
-            (259, short, halves(&[1])),
-            (262, short, halves(&[32803])),
-            (271, text, b"Foo Cameras\0".to_vec()),
-            (272, text, b"X-1\0".to_vec()),
-            (273, long, words(&[SENSOR_AT])),
-            (274, short, halves(&[1])),
-            (277, short, halves(&[1])),
-            (278, long, words(&[height])),
-            (279, long, words(&[width * height * 2])),
-            (330, long, words(&[inside])),
-            (33421, short, halves(&[2, 2])),
-            (33422, byte, vec![0, 1, 1, 2]),
-            (50706, byte, vec![1, 4, 0, 0]),
-            (50708, text, b"Foo X-1\0".to_vec()),
-            (50717, long, words(&[65535])),
-            (50718, ratio, words(&[1, 1, 1, 1])),
-        ],
-    );
+    let mut entries = vec![
+        (254, long, words(&[0])),
+        (256, long, words(&[width])),
+        (257, long, words(&[height])),
+        (258, short, halves(&[16])),
+        (259, short, halves(&[1])),
+        (262, short, halves(&[32803])),
+        (271, text, named(make)),
+        (272, text, named(model)),
+        (273, long, words(&[SENSOR_AT])),
+        (274, short, halves(&[1])),
+        (277, short, halves(&[1])),
+        (278, long, words(&[height])),
+        (279, long, words(&[width * height * 2])),
+        (330, long, words(&[inside])),
+        (33421, short, halves(&[2, 2])),
+        (33422, byte, vec![0, 1, 1, 2]),
+        (50706, byte, vec![1, 4, 0, 0]),
+        (50708, text, named(&format!("{make} {model}"))),
+        (50717, long, words(&[65535])),
+        (50718, ratio, words(&[1, 1, 1, 1])),
+    ];
+    entries.extend_from_slice(colors);
+    let first = directory(&mut out, &entries);
     out[4..8].copy_from_slice(&first.to_le_bytes());
     assert!(out.len() <= SENSOR_AT as usize, "the preview is too large");
     out.resize(SENSOR_AT as usize, 0);
@@ -74,7 +126,7 @@ fn data(out: &mut Vec<u8>, bytes: &[u8]) -> u32 {
 }
 
 /// Adds a directory of tags, types and values, and gives its place.
-fn directory(out: &mut Vec<u8>, entries: &[(u16, u16, Vec<u8>)]) -> u32 {
+fn directory(out: &mut Vec<u8>, entries: &[Entry]) -> u32 {
     let mut directory = (entries.len() as u16).to_le_bytes().to_vec();
     for (tag, kind, bytes) in entries {
         let size = [0, 1, 1, 2, 4, 8][usize::from(*kind)];

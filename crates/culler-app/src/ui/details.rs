@@ -1,6 +1,6 @@
 //! The right panel: everything about the focused photo.
 
-use culler_core::PhotoId;
+use culler_core::{FileKind, PhotoId};
 use culler_develop::{Badge, badge};
 use culler_image::Metadata;
 use eframe::egui::{
@@ -10,7 +10,7 @@ use eframe::egui::{
 use super::facts::{self, Row};
 use super::{display, grid, inspect, loupe_bar, marks, part, rating, status};
 use crate::app::{CullerApp, Mode};
-use crate::library::{Look, Size};
+use crate::library::{Look, Origin, Size};
 use crate::theme;
 
 const NAMES: f32 = 92.0;
@@ -93,15 +93,26 @@ fn contents(ui: &mut Ui, app: &mut CullerApp, id: PhotoId, selected: &[PhotoId])
         None => {}
     }
     if let Some(develop) = &photo.xmp.develop {
-        let (shown, hidden) = facts::edits(develop);
+        let is_edited_raw = photo.kind == FileKind::Raw && app.library.is_edited(id, app.look);
+        let origin = inspect::origin(app, id).filter(|_| is_edited_raw);
+        let (shown, hidden) = facts::edits(develop, origin == Some(Origin::Developed));
         section(ui, "Edits", &shown);
+        if shown.is_empty() && (is_edited_raw || !hidden.is_empty()) {
+            heading(ui, "Edits");
+        }
         if !hidden.is_empty() {
-            if shown.is_empty() {
-                heading(ui, "Edits");
-            }
             let text = format!("Not shown in the picture: {}", hidden.join(", "));
             let text = RichText::new(text).color(theme::WEAK_TEXT);
             ui.add(Label::new(text).wrap().selectable(true));
+        }
+        if is_edited_raw {
+            // There is a line also as long as it is not known.
+            let text = match origin {
+                Some(Origin::Developed) => "Developed from RAW",
+                Some(_) => "Quick preview",
+                None => " ",
+            };
+            ui.label(RichText::new(text).color(theme::WEAK_TEXT));
         }
     }
     if let Some(metadata) = &metadata {

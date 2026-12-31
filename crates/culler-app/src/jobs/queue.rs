@@ -481,7 +481,6 @@ impl Queue {
     }
 
     /// Whether anything is waiting or being done.
-    #[cfg(test)]
     pub fn is_busy(&self) -> bool {
         let state = self.lock();
         state.busy > 0 || !state.waiting.is_empty()
@@ -572,6 +571,22 @@ impl Queue {
         drop(state);
         // Others may have waited for these to go first.
         self.changed.notify_all();
+    }
+
+    /// Drops the waiting jobs that develop a RAW at `Size::Large`. One that is
+    /// begun holds up every image with all pixels until it is done.
+    pub fn drop_large_developing(&self) {
+        let mut state = self.lock();
+        let task = Task::Image(Size::Large, Look::Developed);
+        let is_it = |(_, other): &&JobKey| *other == task;
+        let keys: Vec<_> = state.orders.keys().filter(is_it).copied().collect();
+        for key in &keys {
+            state.remove(key);
+        }
+        drop(state);
+        if !keys.is_empty() {
+            self.changed.notify_all();
+        }
     }
 
     /// Drops every waiting job.
@@ -918,8 +933,8 @@ mod tests {
             (1, Task::Metadata),
             // Zooming in does not wait until the photo is developed.
             (1, FULL),
-            (1, RAW_GRID),
             (1, RAW_LARGE),
+            (1, RAW_GRID),
             (2, GRID),
             (2, LARGE),
             (2, Task::Metadata),
@@ -928,16 +943,16 @@ mod tests {
             (3, Task::Metadata),
             (2, FULL),
             (3, FULL),
-            (2, RAW_GRID),
             (2, RAW_LARGE),
-            (3, RAW_GRID),
+            (2, RAW_GRID),
             (3, RAW_LARGE),
+            (3, RAW_GRID),
             (4, GRID),
             (4, LARGE),
             (4, Task::Metadata),
             (4, FULL),
-            (4, RAW_GRID),
             (4, RAW_LARGE),
+            (4, RAW_GRID),
         ];
         assert_eq!(order(&queue), expected);
     }

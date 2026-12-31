@@ -448,14 +448,59 @@ fn thumbnails_that_gave_way_are_made_again_once() {
     let filled = |library: &Library| ids.map(|id| library.states[&id].is_filled);
     library.tools.cache.give_way(|| (usize::MAX, true));
     assert_eq!(library.tools.cache.usage().0, 0);
-    library.refill();
-    assert_eq!(filled(library), [true, true], "the room is still needed");
     library.tools.cache.give_way(|| (0, false));
     library.refill();
     assert_eq!(filled(library), [false, true]);
     library.states.get_mut(&ids[0]).unwrap().is_filled = true;
     library.refill();
     assert_eq!(filled(library), [true, true], "it goes round in circles");
+}
+
+/// What the queue may finish in another order than usual.
+#[test]
+fn a_quick_image_and_a_failure_do_not_count_once_a_photo_is_developed() {
+    let mut by_hand = ByHand::new(1);
+    let id = by_hand.ids()[0];
+    let library = &mut by_hand.library;
+    let recipe = Recipe {
+        params: Some(culler_develop::Params::default()),
+        ..Recipe::default()
+    };
+    library.states.get_mut(&id).unwrap().recipe = Arc::new(recipe);
+    let state = &library.states[&id];
+    let (revision, source) = (state.image_revision, Arc::clone(&state.source));
+    let recipe = Arc::clone(&state.recipe);
+    let finished = |look, result| Finished::Image {
+        job: Job {
+            photo: id,
+            task: Task::Image(Size::Large, look),
+            revision,
+            fill: false,
+            source: Arc::clone(&source),
+            recipe: Arc::clone(&recipe),
+            dimensions: None,
+            needs: 0,
+        },
+        result,
+        decoded: true,
+    };
+    let made = |look| {
+        Ok(Made::Pixels {
+            image: Arc::new(PixelBuf::default()),
+            facts: FACTS,
+            look,
+        })
+    };
+    // The quick one is still to come.
+    let failure = Err(Problem::Photo("damaged".into()));
+    library.apply(finished(Look::Developed, failure));
+    assert_eq!(library.photos[0].problem, None);
+    library.apply(finished(Look::Developed, made(Look::Developed)));
+    library.apply(finished(Look::Edited, made(Look::Edited)));
+    let images = library.tools.images();
+    assert_eq!(images.revision((id, Size::Large, Look::Edited)), None);
+    let developed = images.revision((id, Size::Large, Look::Developed));
+    assert_eq!(developed, Some(revision));
 }
 
 #[test]

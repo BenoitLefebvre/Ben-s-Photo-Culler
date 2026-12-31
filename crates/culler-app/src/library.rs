@@ -46,9 +46,13 @@
 //! First for the sidecar, so that no photo shows without its crop. Edits can
 //! also be embedded in the photo, except in RAW files other than DNG. So the
 //! others wait for the metadata too, unless the sidecar has edits.
+//!
+//! An edited RAW is made twice: quickly, and once more by developing it. See
+//! `developed`.
 
 mod apply;
 mod clocks;
+mod developed;
 mod files;
 mod framing;
 mod marks;
@@ -192,6 +196,8 @@ pub struct Library {
     focused: Option<PhotoId>,
     visible: Vec<PhotoId>,
     near: Vec<PhotoId>,
+    /// See `await_full`.
+    awaits_full: bool,
     errors: Vec<String>,
     /// The folders in the open one.
     folders: Arc<[PathBuf]>,
@@ -280,6 +286,7 @@ impl Library {
             focused: None,
             visible: Vec::new(),
             near: Vec::new(),
+            awaits_full: false,
             errors: Vec::new(),
             folders: Arc::default(),
             notice: None,
@@ -315,6 +322,7 @@ impl Library {
         self.focused = None;
         self.visible.clear();
         self.near.clear();
+        self.awaits_full = false;
         self.folder_fault = None;
         self.decoder_fault = None;
         self.opened += 1;
@@ -379,31 +387,46 @@ impl Library {
     }
 
     /// The image of a photo, which is requested if it is not in memory. While a
-    /// changed photo is rendered again, this is still the earlier image.
+    /// changed photo is rendered again, this is still the earlier image. An edited
+    /// RAW is shown with its edits applied to the camera's picture until it has
+    /// been developed, which this asks for as well.
     pub fn image(&mut self, id: PhotoId, size: Size, look: Look) -> ImageState {
         let (Some(state), Some(&index)) = (self.states.get(&id), self.index.get(&id)) else {
             return ImageState::Missing;
         };
-        let look = state.look(look);
-        let mut image = self.shown_image((id, size, look));
-        if let Some((image, revision)) = &image
-            && *revision == state.image_revision
-        {
-            return ImageState::Ready(Arc::clone(image));
+        let revision = state.image_revision;
+        let look = match state.look(look) {
+            Look::Developed => Look::Edited,
+            look => look,
+        };
+        let mut found: Vec<_> = (self.looks(id, size, look).iter())
+            .filter_map(|&look| self.shown_image((id, size, look)))
+            .collect();
+        if let Some(at) = found.iter().position(|(_, shown)| *shown == revision) {
+            let image = found.swap_remove(at).0;
+            if look == Look::Edited {
+                self.request_developed(id, index, size);
+            }
+            return ImageState::Ready(image);
         }
+        // The one shown last.
+        let mut image = found.into_iter().max_by_key(|(_, shown)| *shown);
         if image.is_none() {
             // Edits that came or went may have changed which look is stored.
-            let other = match look {
-                Look::Edited | Look::Developed => Look::Original,
-                Look::Original => Look::Edited,
+            let others: &[_] = match look {
+                Look::Original => &[Look::Developed, Look::Edited],
+                _ => &[Look::Original],
             };
-            let earlier = self.tools.images().get((id, size, other));
-            image = earlier.filter(|(_, revision)| *revision != state.image_revision);
-            if image.is_some() {
-                self.shown_image((id, size, other));
-            }
+            let earlier = {
+                let images = self.tools.images();
+                let keys = others.iter().map(|&look| (id, size, look));
+                keys.filter_map(|key| Some((images.revision(key)?, key)))
+                    .filter(|(shown, _)| *shown != revision)
+                    .max_by_key(|(shown, _)| *shown)
+            };
+            image = earlier.and_then(|(_, key)| self.shown_image(key));
         }
-        let missing = match state.failed.get(&(size, look)) {
+        let missing = match self.states[&id].failed.get(&(size, look)) {
             Some(Problem::Photo(reason) | Problem::Passing(reason)) => {
                 return ImageState::Failed(reason.clone());
             }

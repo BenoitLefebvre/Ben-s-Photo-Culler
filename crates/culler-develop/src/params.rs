@@ -381,7 +381,7 @@ pub fn not_shown(d: &Develop) -> Vec<&'static str> {
         (LENS_BLUR, d.has_ai),
         (CREATIVE_LOOK, creative_look),
         (BLACK_AND_WHITE, is_grayscale(d)),
-        ("Sharpening", is_sharpened(d)),
+        (SHARPENING, is_sharpened(d)),
     ]
     .into_iter()
     .chain(
@@ -403,6 +403,9 @@ pub fn not_shown(d: &Develop) -> Vec<&'static str> {
     }
     names
 }
+
+/// Its name in `not_shown`, though pictures developed from the RAW do show it.
+pub const SHARPENING: &str = "Sharpening";
 
 /// The look Lightroom gives every photo. Previews resemble it.
 const DEFAULT_LOOK: &str = "Adobe Color";
