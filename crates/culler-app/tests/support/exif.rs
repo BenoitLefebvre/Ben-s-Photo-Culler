@@ -32,6 +32,11 @@ impl Exif {
         }
     }
 
+    pub fn millis(mut self, millis: u32) -> Self {
+        self.millis = millis;
+        self
+    }
+
     pub fn without_time(mut self) -> Self {
         self.has_time = false;
         self.without_fraction()

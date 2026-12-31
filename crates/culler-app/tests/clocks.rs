@@ -558,6 +558,135 @@ fn the_nearest_folder_counts_when_subfolders_are_shown_too() {
     assert_eq!(time(&mut window, "f2"), 47);
 }
 
+/// What the cell of a photo says, which is more than its name if it is rated or
+/// in a stack.
+#[track_caller]
+fn cell(window: &Window, name: &str) -> String {
+    let cells = window.harness.get_all_by_role(Role::ListBoxOption);
+    let mut labels = cells.filter_map(|cell| cell.accesskit_node().label());
+    let label = labels.find(|label| label.starts_with(&format!("{name}.jpg")));
+    label.unwrap_or_else(|| panic!("no cell for {name}"))
+}
+
+#[track_caller]
+fn select_cells(window: &mut Window, names: &[&str]) {
+    let mut modifiers = Modifiers::NONE;
+    for name in names {
+        let cell = cell(window, name);
+        window.click_cell(&cell, modifiers);
+        modifiers = CMD;
+    }
+}
+
+/// Opens the menu of a photo.
+#[track_caller]
+fn menu_of(window: &mut Window, name: &str) {
+    window.harness.run_steps(30);
+    let label = cell(window, name);
+    window.cell(&label).click_secondary();
+    window.harness.run();
+}
+
+#[test]
+fn the_menu_of_a_photo_asks_about_those_highlighted_at_the_click() {
+    let fixture = event();
+    let mut window = loaded(&fixture, 6);
+    select(&mut window, &["f1", "c1"]);
+    menu_of(&mut window, "c1");
+    // Something else changes the selection while the menu is open.
+    let other = window.id("f2");
+    window.app().selection.click(other);
+    window.harness.run();
+    window.click(SAME);
+    assert!(has(&window, QUESTION));
+    assert!(has(&window, "Their times are 1 min 20 s apart."));
+    window.click("The Canon EOS R5 is right");
+    window.click("Correct the X-T5");
+    assert_eq!(window.shown(), RIGHT);
+    // A photo that is not highlighted is meant alone.
+    select(&mut window, &["f1", "c1"]);
+    menu_of(&mut window, "c3");
+    window.click(SAME);
+    assert!(!has(&window, QUESTION));
+    assert!(has(&window, "Select two photos of the same moment first"));
+    assert_eq!(window.selected(), ["c1", "f1"]);
+}
+
+fn rate_file(fixture: &Fixture, name: &str, stars: u8) {
+    let xmp = support::sidecar(&format!(r#"xmp:Rating="{stars}""#));
+    fixture.write(&format!("{name}.xmp"), xmp);
+}
+
+fn at(millis: u32, like: &Exif) -> Exif {
+    like.clone().millis(millis)
+}
+
+#[test]
+fn closed_stacks_count_as_their_top_photos() {
+    let fixture = Fixture::new();
+    for (name, millis) in [("c1", 100_000), ("c2", 100_200)] {
+        photo(&fixture, name, RED, &at(millis, &canon(0)));
+    }
+    for (name, millis) in [("f1", 20_000), ("f2", 20_300)] {
+        photo(&fixture, name, BLUE, &at(millis, &fujifilm(0)));
+    }
+    rate_file(&fixture, "c2", 3);
+    rate_file(&fixture, "f2", 4);
+    let mut window = loaded(&fixture, 4);
+    assert_eq!(window.shown(), ["f2", "c2"]);
+    select_cells(&mut window, &["f2", "c2"]);
+    menu_of(&mut window, "f2");
+    window.click(SAME);
+    assert!(has(&window, QUESTION));
+    window.click("The Canon EOS R5 is right");
+    // 100.2 less 20.3, and not 100.0 less 20.0.
+    assert!(has(
+        &window,
+        "was 1 min 20 s behind. 2 photos get a later time."
+    ));
+    window.click("Correct the X-T5");
+    assert_eq!(window.shown(), ["c2", "f2"]);
+    assert_eq!(window.selected(), ["c2", "f2"]);
+    assert_eq!(time(&mut window, "f1"), 100);
+}
+
+#[test]
+fn a_correction_makes_the_stacks_anew_and_hides_nothing_selected() {
+    let fixture = Fixture::new();
+    for (name, millis) in [("day/d1", 100_000), ("day/d2", 100_200)] {
+        photo(&fixture, name, BLUE, &at(millis, &fujifilm(0)));
+    }
+    for (name, millis) in [("evening/e1", 20_100), ("evening/e2", 20_300)] {
+        photo(&fixture, name, BLUE, &at(millis, &fujifilm(0)));
+    }
+    photo(&fixture, "evening/c1", RED, &at(100_100, &canon(0)));
+    rate_file(&fixture, "day/d2", 5);
+    let mut window = fixture.window();
+    window.app().open(fixture.path("evening"));
+    settle(&mut window, 3);
+    correct(&mut window, 1, "79");
+    window.app().settings.include_subfolders = true;
+    window.app().open(fixture.folder.path().to_owned());
+    settle(&mut window, 5);
+    assert_eq!(window.shown(), ["e1", "c1", "d2"]);
+    select_cells(&mut window, &["e1", "c1"]);
+    menu_of(&mut window, "e1");
+    window.click(SAME);
+    window.click("The Canon EOS R5 is right");
+    window.click("Correct the X-T5");
+    // One burst now. Its best photo is d2, but e1 is selected.
+    assert_eq!(window.shown(), ["c1", "e1"]);
+    assert_eq!(window.selected(), ["c1", "e1"]);
+    assert!(cell(&window, "e1").contains('4'), "{}", cell(&window, "e1"));
+    window.press_with(CMD, Key::Z);
+    assert_eq!(window.shown(), ["e1", "c1", "d2"]);
+    // With two of them selected, the burst has to be open.
+    select_cells(&mut window, &["e1", "d2"]);
+    window.press_with(CMD | Modifiers::SHIFT, Key::Z);
+    assert_eq!(window.shown(), ["d1", "c1", "e1", "d2", "e2"]);
+    assert_eq!(window.selected(), ["e1", "d2"]);
+}
+
 #[test]
 fn undo_takes_back_ratings_and_corrections_in_the_order_they_were_made() {
     let fixture = event();
