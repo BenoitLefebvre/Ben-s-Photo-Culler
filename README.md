@@ -1,8 +1,23 @@
+<div align="center">
+
+<img src="crates/culler-app/assets/icon-128.png" width="96" alt="">
+
 # Ben's Photo Culler
 
-A free app for choosing the best photos of a shoot. Open a folder, look through
-the photos, and give them stars, color labels or a reject mark from the
-keyboard. There is nothing to import first.
+A free app for choosing the best photos of a shoot.
+
+<a href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/download/v1.0.23/Bens-Photo-Culler-1.0.23-macOS-arm64.zip"><img src="docs/images/download-mac.svg" height="56" alt="Download for Mac"></a>
+
+Version 1.0.23, free, for Macs with Apple silicon
+
+[How to open it the first time](#mac) · [All versions](https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases) · [First steps](#first-steps)
+
+<img src="docs/images/screenshot.jpg" alt="The app with a folder of photos: folders and filters at the left, thumbnails with stars and labels in the middle, details of the photo at the right">
+
+</div>
+
+Open a folder, look through the photos, and give them stars, color labels or a
+reject mark from the keyboard. There is nothing to import first.
 
 - It shows RAW files from most cameras, and JPEG, HEIC, AVIF, PNG, TIFF, WebP,
   GIF, BMP and Photoshop files.
