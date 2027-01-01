@@ -1345,6 +1345,37 @@ fn a_sidecar_written_as_its_photo_leaves_is_not_left_alone() {
     assert_eq!(names, ["a.cr3", "a.cr3.dop", "a.xmp", "m.cr3", "m.cr3.dop"]);
 }
 
+/// It comes back from the Trash, beside what was written for it.
+#[test]
+fn a_sidecar_written_as_its_photo_goes_to_the_trash_brings_the_photo_back() {
+    let desk = bare(&["a"]);
+    let plan = desk.plan(&Order::Trash);
+    let (a, sidecar) = (desk.input().join("a.cr3"), desk.input().join("a.xmp"));
+    let (outcome, moves) = desk.carry_out(&plan, &writing(sidecar, a));
+    assert_eq!(reasons(&outcome), [("a.cr3".to_owned(), CHANGED)]);
+    assert!(!outcome.needs_repair);
+    assert_eq!(moves, []);
+    let files = desk.files();
+    assert_eq!(files["in/a.cr3"], "photo a");
+    assert_eq!(files["in/a.xmp"], "rating");
+    assert_eq!(files["in/a.cr3.dop"], "dop a");
+    assert_eq!(files.len(), 3, "{files:?}");
+}
+
+/// Both spellings are one name on most drives. What is there is new all the same.
+#[test]
+fn a_sidecar_written_as_its_photo_gets_another_case_keeps_the_photo_as_it_was() {
+    let desk = bare(&["a"]);
+    let plan = desk.plan(&desk.rename(&["A"]));
+    let (a, sidecar) = (desk.input().join("a.cr3"), desk.input().join("a.xmp"));
+    let (outcome, moves) = desk.carry_out(&plan, &writing(sidecar, a));
+    assert_eq!(reasons(&outcome), [("a.cr3".to_owned(), CHANGED)]);
+    assert!(!outcome.needs_repair);
+    assert_eq!(moves, []);
+    let names: Vec<String> = files(&desk.input()).into_keys().collect();
+    assert_eq!(names, ["a.cr3", "a.cr3.dop", "a.xmp"]);
+}
+
 /// The old sidecar has gone ahead, and its name is taken when it comes back.
 #[test]
 fn a_sidecar_written_anew_where_the_old_one_was_is_told_as_unfinished() {
@@ -1390,7 +1421,9 @@ fn a_sidecar_written_at_a_name_that_is_free_for_a_moment_keeps_the_next_photo_aw
             assert_eq!((after, moves.len()), (before, 0));
         } else {
             // It is beside no photo now: b is c.
-            assert_eq!(failed, [("a.cr3".to_owned(), CHANGED)]);
+            let why = "b.xmp was just written for the photo that is now c.cr3; rename it to \
+                       c.xmp, then try again";
+            assert_eq!(failed, [("a.cr3".to_owned(), why)]);
             assert_eq!(after["in/c.cr3"], "photo b");
             assert_eq!(after["in/a.cr3"], "photo a");
             assert!(!after.contains_key("in/b.cr3"));

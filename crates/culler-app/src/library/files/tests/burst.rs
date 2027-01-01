@@ -91,10 +91,13 @@ struct Given {
     labels: Vec<Option<String>>,
     /// From here on, one of them has to be there in the end.
     floor: usize,
-    /// The app was cut off when it was not known what of this was on the disk.
+    /// The app was cut off when it was not known what of this was on the disk. Or the
+    /// user gave what the app showed, after another app had given something else.
     is_vague: bool,
     /// The same, but it is known that only the last one or none can be.
     can_be_cleared: bool,
+    /// Another app gave the last one, and the app may not have seen it.
+    is_from_outside: bool,
 }
 
 struct Burst {
@@ -196,6 +199,7 @@ impl Burst {
                 floor: 0,
                 is_vague: false,
                 can_be_cleared: false,
+                is_from_outside: false,
             };
             given.insert(name.to_owned(), nothing);
         }
@@ -286,6 +290,7 @@ impl Burst {
         given.labels.push(Some(label));
         given.floor = given.labels.len() - 1;
         (given.is_vague, given.can_be_cleared) = (false, false);
+        given.is_from_outside = true;
     }
 
     fn open_trash(&self) {
@@ -440,7 +445,8 @@ impl Burst {
     }
 
     /// The user changes ratings with `change`, and sees that. What `rated` has is given
-    /// even if that shows nothing new: what it had before may not be known yet.
+    /// even if that shows nothing new: what it had before may not be known yet. After
+    /// another app has given it something that the app does not show, it can be either.
     fn user<T>(&mut self, rated: Option<PhotoId>, change: impl FnOnce(&mut Library) -> T) -> T {
         let shown = |library: &Library| -> HashMap<PhotoId, Option<String>> {
             let label = |photo: &Photo| match &photo.xmp.label {
@@ -463,6 +469,15 @@ impl Burst {
             };
             write!(self.log, "\n  {name}: {after:?}").unwrap();
             let given = self.given.get_mut(name).unwrap();
+            // A key changes what the user sees. What the app shows already gives
+            // nothing, and the label of the other app is shown after the next look.
+            // But the app saves it if it has not read the sidecar yet. Both are right.
+            if given.is_from_outside && *after == before {
+                given.labels.push(after.clone());
+                given.is_vague = true;
+                continue;
+            }
+            given.is_from_outside = false;
             if std::mem::take(&mut given.can_be_cleared) {
                 given.labels.push(None);
             }

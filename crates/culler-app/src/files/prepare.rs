@@ -147,6 +147,14 @@ pub(super) fn new_sidecars_at<'p>(
     there
 }
 
+/// The name that the sidecar `new` of the photo file at `photo` has to get to be
+/// that of the same file at `other`.
+pub(super) fn sidecar_beside(new: &Path, photo: &Path, other: &Path) -> Option<PathBuf> {
+    let mut names = sidecar_names(photo).into_iter().zip(sidecar_names(other));
+    let fitting = names.find(|(name, _)| place_key(name) == place_key(new));
+    fitting.map(|(_, name)| name)
+}
+
 /// The same for all spellings of a name.
 pub(super) fn place_key(path: &Path) -> (PathBuf, String) {
     (folder(path).to_owned(), file_name_key(path))

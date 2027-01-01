@@ -12,7 +12,7 @@ use culler_core::files::{Begun, Found, Repair, Role, Step, Work, related, repair
 
 use super::disk::{self, Moment, Problem, folder};
 use super::journal::{Known, Left, Record, Started};
-use super::prepare::{is_in_trash, new_sidecars_at, photos_in, sidecar_names};
+use super::prepare::{is_in_trash, new_sidecars_at, photos_in, sidecar_beside, sidecar_names};
 use super::run::{flush_folders, is_gone, remove_sources, rename};
 use super::{Tools, is_copy, name};
 
@@ -394,9 +394,9 @@ fn check_sidecars(begun: &Begun, at_end: bool, known: &Places) -> Result<(), Str
     });
     let is_there = |path: &Path| fs::symlink_metadata(path).is_ok();
     let places = places.filter(|place| !is_in_trash(place) && is_there(place) || !at_end);
-    let mut sidecars = places.flat_map(sidecar_names);
-    let new = sidecars.find(|path| !known.contains_key(&key(path)) && is_there(path));
-    let Some(new) = new else {
+    let mut sidecars = places.flat_map(|place| sidecar_names(place).map(|name| (place, name)));
+    let new = sidecars.find(|(_, path)| !known.contains_key(&key(path)) && is_there(path));
+    let Some((photo, new)) = new else {
         return Ok(());
     };
     let steps = begun.unit.steps.iter();
@@ -406,13 +406,41 @@ fn check_sidecars(begun: &Begun, at_end: bool, known: &Places) -> Result<(), Str
     ends.sort_unstable();
     ends.dedup();
     // Once the user has dealt with it, the rest can be done.
-    Err(format!(
-        "{} was written after the work was cut off, so nothing of {} was changed. Its files \
-         must be put together by hand: {}.",
-        new.display(),
-        photo_of(begun),
-        ends.join(", ")
-    ))
+    let (so, files) = (photo_of(begun), ends.join(", "));
+    let start = format!(
+        "{} was written after the work was cut off, so nothing of {so} was changed.",
+        new.display()
+    );
+    Err(match at_end {
+        true => format!(
+            "{start} {} Its files are: {files}.",
+            way_out(begun, &new, photo)
+        ),
+        false => format!("{start} Its files must be put together by hand: {files}."),
+    })
+}
+
+/// Whose the sidecar `new` is that was written beside the photo file at `photo`,
+/// and the least that the user has to do before the repair can go on.
+fn way_out(begun: &Begun, new: &Path, photo: &Path) -> String {
+    // Where the file was before the work.
+    let mut before = photo;
+    for step in begun.unit.steps.iter().rev() {
+        if step.to.as_deref() == Some(before) {
+            before = &step.from;
+        }
+    }
+    let fitting = sidecar_beside(new, photo, before);
+    let to = fitting.map_or(String::new(), |to| match folder(&to) == folder(new) {
+        true => format!("Rename it to {} or move it away", name(&to)),
+        false => format!("Move it to {} or away", to.display()),
+    });
+    let to = if to.is_empty() { "Move it away" } else { &to };
+    format!(
+        "It is for the photo that is now {} (before: {}). {to}, then choose Repair.",
+        name(photo),
+        name(before)
+    )
 }
 
 /// What is there of the last lot.
@@ -940,7 +968,12 @@ fn carry_out(
                 // the photo back beside it, the next repair sees it there.
                 let is_moved = result.is_ok() && step.role == Role::Photo;
                 let new = step.to.as_ref().filter(|_| is_moved).and_then(|to| {
-                    let to_come = steps[number + 1..].iter().chain(along.iter().map(|a| &a.1));
+                    // Not those that have left their place: it is free, too.
+                    let later = &steps[number + 1..];
+                    let is_later = |a: &&(PathBuf, Step)| later.iter().any(|s| s.from == a.0);
+                    let to_come = later
+                        .iter()
+                        .chain(along.iter().filter(is_later).map(|a| &a.1));
                     let brought = steps[..=number].iter().chain(moved.iter().copied());
                     let known = to_come.map(|step| &step.from);
                     let known = known.chain(brought.filter_map(|step| step.to.as_ref()));
@@ -950,24 +983,38 @@ fn carry_out(
                     let is_back = stamp.and_then(|stamp| rename(to, &step.from, &stamp, tools));
                     Some((new, is_back))
                 });
-                if result.is_err() || new.is_some() {
+                // Only to a photo that is there again. Else they stay with it.
+                let is_there = !matches!(new, Some((_, Err(_))));
+                let mut parted = Vec::new();
+                if (result.is_err() || new.is_some()) && is_there {
                     for (sidecar, to) in moved.iter().filter_map(|s| Some((s, s.to.as_ref()?))) {
-                        if let Ok(stamp) = disk::stamp(to) {
-                            let _ = rename(to, &sidecar.from, &stamp, tools);
+                        let stamp = disk::stamp(to).map_err(|e| Problem::new(e, &[to]));
+                        let is_back = stamp.and_then(|s| rename(to, &sidecar.from, &s, tools));
+                        if is_back.is_err() {
+                            parted.push(format!(
+                                " {} is now at {}.",
+                                name(&sidecar.from),
+                                to.display()
+                            ));
                         }
                     }
                 }
                 let left = steps.len() - number;
                 match (result, new) {
-                    (Err(problem), _) => return Err(failed(&step.from, problem, left)),
+                    (Err(problem), _) => {
+                        let line = failed(&step.from, problem, left);
+                        return Err(line + &parted.concat());
+                    }
                     (Ok(()), Some((new, is_back))) => {
                         // If even that failed, the files are looked for.
                         let left = (is_back.is_ok() && !is_copy).then_some(left);
                         return Err(format!(
                             "{photo}: {} was written while the photo beside it was put back, so \
-                             that was stopped. {}",
+                             that was stopped. {} {}{}",
                             new.display(),
-                            whereabouts(started, left, known)
+                            way_out(begun, &new, &step.from),
+                            whereabouts(started, left, known),
+                            parted.concat()
                         ));
                     }
                     (Ok(()), None) => {}

@@ -1266,10 +1266,11 @@ fn a_sidecar_written_as_its_photo_is_put_back_keeps_the_photo_there() {
     let (a, sidecar) = (desk.input().join("a.cr3"), desk.input().join("a.xmp"));
     let repaired = repair_with(&desk.journal(), &writing(sidecar, a));
     assert!(!repaired.is_over, "{repaired:?}");
-    assert!(
-        repaired.lines[0].contains("a.xmp was written while"),
-        "{repaired:?}"
-    );
+    let line = &repaired.lines[0];
+    assert!(line.contains("a.xmp was written while"), "{line}");
+    let way_out = "It is for the photo that is now a.cr3 (before: b.cr3). Rename it to b.xmp or \
+                   move it away, then choose Repair.";
+    assert!(line.contains(way_out), "{line}");
     let after = files(&desk.input());
     assert_eq!(after["a.cr3"], "photo b");
     assert_eq!(after["a.xmp"], "rating");
@@ -1277,11 +1278,40 @@ fn a_sidecar_written_as_its_photo_is_put_back_keeps_the_photo_there() {
     // The next one sees it before it moves anything.
     let repaired = repair_with(&desk.journal(), &plain());
     assert!(!repaired.is_over);
-    assert!(
-        repaired.lines[0].contains("a.xmp was written after"),
-        "{repaired:?}"
-    );
+    let line = &repaired.lines[0];
+    assert!(line.contains("a.xmp was written after"), "{line}");
+    assert!(line.contains(way_out), "{line}");
     assert_eq!(files(&desk.input())["a.cr3"], "photo b");
+    // And what it says is enough.
+    fs::rename(desk.input().join("a.xmp"), desk.input().join("b.xmp")).unwrap();
+    let repaired = repair_with(&desk.journal(), &plain());
+    assert!(repaired.is_over, "{repaired:?}");
+    let after = files(&desk.input());
+    assert_eq!(after["b.cr3"], "photo b");
+    assert_eq!(after["b.xmp"], "rating");
+    assert_eq!(after["a.cr3"], "photo a");
+}
+
+/// The sidecar is that of the RAW and the JPEG: both stay beside it, whichever
+/// of them was about to go.
+#[test]
+fn a_sidecar_written_as_a_raw_with_a_jpeg_leaves_the_name_keeps_both_there() {
+    for kind in ["cr3", "jpg"] {
+        let desk = with_pairs();
+        let before = desk.files();
+        let plan = desk.plan(&desk.rename(&["n", "m"]));
+        let at = desk.input().join(format!("a.{kind}"));
+        let sidecar = desk.input().join("a.xmp");
+        let (outcome, _) = desk.carry_out(&plan, &writing(sidecar, at));
+        assert_eq!(reasons(&outcome).len(), 1, "{kind}: {outcome:?}");
+        assert!(!outcome.needs_repair, "{kind}");
+        let mut after = desk.files();
+        assert_eq!(after.remove("in/a.xmp").unwrap(), "rating", "{kind}");
+        for name in ["in/a.cr3", "in/a.jpg"] {
+            assert_eq!(after[name], before[name], "{kind}");
+        }
+        assert_eq!(after["in/m.cr3"], "photo b", "{kind}");
+    }
 }
 
 /// Without the copy of the photo, nobody could tell the next time that the
