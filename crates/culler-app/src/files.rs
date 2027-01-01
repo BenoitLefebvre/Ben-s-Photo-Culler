@@ -112,6 +112,9 @@ pub struct Prepared {
     pub free: Option<u64>,
     /// Why nothing can be done, as a sentence. The plan is not to be run then.
     pub problem: Option<String>,
+    /// Photos going to the Recycle Bin with a file that Windows marks as
+    /// read-only. They go like the others, so the question names them.
+    pub protected: usize,
 }
 
 #[derive(Debug)]
@@ -259,7 +262,9 @@ impl Default for TrashCan {
     // Only Windows answers with the type itself.
     #[allow(clippy::useless_conversion)]
     fn default() -> Self {
-        Self(Arc::new(|file| crate::platform::trash(file).map_err(Into::into)))
+        Self(Arc::new(|file| {
+            crate::platform::trash(file).map_err(Into::into)
+        }))
     }
 }
 

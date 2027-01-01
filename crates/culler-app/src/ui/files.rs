@@ -104,6 +104,19 @@ pub fn show(ui: &Ui, app: &mut CullerApp) {
     app.files.dialog = Some(dialog);
 }
 
+/// What the question says about photos that are marked as read-only and go
+/// to the Recycle Bin all the same.
+fn protected(photos: usize) -> Option<String> {
+    match photos {
+        0 => None,
+        1 => Some("1 of them is marked as read-only. It goes as well.".to_owned()),
+        many => Some(format!(
+            "{} of them are marked as read-only. They go as well.",
+            count(many)
+        )),
+    }
+}
+
 fn weak(ui: &mut Ui, text: impl Into<String>) {
     let text = RichText::new(text.into()).color(theme::WEAK_TEXT);
     ui.add(Label::new(text).wrap());
@@ -295,6 +308,9 @@ fn about(ui: &mut Ui, app: &CullerApp, dialog: &FileDialog) {
                         count(many)
                     ),
                 };
+                warning(ui, &text);
+            }
+            if let Some(text) = protected(prepared.protected) {
                 warning(ui, &text);
             }
             if !lines.is_empty() {

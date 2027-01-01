@@ -521,6 +521,7 @@ mod tests {
             bytes: 0,
             free: None,
             problem: None,
+            protected: 0,
         };
         let refusal = Refusal::check(prepared).unwrap_err();
         let problem = refusal.problem.as_deref();

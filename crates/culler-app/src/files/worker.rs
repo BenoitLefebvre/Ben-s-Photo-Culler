@@ -588,6 +588,7 @@ fn plan(photos: &[Photo], order: &Order, on_clash: OnClash) -> Prepared {
         clashes: 0,
         bytes: 0,
         free: None,
+        protected: 0,
         problem: Some(format!("This cannot be done: {INTERNAL}.")),
     })
 }

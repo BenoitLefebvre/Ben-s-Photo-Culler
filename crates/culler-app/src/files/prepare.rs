@@ -24,7 +24,14 @@ pub(super) fn prepare(photos: &[Photo], order: &Order, on_clash: OnClash) -> Pre
         Order::Trash | Order::TrashRejects => {
             let mut skipped = Vec::new();
             let groups = movable(photos, &sources(photos), true, &mut skipped);
-            Ok(prepared(plan_trash(&groups), skipped))
+            let protected = groups.iter().filter(|group| {
+                let mut files = group.members.iter();
+                files.any(|member| is_protected(&member.path))
+            });
+            Ok(Prepared {
+                protected: protected.count(),
+                ..prepared(plan_trash(&groups), skipped)
+            })
         }
         Order::NewFolder { parent } => new_folder(parent),
         Order::NameFolder { folder, name } => name_folder(folder, name),
@@ -57,6 +64,12 @@ fn empty(work: Work) -> FilePlan {
     }
 }
 
+/// Whether Windows marks the file as read-only. The other systems have no such
+/// mark that lets a file go to the Trash all the same.
+fn is_protected(file: &Path) -> bool {
+    cfg!(windows) && fs::metadata(file).is_ok_and(|file| file.permissions().readonly())
+}
+
 fn prepared(mut plan: FilePlan, mut skipped: Vec<Skipped>) -> Prepared {
     skipped.append(&mut plan.skipped);
     plan.skipped = skipped;
@@ -69,6 +82,7 @@ fn prepared(mut plan: FilePlan, mut skipped: Vec<Skipped>) -> Prepared {
         clashes: 0,
         free: None,
         problem: None,
+        protected: 0,
     }
 }
 
