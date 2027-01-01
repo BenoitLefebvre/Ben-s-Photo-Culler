@@ -1,0 +1,109 @@
+# Install
+
+This makes "Ben's Photo Culler.app" for the Mac it is built on.
+
+1. Install what the build needs: Rust, Apple's command line tools, and
+   `brew install libraw libheif dav1d cmake librsvg pkgconf`.
+2. Choose a certificate to sign with, if you have one.
+   `security find-identity -v -p codesigning` lists them. Take the long number
+   in front of the name:
+
+   ```sh
+   export CULLER_SIGN_IDENTITY=<the long number>
+   ```
+
+   Without a certificate the app works too, but after each new build macOS asks
+   again for access to drives and folders.
+3. Run `packaging/bundle.sh`. It builds the app into `target/bundle/` and checks
+   it with `packaging/check.sh`.
+4. Quit the app if it is open, and drag the new one into Applications.
+
+macOS asks once for access when you open a folder on an external drive, on a
+network drive, or in Desktop, Documents or Downloads. If you said no, change it
+in System Settings, Privacy & Security, Files and Folders.
+
+The app needs the macOS version that its libraries were built for, which is
+usually the one of this Mac. After an update of the libraries, build again: the
+app has its own copies.
+
+## The icon in the window
+
+The bar at the top of the window shows `crates/culler-app/assets/icon-128.png`,
+which is built into the app. It is the round `icon.svg` without its empty edge.
+After a change to `icon.svg`, make it again:
+
+```sh
+sed 's/viewBox="0 0 200 200"/viewBox="19 19 162 162"/' icon.svg |
+    rsvg-convert -w 128 -h 128 -o crates/culler-app/assets/icon-128.png
+```
+
+## libheif without x265
+
+Homebrew's libheif can also write HEIC files. For that it brings along x265,
+which is under the GPL alone, so that no one could get the app under another
+license. The app only reads these files. `bundle.sh` therefore builds its own
+libheif, which can only read: HEIC with libde265, and AVIF with dav1d.
+
+It takes the source from the release page of libheif, in the version that
+Homebrew has, and checks its SHA-256. The result stays in `target/libheif/` and
+is built again only when something about it changes. For a newer version, change
+the number and the SHA-256 in `bundle.sh`. Development and the tests use
+Homebrew's libheif, which reads AVIF with libaom.
+
+## Licenses
+
+`Contents/Resources/Licenses` in the app holds:
+
+- `LICENSE` and `LICENSING.md`, the terms of the app.
+- `Sources.txt`, where the source of the app and of the libraries is, and how to
+  put in another build of a library. It is made from `sources.txt`.
+- `Libraries.txt`, the libraries in `Contents/Frameworks` with their version,
+  license and source, and a folder with the texts for each.
+- `Crates.txt`, the Rust packages in the programs, with all texts, those of the
+  fonts too.
+- `rust`, the same for Rust's own library.
+
+`bundle.sh` stops if a library or package is under the GPL alone, if it does not
+say what it is under, or if it has no text. libomp's terms are in the script,
+since Homebrew's data names others than its text. Some Rust packages have their texts
+only in their repository. `crate-licenses.txt` lists those with the reason, and
+the script fetches the texts once, and checks their SHA-256 each time.
+
+## Using another build of a library
+
+libheif, libde265 and LibRaw are under the LGPL: whoever has the app may put in
+their own version of them. They are separate files in `Contents/Frameworks`, and
+the signature of the app does not tie it to the ones it came with. The new one
+needs the same file name and has to fit the old one. For libde265, in a copy of
+the app:
+
+```sh
+app="Ben's Photo Culler.app"
+library="$app/Contents/Frameworks/libde265.0.dylib"
+cp path/to/your/libde265.0.dylib "$library"
+install_name_tool -id @rpath/libde265.0.dylib "$library"
+codesign --force --sign - "$library"
+codesign --force --sign - "$app"
+packaging/check.sh "$app"
+```
+
+If the new one needs other libraries outside of macOS, which `otool -L` shows,
+put them there as well, and point to each with
+`install_name_tool -change <old path> @rpath/<file name>` before signing. If
+`check.sh` says that the library has its own search path, take that out with
+`install_name_tool -delete_rpath <path>`, also before signing. macOS then asks
+again for access to drives and folders, since the signature is another.
+
+If the app is ever signed with `--options runtime`, as notarizing demands, it
+needs the entitlement `com.apple.security.cs.disable-library-validation`.
+Otherwise macOS would refuse other builds of the libraries. `check.sh` looks for
+that.
+
+## Passing it on
+
+The app may be passed on under the terms in `LICENSE`, which ask for the source
+code of that version along with it. The sources of the libraries are named in
+`Libraries.txt`.
+
+It is not notarized, so other Macs refuse it until their user allows it in
+System Settings, Privacy & Security.

@@ -3,20 +3,36 @@
 
 use std::fmt;
 
+mod block;
 mod client;
 mod color;
 mod decode;
 mod embedded;
+mod fill;
+mod focus;
 mod heif;
 mod helper;
+mod iptc;
+mod kept;
 mod meta;
+mod pages;
 mod protocol;
 mod psd;
 pub mod raw;
+mod sensor;
+mod sharpness;
 mod tiff;
 
-pub use client::DecoderPool;
+pub use client::{DecoderPool, Measured, Modest};
+pub use decode::{LARGE as LARGE_IMAGE, gray::ENOUGH as SHARPNESS_EDGE, usual_bytes};
 pub use helper::helper_main;
+pub use kept::{KeepError, KeptRaw};
+pub use pages::{returnable, returnable_size};
+pub use sensor::{
+    FileStamp, MAX_PIECE, MAX_SENSOR_PART, NEARLY_FULL, SENSOR_BLACK, SENSOR_RANGE, Sensor,
+    SensorBuf, clipped_level,
+};
+pub use sharpness::{GrayPicture, Sharpness, sharpness};
 
 /// Tightly packed 8-bit RGB pixels.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -73,10 +89,17 @@ pub struct RawInfo {
     pub as_shot_kelvin: Option<f32>,
     /// The tint, on Adobe's scale.
     pub as_shot_tint: Option<f32>,
+    /// XYZ (D65) to the sensor's colors; zeros if unknown.
+    pub cam_xyz: [[f32; 3]; 3],
     /// Previews without a color profile are in Adobe RGB, not sRGB.
     pub adobe_rgb: bool,
     /// The part of the image that the camera calls the photo.
     pub frame: Frame,
+    /// The sensor has no color filters.
+    pub is_monochrome: bool,
+    /// Size of the stored sensor data, with the parts that see no light.
+    pub raw_width: u32,
+    pub raw_height: u32,
 }
 
 /// A rectangle inside a decoded RAW image, in full-resolution pixels.
@@ -86,6 +109,16 @@ pub struct Frame {
     pub top: u32,
     pub width: u32,
     pub height: u32,
+}
+
+impl Frame {
+    /// Whether it has pixels and all of them are in an image of this size.
+    pub fn is_inside(&self, (width, height): (u32, u32)) -> bool {
+        let fits = |start: u32, length: u32, limit: u32| {
+            length > 0 && start.checked_add(length).is_some_and(|end| end <= limit)
+        };
+        fits(self.left, self.width, width) && fits(self.top, self.height, height)
+    }
 }
 
 /// How much of a photo to decode.
@@ -116,11 +149,40 @@ pub struct Decoded {
     pub from_preview: bool,
 }
 
+/// An area where the camera focused, as fractions of the whole photo before
+/// any crop and rotation, like [`Metadata::dimensions`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FocusArea {
+    /// The center, from the left and the top, 0 to 1.
+    pub x: f32,
+    pub y: f32,
+    /// 0 if the camera records only a point.
+    pub width: f32,
+    pub height: f32,
+}
+
+/// How the colors of a file are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ColorMode {
+    /// RAW files too, unless their sensor has no color filters.
+    Rgb,
+    Grayscale,
+    Cmyk,
+    Lab,
+    /// A palette, as in GIF files.
+    Indexed,
+    /// Bitmap, duotone, multichannel and anything unusual.
+    Other,
+}
+
 /// What a photo says about itself.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Metadata {
     /// The camera's clock reading in Unix seconds, as if the clock were in UTC.
     pub captured: Option<i64>,
+    /// How far into that second, in billionths. `None` if the file does not
+    /// say, which is not the same as 0.
+    pub captured_nanos: Option<u32>,
     pub camera: String,
     pub lens: String,
     pub iso: Option<f32>,
@@ -136,9 +198,30 @@ pub struct Metadata {
     pub gps: Option<(f64, f64)>,
     /// Same as [`Decoded::full_size`]. (0, 0) if unknown.
     pub dimensions: (u32, u32),
+    /// Same as [`Decoded::orientation`].
+    pub orientation: u8,
     /// Every named EXIF tag with its value as text.
     pub tags: Vec<(String, String)>,
     pub embedded_xmp: Option<Vec<u8>>,
+    /// `None` if the file is too damaged to tell.
+    pub color_mode: Option<ColorMode>,
+    /// The file's own, from its XMP or else its IPTC block. A sidecar's come
+    /// before these. Limited as [`culler_xmp::XmpData::keywords`].
+    pub keywords: Vec<String>,
+    /// The file's own, from its XMP or else its EXIF.
+    pub copyright: Option<String>,
+    /// Where the camera focused. Empty if the file does not record it, or if
+    /// its camera's way of doing so is not known.
+    pub focus: Vec<FocusArea>,
+}
+
+impl Metadata {
+    /// The camera body's own number, which tells two of one model apart.
+    pub fn serial_number(&self) -> Option<&str> {
+        let mut tags = self.tags.iter();
+        let (_, number) = tags.find(|(name, _)| name == "CameraSerialNumber")?;
+        Some(number)
+    }
 }
 
 #[derive(Debug)]
@@ -147,6 +230,8 @@ pub enum ImageError {
     Corrupt(String),
     Io(std::io::Error),
     NoPreview,
+    /// The decoder failed on this file. Another try may go better.
+    Crashed(String),
     /// The decoder itself does not work. This says nothing about the photo.
     Decoder(String),
 }
@@ -157,6 +242,7 @@ impl fmt::Display for ImageError {
             Self::Unsupported(why) => write!(f, "unsupported file: {why}"),
             Self::Corrupt(why) => write!(f, "damaged file: {why}"),
             Self::Io(err) => write!(f, "could not read file: {err}"),
+            Self::Crashed(why) => write!(f, "the decoder failed on this file: {why}"),
             Self::Decoder(why) => write!(f, "the photo decoder does not work: {why}"),
             Self::NoPreview => write!(f, "no embedded preview"),
         }

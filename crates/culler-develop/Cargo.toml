@@ -5,3 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+culler-image = { path = "../culler-image" }
+culler-xmp = { path = "../culler-xmp" }
+fast_image_resize.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+image = { workspace = true, features = ["jpeg","png"] }
+tempfile.workspace = true

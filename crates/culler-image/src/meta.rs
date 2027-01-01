@@ -1,10 +1,11 @@
 //! What a photo says about itself: EXIF, camera details and embedded XMP.
 //! Runs in the helper process.
 
+use crate::block::{self, Part};
 use crate::decode::{self, Kind, LARGE, raster_decoder, raster_error};
 use crate::embedded::MAX_BLOCK;
-use crate::{ImageError, Metadata, RawInfo, tiff};
-use image::ImageDecoder;
+use crate::{ColorMode, ImageError, Metadata, RawInfo, embedded, focus, iptc, tiff};
+use image::{ImageDecoder, ImageFormat};
 use nom_exif::{EntryValue, Exif, ExifTag, IfdIndex, IfdKind, MediaParser, MediaSource};
 use std::fs::File;
 use std::io::BufReader;
@@ -13,6 +14,10 @@ use std::path::Path;
 
 /// Longer values are data for programs, not text for people.
 const MAX_TAG_LEN: usize = 300;
+
+/// What cameras write as the ISO value when it does not fit into the 16 bits of
+/// its tag. The real one is elsewhere then.
+const ISO_TOO_HIGH: f32 = 65535.0;
 
 /// Gives whatever can be read, which for damaged photos may be only a part.
 /// Fails if that is nothing at all.
@@ -25,15 +30,28 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
     };
     let exif = read_exif(path, kind.as_ref());
     let mut metadata = exif.as_ref().map(from_exif).unwrap_or_default();
+    let mut color_mode = None;
+    let mut iptc_block = None;
+    let raw_color = |is_monochrome| {
+        Some(if is_monochrome {
+            ColorMode::Grayscale
+        } else {
+            ColorMode::Rgb
+        })
+    };
     let (size, xmp) = match &mut kind {
         None => (None, None),
         Some(Kind::Jpeg) => {
             let reader = BufReader::new(File::open(path)?);
             let header = decode::describe_jpeg(reader);
+            color_mode = header.color_mode;
+            let resources = header.resources.as_deref();
+            iptc_block = resources.and_then(iptc::in_resources).map(<[u8]>::to_vec);
             let size = header.size.map_err(|err| problem = Some(err)).ok();
             (size, header.xmp)
         }
         Some(Kind::Heif(file)) => {
+            color_mode = raw_color(file.is_grayscale());
             let (width, height) = file.size();
             // The size is that of the upright image.
             let is_turned = exif.as_ref().is_some_and(|e| orientation(e) >= 5);
@@ -44,37 +62,102 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, ImageError> {
             };
             (Some(size), file.xmp())
         }
-        Some(Kind::Psd(psd)) => (Some((psd.width, psd.height)), psd.xmp.take()),
-        Some(Kind::Raster(format)) => match raster_decoder(path, *format, LARGE) {
-            Ok((decoder, embedded)) => (Some(decoder.dimensions()), embedded.xmp),
-            Err(err) => {
-                problem = Some(raster_error(err));
-                (None, None)
+        Some(Kind::Psd(psd)) => {
+            color_mode = Some(psd.color_mode());
+            iptc_block = psd.iptc.take();
+            (Some((psd.width, psd.height)), psd.xmp.take())
+        }
+        Some(Kind::Raster(format)) => {
+            let file = File::open(path)?;
+            let tiff = match format {
+                ImageFormat::Tiff => tiff::scan(&file).unwrap_or_default(),
+                _ => tiff::Contents::default(),
+            };
+            color_mode = Some(decode::raster_color_mode(*format, &file, &tiff));
+            iptc_block = tiff_iptc(path, &tiff);
+            match raster_decoder(path, *format, LARGE) {
+                Ok((decoder, embedded)) => (Some(decoder.dimensions()), embedded.xmp),
+                Err(err) => {
+                    problem = Some(raster_error(err));
+                    (None, None)
+                }
             }
-        },
-        Some(Kind::Raw(raw)) => {
+        }
+        Some(Kind::Raw(raw, contents)) => {
+            iptc_block = tiff_iptc(path, contents);
             add_raw_info(&mut metadata, raw.info());
+            color_mode = raw_color(raw.info().is_monochrome);
             let frame = raw.info().frame;
             (Some((frame.width, frame.height)), raw.xmp().ok().flatten())
         }
         Some(Kind::RejectedRaw(err, contents)) => {
             let err = std::mem::replace(err, ImageError::NoPreview);
             problem = Some(err);
+            color_mode = raw_color(contents.is_monochrome);
+            iptc_block = tiff_iptc(path, contents);
             (decode::rejected_raw_size(path, contents), None)
         }
     };
     metadata.dimensions = size
         .or_else(|| exif.as_ref().and_then(exif_size))
         .unwrap_or_default();
+    metadata.orientation = match &kind {
+        Some(Kind::Raw(raw, _)) => raw.info().orientation,
+        _ => exif.as_ref().map_or(1, orientation),
+    };
     metadata.embedded_xmp = xmp
         .map(trim_xmp)
         .filter(|x| !x.is_empty() && x.len() <= MAX_BLOCK);
+    let is_raw = matches!(kind, Some(Kind::Raw(..) | Kind::RejectedRaw(..)));
+    metadata.focus = focus::areas(
+        path,
+        kind.as_ref(),
+        &metadata.camera,
+        metadata.dimensions,
+        is_raw,
+    );
+    metadata.color_mode = color_mode;
+    // Others are left to the app, which reads every packet anyway.
+    const MAX_PARSED: usize = 4 << 20;
+    let xmp = metadata.embedded_xmp.as_ref();
+    let xmp = xmp
+        .filter(|xmp| xmp.len() <= MAX_PARSED)
+        .and_then(|xmp| culler_xmp::parse(xmp).ok())
+        .unwrap_or_default();
+    metadata.keywords = xmp.keywords;
+    if metadata.keywords.is_empty() {
+        metadata.keywords = iptc_block
+            .as_deref()
+            .map(iptc::keywords)
+            .unwrap_or_default();
+    }
+    let has_tag = |exif: &Exif| exif.get(ExifTag::Copyright).is_some();
+    if metadata.copyright.is_none() && exif.as_ref().is_some_and(has_tag) {
+        metadata.copyright = editors_copyright(path, kind.as_ref());
+    }
+    metadata.copyright = xmp.copyright.or(metadata.copyright);
     match problem {
         Some(err) if exif.is_none() && size.is_none() && metadata.embedded_xmp.is_none() => {
             Err(err)
         }
         _ => Ok(metadata),
     }
+}
+
+/// The IPTC block of a file built like TIFF.
+fn tiff_iptc(path: &Path, contents: &tiff::Contents) -> Option<Vec<u8>> {
+    let (at, len) = contents.iptc?;
+    embedded::read_block(&File::open(path).ok()?, at, len)
+}
+
+/// The copyright notice of the editor, which comes after a zero and a blank
+/// one of the photographer. The EXIF library stops at the zero.
+fn editors_copyright(path: &Path, kind: Option<&Kind>) -> Option<String> {
+    let block = block::find(path, kind, Part::Main)?;
+    let entry = block.find(block.directory, ExifTag::Copyright.code().into())?;
+    let value = block.value(&entry)?;
+    let editor = value.split(|&b| b == 0).nth(1)?;
+    culler_xmp::copyright_notice(&iptc::text(editor))
 }
 
 /// The size of the photo according to its EXIF.
@@ -152,10 +235,15 @@ fn from_exif(exif: &Exif) -> Metadata {
             .unwrap_or_default()
     };
     // The time zone is left out on purpose, see `Metadata::captured`.
-    let captured = [ExifTag::DateTimeOriginal, ExifTag::CreateDate]
+    let dates = [
+        (ExifTag::DateTimeOriginal, ExifTag::SubSecTimeOriginal),
+        (ExifTag::CreateDate, ExifTag::SubSecTimeDigitized),
+    ];
+    let captured = dates
         .into_iter()
-        .find_map(|tag| exif.get(tag)?.as_datetime())
-        .map(|time| time.into_naive().and_utc().timestamp());
+        .find_map(|(date, fraction)| Some((exif.get(date)?.as_datetime()?, fraction)))
+        .map(|(time, fraction)| (time.into_naive().and_utc().timestamp(), fraction));
+    let captured_nanos = captured.and_then(|(_, fraction)| nanos(&text(fraction)));
     let gps = exif
         .gps_info()
         .and_then(|gps| Some((gps.latitude_decimal()?, gps.longitude_decimal()?)));
@@ -175,10 +263,11 @@ fn from_exif(exif: &Exif) -> Metadata {
         .collect();
     tags.sort();
     Metadata {
-        captured,
+        captured: captured.map(|(seconds, _)| seconds),
+        captured_nanos,
         camera: camera_name(&text(ExifTag::Make), &text(ExifTag::Model)),
         lens: text(ExifTag::LensModel),
-        iso: positive(ExifTag::ISOSpeedRatings),
+        iso: iso(exif),
         shutter: positive(ExifTag::ExposureTime),
         aperture: positive(ExifTag::FNumber),
         focal: positive(ExifTag::FocalLength),
@@ -188,9 +277,40 @@ fn from_exif(exif: &Exif) -> Metadata {
         white_balance,
         gps,
         dimensions: (0, 0),
+        orientation: 1,
         tags,
         embedded_xmp: None,
+        color_mode: None,
+        keywords: Vec::new(),
+        focus: Vec::new(),
+        copyright: culler_xmp::copyright_notice(&text(ExifTag::Copyright)),
     }
+}
+
+fn iso(exif: &Exif) -> Option<f32> {
+    /// Recommended exposure index, ISO speed, standard output sensitivity.
+    const OTHERS: [u16; 3] = [0x8832, 0x8833, 0x8831];
+
+    let float = |v: &EntryValue| v.try_as_float().map(|v| v as f32);
+    let iso = exif
+        .get(ExifTag::ISOSpeedRatings)
+        .and_then(float)
+        .filter(|&v| v > 0.0)?;
+    if iso != ISO_TOO_HIGH {
+        return Some(iso);
+    }
+    OTHERS
+        .into_iter()
+        .filter_map(|code| float(exif.get_by_code_in(IfdIndex::MAIN, IfdKind::Exif, code)?))
+        .find(|&v| v > ISO_TOO_HIGH)
+}
+
+/// The digits after the decimal point of a second, as billionths.
+fn nanos(digits: &str) -> Option<u32> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    format!("{:0<9.9}", digits).parse().ok()
 }
 
 /// A tag's value for people to read.
@@ -235,7 +355,15 @@ fn add_raw_info(metadata: &mut Metadata, info: &RawInfo) {
     if metadata.lens.is_empty() {
         metadata.lens.clone_from(&info.lens);
     }
-    metadata.iso = metadata.iso.or(positive(info.iso));
+    let is_too_high = |(name, value): &(String, String)| {
+        name == "ISOSpeedRatings" && value.parse() == Ok(ISO_TOO_HIGH)
+    };
+    let least = match metadata.tags.iter().any(is_too_high) {
+        true => ISO_TOO_HIGH,
+        false => 0.0,
+    };
+    let raw_iso = Some(info.iso).filter(|&v| v > least && v != ISO_TOO_HIGH);
+    metadata.iso = metadata.iso.or(raw_iso);
     metadata.shutter = metadata.shutter.or(positive(info.shutter));
     metadata.aperture = metadata.aperture.or(positive(info.aperture));
     metadata.focal = metadata.focal.or(positive(info.focal));
@@ -261,8 +389,63 @@ fn camera_name(make: &str, model: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{camera_name, value_text};
-    use nom_exif::{EntryValue, IRational, URational};
+    use super::{add_raw_info, camera_name, from_exif, value_text};
+    use crate::{Metadata, RawInfo};
+    use nom_exif::{EntryValue, Exif, IRational, MediaParser, MediaSource, URational};
+
+    /// The metadata of EXIF with an ISO value of 16 bits, and with others.
+    fn with_iso(iso: u16, further: &[(u16, u32)]) -> Metadata {
+        let mut bytes = b"II*\0\x08\0\0\0\x01\0\x69\x87\x04\0\x01\0\0\0\x1a\0\0\0\0\0\0\0".to_vec();
+        bytes.extend((1 + further.len() as u16).to_le_bytes());
+        bytes.extend(b"\x27\x88\x03\0\x01\0\0\0");
+        bytes.extend(u32::from(iso).to_le_bytes());
+        for (tag, value) in further {
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(b"\x04\0\x01\0\0\0");
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend([0; 4]);
+        let source = MediaSource::from_memory(bytes).unwrap();
+        let exif: Exif = MediaParser::new().parse_exif(source).unwrap().into();
+        from_exif(&exif)
+    }
+
+    #[test]
+    fn a_high_iso_value_comes_from_the_tags_that_have_room_for_it() {
+        assert_eq!(with_iso(400, &[]).iso, Some(400.0));
+        assert_eq!(with_iso(400, &[(0x8832, 102_400)]).iso, Some(400.0));
+        assert_eq!(with_iso(65534, &[]).iso, Some(65534.0));
+        for tag in [0x8831, 0x8832, 0x8833] {
+            let metadata = with_iso(65535, &[(tag, 102_400)]);
+            assert_eq!(metadata.iso, Some(102_400.0), "{tag:x}");
+        }
+        // The recommended one is what the camera was set to.
+        let both = [(0x8831, 80_000), (0x8832, 102_400), (0x8833, 90_000)];
+        assert_eq!(with_iso(65535, &both).iso, Some(102_400.0));
+        assert_eq!(with_iso(65535, &[]).iso, None);
+        assert_eq!(with_iso(65535, &[(0x8832, 65535)]).iso, None);
+        assert_eq!(with_iso(65535, &[(0x8832, 0)]).iso, None);
+    }
+
+    #[test]
+    fn a_high_iso_value_can_come_from_the_raw_file() {
+        let filled = |mut metadata: Metadata, iso: f32| {
+            let info = RawInfo {
+                iso,
+                ..RawInfo::default()
+            };
+            add_raw_info(&mut metadata, &info);
+            metadata.iso
+        };
+        let unknown = || with_iso(65535, &[]);
+        assert_eq!(filled(unknown(), 204_800.0), Some(204_800.0));
+        assert_eq!(filled(unknown(), 65535.0), None);
+        assert_eq!(filled(unknown(), 100.0), None);
+        assert_eq!(filled(Metadata::default(), 65535.0), None);
+        assert_eq!(filled(Metadata::default(), 100.0), Some(100.0));
+        let known = with_iso(65535, &[(0x8832, 102_400)]);
+        assert_eq!(filled(known, 65535.0), Some(102_400.0));
+    }
 
     #[test]
     fn tag_values_are_readable() {

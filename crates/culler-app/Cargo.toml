@@ -8,4 +8,36 @@ publish.workspace = true
 default-run = "culler-app"
 
 [dependencies]
+rayon.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+crossbeam-channel.workspace = true
+culler-core = { path = "../culler-core" }
+culler-develop = { path = "../culler-develop" }
 culler-image.workspace = true
+culler-xmp = { path = "../culler-xmp" }
+eframe.workspace = true
+fast_image_resize.workspace = true
+image = { workspace = true, features = ["jpeg"] }
+memmap2.workspace = true
+notify.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+xattr.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+dispatch2.workspace = true
+libc.workspace = true
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
+objc2-foundation.workspace = true
+objc2-quartz-core.workspace = true
+raw-window-handle.workspace = true
+
+[dev-dependencies]
+egui_kittest.workspace = true

@@ -6,7 +6,7 @@ use crate::heif::HeifFile;
 use crate::psd::PsdFile;
 use crate::raw::RawFile;
 use crate::tiff::{self, Contents};
-use crate::{Decoded, Frame, ImageError, LinearBuf, PixelBuf, RawInfo, Want, meta};
+use crate::{ColorMode, Decoded, Frame, ImageError, PixelBuf, RawInfo, Want, meta, pages};
 use image::codecs::png::PngDecoder;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use std::fs::File;
@@ -17,6 +17,8 @@ use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::{ZByteReaderTrait, ZCursor};
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::{DecoderOptions, JpegScale};
+
+pub(crate) mod gray;
 
 /// The most pixels an image may have. Several times more than any camera, yet
 /// small enough for the memory of an ordinary computer.
@@ -34,7 +36,7 @@ pub(crate) fn check_size(width: u32, height: u32) -> Result<(), ImageError> {
 
 /// Above this many bytes, an image counts as large, and only two of those are
 /// decoded at once.
-pub(crate) const LARGE: u64 = 300_000_000;
+pub const LARGE: u64 = 300_000_000;
 /// Above this many bytes, an image is not decoded at all.
 pub(crate) const TOO_LARGE: u64 = 3_000_000_000;
 
@@ -42,8 +44,9 @@ pub(crate) const TOO_LARGE: u64 = 3_000_000_000;
 #[derive(Debug)]
 pub(crate) enum Stop {
     Failed(ImageError),
-    /// It needs the permission that large images need.
-    Large,
+    /// It would take about so many bytes, which is more than allowed. Beyond
+    /// `LARGE`, it needs the permission that large images need.
+    Large(u64),
 }
 
 impl From<ImageError> for Stop {
@@ -61,12 +64,17 @@ impl From<std::io::Error> for Stop {
 /// How much memory decoding may take.
 pub(crate) struct Budget {
     pub allow_large: bool,
+    /// The most without that, if it is less than `LARGE`.
+    pub modest: u64,
 }
 
 impl Budget {
     /// The most that decoding may take.
     fn limit(&self) -> u64 {
-        if self.allow_large { TOO_LARGE } else { LARGE }
+        match self.allow_large {
+            true => TOO_LARGE,
+            false => self.modest.min(LARGE),
+        }
     }
 
     /// For when a decoder itself finds that it needs more than the limit.
@@ -74,7 +82,8 @@ impl Budget {
         if self.allow_large {
             ImageError::Unsupported("the image needs too much memory to decode".into()).into()
         } else {
-            Stop::Large
+            // More than that, but not how much.
+            Stop::Large(LARGE + 1)
         }
     }
 
@@ -85,8 +94,8 @@ impl Budget {
             let text = format!("the image needs about {gigabytes:.1} GB of memory to decode");
             return Err(ImageError::Unsupported(text).into());
         }
-        if bytes > LARGE && !self.allow_large {
-            return Err(Stop::Large);
+        if bytes > self.limit() {
+            return Err(Stop::Large(bytes));
         }
         Ok(())
     }
@@ -98,7 +107,8 @@ pub(crate) enum Kind {
     Heif(HeifFile),
     Psd(PsdFile),
     Raster(ImageFormat),
-    Raw(Box<RawFile>),
+    /// With the directories of the file, if it is built like TIFF.
+    Raw(Box<RawFile>, Contents),
     /// Built like TIFF and surely RAW, but LibRaw does not accept it.
     RejectedRaw(ImageError, Contents),
 }
@@ -135,7 +145,7 @@ pub(crate) fn identify(path: &Path) -> Result<Kind, ImageError> {
             Kind::Heif(HeifFile::open(file)?)
         }
         [b'I', b'I', 42, 0, ..] | [b'M', b'M', 0, 42, ..] => tiff_kind(path, &file),
-        _ => Kind::Raw(Box::new(RawFile::open(path)?)),
+        _ => Kind::Raw(Box::new(RawFile::open(path)?), Contents::default()),
     })
 }
 
@@ -157,7 +167,7 @@ fn tiff_kind(path: &Path, file: &File) -> Kind {
         Ok(raw)
             if is_surely_raw || (!is_named(&["tif", "tiff"]) && !raw.info().make.is_empty()) =>
         {
-            Kind::Raw(Box::new(raw))
+            Kind::Raw(Box::new(raw), contents)
         }
         Err(err) if is_surely_raw => Kind::RejectedRaw(err, contents),
         _ => Kind::Raster(ImageFormat::Tiff),
@@ -170,7 +180,7 @@ pub(crate) fn image(path: &Path, want: Want, budget: &Budget) -> Result<Decoded,
         Want::Full => None,
     };
     let kind = identify(path)?;
-    if let Kind::Raw(raw) = kind {
+    if let Kind::Raw(raw, _) = kind {
         return self::raw(*raw, min_edge, budget);
     }
     let exif = meta::read_exif(path, Some(&kind));
@@ -219,7 +229,7 @@ pub(crate) fn image(path: &Path, want: Want, budget: &Budget) -> Result<Decoded,
                 None => return Err(err.into()),
             }
         }
-        Kind::Raw(_) => unreachable!("handled above"),
+        Kind::Raw(..) => unreachable!("handled above"),
     };
     Ok(Decoded {
         pixels,
@@ -229,6 +239,14 @@ pub(crate) fn image(path: &Path, want: Want, budget: &Budget) -> Result<Decoded,
         as_shot_tint: None,
         from_preview,
     })
+}
+
+/// The most bytes that decoding takes for an ordinary photo of this size, with 8
+/// bits for each color, that is neither a JPEG nor a RAW file. `min_edge` is that
+/// of `Want::Preview`.
+pub fn usual_bytes(size: (u32, u32), min_edge: Option<u32>) -> u64 {
+    // HEIC with transparency takes the most: see `HeifFile::decode`.
+    area(size) * 7 + result_bytes(size, reduction(size, min_edge)) * 2
 }
 
 /// Bytes of the result, `by` times smaller than the image.
@@ -290,6 +308,31 @@ pub(crate) fn raster_decoder(
         embedded.icc.take_if(|icc| icc.len() > embedded::MAX_BLOCK);
     }
     Ok((Box::new(decoder), embedded))
+}
+
+/// How an image that the `image` crate handles stores its colors.
+pub(crate) fn raster_color_mode(format: ImageFormat, file: &File, tiff: &Contents) -> ColorMode {
+    match format {
+        ImageFormat::Gif => ColorMode::Indexed,
+        ImageFormat::Png => {
+            let mut color_type = [2];
+            let _ = file.read_exact_at(&mut color_type, 25);
+            match color_type[0] {
+                0 | 4 => ColorMode::Grayscale,
+                3 => ColorMode::Indexed,
+                _ => ColorMode::Rgb,
+            }
+        }
+        ImageFormat::Tiff => match tiff.photometric {
+            Some(0 | 1) => ColorMode::Grayscale,
+            Some(2 | 6) => ColorMode::Rgb,
+            Some(3) => ColorMode::Indexed,
+            Some(5) => ColorMode::Cmyk,
+            Some(8..=10) => ColorMode::Lab,
+            _ => ColorMode::Other,
+        },
+        _ => ColorMode::Rgb,
+    }
 }
 
 pub(crate) fn raster_error(err: image::ImageError) -> ImageError {
@@ -439,13 +482,25 @@ fn read_jpeg_header<T: ZByteReaderTrait>(
 pub(crate) struct JpegHeader {
     pub size: Result<(u32, u32), ImageError>,
     pub xmp: Option<Vec<u8>>,
+    pub color_mode: Option<ColorMode>,
+    /// Photoshop's resources.
+    pub resources: Option<Vec<u8>>,
 }
 
 pub(crate) fn describe_jpeg<T: ZByteReaderTrait>(reader: T) -> JpegHeader {
     let mut decoder = JpegDecoder::new_with_options(reader, jpeg_options());
     let size = read_jpeg_header(&mut decoder);
-    let xmp = decoder.xmp().cloned();
-    JpegHeader { size, xmp }
+    JpegHeader {
+        size,
+        xmp: decoder.xmp().cloned(),
+        color_mode: decoder.input_colorspace().map(|colors| match colors {
+            ColorSpace::Luma => ColorMode::Grayscale,
+            ColorSpace::CMYK | ColorSpace::YCCK => ColorMode::Cmyk,
+            ColorSpace::RGB | ColorSpace::YCbCr => ColorMode::Rgb,
+            _ => ColorMode::Other,
+        }),
+        resources: decoder.iptc().cloned(),
+    }
 }
 
 /// Decodes a JPEG, at reduced size if it is more than twice `min_edge`. Also
@@ -476,10 +531,12 @@ fn jpeg(
     };
     budget.check(bytes.len() as u64 + area((width, height)) * 3 + coefficients)?;
 
-    let mut rgb = decoder.decode().map_err(jpeg_error)?;
-    if rgb.len() as u64 != area((width, height)) * 3 {
+    let len = area((width, height)) * 3;
+    if decoder.output_buffer_size().map(|size| size as u64) != Some(len) {
         return Err(jpeg_error("the JPEG has an unexpected number of pixels").into());
     }
+    let mut rgb = pages::zeroed(len as usize);
+    decoder.decode_into(&mut rgb).map_err(jpeg_error)?;
     let source = match decoder.icc_profile() {
         Some(icc) => Source::Icc(icc),
         None if is_adobe_rgb => Source::AdobeRgb,
@@ -629,6 +686,23 @@ fn in_order_of_use(previews: Vec<Preview>, min_edge: Option<u32>) -> Vec<Preview
     order
 }
 
+/// `None` if it cannot be read.
+fn preview_bytes(
+    preview: &Preview,
+    origin: &mut Origin,
+    budget: &Budget,
+) -> Result<Option<Vec<u8>>, Stop> {
+    Ok(match (&preview.jpeg, origin) {
+        (&Jpeg::Place(at, len), Origin::File(file)) => {
+            budget.check(len as u64)?;
+            let mut bytes = vec![0; len];
+            file.read_exact_at(&mut bytes, at).map(|()| bytes).ok()
+        }
+        (&Jpeg::Index(index), Origin::Raw(raw)) => raw.thumb(index).ok(),
+        _ => None,
+    })
+}
+
 /// Decodes the first preview that is not damaged.
 fn decode_first(
     previews: Vec<Preview>,
@@ -638,19 +712,12 @@ fn decode_first(
     budget: &Budget,
 ) -> Result<Option<PixelBuf>, Stop> {
     for preview in previews {
-        let bytes = match (preview.jpeg, &mut origin) {
-            (Jpeg::Place(at, len), Origin::File(file)) => {
-                budget.check(len as u64)?;
-                let mut bytes = vec![0; len];
-                file.read_exact_at(&mut bytes, at).map(|()| bytes).ok()
-            }
-            (Jpeg::Index(index), Origin::Raw(raw)) => raw.thumb(index).ok(),
-            _ => None,
+        let Some(bytes) = preview_bytes(&preview, &mut origin, budget)? else {
+            continue;
         };
-        let Some(bytes) = bytes else { continue };
         match jpeg(&bytes, min_edge, is_adobe_rgb, budget) {
             Ok((pixels, _)) => return Ok(Some(pixels)),
-            Err(Stop::Large) => return Err(Stop::Large),
+            Err(Stop::Large(bytes)) => return Err(Stop::Large(bytes)),
             Err(Stop::Failed(_)) => {}
         }
     }
@@ -689,22 +756,22 @@ fn raw(mut raw: RawFile, min_edge: Option<u32>, budget: &Budget) -> Result<Decod
     }
 
     let is_half = min_edge.is_some();
-    // LibRaw 0.22 was measured at 6.3 and 19.7. The second is rounded down so
-    // that the largest sensors, with 151 megapixels, are not refused.
+    // LibRaw 0.22 was measured at 6.3 and, with what is made here, 13.9. The
+    // second counts as more, so that beyond the largest sensors, with 151
+    // megapixels, photos are refused: they would leave no room for the app.
     let bytes_per_pixel = if is_half { 7 } else { 19 };
-    let developed = match budget.check(area((info.width, info.height)) * bytes_per_pixel) {
+    let bytes = area((info.width, info.height)) * bytes_per_pixel;
+    let developed = match budget.check(bytes) {
         // Half-size decoding is slow and uses every core, whatever its size.
-        Ok(()) if !budget.allow_large => return Err(Stop::Large),
-        Ok(()) => raw.decode(is_half),
-        Err(Stop::Large) => return Err(Stop::Large),
+        Ok(()) | Err(Stop::Large(_)) if !budget.allow_large => {
+            return Err(Stop::Large(bytes.max(LARGE + 1)));
+        }
+        Ok(()) => raw.decode_p3(is_half, |size| frame_in(size, &info, is_half)),
+        Err(Stop::Large(bytes)) => return Err(Stop::Large(bytes)),
         Err(Stop::Failed(err)) => Err(err),
     };
     match developed {
-        Ok(linear) => {
-            drop(raw);
-            let frame = frame_in(&linear, &info, is_half);
-            Ok(decoded(color::linear_to_p3(&linear, frame), false))
-        }
+        Ok(pixels) => Ok(decoded(pixels, false)),
         // Damaged sensor data, a kind that LibRaw cannot decode, or too much.
         Err(err) => {
             let found = in_order_of_use(previews(&mut raw, true), min_edge);
@@ -716,7 +783,7 @@ fn raw(mut raw: RawFile, min_edge: Option<u32>, budget: &Budget) -> Result<Decod
 }
 
 /// The photo's frame in a decoded RAW image, which may be at half size.
-fn frame_in(linear: &LinearBuf, info: &RawInfo, is_half: bool) -> Frame {
+fn frame_in((image_width, image_height): (u32, u32), info: &RawInfo, is_half: bool) -> Frame {
     let by = if is_half { 2 } else { 1 };
     let Frame {
         left,
@@ -726,20 +793,20 @@ fn frame_in(linear: &LinearBuf, info: &RawInfo, is_half: bool) -> Frame {
     } = info.frame;
     let is_everything = (width, height) == (info.width, info.height);
     let expected = (info.width.div_ceil(by), info.height.div_ceil(by));
-    if is_everything || (linear.width, linear.height) != expected {
+    if is_everything || (image_width, image_height) != expected {
         return Frame {
             left: 0,
             top: 0,
-            width: linear.width,
-            height: linear.height,
+            width: image_width,
+            height: image_height,
         };
     }
     let (left, top) = (left / by, top / by);
     Frame {
         left,
         top,
-        width: width.div_ceil(by).min(linear.width - left),
-        height: height.div_ceil(by).min(linear.height - top),
+        width: width.div_ceil(by).min(image_width - left),
+        height: height.div_ceil(by).min(image_height - top),
     }
 }
 
@@ -780,29 +847,66 @@ mod tests {
             width,
             height,
         };
-        let linear = |width, height| LinearBuf {
-            width,
-            height,
-            rgb: Vec::new(),
-        };
         let mut info = RawInfo {
             width: 11,
             height: 9,
             frame: frame(3, 2, 7, 6),
             ..Default::default()
         };
-        assert_eq!(frame_in(&linear(11, 9), &info, false), info.frame);
-        assert_eq!(frame_in(&linear(6, 5), &info, true), frame(1, 1, 4, 3));
+        assert_eq!(frame_in((11, 9), &info, false), info.frame);
+        assert_eq!(frame_in((6, 5), &info, true), frame(1, 1, 4, 3));
         // Everything, even where halving rounds differently.
         info.frame = frame(0, 0, 11, 9);
-        assert_eq!(frame_in(&linear(5, 4), &info, true), frame(0, 0, 5, 4));
+        assert_eq!(frame_in((5, 4), &info, true), frame(0, 0, 5, 4));
+    }
+
+    /// LibRaw's own copy of the image is the measure.
+    #[test]
+    #[ignore = "needs CULLER_SAMPLES"]
+    fn a_raw_image_taken_row_by_row_is_the_same() {
+        let folder = std::env::var_os("CULLER_SAMPLES").expect("CULLER_SAMPLES");
+        let mut extensions = std::collections::HashSet::new();
+        for file in std::fs::read_dir(folder).unwrap() {
+            let path = file.unwrap().path();
+            let extension = path.extension().unwrap().to_ascii_lowercase();
+            if extension == "xmp" || !extensions.insert(extension) {
+                continue;
+            }
+            let mut raw = RawFile::open(&path).unwrap();
+            let info = raw.info().clone();
+            for is_half in [true, false] {
+                let linear = raw.decode(is_half).unwrap();
+                let frame = frame_in((linear.width, linear.height), &info, is_half);
+                let expected = color::linear_to_p3(&linear, frame);
+                drop(linear);
+                let found = raw.decode_p3(is_half, |size| frame_in(size, &info, is_half));
+                assert!(found.unwrap() == expected);
+            }
+        }
+        assert!(extensions.len() > 1);
     }
 
     #[test]
     fn budgets_sort_images_by_size() {
-        let ask = |allow_large, bytes| Budget { allow_large }.check(bytes);
+        let ask_for = |modest, allow_large, bytes| {
+            Budget {
+                allow_large,
+                modest,
+            }
+            .check(bytes)
+        };
+        assert!(ask_for(20_000_000, false, 20_000_000).is_ok());
+        assert!(matches!(
+            ask_for(20_000_000, false, 20_000_001),
+            Err(Stop::Large(20_000_001))
+        ));
+        assert!(ask_for(20_000_000, true, 20_000_001).is_ok());
+        let ask = |allow_large, bytes| ask_for(u64::MAX, allow_large, bytes);
         assert!(ask(false, 300_000_000).is_ok());
-        assert!(matches!(ask(false, 300_000_001), Err(Stop::Large)));
+        assert!(matches!(
+            ask(false, 300_000_001),
+            Err(Stop::Large(300_000_001))
+        ));
         assert!(ask(true, 3_000_000_000).is_ok());
         for allow_large in [false, true] {
             let result = ask(allow_large, 3_000_000_001);

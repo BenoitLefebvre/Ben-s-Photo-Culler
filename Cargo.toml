@@ -3,21 +3,46 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.22.0"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-only"
 publish = false
 
 [workspace.dependencies]
+blake3 = "1"
+block2 = "0.6"
+bytemuck = "1"
 cc = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+crossbeam-channel = "0.5"
+dispatch2 = "0.3"
+fast_image_resize = { version = "6", features = ["rayon"] }
 culler-image = { path = "crates/culler-image" }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "system_fonts", "wgpu"] }
+egui_kittest = { version = "0.38", features = ["eframe", "wgpu"] }
 fdeflate = "0.3"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "png", "tiff", "webp"] }
 libc = "0.2"
 libheif-rs = "3.1"
 moxcms = "0.9"
 nom-exif = "3.8"
+memmap2 = "0.9"
+notify = "9"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-foundation = { version = "0.3", features = ["objc2-core-services"] }
+objc2-quartz-core = "0.3"
 pkg-config = "0.3"
+quick-xml = "0.43"
+raw-window-handle = "0.6"
+rayon = "1"
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tempfile = "3"
+unicode-normalization = "0.1"
+xattr = "1"
 zune-jpeg = "0.5"

@@ -1,3 +1,4 @@
+use culler_image::Frame;
 use culler_image::ImageError;
 use culler_image::raw::RawFile;
 use std::path::PathBuf;
@@ -135,7 +136,109 @@ fn cut_short_files_are_errors_not_garbage() {
         let first = raw.info().thumbs[1].index;
         assert!(raw.thumb(first).is_ok(), "{extension}");
         assert!(raw.decode(true).is_err(), "{extension}");
+        assert!(raw.sensor(8).is_err(), "{extension}");
+        assert!(raw.sensor(8).is_err(), "{extension}, again");
         assert!(raw.xmp().unwrap().is_some(), "{extension}");
+    }
+}
+
+#[test]
+#[ignore = "needs CULLER_SAMPLES"]
+fn sensor_data_agrees_at_two_sizes() {
+    let _turn = take_turn();
+    for path in ["cr3", "raf"].into_iter().flat_map(samples) {
+        let mut raw = RawFile::open(&path).unwrap();
+        let fine = raw.sensor(4).unwrap();
+        let coarse = raw.sensor(8).unwrap();
+        let frame = raw.info().frame;
+        let size = (coarse.width, coarse.height);
+        assert_eq!(size, (frame.width / 8, frame.height / 8));
+        let at = |x: usize, y: usize, c: usize| {
+            u32::from(fine.rgb[(y * fine.width as usize + x) * 3 + c])
+        };
+        let mut largest = 0;
+        for (i, &value) in coarse.rgb.iter().enumerate() {
+            let (place, c) = (i / 3, i % 3);
+            let (x, y) = (place % size.0 as usize * 2, place / size.0 as usize * 2);
+            let four = [
+                at(x, y, c),
+                at(x + 1, y, c),
+                at(x, y + 1, c),
+                at(x + 1, y + 1, c),
+            ];
+            // Clamped values cannot be averaged again.
+            if four.iter().all(|&v| v > 0 && v < 65535) {
+                let mean = four.iter().sum::<u32>() as f64 / 4.0;
+                largest = largest.max((mean - f64::from(value)).abs().ceil() as u32);
+            }
+        }
+        assert!(largest <= 2, "off by {largest}");
+    }
+}
+
+/// Every pixel and averages of 2 x 2 must have the same levels.
+#[test]
+#[ignore = "needs CULLER_SAMPLES"]
+fn a_part_with_every_pixel_agrees_with_half_the_size() {
+    let _turn = take_turn();
+    for path in ["cr3", "raf"].into_iter().flat_map(samples) {
+        let mut raw = RawFile::open(&path).unwrap();
+        let half = raw.sensor(2).unwrap();
+        let [red, green, blue, _] = raw.info().as_shot_mul;
+        let part = Frame {
+            left: 2000,
+            top: 1500,
+            width: 2048,
+            height: 1536,
+        };
+        let balance = [red / green, 1.0, blue / green];
+        let fine = raw.piece(part, balance, 4).unwrap();
+        for c in 0..3 {
+            let mut off = Vec::new();
+            let (mut sum, mut expected) = (0.0, 0.0);
+            for y in 0..768_usize {
+                for x in 0..1024_usize {
+                    let at = |x: usize, y: usize| f64::from(fine.rgb[(y * 2048 + x) * 3 + c]);
+                    let (left, top) = (2 * x, 2 * y);
+                    let mean = (at(left, top)
+                        + at(left + 1, top)
+                        + at(left, top + 1)
+                        + at(left + 1, top + 1))
+                        / 4.0;
+                    let place = (y + 750) * half.width as usize + x + 1000;
+                    let coarse = f64::from(half.rgb[place * 3 + c]);
+                    sum += mean - 2000.0;
+                    expected += coarse - 2000.0;
+                    off.push((mean - coarse).abs());
+                }
+            }
+            off.sort_by(f64::total_cmp);
+            println!(
+                "color {c}: {:.4}, usually {:.0} off",
+                sum / expected,
+                off[off.len() / 2]
+            );
+            assert!((sum / expected - 1.0).abs() < 0.005, "color {c}");
+        }
+    }
+}
+
+/// Reading the sensor data and developing do not disturb each other, though
+/// LibRaw subtracts black from its own copy when it develops.
+#[test]
+#[ignore = "needs CULLER_SAMPLES"]
+fn sensor_data_is_the_same_after_developing() {
+    let _turn = take_turn();
+    for extension in ["cr3", "raf"] {
+        let mut raw = RawFile::open(&samples(extension)[0]).unwrap();
+        let before = raw.sensor(8).unwrap();
+        let developed = raw.decode(true).unwrap();
+        assert!(raw.sensor(8).unwrap() == before, "{extension}");
+        assert!(raw.decode(true).unwrap() == developed, "{extension}");
+        // Black is at 2000: not still there, and not taken off twice.
+        let darkest = *before.rgb.iter().min().unwrap();
+        println!("{extension}: darkest {darkest}");
+        assert!((1500..6000).contains(&darkest), "{extension}: {darkest}");
     }
 }
 

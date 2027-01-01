@@ -1,6 +1,11 @@
 //! RAW files, read through LibRaw.
 
-use crate::{Frame, ImageError, LinearBuf, RawInfo, ThumbInfo, color};
+use crate::fill::{Levels, MARGIN, fill};
+use crate::sensor::check_part;
+use crate::{
+    Frame, ImageError, LinearBuf, NEARLY_FULL, PixelBuf, RawInfo, SensorBuf, ThumbInfo,
+    clipped_level, color,
+};
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -57,6 +62,9 @@ mod ffi {
         pub frame_top: u32,
         pub frame_width: u32,
         pub frame_height: u32,
+        pub monochrome: i32,
+        pub raw_width: u32,
+        pub raw_height: u32,
     }
 
     unsafe extern "C" {
@@ -77,11 +85,66 @@ mod ffi {
             channels: *mut u32,
         ) -> c_int;
         pub fn shim_decode_copy(raw: *mut Raw, dst: *mut u16, row_bytes: usize) -> c_int;
+        pub fn shim_decode_rows(raw: *mut Raw, top: u32, rows: u32, dst: *mut u16) -> c_int;
+        pub fn shim_decode_free(raw: *mut Raw);
+        pub fn shim_keep(raw: *mut Raw) -> c_int;
+        pub fn shim_sensor(
+            raw: *mut Raw,
+            by: c_int,
+            left: u32,
+            top: u32,
+            width: *mut u32,
+            height: *mut u32,
+        ) -> c_int;
+        pub fn shim_sensor_copy(
+            raw: *mut Raw,
+            multipliers: *const f32,
+            limit: f32,
+            nearly_full: f32,
+            dst: *mut u16,
+        ) -> c_int;
+        pub fn shim_levels(
+            raw: *mut Raw,
+            multipliers: *const f32,
+            left: i32,
+            top: i32,
+            width: u32,
+            height: u32,
+            dst: *mut f32,
+            colors: *mut u8,
+        ) -> c_int;
+        pub fn shim_every_pixel(
+            raw: *mut Raw,
+            quality: c_int,
+            multipliers: *const f32,
+            width: *mut u32,
+            height: *mut u32,
+        ) -> c_int;
+        pub fn shim_every_pixel_copy(
+            raw: *mut Raw,
+            multipliers: *const f32,
+            dst: *mut u16,
+        ) -> c_int;
         #[cfg(test)]
         pub fn shim_layout(out: *mut usize) -> usize;
         pub fn shim_error_text(code: c_int) -> *const c_char;
     }
 }
+
+fn check_multipliers(multipliers: [f32; 3]) -> Result<(), ImageError> {
+    if multipliers.iter().all(|m| m.is_finite() && *m > 0.0) {
+        return Ok(());
+    }
+    Err(ImageError::Unsupported("unusable white balance".into()))
+}
+
+/// As much of a photo as there is.
+const ALL: Frame = Frame {
+    left: 0,
+    top: 0,
+    width: u32::MAX,
+    height: u32::MAX,
+};
 
 /// An open RAW file.
 pub struct RawFile {
@@ -91,6 +154,8 @@ pub struct RawFile {
     /// LibRaw closes the file when it fails on part of it, although other
     /// parts may be fine. It is then opened again for the next call.
     has_failed: bool,
+    /// The file is closed, and only sensor data is there.
+    is_kept: bool,
 }
 
 impl RawFile {
@@ -105,6 +170,7 @@ impl RawFile {
             handle,
             info,
             has_failed: false,
+            is_kept: false,
         })
     }
 
@@ -147,6 +213,169 @@ impl RawFile {
         self.attempt(|raw| raw.develop(half))
     }
 
+    /// The same, but ready for display. `frame` tells which part of an image of
+    /// the given size to take. The image is never there twice, which would take
+    /// hundreds of megabytes more.
+    pub(crate) fn decode_p3(
+        &mut self,
+        half: bool,
+        frame: impl Fn((u32, u32)) -> Frame,
+    ) -> Result<PixelBuf, ImageError> {
+        self.attempt(|raw| {
+            let (width, height, channels) = raw.start_develop(half)?;
+            let image = match channels {
+                1 | 3 => raw.finish_p3(width, frame((width, height))),
+                n => Err(ImageError::Unsupported(format!("{n} color channels"))),
+            };
+            // SAFETY: the handle is open.
+            unsafe { ffi::shim_decode_free(raw.handle.as_ptr()) };
+            image
+        })
+    }
+
+    fn finish_p3(&mut self, width: u32, frame: Frame) -> Result<PixelBuf, ImageError> {
+        /// Enough for every core to have something to do.
+        const ROWS: u32 = 1024;
+        let mut rgb = Vec::with_capacity(frame.width as usize * frame.height as usize * 3);
+        let mut strip = LinearBuf {
+            width,
+            height: ROWS.min(frame.height),
+            rgb: Vec::new(),
+        };
+        strip.rgb = vec![0; width as usize * strip.height as usize * 3];
+        for done in (0..frame.height).step_by(ROWS as usize) {
+            let rows = ROWS.min(frame.height - done);
+            let samples = strip.rgb.as_mut_ptr();
+            // SAFETY: `strip` has room for at least `rows` rows of 3 samples for
+            // each pixel. The shim refuses rows that the image does not have.
+            check(unsafe {
+                ffi::shim_decode_rows(self.handle.as_ptr(), frame.top + done, rows, samples)
+            })?;
+            let part = Frame {
+                top: 0,
+                height: rows,
+                ..frame
+            };
+            rgb.extend(color::linear_to_p3(&strip, part).rgb);
+        }
+        Ok(PixelBuf {
+            width: frame.width,
+            height: frame.height,
+            rgb,
+        })
+    }
+
+    /// What the sensor measured inside [`RawInfo::frame`], unrotated, averaged
+    /// over squares of `by` pixels, which must be even. `Unsupported` for
+    /// sensors without the usual mosaic of 2 x 2 colors.
+    pub fn sensor(&mut self, by: u32) -> Result<SensorBuf, ImageError> {
+        self.attempt(|raw| raw.read_sensor(by, ALL, None))
+    }
+
+    /// The same, but clipped highlights are made neutral before they are
+    /// averaged with their surroundings. `multipliers` are the white balance
+    /// that red, green and blue will get.
+    pub fn sensor_for(&mut self, by: u32, multipliers: [f32; 3]) -> Result<SensorBuf, ImageError> {
+        check_multipliers(multipliers)?;
+        self.attempt(|raw| raw.read_sensor(by, ALL, Some(multipliers)))
+    }
+
+    /// The same for a part of the photo, given in sensor pixels. All its numbers
+    /// must be multiples of `by`.
+    pub fn sensor_for_part(
+        &mut self,
+        by: u32,
+        part: Frame,
+        multipliers: [f32; 3],
+    ) -> Result<SensorBuf, ImageError> {
+        let frame = self.info.frame;
+        let fits = |number: u32| by != 0 && number.is_multiple_of(by);
+        if !part.is_inside((frame.width, frame.height))
+            || ![part.left, part.top, part.width, part.height]
+                .into_iter()
+                .all(fits)
+        {
+            return Err(ImageError::Unsupported("not a part of the photo".into()));
+        }
+        check_multipliers(multipliers)?;
+        self.attempt(|raw| raw.read_sensor(by, part, Some(multipliers)))
+    }
+
+    /// Reads the sensor data and closes the file. From then on, sensor data can be
+    /// had as often as wanted, whatever happens to the file, but nothing else.
+    pub fn keep(&mut self) -> Result<(), ImageError> {
+        // SAFETY: the handle is open.
+        self.attempt(|raw| check(unsafe { ffi::shim_keep(raw.handle.as_ptr()) }))?;
+        self.is_kept = true;
+        Ok(())
+    }
+
+    /// What the sensor measured in a part of [`RawInfo::frame`], with a pixel
+    /// for each of its own. The two colors that each lacks are filled in along
+    /// edges, so that fine lines stay whole. `multipliers` are the white balance
+    /// of red, green and blue, and clipped highlights are neutral for it. The part
+    /// must start on even numbers, and has exactly the pixels that the whole would
+    /// have there. Up to `threads` work on it.
+    pub fn piece(
+        &mut self,
+        part: Frame,
+        multipliers: [f32; 3],
+        threads: usize,
+    ) -> Result<SensorBuf, ImageError> {
+        let frame = self.info.frame;
+        check_part(part, (frame.width, frame.height))?;
+        check_multipliers(multipliers)?;
+        let mut rgb = vec![0; part.width as usize * part.height as usize * 3];
+        let mut rest = &mut rgb[..];
+        // One for all strips.
+        let mut values = Vec::new();
+        for strip in strips(part) {
+            let (out, after) = rest.split_at_mut(strip.width as usize * strip.height as usize * 3);
+            rest = after;
+            let mut levels = self.attempt(|raw| raw.read_levels(strip, multipliers, values))?;
+            fill(&mut levels, multipliers, threads, out);
+            values = levels.values;
+        }
+        Ok(SensorBuf {
+            width: part.width,
+            height: part.height,
+            rgb,
+        })
+    }
+
+    /// Every pixel of [`RawInfo::frame`] on the levels of [`Self::sensor`], with
+    /// the missing colors filled in by LibRaw: `quality` 0 is quick, 3 its usual
+    /// one. Colors are balanced with `multipliers` only for that. An edge can lose
+    /// a few pixels. `is_developed` is called before the
+    /// result is copied. Only for measuring.
+    #[doc(hidden)]
+    pub fn every_pixel(
+        &mut self,
+        quality: i32,
+        multipliers: [f32; 3],
+        is_developed: impl FnOnce(),
+    ) -> Result<SensorBuf, ImageError> {
+        check_multipliers(multipliers)?;
+        self.attempt(|raw| {
+            let (mut width, mut height) = (0, 0);
+            let balance = multipliers.as_ptr();
+            // SAFETY: the handle is open, both outputs are writable, and `balance`
+            // are three numbers.
+            check(unsafe {
+                let raw = raw.handle.as_ptr();
+                ffi::shim_every_pixel(raw, quality, balance, &mut width, &mut height)
+            })?;
+            is_developed();
+            let mut rgb = vec![0u16; width as usize * height as usize * 3];
+            // SAFETY: `rgb` holds three samples for each pixel of the size that
+            // shim_every_pixel just gave.
+            check(unsafe {
+                ffi::shim_every_pixel_copy(raw.handle.as_ptr(), balance, rgb.as_mut_ptr())
+            })?;
+            Ok(SensorBuf { width, height, rgb })
+        })
+    }
+
     fn attempt<T>(
         &mut self,
         call: impl FnOnce(&mut Self) -> Result<T, ImageError>,
@@ -158,7 +387,8 @@ impl RawFile {
             self.handle = handle;
         }
         let result = call(self);
-        self.has_failed = result.is_err();
+        // Opening it again could give another photo.
+        self.has_failed = result.is_err() && !self.is_kept;
         result
     }
 
@@ -172,7 +402,70 @@ impl RawFile {
         Ok(unsafe { std::slice::from_raw_parts(data, len) }.to_vec())
     }
 
-    fn develop(&mut self, half: bool) -> Result<LinearBuf, ImageError> {
+    fn read_sensor(
+        &mut self,
+        by: u32,
+        part: Frame,
+        multipliers: Option<[f32; 3]>,
+    ) -> Result<SensorBuf, ImageError> {
+        let raw = self.handle.as_ptr();
+        let (mut width, mut height) = (part.width / by.max(1), part.height / by.max(1));
+        let by = c_int::try_from(by).unwrap_or(c_int::MAX);
+        // SAFETY: the handle is open and both outputs are writable.
+        check(unsafe { ffi::shim_sensor(raw, by, part.left, part.top, &mut width, &mut height) })?;
+        let mut rgb = vec![0u16; width as usize * height as usize * 3];
+        // SAFETY: `rgb` holds three samples for each pixel of the size that
+        // shim_sensor just gave, and the multipliers are three numbers or null.
+        check(unsafe {
+            ffi::shim_sensor_copy(
+                self.handle.as_ptr(),
+                multipliers
+                    .as_ref()
+                    .map_or(std::ptr::null(), |m| m.as_ptr()),
+                multipliers.map_or(1.0, clipped_level),
+                NEARLY_FULL,
+                rgb.as_mut_ptr(),
+            )
+        })?;
+        Ok(SensorBuf { width, height, rgb })
+    }
+
+    /// The balanced levels of a part and [`MARGIN`] pixels around it.
+    /// Uses the memory of `values`.
+    fn read_levels(
+        &mut self,
+        part: Frame,
+        multipliers: [f32; 3],
+        mut values: Vec<f32>,
+    ) -> Result<Levels, ImageError> {
+        const AROUND: u32 = 2 * MARGIN as u32;
+        let (width, height) = (part.width + AROUND, part.height + AROUND);
+        let corner = |at: u32| at as i32 - MARGIN as i32;
+        values.resize(width as usize * height as usize, 0.0);
+        let mut colors = [0; 4];
+        // SAFETY: the handle is open, `multipliers` are three numbers, and there
+        // is room for one number for each pixel and for four colors.
+        check(unsafe {
+            ffi::shim_levels(
+                self.handle.as_ptr(),
+                multipliers.as_ptr(),
+                corner(part.left),
+                corner(part.top),
+                width,
+                height,
+                values.as_mut_ptr(),
+                colors.as_mut_ptr(),
+            )
+        })?;
+        Ok(Levels {
+            width: width as usize,
+            values,
+            colors,
+        })
+    }
+
+    /// Gives the width, height and number of channels.
+    fn start_develop(&mut self, half: bool) -> Result<(u32, u32, u32), ImageError> {
         let (mut width, mut height, mut channels) = (0, 0, 0);
         // SAFETY: the handle is open and all outputs are writable.
         check(unsafe {
@@ -184,6 +477,11 @@ impl RawFile {
                 &mut channels,
             )
         })?;
+        Ok((width, height, channels))
+    }
+
+    fn develop(&mut self, half: bool) -> Result<LinearBuf, ImageError> {
+        let (width, height, channels) = self.start_develop(half)?;
         let row = width as usize * channels as usize;
         let mut samples = vec![0u16; row * height as usize];
         // SAFETY: `samples` holds `height` rows of `row` 16-bit samples, the
@@ -206,6 +504,30 @@ impl Drop for RawFile {
         // SAFETY: the handle came from shim_open and is closed only here.
         unsafe { ffi::shim_close(self.handle.as_ptr()) }
     }
+}
+
+/// The most pixels that are filled in at a time, which takes their levels
+/// beside the result.
+const STRIP: u32 = 4_000_000;
+
+/// What filling in the colors of a part takes at most, with the result.
+pub(crate) fn part_bytes(part: Frame) -> u64 {
+    /// What all threads work on at a time, which takes 24 bytes for each.
+    const AT_WORK: u64 = 3_300_000;
+    let pixels = u64::from(part.width) * u64::from(part.height);
+    6 * pixels + 4 * pixels.min(u64::from(STRIP)) + 24 * pixels.min(AT_WORK)
+}
+
+/// A part from top to bottom, each strip with an even number of rows.
+fn strips(part: Frame) -> impl Iterator<Item = Frame> {
+    let rows = ((STRIP / part.width) & !1).max(2);
+    (0..part.height)
+        .step_by(rows as usize)
+        .map(move |done| Frame {
+            top: part.top + done,
+            height: rows.min(part.height - done),
+            ..part
+        })
 }
 
 fn open_handle(path: &CStr) -> Result<(NonNull<ffi::Raw>, RawInfo), ImageError> {
@@ -272,6 +594,7 @@ fn convert_info(info: &ffi::Info) -> RawInfo {
         as_shot_mul: info.as_shot_mul,
         as_shot_kelvin: white_balance.map(|(kelvin, _)| kelvin),
         as_shot_tint: white_balance.map(|(_, tint)| tint),
+        cam_xyz: info.cam_xyz,
         adobe_rgb: info.adobe_rgb != 0,
         frame: Frame {
             left: info.frame_left,
@@ -279,6 +602,9 @@ fn convert_info(info: &ffi::Info) -> RawInfo {
             width: info.frame_width,
             height: info.frame_height,
         },
+        is_monochrome: info.monochrome != 0,
+        raw_width: info.raw_width,
+        raw_height: info.raw_height,
     }
 }
 
@@ -308,7 +634,9 @@ fn exif_orientation(flip: i32) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use super::{STRIP, part_bytes, strips};
     use super::{check, exif_orientation, ffi};
+    use crate::Frame;
     use crate::ImageError;
     use std::mem::{offset_of, size_of};
 
@@ -366,10 +694,44 @@ mod tests {
             offset_of!(ffi::Info, frame_top),
             offset_of!(ffi::Info, frame_width),
             offset_of!(ffi::Info, frame_height),
+            offset_of!(ffi::Info, monochrome),
+            offset_of!(ffi::Info, raw_width),
+            offset_of!(ffi::Info, raw_height),
         ];
-        let mut cpp = [0; 23];
-        // SAFETY: the shim writes as many values as it returns, and has 23.
+        let mut cpp = [0; 26];
+        // SAFETY: the shim writes as many values as it returns, and has 26.
         assert_eq!(unsafe { ffi::shim_layout(cpp.as_mut_ptr()) }, cpp.len());
         assert_eq!(rust, cpp);
+    }
+
+    #[test]
+    fn strips_make_up_the_part() {
+        for (top, width, height) in [(6, 5200, 5384), (0, 1, 1), (2, 12_000, 2300), (0, 9000, 3)] {
+            let part = Frame {
+                left: 4,
+                top,
+                width,
+                height,
+            };
+            let mut next = top;
+            for strip in strips(part) {
+                assert_eq!((strip.left, strip.width, strip.top), (4, width, next));
+                assert!(strip.top.is_multiple_of(2) && strip.height > 0);
+                assert!(strip.width * strip.height <= STRIP);
+                next += strip.height;
+            }
+            assert_eq!(next, top + height);
+        }
+        let part = |width, height| Frame {
+            left: 0,
+            top: 0,
+            width,
+            height,
+        };
+        assert_eq!(part_bytes(part(1000, 1000)), 34_000_000);
+        assert_eq!(
+            part_bytes(part(5000, 5000)),
+            150_000_000 + 16_000_000 + 79_200_000
+        );
     }
 }
