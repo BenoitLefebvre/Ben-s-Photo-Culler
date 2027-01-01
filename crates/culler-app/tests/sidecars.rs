@@ -343,6 +343,23 @@ fn dropping_the_store_finishes_the_saves() {
     }
 }
 
+/// Renaming over it would work, but the user locked it. On Windows this is
+/// the mark that a file is read-only.
+#[test]
+fn refuses_a_read_only_sidecar() {
+    let f = Fixture::new();
+    let path = f.existing(EXISTING);
+    let mut mark = fs::metadata(&path).unwrap().permissions();
+    mark.set_readonly(true);
+    fs::set_permissions(&path, mark).unwrap();
+    f.save(&path, rate(5));
+    let (_, data) = f.failed();
+    assert_eq!(data.unwrap().rating, Some(Rating::Stars(2)));
+    assert_eq!(fs::read_to_string(&path).unwrap(), EXISTING);
+    assert_eq!(f.names(), ["A.xmp"]);
+    assert!(fs::metadata(&path).unwrap().permissions().readonly());
+}
+
 #[cfg(unix)]
 mod unix {
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -371,19 +388,6 @@ mod unix {
         assert_eq!(missing, Some(XmpData::default()));
         assert_eq!(fs::read_to_string(&path).unwrap(), EXISTING);
         assert_eq!(names(&folder), ["A.xmp"]);
-    }
-
-    /// Renaming over it would work, but the user locked it.
-    #[test]
-    fn refuses_a_read_only_sidecar() {
-        let f = Fixture::new();
-        let path = f.existing(EXISTING);
-        set_mode(&path, 0o444);
-        f.save(&path, rate(5));
-        let (_, data) = f.failed();
-        assert_eq!(data.unwrap().rating, Some(Rating::Stars(2)));
-        assert_eq!(fs::read_to_string(&path).unwrap(), EXISTING);
-        assert_eq!(f.names(), ["A.xmp"]);
     }
 
     #[test]

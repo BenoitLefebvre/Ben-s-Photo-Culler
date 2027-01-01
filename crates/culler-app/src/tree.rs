@@ -717,6 +717,40 @@ mod tests {
         }
     }
 
+    /// The X on a favorite whose drive is away rests on this.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_drive_of_a_path_is_where_linux_attaches_drives() {
+        for (path, drive) in [
+            ("/run/media/u/Disk/2027/a.cr3", "/run/media/u/Disk"),
+            ("/media/u/Disk", "/media/u/Disk"),
+            ("/mnt/data/shoot", "/mnt/data"),
+            ("/home/u/Pictures", "/"),
+            // The folder of a user there is no drive.
+            ("/media/u", "/"),
+            ("/mnt", "/"),
+        ] {
+            assert_eq!(drive_of(Path::new(path)), Path::new(drive), "{path}");
+            assert_eq!(is_on_other_volume(Path::new(path)), drive != "/", "{path}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_drive_of_a_path_is_its_letter_or_its_share() {
+        let system = std::env::var("SystemDrive").unwrap();
+        let other = if system.eq_ignore_ascii_case("Q:") { "R:" } else { "Q:" };
+        let here = format!(r"{system}\Users\u\Pictures");
+        assert_eq!(drive_of(Path::new(&here)), startup_disk());
+        assert!(!is_on_other_volume(Path::new(&here)));
+        let there = format!(r"{other}\2027\a.cr3");
+        assert_eq!(drive_of(Path::new(&there)), Path::new(&format!(r"{other}\")));
+        assert!(is_on_other_volume(Path::new(&there)));
+        let shared = Path::new(r"\\server\photos\2027\a.cr3");
+        assert_eq!(drive_of(shared), Path::new(r"\\server\photos\"));
+        assert!(is_on_other_volume(shared));
+    }
+
     fn no_volumes() -> ListVolumes {
         Arc::new(Vec::new)
     }

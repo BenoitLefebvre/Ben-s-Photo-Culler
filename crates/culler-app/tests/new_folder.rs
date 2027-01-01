@@ -31,6 +31,16 @@ fn shoot() -> Fixture {
     fixture
 }
 
+/// A name that is taken. Where the system takes two names for one if they
+/// differ only in case, it is written in the other case; on Linux, where they
+/// are two names, as the one that is there.
+fn taken<'a>(in_other_case: &'a str, as_it_is: &'a str) -> &'a str {
+    match cfg!(target_os = "linux") {
+        true => as_it_is,
+        false => in_other_case,
+    }
+}
+
 fn working(fixture: &Fixture) -> Config {
     let mut config = fixture.window_config();
     config.library.journal = Some(fixture.config.path().join("file-work.jsonl"));
@@ -231,11 +241,11 @@ fn a_folder_is_named_above_the_open_filters() {
     assert!(!window.app().filter.is_on());
 }
 
-#[cfg(not(target_os = "linux"))] // there, names that differ only in case are two names
 #[test]
 fn a_taken_name_is_numbered_and_escape_keeps_it() {
     let fixture = shoot();
-    fs::create_dir(fixture.path("Web/new folder")).unwrap();
+    let there = taken("new folder", "New folder");
+    fs::create_dir(fixture.path("Web").join(there)).unwrap();
     let mut window = loaded(&fixture);
     let id = window.id("a");
     window.app().selection.click(id);
@@ -409,21 +419,23 @@ fn undo_takes_the_tile_away_and_leaves_a_folder_that_is_gone() {
     assert_eq!(window.tiles(), ["Selects", "Web"]);
 }
 
-#[cfg(not(target_os = "linux"))] // there, names that differ only in case are two names
 #[test]
 fn a_name_that_cannot_be_is_explained_in_place() {
     let fixture = shoot();
     fs::write(fixture.path("Selects/notes"), "").unwrap();
     let mut window = loaded(&fixture);
     make_in_row(&mut window, "Selects");
+    let (folder, file) = (taken("BEST", "Best"), taken("Notes", "notes"));
+    let is_there = |name: &str| format!("There is already something named “{name}”.");
+    let (folder_there, file_there) = (is_there(folder), is_there(file));
     for (name, problem) in [
         ("a/b", "“/” and “:” cannot be in a name."),
         ("a:b", "“/” and “:” cannot be in a name."),
         (".a", "A folder whose name begins with a dot is hidden."),
         (&"é".repeat(130), "This name is too long."),
         ("  ", "Type a name."),
-        ("BEST", "There is already something named “BEST”."),
-        ("Notes", "There is already something named “Notes”."),
+        (folder, folder_there.as_str()),
+        (file, file_there.as_str()),
     ] {
         window.press_with(CMD, Key::A);
         type_name(&mut window, name);
@@ -439,7 +451,7 @@ fn a_name_that_cannot_be_is_explained_in_place() {
     type_name(&mut window, "x");
     assert!(!has(&window, "There is already"));
     window.press(Key::Enter);
-    until_named(&mut window, &fixture.path("Selects/Notesx"));
+    until_named(&mut window, &fixture.path("Selects").join(format!("{file}x")));
     assert_eq!(window.app().library.errors().len(), 0);
 }
 
@@ -458,7 +470,6 @@ fn another_letter_case_is_another_name() {
     assert_eq!(names, ["NEW Folder"]);
 }
 
-#[cfg(not(target_os = "linux"))] // there, names that differ only in case are two names
 #[test]
 fn a_click_elsewhere_keeps_the_name_typed_so_far() {
     let fixture = shoot();
@@ -474,10 +485,11 @@ fn a_click_elsewhere_keeps_the_name_typed_so_far() {
 
     // One that cannot be is not kept, and that is told.
     make_in_row(&mut window, "Web");
-    type_name(&mut window, "kept");
+    let again = taken("kept", "Kept");
+    type_name(&mut window, again);
     window.click_cell("c.jpg", Modifiers::NONE);
     until(&mut window, "the reason", |window| {
-        has(window, "There is already something named “kept”.")
+        has(window, &format!("There is already something named “{again}”."))
             && has(window, "The new folder is called “New folder”.")
     });
     assert!(fixture.path("Web/New folder").is_dir());
@@ -537,11 +549,12 @@ fn button(window: &mut Window, at: Pos2, pressed: bool) {
     window.harness.step();
 }
 
-#[cfg(not(target_os = "linux"))] // there, names that differ only in case are two names
 #[test]
 fn opening_another_folder_does_not_hide_why_a_name_was_refused() {
+    let there = taken("best", "Best");
+    let is_there = format!("There is already something named “{there}”.");
     for (name, problem) in [
-        ("best", "There is already something named “best”."),
+        (there, is_there.as_str()),
         ("a/b", "“/” and “:” cannot be in a name."),
     ] {
         let fixture = shoot();
