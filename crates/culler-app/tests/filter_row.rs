@@ -285,17 +285,17 @@ fn everything_fits_the_smallest_window_and_is_in_the_middle() {
         for (name, rect) in &row {
             assert!((rect.center().y - middle).abs() <= 0.5, "{name} {rect:?}");
         }
-        // Between the name bar, which ends at 44, and the path bar.
+        // Between the name bar, which ends at 52, and the path bar.
         let below = window
             .harness
             .get_by_label("Go to the parent folder (Cmd+Up)")
             .rect()
             .top();
         assert!(
-            ((middle - 44.0) - (below - 3.0 - middle)).abs() < 2.0,
+            ((middle - 52.0) - (below - 3.0 - middle)).abs() < 2.0,
             "{middle} {below}"
         );
-        let height = 2.0 * (middle - 44.0);
+        let height = 2.0 * (middle - 52.0);
         assert!((40.0..=45.0).contains(&height), "{height}");
     }
 }

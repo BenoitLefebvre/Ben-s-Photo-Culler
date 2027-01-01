@@ -109,7 +109,8 @@ impl PanelState {
             Row::Folder { path, .. } if path == folder => Some(at as f32 * ROW),
             _ => None,
         });
-        let mut seen = tops.filter(|top| offset <= *top && top + ROW <= offset + before);
+        // A row that is a little cut at the end counts as in view.
+        let mut seen = tops.filter(|top| offset <= *top && top + ROW / 2.0 <= offset + before);
         let least = seen.next()? + ROW - height;
         (offset < least).then_some(least)
     }

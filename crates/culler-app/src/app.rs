@@ -41,6 +41,7 @@ use crate::quit::{self, Quit};
 use crate::settings::{Settings, SettingsFile};
 use crate::textures::Textures;
 use crate::theme;
+use crate::title_bar::{self, TitleBar};
 use crate::tree::{ChooseFolder, ListVolumes, Root, Tree};
 use crate::ui;
 use crate::ui::filter_bar::{Choices, SectionState};
@@ -198,6 +199,10 @@ pub struct CullerApp {
     pub look: Look,
     pub quit: Quit,
     pub updates: Updates,
+    /// The title bar of the window, which the black bar takes the place of.
+    pub title_bar: TitleBar,
+    /// The system has taken over the press that moves the window.
+    pub(crate) is_moving_window: bool,
     pub(crate) grid: GridState,
     pub(crate) panel: PanelState,
     pub(crate) filter_bar: SectionState,
@@ -329,6 +334,8 @@ impl CullerApp {
             filter_bar: SectionState::default(),
             search: NameSearch::default(),
             filter_choices: Choices::default(),
+            title_bar: TitleBar::default(),
+            is_moving_window: false,
             loupe: LoupeState::default(),
             compare: CompareState::default(),
             stacks: StackState::default(),
@@ -1032,10 +1039,16 @@ impl eframe::App for CullerApp {
     /// eframe calls it before each frame.
     fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
         (self.drag.system.end_input)(raw);
+        if std::mem::take(&mut self.is_moving_window) {
+            title_bar::end_press(raw);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         platform::tag_display_p3(frame);
+        if let Some(bar) = platform::title_bar(frame) {
+            self.title_bar = bar.at_zoom(ui.ctx().zoom_factor());
+        }
         self.note_drag(ui.ctx(), frame);
         self.follow_drag(ui.ctx(), frame);
         self.end_following(ui.ctx());
@@ -1168,6 +1181,11 @@ fn window_options() -> eframe::NativeOptions {
             .with_title(TITLE)
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([900.0, 600.0])
+            // The black bar takes the place of the title bar. The window keeps its
+            // title for the Window menu and for VoiceOver.
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false)
             // Empty, so that the Dock keeps the icon of the bundle. Without this,
             // eframe would show its own.
             .with_icon(egui::IconData::default()),

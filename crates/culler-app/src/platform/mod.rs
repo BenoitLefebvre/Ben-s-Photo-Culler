@@ -57,7 +57,7 @@ pub use macos::{child_processes, fetch, memory_of};
 #[cfg(target_os = "macos")]
 pub use macos::{
     choose_folder, folders, icon, is_left_out, is_package, is_plain_folder, name_app, pointer,
-    prepare_window, tag_display_p3, volumes,
+    prepare_window, tag_display_p3, title_bar, volumes,
 };
 #[cfg(not(target_os = "macos"))]
 pub use other::{child_processes, fetch, memory_of};
@@ -65,7 +65,7 @@ pub use other::{child_processes, fetch, memory_of};
 #[cfg(not(target_os = "macos"))]
 pub use other::{
     choose_folder, folders, icon, is_left_out, is_package, is_plain_folder, name_app, pointer,
-    prepare_window, tag_display_p3, volumes,
+    prepare_window, tag_display_p3, title_bar, volumes,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -154,6 +154,10 @@ mod other {
     }
 
     pub fn end_drag_input(_: &mut RawInput) {}
+
+    pub fn title_bar(_: &eframe::Frame) -> Option<crate::title_bar::TitleBar> {
+        None
+    }
 
     pub fn icon(_: &Path, _: IconSize) -> Option<ColorImage> {
         None

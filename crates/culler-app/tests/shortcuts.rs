@@ -379,8 +379,8 @@ fn a_button_at_the_end_of_the_name_bar_opens_it() {
     let fixture = photos();
     let mut window = opened(&fixture);
     let button = window.harness.get_by_label(BUTTON).rect();
-    assert!(button.bottom() < 44.0, "{button:?}");
-    assert!((870.0..=890.0).contains(&button.right()), "{button:?}");
+    assert!(button.bottom() < 52.0, "{button:?}");
+    assert!((815.0..=845.0).contains(&button.right()), "{button:?}");
     let before = state(&mut window);
     click_at(&mut window, button.center());
     assert!(is_open(&window));

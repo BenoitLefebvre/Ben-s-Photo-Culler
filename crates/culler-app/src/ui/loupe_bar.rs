@@ -45,7 +45,12 @@ pub fn show_at_edge(ui: &Ui, app: &mut CullerApp, rect: Rect) {
     let height: f32 = ui.data(|data| data.get_temp(id)).unwrap_or(0.0);
     let pointer = ui.ctx().pointer_hover_pos();
     let is_open = height > 0.0;
-    let reach = if is_open { STAY.max(height) } else { EDGE };
+    // The system's own bar comes at the same time, above it.
+    let covers = app.title_bar.covers;
+    let reach = match is_open {
+        true => covers + STAY.max(height),
+        false => EDGE,
+    };
     // Moving the photo up there is no wish for the bar.
     let is_dragging = !is_open && ui.input(|input| input.pointer.any_down());
     let is_near = !is_dragging && pointer.is_some_and(|at| at.y < rect.top() + reach);
@@ -58,7 +63,7 @@ pub fn show_at_edge(ui: &Ui, app: &mut CullerApp, rect: Rect) {
         .order(Order::Middle)
         .movable(false)
         .sense(Sense::hover())
-        .fixed_pos(rect.min)
+        .fixed_pos(rect.min + vec2(0.0, covers))
         .fade_in(false)
         .show(ui.ctx(), |ui| {
             let frame = Frame::new()
