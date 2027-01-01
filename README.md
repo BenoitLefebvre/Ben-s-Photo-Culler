@@ -213,8 +213,8 @@ writes only:
   puts the files right by itself and says so.
 - **A note about ratings** given to photos that are on their way just then, also
   there, with a `.lock` file beside it.
-- **Copies to another drive** are written under a hidden name that ends in
-  `.culler-tmp`, and get their own name once they are complete.
+- **Copies of photos** are written under a hidden name that ends in `.culler-tmp`,
+  and get their own name once they are complete.
 
 Thumbnails are kept in memory only, so they are made again after each start.
 

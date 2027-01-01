@@ -59,6 +59,8 @@ pub(super) enum Problem {
     /// The photo has no sidecar of its own, and this one that may be its cannot be
     /// used for the reason given.
     Shared(PathBuf, Box<Problem>),
+    /// It could not be read, and can be now. The folder has to be read again.
+    Readable,
     /// The file changed during every attempt.
     Busy,
     /// The file has no content, but had some a moment ago or is about to.
@@ -101,6 +103,7 @@ impl Problem {
             Self::NotAFile => "it is not a regular file",
             Self::TooLarge => "the file is too large for a sidecar",
             Self::Shared(_, problem) => problem.reason(),
+            Self::Readable => "it can be read again; press Cmd + R first",
             Self::Busy => "another app keeps changing the file",
             Self::Emptied => "the file was just emptied, and another app may be saving it",
             Self::Foreign => "it belongs to another photo",
@@ -312,7 +315,7 @@ fn check_shared(path: &Path, empty_age: Duration) -> Result<(), Problem> {
         Ok(version) => match version.content(empty_age) {
             // An empty one has no rating.
             Ok(None) => return Ok(()),
-            Ok(Some(bytes)) => parse(bytes).err().map_or(Problem::Busy, Problem::from),
+            Ok(Some(bytes)) => parse(bytes).err().map_or(Problem::Readable, Problem::from),
             Err(problem) => problem,
         },
     };
@@ -893,6 +896,11 @@ mod tests {
         for content in [&b"<x:xmpmeta"[..], &good, b""] {
             fs::write(&shared, content).unwrap();
             let result = save(AGE);
+            if content == good
+                && let Err(problem) = &result
+            {
+                assert!(problem.reason().contains("can be read again"));
+            }
             assert!(matches!(result, Err(Problem::Shared(..))), "{result:?}");
             assert!(!path.exists());
         }

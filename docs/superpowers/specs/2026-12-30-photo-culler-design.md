@@ -304,7 +304,7 @@ Images are color managed: embedded profiles (sRGB, Adobe RGB, Display P3 and oth
 
 Thumbnails and larger previews are kept compressed in memory, beside the smaller set of decoded images on screen. Limits: 1 GB compressed and 1.5 GB decoded, least recently used removed first; a removed image is made again when needed. While a larger RAW picture is being developed, which needs much memory itself, the decoded images are kept to 0.6 GB, but the photo being viewed and those on screen always stay. The key covers file path, size, modification time, the develop fields of the sidecar, renderer version and output size. A rating change must not invalidate an image. Returning to a folder within one run is fast; after a restart, its thumbnails are made again, visible ones first.
 
-The only files the app writes by itself are sidecars, its settings, a short note if ratings could not be saved at exit, the note about file work that is going on (see Finishing), and one about ratings given to photos that are on their way just then (`held-ratings.json`, with a lock file). While it saves a sidecar or copies a photo to another drive, there is a hidden file ending in `.culler-tmp` beside it.
+The only files the app writes by itself are sidecars, its settings, a short note if ratings could not be saved at exit, the note about file work that is going on (see Finishing), and one about ratings given to photos that are on their way just then (`held-ratings.json`, with a lock file). While it saves a sidecar or copies a photo, there is a hidden file ending in `.culler-tmp` beside it.
 
 ## Structure
 

@@ -1105,10 +1105,14 @@ fn unreadable(photo: &Photo) -> Option<PathBuf> {
     let SharedSidecar::Unreadable(path) = &photo.shared_sidecar else {
         return None;
     };
-    // The photo can have got another name or place since the scan.
     let key = |path: &Path| file_name_key(&path.with_extension(""));
     let is_beside = path.parent() == photo.primary.parent() && key(path) == key(&photo.primary);
-    is_beside.then(|| path.clone())
+    // The photo can have got another name or place since the scan, as a rule
+    // together with that file. If nothing is there, it does not count.
+    Some(match is_beside {
+        true => path.clone(),
+        false => photo.primary.with_extension("xmp"),
+    })
 }
 
 /// Of the main file of a photo, and of all its files.
