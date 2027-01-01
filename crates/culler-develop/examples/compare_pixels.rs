@@ -8,7 +8,8 @@
 //! photo reduced, where every pixel has all colors, leaves one of them, and says
 //! how far each way is from what was there. `exports` compares with Lightroom.
 //! `whole` develops it in pieces, and says how far their brightness is from that
-//! of the picture of 2560 pixels, and how long they take.
+//! of the picture of 2560 pixels, and how long they take. `levels` writes the
+//! sharpest piece with every pixel, and the same place with half of them.
 
 #[path = "../tests/support/compare.rs"]
 #[allow(dead_code)]
@@ -86,6 +87,7 @@ fn main() {
             }
         }
         "whole" => whole_photo(photo, &about),
+        "levels" => levels(photo, &about, out),
         _ => panic!("what is {mode}?"),
     }
 }
@@ -275,6 +277,68 @@ fn whole_photo(photo: &Photo, about: &Sensor) {
             reading[reading.len() / 2] * 1000.0,
             developing[developing.len() / 2] * 1000.0
         );
+    }
+}
+
+fn levels(photo: &Photo, about: &Sensor, out: &Path) {
+    const SIDE: u32 = 1024;
+    let params = Params::from_develop(&photo.develop);
+    let g = Geometry {
+        orientation: 1,
+        crop: None,
+    };
+    let mut file = RawFile::open(&photo.raw).unwrap();
+    let white = white_balance(about, &params).unwrap();
+    let whole = whole(about, &g, &params, uses_lens_profile(&photo.develop)).unwrap();
+    let mut read = |place: Frame, by: u32| Sensor {
+        pixels: match by {
+            1 => file.piece(place, white, 4).unwrap(),
+            _ => file.sensor_for_part(by, place, white).unwrap(),
+        },
+        origin: (place.left, place.top),
+        reduced: by,
+        neutral_for: Some(white),
+        ..about.clone()
+    };
+    let (width, height) = about.full_size;
+    let all = Frame {
+        left: 0,
+        top: 0,
+        width: width / 4 * 4,
+        height: height / 4 * 4,
+    };
+    let brightness = whole.brightness(&read(all, 4), 2560).unwrap();
+    let mut piece = |left: u32, top: u32, by: u32| {
+        let patches: Vec<Sensor> = noise_patches(about.full_size)
+            .into_iter()
+            .map(|place| read(place, by))
+            .collect();
+        let noise = whole.noise(&patches).unwrap();
+        let part = Frame {
+            left: left / by,
+            top: top / by,
+            width: SIDE / by,
+            height: SIDE / by,
+        };
+        let sensor = read(whole.sensor_frame(part, by).unwrap(), by);
+        whole.develop(&brightness, &noise, &sensor, part).unwrap()
+    };
+    // Of green in means of 4 x 4, or noise would count.
+    let detail = |image: &PixelBuf| -> u32 {
+        let across = (SIDE / 4) as usize;
+        let mut small = vec![0_u32; across * across];
+        for (i, pixel) in image.rgb.as_chunks::<3>().0.iter().enumerate() {
+            let (x, y) = (i % SIDE as usize, i / SIDE as usize);
+            small[y / 4 * across + x / 4] += u32::from(pixel[1]);
+        }
+        let steps = small.windows(2).map(|v| v[0].abs_diff(v[1]) / 16);
+        steps.filter(|&step| step > 30).sum()
+    };
+    let places = (0..height / SIDE).flat_map(|y| (0..width / SIDE).map(move |x| (x, y)));
+    let made = places.map(|(x, y)| (x * SIDE, y * SIDE, piece(x * SIDE, y * SIDE, 1)));
+    let (left, top, fine) = made.max_by_key(|(_, _, image)| detail(image)).unwrap();
+    for (name, image) in [("fine", fine), ("half", piece(left, top, 2))] {
+        std::fs::write(out.join(format!("level-{name}.rgb")), image.rgb).unwrap();
     }
 }
 

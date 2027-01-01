@@ -17,6 +17,14 @@ const AROUND: f64 = 34.0;
 /// Pixels of the result that count for its neighbors when they are sharpened.
 const SHARPENED: u32 = 12;
 
+/// How many rows are sharpened at a time, which takes memory for each.
+const SHARPENED_ROWS: usize = 512;
+
+/// The most pixels to read for one of the [`Whole::jobs`], and into how many parts
+/// they cut the picture at most, across and down.
+const MAX_JOB: u64 = 8_000_000;
+const MAX_CUTS: u32 = 12;
+
 /// Develops a photo in pieces that fit together, and have the brightness that
 /// [`super::develop_raw`] gives the reduced photo.
 ///
@@ -207,6 +215,57 @@ impl Whole {
         })
     }
 
+    /// What to develop, one after the other, so that all of `shown` is there: whole
+    /// pieces with this `side`, or exactly that if it is 1. They are cut so that as
+    /// little as possible is read twice, and none takes much memory. Empty if there is
+    /// no such part.
+    pub fn jobs(&self, shown: Place, side: u32, by: u32) -> Vec<Place> {
+        let size = self.size(by);
+        if side == 0 || !shown.is_inside(size) {
+            return Vec::new();
+        }
+        let span = |start: u32, length: u32| (start / side, (start + length).div_ceil(side));
+        let columns = span(shown.left, shown.width);
+        let rows = span(shown.top, shown.height);
+        // Jobs of so many columns and rows.
+        let cut = |across: u32, down: u32| -> Vec<Place> {
+            let starts = |(start, end): (u32, u32), step: u32| (start..end).step_by(step as usize);
+            starts(rows, down)
+                .flat_map(|row| starts(columns, across).map(move |column| (column, row)))
+                .map(|(column, row)| {
+                    let (left, top) = (column * side, row * side);
+                    let end = |start: u32, step: u32, last: u32, limit: u32| {
+                        (start + step).min(last).saturating_mul(side).min(limit)
+                    };
+                    Place {
+                        left,
+                        top,
+                        width: end(column, across, columns.1, size.0) - left,
+                        height: end(row, down, rows.1, size.1) - top,
+                    }
+                })
+                .collect()
+        };
+        // On the sensor, where a job for a turned picture is larger.
+        let cost = |job: &Place| -> Option<u64> {
+            let read = self.sensor_frame(*job, by)?;
+            let pixels = u64::from(read.width / by) * u64::from(read.height / by);
+            (pixels <= MAX_JOB).then_some(pixels)
+        };
+        let count = |(start, end): (u32, u32)| end - start;
+        let mut best: Option<(u64, Vec<Place>)> = None;
+        for (across, down) in (1..=MAX_CUTS).flat_map(|a| (1..=MAX_CUTS).map(move |d| (a, d))) {
+            let (across, down) = (count(columns).div_ceil(across), count(rows).div_ceil(down));
+            let jobs = cut(across, down);
+            if let Some(sum) = jobs.iter().map(cost).sum::<Option<u64>>()
+                && best.as_ref().is_none_or(|(least, _)| sum < *least)
+            {
+                best = Some((sum, jobs));
+            }
+        }
+        best.map_or_else(|| cut(1, 1), |(_, jobs)| jobs)
+    }
+
     /// Develops a `part` of the picture from what was read for it, in averages of
     /// [`Sensor::reduced`]. `None` if that is too little, or if the noise is that
     /// of other averages.
@@ -250,14 +309,16 @@ impl Whole {
             height: (needed.height / by) as usize,
         };
         let balance = self.color.balance().after(s.neutral_for);
-        let pixels = smooth_color_beyond(src, by, &balance, part, noise.variance);
+        let smooth = smooth_color_beyond(src, by, &balance, part, noise.variance);
         let corner = (needed.left / by, needed.top / by);
         let view = View {
             width: part.width as u32,
             height: part.height as u32,
-            pixels: &pixels,
+            pixels: &smooth,
         };
         let pixels = self.cut(view, corner, size, around, by);
+        // Each is four times as large as the result.
+        drop(smooth);
 
         let light = Light {
             color: &self.color,
@@ -271,11 +332,12 @@ impl Whole {
             size,
         };
         let mut image = light.develop(&pixels, around);
+        drop(pixels);
         let scale = Scale {
             pixel: (self.frame.long_edge() / f64::from(size.0.max(size.1))) as f32,
             averaged: by,
         };
-        sharpen(&mut image, &self.sharpening, scale, usize::MAX);
+        sharpen(&mut image, &self.sharpening, scale, SHARPENED_ROWS);
         Some(orient(cut_out(&image, inner), self.geometry.orientation))
     }
 
