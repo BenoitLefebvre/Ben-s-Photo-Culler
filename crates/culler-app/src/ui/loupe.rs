@@ -417,7 +417,7 @@ pub fn paint(
             false => close.again,
         };
         ui.ctx().request_repaint_after(again);
-        if close.is_complete {
+        if close.is_settled {
             prepare_neighbours(ui, app, view, near);
         }
         shortcoming = shortcoming.or(close.shortcoming);

@@ -155,7 +155,9 @@ fn the_zoomed_filmstrip_comes_to_rest() {
         });
         // Its neighbors have to be developed large and get their pieces too.
         window.until("everything", |app| {
-            all_developed(app, &ids, LARGE) && !app.library.is_busy()
+            let focused = app.selection.focused();
+            let has_pieces = focused.is_some_and(|id| app.has_all_pieces(id));
+            all_developed(app, &ids, LARGE) && has_pieces && !app.library.is_busy()
         });
         assert!(!view(&mut window).is_fit());
         window.harness.run_ok().expect("it draws without end");

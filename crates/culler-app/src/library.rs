@@ -84,7 +84,7 @@ use culler_image::{DecoderPool, Metadata, PixelBuf};
 
 use crate::cache::Cache;
 use crate::files::{FileWorker, TrashCan};
-use crate::jobs::{Closeups, Decoder, Finished, Outbox, Problem, Queue, Task, Tools, work};
+use crate::jobs::{Closeups, Decoder, Finished, Outbox, Problem, Queue, Task, Tools, Wish, work};
 pub use crate::jobs::{Look, Origin, Size};
 use crate::moved::{Shared, lock};
 use crate::sidecars::SidecarStore;
@@ -234,6 +234,8 @@ pub struct Library {
     history_updates: usize,
     #[cfg(test)]
     sorts: usize,
+    /// The view of a neighbor for which there was no room, and when that was.
+    no_room_ahead: Option<(PhotoId, Wish, Instant)>,
 }
 
 impl Library {
@@ -334,6 +336,7 @@ impl Library {
             notice: None,
             is_listed: false,
             folder_fault: None,
+            no_room_ahead: None,
             decoder_fault: None,
             shutdown_limits: cfg.shutdown_limits,
             is_closed: false,
