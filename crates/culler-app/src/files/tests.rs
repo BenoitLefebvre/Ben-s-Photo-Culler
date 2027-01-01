@@ -252,7 +252,8 @@ fn plain() -> Tools {
 /// Fails with `kind` when `moment` comes for a file with this name.
 fn failing(moment: Moment, name: &'static str, kind: ErrorKind) -> Tools {
     tools(move |now, path| {
-        if now == moment && path.to_string_lossy().contains(name) {
+        // The names are given as unix writes them.
+        if now == moment && path.to_string_lossy().replace('\\', "/").contains(name) {
             return Err(kind.into());
         }
         Ok(())

@@ -95,7 +95,8 @@ fn photo(names: &[&str], primary: &str) -> Photo {
 
 fn short(path: &Path) -> String {
     let path = path.strip_prefix("/p").unwrap_or(path);
-    path.display().to_string()
+    // As unix writes it, which is how the tests name what they expect.
+    path.display().to_string().replace('\\', "/")
 }
 
 fn members(group: &Group) -> Vec<String> {

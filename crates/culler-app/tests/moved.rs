@@ -98,7 +98,13 @@ fn renamed_photos_keep_all_but_their_names() {
     let places = places.map(|(n, name)| (fixture.path(name), new(n)));
     move_all(&mut app, &ids, places.collect());
     app.until("the new names", |library| {
-        let is_new = |photo: &Photo| photo.primary.to_string_lossy().contains("/b");
+        let is_new = |photo: &Photo| {
+            photo
+                .primary
+                .to_string_lossy()
+                .replace('\\', "/")
+                .contains("/b")
+        };
         library.photos().iter().all(is_new).then_some(())
     });
     assert_eq!(app.library.progress(), (COUNT, COUNT));
