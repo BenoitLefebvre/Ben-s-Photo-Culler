@@ -426,12 +426,17 @@ fn check_sidecars(
     )
 }
 
+const AWAY: &str = "Move it away, choose Repair, and put it back when that is done";
+
 /// Whose the sidecar `new` is that was written beside the photo file at `photo`,
-/// and the least that the user has to do before the repair can go on. `back` are
-/// the steps that the repair has still to take: only they say which photo it is.
-/// `None` if that is not certain: better no advice than a wrong one.
+/// and what the user has to do before the repair can go on. `back` are the steps
+/// that the repair has still to take: only they say which photo it is. `None` if
+/// that is not certain: better no advice than a wrong one.
+///
+/// Never to rename it: at the old name another photo can be for now, a sidecar
+/// of the work can be there or come there, and the repair takes one that lies
+/// where a photo is to come for one that another app has just written.
 fn way_out_of(new: &Path, photo: &Path, back: &[Step]) -> Option<String> {
-    let is_there = |path: &Path| fs::symlink_metadata(path).is_ok();
     // Where the repair will put the file, as `end` in `new_sidecars`.
     let mut before = photo;
     for step in back.iter().filter(|step| step.role == Role::Photo) {
@@ -440,7 +445,6 @@ fn way_out_of(new: &Path, photo: &Path, back: &[Step]) -> Option<String> {
             before = step.to.as_deref()?;
         }
     }
-    const AWAY: &str = "Move it away, choose Repair, and put it back when that is done";
     if before == photo {
         return Some(format!("It is for {}. {AWAY}.", name(photo)));
     }
@@ -456,26 +460,11 @@ fn way_out_of(new: &Path, photo: &Path, back: &[Step]) -> Option<String> {
         told(photo),
         told(before)
     );
-    let to_name = told(&to);
-    let what = if key(&to) == key(new) {
-        // Only the case differs, and that is one name on most drives.
-        format!("{AWAY}.")
-    } else if is_there(before) {
-        // Another photo has that name for now, and would be taken for its owner.
-        // A sidecar that is there is that one's, too.
-        format!("{AWAY}, as {to_name}.")
-    } else if is_there(&to) {
-        // Never a word that leads to one sidecar replacing another.
-        format!(
-            "{to_name} is there already. Keep the one you want under that name and move the \
-             other away, then choose Repair."
-        )
-    } else if is_near {
-        format!("Rename it to {to_name} or move it away, then choose Repair.")
-    } else {
-        format!("Move it to {to_name} or away, then choose Repair.")
-    };
-    Some(format!("{whose} {what}"))
+    // If only the case differs, that is one name on most drives.
+    Some(match key(&to) == key(new) {
+        true => format!("{whose} {AWAY}."),
+        false => format!("{whose} {AWAY}, as {}.", told(&to)),
+    })
 }
 
 /// What is there of the last lot.
@@ -989,6 +978,13 @@ fn carry_out(
                 }
             }
             for (number, step) in steps.iter().enumerate() {
+                if let Some(line) = taken_since(begun, steps, number, &along) {
+                    let left = (!is_copy).then_some(steps.len() - number);
+                    return Err(format!(
+                        "{photo}: {line} {}",
+                        whereabouts(started, left, known)
+                    ));
+                }
                 let mut result = Ok(());
                 let mut moved = Vec::new();
                 // First, so that no crash can part it from its photo unnoticed.
@@ -1072,6 +1068,58 @@ fn carry_out(
             Ok(())
         }
     }
+}
+
+/// Looks at the name that the photo of step `number` is about to get again. If a
+/// sidecar is there that the work has not put there or left there, another app
+/// wrote it for the photo that had the name until a moment ago. Returns what to
+/// tell then: the photo must not take the name.
+fn taken_since(
+    begun: &Begun,
+    steps: &[Step],
+    number: usize,
+    along: &[(PathBuf, Step)],
+) -> Option<String> {
+    let step = &steps[number];
+    let to = step.to.as_ref().filter(|_| step.role == Role::Photo)?;
+    let (done, later) = steps.split_at(number);
+    let is_later = |a: &&(PathBuf, Step)| later.iter().any(|s| s.from == a.0);
+    let to_come = later
+        .iter()
+        .chain(along.iter().filter(is_later).map(|a| &a.1));
+    let is_done = |a: &&(PathBuf, Step)| !is_later(a);
+    let brought = done
+        .iter()
+        .chain(along.iter().filter(is_done).map(|a| &a.1));
+    // What the work never moved is not brought back, and is where it was.
+    let is_moved = |from: &&PathBuf| steps.iter().any(|s| s.to.as_ref() == Some(*from));
+    let stayed = begun.unit.steps.iter().map(|s| &s.from);
+    let stayed = stayed.filter(|from| !is_moved(from));
+    let there = to_come.map(|step| &step.from);
+    let there = there.chain(brought.filter_map(|step| step.to.as_ref()));
+    let there = there.chain(stayed).chain(&begun.unit.beside);
+    let new = new_sidecars_at(to, there).into_iter().next()?;
+    // The photo that has left this name in this repair, and where it is now.
+    let mut owner: Option<&Path> = None;
+    for step in done.iter().filter(|step| step.role == Role::Photo) {
+        if step.from == *to || owner.is_some_and(|now| step.from == now) {
+            owner = step.to.as_deref();
+        }
+    }
+    let fitting = owner.and_then(|now| Some((now, sidecar_beside(&new, to, now)?)));
+    let what = match fitting {
+        Some((now, fitting)) => format!(
+            "It is for the photo that is now {}. {AWAY}, as {}.",
+            name(now),
+            name(&fitting)
+        ),
+        None => "Whose it is, is not certain. Move it away, then choose Repair.".to_owned(),
+    };
+    Some(format!(
+        "{} was written while the files were put back, so {} did not get its name again. {what}",
+        new.display(),
+        name(to)
+    ))
 }
 
 /// The first of `steps` that would find its name taken.
