@@ -14,6 +14,7 @@ pub mod files;
 pub mod icons;
 mod jobs;
 pub mod library;
+mod loading;
 pub mod moved;
 mod numbers;
 mod pieces;

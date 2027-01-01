@@ -35,6 +35,9 @@ pub(crate) struct Close {
     pub is_settled: bool,
     /// Only they are missing: the large image is there.
     pub is_next: bool,
+    /// It is being unpacked, or has been.
+    pub is_begun: bool,
+    pub is_kept: bool,
     /// Why there are none for now.
     pub shortcoming: Option<String>,
     /// When to ask again, although nothing changes on screen.
@@ -101,7 +104,9 @@ impl Library {
         if let Some(closeup) = &closeup {
             closeup.ask(wish);
             lacks_memory = closeup.lacks_memory_for(&wish);
-            if !closeup.is_kept() {
+            close.is_begun = true;
+            close.is_kept = closeup.is_kept();
+            if !close.is_kept {
                 self.request(id, index, Task::Keep, true);
             }
         }

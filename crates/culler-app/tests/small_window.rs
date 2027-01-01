@@ -16,7 +16,7 @@ use culler_app::ui_zoom::LEAST_WINDOW;
 
 use culler_core::files::OnClash;
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect};
+use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::exif::Exif;
 use support::*;
@@ -516,4 +516,86 @@ fn lists_of_ratings_leave_the_photos_their_room_in_the_least_window() {
         label.is_some_and(|label| label.starts_with("IMG_")) && cell.rect().bottom() <= highest
     });
     assert!(photos.count() > 0, "no whole photo is left");
+}
+
+/// Gives the window `size`, in points at a zoom of 1, as on the screen.
+fn fit(window: &mut Window, size: Vec2) {
+    for _ in 0..4 {
+        let zoom = window.harness.ctx.zoom_factor();
+        window.harness.set_size(size / zoom);
+        window.harness.step();
+    }
+}
+
+/// While a photo of a burst is loading, a key was not used for lack of room.
+#[test]
+fn all_that_is_said_over_a_photo_fits_the_least_window() {
+    for zoom in [1.0, 2.0] {
+        let fixture = Fixture::new();
+        // With more pixels than its large image.
+        let image = RgbImage::from_pixel(6000, 400, Rgb(BLUE));
+        for n in 0..3_u32 {
+            let exif = Exif::at(n * 200).model(CAMERAS[0]);
+            fixture.write(
+                &format!("IMG_{:04}.jpg", 4200 + n),
+                jpeg(&image, Some(exif.bytes())),
+            );
+        }
+        let gate = Gate::for_full_size();
+        let mut config = fixture.window_config();
+        config.library.decoder = gate.decoder();
+        config.settings.shows_folders = true;
+        config.settings.shows_details = true;
+        config.settings.shows_burst_number = true;
+        config.settings.shows_folder_number = true;
+        let size = LEAST_WINDOW * zoom;
+        let mut window = Window::new(config, size, 1.0);
+        window.app().open(fixture.folder.path().to_owned());
+        window.until("the photos", |app| {
+            let mut all = app.library.photos().iter();
+            app.library.progress() == (3, 3) && all.all(|photo| app.library.is_read(photo.id))
+        });
+        window.until("the burst", |app| app.selection.visible().len() == 1);
+        for _ in 0..10 {
+            window.press_with(CMD, Key::Plus);
+            fit(&mut window, size);
+        }
+        assert_eq!(window.harness.ctx.zoom_factor(), zoom);
+        window.press(Key::ArrowRight);
+        window.press(Key::Space);
+        let id = window.app().selection.focused().expect("no photo");
+        window.until("the large image", |app| {
+            let image = app.library.current_image(id, Size::Large, Look::Edited);
+            image.is_some()
+        });
+        window.press(Key::Z);
+        window.until_text("Loading… ");
+        fit(&mut window, vec2(LEAST_WINDOW.x, 230.0));
+        window.harness.key_press(Key::Num3);
+        window.harness.step();
+        fit(&mut window, size);
+        assert_eq!(window.harness.ctx.zoom_factor(), zoom);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, LEAST_WINDOW);
+        let all = texts(&window);
+        let counts = ["Photo 1 of 3 in this burst", "Photo 1 of 3"];
+        let places = ["Loading… ", "The key was not", counts[0], counts[1]].map(|text| {
+            let is_it = |it: &str| it == text || !counts.contains(&text) && it.starts_with(text);
+            let place = all.iter().find(|(it, _)| is_it(it));
+            let place = place.unwrap_or_else(|| panic!("{zoom}: no {text} in {all:?}"));
+            (text, place.1)
+        });
+        for (n, (text, place)) in places.iter().enumerate() {
+            assert!(screen.contains_rect(*place), "{zoom}: {text} at {place:?}");
+            for (other, there) in &places[n + 1..] {
+                let shared = place.expand(3.0).intersect(*there);
+                assert!(!shared.is_positive(), "{text} {place:?}, {other} {there:?}");
+            }
+        }
+        if let Some(folder) = std::env::var_os("CULLER_FRAMES").map(PathBuf::from) {
+            let image = window.harness.render().unwrap();
+            let name = format!("least-loading-zoom-{zoom}.png");
+            image.save(folder.join(name)).unwrap();
+        }
+    }
 }

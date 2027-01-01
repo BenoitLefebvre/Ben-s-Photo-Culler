@@ -291,7 +291,7 @@ fn photo(ui: &mut Ui, app: &mut CullerApp, pane: &mut Pane, shown: &Shown) {
         std::mem::swap(&mut app.loupe.large, &mut pane.large);
         std::mem::swap(&mut app.loupe.full, &mut pane.full);
         std::mem::swap(&mut app.loupe.pieces, &mut pane.pieces);
-        std::mem::swap(&mut app.loupe.waiting, &mut pane.waiting);
+        std::mem::swap(&mut app.loupe.loading, &mut pane.loading);
     };
     swap(app);
     loupe::paint(ui, app, pane.id, &shown.images, &view, area, &[]);

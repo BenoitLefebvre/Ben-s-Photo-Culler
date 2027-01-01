@@ -1495,7 +1495,7 @@ fn a_message_does_not_cover_that_the_photo_is_loading() {
     window.harness.run_steps(2);
     window.harness.key_press(Key::Z);
     window.harness.run_steps(2);
-    let loading = window.harness.get_by_label("Loading…").rect();
+    let loading = window.harness.get_by_label_contains("Loading… ").rect();
     let undone = window.harness.get_by_label_contains("Undone").rect();
     let zoom = window.harness.get_by_label("100%").rect();
     assert!(zoom.bottom() < undone.top(), "{zoom:?} {undone:?}");
