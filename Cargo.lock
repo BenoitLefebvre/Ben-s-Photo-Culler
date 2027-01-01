@@ -768,7 +768,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "culler-app"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "blake3",
  "block2 0.6.2",
@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "culler-core"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "culler-xmp",
  "tempfile",
@@ -812,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "culler-develop"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "bytemuck",
  "culler-image",
@@ -826,7 +826,7 @@ dependencies = [
 
 [[package]]
 name = "culler-image"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "cc",
  "culler-xmp",
@@ -843,7 +843,7 @@ dependencies = [
 
 [[package]]
 name = "culler-xmp"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "quick-xml 0.43.0",
 ]
