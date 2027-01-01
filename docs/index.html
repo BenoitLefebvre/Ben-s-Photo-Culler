@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ben's Photo Culler: free photo culling app for Mac</title>
+<meta name="description" content="Choose the best photos of a shoot, fast. A free, open source photo culling app for Mac that shows RAW files and saves ratings in XMP sidecars for Lightroom Classic, Camera Raw and Bridge.">
+<link rel="canonical" href="https://benoitlefebvre.github.io/Ben-s-Photo-Culler/">
+<link rel="icon" href="images/icon.png">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Ben's Photo Culler">
+<meta property="og:description" content="Choose the best photos of a shoot, fast. Free and open source, for Mac.">
+<meta property="og:url" content="https://benoitlefebvre.github.io/Ben-s-Photo-Culler/">
+<meta property="og:image" content="https://benoitlefebvre.github.io/Ben-s-Photo-Culler/images/screenshot.jpg">
+<meta property="og:image:alt" content="The app with a folder of speed skating photos, stars and color labels">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Ben's Photo Culler","operatingSystem":"macOS 14 or later","applicationCategory":"MultimediaApplication","softwareVersion":"1.0.23","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"license":"https://www.gnu.org/licenses/gpl-3.0.html","url":"https://benoitlefebvre.github.io/Ben-s-Photo-Culler/","downloadUrl":"https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/latest"}
+</script>
+<style>
+:root {
+  --ice: #e8eeef;
+  --snow: #fbfdfd;
+  --boards: #242a78;
+  --ink: #171a2b;
+  --slate: #4b5468;
+  --line: #c3ced2;
+  --red: #c62f32;
+  --narrow: "Avenir Next Condensed", "Roboto Condensed", "Arial Narrow", "Segoe UI", sans-serif;
+  --body: "Avenir Next", Avenir, "Segoe UI", Roboto, sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ice); color: var(--ink); font: 1.0625rem/1.6 var(--body); }
+a { color: var(--boards); text-underline-offset: .18em; }
+:focus-visible { outline: 3px solid var(--red); outline-offset: 3px; }
+.wrap { width: min(72rem, 100% - 2.5rem); margin-inline: auto; }
+h1, h2 { font-family: var(--narrow); font-weight: 700; line-height: 1.02; margin: 0; text-wrap: balance; }
+h1 { font-size: clamp(3rem, 9vw, 6.5rem); letter-spacing: -.015em; }
+h2 { font-size: clamp(1.9rem, 4vw, 2.75rem); }
+p { margin: 0; max-width: 62ch; }
+
+.top { display: flex; align-items: center; gap: .75rem; padding-block: 1.25rem; font-weight: 600; }
+.top img { width: 40px; height: 40px; }
+.top a { margin-left: auto; font-weight: 500; }
+
+.hero { padding-block: clamp(2rem, 6vw, 4.5rem) 2.5rem; display: grid; gap: 1.5rem; }
+.hero p { font-size: 1.25rem; color: var(--slate); }
+.get { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.5rem; }
+.button { background: var(--boards); color: #fff; text-decoration: none; font-weight: 600; font-size: 1.2rem; padding: .85rem 1.6rem; border-radius: .6rem; }
+.button:hover { background: #171c5c; }
+.get small { font-size: .95rem; color: var(--slate); }
+
+.bench { background: var(--boards); color: #fff; padding-block: 2.25rem; }
+.bench :focus-visible { outline-color: #fff; }
+.bench h2 { font-size: clamp(1.5rem, 3vw, 2rem); margin-bottom: .35rem; }
+.bench p { color: #d3d8f2; }
+.strip { display: flex; gap: .75rem; overflow-x: auto; padding: 1.25rem .5rem; margin-inline: -.5rem; scrollbar-width: thin; scrollbar-color: #7d85cc transparent; }
+.shot { flex: none; width: 200px; padding: 6px; border: 3px solid transparent; border-radius: 6px; background: none; color: #fff; font: inherit; text-align: left; cursor: pointer; }
+.shot[aria-pressed=true] { border-color: #56c8d8; background: #1a1f5e; }
+.shot i { display: block; aspect-ratio: 317 / 211; background: url(images/screenshot.jpg) no-repeat; background-size: 681.4% auto; }
+.shot.out i { opacity: .25; }
+.shot span { display: flex; align-items: center; justify-content: space-between; height: 1.9rem; font-size: 1rem; letter-spacing: .08em; }
+.shot b { width: 26px; height: 12px; border-radius: 3px; }
+.keys { display: flex; flex-wrap: wrap; gap: .5rem; }
+.keys button { min-width: 2.75rem; height: 2.75rem; padding-inline: .8rem; border: 0; border-bottom: 4px solid #aeb8bd; border-radius: .45rem; background: var(--snow); color: var(--ink); font: 600 1.05rem var(--body); cursor: pointer; }
+.keys button:active { border-bottom-width: 1px; transform: translateY(3px); }
+.keys .gap { width: .75rem; }
+.said { min-height: 1.6em; margin-top: 1rem; }
+
+.screen { display: block; width: 100%; height: auto; border-radius: .5rem; margin-block: 3.5rem; }
+
+.facts { display: grid; grid-template-columns: minmax(12rem, 1fr) 3fr; gap: 1.5rem 3rem; align-items: baseline; padding-bottom: 4rem; }
+.facts h2 { font-size: 1.6rem; }
+.first { background: var(--snow); padding-block: 3.5rem; }
+.first h2 { margin-bottom: 1.25rem; }
+.first ol { padding-left: 1.3rem; margin: 0 0 1.5rem; max-width: 62ch; }
+.first li { margin-bottom: .5rem; }
+pre { overflow-x: auto; background: var(--ink); color: #fff; padding: 1rem 1.2rem; border-radius: .4rem; font-size: .95rem; margin: 1rem 0; max-width: 44rem; }
+footer { padding-block: 2.5rem 3.5rem; color: var(--slate); }
+footer p + p { margin-top: .5rem; }
+@media (max-width: 42rem) {
+  .facts { grid-template-columns: 1fr; gap: .4rem; }
+  .facts p { margin-bottom: 1.5rem; }
+  .shot { width: 168px; }
+}
+</style>
+</head>
+<body>
+<header class="wrap">
+  <div class="top"><img src="images/icon.png" alt=""> Ben's Photo Culler <a href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler">Source on GitHub</a></div>
+  <div class="hero">
+    <h1>Six thousand photos. Keep the good ones.</h1>
+    <p>Ben's Photo Culler is a free Mac app for going through a shoot and choosing. Open a folder and start rating. There is nothing to import.</p>
+    <div class="get">
+      <a class="button" href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/download/v1.0.23/Bens-Photo-Culler-1.0.23-macOS-arm64.zip">Download for Mac</a>
+      <small>Version 1.0.23, for Apple silicon and macOS 14 or later.<br><a href="#first">Read this before you open it the first time</a></small>
+    </div>
+  </div>
+</header>
+
+<section class="bench" aria-labelledby="try">
+  <div class="wrap" id="bench">
+    <h2 id="try">Try the keys</h2>
+    <p>Click a photo, then rate it as in the app: 1 to 5 for stars, X to reject, 6 to 9 for a color, arrows to move on.</p>
+    <div class="strip" id="strip"></div>
+    <div class="keys" id="keys"></div>
+    <p class="said" id="said" role="status"></p>
+  </div>
+</section>
+
+<main>
+  <div class="wrap">
+    <img class="screen" src="images/screenshot.jpg" width="2160" height="1350" alt="The app: folders and filters at the left, thumbnails with stars, labels and green focus marks in the middle, and the selected photo with its camera settings and histogram at the right">
+    <div class="facts">
+      <h2>Works beside Lightroom</h2>
+      <p>Stars and labels go into small .xmp files next to the photos, the kind that Lightroom Classic, Camera Raw and Bridge use. Crops and edits made there are shown too, approximately. <a href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler#using-the-ratings-in-adobe-apps">How to bring the ratings into Lightroom</a></p>
+      <h2>Opens RAW files</h2>
+      <p>RAW files from most cameras, and JPEG, HEIC, AVIF, PNG, TIFF, WebP and Photoshop files. Photos from the Canon EOS R5 Mark II and the Fujifilm GFX100S II are developed from the RAW data.</p>
+      <h2>Finds the sharp one</h2>
+      <p>Bursts are stacked as one photo. Compare up to four side by side, see where a Canon EOS or Fujifilm camera focused, and filter by sharpness, lens, shutter speed and more.</p>
+      <h2>Renames and sorts</h2>
+      <p>Rename a whole shoot by date and time, even when two cameras had different clocks. Move or copy photos together with their ratings. Undo takes it back.</p>
+      <h2>Leaves photos alone</h2>
+      <p>The app never changes what is in a photo. It keeps no catalog and no thumbnails on your disk, and it uses the internet only to ask whether there is a newer version, which you can turn off.</p>
+    </div>
+  </div>
+  <section class="first" id="first">
+    <div class="wrap">
+      <h2>Opening it the first time</h2>
+      <p>Apple has not checked this app, so macOS refuses to open it at first.</p><br>
+      <ol>
+        <li>Unpack the download and drag "Ben's Photo Culler" into Applications.</li>
+        <li>Open it once, and close the message from macOS.</li>
+        <li>In System Settings, choose Privacy &amp; Security, scroll down to Security, and click "Open Anyway".</li>
+      </ol>
+      <p>Or paste this line into Terminal instead of steps 2 and 3:</p>
+      <pre tabindex="0"><code>xattr -dr com.apple.quarantine "/Applications/Ben's Photo Culler.app"</code></pre>
+      <p>Try it with a copy of a few photos before you rely on it for a whole shoot. The app was tried on macOS 27 only so far. <a href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler#readme">Read the full guide</a></p>
+    </div>
+  </section>
+</main>
+<footer class="wrap">
+  <p>Versions for Windows and Linux are in preparation. Found a problem? <a href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/issues">Report it on GitHub</a>.</p>
+  <p>Free software under the <a href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/blob/main/LICENSE">GNU General Public License, version 3</a>. Lightroom and Photoshop are trademarks of Adobe, which has nothing to do with this app.</p>
+</footer>
+<script>
+const spots = [[349,230],[696,230],[1042,230],[1389,230],[349,573],[696,573],[1042,573],[1389,573]];
+const colors = {6: ['#dc4438','Red'], 7: ['#e5c02b','Yellow'], 8: ['#3aa04c','Green'], 9: ['#3b73dc','Blue']};
+const strip = document.getElementById('strip'), said = document.getElementById('said');
+const photos = spots.map(([x, y], n) => {
+  const shot = document.createElement('button');
+  shot.type = 'button'; shot.className = 'shot';
+  const picture = document.createElement('i'), line = document.createElement('span'), stars = document.createElement('em'), label = document.createElement('b');
+  stars.style.fontStyle = 'normal';
+  picture.style.backgroundPosition = `${x / (2160 - 317) * 100}% ${y / (1350 - 211) * 100}%`;
+  line.append(stars, label); shot.append(picture, line); strip.append(shot);
+  const photo = {shot, stars, label, rating: 0, color: 0};
+  shot.addEventListener('click', () => choose(n));
+  return photo;
+});
+let at = 0;
+function show(n) {
+  const {shot, stars, label, rating, color} = photos[n];
+  stars.textContent = rating < 0 ? '\u2715' : '\u2605'.repeat(rating) || '\u00b7 \u00b7 \u00b7 \u00b7 \u00b7';
+  label.style.background = color ? colors[color][0] : 'none';
+  shot.classList.toggle('out', rating < 0);
+  shot.setAttribute('aria-pressed', n === at);
+  const words = rating < 0 ? 'rejected' : rating ? `${rating} star${rating > 1 ? 's' : ''}` : 'not rated';
+  shot.setAttribute('aria-label', `Photo ${n + 1}, ${words}${color ? ', ' + colors[color][1].toLowerCase() + ' label' : ''}`);
+}
+function choose(n) {
+  if (n < 0 || n >= photos.length) return;
+  const before = at; at = n; show(before); show(at);
+  photos[at].shot.focus({preventScroll: true});
+  const box = photos[at].shot, left = box.offsetLeft - strip.offsetLeft;
+  if (left < strip.scrollLeft || left + box.offsetWidth > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = left - 20;
+}
+function press(key) {
+  const photo = photos[at];
+  if (key === 'ArrowRight') return choose(at + 1), true;
+  if (key === 'ArrowLeft') return choose(at - 1), true;
+  if (/^[0-5]$/.test(key)) photo.rating = +key;
+  else if (key === 'x' || key === 'X') photo.rating = photo.rating < 0 ? 0 : -1;
+  else if (colors[key]) photo.color = photo.color === +key ? 0 : +key;
+  else return false;
+  show(at);
+  const kept = photos.filter(p => p.rating > 0).length, out = photos.filter(p => p.rating < 0).length;
+  said.textContent = `${kept} rated, ${out} rejected, ${photos.length - kept - out} to go.`;
+  return true;
+}
+document.getElementById('bench').addEventListener('keydown', event => {
+  if (!event.metaKey && !event.ctrlKey && !event.altKey && press(event.key)) event.preventDefault();
+});
+const keys = document.getElementById('keys');
+for (const [key, name] of [['ArrowLeft','Previous photo'],['ArrowRight','Next photo'],[],['1','1 star'],['2','2 stars'],['3','3 stars'],['4','4 stars'],['5','5 stars'],['X','Reject'],[],['6','Red label'],['7','Yellow label'],['8','Green label'],['9','Blue label']]) {
+  const button = document.createElement(key ? 'button' : 'span');
+  if (key) {
+    button.type = 'button'; button.setAttribute('aria-label', name); button.title = name;
+    button.textContent = {ArrowLeft: '\u2190', ArrowRight: '\u2192'}[key] || key;
+    if (colors[key]) button.style.borderBottomColor = colors[key][0];
+    button.addEventListener('click', () => { press(key); });
+  } else button.className = 'gap';
+  keys.append(button);
+}
+photos.forEach((_, n) => show(n));
+</script>
+</body>
+</html>
