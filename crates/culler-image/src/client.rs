@@ -208,14 +208,19 @@ impl DecoderPool {
         self.read_sensor(path, Extent::Nothing)
     }
 
-    /// The same as `sensor` for every sensor pixel in a part of the photo, unrotated and
-    /// counted from its corner. The colors that each pixel lacks are
-    /// interpolated.
+    /// The same as `sensor_for` for every sensor pixel in a part of the photo,
+    /// unrotated and counted from its corner. The colors that each pixel lacks are
+    /// filled in.
     ///
     /// Fails if the part is not inside the photo, does not start on even
     /// numbers, or has more than [`crate::MAX_SENSOR_PART`] pixels.
-    pub fn sensor_part(&self, path: &Path, part: Frame) -> Result<Sensor, ImageError> {
-        self.read_sensor(path, Extent::Part(part))
+    pub fn sensor_part(
+        &self,
+        path: &Path,
+        part: Frame,
+        multipliers: [f32; 3],
+    ) -> Result<Sensor, ImageError> {
+        self.read_sensor(path, Extent::Part { part, multipliers })
     }
 
     fn read_sensor(&self, path: &Path, extent: Extent) -> Result<Sensor, ImageError> {

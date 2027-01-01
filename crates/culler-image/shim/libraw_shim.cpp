@@ -524,68 +524,6 @@ int shim_sensor_copy(shim_raw *raw, const float *multipliers, float limit, float
   });
 }
 
-// The filters are those of Malvar, He and Cutler, "High-quality linear
-// interpolation for demosaicing of Bayer-patterned color images" (2004): the
-// mean of the nearest pixels with the wanted color, corrected by how much the
-// pixel's own color bends there. That needs colors that change alike, so they
-// are balanced first.
-int shim_sensor_part(shim_raw *raw, const float *multipliers, uint32_t left, uint32_t top,
-                     uint32_t width, uint32_t height, uint16_t *dst) {
-  return guarded([&]() -> int {
-    const shim_info &info = raw->info;
-    if (!width || !height || uint64_t(left) + width > info.frame_width ||
-        uint64_t(top) + height > info.frame_height || info.frame_width < 4 ||
-        info.frame_height < 4)
-      return LIBRAW_NOT_IMPLEMENTED;
-    if (int err = open_mosaic(raw))
-      return err;
-    const Mosaic mosaic(*raw);
-    // Five rows with two more pixels on each side, balanced.
-    constexpr int64_t reach = 2;
-    const size_t stride = size_t(width) + 2 * reach;
-    std::vector<float> lines(5 * stride);
-    const auto line = [&](int64_t y) { return lines.data() + size_t((y + 5) % 5) * stride + reach; };
-    const auto read = [&](int64_t y) {
-      return read_row(*raw, mosaic, multipliers, left - reach, top + y, stride, line(y) - reach);
-    };
-    for (int64_t y = -reach; y < reach; y++)
-      if (!read(y))
-        return LIBRAW_DATA_ERROR;
-
-    const float scale[3] = {60000 / multipliers[0], 60000 / multipliers[1],
-                            60000 / multipliers[2]};
-    for (int64_t y = 0; y < height; y++) {
-      if (!read(y + reach))
-        return LIBRAW_DATA_ERROR;
-      const float *up2 = line(y - 2), *up = line(y - 1), *row = line(y), *down = line(y + 1),
-                  *down2 = line(y + 2);
-      // Red and green share a row, or blue and green.
-      const int filters[2] = {mosaic.color(top + y, left), mosaic.color(top + y, left + 1)};
-      const int here = filters[0] == 0 || filters[1] == 0 ? 0 : 2;
-      for (int64_t x = 0; x < width; x++, dst += 3) {
-        const int filter = filters[x & 1];
-        const float own = row[x];
-        const float across = row[x - 1] + row[x + 1], along = up[x] + down[x];
-        const float across2 = row[x - 2] + row[x + 2], along2 = up2[x] + down2[x];
-        const float diagonal = up[x - 1] + up[x + 1] + down[x - 1] + down[x + 1];
-        float value[3];
-        if (filter == here) {
-          value[here] = own;
-          value[1] = (4 * own + 2 * (across + along) - across2 - along2) / 8;
-          value[2 - here] = (6 * own + 2 * diagonal - 1.5f * (across2 + along2)) / 8;
-        } else {
-          value[1] = own;
-          value[here] = (5 * own + 4 * across - diagonal - across2 + 0.5f * along2) / 8;
-          value[2 - here] = (5 * own + 4 * along - diagonal - along2 + 0.5f * across2) / 8;
-        }
-        for (int c = 0; c < 3; c++)
-          dst[c] = static_cast<uint16_t>(std::clamp(value[c] * scale[c] + 2000.5f, 0.0f, 65535.0f));
-      }
-    }
-    return 0;
-  });
-}
-
 int shim_levels(shim_raw *raw, const float *multipliers, int32_t left, int32_t top, uint32_t width,
                 uint32_t height, float *dst, uint8_t *colors) {
   return guarded([&]() -> int {

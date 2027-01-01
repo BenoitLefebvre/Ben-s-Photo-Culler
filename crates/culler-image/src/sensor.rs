@@ -2,7 +2,7 @@
 //! the helper process.
 
 use crate::decode::{Budget, Kind, Stop, identify};
-use crate::raw::RawFile;
+use crate::raw::{RawFile, part_bytes};
 use crate::{Frame, ImageError, RawInfo};
 use std::path::Path;
 use std::time::SystemTime;
@@ -39,6 +39,9 @@ pub fn clipped_level([red, green, blue]: [f32; 3]) -> f32 {
 /// whole photo would be too much.
 pub const MAX_SENSOR_PART: u64 = 28_000_000;
 
+/// How many threads fill in colors.
+const THREADS: usize = 4;
+
 /// How much sensor data to read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Extent {
@@ -49,8 +52,9 @@ pub(crate) enum Extent {
         min_edge: u32,
         multipliers: [f32; 3],
     },
-    /// Every pixel in a part of the photo.
-    Part(Frame),
+    /// Every pixel in a part of the photo. Clipped highlights are neutral for the
+    /// white balance.
+    Part { part: Frame, multipliers: [f32; 3] },
     /// No pixels, only what is said about them.
     Nothing,
 }
@@ -67,7 +71,7 @@ impl Extent {
                     && sensor.origin == (0, 0)
                     && (width, height) == (full_width / by, full_height / by)
             }
-            Extent::Part(part) => {
+            Extent::Part { part, .. } => {
                 by == 1
                     && sensor.origin == (part.left, part.top)
                     && (width, height) == (part.width, part.height)
@@ -192,11 +196,11 @@ pub(crate) fn sensor(path: &Path, extent: Extent, budget: &Budget) -> Result<Sen
             budget.check(working_bytes(&info, reduced))?;
             (raw.sensor(reduced)?, (0, 0), reduced)
         }
-        Extent::Part(part) => {
+        Extent::Part { part, multipliers } => {
             check_part(part, full_size)?;
-            let result = 6 * u64::from(part.width) * u64::from(part.height);
-            budget.check(mosaic_bytes(&info) + result)?;
-            let pixels = raw.sensor_part(part, about.multipliers)?;
+            budget.check(mosaic_bytes(&info) + part_bytes(part))?;
+            neutral_for = Some(multipliers);
+            let pixels = raw.piece(part, multipliers, THREADS)?;
             (pixels, (part.left, part.top), 1)
         }
     };
@@ -272,8 +276,6 @@ impl Kept {
     }
 
     pub fn piece(&mut self, piece: &Piece) -> Result<Sensor, ImageError> {
-        /// For filling in colors.
-        const THREADS: usize = 4;
         let Piece {
             by,
             frame,

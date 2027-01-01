@@ -192,7 +192,7 @@ fn a_part_with_every_pixel_agrees_with_half_the_size() {
             height: 1536,
         };
         let balance = [red / green, 1.0, blue / green];
-        let fine = raw.sensor_part(part, balance).unwrap();
+        let fine = raw.piece(part, balance, 4).unwrap();
         for c in 0..3 {
             let mut off = Vec::new();
             let (mut sum, mut expected) = (0.0, 0.0);

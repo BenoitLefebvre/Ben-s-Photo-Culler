@@ -113,7 +113,7 @@ pub(crate) fn write_request(to: &mut impl Write, id: u64, request: &Request) -> 
             allow_large,
         } => match extent {
             Extent::Whole { min_edge } => (4, *min_edge, *allow_large, path.as_path()),
-            Extent::Part(_) => (5, 0, *allow_large, path.as_path()),
+            Extent::Part { .. } => (5, 0, *allow_large, path.as_path()),
             Extent::WholeFor { min_edge, .. } => (6, *min_edge, *allow_large, path.as_path()),
             Extent::Nothing => (7, 0, *allow_large, path.as_path()),
         },
@@ -130,10 +130,11 @@ pub(crate) fn write_request(to: &mut impl Write, id: u64, request: &Request) -> 
             body.extend(modest.to_le_bytes());
         }
         Request::Sensor {
-            extent: Extent::Part(part),
+            extent: Extent::Part { part, multipliers },
             ..
         } => {
             put_frame(&mut body, part);
+            put_three(&mut body, multipliers);
         }
         Request::Keep { stamp, .. } => {
             body.extend(stamp.size.to_le_bytes());
@@ -178,7 +179,10 @@ pub(crate) fn read_request(from: &mut impl Read) -> io::Result<Option<(u64, Requ
         _ => 0,
     };
     let extent = match code {
-        5 => Extent::Part(f.frame()?),
+        5 => Extent::Part {
+            part: f.frame()?,
+            multipliers: f.three()?,
+        },
         6 => Extent::WholeFor {
             min_edge,
             multipliers: f.three()?,
@@ -884,12 +888,15 @@ mod tests {
             },
             Request::Sensor {
                 path: "é".into(),
-                extent: Extent::Part(Frame {
-                    left: 2,
-                    top: 70_000,
-                    width: 5120,
-                    height: 1,
-                }),
+                extent: Extent::Part {
+                    part: Frame {
+                        left: 2,
+                        top: 70_000,
+                        width: 5120,
+                        height: 1,
+                    },
+                    multipliers: [2.1, 1.0, 1.4],
+                },
                 allow_large: false,
             },
             Request::Sensor {
@@ -983,7 +990,10 @@ mod tests {
             Request::Metadata(path()),
             Request::Ping,
             sensor(Extent::Whole { min_edge: 1 }),
-            sensor(Extent::Part(frame)),
+            sensor(Extent::Part {
+                part: frame,
+                multipliers,
+            }),
             sensor(Extent::WholeFor {
                 min_edge: 1,
                 multipliers,

@@ -131,8 +131,8 @@ impl Decoder for Arc<Held> {
         })
     }
 
-    fn sensor_part(&self, path: &Path, _: Frame) -> Result<Sensor, ImageError> {
-        self.sensor_for(path, SIZE.0, [1.0; 3])
+    fn sensor_part(&self, path: &Path, _: Frame, neutral: [f32; 3]) -> Result<Sensor, ImageError> {
+        self.sensor_for(path, SIZE.0, neutral)
     }
 
     fn sharpness(&self, path: &Path) -> Result<Sharpness, ImageError> {

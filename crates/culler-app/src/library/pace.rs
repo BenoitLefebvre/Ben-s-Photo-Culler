@@ -334,8 +334,15 @@ impl Decoder for Noting {
         })
     }
 
-    fn sensor_part(&self, path: &Path, part: Frame) -> Result<Sensor, ImageError> {
-        self.note("sensor, a part".into(), |pool| pool.sensor_part(path, part))
+    fn sensor_part(
+        &self,
+        path: &Path,
+        part: Frame,
+        multipliers: [f32; 3],
+    ) -> Result<Sensor, ImageError> {
+        self.note("sensor, a part".into(), |pool| {
+            pool.sensor_part(path, part, multipliers)
+        })
     }
 
     fn sharpness(&self, path: &Path) -> Result<Sharpness, ImageError> {

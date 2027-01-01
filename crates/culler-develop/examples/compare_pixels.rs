@@ -1,5 +1,5 @@
-//! Compares ways to fill in the colors that a pixel of the sensor lacks: that of
-//! the app, LibRaw's usual one, and one that follows edges.
+//! Compares ways to fill in the colors that a pixel of the sensor lacks: LibRaw's
+//! usual one, and that of the app, which follows edges.
 //!
 //! `cargo run --release -p culler-develop --example compare_pixels <mode> <out> [index]`
 //!
@@ -11,8 +11,8 @@
 //! of the picture of 2560 pixels, and how long they take. `levels` writes the
 //! sharpest piece with every pixel, and the same place with half of them. `crops`
 //! says whether the crop of the sidecar is read with every pixel for the normal
-//! view, and writes that view with both readers; left, top, right and bottom of
-//! another crop can follow. `mosaic` writes squares of 2 x 2 of the sensor, in
+//! view, and writes that view; left, top, right and bottom of another crop can
+//! follow. `mosaic` writes squares of 2 x 2 of the sensor, in
 //! which red and blue are half a pixel away from green.
 
 #[path = "../tests/support/compare.rs"]
@@ -20,6 +20,8 @@
 mod compare;
 #[path = "../tests/support/detail.rs"]
 mod detail;
+#[path = "../tests/support/dng.rs"]
+mod dng;
 
 use compare::{P3_TO_XYZ, ciede2000, to_lab};
 use culler_develop::{
@@ -29,6 +31,7 @@ use culler_develop::{
 use culler_image::raw::RawFile;
 use culler_image::{DecoderPool, Frame, PixelBuf, Sensor, SensorBuf};
 use culler_xmp::Develop;
+use dng::dng_of;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -120,10 +123,10 @@ fn develop(photo: &Photo, about: &Sensor, pixels: SensorBuf, for_export: bool) -
     develop_raw(&sensor, &geometry, &params, edge, with_lens).expect("a known camera")
 }
 
-const WAYS: [&str; 3] = ["own", "libraw-balanced", "edges"];
+const WAYS: [&str; 2] = ["libraw-balanced", "edges"];
 
 /// Every pixel in each of the `WAYS`.
-fn read(raw: &Path, multipliers: [f32; 3]) -> [SensorBuf; 3] {
+fn read(raw: &Path, multipliers: [f32; 3]) -> [SensorBuf; 2] {
     let mut file = RawFile::open(raw).unwrap();
     let frame = file.info().frame;
     let whole = Frame {
@@ -131,20 +134,18 @@ fn read(raw: &Path, multipliers: [f32; 3]) -> [SensorBuf; 3] {
         top: 0,
         ..frame
     };
-    let own = file.sensor_part(whole, multipliers).unwrap();
-    let mut file = RawFile::open(raw).unwrap();
     let libraw = file.every_pixel(3, multipliers, || {}).unwrap();
     let mut file = RawFile::open(raw).unwrap();
     let mut edges = SensorBuf {
-        width: own.width,
-        height: own.height,
+        width: whole.width,
+        height: whole.height,
         rgb: Vec::new(),
     };
     let start = Instant::now();
-    for top in (0..own.height).step_by(1024) {
+    for top in (0..whole.height).step_by(1024) {
         let strip = Frame {
             top,
-            height: 1024.min(own.height - top),
+            height: 1024.min(whole.height - top),
             ..whole
         };
         edges
@@ -152,7 +153,7 @@ fn read(raw: &Path, multipliers: [f32; 3]) -> [SensorBuf; 3] {
             .extend(file.piece(strip, multipliers, 4).unwrap().rgb);
     }
     eprintln!("{:.2} s for all pixels", start.elapsed().as_secs_f64());
-    [own, libraw, edges]
+    [libraw, edges]
 }
 
 fn pixels(photo: &Photo, about: &Sensor, out: &Path) {
@@ -204,7 +205,7 @@ fn whole_photo(photo: &Photo, about: &Sensor) {
         };
         let large = match sensor_part(full, &g, EDGE) {
             Some(part) => {
-                let pixels = file.sensor_part(part, white).unwrap();
+                let pixels = file.piece(part, white, 4).unwrap();
                 sensor(pixels, (part.left, part.top), 1)
             }
             None => {
@@ -319,46 +320,35 @@ fn crops(photo: &Photo, about: &Sensor, out: &Path, edges: &[String]) {
     let mut file = RawFile::open(&photo.raw).unwrap();
     // Unpacks it, which both need.
     file.sensor_for(8, white).unwrap();
-    let mut made = Vec::new();
-    for is_new in [false, true] {
-        let (mut reading, mut developing) = (Vec::new(), Vec::new());
-        let mut image = None;
-        for _ in 0..ROUNDS {
-            let start = Instant::now();
-            let pixels = match is_new {
-                true => file.piece(part, white, 4),
-                false => file.sensor_part(part, about.multipliers),
-            };
-            let sensor = Sensor {
-                pixels: pixels.unwrap(),
-                origin: (part.left, part.top),
-                reduced: 1,
-                neutral_for: is_new.then_some(white),
-                ..about.clone()
-            };
-            reading.push(start.elapsed().as_secs_f64());
-            let start = Instant::now();
-            image = develop_raw(&sensor, &g, &params, Some(EDGE), with_lens);
-            developing.push(start.elapsed().as_secs_f64());
-        }
-        reading.sort_by(f64::total_cmp);
-        developing.sort_by(f64::total_cmp);
-        let image = image.unwrap();
-        let name = if is_new { "new" } else { "now" };
-        let file = format!("crop-{name}-{}x{}.rgb", image.width, image.height);
-        std::fs::write(out.join(file), &image.rgb).unwrap();
-        made.push((reading[ROUNDS / 2], developing[ROUNDS / 2], image));
+    let (mut reading, mut developing) = (Vec::new(), Vec::new());
+    let mut image = None;
+    for _ in 0..ROUNDS {
+        let start = Instant::now();
+        let sensor = Sensor {
+            pixels: file.piece(part, white, 4).unwrap(),
+            origin: (part.left, part.top),
+            reduced: 1,
+            neutral_for: Some(white),
+            ..about.clone()
+        };
+        reading.push(start.elapsed().as_secs_f64());
+        let start = Instant::now();
+        image = develop_raw(&sensor, &g, &params, Some(EDGE), with_lens);
+        developing.push(start.elapsed().as_secs_f64());
     }
-    let [(now_read, now_made, now), (new_read, new_made, new)] = &made[..] else {
-        unreachable!();
-    };
-    let all = [0.0, 0.0, 1.0, 1.0];
-    let (a, b) = (mean(now, all), mean(new, all));
+    reading.sort_by(f64::total_cmp);
+    developing.sort_by(f64::total_cmp);
+    let image = image.unwrap();
+    let file = format!("crop-{}x{}.rgb", image.width, image.height);
+    std::fs::write(out.join(file), &image.rgb).unwrap();
     println!(
-        "{}: {size:?} every pixel, thumbnail {thumbnail}, {:.1} MP; reading {now_read:.2} -> \
-         {new_read:.2} s, developing {now_made:.2} -> {new_made:.2} s; mean {a:.2?} -> {b:.2?}",
+        "{}: {size:?} every pixel, thumbnail {thumbnail}, {:.1} MP; reading {:.2} s, developing \
+         {:.2} s; mean {:.2?}",
         about.model,
         f64::from(part.width) * f64::from(part.height) / 1e6,
+        reading[ROUNDS / 2],
+        developing[ROUNDS / 2],
+        mean(&image, [0.0, 0.0, 1.0, 1.0]),
     );
 }
 
@@ -554,74 +544,4 @@ fn truth(photo: &Photo, about: &Sensor, by: u32, out: &Path) {
             100.0 * counts[1] as f64 / counts[0] as f64
         );
     }
-}
-
-/// A RAW file that has one color of each pixel, red first.
-fn dng_of(pixels: &SensorBuf, about: &Sensor) -> Vec<u8> {
-    let (width, height) = (pixels.width, pixels.height);
-    let words =
-        |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
-    let halves =
-        |values: &[u16]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
-    let ratios = |values: &[f32]| -> Vec<u8> {
-        let values = values.iter().map(|v| (v * 10_000.0).round() as i32);
-        values
-            .flat_map(|v| [v.to_le_bytes(), 10_000_i32.to_le_bytes()])
-            .flatten()
-            .collect()
-    };
-    const AT: u32 = 4096;
-    let neutral = about.multipliers.map(|m| 1.0 / m);
-    let entries: Vec<(u16, u16, Vec<u8>)> = vec![
-        (254, 4, words(&[0])),
-        (256, 4, words(&[width])),
-        (257, 4, words(&[height])),
-        (258, 3, halves(&[16])),
-        (259, 3, halves(&[1])),
-        (262, 3, halves(&[32803])),
-        (271, 2, b"Foo Cameras\0".to_vec()),
-        (272, 2, b"X-1\0".to_vec()),
-        (273, 4, words(&[AT])),
-        (274, 3, halves(&[1])),
-        (277, 3, halves(&[1])),
-        (278, 4, words(&[height])),
-        (279, 4, words(&[width * height * 2])),
-        (33421, 3, halves(&[2, 2])),
-        (33422, 1, vec![0, 1, 1, 2]),
-        (50706, 1, vec![1, 4, 0, 0]),
-        (50708, 2, b"Foo Cameras X-1\0".to_vec()),
-        (50714, 4, words(&[2000])),
-        (50717, 4, words(&[62000])),
-        (50721, 10, ratios(about.cam_xyz.as_flattened())),
-        (50728, 5, ratios(&neutral)),
-        (50778, 3, halves(&[21])),
-    ];
-    let mut out = b"II*\0\x08\0\0\0".to_vec();
-    out.extend((entries.len() as u16).to_le_bytes());
-    let mut values = Vec::new();
-    let values_at = 8 + 2 + entries.len() * 12 + 4;
-    for (tag, kind, bytes) in &entries {
-        let size = [0, 1, 1, 2, 4, 8, 0, 0, 0, 0, 8][usize::from(*kind)];
-        out.extend(tag.to_le_bytes());
-        out.extend(kind.to_le_bytes());
-        out.extend(((bytes.len() / size) as u32).to_le_bytes());
-        let mut value = bytes.clone();
-        if value.len() > 4 {
-            value = words(&[(values_at + values.len()) as u32]);
-            values.extend(bytes);
-            values.resize(values.len().next_multiple_of(2), 0);
-        }
-        value.resize(4, 0);
-        out.extend(value);
-    }
-    out.extend([0; 4]);
-    out.extend(values);
-    assert!(out.len() <= AT as usize);
-    out.resize(AT as usize, 0);
-    let pixels = pixels.rgb.as_chunks::<3>().0;
-    out.extend(pixels.iter().enumerate().flat_map(|(i, pixel)| {
-        let (x, y) = (i % width as usize, i / width as usize);
-        pixel[(x & 1) + (y & 1)].to_le_bytes()
-    }));
-    out
 }

@@ -37,7 +37,12 @@ pub(crate) trait Decoder: Send + Sync {
         min_edge: u32,
         multipliers: [f32; 3],
     ) -> Result<Sensor, ImageError>;
-    fn sensor_part(&self, path: &Path, part: Frame) -> Result<Sensor, ImageError>;
+    fn sensor_part(
+        &self,
+        path: &Path,
+        part: Frame,
+        multipliers: [f32; 3],
+    ) -> Result<Sensor, ImageError>;
     fn sharpness(&self, path: &Path) -> Result<Sharpness, ImageError>;
     fn modest_sharpness(&self, path: &Path, most: u64) -> Result<Measured, ImageError>;
 }
@@ -68,8 +73,13 @@ impl Decoder for DecoderPool {
         self.sensor_for(path, min_edge, multipliers)
     }
 
-    fn sensor_part(&self, path: &Path, part: Frame) -> Result<Sensor, ImageError> {
-        self.sensor_part(path, part)
+    fn sensor_part(
+        &self,
+        path: &Path,
+        part: Frame,
+        multipliers: [f32; 3],
+    ) -> Result<Sensor, ImageError> {
+        self.sensor_part(path, part, multipliers)
     }
 
     fn sharpness(&self, path: &Path) -> Result<Sharpness, ImageError> {
@@ -417,7 +427,7 @@ impl Tools {
         };
         let geometry = geometry(&job.recipe, colors.orientation);
         let sensor = match sensor_part(colors.full_size, &geometry, edge) {
-            Some(part) => self.decoder.sensor_part(path, part),
+            Some(part) => self.decoder.sensor_part(path, part, multipliers),
             None => {
                 let edge = sensor_edge(colors.full_size, &geometry, edge);
                 self.decoder.sensor_for(path, edge, multipliers)
@@ -588,6 +598,8 @@ mod tests {
         asked: Mutex<Vec<Asked>>,
         model: &'static str,
         failure: Option<Failure>,
+        /// The white balance for which sensor data was asked for last.
+        neutral_for: Mutex<Option<[f32; 3]>>,
         /// What decoding takes, in bytes.
         takes: u64,
         /// How often it was more than allowed.
@@ -602,6 +614,7 @@ mod tests {
                 asked: Mutex::default(),
                 model: "EOS R5 Mark II",
                 failure: None,
+                neutral_for: Mutex::default(),
                 takes: 0,
                 refused: AtomicUsize::new(0),
                 reading: Box::new(|| {}),
@@ -708,9 +721,18 @@ mod tests {
             })
         }
 
-        fn sensor_part(&self, _: &Path, part: Frame) -> Result<Sensor, ImageError> {
+        fn sensor_part(
+            &self,
+            _: &Path,
+            part: Frame,
+            multipliers: [f32; 3],
+        ) -> Result<Sensor, ImageError> {
             self.note(Asked::Part(part));
-            self.read(part, 1)
+            *self.neutral_for.lock().unwrap() = Some(multipliers);
+            Ok(Sensor {
+                neutral_for: Some(multipliers),
+                ..self.read(part, 1)?
+            })
         }
 
         fn sharpness(&self, _: &Path) -> Result<Sharpness, ImageError> {
@@ -969,7 +991,11 @@ mod tests {
         };
         let develop = Develop {
             crop: Some(crop),
-            ..bright()
+            ..edits(&[
+                ("WhiteBalance", "Custom"),
+                ("Temperature", "3200"),
+                ("Tint", "10"),
+            ])
         };
         let (image, _) = bench.pixels(Size::Grid, Look::Developed, &develop);
         assert_eq!((image.width, image.height), (300, 200));
@@ -980,6 +1006,11 @@ mod tests {
             height: 280,
         };
         assert_eq!(bench.asked(), [Asked::Colors, Asked::Part(part)]);
+        // Clipped highlights are neutral for the edits, not for the camera.
+        let camera = bench.decoder.sensor(SensorBuf::default(), (0, 0), 0);
+        let white = white_balance(&camera, &Params::from_develop(&develop));
+        assert_ne!(white, Some(camera.multipliers));
+        assert_eq!(*bench.decoder.neutral_for.lock().unwrap(), white);
     }
 
     /// Reading takes a second, so it is not done in vain.

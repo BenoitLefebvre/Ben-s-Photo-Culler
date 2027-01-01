@@ -818,6 +818,7 @@ dependencies = [
  "image",
  "libc",
  "rayon",
+ "tempfile",
 ]
 
 [[package]]

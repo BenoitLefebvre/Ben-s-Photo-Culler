@@ -20,7 +20,7 @@ use crate::jobs::{Facts, Look, Origin, Recipe, Size, Source};
 
 /// Part of every key. Raise it when the same photo and edits give other pixels
 /// than before.
-const RENDERER_VERSION: u32 = 2;
+const RENDERER_VERSION: u32 = 3;
 
 const QUALITY: u8 = 92;
 
