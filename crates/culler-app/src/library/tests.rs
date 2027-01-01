@@ -355,6 +355,7 @@ fn room_for_developing_is_not_made_on_screen() {
         cache: Cache::new(1),
         outbox: Arc::clone(&library.tools.outbox),
         images: Mutex::new(Memory::new(1_500_000_000)),
+        closeups: Closeups::default(),
     });
     library.set_priority(Some(ids[0]), &ids[1..2], &ids[2..3]);
     // Each counts, but the test itself needs the memory only once.

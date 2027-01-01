@@ -61,6 +61,7 @@ mod held;
 mod marks;
 pub(crate) mod memory;
 mod moved;
+mod pieces;
 mod ratings;
 mod rejects;
 mod sharpness;
@@ -83,7 +84,7 @@ use culler_image::{DecoderPool, Metadata, PixelBuf};
 
 use crate::cache::Cache;
 use crate::files::{FileWorker, TrashCan};
-use crate::jobs::{Decoder, Finished, Outbox, Problem, Queue, Task, Tools, work};
+use crate::jobs::{Closeups, Decoder, Finished, Outbox, Problem, Queue, Task, Tools, work};
 pub use crate::jobs::{Look, Origin, Size};
 use crate::moved::{Shared, lock};
 use crate::sidecars::SidecarStore;
@@ -97,6 +98,7 @@ pub use framing::Focus;
 pub(crate) use held::HeldEvent;
 use memory::{ImageKey, Memory};
 pub(crate) use moved::Places;
+pub(crate) use pieces::Close;
 pub use ratings::UnsavedChange;
 use ratings::{DueRetry, Ratings};
 
@@ -253,6 +255,7 @@ impl Library {
             decoder,
             cache: Cache::new(cfg.compressed_limit),
             images: Mutex::new(Memory::new(cfg.memory_limit)),
+            closeups: Closeups::default(),
             outbox: Arc::clone(&outbox),
         });
         for _ in 0..workers {
@@ -345,13 +348,17 @@ impl Library {
     /// Shows another folder, or the same one from the start. Its photos appear
     /// after a later `poll`, with new ids. Changes made before are still saved.
     pub fn open(&mut self, folder: PathBuf, recursive: bool) {
+        self.tools.closeups.end_all();
         self.tools.queue.clear();
         self.ratings.unlist_all();
         self.photos.clear();
         self.index.clear();
         self.states.clear();
         self.ids.clear();
-        self.change_images(|images| images.retain(|_| false));
+        self.change_images(|images| {
+            images.retain(|_| false);
+            images.retain_pieces(|_| false);
+        });
         self.undo.forget_marks();
         self.ratings.take_news();
         self.learned.clear();
@@ -442,6 +449,10 @@ impl Library {
             return ImageState::Missing;
         };
         let revision = state.image_revision;
+        if size == Size::Full {
+            // Every pixel of it takes as much memory as the unpacked photo.
+            self.tools.closeups.end(id);
+        }
         let look = match state.look(look) {
             Look::Developed => Look::Edited,
             look => look,
@@ -482,6 +493,10 @@ impl Library {
                 ImageState::Failed(fault.unwrap_or_else(|| "the folder is not available".into()))
             }
             Some(Problem::Decoder(_)) => ImageState::Missing,
+            None if look == Look::Edited && self.keeps_developed(id, size) => {
+                self.request(id, index, Task::Image(size, Look::Developed), true);
+                ImageState::Loading
+            }
             None => {
                 self.request(id, index, Task::Image(size, look), true);
                 ImageState::Loading
@@ -562,6 +577,8 @@ impl Library {
                 images.set_shown(on_screen, near.iter().copied());
             }
         });
+        let closely: Vec<_> = focused.iter().chain(with_full).copied().collect();
+        self.tools.closeups.leave_all_but(&closely);
         if is_same {
             return false;
         }
@@ -724,6 +741,7 @@ impl Library {
 
     fn save_all(&mut self) -> bool {
         self.is_closed = true;
+        self.tools.closeups.end_all();
         self.close_files();
         // It may wait for another app, which is not heard of any more.
         self.settle_repair();

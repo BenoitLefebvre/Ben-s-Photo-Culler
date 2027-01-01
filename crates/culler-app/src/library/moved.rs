@@ -114,6 +114,7 @@ impl Library {
                 && self.tools.queue.take_doubt(id)
             {
                 state.start_over(revision);
+                self.tools.closeups.end(id);
                 self.ratings.await_embedded(primary);
             }
             self.fill(id);
@@ -387,12 +388,14 @@ impl Library {
             }
         }
         self.tools.queue.relocate(id, &source);
+        self.tools.closeups.moved_to(id, source.path.clone());
         state.source = source;
         // What was read since the file left may be of another one that took its
         // name, or an error because there was none.
         if self.tools.queue.take_doubt(id) || !is_same {
             photo.problem = None;
             state.start_over(revision);
+            self.tools.closeups.end(id);
             self.ratings.await_embedded(&to.primary);
         }
         true

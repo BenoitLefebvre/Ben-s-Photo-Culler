@@ -13,6 +13,13 @@ const USUAL_SIZE: (u32, u32) = (8200, 5500);
 /// What each pixel of a RAW file takes while all of them are developed.
 pub(crate) const FULL_RAW: usize = 14;
 
+/// What a photo takes that is kept unpacked, for each of its pixels, with those that
+/// are not shown.
+pub(crate) const MOSAIC: f32 = 2.2;
+
+/// What making pieces takes: 42 bytes for each of the pixels that are read at a time.
+pub(crate) const FOR_PIECES: usize = 8_000_000 * 42;
+
 /// The most bytes that `job` takes at one time, for the usual files if the decoder
 /// has not said it yet. The numbers for RAW files were measured with 45 and 102
 /// megapixels.
@@ -22,6 +29,9 @@ pub(super) fn bytes(job: &Job) -> usize {
     let kind = kind_of(&job.source.path);
     match job.task {
         Task::Metadata => 10_000_000,
+        // What it takes in the end counts as held in memory already.
+        Task::Keep => 10_000_000,
+        Task::Pieces => FOR_PIECES,
         Task::Sharpness => sharpness(job, kind, (width, height)),
         // The sensor data, and from 2560 pixels on also what is made of it.
         Task::Image(size, Look::Developed) => {

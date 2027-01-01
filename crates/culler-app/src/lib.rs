@@ -1,6 +1,8 @@
 //! The culling application, as a library so that its parts can be tested.
 
 #![deny(unsafe_code)]
+// Until the window shows pieces of photos.
+#![allow(dead_code, unused_imports)]
 
 pub mod app;
 pub mod bench;

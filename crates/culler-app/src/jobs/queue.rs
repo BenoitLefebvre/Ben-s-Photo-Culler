@@ -32,6 +32,8 @@ type JobKey = (PhotoId, Task);
 /// that it is done alone: two would go over the app's limit of 4 GB once the
 /// images held in memory have reached theirs.
 const LARGE_LIMIT: usize = 2;
+/// How many photos are unpacked at once to be kept.
+const MOST_KEEPING: usize = 2;
 
 /// How many workers may do what nobody is waiting for.
 struct Limits {
@@ -93,6 +95,9 @@ struct State {
     /// Those that develop a RAW, and whether one does so at `Size::Large`.
     developing: usize,
     developing_large: bool,
+    /// How many photos are being unpacked, and whether pieces are being made.
+    keeping: usize,
+    makes_pieces: bool,
     /// What each job being done takes.
     taken: Vec<Taken>,
     /// The bytes of images that must stay in memory.
@@ -133,13 +138,18 @@ pub(crate) enum Place {
     /// Like `Ahead`, but only while there is nothing else to do, and by few
     /// workers.
     Spare,
+    /// Unpacks a RAW, in a helper of its own. It mostly waits for the drive and one
+    /// processor.
+    Keeping,
+    /// Makes pieces of a RAW.
+    Pieces,
 }
 
 impl Place {
     fn is_ahead(self) -> bool {
         match self {
             Self::Ahead | Self::LargeAhead | Self::Spare => true,
-            Self::Now | Self::LargeNow => false,
+            Self::Now | Self::LargeNow | Self::Keeping | Self::Pieces => false,
             Self::Developing { is_ahead, .. } => is_ahead,
         }
     }
@@ -152,8 +162,8 @@ impl Place {
     /// What it uses of `LARGE_LIMIT`.
     fn share(self) -> usize {
         match self {
-            Self::Now | Self::Ahead | Self::Spare => 0,
-            Self::LargeNow | Self::LargeAhead => 1,
+            Self::Now | Self::Ahead | Self::Spare | Self::Keeping => 0,
+            Self::LargeNow | Self::LargeAhead | Self::Pieces => 1,
             Self::Developing { share, .. } => share,
         }
     }
@@ -169,6 +179,8 @@ impl Waiting {
             Task::Image(Size::Full, _) if is_ahead => Place::LargeAhead,
             Task::Image(Size::Full, _) => Place::LargeNow,
             Task::Sharpness if self.job.needs <= LARGE_IMAGE => Place::Spare,
+            Task::Keep => Place::Keeping,
+            Task::Pieces => Place::Pieces,
             _ => match (self.job.needs > LARGE_IMAGE, is_ahead) {
                 (true, true) => Place::LargeAhead,
                 (true, false) => Place::LargeNow,
@@ -203,7 +215,13 @@ impl State {
                 room = 0;
                 continue;
             }
-            if matches!(place, Place::Developing { .. }) && self.busy >= limits.ahead {
+            let is_last = self.busy >= limits.ahead;
+            if (place == Place::Keeping && (self.keeping >= MOST_KEEPING || is_last))
+                || (place == Place::Pieces && self.makes_pieces)
+            {
+                continue;
+            }
+            if matches!(place, Place::Developing { .. } | Place::Pieces) && is_last {
                 if is_ahead {
                     continue;
                 }
@@ -271,6 +289,8 @@ impl State {
         self.large += place.share();
         self.developing += usize::from(matches!(place, Place::Developing { .. }));
         self.developing_large |= place.develops_large();
+        self.keeping += usize::from(place == Place::Keeping);
+        self.makes_pieces |= place == Place::Pieces;
         self.ahead += usize::from(place.is_ahead());
         self.large_ahead |= place.is_ahead() && place.share() > 0;
     }
@@ -281,6 +301,8 @@ impl State {
         self.large -= place.share();
         self.developing -= usize::from(matches!(place, Place::Developing { .. }));
         self.developing_large &= !place.develops_large();
+        self.keeping -= usize::from(place == Place::Keeping);
+        self.makes_pieces &= place != Place::Pieces;
         self.ahead -= usize::from(place.is_ahead());
         self.large_ahead &= !(place.is_ahead() && place.share() > 0);
     }
@@ -294,7 +316,9 @@ impl State {
             _ if job.task == Task::Sharpness => (Rank::Background, 2),
             Some(&place) => match (self.beside.get(&job.photo), job.task) {
                 // It may never be looked at so closely.
-                (Some(&position), Task::Image(Size::Full, _)) => (Rank::Near, position),
+                (Some(&position), Task::Image(Size::Full, _) | Task::Keep | Task::Pieces) => {
+                    (Rank::Near, position)
+                }
                 // Before the thumbnails: it is looked at next, and gives one too.
                 (Some(&position), Task::Image(Size::Large, Look::Developed)) => {
                     (Rank::Visible, position)
@@ -312,7 +336,9 @@ impl State {
             _ if job.task == Task::Sharpness => 1,
             _ if job.task.is_developing() => 2,
             // Every photo on screen is there before one of them gets every pixel.
-            Rank::Visible if job.task.is_full() => 1,
+            Rank::Visible if job.task.is_full() || job.task == Task::Keep => 1,
+            // Each needs its large image first.
+            _ if job.task == Task::Pieces => 3,
             _ => 0,
         };
         let order = (rank, delay, position, job.task.step(), self.arrivals);
@@ -457,7 +483,7 @@ impl Queue {
                     key,
                     revision: job.revision,
                     bytes,
-                    is_quick: place.share() == 0 && place != Place::Spare,
+                    is_quick: place.share() == 0 && !matches!(place, Place::Spare | Place::Keeping),
                 };
                 state.taken.push(taken);
                 if place.share() > 0 || state.first_allowed(&self.limits).is_some() {
@@ -574,6 +600,22 @@ impl Queue {
         first.is_some_and(|(order, first)| order.0 == Rank::Focused && first.job.photo != job.photo)
     }
 
+    /// Whether the large image of another photo on screen waits or is being made.
+    /// That gives way to all work for the photo with the focus, and would have to
+    /// begin again.
+    pub fn others_wait(&self, photo: PhotoId) -> bool {
+        let state = self.lock();
+        let is_on_screen = |photo: &PhotoId| {
+            let place = state.ranks.get(photo);
+            place.is_some_and(|(rank, _)| *rank <= Rank::Visible)
+        };
+        let waiting = state.orders.keys();
+        let mut jobs = waiting.chain(state.started.keys().map(|(key, _)| key));
+        jobs.any(|(other, task)| {
+            *other != photo && matches!(task, Task::Image(Size::Large, _)) && is_on_screen(other)
+        })
+    }
+
     /// Whether a job is waiting or being done, for any revision.
     pub fn contains(&self, photo: PhotoId, task: Task) -> bool {
         let state = self.lock();
@@ -686,6 +728,8 @@ impl Queue {
             large: state.large,
             developing: state.developing,
             developing_large: state.developing_large,
+            keeping: state.keeping,
+            makes_pieces: state.makes_pieces,
             taken: std::mem::take(&mut state.taken),
             held: state.held,
             ..State::default()
@@ -900,6 +944,87 @@ mod tests {
         assert_eq!(counts, [0; 4]);
         assert_eq!((state.developing, state.work()), (0, 0));
         assert!(!state.large_ahead && !state.developing_large);
+    }
+
+    /// The large image has the brightness that pieces need.
+    #[test]
+    fn a_photo_is_unpacked_beside_its_large_image_and_gets_pieces_after_it() {
+        let queue = Queue::new(8);
+        queue.prioritize(Some(PhotoId(1)), &[], &[]);
+        for task in [Task::Pieces, Task::Keep, RAW_LARGE] {
+            queue.put(job(1, task), true);
+        }
+        let first = take_all(&queue);
+        let tasks: Vec<_> = first.iter().map(|(job, _)| job.task).collect();
+        assert_eq!(tasks, [Task::Keep, RAW_LARGE]);
+        for (job, place) in &first {
+            queue.done(job, *place);
+        }
+        let next = take_all(&queue);
+        assert_eq!(next[0].0.task, Task::Pieces);
+        queue.done(&next[0].0, next[0].1);
+        assert_all_ended(&queue);
+    }
+
+    #[test]
+    fn of_four_photos_two_are_unpacked_and_one_gets_pieces_at_a_time() {
+        let queue = Queue::new(8);
+        queue.prioritize(Some(PhotoId(1)), &ids(&[2, 3, 4]), &[]);
+        for task in [Task::Keep, Task::Pieces] {
+            for photo in 1..5 {
+                queue.put(job(photo, task), true);
+            }
+        }
+        let taken = take_all(&queue);
+        let of = |task| -> Vec<_> {
+            let found = taken.iter().filter(|(job, _)| job.task == task);
+            found.map(|(job, _)| job.photo.0).collect()
+        };
+        assert_eq!(of(Task::Keep), [1, 2]);
+        assert_eq!(of(Task::Pieces), [1]);
+        // What they count stays when another folder is opened.
+        queue.clear();
+        queue.put(job(7, Task::Keep), true);
+        queue.put(job(7, Task::Pieces), true);
+        assert!(take_all(&queue).is_empty());
+        for (job, place) in &taken {
+            queue.done(job, *place);
+        }
+        assert_eq!(take_all(&queue).len(), 2);
+    }
+
+    #[test]
+    fn what_is_around_waits_for_others_on_screen() {
+        let queue = Queue::new(8);
+        queue.prioritize(Some(PhotoId(1)), &ids(&[2]), &ids(&[3]));
+        queue.put(job(1, RAW_LARGE), true);
+        queue.put(job(2, RAW_GRID), true);
+        queue.put(job(3, RAW_LARGE), true);
+        assert!(!queue.others_wait(PhotoId(1)));
+        queue.put(job(2, RAW_LARGE), true);
+        assert!(queue.others_wait(PhotoId(1)));
+        assert!(queue.others_wait(PhotoId(4)));
+        // Nor does it make the other one begin again.
+        queue.drop_task(RAW_GRID);
+        queue.drop_task(RAW_LARGE);
+        queue.put(job(2, RAW_LARGE), true);
+        assert_eq!(queue.next().unwrap().0.photo, PhotoId(2));
+        assert!(queue.others_wait(PhotoId(1)));
+    }
+
+    #[test]
+    fn looking_closely_leaves_a_worker_for_the_next_photo() {
+        for task in [Task::Keep, Task::Pieces] {
+            let queue = Queue::new(2);
+            queue.prioritize(Some(PhotoId(1)), &[], &[]);
+            queue.put(job(1, GRID), true);
+            let busy = take_all(&queue);
+            queue.put(job(1, task), true);
+            assert!(take_all(&queue).is_empty(), "{task:?}");
+            queue.put(job(1, LARGE), true);
+            assert_eq!(queue.next().unwrap().0.task, LARGE);
+            queue.done(&busy[0].0, busy[0].1);
+        }
     }
 
     /// Measuring takes a moment for each photo, developing a second and more.

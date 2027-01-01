@@ -9,11 +9,12 @@ use std::time::{Duration, Instant};
 
 use culler_core::FileKind;
 use culler_image::{
-    Decoded, DecoderPool, Frame, ImageError, Measured, Metadata, Modest, Sensor, Sharpness, Want,
+    Decoded, DecoderPool, FileStamp, Frame, ImageError, Measured, Metadata, Modest, Sensor,
+    Sharpness, Want,
 };
 
 use super::*;
-use crate::jobs::Decoder;
+use crate::jobs::{Decoder, Kept};
 
 /// How often each sample is in the folder.
 const COPIES: usize = 4;
@@ -351,6 +352,10 @@ impl Decoder for Noting {
 
     fn modest_sharpness(&self, path: &Path, most: u64) -> Result<Measured, ImageError> {
         self.note("sharpness".into(), |pool| pool.modest_sharpness(path, most))
+    }
+
+    fn kept(&self, path: &Path, stamp: FileStamp) -> Box<dyn Kept> {
+        Decoder::kept(&self.pool, path, stamp)
     }
 }
 

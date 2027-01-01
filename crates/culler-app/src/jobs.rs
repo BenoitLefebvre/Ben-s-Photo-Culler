@@ -1,6 +1,7 @@
 //! What the worker threads have to do, and in what order.
 
 mod estimate;
+mod pieces;
 mod queue;
 mod render;
 
@@ -22,7 +23,10 @@ use crate::moved::{Gate, Moved};
 use crate::sidecars::SidecarEvent;
 use crate::watch::Changes;
 
-pub(crate) use estimate::FULL_RAW;
+pub(crate) use estimate::{FOR_PIECES, FULL_RAW, MOSAIC};
+pub(crate) use pieces::{
+    AT_REST, Area, Closeup, Closeups, Kept, Piece, PieceKey, SIDE as PIECE, Trouble, Wish,
+};
 pub(crate) use queue::{MOST_FOR_FULL, Place, Queue};
 pub(crate) use render::{Decoder, Tools, work};
 
@@ -145,9 +149,13 @@ pub(crate) enum Task {
     Metadata,
     Sharpness,
     Image(Size, Look),
+    /// Unpacks the RAW of a photo that is looked at closely.
+    Keep,
+    /// Develops pieces of it with every pixel, or with half of them.
+    Pieces,
 }
 
-const TASKS: [Task; 11] = [
+const TASKS: [Task; 13] = [
     Task::Image(Size::Grid, Look::Edited),
     Task::Image(Size::Grid, Look::Original),
     Task::Image(Size::Large, Look::Edited),
@@ -159,6 +167,8 @@ const TASKS: [Task; 11] = [
     Task::Image(Size::Full, Look::Original),
     Task::Image(Size::Full, Look::Developed),
     Task::Sharpness,
+    Task::Keep,
+    Task::Pieces,
 ];
 
 impl Task {
@@ -168,13 +178,15 @@ impl Task {
         match self {
             // The large one brings the thumbnail, for which the file would have
             // to be read once more.
-            Self::Image(Size::Grid, Look::Developed) => 5,
+            Self::Image(Size::Grid, Look::Developed) => 6,
             Self::Image(_, Look::Developed) => 4,
             Self::Image(Size::Grid, _) => 0,
             Self::Image(Size::Large, _) => 1,
             Self::Metadata => 2,
-            Self::Image(Size::Full, _) => 3,
+            Self::Image(Size::Full, _) | Self::Keep => 3,
             Self::Sharpness => 4,
+            // They have the brightness of the large one.
+            Self::Pieces => 5,
         }
     }
 
@@ -254,6 +266,12 @@ pub(crate) enum Finished {
     Sharpness {
         job: Job,
         result: Result<Sharpness, Problem>,
+    },
+    /// No more is done for a photo that is looked at closely, for now. The pieces
+    /// are in memory already.
+    Closeup {
+        job: Job,
+        result: Result<(), Trouble>,
     },
     Folder {
         /// Which `open` this belongs to.

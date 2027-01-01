@@ -13,14 +13,14 @@ use culler_develop::{
     white_balance,
 };
 use culler_image::{
-    Decoded, DecoderPool, Frame, ImageError, Measured, Metadata, Modest, PixelBuf, Sensor,
-    Sharpness, Want,
+    Decoded, DecoderPool, FileStamp, Frame, ImageError, KeptRaw, Measured, Metadata, Modest,
+    PixelBuf, Sensor, Sharpness, Want,
 };
 use culler_xmp::XmpData;
 
 use super::{
-    Facts, Finished, Job, Look, Made, Origin, Outbox, Place, Problem, Queue, Recipe, Size, Source,
-    Task, estimate,
+    Closeups, Facts, Finished, Job, Kept, Look, Made, Origin, Outbox, Place, Problem, Queue,
+    Recipe, Size, Source, Task, Trouble, estimate,
 };
 use crate::cache::{self, Cache};
 use crate::clipping::Marks;
@@ -46,6 +46,8 @@ pub(crate) trait Decoder: Send + Sync {
     ) -> Result<Sensor, ImageError>;
     fn sharpness(&self, path: &Path) -> Result<Sharpness, ImageError>;
     fn modest_sharpness(&self, path: &Path, most: u64) -> Result<Measured, ImageError>;
+    /// A helper that will keep this RAW unpacked. It is not read yet.
+    fn kept(&self, path: &Path, stamp: FileStamp) -> Box<dyn Kept>;
 }
 
 impl Decoder for DecoderPool {
@@ -90,6 +92,10 @@ impl Decoder for DecoderPool {
     fn modest_sharpness(&self, path: &Path, most: u64) -> Result<Measured, ImageError> {
         self.modest_sharpness(path, most)
     }
+
+    fn kept(&self, path: &Path, stamp: FileStamp) -> Box<dyn Kept> {
+        Box::new(KeptRaw::new(self, path.into(), stamp))
+    }
 }
 
 /// What the workers share.
@@ -101,6 +107,7 @@ pub(crate) struct Tools {
     /// Shared with the library, so that work makes room for itself. The library
     /// cannot do that while the window is hidden.
     pub images: Mutex<Memory>,
+    pub closeups: Closeups,
 }
 
 /// Does jobs until the queue is closed.
@@ -123,6 +130,14 @@ pub(crate) fn work(tools: &Tools) {
                 };
                 tools.check(&job);
                 Finished::Sharpness { result, job }
+            }
+            Task::Keep | Task::Pieces => {
+                let result = catch_unwind(AssertUnwindSafe(|| match job.task {
+                    Task::Keep => tools.keep(&job),
+                    _ => tools.make_pieces(&job),
+                }));
+                let result = result.unwrap_or_else(|_| Err(Trouble::Problem(internal_error())));
+                Finished::Closeup { result, job }
             }
             Task::Image(size, look) => {
                 let mut decoded = false;
@@ -181,6 +196,7 @@ impl Tools {
     pub fn done(&self, finished: &Finished, place: Place) {
         let (Finished::Metadata { job, .. }
         | Finished::Image { job, .. }
+        | Finished::Closeup { job, .. }
         | Finished::Sharpness { job, .. }) = finished
         else {
             return;
@@ -564,7 +580,7 @@ fn is_current(source: &Source) -> bool {
     })
 }
 
-fn problem(source: &Source, error: &ImageError) -> Problem {
+pub(super) fn problem(source: &Source, error: &ImageError) -> Problem {
     match error {
         ImageError::Decoder(_) => Problem::Decoder(error.to_string()),
         _ if !source.root.is_dir() => Problem::Away,
@@ -761,6 +777,10 @@ mod tests {
             }
             self.sharpness(path).map(Measured::Sharpness)
         }
+
+        fn kept(&self, _: &Path, _: FileStamp) -> Box<dyn Kept> {
+            unreachable!("no photo is looked at closely here")
+        }
     }
 
     /// Workers with a stand-in for the decoder, and one photo.
@@ -781,6 +801,7 @@ mod tests {
                 cache: Cache::new(1 << 30),
                 outbox: Arc::new(Outbox::new(sender, Arc::new(|| {}))),
                 images: Mutex::new(Memory::new(1 << 30)),
+                closeups: Closeups::default(),
             });
             for _ in 0..8 {
                 let tools = Arc::clone(&tools);
@@ -1247,6 +1268,7 @@ mod tests {
             cache: Cache::new(1),
             outbox: Arc::clone(&bench.tools.outbox),
             images: Mutex::new(Memory::new(1_500_000_000)),
+            closeups: Closeups::default(),
         };
         let full = |photo| (PhotoId(photo), Size::Full, Look::Original);
         let image = Arc::new(PixelBuf {
@@ -1293,6 +1315,7 @@ mod tests {
             cache: Cache::new(400_000_000),
             outbox: Arc::clone(&bench.tools.outbox),
             images: Mutex::new(Memory::new(1_500_000_000)),
+            closeups: Closeups::default(),
         };
         tools.cache.fill();
         let before = tools.cache.usage().1;
