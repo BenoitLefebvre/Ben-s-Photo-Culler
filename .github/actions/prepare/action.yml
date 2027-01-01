@@ -1,0 +1,85 @@
+# What every job needs before it builds: Rust, the tools, the C libraries and
+# the packages of cargo, each kept from the run before.
+name: prepare
+inputs:
+  os:
+    description: The system of the job, as in runs-on.
+    required: true
+  part:
+    description: Which part is built, so that each keeps its own output.
+    required: true
+outputs:
+  key:
+    description: Under which the packages are kept, empty if they were found whole.
+    value: ${{ steps.packages.outputs.cache-hit != 'true' && steps.packages.outputs.cache-primary-key || '' }}
+runs:
+  using: composite
+  steps:
+  - name: Rust
+    shell: bash
+    run: |
+      rustup toolchain install 1.100.1 --profile minimal --component clippy
+      rustup default 1.100.1
+
+  - name: Tools of Linux
+    if: runner.os == 'Linux'
+    shell: bash
+    run: |
+      sudo apt-get update -q
+      sudo apt-get install -qy --no-install-recommends clang libomp-dev ninja-build nasm \
+        time patchelf xvfb mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libxcursor1 \
+        libxi6 libxrandr2 imagemagick
+
+  - name: Kept libraries
+    id: kept
+    uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    with:
+      path: native
+      key: native-${{ inputs.os }}-${{ hashFiles('packaging/native.sh', 'packaging/native/**') }}
+
+  - name: Libraries for Linux
+    if: runner.os == 'Linux' && steps.kept.outputs.cache-hit != 'true'
+    shell: bash
+    run: packaging/native.sh native
+
+  - name: Libraries for Windows
+    if: runner.os == 'Windows' && steps.kept.outputs.cache-hit != 'true'
+    shell: cmd
+    run: |
+      for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+      "%ProgramFiles%\Git\bin\bash.exe" packaging/native.sh native
+
+  - name: Keep the libraries
+    if: steps.kept.outputs.cache-hit != 'true'
+    uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    with:
+      path: native
+      key: ${{ steps.kept.outputs.cache-primary-key }}
+
+  - name: Where the libraries are
+    shell: bash
+    run: |
+      if [ "$RUNNER_OS" = Windows ]; then
+        native=$(cygpath -m "$CULLER_NATIVE")
+        # The package's own script would ask for vcpkg.
+        printf '%s\n' '[target.x86_64-pc-windows-msvc.heif]' 'rustc-link-lib = ["heif"]' \
+          "rustc-link-search = [\"$native/lib\"]" >>"${CARGO_HOME:-$HOME/.cargo}/config.toml"
+        cygpath -w "$CULLER_NATIVE/bin" >>"$GITHUB_PATH"
+      else
+        echo "PKG_CONFIG_PATH=$CULLER_NATIVE/lib/pkgconfig" >>"$GITHUB_ENV"
+        echo "LD_LIBRARY_PATH=$CULLER_NATIVE/lib" >>"$GITHUB_ENV"
+      fi
+
+  - name: Kept packages
+    id: packages
+    uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    with:
+      path: |
+        ~/.cargo/registry
+        target
+      key: cargo-${{ inputs.os }}-${{ inputs.part }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml') }}
+      restore-keys: |
+        cargo-${{ inputs.os }}-${{ inputs.part }}-
+        cargo-${{ inputs.os }}-
+
+

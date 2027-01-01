@@ -1,0 +1,10 @@
+# While a lane looks for the cause of single tests, it can name them here, and a
+# push then runs only these instead of everything. A line that begins with # does
+# not count. Empty "tests" means everything, which is what a release needs.
+#
+# tests=  the arguments of cargo test, e.g. -p culler-app --test moved -- swap
+# system= all, linux or windows
+# times=  how often they run
+tests=
+system=all
+times=1

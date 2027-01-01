@@ -1,9 +1,24 @@
 # Builds and tests the app for Windows and Linux. macOS is built with
 # packaging/bundle.sh on a Mac.
+#
+# A full run makes the packages and runs every test, in parts beside each other.
+# To run only some tests, on one system and several times, start it by hand with
+# the inputs, or on a lane put them into .github/only-these-tests (see there).
+# A release needs a full run.
 name: build
 
 on:
   workflow_dispatch:
+    inputs:
+      tests:
+        description: Only these tests, as cargo test takes them, e.g. "-p culler-app --test moved -- swap". Empty for everything.
+        default: ""
+      system:
+        description: all, linux or windows
+        default: all
+      times:
+        description: How often the named tests run.
+        default: "1"
   push:
     branches: ["lane-port-*"]
 
@@ -22,17 +37,57 @@ env:
   CARGO_PROFILE_DEV_OPT_LEVEL: 1
   CARGO_TERM_COLOR: never
   CULLER_NATIVE: ${{ github.workspace }}/native
-  # Lanes that change only one part can name its crates here.
-  PARTS: -p culler-xmp -p culler-image -p culler-develop -p culler-core -p culler-app
 
 jobs:
-  build:
+  # Says which jobs there are: all of them, or the one that was asked for.
+  plan:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      systems: ${{ steps.plan.outputs.systems }}
+      parts: ${{ steps.plan.outputs.parts }}
+      tests: ${{ steps.plan.outputs.tests }}
+      times: ${{ steps.plan.outputs.times }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Plan
+        id: plan
+        env:
+          TESTS: ${{ inputs.tests }}
+          SYSTEM: ${{ inputs.system }}
+          TIMES: ${{ inputs.times }}
+        run: |
+          file=.github/only-these-tests
+          value() { grep -v '^#' "$file" | sed -n "s/^$1=//p" | head -1; }
+          if [ -z "$TESTS" ] && [ -f "$file" ]; then
+            TESTS=$(value tests) SYSTEM=$(value system) TIMES=$(value times)
+          fi
+          case "${SYSTEM:-all}" in
+            linux) systems='["ubuntu-22.04"]' ;;
+            windows) systems='["windows-2022"]' ;;
+            *) systems='["ubuntu-22.04", "windows-2022"]' ;;
+          esac
+          case "${TIMES:-1}" in ''|*[!0-9]*) TIMES=1 ;; esac
+          if [ -n "$TESTS" ]; then parts='["named"]'; else parts='["small", "app-library", "app-suites"]'; fi
+          {
+            echo "systems=$systems"
+            echo "parts=$parts"
+            echo "tests=$TESTS"
+            echo "times=${TIMES:-1}"
+          } >>"$GITHUB_OUTPUT"
+
+  package:
+    needs: plan
+    if: needs.plan.outputs.tests == ''
     strategy:
       fail-fast: false
       matrix:
         # The oldest ones there are, since programs need the system they were
         # built on, or a later one.
-        os: [ubuntu-22.04, windows-2022]
+        os: ${{ fromJSON(needs.plan.outputs.systems) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     defaults:
@@ -43,72 +98,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Rust
-        run: |
-          rustup toolchain install 1.100.1 --profile minimal --component clippy
-          rustup default 1.100.1
-
-      - name: Tools of Linux
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -qy --no-install-recommends clang libomp-dev ninja-build nasm \
-            time patchelf xvfb mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libxcursor1 \
-            libxi6 libxrandr2 imagemagick
-
-      - name: Kept libraries
-        id: kept
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Prepare
+        id: prepare
+        uses: ./.github/actions/prepare
         with:
-          path: native
-          key: native-${{ matrix.os }}-${{ hashFiles('packaging/native.sh', 'packaging/native/**') }}
-
-      - name: Libraries for Linux
-        if: runner.os == 'Linux' && steps.kept.outputs.cache-hit != 'true'
-        run: packaging/native.sh native
-
-      - name: Libraries for Windows
-        if: runner.os == 'Windows' && steps.kept.outputs.cache-hit != 'true'
-        shell: cmd
-        run: |
-          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
-          "%ProgramFiles%\Git\bin\bash.exe" packaging/native.sh native
-
-      - name: Keep the libraries
-        if: steps.kept.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: native
-          key: ${{ steps.kept.outputs.cache-primary-key }}
-
-      - name: Where the libraries are
-        run: |
-          if [ "$RUNNER_OS" = Windows ]; then
-            native=$(cygpath -m "$CULLER_NATIVE")
-            # The package's own script would ask for vcpkg.
-            printf '%s\n' '[target.x86_64-pc-windows-msvc.heif]' 'rustc-link-lib = ["heif"]' \
-              "rustc-link-search = [\"$native/lib\"]" >>"${CARGO_HOME:-$HOME/.cargo}/config.toml"
-            cygpath -w "$CULLER_NATIVE/bin" >>"$GITHUB_PATH"
-          else
-            echo "PKG_CONFIG_PATH=$CULLER_NATIVE/lib/pkgconfig" >>"$GITHUB_ENV"
-            echo "LD_LIBRARY_PATH=$CULLER_NATIVE/lib" >>"$GITHUB_ENV"
-          fi
-
-      - name: Kept packages
-        id: packages
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            target
-          key: cargo-${{ matrix.os }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml') }}
-          restore-keys: cargo-${{ matrix.os }}-
+          os: ${{ matrix.os }}
+          part: package
 
       - name: Clippy
-        run: cargo clippy --locked $PARTS --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Package
-        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         id: package
         run: packaging/package.sh native
 
@@ -178,8 +179,9 @@ jobs:
           Start-Sleep 2
           if (Get-Process -Id $helper.ProcessId -ErrorAction Ignore) { throw "the helper still runs" }
 
+      # Not the one for Windows, until the file work is proven there.
       - name: Keep the result
-        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.package.outcome == 'success' && runner.os == 'Linux' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-build-${{ runner.os }}
@@ -189,16 +191,66 @@ jobs:
             target/window-*.png
           retention-days: 3
 
-      # Last, since these take long: the packages are there before.
-      - name: Tests
-        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
-        run: cargo test --locked --no-fail-fast $PARTS
-
       - name: Keep the packages
-        if: always() && steps.packages.outcome == 'success' && steps.packages.outputs.cache-hit != 'true'
+        if: always() && steps.prepare.outputs.key != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             target
-          key: ${{ steps.packages.outputs.cache-primary-key }}
+          key: ${{ steps.prepare.outputs.key }}
+
+  test:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.plan.outputs.systems) }}
+        part: ${{ fromJSON(needs.plan.outputs.parts) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare
+        id: prepare
+        uses: ./.github/actions/prepare
+        with:
+          os: ${{ matrix.os }}
+          part: ${{ matrix.part }}
+
+      - name: Tests
+        env:
+          PART: ${{ matrix.part }}
+          TESTS: ${{ needs.plan.outputs.tests }}
+          TIMES: ${{ needs.plan.outputs.times }}
+        run: |
+          case "$PART" in
+            small) cargo test --locked --no-fail-fast -p culler-xmp -p culler-image -p culler-develop -p culler-core ;;
+            app-library) cargo test --locked --no-fail-fast -p culler-app --lib --bins ;;
+            app-suites) cargo test --locked --no-fail-fast -p culler-app --test '*' ;;
+            named)
+              failed=0
+              for round in $(seq "$TIMES"); do
+                echo "::group::round $round of $TIMES"
+                # Split as a shell would: these are arguments of cargo test.
+                cargo test --locked --no-fail-fast $TESTS || failed=$((failed + 1))
+                echo "::endgroup::"
+              done
+              echo "$failed of $TIMES rounds failed"
+              [ "$failed" = 0 ] ;;
+          esac
+
+      - name: Keep the packages
+        if: always() && steps.prepare.outputs.key != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ steps.prepare.outputs.key }}
