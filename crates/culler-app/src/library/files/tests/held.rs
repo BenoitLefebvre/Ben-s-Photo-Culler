@@ -1437,8 +1437,35 @@ fn a_rating_of_a_crash_is_not_tried_again_at_the_end() {
             assert_eq!(unsaved[0].change.rating, rate(4).rating);
             assert_eq!(unsaved[0].change.label.is_some(), has_label);
             let reason = unsaved[0].reason.as_deref().unwrap();
-            assert!(reason.contains("before the app was cut off"), "{reason}");
-            assert!(!reason.contains("read-only"), "{reason}");
+            let why = match has_label {
+                true => "Some of this was given before the app was cut off.",
+                false => "This was given before the app was cut off.",
+            };
+            // And what was wrong, each once.
+            for part in [why, "was not saved: "] {
+                assert_eq!(reason.matches(part).count(), 1, "{reason}");
+            }
         }
     }
+}
+
+/// Then nothing of the earlier run is left.
+#[test]
+fn a_rating_given_instead_of_that_of_a_crash_is_tried_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let rated = ("in/a.cr3", &[][..], 1, rate(4), 1);
+    let mut desk = left_behind(&[("in/a.cr3", "a", 1)], &[rated]);
+    let folder = desk.path("in");
+    let allow = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o555);
+    desk.start_again("in");
+    desk.until(|library| (!library.errors().is_empty()).then_some(()));
+    let ids = desk.listed(1);
+    desk.library.mark(&ids, rate(3));
+    desk.until(|library| (library.errors().len() == 2).then_some(()));
+    desk.library.shutdown();
+    allow(0o755);
+    desk.library.save_again();
+    assert_eq!(desk.library.unsaved(), []);
+    assert_eq!(rating_in(&desk.path("in/a.xmp")), rate(3).rating);
 }

@@ -70,9 +70,10 @@ impl Source {
 pub(super) enum Given {
     /// A main file of this size and date, in this run.
     File(u64, SystemTime),
-    /// Some of it was given in a run before this one, so a sidecar can have something
-    /// newer.
+    /// It was given in a run before this one, so a sidecar can have something newer.
     Earlier,
+    /// Only some of it was.
+    PartlyEarlier,
     /// Two files, or it is not certain which.
     Unclear,
 }
@@ -81,7 +82,9 @@ impl Given {
     pub fn with(self, other: Self) -> Self {
         match (self, other) {
             _ if self == other => self,
-            (Self::Earlier, _) | (_, Self::Earlier) => Self::Earlier,
+            (Self::Earlier | Self::PartlyEarlier, _) | (_, Self::Earlier | Self::PartlyEarlier) => {
+                Self::PartlyEarlier
+            }
             _ => Self::Unclear,
         }
     }
@@ -564,6 +567,12 @@ pub(super) fn add(earlier: &mut Change, change: &Change) {
     if change.label.is_some() {
         earlier.label.clone_from(&change.label);
     }
+}
+
+/// Whether nothing of `earlier` is left once `change` is added.
+pub(super) fn replaces(change: &Change, earlier: &Change) -> bool {
+    (change.rating.is_some() || earlier.rating.is_none())
+        && (change.label.is_some() || earlier.label.is_none())
 }
 
 /// Removes from `change` what `data`, the content of a sidecar, says already.

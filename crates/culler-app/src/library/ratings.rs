@@ -33,6 +33,7 @@ use culler_xmp::{Change, XmpData};
 use super::held::{Held, Marks, Waiting};
 use super::track::{
     Before, Embedded, Given, Load, Noted, Retry, Source, Track, add, label_in, remove_settled,
+    replaces,
 };
 use crate::sidecars::{SidecarEvent, SidecarStore};
 
@@ -945,7 +946,7 @@ impl Ratings {
     pub fn lost(&mut self) -> Vec<Held> {
         let mut again = Vec::new();
         for (primary, lost) in &mut self.lost {
-            lost.reason = match lost.given {
+            let why = match lost.given {
                 Some(Given::File(size, modified)) => {
                     again.push(Held::new(primary, (size, modified), None, &lost.change));
                     continue;
@@ -954,10 +955,17 @@ impl Ratings {
                     "This was given before the app was cut off. The sidecar can have something \
                      newer since then, so it is not tried again."
                 }
+                Some(Given::PartlyEarlier) => {
+                    "Some of this was given before the app was cut off. The sidecar can have \
+                     something newer since then, so it is not tried again."
+                }
                 Some(Given::Unclear) => UNCLEAR,
                 None => continue,
+            };
+            // What was wrong stays. This can be asked for more than once.
+            if !lost.reason.ends_with(why) {
+                lost.reason = format!("{} {why}", lost.reason);
             }
-            .into();
         }
         again
     }
@@ -1051,9 +1059,12 @@ fn lose(
             reason: String::new(),
             given,
         });
+        lost.given = match replaces(change, &lost.change) {
+            true => given,
+            false => lost.given.zip(given).map(|(old, new)| old.with(new)),
+        };
         add(&mut lost.change, change);
         reason.clone_into(&mut lost.reason);
-        lost.given = lost.given.zip(given).map(|(old, new)| old.with(new));
     }
 }
 
