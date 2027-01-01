@@ -16,7 +16,8 @@ use culler_core::{Photo, PhotoId};
 use super::disk::{self, Copied, Moment, Placed, Problem, folder};
 use super::journal::Journal;
 use super::prepare::{
-    before, has_new_sidecar, is_simple, new_sidecars_at, photos_in, place_key, prepare, why_kept,
+    before, has_new_sidecar, is_simple, new_sidecars_at, photos_in, place_key, prepare,
+    sidecar_beside, why_kept,
 };
 use super::{
     CHANGED, FileEvent, HAS_NO_TRASH, INTERNAL, Lot, Mover, Moves, NO_TRASH, NOT_REJECTED, Order,
@@ -60,9 +61,10 @@ pub(super) struct Runner<'a> {
     finished: Vec<Option<bool>>,
     /// Why all the rest is not done.
     end: Option<String>,
-    /// The names that the photos of the plan had when the work began, by their
-    /// `place_key`, and the files beside them that stay. Not for copies.
-    left: HashSet<(PathBuf, String)>,
+    /// The names that the files of the plan had when the work began, by their
+    /// `place_key`, each with its unit and where it goes. And the files beside
+    /// them that stay. Not for copies.
+    left: HashMap<(PathBuf, String), (usize, Option<PathBuf>)>,
     beside: HashSet<(PathBuf, String)>,
 }
 
@@ -159,7 +161,7 @@ impl<'a> Runner<'a> {
             outcome: Outcome::nothing(work),
             finished: Vec::new(),
             end: None,
-            left: HashSet::new(),
+            left: HashMap::new(),
             beside: HashSet::new(),
         }
     }
@@ -179,9 +181,12 @@ impl<'a> Runner<'a> {
         };
         let size = if is_copy(plan.work) { 1 } else { LOT };
         if !is_copy(plan.work) {
-            let steps = plan.units.iter().flat_map(|unit| &unit.steps);
-            let photos = steps.filter(|step| step.role == Role::Photo);
-            self.left = photos.map(|step| place_key(&step.from)).collect();
+            for (index, unit) in plan.units.iter().enumerate() {
+                let ends: Vec<_> = unit.steps.iter().map(|step| step.to.clone()).collect();
+                let files = places(&unit.steps, &ends).into_iter();
+                let files = files.map(|(from, to)| (place_key(&from), (index, to)));
+                self.left.extend(files);
+            }
             let beside = plan.units.iter().flat_map(|unit| &unit.beside);
             self.beside = beside.map(|path| place_key(path)).collect();
         }
@@ -463,12 +468,34 @@ impl<'a> Runner<'a> {
             let is_photo = step.role == Role::Photo;
             // A name that another photo has left: what was written for that one
             // since then must not get this one.
-            let taken = step.to.as_ref().filter(|to| is_photo && self.is_left(to));
+            let taken = step.to.as_ref().filter(|_| is_photo);
+            let taken = taken.and_then(|to| Some((to, self.left.get(&place_key(to))?)));
             let to_come = later.iter().map(|step| &step.from);
             let known = to_come.chain(ends.iter().flatten());
-            let new = taken.map_or(Vec::new(), |to| new_sidecars_at(to, known));
-            if new.iter().any(|new| !self.beside.contains(&place_key(new))) {
-                failed = Some(Failure::new(CHANGED, false));
+            let new = taken.map_or(Vec::new(), |(to, _)| new_sidecars_at(to, known));
+            let mut new = new.iter();
+            let new = new.find(|new| !self.beside.contains(&place_key(new)));
+            if let (Some(new), Some((to, (unit_of, now)))) = (new, taken) {
+                // Its own unit goes back as a whole, and the photo is beside it again.
+                let now = now.as_ref().filter(|_| *unit_of != index);
+                let named = now.and_then(|now| Some((now, sidecar_beside(new, to, now)?)));
+                let reason = named.map_or(CHANGED.to_owned(), |(now, fitting)| {
+                    // Never a word that leads to one sidecar replacing another.
+                    let is_taken = fs::symlink_metadata(&fitting).is_ok();
+                    let (new, now, fitting) = (name(new), name(now), name(&fitting));
+                    match is_taken {
+                        true => format!(
+                            "{new} was just written for the photo that is now {now}, which has \
+                             {fitting} already; keep the one you want under that name and move \
+                             the other away, then try again"
+                        ),
+                        false => format!(
+                            "{new} was just written for the photo that is now {now}; rename it \
+                             to {fitting}, then try again"
+                        ),
+                    }
+                });
+                failed = Some(Failure::new(reason, false));
                 break;
             }
             let end = match self.step(step, &stamps[number]) {
@@ -504,11 +531,6 @@ impl<'a> Runner<'a> {
             failure.reason = format!("{}. {}", failure.reason, in_two_places(&places));
         }
         (self.moves(unit, &places), Err(failure))
-    }
-
-    /// Whether a photo of the plan had this name when the work began.
-    fn is_left(&self, name: &Path) -> bool {
-        self.left.contains(&place_key(name))
     }
 
     /// Returns where the file is now, or `None` if it is in the Trash and macOS

@@ -616,14 +616,14 @@ fn what_a_refused_rename_says_can_be_read_in_the_least_window() {
     let refused = format!(
         "“IMG_4202.jpg” was not renamed: {new} was just written for the photo that is now \
          20260102_120001-0500_IMG_4203.jpg, which has {old} already; keep the \
-         one you want as {old} and move the other away, then try again."
+         one you want under that name and move the other away, then try again."
     );
     let place = |name: &str| fixture.path(name).display().to_string();
     let left = format!(
         "{} was written after the work was cut off, so nothing of IMG_4203.jpg was changed. It is \
          for the photo that is now IMG_4203.jpg (before: 20260102_120001-0500_IMG_4203.jpg). \
-         Move it away, choose Repair, and put it back when that is done, as {old}. Its files are: \
-         {}, {}.",
+         Move it away, choose Repair, and put it back when that is done, as {old}. If {old} is \
+         there by then, keep the one you want. Its files are: {}, {}.",
         place(new),
         place("IMG_4203.jpg"),
         place(old)
