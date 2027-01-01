@@ -3160,6 +3160,59 @@ fn nothing_is_found_where_there_is_no_shift() {
     assert_eq!(small.color_shift(2).unwrap(), none);
 }
 
+/// Things with a red edge on one side, in one half of a photo that is otherwise as it
+/// should be, are no shift of the lens.
+#[test]
+fn a_shift_on_one_side_of_the_photo_is_none() {
+    let f = Fixture::new();
+    let none = ColorShift::default();
+    for side in [1.0_f32, -1.0] {
+        let scene = |color: u8, x: f32, y: f32| {
+            let (x, y) = (x * side, y * side);
+            if x > 0.0 {
+                gray(color, if color == 0 { x + 1.5 } else { x }, y)
+            } else if x < -700.0 && y > 400.0 {
+                gray(color, x, y)
+            } else {
+                0.3
+            }
+        };
+        let mut raw = shot(&f, PHOTO, PATTERNS[0], &none, scene);
+        assert_eq!(raw.color_shift(2).unwrap(), none, "{side}");
+    }
+}
+
+/// A flower that fills the photo has next to nothing in the other colors. Nothing is
+/// found in it that the lens has not done.
+#[test]
+fn a_photo_of_one_strong_color_gets_no_false_shift() {
+    let f = Fixture::new();
+    let none = ColorShift::default();
+    for strong in [0, 1, 2] {
+        // The others have a little of it, and structures of their own.
+        let scene = |color: u8, x: f32, y: f32| {
+            if color == strong {
+                gray(color, x, y)
+            } else {
+                let own = f32::from(color) * 900.0;
+                0.01 + 0.03 * spots(x, y, 7.0) + 0.02 * spots(x + own, y - own, 7.0)
+            }
+        };
+        let mut raw = shot(&f, PHOTO, PATTERNS[0], &none, scene);
+        assert_eq!(raw.color_shift(2).unwrap(), none, "{strong}");
+        let lens = turning();
+        let mut raw = shot(&f, PHOTO, PATTERNS[0], &lens, scene);
+        let found = raw.color_shift(2).unwrap();
+        println!("{strong}: {found:?}");
+        for (found, lens) in [(&found.red, &lens.red), (&found.blue, &lens.blue)] {
+            for r in [0.35_f32, 0.5, 0.65, 0.8] {
+                let off = (found.at(r) - lens.at(r)).abs();
+                assert!(off < 0.2 || *found == none.red, "{strong}: {off} at {r}");
+            }
+        }
+    }
+}
+
 /// Grain is not shifted by the lens. It stays nearly as strong as it was, and gets only
 /// a little more colored: moved like the rest, it would have 2.5 times as much color.
 #[test]
@@ -3270,6 +3323,8 @@ fn a_lamp_gets_no_colored_rim() {
         println!("{by}: {now:?}, {after:?}, without a shift {clean:?}");
         assert!(after.0 < now.0 * 3 / 5, "{by}: {now:?} {after:?}");
         assert!(after.1 < now.1 * 3 / 5, "{by}: {now:?} {after:?}");
+        // Nearly as little as without a lens: 162 and 12 with every pixel.
+        assert!(after.1 < clean.1 + 200, "{by}: {after:?} {clean:?}");
     }
 }
 

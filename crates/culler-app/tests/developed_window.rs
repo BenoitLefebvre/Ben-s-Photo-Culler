@@ -410,3 +410,100 @@ fn real_photos_stay_in_their_place_when_developed() {
         }
     }
 }
+
+/// A number from 0 to 1 for a whole place, without a pattern.
+fn random(x: i32, y: i32) -> f32 {
+    let mixed = (x.wrapping_mul(374_761_393)).wrapping_add(y.wrapping_mul(668_265_263));
+    let mixed = (mixed ^ (mixed >> 13)).wrapping_mul(1_274_126_177);
+    ((mixed ^ (mixed >> 16)) & 1023) as f32 / 1023.0
+}
+
+/// How much the color changes from each pixel to the next. Of something gray, it does
+/// not, except at colored edges.
+fn color_at_edges(width: u32, rgb: &[u8]) -> f64 {
+    let (mut sum, mut count) = (0, 0);
+    for row in rgb.chunks_exact(width as usize * 3) {
+        let pixels = row.as_chunks::<3>().0.iter();
+        let colors: Vec<(i32, i32)> = pixels
+            .map(|[r, g, b]| [r, g, b].map(|v| i32::from(*v)))
+            .map(|[r, g, b]| (r - g, b - g))
+            .collect();
+        for two in colors.windows(2) {
+            sum += (two[0].0 - two[1].0).abs() + (two[0].1 - two[1].1).abs();
+            count += 1;
+        }
+    }
+    f64::from(sum) / f64::from(count)
+}
+
+/// With the real decoder, from the sensor to the screen: the lens shifts red and blue
+/// around the middle of the sensor, which is not the middle of what is shown.
+#[test]
+fn a_turned_and_cropped_photo_has_no_colored_edges() {
+    // Longer than the large image after the crop, or it would need no pieces.
+    const PHOTO: (u32, u32) = (3600, 2000);
+    let (across, down) = (PHOTO.0 as f32 / 2.0, PHOTO.1 as f32 / 2.0);
+    let soft = |t: f32| t * t * (3.0 - 2.0 * t);
+    // Gray spots of 7 pixels.
+    let light = |x: f32, y: f32| {
+        let (x, y) = (x / 7.0, y / 7.0);
+        let (left, top) = (x.floor(), y.floor());
+        let (u, v) = (soft(x - left), soft(y - top));
+        let at = |dx: i32, dy: i32| random(left as i32 + dx, top as i32 + dy);
+        let row = |dy: i32| at(0, dy) * (1.0 - u) + at(1, dy) * u;
+        0.1 + 0.6 * (row(0) * (1.0 - v) + row(1) * v)
+    };
+    let photo = |[red, blue]: [f32; 2]| {
+        let level = move |x: u32, y: u32| {
+            // How the sensor sees gray, and how far the color is off in the corner.
+            let (part, shift) = match (x % 2, y % 2) {
+                (0, 0) => (0.5, red),
+                (1, 1) => (4.0 / 6.0, blue),
+                _ => (1.0, 0.0),
+            };
+            let (x, y) = (x as f32 + 0.5 - across, y as f32 + 0.5 - down);
+            let scale = 1.0 - shift / across.hypot(down);
+            (light(x * scale, y * scale) * part * 60_000.0) as u16
+        };
+        let preview = RgbImage::from_pixel(360, 200, Rgb([128; 3]));
+        let camera = ["Canon", "Canon EOS R5 Mark II"];
+        raw::dng_from(camera, PHOTO, level, &jpeg(&preview, None), (360, 200))
+    };
+    let edits = |aligns: u8| {
+        sidecar(&format!(
+            r#"tiff:Orientation="6" crs:ProcessVersion="15.4" crs:HasSettings="True" crs:Exposure2012="+0.10" crs:AutoLateralCA="{aligns}" crs:HasCrop="True" crs:CropLeft="0.02" crs:CropTop="0.04" crs:CropRight="0.8" crs:CropBottom="0.9" crs:CropAngle="3""#
+        ))
+    };
+    let fixture = Fixture::new();
+    let (lens, none) = ([2.8, -1.8], [0.0; 2]);
+    for (name, lens, aligns) in [("a", lens, 1), ("b", lens, 0), ("c", none, 1)] {
+        fixture.write(&format!("{name}.dng"), photo(lens));
+        fixture.write(&format!("{name}.xmp"), edits(aligns));
+    }
+    let mut window = opened(&fixture, 3);
+    let mut found = Vec::new();
+    for name in ["a", "b", "c"] {
+        let id = window.id(name);
+        window.until("the large image", |app| app.library.is_developed(id, LARGE));
+        let large = window.app().library.current_image(id, LARGE, EDITED);
+        let large = large.unwrap();
+        assert!(large.width < large.height, "it is not turned");
+        window.press(Key::Z);
+        window.until("its pieces", |app| app.has_all_pieces(id));
+        let pieces = window.app().library.pixels_of_pieces(id);
+        assert!(!pieces.is_empty());
+        let all = pieces
+            .iter()
+            .map(|(width, rgb)| color_at_edges(*width, rgb));
+        let closely = all.sum::<f64>() / pieces.len() as f64;
+        found.push([color_at_edges(large.width, &large.rgb), closely]);
+        window.press(Key::Z);
+        window.press(Key::ArrowRight);
+    }
+    println!("{found:.2?}");
+    for (i, what) in ["the large image", "its pieces"].into_iter().enumerate() {
+        let [with, without, clean] = [0, 1, 2].map(|photo| found[photo][i]);
+        assert!(with < without / 2.0, "{what}: {found:?}");
+        assert!(with < clean * 1.5, "{what}: {found:?}");
+    }
+}

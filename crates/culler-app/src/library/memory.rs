@@ -286,6 +286,12 @@ impl Memory {
         found
     }
 
+    /// The pieces of a photo that are there.
+    pub fn pieces_of(&self, photo: PhotoId) -> impl Iterator<Item = &Arc<Piece>> {
+        let pieces = self.pieces.values().map(|(piece, _)| piece);
+        pieces.filter(move |piece| piece.key.photo == photo)
+    }
+
     /// Of how many pixels the pieces in this state of a photo are, if any are there.
     pub fn size_of_pieces(&self, photo: PhotoId, wish: &Wish) -> Option<(u32, u32)> {
         let of = (photo, wish.revision, wish.by);

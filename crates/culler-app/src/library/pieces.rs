@@ -63,6 +63,16 @@ impl Library {
             && can_be_made
     }
 
+    /// The pieces of a photo that are there, as their width and their pixels, for tests.
+    #[doc(hidden)]
+    pub fn pixels_of_pieces(&self, id: PhotoId) -> Vec<(u32, Vec<u8>)> {
+        let images = self.tools.images();
+        let pieces = images.pieces_of(id).map(|piece| &piece.image);
+        pieces
+            .map(|image| (image.width, image.rgb.to_vec()))
+            .collect()
+    }
+
     /// Whether its pieces have failed for good, so that the quick picture is shown
     /// closely although the large one is developed.
     pub(crate) fn lacks_pieces(&self, id: PhotoId) -> bool {

@@ -507,16 +507,28 @@ fn curve(tiles: &[Tile], color: usize) -> Curve {
         factors: factors.map(|f| f as f32),
         end,
     };
-    let outer = || points.iter().filter(|(r, ..)| *r > f64::from(INNER));
-    let before = median(outer().map(|(_, d, _)| d.abs()));
-    let after = median(outer().map(|(r, d, _)| (d - f64::from(curve.at(*r as f32))).abs()));
-    let helps = after <= before / 2.0 && before - after >= 0.2;
-    // A shift that is only seen on one side of the middle can be anything.
+    let outer: Vec<(usize, f64, f64)> = found
+        .iter()
+        .filter(|(tile, ..)| tile.distance > INNER)
+        .map(|(tile, shift, _)| {
+            let left = shift - curve.at(tile.distance);
+            (tile.quarter, shift.abs().into(), left.abs().into())
+        })
+        .collect();
+    // What there is before and after, in the middle, in these tiles.
+    let change = |is_wanted: &dyn Fn(usize) -> bool| {
+        let inside = || outer.iter().filter(|(quarter, ..)| is_wanted(*quarter));
+        let before = median(inside().map(|(_, before, _)| *before));
+        (before, median(inside().map(|(.., after)| *after)))
+    };
+    let helps = |(before, after): (f64, f64)| after <= before / 2.0 && before - after >= 0.2;
+    // A shift that is only seen on one side of the middle can be anything, and one that
+    // is right there can be wrong elsewhere.
     let quarters = (0..4).filter(|&quarter| {
-        let inside = |tile: &Tile| tile.quarter == quarter && tile.distance > INNER;
-        found.iter().filter(|(tile, ..)| inside(tile)).count() >= FEWEST / 20
+        let count = outer.iter().filter(|(own, ..)| *own == quarter).count();
+        count >= FEWEST / 20 && helps(change(&|own| own == quarter))
     });
-    if quarters.count() >= 3 && helps && curve.is_sound() {
+    if quarters.count() >= 3 && helps(change(&|_| true)) && curve.is_sound() {
         curve
     } else {
         Curve::default()

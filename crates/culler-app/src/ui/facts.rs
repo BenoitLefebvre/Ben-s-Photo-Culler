@@ -4,7 +4,7 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Local};
 use culler_core::{Correction, Photo};
-use culler_develop::{Params, SHARPENING, not_shown};
+use culler_develop::{LENS_CORRECTIONS, Params, SHARPENING, not_shown, only_aligns_colors};
 use culler_image::Metadata;
 use culler_xmp::Develop;
 
@@ -107,7 +107,7 @@ pub fn other_tags(metadata: &Metadata) -> Vec<&(String, String)> {
 }
 
 /// The edits that the picture shows, and the names of those that it does not. One
-/// that `is_developed` from the RAW is sharpened too.
+/// that `is_developed` from the RAW is sharpened too, and has no colored edges.
 pub fn edits(develop: &Develop, is_developed: bool) -> (Vec<Row>, Vec<&'static str>) {
     let params = Params::from_develop(develop);
     let mut rows = Vec::new();
@@ -148,7 +148,12 @@ pub fn edits(develop: &Develop, is_developed: bool) -> (Vec<Row>, Vec<&'static s
         rows.push(("Crop", text));
     }
     let mut hidden = not_shown(develop);
-    hidden.retain(|&name| !(is_developed && name == SHARPENING));
+    let is_shown = |name| match name {
+        SHARPENING => true,
+        LENS_CORRECTIONS => only_aligns_colors(develop),
+        _ => false,
+    };
+    hidden.retain(|&name| !(is_developed && is_shown(name)));
     (rows, hidden)
 }
 
@@ -317,5 +322,28 @@ mod tests {
         assert_eq!(hidden, ["Masks", "Sharpening"]);
         // Only what is developed from the RAW is sharpened.
         assert_eq!(edits(&develop, true), (rows, vec!["Masks"]));
+    }
+
+    #[test]
+    fn lens_corrections_are_not_shown_unless_it_is_only_that_of_colored_edges() {
+        let hidden = |settings: &[(&str, &str)], is_developed| {
+            let fields = settings.iter();
+            let fields = fields.map(|(name, value)| (name.to_string(), value.to_string()));
+            let develop = Develop {
+                fields: fields.collect(),
+                ..Develop::default()
+            };
+            edits(&develop, is_developed).1
+        };
+        let edges = ("AutoLateralCA", "1");
+        assert_eq!(hidden(&[edges], false), ["Lens corrections"]);
+        assert!(hidden(&[edges], true).is_empty());
+        for (name, value) in [("DefringePurpleAmount", "3"), ("VignetteAmount", "20")] {
+            let more = (name, value);
+            assert_eq!(hidden(&[edges, more], true), ["Lens corrections"]);
+            assert_eq!(hidden(&[more], true), ["Lens corrections"]);
+        }
+        // What is off in Lightroom is not missing.
+        assert!(hidden(&[edges, ("VignetteAmount", "0")], true).is_empty());
     }
 }
