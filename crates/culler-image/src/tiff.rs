@@ -2,9 +2,9 @@
 //! does not accept.
 
 use crate::embedded::MAX_BLOCK;
+use crate::read_at::ReadAt;
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 
 /// What the directories of a TIFF file list.
 #[derive(Debug, Default)]

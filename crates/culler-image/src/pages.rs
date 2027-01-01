@@ -5,6 +5,7 @@
 //! gigabyte after a few photos, and the system charges the process for them.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+#[cfg(unix)]
 use std::ptr;
 
 /// Smaller ones are many, and asking the system for each would take time.
@@ -67,14 +68,19 @@ unsafe impl GlobalAlloc for Pages {
             // SAFETY: as for the caller.
             return unsafe { System.alloc(layout) };
         }
-        let access = libc::PROT_READ | libc::PROT_WRITE;
-        let kind = libc::MAP_PRIVATE | libc::MAP_ANON;
-        // SAFETY: a new mapping touches no memory that is in use.
-        let block = unsafe { libc::mmap(ptr::null_mut(), layout.size(), access, kind, -1, 0) };
-        if block == libc::MAP_FAILED {
-            return ptr::null_mut();
+        #[cfg(windows)]
+        return crate::windows::map(layout.size());
+        #[cfg(unix)]
+        {
+            let access = libc::PROT_READ | libc::PROT_WRITE;
+            let kind = libc::MAP_PRIVATE | libc::MAP_ANON;
+            // SAFETY: a new mapping touches no memory that is in use.
+            let block = unsafe { libc::mmap(ptr::null_mut(), layout.size(), access, kind, -1, 0) };
+            if block == libc::MAP_FAILED {
+                return ptr::null_mut();
+            }
+            block.cast()
         }
-        block.cast()
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
@@ -89,7 +95,15 @@ unsafe impl GlobalAlloc for Pages {
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
         if is_large(layout) {
             // SAFETY: `alloc` mapped it with this size.
-            unsafe { libc::munmap(block.cast(), layout.size()) };
+            #[cfg(unix)]
+            unsafe {
+                libc::munmap(block.cast(), layout.size())
+            };
+            // SAFETY: as above.
+            #[cfg(windows)]
+            unsafe {
+                crate::windows::unmap(block)
+            };
         } else {
             // SAFETY: as for the caller.
             unsafe { System.dealloc(block, layout) };
@@ -107,7 +121,7 @@ unsafe impl GlobalAlloc for Pages {
         unsafe {
             let moved = self.alloc(new);
             if !moved.is_null() {
-                ptr::copy_nonoverlapping(block, moved, layout.size().min(size));
+                std::ptr::copy_nonoverlapping(block, moved, layout.size().min(size));
                 self.dealloc(block, layout);
             }
             moved

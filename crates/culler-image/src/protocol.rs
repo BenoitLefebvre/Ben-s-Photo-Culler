@@ -470,6 +470,9 @@ fn path_bytes(path: &Path) -> &[u8] {
     std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())
 }
 
+#[cfg(windows)]
+use crate::windows::{path_bytes, path_from_bytes};
+
 #[cfg(unix)]
 fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     let text: &std::ffi::OsStr = std::os::unix::ffi::OsStrExt::from_bytes(bytes);

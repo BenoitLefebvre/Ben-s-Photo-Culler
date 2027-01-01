@@ -8,9 +8,12 @@ use crate::protocol::{
 use crate::sensor::{Extent, Kept};
 use crate::{ImageError, decode, meta, sensor, sharpness};
 use std::ffi::{CStr, c_int, c_void};
+#[cfg(unix)]
 use std::fs::File;
 use std::io::{self, BufWriter};
+#[cfg(unix)]
 use std::os::fd::AsFd;
+#[cfg(unix)]
 use std::os::unix::process::parent_id;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -23,6 +26,8 @@ const TEST_COMMANDS: &str = "CULLER_DECODER_TEST_COMMANDS";
 /// Answers requests from standard input on standard output until the input
 /// closes. This is the whole of the `culler-decoder` program.
 pub fn helper_main() -> ! {
+    #[cfg(windows)]
+    crate::windows::crash_quietly();
     watch();
     let allow_test_commands = std::env::var_os(TEST_COMMANDS).is_some();
     let mut input = io::stdin().lock();
@@ -73,9 +78,12 @@ fn watch() {
     /// Well above what `Budget` allows, since that goes by estimates.
     const MAX: u64 = 1_000_000_000;
     const MAX_LARGE: u64 = 4_500_000_000;
+    // On Windows, `Helper::start` has the system see to this.
+    #[cfg(unix)]
     let parent = parent_id();
     let watch = move || {
         let status = loop {
+            #[cfg(unix)]
             if parent_id() != parent {
                 break 0;
             }
@@ -91,7 +99,12 @@ fn watch() {
         };
         // SAFETY: ends the process at once. A normal exit would clean up C
         // libraries while another thread is still using them.
-        unsafe { libc::_exit(status) }
+        #[cfg(unix)]
+        unsafe {
+            libc::_exit(status)
+        }
+        #[cfg(windows)]
+        crate::windows::end_now(status)
     };
     // Without it, the end of the input still ends the process in most cases.
     let _ = std::thread::Builder::new()
@@ -122,13 +135,14 @@ fn footprint() -> Option<u64> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn footprint() -> Option<u64> {
-    None
-}
+#[cfg(target_os = "linux")]
+use crate::linux::footprint;
+#[cfg(windows)]
+use crate::windows::{footprint, private_output};
 
 /// Moves standard output elsewhere, for replies only. What libraries print
 /// then goes to standard error and cannot get between them.
+#[cfg(unix)]
 fn private_output() -> io::Result<File> {
     let private = io::stdout().as_fd().try_clone_to_owned()?;
     // SAFETY: both descriptors are standard ones that nothing here closes.
@@ -175,9 +189,14 @@ struct OpenMp {
 impl OpenMp {
     fn find() -> Option<Self> {
         let find = |name: &CStr| {
+            #[cfg(windows)]
+            return crate::windows::openmp_function(name);
             // SAFETY: the name ends with a zero byte.
-            let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
-            (!found.is_null()).then_some(found)
+            #[cfg(unix)]
+            {
+                let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+                (!found.is_null()).then_some(found)
+            }
         };
         let (get, set) = (find(c"omp_get_max_threads")?, find(c"omp_set_num_threads")?);
         // SAFETY: these are the types that the OpenMP standard gives them.

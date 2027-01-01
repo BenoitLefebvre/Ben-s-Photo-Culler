@@ -47,6 +47,7 @@ impl Fixture {
 }
 
 /// What a decoder at `place` in a folder is told about plug-ins.
+#[cfg(unix)]
 fn plug_ins(place: &str) -> String {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
@@ -62,6 +63,7 @@ fn plug_ins(place: &str) -> String {
 
 /// With the default, two Fujifilm RAW files read at once take about twice the time
 /// and work.
+#[cfg(unix)]
 #[test]
 fn helpers_are_told_how_threads_wait_for_the_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -75,6 +77,7 @@ fn helpers_are_told_how_threads_wait_for_the_file() {
 }
 
 /// Another version of that library may not know the value, and says so.
+#[cfg(unix)]
 #[test]
 fn a_kind_of_waiting_that_is_not_known_does_no_harm() {
     let f = Fixture::new();
@@ -98,6 +101,7 @@ fn a_kind_of_waiting_that_is_not_known_does_no_harm() {
     assert!(heard.contains("KMP_LOCK_KIND"), "{heard:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn only_a_decoder_in_a_bundle_is_kept_from_other_plug_ins() {
     let given = std::env::var("LIBHEIF_PLUGIN_PATH").unwrap_or_default();
@@ -533,6 +537,48 @@ fn content_decides_the_format_not_the_name() {
     assert_red_blue("tiff as png", &tiff_as_png, (32, 32));
 }
 
+/// The same pictures as in the next test, which made these files. They show that
+/// a libheif that cannot write reads them.
+#[test]
+fn ready_made_heic_and_avif_files_decode() {
+    let files = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files");
+    for extension in ["heic", "avif"] {
+        let plain = files.join(format!("plain.{extension}"));
+        let decoded = pool().image(&plain, FULL).unwrap();
+        assert_red_blue(extension, &decoded, (64, 40));
+        let turned = files.join(format!("turned.{extension}"));
+        let decoded = pool().image(&turned, FULL).unwrap();
+        assert_eq!(decoded.orientation, 3, "{extension}");
+        assert_near(pixel(&decoded.pixels, 61, 37), [184, 50, 42], 8);
+        let metadata = pool().metadata(&turned).unwrap();
+        assert_eq!(metadata.captured, Some(CAPTURED), "{extension}");
+    }
+}
+
+/// `CULLER_PACKAGED` names the `culler-decoder` program of a finished package.
+#[test]
+#[ignore = "needs CULLER_PACKAGED"]
+fn the_packaged_helper_decodes_every_kind_of_file() {
+    let helper = std::env::var_os("CULLER_PACKAGED").expect("CULLER_PACKAGED must be set");
+    let pool = DecoderPool::new(helper.into(), 1);
+    let f = Fixture::new();
+    let files = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files");
+    for path in [
+        f.write("a.jpg", encoded(&red_blue(64, 40), ImageFormat::Jpeg)),
+        files.join("plain.heic"),
+        files.join("plain.avif"),
+    ] {
+        let name = path.display().to_string();
+        assert_red_blue(&name, &pool.image(&path, FULL).unwrap(), (64, 40));
+    }
+    let raw = Mosaic::new(200, 120).dng(|c, _, _| TENTHS[usize::from(c)]);
+    let raw = f.write("a.dng", raw);
+    assert_tenths(&pool.sensor(&raw, 50).unwrap());
+    assert_eq!(pool.image(&raw, FULL).unwrap().full_size, (200, 120));
+}
+
+/// Elsewhere, libheif is built without what writes files: see packaging/native.sh.
+#[cfg(target_os = "macos")]
 #[test]
 fn heic_and_avif_decode_upright_or_with_their_orientation() {
     use libheif_rs::{
@@ -808,7 +854,12 @@ fn request(path: &Path, code: u8, min_edge: u32) -> Vec<u8> {
 }
 
 fn request_with(path: &Path, code: u8, min_edge: u32, allow_large: bool) -> Vec<u8> {
-    let path = path.to_str().unwrap();
+    #[cfg(unix)]
+    let path = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+    #[cfg(windows)]
+    let path: Vec<u8> = std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str())
+        .flat_map(u16::to_le_bytes)
+        .collect();
     // Images have a limit for those without permission as well.
     let limit = if code < 2 { &[u8::MAX; 8][..] } else { &[] };
     let length = path.len() + 14 + limit.len();
@@ -818,12 +869,11 @@ fn request_with(path: &Path, code: u8, min_edge: u32, allow_large: bool) -> Vec<
     request.extend(min_edge.to_le_bytes());
     request.push(allow_large.into());
     request.extend(limit);
-    request.extend(path.as_bytes());
+    request.extend(path);
     request
 }
 
 /// A request for every pixel in a part of a photo.
-#[cfg(target_os = "macos")]
 fn part_request(path: &Path, part: [u32; 4]) -> Vec<u8> {
     let mut more: Vec<u8> = part.iter().flat_map(|v| v.to_le_bytes()).collect();
     more.extend(WHITE.iter().flat_map(|v| v.to_le_bytes()));
@@ -832,7 +882,6 @@ fn part_request(path: &Path, part: [u32; 4]) -> Vec<u8> {
 }
 
 /// To keep a photo.
-#[cfg(target_os = "macos")]
 fn keep_request(path: &Path) -> Vec<u8> {
     let stamp = culler_image::FileStamp::of(path).unwrap();
     let time = stamp.modified.duration_since(std::time::UNIX_EPOCH);
@@ -845,7 +894,6 @@ fn keep_request(path: &Path) -> Vec<u8> {
 }
 
 /// Every pixel in a part of the photo that is kept.
-#[cfg(target_os = "macos")]
 fn piece_request(part: [u32; 4]) -> Vec<u8> {
     let mut more: Vec<u8> = part.iter().flat_map(|v| v.to_le_bytes()).collect();
     more.extend(WHITE.iter().flat_map(|v| v.to_le_bytes()));
@@ -858,7 +906,6 @@ fn piece_request(part: [u32; 4]) -> Vec<u8> {
 }
 
 /// A request with something between its numbers and its path.
-#[cfg(target_os = "macos")]
 fn with_more(mut request: Vec<u8>, more: &[u8]) -> Vec<u8> {
     let length = (request.len() - 4 + more.len()) as u32;
     request[..4].copy_from_slice(&length.to_le_bytes());
@@ -867,27 +914,64 @@ fn with_more(mut request: Vec<u8>, more: &[u8]) -> Vec<u8> {
 }
 
 /// The most memory, in MB, that a helper of its own takes for one request.
-#[cfg(target_os = "macos")]
 fn peak(f: &Fixture, path: &Path, code: u8) -> u64 {
     peak_of(f, &request(path, code, 512))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn peak_of(f: &Fixture, request: &[u8]) -> u64 {
     let input = f.write("request", request);
+    // Linux counts the libraries as well.
+    let option = if cfg!(target_os = "macos") {
+        "-l"
+    } else {
+        "-v"
+    };
     let output = Command::new("/usr/bin/time")
-        .args(["-l", HELPER])
+        .args([option, HELPER])
         .stdin(std::fs::File::open(input).unwrap())
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&output.stderr);
-    let line = text.lines().find(|l| l.contains("peak memory footprint"));
-    let bytes = line.unwrap().split_whitespace().next().unwrap();
-    bytes.parse::<u64>().unwrap() / 1_000_000
+    let number = |line: &str| -> u64 {
+        let word = line
+            .split_whitespace()
+            .find(|word| word.parse::<u64>().is_ok());
+        word.unwrap().parse().unwrap()
+    };
+    let find = |name| text.lines().find(|line| line.contains(name)).map(number);
+    if cfg!(target_os = "macos") {
+        find("peak memory footprint").unwrap() / 1_000_000
+    } else {
+        find("Maximum resident set size").unwrap() / 1000
+    }
+}
+
+#[cfg(windows)]
+fn peak_of(f: &Fixture, request: &[u8]) -> u64 {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    let input = f.write("request", request);
+    let mut child = Command::new(HELPER)
+        .stdin(std::fs::File::open(input).unwrap())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    child.wait().unwrap();
+    // SAFETY: the handle stays open until `child` is dropped, and the buffer is as
+    // large as it says.
+    unsafe {
+        let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        let size = size_of_val(&counters) as u32;
+        let result = GetProcessMemoryInfo(child.as_raw_handle(), &raw mut counters, size);
+        assert_ne!(result, 0);
+        counters.PeakPagefileUsage as u64 / 1_000_000
+    }
 }
 
 /// Checks that neither a preview nor metadata takes much without permission.
-#[cfg(target_os = "macos")]
 #[track_caller]
 fn assert_modest(f: &Fixture, path: &Path) {
     let peaks = [0, 2].map(|code| peak(f, path, code));
@@ -896,7 +980,6 @@ fn assert_modest(f: &Fixture, path: &Path) {
 }
 
 /// 42 bytes that promise 400 million rows.
-#[cfg(target_os = "macos")]
 #[test]
 fn a_tiny_psd_of_many_rows_takes_little_memory() {
     let f = Fixture::new();
@@ -911,7 +994,6 @@ fn a_tiny_psd_of_many_rows_takes_little_memory() {
     assert!(f.pool.image(&path, FULL).is_err());
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn a_huge_color_profile_is_ignored() {
     let f = Fixture::new();
@@ -932,7 +1014,6 @@ fn sparse(f: &Fixture, name: &str, start: &[u8], len: u64) -> PathBuf {
     path
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn one_large_jpeg_named_by_many_directories_is_read_once() {
     const LEN: u32 = 100_000_000;
@@ -958,7 +1039,6 @@ fn one_large_jpeg_named_by_many_directories_is_read_once() {
     assert_red_blue("a.nef", &decoded.unwrap(), (900, 600));
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn a_gif_frame_larger_than_its_screen_counts() {
     let f = Fixture::new();
@@ -973,7 +1053,6 @@ fn a_gif_frame_larger_than_its_screen_counts() {
 }
 
 /// The length counts before the file is read.
-#[cfg(target_os = "macos")]
 #[test]
 fn a_huge_jpeg_file_takes_little_memory() {
     let f = Fixture::new();
@@ -982,7 +1061,6 @@ fn a_huge_jpeg_file_takes_little_memory() {
     assert_modest(&f, &path);
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn exif_named_by_many_entries_is_copied_once() {
     let f = Fixture::new();
@@ -1004,10 +1082,9 @@ fn exif_named_by_many_entries_is_copied_once() {
 }
 
 /// The decoder needs only a few of the chunks before the pixels.
-#[cfg(target_os = "macos")]
 #[test]
 fn many_unknown_png_chunks_are_not_kept() {
-    use std::os::unix::fs::FileExt;
+    use std::io::{Seek, SeekFrom, Write};
     const LEN: u32 = 65_000;
     const COUNT: u64 = 9_000;
     const HEADER_END: u64 = 33;
@@ -1017,20 +1094,22 @@ fn many_unknown_png_chunks_are_not_kept() {
     let step = u64::from(LEN) + 12;
     let end = HEADER_END + COUNT * step;
     let path = sparse(&f, "a.png", start, end);
-    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    let mut file = std::fs::File::options().write(true).open(&path).unwrap();
     let mut header = LEN.to_be_bytes().to_vec();
     header.extend(b"teSt");
     for i in 0..COUNT {
-        file.write_all_at(&header, HEADER_END + i * step).unwrap();
+        file.seek(SeekFrom::Start(HEADER_END + i * step)).unwrap();
+        file.write_all(&header).unwrap();
     }
-    file.write_all_at(rest, end).unwrap();
+    file.seek(SeekFrom::Start(end)).unwrap();
+    file.write_all(rest).unwrap();
+    drop(file);
     assert_modest(&f, &path);
     let decoded = f.pool.image(&path, FULL).unwrap();
     assert_red_blue("a.png", &decoded, (64, 40));
 }
 
 /// Many programs put the directory of a TIFF after its pixels.
-#[cfg(target_os = "macos")]
 #[test]
 fn a_large_tiff_takes_little_memory_until_permitted() {
     let f = Fixture::new();
@@ -1187,6 +1266,7 @@ fn a_raw_too_large_to_develop_shows_its_preview() {
 }
 
 /// A stand-in for the helper: a shell script.
+#[cfg(unix)]
 fn script(dir: &Path, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join("helper.sh");
@@ -1197,6 +1277,7 @@ fn script(dir: &Path, body: &str) -> PathBuf {
 
 /// The real helper with its test commands switched on. Each start adds its
 /// process number to the file `pids`.
+#[cfg(unix)]
 fn helper_with_test_commands(dir: &Path) -> PathBuf {
     let pids = dir.join("pids");
     let body = format!(
@@ -1206,12 +1287,36 @@ fn helper_with_test_commands(dir: &Path) -> PathBuf {
     script(dir, &body)
 }
 
+#[cfg(windows)]
+fn helper_with_test_commands(dir: &Path) -> PathBuf {
+    stand_in(dir, "helper")
+}
+
+/// The helper as something else: see `culler-decoder-test.rs`.
+#[cfg(windows)]
+fn stand_in(dir: &Path, role: &str) -> PathBuf {
+    let path = dir.join(format!("{role}.exe"));
+    if !path.exists() {
+        std::fs::copy(HELPER, &path).unwrap();
+        std::fs::write(path.with_added_extension("role"), role).unwrap();
+    }
+    path
+}
+
 fn pids(dir: &Path) -> Vec<String> {
     let text = std::fs::read_to_string(dir.join("pids")).unwrap();
     text.lines().map(str::to_owned).collect()
 }
 
 fn is_running(pid: &str) -> bool {
+    if cfg!(windows) {
+        let filter = format!("PID eq {pid}");
+        let list = Command::new("tasklist")
+            .args(["/nh", "/fi", &filter])
+            .output()
+            .unwrap();
+        return String::from_utf8_lossy(&list.stdout).contains(pid);
+    }
     let status = Command::new("kill").args(["-0", pid]).output().unwrap();
     status.status.success()
 }
@@ -1243,7 +1348,12 @@ fn assert_crash(result: Result<Decoded, ImageError>) {
     let Err(ImageError::Crashed(why)) = result else {
         panic!("expected the file to be blamed, got {result:?}");
     };
-    assert!(why.contains("signal: 6"), "{why}");
+    let end = if cfg!(windows) {
+        "exit code: 0xc0000409"
+    } else {
+        "signal: 6"
+    };
+    assert!(why.contains(end), "{why}");
 }
 
 /// A helper that has not answered yet may be broken, so another is tried.
@@ -1260,7 +1370,6 @@ fn a_crash_on_the_first_file_is_still_blamed_on_the_file() {
 }
 
 /// For files that take far more memory than they should by the estimate.
-#[cfg(target_os = "macos")]
 #[test]
 fn a_helper_that_takes_too_much_memory_ends() {
     let f = Fixture::new();
@@ -1289,7 +1398,6 @@ fn a_helper_that_takes_too_much_memory_ends() {
 }
 
 /// Such memory may lie where the one before was, which must not hide it.
-#[cfg(target_os = "macos")]
 #[test]
 fn memory_that_a_library_frees_and_takes_again_counts() {
     let f = Fixture::new();
@@ -1307,7 +1415,6 @@ fn memory_that_a_library_frees_and_takes_again_counts() {
 }
 
 /// The memory of an image that was sent does not go back to the system.
-#[cfg(target_os = "macos")]
 #[test]
 fn a_large_reply_does_not_count_for_the_next_photo() {
     let f = Fixture::new();
@@ -1330,8 +1437,11 @@ fn a_large_reply_does_not_count_for_the_next_photo() {
 #[test]
 fn a_helper_that_never_answers_is_found_out_early() {
     let f = Fixture::new();
-    let pool = DecoderPool::new(script(f.dir.path(), "exec sleep 60"), 1)
-        .with_start_limit(Duration::from_millis(300));
+    #[cfg(unix)]
+    let helper = script(f.dir.path(), "exec sleep 60");
+    #[cfg(windows)]
+    let helper = stand_in(f.dir.path(), "sleep");
+    let pool = DecoderPool::new(helper, 1).with_start_limit(Duration::from_millis(300));
     let photo = f.write("a.png", encoded(&red_blue(16, 16), ImageFormat::Png));
     let started = Instant::now();
     assert_decoder_blamed("sleep", pool.image(&photo, FULL));
@@ -1353,6 +1463,7 @@ fn what_libraries_print_does_not_disturb_the_replies() {
 
 /// The app can be gone without closing the helper's input: here the input is a
 /// file, and a shell stands in for the app.
+#[cfg(unix)]
 #[test]
 fn a_stuck_helper_ends_with_its_parent() {
     let f = Fixture::new();
@@ -1376,20 +1487,31 @@ fn a_stuck_helper_ends_with_its_parent() {
     wait_for_end(&pid);
 }
 
+/// As above. The app is ended without a chance to do anything.
+#[cfg(windows)]
+#[test]
+fn a_stuck_helper_ends_with_its_parent() {
+    let f = Fixture::new();
+    let path = f.write("hang.test-command", "");
+    let mut parent = Command::new(helper_with_test_commands(f.dir.path()))
+        .arg(path)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let pid = pids(f.dir.path()).remove(0);
+    assert!(is_running(&pid), "the helper did not hang");
+    parent.kill().unwrap();
+    parent.wait().unwrap();
+    wait_for_end(&pid);
+}
+
 #[test]
 fn a_helper_that_died_while_idle_is_replaced() {
     let f = Fixture::new();
     let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
     let good = f.write("a.png", encoded(&red_blue(16, 16), ImageFormat::Png));
     pool.image(&good, FULL).unwrap();
-    let pid = &pids(f.dir.path())[0];
-    assert!(
-        Command::new("kill")
-            .args(["-9", pid])
-            .status()
-            .unwrap()
-            .success()
-    );
+    kill(&pids(f.dir.path())[0]);
     std::thread::sleep(Duration::from_millis(200));
     pool.image(&good, FULL).unwrap();
 }
@@ -1575,15 +1697,22 @@ fn sizes_agree_for_stretched_raw_images() {
 fn a_decoder_that_never_works_is_not_blamed_on_the_photo() {
     let f = Fixture::new();
     let photo = f.write("a.png", encoded(&red_blue(16, 16), ImageFormat::Png));
-    for body in [
-        // Text, a length of 4 GB, an endless stream, an early exit.
+    // Text, a length of 4 GB, an endless stream, an early exit.
+    #[cfg(windows)]
+    let bodies = ["text", "long", "zeros", "exit"];
+    #[cfg(unix)]
+    let bodies = [
         "read -r _ < /dev/null; echo 'hello, this is not a reply at all'; exec sleep 60",
         r"printf '\377\377\377\377\377\377\377\377'; exec sleep 60",
         "exec cat /dev/zero",
         "exit 0",
-    ] {
-        let pool =
-            DecoderPool::new(script(f.dir.path(), body), 1).with_time_limit(Duration::from_secs(5));
+    ];
+    for body in bodies {
+        #[cfg(windows)]
+        let helper = stand_in(f.dir.path(), body);
+        #[cfg(unix)]
+        let helper = script(f.dir.path(), body);
+        let pool = DecoderPool::new(helper, 1).with_time_limit(Duration::from_secs(5));
         let started = Instant::now();
         assert_decoder_blamed(body, pool.image(&photo, FULL));
         assert!(started.elapsed() < Duration::from_secs(4), "{body}");
@@ -2601,7 +2730,6 @@ fn sensor_samples_have_the_size_and_colors_of_the_photo() {
     }
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "needs CULLER_SAMPLES"]
 fn reading_sensor_data_takes_modest_memory() {
@@ -2624,7 +2752,6 @@ fn reading_sensor_data_takes_modest_memory() {
 }
 
 /// Panning up or down needs a low, wide part.
-#[cfg(target_os = "macos")]
 #[test]
 fn wide_parts_take_little_more_memory_than_narrow_ones() {
     let f = Fixture::new();
@@ -2740,30 +2867,45 @@ fn a_kept_photo_gives_pieces_without_its_file() {
     assert_eq!(kept.piece(PLACE, 1, WHITE, &STILL).unwrap(), piece);
 }
 
-/// Or a drive could not be ejected while one of its photos is looked at.
 #[cfg(target_os = "macos")]
+fn is_open(pid: &str, path: &Path) -> bool {
+    let output = Command::new("/usr/sbin/lsof").args(["-p", pid]).output();
+    let files = String::from_utf8_lossy(&output.unwrap().stdout).into_owned();
+    assert!(files.contains("culler-decoder"), "{files}");
+    files.contains(path.file_name().unwrap().to_str().unwrap())
+}
+
+#[cfg(target_os = "linux")]
+fn is_open(pid: &str, path: &Path) -> bool {
+    let files = std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap();
+    let mut files = files.map(|file| std::fs::read_link(file.unwrap().path()));
+    files.any(|file| file.is_ok_and(|file| file == path))
+}
+
+/// Nobody else may have it open for this to work.
+#[cfg(windows)]
+fn is_open(_: &str, path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut alone = std::fs::File::options();
+    alone.read(true).share_mode(0).open(path).is_err()
+}
+
+/// Or a drive could not be ejected while one of its photos is looked at.
 fn assert_closed_once_kept(path: &Path) {
     let f = Fixture::new();
     let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
     let kept = kept(&pool, path);
     kept.keep().unwrap();
-    let pid = pids(f.dir.path()).remove(0);
-    let output = Command::new("/usr/sbin/lsof").args(["-p", &pid]).output();
-    let files = String::from_utf8_lossy(&output.unwrap().stdout).into_owned();
-    assert!(files.contains("culler-decoder"), "{files}");
-    let name = path.file_name().unwrap().to_str().unwrap();
-    assert!(!files.contains(name), "it is still open");
+    assert!(!is_open(&pids(f.dir.path())[0], path), "it is still open");
     kept.piece(PLACE, 1, WHITE, &STILL).unwrap();
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn the_file_of_a_kept_photo_is_closed() {
     let f = Fixture::new();
     assert_closed_once_kept(&f.write("a.dng", varied()));
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "needs CULLER_SAMPLES"]
 fn the_files_of_kept_samples_are_closed() {
@@ -2790,7 +2932,12 @@ fn a_kept_photo_does_not_occupy_the_pool() {
 }
 
 fn kill(pid: &str) {
-    let status = Command::new("kill").args(["-9", pid]).status().unwrap();
+    let status = if cfg!(windows) {
+        Command::new("taskkill").args(["/f", "/pid", pid]).status()
+    } else {
+        Command::new("kill").args(["-9", pid]).status()
+    };
+    let status = status.unwrap();
     assert!(status.success());
     // Its number stays until the app looks at it.
     std::thread::sleep(Duration::from_millis(200));
@@ -2869,7 +3016,6 @@ fn a_piece_that_crashes_or_hangs_is_tried_twice() {
 
 /// What took too much memory does not do so a second time, and does no harm to
 /// what comes after it.
-#[cfg(target_os = "macos")]
 #[test]
 fn a_piece_that_takes_too_much_memory_is_not_tried_again() {
     let f = Fixture::new();

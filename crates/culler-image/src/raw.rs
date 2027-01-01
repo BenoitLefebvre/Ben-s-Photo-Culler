@@ -8,8 +8,7 @@ use crate::{
     ColorShift, Frame, ImageError, LinearBuf, NEARLY_FULL, PixelBuf, RawInfo, SensorBuf, ThumbInfo,
     clipped_level, color,
 };
-use std::ffi::{CStr, CString, c_char, c_int};
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::{CStr, c_char, c_int};
 use std::path::Path;
 use std::ptr::NonNull;
 
@@ -70,7 +69,11 @@ mod ffi {
     }
 
     unsafe extern "C" {
-        pub fn shim_open(path: *const c_char, out: *mut *mut Raw, info: *mut Info) -> c_int;
+        pub fn shim_open(
+            path: *const super::PathChar,
+            out: *mut *mut Raw,
+            info: *mut Info,
+        ) -> c_int;
         pub fn shim_close(raw: *mut Raw);
         pub fn shim_xmp(raw: *mut Raw, data: *mut *const u8, len: *mut usize) -> c_int;
         pub fn shim_thumb_jpeg(
@@ -150,7 +153,7 @@ const ALL: Frame = Frame {
 
 /// An open RAW file.
 pub struct RawFile {
-    path: CString,
+    path: PathForC,
     handle: NonNull<ffi::Raw>,
     info: RawInfo,
     /// LibRaw closes the file when it fails on part of it, although other
@@ -164,7 +167,7 @@ impl RawFile {
     pub fn open(path: &Path) -> Result<RawFile, ImageError> {
         // LibRaw does not say why a file cannot be opened; the system does.
         std::fs::File::open(path)?;
-        let path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::from)?;
+        let path = path_for_c(path)?;
 
         let (handle, info) = open_handle(&path)?;
         Ok(RawFile {
@@ -708,7 +711,26 @@ fn strips_of(part: Frame, by: u32) -> impl Iterator<Item = Frame> {
         })
 }
 
-fn open_handle(path: &CStr) -> Result<(NonNull<ffi::Raw>, RawInfo), ImageError> {
+/// A path as the system's own functions take it, with a zero at its end.
+#[cfg(unix)]
+type PathForC = std::ffi::CString;
+#[cfg(unix)]
+type PathChar = c_char;
+#[cfg(windows)]
+type PathForC = Vec<u16>;
+#[cfg(windows)]
+type PathChar = u16;
+
+#[cfg(unix)]
+fn path_for_c(path: &Path) -> std::io::Result<PathForC> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(PathForC::new(path.as_os_str().as_bytes())?)
+}
+
+#[cfg(windows)]
+use crate::windows::wide_path as path_for_c;
+
+fn open_handle(path: &PathForC) -> Result<(NonNull<ffi::Raw>, RawInfo), ImageError> {
     let mut handle = std::ptr::null_mut();
     let mut info = std::mem::MaybeUninit::<ffi::Info>::uninit();
     // SAFETY: the path is NUL-terminated and both outputs are writable.
@@ -724,6 +746,11 @@ fn check(code: c_int) -> Result<(), ImageError> {
         return Ok(());
     }
     // LibRaw passes on system error numbers as they are; its own are negative.
+    #[cfg(windows)]
+    if code > 0 {
+        // The C library's number, which is not the system's there.
+        return Err(std::io::Error::other(format!("error {code}")).into());
+    }
     if code > 0 {
         return Err(std::io::Error::from_raw_os_error(code).into());
     }

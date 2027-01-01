@@ -51,8 +51,14 @@ typedef struct {
   uint32_t raw_height;
 } shim_info;
 
+#ifdef _WIN32
+typedef wchar_t shim_path_char;
+#else
+typedef char shim_path_char;
+#endif
+
 // On success *out owns the open file and must be given to shim_close.
-int shim_open(const char *path, shim_raw **out, shim_info *info);
+int shim_open(const shim_path_char *path, shim_raw **out, shim_info *info);
 void shim_close(shim_raw *raw);
 
 // The XMP packet stored in the file, owned by `raw`. *len is 0 if there is none.

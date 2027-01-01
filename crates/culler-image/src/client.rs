@@ -478,6 +478,12 @@ impl Helper {
         if std::env::var_os(LOCK_KIND).is_none() {
             command.env(LOCK_KIND, "tas");
         }
+        // The C library of Linux would keep more and more of what LibRaw frees. From
+        // this size on, it asks the system for each block and gives it back.
+        #[cfg(target_os = "linux")]
+        command.env("MALLOC_MMAP_THRESHOLD_", "1048576");
+        #[cfg(windows)]
+        crate::windows::without_window(&mut command);
         let mut child = command
             // LibRaw takes and frees more than a gigabyte for a large photo.
             // macOS's allocator would keep that. Nothing depends on this: a
@@ -487,6 +493,8 @@ impl Helper {
             .stdout(Stdio::piped())
             .spawn()?;
         drop(starting);
+        #[cfg(windows)]
+        crate::windows::end_with_us(&child);
         let requests = child.stdin.take().expect("stdin is piped");
         let mut output = child.stdout.take().expect("stdout is piped");
         let process = Process::new(child);
