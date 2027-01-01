@@ -930,9 +930,30 @@ const MORE: &str = "More filters";
 
 fn with_more_filters(window: &mut Window) {
     window.app().settings.shows_folders = true;
-    window.app().settings.shows_filter = false;
+    window.app().settings.folds_more_filters = false;
     window.app().settings.filter_columns = vec![Section::FileType.title().to_owned()];
     window.harness.run_steps(12);
+}
+
+/// Opens the section with a click on its title, or drags it down to that.
+fn open_or_lower(window: &mut Window, is_open: bool) {
+    if is_open {
+        window.click(MORE);
+    } else {
+        window.harness.run_steps(30);
+        let line = window.harness.get_by_label("Add a group").rect().top() - 4.0;
+        let bottom = window.harness.get_by_label("Filmstrip").rect().top();
+        button(window, Pos2::new(60.0, line), true);
+        for part in [0.5, 1.0] {
+            let at = Pos2::new(60.0, line + (bottom - line) * part);
+            window.harness.event(Event::PointerMoved(at));
+            window.harness.step();
+        }
+        button(window, Pos2::new(60.0, bottom), false);
+    }
+    window.harness.event(Event::PointerGone);
+    window.harness.run_steps(12);
+    assert_eq!(window.app().shows_more_filters(), is_open);
 }
 
 /// Somewhere in the middle, with the pointer on no photo.
@@ -957,18 +978,16 @@ fn rows_change_with_the_panels_and_not_with_the_section_in_them() {
         window.click_cell("p000.png", Modifiers::NONE);
         let name = go_down(&mut window);
         let (before, count) = (cells(&window), window.app().arranged());
-        for is_open in [true, false, true] {
-            window.click(MORE);
-            window.harness.event(Event::PointerGone);
-            window.harness.run_steps(12);
-            assert_eq!(window.app().shows_more_filters(), is_open);
+        for is_open in [false, true, false] {
+            open_or_lower(&mut window, is_open);
             assert_eq!(cells(&window), before, "{size:?} {is_open}");
         }
         assert_eq!(window.app().arranged(), count, "{size:?}");
 
         // Without the panels there is more room, and back again.
         let top = cell(&window, &name).top();
-        for is_hidden in [true, false] {
+        for (is_open, is_hidden) in [(false, true), (false, false), (true, true), (true, false)] {
+            window.app().settings.folds_more_filters = !is_open;
             window.press(Key::P);
             window.harness.run_steps(12);
             let now = cell(&window, &name);
@@ -978,7 +997,7 @@ fn rows_change_with_the_panels_and_not_with_the_section_in_them() {
             let right = rows[0].last().unwrap().right();
             assert_eq!(rows[1].last().unwrap().right(), right);
             assert_eq!(right > size.x - 30.0, is_hidden, "{size:?} {right}");
-            assert_eq!(window.app().shows_more_filters(), !is_hidden);
+            assert_eq!(window.app().shows_more_filters(), is_open && !is_hidden);
         }
         assert_eq!(cells(&window), before, "{size:?}");
     }
@@ -997,7 +1016,6 @@ fn a_filter_that_is_checked_while_shapes_arrive_leaves_each_its_shape() {
         }
         let mut window = unread(&fixture, &gate, 60);
         with_more_filters(&mut window);
-        window.click(MORE);
         assert!(cell(&window, "p001").aspect_ratio() > 1.4);
         if !is_slow {
             gate.open();
@@ -1041,12 +1059,10 @@ fn the_strip_stays_beside_the_section() {
             window.press(Key::ArrowRight);
         }
         let before = cells(&window);
-        for _ in 0..2 {
-            window.click(MORE);
-            window.harness.run_steps(12);
+        for is_open in [false, true] {
+            open_or_lower(&mut window, is_open);
             assert_eq!(cells(&window), before, "{size:?}");
         }
-        window.click(MORE);
         window.click("PNG (60)");
         window.harness.run_steps(12);
         assert_eq!(cells(&window), before, "{size:?}");
@@ -1139,6 +1155,7 @@ fn frames_of_pictures_close_together() {
             config.settings.thumbnails_only = true;
             config.settings.view = View::Gallery;
             config.settings.thumbnail_size = 200.0;
+            config.settings.folds_more_filters = true;
             let mut window = Window::new(config, size, scale);
             window.app().open(fixture.folder.path().to_owned());
             window.until("the photos", |app| app.library.progress() == (60, 60));
@@ -1167,13 +1184,13 @@ fn frames_of_pictures_close_together() {
             window.app().settings.thumbnail_size = 330.0;
             save(&mut window, &name("tight-large"));
             window.app().settings.thumbnail_size = 200.0;
-            window.click(MORE);
+            window.app().settings.folds_more_filters = false;
             window.harness.event(Event::PointerGone);
             save(&mut window, &name("tight-more-filters"));
             window.click("Filmstrip");
             window.harness.event(Event::PointerGone);
             save(&mut window, &name("tight-strip-more-filters"));
-            window.click(MORE);
+            window.app().settings.folds_more_filters = true;
             window.harness.event(Event::PointerGone);
             save(&mut window, &name("tight-strip"));
         }

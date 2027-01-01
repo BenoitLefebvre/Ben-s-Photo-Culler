@@ -626,7 +626,6 @@ fn stacks_are_made_of_what_the_filter_leaves() {
 fn the_filter_counts_photos_not_cells() {
     let fixture = two_bursts();
     let mut window = loaded(&fixture, 7);
-    window.app().settings.shows_filter = true;
     let unrated = (Section::Ratings, Value::Missing);
     window.filter_by(&[unrated]);
     window.until_text("7 of 7 photos");
@@ -924,7 +923,7 @@ fn toolbar(window: &Window) -> Vec<egui::Rect> {
 
 #[test]
 fn nothing_in_the_toolbar_moves_for_the_stacks() {
-    for (width, count) in [(900.0, 22), (999.0, 22), (1000.0, 24), (1440.0, 24)] {
+    for (width, count) in [(900.0, 21), (999.0, 21), (1000.0, 23), (1440.0, 23)] {
         let fixture = two_bursts();
         let mut window = Window::new(fixture.window_config(), vec2(width, 1200.0), 1.0);
         window.app().settings.thumbnail_size = 130.0;
@@ -992,7 +991,6 @@ fn the_filters_count_photos_also_in_closed_stacks() {
     window.click("Show photos with 3 stars (4)");
     assert_eq!(window.shown(), ["b", "g"]);
     window.harness.get_by_label_contains("4 of 7 photos");
-    window.click("More filters");
     window.until_text("JPEG (7)");
 }
 

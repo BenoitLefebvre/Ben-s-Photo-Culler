@@ -53,20 +53,22 @@ favorites included.
 
 - **Left:** folders, in three tabs. Favorites are folders you choose yourself,
   Places are your home and Pictures folders, and Volumes are your drives. Click
-  the star on a folder to make it a favorite. "More filters", at the top, opens
-  a section below the folders with groups to filter by, such as camera, lens,
-  file type, edits and keywords. A click on the title of a group folds it, and
+  the star on a folder to make it a favorite. Below the folders is
+  "More filters", with groups to filter by, such as camera, lens, file type,
+  edits and keywords. A click on the title of a group folds it, and
   the three dots beside it move, change or remove it. "+" adds a group, and the
   pin keeps the filter when you open another folder. Drag the line above the
-  section to give it more or less room; a double click on the line makes both
-  parts equal.
+  section to give it more or less room, or all the way down to leave only its
+  title; a click on the title opens it again. A double click on the line makes
+  both parts equal.
 - **Above the photos:** the path of the open folder. Click a part of it to go
   there.
 - **Middle:** the folders inside the open one, then its photos. "Include
   subfolders", on the left, shows the photos of all folders inside as well.
 - **Top:** which photos to show, by stars, label or rejects, and in what order. Below each star and label is how many photos have it. In a
   narrow window, large numbers are short, such as 12k; point at one for the
-  exact number.
+  exact number. "Clear" appears while anything is checked, here or in "More
+  filters", and says how many are checked there.
 - **Beside the search button:** three buttons for how photos are shown. The small
   frame marks in green where the camera focused, on the thumbnails and on large
   photos. This works for Canon EOS and Fujifilm cameras. The next one colors what

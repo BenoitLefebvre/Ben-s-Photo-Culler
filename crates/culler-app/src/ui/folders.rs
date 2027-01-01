@@ -366,7 +366,7 @@ fn move_favorite(ui: &mut Ui, app: &mut CullerApp, rows: &[Row], top: f32) {
 /// not on the filters.
 fn reach(ui: &Ui, app: &CullerApp) -> Rect {
     let room = ui.clip_rect().expand2(vec2(0.0, ROW));
-    match app.shows_more_filters() {
+    match app.has_more_filters() {
         true => room.with_max_y(room.bottom() - ROW),
         false => room,
     }

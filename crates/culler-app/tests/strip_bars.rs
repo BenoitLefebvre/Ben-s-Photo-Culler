@@ -30,7 +30,7 @@ fn opened(fixture: &Fixture, size: (f32, f32), count: usize) -> Window {
     // Windows of the same fixture share them.
     let settings = &mut window.app().settings;
     settings.view = View::Gallery;
-    settings.shows_filter = false;
+    settings.folds_more_filters = true;
     settings.shows_focus = false;
     settings.shows_warnings = false;
     read(&mut window, count);

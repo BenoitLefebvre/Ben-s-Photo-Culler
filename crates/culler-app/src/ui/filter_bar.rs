@@ -1,5 +1,5 @@
 //! The filter: ratings and labels in the toolbar, always at hand, and all else in
-//! “More filters”, a section of the left panel below the folders.
+//! “More filters”, a section of the left panel that is always below the folders.
 //!
 //! It is a place to click, not a mode. A click in it leaves the keyboard to the
 //! photos, and only the search fields take what is typed.
@@ -10,18 +10,19 @@ mod groups;
 mod names;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use culler_core::{Filter, Name, Options, Section, Value};
 use eframe::egui::{
-    Color32, CornerRadius, CursorIcon, Painter, PointerButton, Pos2, Rangef, Rect, Response, Sense,
-    Shape, Stroke, StrokeKind, Ui, UiBuilder, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, Galley, Painter, PointerButton, Pos2, Rangef, Rect,
+    Response, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, vec2,
 };
 
-use super::marks;
+use super::{marks, status};
 use crate::app::CullerApp;
 use crate::settings::Settings;
 use crate::theme;
-pub use button::{active, button};
+pub use button::{active, show as toolbar};
 pub use choices::{Choices, HEIGHT as ROW_HEIGHT};
 
 /// What can be a group. The others are in the toolbar.
@@ -48,8 +49,10 @@ pub const COLUMNS: [Section; 16] = [
 const FEW: usize = 8;
 /// The line above the section, which can be dragged.
 const HANDLE: f32 = 6.0;
+/// With only its title.
+const LOW: f32 = HANDLE + groups::TITLE;
 /// Room for a group with three options.
-const LEAST: f32 = HANDLE + groups::TITLE + groups::HEADER + 3.0 * groups::ROW + 1.0;
+const LEAST: f32 = LOW + groups::HEADER + 3.0 * groups::ROW + 1.0;
 /// Room for three folders, below the tabs and what is above the favorites.
 const LEAST_FOLDERS: f32 = 156.0;
 
@@ -61,11 +64,20 @@ pub struct SectionState {
     wants: Option<Section>,
     /// Where the last group ended in the last frame.
     end: Option<f32>,
-    /// How far the pointer is below the line that it drags.
-    grip: f32,
+    /// The line is dragged.
+    pull: Option<Pull>,
     /// The last click changed what is under the pointer, so the second half of a
     /// double click is not for what is there now.
     has_replaced: bool,
+}
+
+/// How it was when the drag of the line began.
+#[derive(Clone, Copy)]
+struct Pull {
+    /// How far the pointer is below the line.
+    grip: f32,
+    share: f32,
+    was_low: bool,
 }
 
 /// The rows of one group. None may move away from under the pointer, so while it
@@ -173,12 +185,15 @@ impl SectionState {
     }
 }
 
-/// Divides the left panel. The section takes the lower part while it is shown.
+/// Divides the left panel. The section takes the lower part where it is for.
 pub fn split(app: &CullerApp, panel: Rect) -> (Rect, Option<Rect>) {
-    if !app.shows_more_filters() {
+    if !app.has_more_filters() {
         return (panel, None);
     }
-    let height = height(app.settings.filter_share, panel.height());
+    let height = match app.settings.folds_more_filters {
+        true => LOW,
+        false => height(app.settings.filter_share, panel.height()),
+    };
     let (folders, section) = panel.split_top_bottom_at_y(panel.bottom() - height);
     (folders, Some(section))
 }
@@ -236,14 +251,26 @@ fn move_line(ui: &Ui, app: &mut CullerApp, state: &mut SectionState, panel: Rect
     if let Some(pointer) = pointer.filter(|_| response.dragged()) {
         if response.drag_started() {
             let origin = ui.input(|input| input.pointer.press_origin());
-            state.grip = origin.map_or(0.0, |origin| origin.y - line.top());
+            state.pull = Some(Pull {
+                grip: origin.map_or(0.0, |origin| origin.y - line.top()),
+                share: app.settings.filter_share,
+                was_low: app.settings.folds_more_filters,
+            });
         }
         // Pressing it is no change yet: there may be less room now than for the
         // share that is remembered.
-        if response.drag_delta().y != 0.0 {
-            let wanted = panel.bottom() - (pointer.y - state.grip);
+        if let Some(pull) = state.pull.filter(|_| response.drag_delta().y != 0.0) {
+            let wanted = panel.bottom() - (pointer.y - pull.grip);
             let room = panel.height();
-            app.settings.filter_share = height(wanted / room, room) / room;
+            let share = height(wanted / room, room) / room;
+            let is_low = wanted < (LOW + height(0.0, room)) / 2.0;
+            app.settings.folds_more_filters = is_low;
+            app.settings.filter_share = match (is_low, pull.was_low) {
+                // That height comes back when it is opened.
+                (true, _) => pull.share,
+                (false, true) => share.max(pull.share),
+                (false, false) => share,
+            };
         }
     }
     let is_double = ui.input(|input| {
@@ -252,6 +279,7 @@ fn move_line(ui: &Ui, app: &mut CullerApp, state: &mut SectionState, panel: Rect
     });
     if is_double && response.contains_pointer() && !app.is_dismissing {
         app.settings.filter_share = Settings::default().filter_share;
+        app.settings.folds_more_filters = false;
     }
     let is_active = response.hovered() || response.dragged();
     if is_active {
@@ -264,6 +292,31 @@ fn move_line(ui: &Ui, app: &mut CullerApp, state: &mut SectionState, panel: Rect
     let y = line.top() + width / 2.0;
     ui.painter()
         .hline(line.x_range(), y, Stroke::new(width, color));
+}
+
+/// How many checks are on, on a plate that stands out.
+struct Badge {
+    number: Arc<Galley>,
+    size: Vec2,
+}
+
+impl Badge {
+    /// `None` without checks.
+    fn new(painter: &Painter, checks: usize) -> Option<Self> {
+        if checks == 0 {
+            return None;
+        }
+        let number = painter.layout_no_wrap(status::count(checks), theme::small(), theme::LINE);
+        let size = vec2((number.size().x + 9.0).max(16.0), 16.0);
+        Some(Self { number, size })
+    }
+
+    fn show(self, painter: &Painter, center: Pos2) {
+        let plate = Rect::from_center_size(center, self.size);
+        painter.rect_filled(plate, 8.0, theme::ACCENT);
+        let at = Align2::CENTER_CENTER.anchor_size(center, self.number.size());
+        painter.galley(at.min, self.number, theme::LINE);
+    }
 }
 
 fn hover_plate(ui: &Ui, rect: Rect, response: &Response) {

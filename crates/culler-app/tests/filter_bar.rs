@@ -32,10 +32,9 @@ fn five() -> Fixture {
     fixture
 }
 
-/// The window without the left panel, once the last sorting is done.
+/// The window once the last sorting is done.
 fn wide(fixture: &Fixture, count: usize) -> Window {
     let mut window = fixture.loaded_window(count);
-    window.app().settings.shows_folders = false;
     std::thread::sleep(Duration::from_millis(350));
     window.harness.run();
     window
@@ -92,7 +91,6 @@ fn show_groups(window: &mut Window, sections: &[Section]) {
     let titles = sections.iter().map(|section| section.title().to_owned());
     settings.filter_columns = titles.collect();
     settings.filter_share = 0.9;
-    settings.shows_filter = true;
     settings.shows_folders = true;
     window.harness.run();
 }
@@ -122,9 +120,11 @@ fn ratings_and_labels_are_one_click_away_with_and_without_the_others() {
         "Show photos with the label Blue (0)",
         "Show photos with the label Purple (0)",
     ];
-    for is_shown in [false, true] {
+    for is_low in [false, true] {
+        window.app().settings.folds_more_filters = is_low;
+        window.harness.run();
         assert_eq!(in_toolbar(&window), expected);
-        assert_eq!(options(&window).is_empty(), !is_shown);
+        assert_eq!(options(&window).is_empty(), is_low);
         window.harness.get_by_label_contains("5 photos  ·");
         window.click(expected[5]);
         assert_eq!(window.shown(), ["a"]);
@@ -144,30 +144,49 @@ fn ratings_and_labels_are_one_click_away_with_and_without_the_others() {
         window.click(expected[3]);
         window.click(expected[5]);
         assert_eq!(window.shown().len(), 5);
-        // None of these is counted there.
         window.click(expected[6]);
-        window.click("More filters");
-        assert_eq!(window.shown(), ["d"], "that keeps them");
+        assert_eq!(count(&window), None, "these are not in the section");
+        assert_eq!(window.shown(), ["d"]);
         window.click(expected[6]);
     }
 }
 
+/// What the button to clear the filter says beside its name.
+fn count(window: &Window) -> Option<String> {
+    let clear = window.harness.get_by_label("Clear all filters");
+    // Else that is its tip.
+    let text = clear.accesskit_node().description();
+    text.filter(|text| text.contains("checked"))
+}
+
 #[test]
-fn the_button_of_the_section_counts_and_names_only_what_is_checked_there() {
+fn clear_counts_what_is_checked_in_the_section_and_names_it_if_that_is_not_seen() {
     let fixture = five();
     let mut window = wide(&fixture, 5);
     window.click("Show photos with 5 stars (1)");
-    window.click("More filters");
     window.click("JPEG (5)");
     window.click("Not edited (5)");
-    window.click("More filters, 2 checked");
-    assert_eq!(window.shown(), ["a"]);
+    let two = Some("2 checked in “More filters”".to_owned());
+    assert_eq!(count(&window), two);
+    const NAMES: &str = "JPEG  ·  Not edited";
+    assert!(!has(&window, NAMES), "the section shows it");
+    window.app().settings.folds_more_filters = true;
+    window.harness.run();
+    assert!(has(&window, NAMES));
+    window.app().settings.folds_more_filters = false;
+    window.click("Hide the folders");
+    window.harness.run_steps(12);
     assert!(options(&window).is_empty());
-    window.harness.get_by_label("JPEG  ·  Not edited");
-    window.click("More filters, 2 checked");
-    assert!(!has(&window, "JPEG  ·  Not edited"), "the section shows it");
+    assert!(has(&window, NAMES));
+    assert_eq!(count(&window), two);
+    window.click("Show the folders");
+    window.harness.run_steps(12);
     window.click("JPEG (5)");
-    window.click("More filters, 1 checked");
+    let one = Some("1 checked in “More filters”".to_owned());
+    assert_eq!(count(&window), one);
+    window.click("Clear all filters");
+    assert_eq!(window.shown().len(), 5);
+    assert!(!has(&window, "Clear all filters"));
 }
 
 /// The buttons at the top, but not those of the name bar and the path bar.
@@ -206,12 +225,13 @@ fn the_smallest_window_has_room_for_every_button_in_the_toolbar() {
             (Section::Ratings, Value::Stars(5)),
         ]);
         let after = toolbar(&window);
-        // Two panels, 13 ratings and labels, the bar, the search, the order and its
-        // menu, those for how photos are shown and for the stacks, and the X that
-        // has just come.
+        assert!(count(&window).is_some());
+        // Two panels, 13 ratings and labels, the search, the order and its menu,
+        // those for how photos are shown and for the stacks, and the X that has
+        // just come.
         let others = labels + if width < 1000.0 { 3 } else { 5 };
-        assert_eq!(before.len(), 19 + others, "{before:?}");
-        assert_eq!(after.len(), 20 + others, "{after:?}");
+        assert_eq!(before.len(), 18 + others, "{before:?}");
+        assert_eq!(after.len(), 19 + others, "{after:?}");
         for buttons in [&before, &after] {
             for pair in buttons.windows(2) {
                 let is_apart = pair[0].1.right() <= pair[1].1.left() + 0.1;
@@ -275,15 +295,19 @@ fn a_label_of_another_app_moves_no_rating_and_no_usual_label() {
         let (mut window, _gate) = undecoded(&fixture, width);
         window.until_text("Show photos with 5 stars (1)");
         let before = fixed(&window);
-        let bar = window.harness.get_by_label("More filters").rect();
+        let filter = window.app().filter.clone();
+        window.filter_by(&[(Section::Edits, Value::NotEdited)]);
+        window.harness.run();
+        let clear = window.harness.get_by_label("Clear all filters").rect();
         fixture.write("e.xmp", sidecar(r#"xmp:Label="To print""#));
         window.until_text("Show photos with the label To print (1)");
         window.harness.run();
         assert_eq!(fixed(&window), before, "at {width}");
         if width >= 1440.0 {
-            let now = window.harness.get_by_label("More filters").rect();
-            assert_eq!(now, bar, "there is a place for one");
+            let now = window.harness.get_by_label("Clear all filters").rect();
+            assert_eq!(now, clear, "there is a place for one");
         }
+        window.app().set_filter(filter);
         window.click("Show photos with the label To print (1)");
         assert_eq!(window.shown(), ["e"], "at {width}");
         width += 60.0;
@@ -328,7 +352,6 @@ fn a_group_and_the_toolbar_narrow_each_other() {
         .unwrap();
     fixture.write("g.xmp", sidecar(r#"xmp:Rating="5""#));
     let mut window = wide(&fixture, 7);
-    window.click("More filters");
     assert_eq!(
         options_of(&mut window, &[Section::FileType]),
         ["JPEG (6)", "PNG (1)"]
@@ -352,7 +375,6 @@ fn the_x_shows_all_photos_again() {
     window.click("Clear all filters");
     assert_eq!(window.shown().len(), 5);
     assert!(!has(&window, "Clear all filters"));
-    window.click("More filters");
     window.click("Show rejected photos (1)");
     window.click("Not edited (5)");
     assert_eq!(window.shown(), ["d"]);
@@ -464,15 +486,22 @@ fn rows_do_not_move_under_the_pointer() {
 fn a_new_label_does_not_move_what_is_under_the_pointer() {
     let fixture = five();
     let mut window = wide(&fixture, 5);
-    let place = window.harness.get_by_label("More filters").rect();
+    window.click("Show photos without a label (4)");
+    let clear = |window: &Window| {
+        let name = "Clear all filters";
+        let button = window.harness.get_by_role_and_label(Role::Button, name);
+        button.rect()
+    };
+    let place = clear(&window);
     window.harness.hover_at(place.center());
     window.harness.run();
     fixture.write("e.xmp", sidecar(r#"xmp:Label="To print""#));
     window.until_text("Show photos without a label (3)");
     assert!(!has(&window, "Show photos with the label To print (1)"));
-    assert_eq!(window.harness.get_by_label("More filters").rect(), place);
+    assert_eq!(clear(&window), place);
     window.harness.hover_at(pos2(900.0, 600.0));
     window.harness.run();
+    window.click("Show photos without a label (3)");
     window.click("Show photos with the label To print (1)");
     assert_eq!(window.shown(), ["e"]);
 }
@@ -526,7 +555,6 @@ fn rows_stay_in_place_while_a_folder_is_read() {
     let gate = Gate::new();
     let mut config = fixture.window_config();
     config.library.decoder = gate.decoder();
-    config.settings.shows_filter = true;
     config.settings.filter_share = 0.9;
     let mut window = fixture.window_with(config);
     window.until("the list", |app| app.selection.visible().len() == 30);
@@ -558,7 +586,6 @@ fn rows_stay_in_place_while_a_folder_is_read() {
 fn after_a_click_in_the_section_the_keys_are_for_the_photos() {
     let fixture = five();
     let mut window = wide(&fixture, 5);
-    window.click("More filters");
     window.press(Key::ArrowRight);
     assert_eq!(window.selected(), ["a"]);
     let clicks = [
@@ -602,11 +629,11 @@ fn after_a_click_in_the_section_the_keys_are_for_the_photos() {
     window.press(Key::ArrowLeft);
     assert_eq!(window.selected(), ["c"]);
 
-    // The button in the toolbar and the one beside it too.
+    // The title of the section and the button in the toolbar too.
     for name in ["More filters", "Clear all filters"] {
         window.app().filter = Filter::default();
         window.app().filter.toggle(Section::Edits, Value::NotEdited);
-        window.app().settings.shows_filter = name == "More filters";
+        window.app().settings.folds_more_filters = name == "More filters";
         window.harness.run();
         let label = match name {
             "More filters" => "More filters, 1 checked",
@@ -615,7 +642,7 @@ fn after_a_click_in_the_section_the_keys_are_for_the_photos() {
         window.harness.get_by_label(label).focus();
         window.harness.run();
         window.click(label);
-        assert!(!window.app().settings.shows_filter);
+        assert!(!window.app().settings.folds_more_filters);
         window.press(Key::Space);
         assert_eq!(window.app().mode, Mode::Loupe, "{name}");
         window.press(Key::Space);
@@ -654,7 +681,6 @@ fn after_a_click_on_a_star_or_label_the_keys_are_for_the_photos() {
 fn all_photos_can_be_selected_after_a_click_in_the_section() {
     let fixture = five();
     let mut window = wide(&fixture, 5);
-    window.click("More filters");
     window.harness.get_by_label("JPEG (5)").focus();
     window.harness.run();
     window.click("JPEG (5)");
@@ -667,7 +693,7 @@ fn all_photos_can_be_selected_after_a_click_in_the_section() {
     window.press(Key::Escape);
     // There is nothing to leave. Neither the checks nor the photos are let go.
     assert_eq!(window.app().filter.count(), 2);
-    assert!(window.app().settings.shows_filter);
+    assert!(!window.app().settings.folds_more_filters);
     assert_eq!(window.selected().len(), 5);
     window.press(Key::ArrowRight);
     assert_eq!(window.selected().len(), 1);
@@ -677,7 +703,6 @@ fn all_photos_can_be_selected_after_a_click_in_the_section() {
 fn a_key_together_with_a_check_is_for_the_photo_that_was_selected() {
     let fixture = five();
     let mut window = wide(&fixture, 5);
-    window.click("More filters");
     window.press(Key::ArrowRight);
     assert_eq!(window.selected(), ["a"]);
     let pos = window
@@ -714,7 +739,6 @@ fn no_key_changes_a_photo_while_a_menu_of_the_section_is_open() {
     let fixture = five();
     let mut window = wide(&fixture, 5);
     window.press(Key::ArrowRight);
-    window.click("More filters");
     for menu in ["Change the group Camera", "Add a group"] {
         window.click(menu);
         for key in [Key::Num1, Key::Num0, Key::X, Key::Num7] {
@@ -786,8 +810,7 @@ fn sixty() -> Fixture {
 /// The window without the folders. It is as high as shows the photos around 30 in
 /// whole rows.
 fn tall(fixture: &Fixture) -> Window {
-    let mut config = fixture.window_config();
-    config.settings.shows_folders = false;
+    let config = fixture.window_config();
     let mut window = Window::new(config, vec2(1200.0, 812.0), 1.0);
     window.app().open(fixture.folder.path().to_owned());
     window.until("the photos", |app| app.library.progress() == (60, 60));
@@ -812,7 +835,6 @@ fn scroll(window: &mut Window, at: Pos2, by: f32) {
 fn scrolling_in_the_toolbar_or_the_section_does_not_move_the_photos() {
     let fixture = sixty();
     let mut window = tall(&fixture);
-    window.click("More filters");
     let place = window.cell("20.jpg").rect();
     for name in [
         "Camera",
@@ -843,7 +865,6 @@ fn groups_can_be_changed_moved_added_and_removed() {
             .map(|(_, title)| title)
             .collect::<Vec<_>>()
     };
-    window.click("More filters");
     assert_eq!(
         groups(&window),
         ["Edits", "Sharpness", "File type", "Camera", "Lens", "ISO"]
@@ -908,7 +929,6 @@ fn groups_of_a_later_version_are_kept_but_not_shown() {
     let titles = ["Mood", "Camera", "Labels", "Camera", "ISO"].map(str::to_owned);
     let mut config = fixture.window_config();
     config.settings.filter_columns = titles.into();
-    config.settings.shows_filter = true;
     let mut window = fixture.window_with(config);
     window.until("the photos", |app| app.library.progress() == (5, 5));
     std::thread::sleep(Duration::from_millis(350));
@@ -926,7 +946,6 @@ fn groups_of_a_later_version_are_kept_but_not_shown() {
 fn ratings_labels_and_the_section_are_for_the_grid_only() {
     let fixture = five();
     let mut window = wide(&fixture, 5);
-    window.click("More filters");
     window.click("Not edited (5)");
     window.click("Show photos with 5 stars (1)");
     window.press(Key::ArrowRight);
@@ -934,8 +953,7 @@ fn ratings_labels_and_the_section_are_for_the_grid_only() {
     let quick = window.harness.query_by_label_contains("Show photos ");
     assert!(quick.is_none(), "a star there is the rating of the photo");
     assert!(!has(&window, "Not edited (5)"));
-    window.harness.get_by_label("Clear all filters");
-    window.click("More filters, 1 checked");
+    assert!(count(&window).is_some());
     window.press(Key::F);
     let quick = window.harness.query_by_label_contains("Show photos ");
     assert!(quick.is_none(), "a star there is the rating of the photo");
@@ -978,7 +996,6 @@ fn the_click_that_closes_a_menu_does_nothing_else() {
     window.press(Key::ArrowRight);
     window.press(Key::ArrowRight);
     assert_eq!(window.selected(), ["a"]);
-    window.click("More filters");
     let is_open = |window: &Window| Popup::is_any_open(&window.harness.ctx);
     type Open<'a> = &'a dyn Fn(&mut Window);
     let menus: [(&str, Open<'_>); 6] = [
@@ -1048,13 +1065,11 @@ fn the_click_that_closes_a_menu_does_nothing_else() {
         "Show photos without a label (4)",
         "JPEG (4)",
         "Clear all filters",
-        "More filters",
     ] {
         window.right_click("sub, folder");
         window.click(name);
         assert!(!is_open(&window), "{name}");
         assert_eq!(window.app().filter.count(), 1, "{name}");
-        assert!(window.app().settings.shows_filter, "{name}");
     }
     window.click("Clear all filters");
 
@@ -1094,7 +1109,6 @@ fn a_new_filter_shows_which_photo_the_next_key_rates() {
         window.press(Key::ArrowRight);
     }
     assert_eq!(window.selected(), ["51"]);
-    window.click("More filters");
     window.click("Show photos with 4 stars (30)");
     assert_eq!(window.selected(), ["52"]);
     let cell = window.cell("52.jpg, 4 stars");
@@ -1116,7 +1130,6 @@ fn photos_that_are_not_read_yet_wait_for_checks_that_need_it() {
     config.library.decoder = gate.decoder();
     let mut window = fixture.window_with(config);
     window.until("the list", |app| app.selection.visible().len() == 3);
-    window.click("More filters");
     assert_eq!(
         options_of(&mut window, &[Section::Orientation]),
         [""; 0],
@@ -1265,7 +1278,6 @@ fn cameras_lenses_and_iso_come_from_the_files() {
         fixture.write(&format!("{name}.jpg"), jpeg(&image, Some(exif)));
     }
     let mut window = wide(&fixture, 4);
-    window.click("More filters");
     let sections = [Section::Camera, Section::Lens, Section::Iso];
     let expected = [
         "Camera 2 (1)",
@@ -1308,7 +1320,6 @@ fn aperture_shutter_speed_and_focal_length_come_from_the_files() {
         fixture.write(&format!("{name}.jpg"), jpeg(&image, Some(exif)));
     }
     let mut window = wide(&fixture, 6);
-    window.click("More filters");
     // They are offered, but not shown at first.
     assert!(!has(&window, "Aperture"));
     window.app().settings.filter_share = 0.9;
@@ -1363,7 +1374,6 @@ fn keywords_and_copyright_come_from_the_sidecar_or_else_the_file() {
     fixture.write("b.xmp", about(&["dance"], ""));
     fixture.write("d.xmp", about(&["Cake"], "Someone"));
     let mut window = wide(&fixture, 5);
-    window.click("More filters");
     let sections = [Section::Keywords, Section::Copyright];
     let expected = [
         "Cake (2)",
@@ -1402,7 +1412,6 @@ fn an_unreadable_sidecar_does_not_mean_no_keywords() {
     let fixture = Fixture::with(&["a.jpg", "b.jpg"]);
     fixture.write("a.xmp", "<x:xmpmeta");
     let mut window = wide(&fixture, 2);
-    window.click("More filters");
     let sections = [Section::Keywords, Section::Copyright];
     let expected = [
         "No keywords (1)",
@@ -1426,7 +1435,6 @@ fn color_modes_come_from_the_files() {
         .save(fixture.path("gray.png"))
         .unwrap();
     let mut window = wide(&fixture, 3);
-    window.click("More filters");
     let expected = ["RGB (2)", "Grayscale (1)"];
     assert_eq!(options_of(&mut window, &[Section::ColorMode]), expected);
     window.click("Grayscale (1)");
@@ -1503,8 +1511,11 @@ fn one_of_many_options_is_easy_to_find() {
     assert_eq!(window.rating("22"), STARS(4), "Esc gives the keys back");
     window.click("Guest 123 (1)");
     window.harness.get_by_label("Nothing contains this text");
-    window.click("More filters");
-    window.click("More filters");
+    window.harness.get_by_role(Role::TextInput).focus();
+    window.harness.run();
+    window.press_with(Modifiers::COMMAND, Key::A);
+    window.press(Key::Backspace);
+    window.press(Key::Escape);
     window.harness.get_by_label("Guest 0 (1)");
 
     // The days have a field too.
@@ -1522,7 +1533,6 @@ fn a_pair_is_listed_as_raw_and_as_jpeg() {
     let fixture = Fixture::with(&["pair.jpg", "single.jpg"]);
     fs::copy(fixture.path("pair.jpg"), fixture.path("pair.cr3")).unwrap();
     let mut window = wide(&fixture, 2);
-    window.click("More filters");
     let expected = ["All RAW photos (1)", "CR3 (1)", "JPEG (2)"];
     assert_eq!(options_of(&mut window, &[Section::FileType]), expected);
     window.click("All RAW photos (1)");
@@ -1547,7 +1557,6 @@ fn modified_days_are_those_of_the_local_calendar() {
         file.unwrap().set_modified(time).unwrap();
     }
     let mut window = wide(&fixture, 3);
-    window.click("More filters");
     let expected = [format!("{day} (1)"), format!("{eve} (2)")];
     assert_eq!(options_of(&mut window, &[Section::DateModified]), expected);
     window.click(&expected[1]);
@@ -1563,7 +1572,6 @@ fn only_the_pin_keeps_the_checks_in_another_folder() {
         fs::create_dir(fixture.path("other")).unwrap();
         fixture.photo("other/f.jpg", RED);
         let mut window = wide(&fixture, 5);
-        window.click("More filters");
         if is_pinned {
             window.click("Keep the filter when another folder is opened");
         }

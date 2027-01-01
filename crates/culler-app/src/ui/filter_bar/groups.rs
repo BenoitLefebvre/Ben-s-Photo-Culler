@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use super::super::{marks, status::count, status::plural};
 use super::{
-    COLUMNS, List, SectionState, check_box, hover_plate, is_clicked, names::name, push_pin,
+    Badge, COLUMNS, List, SectionState, button::in_section, check_box, hover_plate, is_clicked,
+    names::name, push_pin,
 };
 use crate::app::CullerApp;
 use crate::theme;
@@ -65,7 +66,13 @@ pub fn show(
         .collect();
     let mut change = None;
     let (title, rest) = area.split_top_bottom_at_y(area.top() + TITLE);
-    title_row(ui, app, title, &others, &mut change);
+    // A click on the title opens it. The groups come with the next frame, or they
+    // would take this click for one of their own.
+    let is_low = app.settings.folds_more_filters;
+    title_row(ui, app, state, title, &others, &mut change);
+    if is_low {
+        return change;
+    }
     let mut child = ui.new_child(UiBuilder::new().id_salt("groups").max_rect(rest));
     let scroll = ScrollArea::vertical().auto_shrink(false);
     scroll.show(&mut child, |ui| {
@@ -169,28 +176,61 @@ impl Page {
 fn title_row(
     ui: &mut Ui,
     app: &mut CullerApp,
+    state: &mut SectionState,
     row: Rect,
     others: &[Section],
     change: &mut Option<Change>,
 ) {
-    let at = pos2(row.left() + PADDING, row.center().y);
-    let color = theme::WEAK_TEXT;
-    ui.painter().text(
-        at,
-        Align2::LEFT_CENTER,
-        "More filters",
-        theme::body(),
-        color,
-    );
+    const NAME: &str = "More filters";
+    let middle = row.center().y;
     let size = vec2(BUTTON, 20.0);
     let place = |from_right: f32| {
-        let center = pos2(row.right() - 4.0 - (from_right + 0.5) * BUTTON, at.y);
+        let center = pos2(row.right() - 4.0 - (from_right + 0.5) * BUTTON, middle);
         Rect::from_center_size(center, size)
     };
+    if app.settings.folds_more_filters {
+        opener(ui, app, state, row.with_max_x(place(1.0).left()), NAME);
+    } else {
+        let at = pos2(row.left() + PADDING, middle);
+        let color = theme::WEAK_TEXT;
+        ui.painter()
+            .text(at, Align2::LEFT_CENTER, NAME, theme::body(), color);
+    }
     ui.add_enabled_ui(!others.is_empty(), |ui| {
         add_button(ui, place(1.0), others, change);
     });
     pin(ui, app, place(0.0));
+}
+
+/// The title while nothing else is shown: a click opens the section.
+fn opener(ui: &Ui, app: &mut CullerApp, state: &mut SectionState, rect: Rect, name: &str) {
+    let checks = in_section(&app.filter).count();
+    let response = ui.interact(rect, ui.scope_id().with("title"), Sense::click());
+    response.widget_info(|| {
+        let text = match checks {
+            0 => name.to_owned(),
+            _ => format!("{name}, {} checked", count(checks)),
+        };
+        WidgetInfo::labeled(Role::Button, true, text)
+    });
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_expanded(false));
+    hover_plate(ui, rect.shrink(1.0), &response);
+    let painter = ui.painter();
+    let middle = rect.center().y;
+    let arrow = pos2(rect.left() + PADDING + CHECK_BOX / 2.0, middle);
+    marks::chevron(painter, arrow, false, theme::WEAK_TEXT);
+    let at = pos2(rect.left() + PADDING + CHECK_BOX + GAP, middle);
+    painter.text(at, Align2::LEFT_CENTER, name, theme::body(), theme::TEXT);
+    if let Some(badge) = Badge::new(painter, checks) {
+        let center = pos2(rect.right() - 2.0 - badge.size.x / 2.0, middle);
+        badge.show(painter, center);
+    }
+    if is_clicked(app, &response) {
+        app.settings.folds_more_filters = false;
+        // Its groups are where the title was.
+        state.has_replaced = true;
+    }
 }
 
 fn pin(ui: &Ui, app: &mut CullerApp, rect: Rect) {
@@ -401,23 +441,17 @@ fn header(ui: &Ui, rect: Rect, section: Section, list: &List, folded: Option<usi
         marks::chevron(painter, arrow, folded.is_none(), theme::WEAK_TEXT);
         let left = rect.left() + PADDING + CHECK_BOX + GAP;
         let checks = folded.filter(|checks| *checks > 0);
-        let badge =
-            checks.map(|checks| painter.layout_no_wrap(count(checks), theme::small(), theme::LINE));
-        let plate = badge.as_ref().map(|number| {
-            let size = vec2((number.size().x + 9.0).max(16.0), 16.0);
-            let center = pos2(rect.right() - 2.0 - size.x / 2.0, middle);
-            Rect::from_center_size(center, size)
-        });
-        let end = plate.map_or(rect.right(), |plate| plate.left() - 4.0);
+        let badge = Badge::new(painter, checks.unwrap_or(0));
+        let taken = badge.as_ref().map_or(0.0, |badge| badge.size.x + 6.0);
+        let end = rect.right() - taken;
         let text = marks::shorten(ui, title, &theme::body(), end - left);
         is_short = text != title;
         let text = painter.layout_no_wrap(text, theme::body(), theme::TEXT);
         let name_end = left + text.size().x;
         painter.galley(pos2(left, middle - text.size().y / 2.0), text, theme::TEXT);
-        if let (Some(number), Some(plate)) = (badge, plate) {
-            painter.rect_filled(plate, 8.0, theme::ACCENT);
-            let at = Align2::CENTER_CENTER.anchor_size(plate.center(), number.size());
-            painter.galley(at.min, number, theme::LINE);
+        if let Some(badge) = badge {
+            let center = pos2(rect.right() - 2.0 - badge.size.x / 2.0, middle);
+            badge.show(painter, center);
         } else if let Some(note) = &note {
             // The status bar has the number too, when it matters.
             let note = painter.layout_no_wrap(note.clone(), theme::small(), theme::WEAK_TEXT);
@@ -514,7 +548,8 @@ fn search_field(ui: &mut Ui, section: Section, list: &mut List, row: Rect) {
 }
 
 /// Whether this click was for what was here before: the second half of a double
-/// click on the button that has made the list longer or shorter.
+/// click on the button that has made the list longer or shorter, or on the title
+/// that has opened the section.
 fn is_late(response: &Response, has_replaced: bool) -> bool {
     has_replaced && (response.double_clicked() || response.triple_clicked())
 }

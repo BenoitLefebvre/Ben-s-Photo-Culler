@@ -661,10 +661,10 @@ fn frames_of_the_filmstrip() {
             for key in [Key::Num5, Key::Num6, Key::ArrowRight, Key::Num5, Key::Num7] {
                 window.press(key);
             }
-            window.app().settings.shows_filter = true;
+            window.app().settings.folds_more_filters = false;
             window.harness.run_steps(20);
             save(&mut window, &name("strip-more-filters"));
-            window.app().settings.shows_filter = false;
+            window.app().settings.folds_more_filters = true;
         }
     }
 }

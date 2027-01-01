@@ -204,7 +204,6 @@ fn a_folder_is_named_above_the_open_filters() {
         fs::create_dir(fixture.path(&format!("Z{number:02}"))).unwrap();
     }
     let mut window = loaded(&fixture);
-    window.click("More filters");
     window.harness.run_steps(12);
     let section = |window: &Window| window.harness.get_by_label("Add a group").rect().top() - 7.0;
     // The lowest row that is whole.

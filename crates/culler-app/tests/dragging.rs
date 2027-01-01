@@ -248,8 +248,11 @@ fn has(window: &Window, text: &str) -> bool {
 /// What the pointer says.
 fn plate(window: &Window) -> Option<String> {
     let labels = window.harness.query_all_by_role(Role::Label);
-    // No other text is that high.
-    let is_plate = |it: &egui_kittest::Node| it.rect().height() == 26.0;
+    // No other text over the folders and photos is that high.
+    let is_plate = |it: &egui_kittest::Node| {
+        let value = it.accesskit_node().value().unwrap_or_default();
+        it.rect().height() == 26.0 && !value.starts_with("Measured at")
+    };
     let mut plates = labels.filter(is_plate);
     plates.next()?.accesskit_node().value()
 }
@@ -553,12 +556,13 @@ fn the_list_scrolls_while_photos_are_held_at_its_edge() {
     window.click("Favorites");
     assert!(has_row(&window, "F0") && !has_row(&window, "F59"));
     let first = row(&window, "F0");
-    let bottom = pos2(first.x, 655.0);
+    let section = window.harness.get_by_label("Add a group").rect();
+    let bottom = pos2(first.x, section.top() - 20.0);
     drag(&mut window, "b", bottom);
-    window.harness.run_steps(40);
+    window.harness.run_steps(80);
     assert!(has_row(&window, "F59") && !has_row(&window, "F0"));
     move_to(&mut window, first);
-    window.harness.run_steps(40);
+    window.harness.run_steps(80);
     assert!(has_row(&window, "F0"));
     drop_photos(&mut window, first);
     until_done(&mut window);
@@ -569,16 +573,18 @@ fn the_list_scrolls_while_photos_are_held_at_its_edge() {
 
 #[test]
 fn photos_go_to_a_folder_that_was_scrolled_to_above_the_filters() {
-    to_a_folder_above_the_filters(vec2(1000.0, 700.0), false);
+    to_a_folder_above_the_filters(vec2(1000.0, 700.0), false, false);
 }
 
 #[test]
 fn photos_of_tight_rows_go_to_a_folder_that_was_scrolled_to_above_the_filters() {
-    to_a_folder_above_the_filters(vec2(1000.0, 700.0), true);
-    to_a_folder_above_the_filters(vec2(900.0, 600.0), true);
+    for is_low in [false, true] {
+        to_a_folder_above_the_filters(vec2(1000.0, 700.0), true, is_low);
+        to_a_folder_above_the_filters(vec2(900.0, 600.0), true, is_low);
+    }
 }
 
-fn to_a_folder_above_the_filters(size: Vec2, is_tight: bool) {
+fn to_a_folder_above_the_filters(size: Vec2, is_tight: bool, is_low: bool) {
     let desk = Desk::new();
     let folders: Vec<_> = (0..60).map(|number| format!("Many/F{number}")).collect();
     for folder in &folders {
@@ -587,9 +593,9 @@ fn to_a_folder_above_the_filters(size: Vec2, is_tight: bool) {
     let mut window = desk.window();
     window.harness.set_size(size);
     window.app().settings.thumbnails_only = is_tight;
+    window.app().settings.folds_more_filters = is_low;
     window.app().settings.favorites = folders.iter().map(|name| desk.path(name)).collect();
     window.click("Favorites");
-    window.click("More filters");
     window.harness.run_steps(12);
     let section = window.harness.get_by_label("Add a group").rect().top() - 7.0;
     let x = row(&window, "F0").x;
@@ -611,6 +617,7 @@ fn to_a_folder_above_the_filters(size: Vec2, is_tight: bool) {
     assert_eq!(names(&desk.path("Many/F59")), ["b.jpg"]);
     assert!(!desk.path("b.jpg").exists());
     assert!(!window.app().filter.is_on());
+    assert_eq!(window.app().settings.folds_more_filters, is_low);
 }
 
 #[test]
@@ -1123,7 +1130,7 @@ fn the_favorites_do_not_offer_to_take_our_own_photos() {
     window.app().settings.favorites = vec![desk.path("Out")];
     window.click("Favorites");
     drag_out(&mut window, "b");
-    let at = row(&window, "Out") + vec2(0.0, 200.0);
+    let at = row(&window, "Out") + vec2(0.0, 100.0);
     let has_frame = |window: &mut Window| {
         let image = window.harness.render().unwrap();
         // The left edge of the panel, below the folders.
