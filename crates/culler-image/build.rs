@@ -26,7 +26,10 @@ fn libraw() -> (Vec<PathBuf>, Vec<PathBuf>) {
     const FOLDER: &str = "CULLER_NATIVE";
     println!("cargo:rerun-if-env-changed={FOLDER}");
     if let Some(folder) = std::env::var_os(FOLDER).map(PathBuf::from) {
-        return (vec![folder.join("include")], vec![folder.join("lib")]);
+        return (
+            vec![folder.join("include/libraw")],
+            vec![folder.join("lib")],
+        );
     }
     // LibRaw's pkg-config file asks for libstdc++, which macOS does not have,
     // so only the paths are taken from it. `cc` links the right C++ library.

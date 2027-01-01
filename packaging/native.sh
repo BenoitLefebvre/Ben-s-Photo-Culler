@@ -6,7 +6,8 @@
 # only read, as in bundle.sh, and nothing in here is under the GPL alone.
 #
 # On Linux it needs clang, its OpenMP library, cmake, ninja, nasm and python3. On
-# Windows it runs in Git's bash, started where Microsoft's compiler is set up.
+# Windows it runs in Git's bash, started where Microsoft's compiler is set up,
+# and needs cmake, ninja and python.
 set -euo pipefail
 
 out=${1:?usage: native.sh <folder>}
@@ -52,16 +53,18 @@ unpack() {
 about=()
 
 windows=
+python=python3
 case $(uname -s) in
 MINGW* | MSYS*)
     windows=yes
+    python=python
     # Git has a link.exe of its own, which is something else.
     compiler=$(command -v cl) || fail "Microsoft's compiler is not set up"
     PATH=$(dirname "$compiler"):$PATH
     export CC=cl CXX=cl
     fetch 3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6 \
         https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip
-    (cd "$work" && unzip -q "$out/downloads/nasm-2.16.03-win64.zip")
+    "$python" -m zipfile -e "$out/downloads/nasm-2.16.03-win64.zip" "$work"
     PATH=$work/nasm-2.16.03:$PATH
     prefix=$(cygpath -m "$out")
     ;;
@@ -124,7 +127,6 @@ build libde265 "$work/libde265" -DENABLE_SDL=OFF
 
 unpack dav1d 1.6.0 BSD-2-Clause 5df52713ac44bb3465aa423ff6000974a783ff09d6b0bff4099488ea30bdc061 \
     https://code.videolan.org/videolan/dav1d/-/archive/1.6.0/dav1d-1.6.0.tar.bz2 COPYING
-python=$(command -v python3 || command -v python)
 "$python" "$work/meson-1.13.1/meson.py" setup "$work/dav1d-build" "$work/dav1d" \
     --prefix "$prefix" --libdir lib --buildtype release --default-library shared \
     -Denable_tools=false -Denable_tests=false -Db_vscrt=md
