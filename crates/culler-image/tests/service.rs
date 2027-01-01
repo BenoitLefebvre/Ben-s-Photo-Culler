@@ -1,6 +1,6 @@
 use culler_image::{
-    Decoded, DecoderPool, Frame, ImageError, LARGE_IMAGE, Modest, PixelBuf, Sensor, Want,
-    usual_bytes,
+    Decoded, DecoderPool, FileStamp, Frame, ImageError, KeepError, KeptRaw, LARGE_IMAGE, Modest,
+    PixelBuf, Sensor, Want, usual_bytes,
 };
 use image::{ExtendedColorType, ImageEncoder, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use std::io::Cursor;
@@ -786,11 +786,37 @@ fn request_with(path: &Path, code: u8, min_edge: u32, allow_large: bool) -> Vec<
 /// A request for every pixel in a part of a photo.
 #[cfg(target_os = "macos")]
 fn part_request(path: &Path, part: [u32; 4]) -> Vec<u8> {
-    let mut request = request_with(path, 5, 0, true);
-    let length = request.len() as u32 - 4 + 16;
+    let numbers: Vec<u8> = part.iter().flat_map(|v| v.to_le_bytes()).collect();
+    with_more(request_with(path, 5, 0, true), &numbers)
+}
+
+/// To keep a photo.
+#[cfg(target_os = "macos")]
+fn keep_request(path: &Path) -> Vec<u8> {
+    let stamp = culler_image::FileStamp::of(path).unwrap();
+    let time = stamp.modified.duration_since(std::time::UNIX_EPOCH);
+    let time = time.unwrap();
+    let mut more = stamp.size.to_le_bytes().to_vec();
+    more.push(0);
+    more.extend(time.as_secs().to_le_bytes());
+    more.extend(time.subsec_nanos().to_le_bytes());
+    with_more(request_with(path, 9, 0, false), &more)
+}
+
+/// Every pixel in a part of the photo that is kept.
+#[cfg(target_os = "macos")]
+fn piece_request(part: [u32; 4]) -> Vec<u8> {
+    let mut more: Vec<u8> = part.iter().flat_map(|v| v.to_le_bytes()).collect();
+    more.extend(WHITE.iter().flat_map(|v| v.to_le_bytes()));
+    with_more(request_with(Path::new(""), 10, 1, false), &more)
+}
+
+/// A request with something between its numbers and its path.
+#[cfg(target_os = "macos")]
+fn with_more(mut request: Vec<u8>, more: &[u8]) -> Vec<u8> {
+    let length = (request.len() - 4 + more.len()) as u32;
     request[..4].copy_from_slice(&length.to_le_bytes());
-    let numbers = part.iter().flat_map(|v| v.to_le_bytes());
-    request.splice(18..18, numbers);
+    request.splice(18..18, more.iter().copied());
     request
 }
 
@@ -2245,20 +2271,35 @@ fn a_piece_has_the_colors_of_the_whole_up_to_the_edges() {
 fn clipped_highlights_of_a_piece_have_the_colors_of_the_reduced_photo() {
     let f = Fixture::new();
     let mosaic = Mosaic::new(240, 160);
-    for multipliers in [
+    let whites = [
         [2.0_f32, 1.0, 1.5],
         [1.3, 1.0, 2.8],
         [2.8, 1.0, 1.2],
         [0.8, 1.0, 2.2],
-    ] {
-        // A white lamp on dark ground, and a sky that is blue until it is clipped.
+    ];
+    // White, orange and blue, and how much darker a single square may be: a lamp of
+    // one color loses it over two more pixels, so it depends on how far that color is
+    // above the level where clipped highlights end.
+    let lamps = [
+        ([1.0_f32; 3], false),
+        ([1.0, 0.5, 0.15], true),
+        ([0.2, 0.5, 1.0], true),
+    ];
+    for (multipliers, (color, has_color)) in
+        (whites.into_iter()).flat_map(|white| lamps.map(|lamp| (white, lamp)))
+    {
+        // A lamp on dark ground, and a sky that is blue until it is clipped.
         let level = |c: u8, x: u32, y: u32| {
             let far = (x as f32 - 60.0).hypot(y as f32 - 80.0);
             let lamp = 0.02 + 4.0 / (1.0 + ((far - 16.0) * 0.3).exp());
             // Blue goes from 0.8 of what the sensor can tell to 1.2.
             let blue = multipliers[2] * (0.4 + x as f32 / 300.0);
             let sky = blue * [0.6, 0.8, 1.0][usize::from(c)];
-            let light = if x < 120 { lamp } else { sky };
+            let light = if x < 120 {
+                lamp * color[usize::from(c)]
+            } else {
+                sky
+            };
             ((light / multipliers[usize::from(c)]).min(1.0) * 12_000.0) as i32
         };
         let path = f.write("a.dng", mosaic.dng(level));
@@ -2291,17 +2332,28 @@ fn clipped_highlights_of_a_piece_have_the_colors_of_the_reduced_photo() {
                 };
                 // Of the pixels that measured this color, as in the reduced photo.
                 let off = mean([|n| n == 0, |n| n == 1, |n| n == 2][c]);
-                // Next to full squares, a piece is a little closer to white.
-                let most = if left < 120 { 0.1 } else { 0.03 };
-                assert!(off.abs() < most, "{multipliers:?} {left} {top} {c}: {off}");
+                let excess = multipliers[c] - culler_image::clipped_level(multipliers);
+                let most_below = if has_color {
+                    0.05 + 0.55 * excess
+                } else {
+                    0.12
+                };
+                // Next to full squares, a piece is a little closer to white. That only
+                // takes light away, so no color comes in.
+                let is_near = match left < 120 {
+                    true => (-most_below..0.005).contains(&off),
+                    false => off.abs() < 0.03,
+                };
+                assert!(is_near, "{multipliers:?} {color:?} {left} {top} {c}: {off}");
                 if left < 120 {
                     lamp[c] += mean(|_| true) / (28.0 * 40.0);
                 }
             }
         }
         assert!(
-            lamp.iter().all(|off| off.abs() < 0.005),
-            "{multipliers:?}: {lamp:?}"
+            lamp.iter()
+                .all(|off| off.abs() < if has_color { 0.02 } else { 0.005 }),
+            "{multipliers:?} {color:?}: {lamp:?}"
         );
     }
 }
@@ -2504,5 +2556,346 @@ fn reading_sensor_data_takes_modest_memory() {
         let peak = peak_of(&f, &part_request(path, [1000, 1000, 5200, 3500]));
         println!("photo {place}, a part: {peak} MB");
         assert!((50..450).contains(&peak), "photo {place}: {peak} MB");
+    }
+}
+
+/// Panning up or down needs a low, wide part.
+#[cfg(target_os = "macos")]
+#[test]
+fn wide_parts_take_little_more_memory_than_narrow_ones() {
+    let f = Fixture::new();
+    let take = |width: u32, height: u32| {
+        let mosaic = Mosaic::new(width, height);
+        let path = f.write("a.dng", mosaic.dng(|_, _, _| 2000));
+        let mut requests = keep_request(&path);
+        requests.extend(piece_request([0, 0, width, height]));
+        peak_of(&f, &requests)
+    };
+    let (narrow, wide) = (take(2048, 4096), take(8192, 1024));
+    println!("narrow {narrow} MB, wide {wide} MB");
+    assert!(wide < narrow + 50, "narrow {narrow} MB, wide {wide} MB");
+    assert!(wide < 250, "{wide} MB");
+}
+
+const WHITE: [f32; 3] = [2.0, 1.0, 1.5];
+
+/// A mosaic with a different reading at each place, and a pattern in its black.
+fn varied() -> Vec<u8> {
+    let mosaic = Mosaic {
+        size: (240, 170),
+        active: (6, 8, 220, 150),
+        crop: (3, 2, 210, 141),
+        black: (3, 5, (0..15).map(|i| 1000 + 8 * i).collect()),
+        ..Mosaic::new(240, 170)
+    };
+    // Some of it is clipped.
+    mosaic.dng(|c, x, y| ((x * 97 + y * 61) % 12_500) as i32 + i32::from(c) * 200)
+}
+
+fn kept(pool: &DecoderPool, path: &Path) -> KeptRaw {
+    KeptRaw::new(pool, path.into(), FileStamp::of(path).unwrap())
+}
+
+const PLACE: Frame = Frame {
+    left: 8,
+    top: 4,
+    width: 100,
+    height: 60,
+};
+
+fn assert_failed(result: Result<Sensor, KeepError>, is_right: fn(&ImageError) -> bool) {
+    match result {
+        Err(KeepError::Failed(err)) if is_right(&err) => {}
+        _ => panic!("{result:?}"),
+    }
+}
+
+#[test]
+fn a_kept_photo_gives_pieces_without_its_file() {
+    let f = Fixture::new();
+    let path = f.write("a.dng", varied());
+    let kept = kept(&f.pool, &path);
+    let about = kept.keep().unwrap();
+    assert_eq!(about, f.pool.sensor_colors(&path).unwrap());
+    let piece = kept.piece(PLACE, 1, WHITE).unwrap();
+    let mut raw = culler_image::raw::RawFile::open(&path).unwrap();
+    assert_eq!(piece.pixels, raw.piece(PLACE, WHITE, 1).unwrap());
+    assert_eq!((piece.origin, piece.reduced), ((8, 4), 1));
+    assert_eq!(piece.neutral_for, Some(WHITE));
+
+    // Reduced pieces are parts of the reduced photo.
+    for by in [2, 4] {
+        let all = raw.sensor_for(by, WHITE).unwrap();
+        let reduced = kept.piece(PLACE, by, WHITE).unwrap();
+        assert_eq!((reduced.origin, reduced.reduced), ((8, 4), by));
+        assert_eq!(reduced.pixels.width, 100 / by);
+        let rows = reduced.pixels.rgb.chunks_exact(300 / by as usize);
+        for (y, row) in (4 / by..).zip(rows) {
+            let start = ((y * all.width + 8 / by) * 3) as usize;
+            assert_eq!(row, &all.rgb[start..start + row.len()], "{by}: {y}");
+        }
+    }
+
+    // The file does not matter any more.
+    let moved = f.dir.path().join("b.dng");
+    std::fs::rename(&path, &moved).unwrap();
+    assert_eq!(kept.piece(PLACE, 1, WHITE).unwrap(), piece);
+    f.write("a.dng", "another file");
+    assert_eq!(kept.piece(PLACE, 1, WHITE).unwrap(), piece);
+    std::fs::remove_file(&moved).unwrap();
+    let frames = [PLACE, Frame { left: 10, ..PLACE }];
+    let several = kept.pieces(&frames, 1, WHITE).unwrap();
+    assert_eq!(several[0], piece);
+    assert_eq!(several[1].origin, (10, 4));
+
+    // What makes no sense is refused, and harms nothing.
+    let is_refused = |err: &ImageError| matches!(err, ImageError::Unsupported(_));
+    for (frame, by) in [
+        (Frame { left: 9, ..PLACE }, 1),
+        (Frame { left: 200, ..PLACE }, 1),
+        (
+            Frame {
+                width: 101,
+                ..PLACE
+            },
+            2,
+        ),
+        (PLACE, 3),
+        (PLACE, 0),
+    ] {
+        assert_failed(kept.piece(frame, by, WHITE), is_refused);
+    }
+    assert_failed(kept.piece(PLACE, 1, [0.0, 1.0, 1.0]), is_refused);
+    assert_eq!(kept.piece(PLACE, 1, WHITE).unwrap(), piece);
+}
+
+/// Or a drive could not be ejected while one of its photos is looked at.
+#[cfg(target_os = "macos")]
+fn assert_closed_once_kept(path: &Path) {
+    let f = Fixture::new();
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    let kept = kept(&pool, path);
+    kept.keep().unwrap();
+    let pid = pids(f.dir.path()).remove(0);
+    let output = Command::new("/usr/sbin/lsof").args(["-p", &pid]).output();
+    let files = String::from_utf8_lossy(&output.unwrap().stdout).into_owned();
+    assert!(files.contains("culler-decoder"), "{files}");
+    let name = path.file_name().unwrap().to_str().unwrap();
+    assert!(!files.contains(name), "it is still open");
+    kept.piece(PLACE, 1, WHITE).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_file_of_a_kept_photo_is_closed() {
+    let f = Fixture::new();
+    assert_closed_once_kept(&f.write("a.dng", varied()));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "needs CULLER_SAMPLES"]
+fn the_files_of_kept_samples_are_closed() {
+    for extension in ["cr3", "raf"] {
+        assert_closed_once_kept(&one_sample(extension));
+    }
+}
+
+#[test]
+fn a_kept_photo_does_not_occupy_the_pool() {
+    let f = Fixture::new();
+    let path = f.write("a.dng", varied());
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    let kept = kept(&pool, &path);
+    kept.keep().unwrap();
+    pool.metadata(&path).unwrap();
+    pool.metadata(&path).unwrap();
+    kept.piece(PLACE, 1, WHITE).unwrap();
+    let pids = pids(f.dir.path());
+    assert_eq!(pids.len(), 2);
+    drop(kept);
+    wait_for_end(&pids[0]);
+    assert!(is_running(&pids[1]));
+}
+
+fn kill(pid: &str) {
+    let status = Command::new("kill").args(["-9", pid]).status().unwrap();
+    assert!(status.success());
+    // Its number stays until the app looks at it.
+    std::thread::sleep(Duration::from_millis(200));
+}
+
+#[test]
+fn a_changed_file_is_not_kept() {
+    let f = Fixture::new();
+    let path = f.write("a.dng", varied());
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    let first = kept(&pool, &path);
+    let piece = first.piece(PLACE, 1, WHITE).unwrap();
+    // Replaced, and the helper crashes: the new file is not taken for the old one.
+    let mut other = varied();
+    other.push(0);
+    f.write("a.dng", other);
+    assert_eq!(first.piece(PLACE, 1, WHITE).unwrap(), piece);
+    kill(&pids(f.dir.path())[0]);
+    let result = first.piece(PLACE, 1, WHITE);
+    assert!(matches!(result, Err(KeepError::Changed)), "{result:?}");
+    // Also if only the time differs.
+    let second = kept(&pool, &path);
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    let day = Duration::from_secs(24 * 60 * 60);
+    file.set_modified(second.stamp().modified - day).unwrap();
+    assert!(matches!(second.keep(), Err(KeepError::Changed)));
+    // It is looked at again each time, so nothing is lost for good.
+    file.set_modified(second.stamp().modified).unwrap();
+    second.keep().unwrap();
+}
+
+#[test]
+fn a_kept_helper_that_ends_is_started_once_more() {
+    let f = Fixture::new();
+    let path = f.write("a.dng", varied());
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    let kept = kept(&pool, &path);
+    let piece = kept.piece(PLACE, 1, WHITE).unwrap();
+    // The photo was moved meanwhile, which only matters now.
+    let moved = f.dir.path().join("b.dng");
+    std::fs::rename(&path, &moved).unwrap();
+    kill(&pids(f.dir.path())[0]);
+    let is_gone = |err: &ImageError| matches!(err, ImageError::Io(err) if err.kind() == std::io::ErrorKind::NotFound);
+    assert_failed(kept.piece(PLACE, 1, WHITE), is_gone);
+    // That is no crash: once the file is found, it goes on.
+    kept.moved_to(moved);
+    assert_eq!(kept.piece(PLACE, 1, WHITE).unwrap(), piece);
+    let before = pids(f.dir.path());
+    kill(before.last().unwrap());
+    for _ in 0..3 {
+        let is_crash = |err: &ImageError| matches!(err, ImageError::Crashed(_));
+        assert_failed(kept.piece(PLACE, 1, WHITE), is_crash);
+    }
+    assert_eq!(pids(f.dir.path()), before);
+}
+
+#[test]
+fn a_piece_that_crashes_or_hangs_is_tried_twice() {
+    for name in ["piece-abort", "piece-hang"] {
+        let f = Fixture::new();
+        let path = f.write(&format!("{name}.test-command"), varied());
+        let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1)
+            .with_time_limit(Duration::from_secs(2));
+        let kept = kept(&pool, &path);
+        kept.keep().unwrap();
+        for _ in 0..2 {
+            assert_failed(kept.piece(PLACE, 1, WHITE), |err| {
+                matches!(err, ImageError::Crashed(_) | ImageError::Io(_))
+            });
+        }
+        let pids = pids(f.dir.path());
+        assert_eq!(pids.len(), 2, "{name}");
+        pids.iter().for_each(|pid| wait_for_end(pid));
+    }
+}
+
+/// What took too much memory does not do so a second time, and does no harm to
+/// what comes after it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_piece_that_takes_too_much_memory_is_not_tried_again() {
+    let f = Fixture::new();
+    let path = f.write("piece-fill.test-command", varied());
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    let kept = kept(&pool, &path);
+    // Only pieces with every pixel do it.
+    let good = kept.piece(PLACE, 2, WHITE).unwrap();
+    for count in 1..=3 {
+        let is_too_large = |err: &ImageError| matches!(err, ImageError::Unsupported(why) if why.contains("too large"));
+        assert_failed(kept.piece(PLACE, 1, WHITE), is_too_large);
+        let pids = pids(f.dir.path());
+        assert_eq!(pids.len(), count);
+        wait_for_end(&pids[count - 1]);
+        assert_eq!(kept.piece(PLACE, 2, WHITE).unwrap(), good);
+    }
+}
+
+#[test]
+fn damaged_and_foreign_files_are_not_kept() {
+    let f = Fixture::new();
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    let bytes = varied();
+    let png = encoded(&red_blue(16, 16), ImageFormat::Png);
+    for (name, bytes) in [
+        ("cut.dng", &bytes[..bytes.len() / 2]),
+        ("a.png", &png),
+        ("empty.cr3", &[]),
+    ] {
+        let kept = kept(&pool, &f.write(name, bytes));
+        assert!(matches!(kept.keep(), Err(KeepError::Failed(_))), "{name}");
+        // So the file is closed, while `kept` is still there.
+        wait_for_end(pids(f.dir.path()).last().unwrap());
+    }
+    std::fs::remove_file(f.dir.path().join("pids")).unwrap();
+    let path = f.write("abort.test-command", &bytes);
+    assert_failed(kept(&pool, &path).keep(), |err| {
+        matches!(err, ImageError::Crashed(_))
+    });
+    assert_eq!(pids(f.dir.path()).len(), 2);
+}
+
+/// The user goes on while the helper hangs: nobody is held up, nothing is left,
+/// and nothing is started again.
+#[test]
+fn ending_does_not_wait_for_what_hangs() {
+    for name in ["hang", "piece-hang"] {
+        let f = Fixture::new();
+        let path = f.write(&format!("{name}.test-command"), varied());
+        let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+        let kept = kept(&pool, &path);
+        std::thread::scope(|scope| {
+            // The second waits for the first.
+            let ask = || (kept.piece(PLACE, 1, WHITE), Instant::now());
+            let waiting = [scope.spawn(ask), scope.spawn(ask)];
+            std::thread::sleep(Duration::from_millis(1500));
+            let start = Instant::now();
+            kept.end();
+            let took = start.elapsed();
+            assert!(took < Duration::from_millis(50), "{took:?}");
+            for thread in waiting {
+                let (result, at) = thread.join().unwrap();
+                assert!(matches!(result, Err(KeepError::Ended)), "{result:?}");
+                // 0.1 seconds, and some for a busy Mac.
+                let took = at.saturating_duration_since(start);
+                assert!(took < Duration::from_millis(500), "{name}: {took:?}");
+            }
+        });
+        assert!(matches!(kept.keep(), Err(KeepError::Ended)));
+        let pids = pids(f.dir.path());
+        assert_eq!(pids.len(), 1, "{name}");
+        wait_for_end(&pids[0]);
+    }
+}
+
+/// Also when it comes while the helper is only being started.
+#[test]
+fn ending_at_any_moment_leaves_no_helper() {
+    let f = Fixture::new();
+    let path = f.write("a.dng", varied());
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    for wait in 0..12 {
+        let kept = kept(&pool, &path);
+        std::thread::scope(|scope| {
+            let thread = scope.spawn(|| kept.piece(PLACE, 1, WHITE));
+            std::thread::sleep(Duration::from_millis(wait * 5));
+            kept.end();
+            let result = thread.join().unwrap();
+            assert!(
+                matches!(result, Ok(_) | Err(KeepError::Ended)),
+                "{result:?}"
+            );
+        });
+        // Kept until here, so that it is not its end that ends the helper.
+        std::thread::sleep(Duration::from_millis(100));
+        if f.dir.path().join("pids").exists() {
+            pids(f.dir.path()).iter().for_each(|pid| wait_for_end(pid));
+        }
     }
 }

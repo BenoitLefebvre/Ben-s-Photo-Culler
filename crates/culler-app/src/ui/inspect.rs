@@ -174,8 +174,9 @@ pub fn note(ui: &mut Ui, app: &mut CullerApp) {
             colors(ui);
             line(
                 ui,
-                "Before edits. For RAW photos, this is usually the camera’s JPEG, not the RAW data. \
-                 Photos developed from RAW are judged with your edits.",
+                // Short, so that a whole row is in view below it in the smallest window.
+                "Before edits, for RAW photos usually the camera’s JPEG. With your edits once \
+                 developed.",
             );
             let button = ui.button("Hide warnings");
             if button.on_hover_text("Stop marking them (W)").clicked() {

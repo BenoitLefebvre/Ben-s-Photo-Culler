@@ -7,8 +7,10 @@ mod camera;
 mod noise;
 mod sharpen;
 mod tone;
+mod whole;
 
 pub use camera::{Camera, LensLight, camera, corner_light, is_developed};
+pub use whole::{Brightness, Job, Noise, Whole, noise_patches, whole};
 
 use crate::cpu::{TABLE_SIZE, encode_table};
 use crate::geometry::{Frame, Geometry, View, crop_and_scale, orient};
@@ -33,7 +35,18 @@ pub fn develop_raw(
     max_edge: Option<u32>,
     with_lens: bool,
 ) -> Option<PixelBuf> {
-    develop_raw_in_steps(s, g, p, max_edge, with_lens, usize::MAX, &mut |_| {})
+    develop_raw_and_brightness(s, g, p, max_edge, with_lens).map(|(image, _)| image)
+}
+
+/// The same, and what pieces of the photo need to be as bright as this picture.
+pub fn develop_raw_and_brightness(
+    s: &Sensor,
+    g: &Geometry,
+    p: &Params,
+    max_edge: Option<u32>,
+    with_lens: bool,
+) -> Option<(PixelBuf, Brightness)> {
+    develop_steps(s, g, p, max_edge, with_lens, usize::MAX, &mut |_| {})
 }
 
 /// The same, sharpening so many rows at a time, and naming each step once it is
@@ -48,17 +61,27 @@ pub fn develop_raw_in_steps(
     sharpened_rows: usize,
     is_done: &mut dyn FnMut(&'static str),
 ) -> Option<PixelBuf> {
+    let made = develop_steps(s, g, p, max_edge, with_lens, sharpened_rows, is_done);
+    made.map(|(image, _)| image)
+}
+
+fn develop_steps(
+    s: &Sensor,
+    g: &Geometry,
+    p: &Params,
+    max_edge: Option<u32>,
+    with_lens: bool,
+    sharpened_rows: usize,
+    is_done: &mut dyn FnMut(&'static str),
+) -> Option<(PixelBuf, Brightness)> {
     let (camera, color) = camera_color(s, p)?;
     let balance = color.balance().after(s.neutral_for);
     let framed = Framed::new(s, g, max_edge, &balance)?;
     is_done("color noise and frame");
     let stops = p.exposure.clamp(-5.0, 5.0) + camera.offset;
-    let corner = if with_lens {
-        corner_light(&s.model, &s.lens)
-    } else {
-        0.0
-    };
-    let mut image = framed.develop(&color, &Tone::new(p, stops), stops, corner);
+    let corner = lens_light(s, with_lens);
+    let brightness = Brightness::new(&framed, &color);
+    let mut image = framed.develop(&color, &Tone::new(p, stops), stops, corner, &brightness);
     is_done("color and tone");
     let scale = Scale {
         pixel: (framed.frame.long_edge() / f64::from(image.width.max(image.height))) as f32,
@@ -68,7 +91,15 @@ pub fn develop_raw_in_steps(
     is_done("sharpening");
     let image = orient(image, g.orientation);
     is_done("turning upright");
-    Some(image)
+    Some((image, brightness))
+}
+
+/// How much brighter the lens makes it necessary to have the corners.
+fn lens_light(s: &Sensor, with_lens: bool) -> f32 {
+    match with_lens {
+        true => corner_light(&s.model, &s.lens),
+        false => 0.0,
+    }
 }
 
 /// The white balance set by hand, on Adobe's scale. If only one half of it is
@@ -157,49 +188,33 @@ impl Framed {
     }
 
     /// `stops` is the exposure, and `corner` how much brighter corners get.
-    fn develop(&self, color: &CameraColor, tone: &Tone, stops: f32, corner: f32) -> PixelBuf {
-        let (width, height) = (self.width as usize, self.height as usize);
-        let (area, covered) = self.area(color);
-        let encode = encode_table();
-        let mut rgb = vec![0; width * height * 3];
-        rgb.par_chunks_exact_mut(width * 3)
-            .zip(self.pixels.par_chunks_exact(width))
-            .enumerate()
-            .for_each(|(y, (out, row))| {
-                let v = (y as f32 + 0.5) / covered.1;
-                for (x, (out, &pixel)) in out.as_chunks_mut::<3>().0.iter_mut().zip(row).enumerate()
-                {
-                    let u = (x as f32 + 0.5) / covered.0;
-                    let around = area.at(u, v, color.brightness(pixel));
-                    let mut gain = (stops + tone.area_gain(around)).exp2();
-                    if corner != 0.0 {
-                        gain *= 1.0 + corner * self.distance(x, y);
-                    }
-                    let c = tone.finish(color.apply(pixel).map(|v| v * gain));
-                    *out = times(&PROPHOTO_TO_P3, c).map(|v| {
-                        let root = v.clamp(0.0, 1.0).sqrt();
-                        encode[(root * TABLE_SIZE as f32 + 0.5) as usize]
-                    });
-                }
-            });
-        PixelBuf {
-            width: self.width,
-            height: self.height,
-            rgb,
-        }
-    }
-
-    /// From the center of the whole photo, squared: 1 in its corners.
-    fn distance(&self, x: usize, y: usize) -> f32 {
-        let (x, y) = self.frame.point(
-            (x as f64 + 0.5) / f64::from(self.width),
-            (y as f64 + 0.5) / f64::from(self.height),
-        );
-        let (cx, cy) = (
-            f64::from(self.full_size.0) / 2.0,
-            f64::from(self.full_size.1) / 2.0,
-        );
-        (((x - cx).powi(2) + (y - cy).powi(2)) / (cx * cx + cy * cy)) as f32
+    fn develop(
+        &self,
+        color: &CameraColor,
+        tone: &Tone,
+        stops: f32,
+        corner: f32,
+        brightness: &Brightness,
+    ) -> PixelBuf {
+        let size = (self.width, self.height);
+        let light = Light {
+            color,
+            tone,
+            stops,
+            corner,
+            frame: &self.frame,
+            full_size: self.full_size,
+            area: brightness.area(),
+            covered: brightness.covered(size),
+            size,
+        };
+        let all = culler_image::Frame {
+            left: 0,
+            top: 0,
+            width: size.0,
+            height: size.1,
+        };
+        light.develop(&self.pixels, all)
     }
 
     /// The brightness of areas, from a few samples of each square of pixels,
@@ -226,6 +241,70 @@ impl Framed {
             .collect();
         let covered = ((columns * cell) as f32, (rows * cell) as f32);
         (Area::new(&small, columns), covered)
+    }
+}
+
+/// What gives a picture its light and colors.
+struct Light<'a> {
+    color: &'a CameraColor,
+    tone: &'a Tone,
+    stops: f32,
+    corner: f32,
+    /// Where the picture is in the whole photo.
+    frame: &'a Frame,
+    full_size: (u32, u32),
+    area: &'a Area,
+    /// The width and height in pixels of the picture that `area` covers.
+    covered: (f32, f32),
+    /// Of the picture.
+    size: (u32, u32),
+}
+
+impl Light<'_> {
+    /// Develops the pixels of a `part` of the picture.
+    fn develop(&self, pixels: &[[f32; 3]], part: culler_image::Frame) -> PixelBuf {
+        let (width, height) = (part.width as usize, part.height as usize);
+        let encode = encode_table();
+        let mut rgb = vec![0; width * height * 3];
+        rgb.par_chunks_exact_mut(width * 3)
+            .zip(pixels.par_chunks_exact(width))
+            .zip(part.top..part.top + part.height)
+            .for_each(|((out, row), y)| {
+                let v = (y as f32 + 0.5) / self.covered.1;
+                for ((out, &pixel), x) in
+                    (out.as_chunks_mut::<3>().0.iter_mut().zip(row)).zip(part.left..)
+                {
+                    let u = (x as f32 + 0.5) / self.covered.0;
+                    let around = self.area.at(u, v, self.color.brightness(pixel));
+                    let mut gain = (self.stops + self.tone.area_gain(around)).exp2();
+                    if self.corner != 0.0 {
+                        gain *= 1.0 + self.corner * self.distance(x, y);
+                    }
+                    let c = self.color.apply(pixel).map(|v| v * gain);
+                    *out = times(&PROPHOTO_TO_P3, self.tone.finish(c)).map(|v| {
+                        let root = v.clamp(0.0, 1.0).sqrt();
+                        encode[(root * TABLE_SIZE as f32 + 0.5) as usize]
+                    });
+                }
+            });
+        PixelBuf {
+            width: part.width,
+            height: part.height,
+            rgb,
+        }
+    }
+
+    /// From the center of the whole photo, squared: 1 in its corners.
+    fn distance(&self, x: u32, y: u32) -> f32 {
+        let (x, y) = self.frame.point(
+            (f64::from(x) + 0.5) / f64::from(self.size.0),
+            (f64::from(y) + 0.5) / f64::from(self.size.1),
+        );
+        let (cx, cy) = (
+            f64::from(self.full_size.0) / 2.0,
+            f64::from(self.full_size.1) / 2.0,
+        );
+        (((x - cx).powi(2) + (y - cy).powi(2)) / (cx * cx + cy * cy)) as f32
     }
 }
 

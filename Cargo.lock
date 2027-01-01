@@ -816,6 +816,7 @@ dependencies = [
  "culler-xmp",
  "fast_image_resize",
  "image",
+ "libc",
  "rayon",
 ]
 

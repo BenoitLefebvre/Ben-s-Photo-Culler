@@ -1,4 +1,4 @@
-use culler_image::{FocusArea, PixelBuf};
+use culler_image::{FocusArea, Frame as Part, PixelBuf};
 use culler_xmp::Crop;
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
@@ -84,6 +84,66 @@ impl Frame {
         has_area.then_some(frame)
     }
 
+    /// Straight, and on the edges of pixels.
+    pub(crate) fn whole_pixels(left: u32, top: u32, (width, height): (u32, u32)) -> Frame {
+        Frame {
+            left: f64::from(left),
+            top: f64::from(top),
+            width: f64::from(width),
+            height: f64::from(height),
+            sin: 0.0,
+            cos: 1.0,
+        }
+    }
+
+    pub(crate) fn left(&self) -> f64 {
+        self.left
+    }
+
+    pub(crate) fn top(&self) -> f64 {
+        self.top
+    }
+
+    /// What a `part` shows of the frame when that is a picture of this size.
+    pub(crate) fn part(&self, size: (u32, u32), part: Part) -> Frame {
+        let (across, down) = self.steps(size);
+        let (u, v) = (f64::from(part.left), f64::from(part.top));
+        let (left, top) = self.point(u / f64::from(size.0), v / f64::from(size.1));
+        Frame {
+            left,
+            top,
+            width: f64::from(part.width) * across,
+            height: f64::from(part.height) * down,
+            ..*self
+        }
+    }
+
+    /// The pixels of a `part` of the frame, when that is a picture of about its
+    /// own `size`. `src` starts at `corner` of the photo. Positions are worked out
+    /// in the photo, so that they are the same in every part.
+    pub(crate) fn turned<T: Channel>(
+        &self,
+        src: View<T>,
+        corner: (u32, u32),
+        size: (u32, u32),
+        part: Part,
+    ) -> Vec<[T; 3]> {
+        let (step_x, step_y) = self.steps(size);
+        let mut out = vec![[T::default(); 3]; part.width as usize * part.height as usize];
+        let rows = out.par_chunks_exact_mut(part.width as usize);
+        rows.zip(part.top..part.top + part.height)
+            .for_each(|(row, y)| {
+                let v = (f64::from(y) + 0.5) * step_y;
+                for (pixel, x) in row.iter_mut().zip(part.left..) {
+                    let u = (f64::from(x) + 0.5) * step_x;
+                    let sx = self.left + u * self.cos - v * self.sin - 0.5;
+                    let sy = self.top + u * self.sin + v * self.cos - 0.5;
+                    *pixel = interpolate(src, sx - f64::from(corner.0), sy - f64::from(corner.1));
+                }
+            });
+        out
+    }
+
     pub(crate) fn is_turned(&self) -> bool {
         self.sin != 0.0
     }
@@ -156,7 +216,7 @@ impl Frame {
     }
 }
 
-fn swaps_axes(orientation: u8) -> bool {
+pub(crate) fn swaps_axes(orientation: u8) -> bool {
     (5..=8).contains(&orientation)
 }
 

@@ -32,6 +32,31 @@ pub(crate) fn smooth_color(
     smooth_in_strips(src, reduced, balance, part, STRIP)
 }
 
+/// The same for a part of a photo whose `noise`, as [`noise_of`] gives it, was
+/// measured all over it.
+pub(crate) fn smooth_color_beyond(
+    src: &SensorBuf,
+    reduced: u32,
+    balance: &Balance,
+    part: Part,
+    noise: f64,
+) -> Vec<[f32; 3]> {
+    smooth(&Source::new(src, balance), reduced, part, STRIP, noise)
+}
+
+/// The noise in several parts of a photo together.
+pub(crate) fn noise_of(parts: &[(&SensorBuf, Balance)], reduced: u32) -> f64 {
+    let samples = parts
+        .iter()
+        .flat_map(|(src, balance)| Source::new(src, balance).samples(apart(reduced)));
+    variance(&samples.collect::<Vec<_>>())
+}
+
+/// How far apart pixels are that say how much noise there is.
+fn apart(reduced: u32) -> usize {
+    if reduced == 1 { 2 } else { 1 }
+}
+
 /// Rows that one thread works on.
 const STRIP: usize = 256;
 
@@ -42,25 +67,30 @@ fn smooth_in_strips(
     part: Part,
     strip: usize,
 ) -> Vec<[f32; 3]> {
-    let mut out = vec![[0.0; 3]; part.width * part.height];
-    if out.is_empty() {
-        return out;
+    if part.width == 0 || part.height == 0 {
+        return Vec::new();
     }
-    let (width, height) = (src.width as usize, src.height as usize);
+    let source = Source::new(src, balance);
+    let noise = source.noise(apart(reduced));
+    smooth(&source, reduced, part, strip, noise)
+}
+
+fn smooth(source: &Source, reduced: u32, part: Part, strip: usize, noise: f64) -> Vec<[f32; 3]> {
+    let mut out = vec![[0.0; 3]; part.width * part.height];
+    let (width, height) = (source.width, source.height);
     assert!(
         part.left + part.width <= width && part.top + part.height <= height,
         "{part:?} is outside of {width} x {height}"
     );
-    let source = Source::new(src, balance);
     let radius = radius(reduced);
     let near = near(reduced);
     // Three times the noise. Without any, the smallest differences count.
-    let edge = (3.0 * source.noise(if reduced == 1 { 2 } else { 1 })).max(1e-9);
+    let edge = (3.0 * noise).max(1e-9);
     out.par_chunks_mut(part.width * strip)
         .enumerate()
         .for_each(|(i, out)| {
             let top = part.top + i * strip;
-            Window::new(&source, &part, radius, near).smooth(top, edge, out);
+            Window::new(source, &part, radius, near).smooth(top, edge, out);
         });
     out
 }
@@ -119,12 +149,16 @@ impl<'a> Source<'a> {
     /// Interpolated pixels resemble their neighbors, which hides much of the
     /// noise. Those 2 `apart` were on the same color of the mosaic and do not.
     fn noise(&self, apart: usize) -> f64 {
+        variance(&self.samples(apart))
+    }
+
+    fn samples(&self, apart: usize) -> Vec<[f32; 2]> {
         const EVERY: usize = 37;
         let around = |at: usize, size: usize| {
             let first = at.checked_sub(apart).unwrap_or(at);
             (first..size.min(at + apart + 1)).step_by(apart)
         };
-        let samples: Vec<[f32; 2]> = (0..self.pixels.len().div_ceil(EVERY))
+        (0..self.pixels.len().div_ceil(EVERY))
             .into_par_iter()
             .map(|i| {
                 let (x, y) = (i * EVERY % self.width, i * EVERY / self.width);
@@ -142,15 +176,19 @@ impl<'a> Source<'a> {
                     (blue - sums[1] / count).abs(),
                 ]
             })
-            .collect();
-        let variance = |channel: usize| {
-            let mut values: Vec<f32> = samples.iter().map(|s| s[channel]).collect();
-            let middle = values.len() / 2;
-            let (_, median, _) = values.select_nth_unstable_by(middle, f32::total_cmp);
-            (f64::from(*median) / 0.6745).powi(2)
-        };
-        (variance(0) + variance(1)) / 2.0
+            .collect()
     }
+}
+
+/// From how far samples are from the mean of their neighbors.
+fn variance(samples: &[[f32; 2]]) -> f64 {
+    let of = |channel: usize| {
+        let mut values: Vec<f32> = samples.iter().map(|s| s[channel]).collect();
+        let middle = values.len() / 2;
+        let (_, median, _) = values.select_nth_unstable_by(middle, f32::total_cmp);
+        (f64::from(*median) / 0.6745).powi(2)
+    };
+    (of(0) + of(1)) / 2.0
 }
 
 /// The last few rows of a picture.
@@ -835,5 +873,46 @@ mod tests {
         // Measuring the noise comes first and takes two sets of samples.
         let samples = 5824 * 4368 / 37;
         assert!(samples * (size_of::<[f32; 2]>() + size_of::<f32>()) <= 64_000_000);
+    }
+
+    /// A few small parts of a photo say how much noise all of it has.
+    #[test]
+    #[ignore = "needs CULLER_SAMPLES"]
+    fn patches_know_the_noise_of_a_photo() {
+        use culler_image::{Frame, raw::RawFile};
+        let folder = std::env::var_os("CULLER_SAMPLES").expect("CULLER_SAMPLES");
+        let mut count = 0;
+        for file in std::fs::read_dir(folder).unwrap() {
+            let path = file.unwrap().path();
+            let kind = path.extension().unwrap_or_default().to_ascii_lowercase();
+            if kind != "cr3" && kind != "raf" {
+                continue;
+            }
+            count += 1;
+            let mut raw = RawFile::open(&path).unwrap();
+            let [red, green, blue, _] = raw.info().as_shot_mul;
+            let white = [red / green, 1.0, blue / green];
+            let balance = || Balance::new(white).after(Some(white));
+            let frame = raw.info().frame;
+            let full = (frame.width, frame.height);
+            let places = crate::noise_patches(full);
+            let mut read = |place: Frame| raw.piece(place, white, 4).unwrap();
+            let patches: Vec<_> = places.into_iter().map(&mut read).collect();
+            let patches: Vec<_> = patches.iter().map(|src| (src, balance())).collect();
+            let found = noise_of(&patches, 1).sqrt();
+            // All of it, in strips.
+            let strips = (0..full.1 / 1024).map(|i| Frame {
+                left: 0,
+                top: i * 1024,
+                width: full.0,
+                height: 1024,
+            });
+            let strips: Vec<_> = strips.map(read).collect();
+            let strips: Vec<_> = strips.iter().map(|src| (src, balance())).collect();
+            let all = noise_of(&strips, 1).sqrt();
+            println!("{count}: {found:.5} of {all:.5}, {:.3}", found / all);
+            assert!((found / all - 1.0).abs() < 0.05);
+        }
+        assert!(count > 0);
     }
 }

@@ -87,7 +87,15 @@ mod ffi {
         pub fn shim_decode_copy(raw: *mut Raw, dst: *mut u16, row_bytes: usize) -> c_int;
         pub fn shim_decode_rows(raw: *mut Raw, top: u32, rows: u32, dst: *mut u16) -> c_int;
         pub fn shim_decode_free(raw: *mut Raw);
-        pub fn shim_sensor(raw: *mut Raw, by: c_int, width: *mut u32, height: *mut u32) -> c_int;
+        pub fn shim_keep(raw: *mut Raw) -> c_int;
+        pub fn shim_sensor(
+            raw: *mut Raw,
+            by: c_int,
+            left: u32,
+            top: u32,
+            width: *mut u32,
+            height: *mut u32,
+        ) -> c_int;
         pub fn shim_sensor_copy(
             raw: *mut Raw,
             multipliers: *const f32,
@@ -139,6 +147,14 @@ fn check_multipliers(multipliers: [f32; 3]) -> Result<(), ImageError> {
     Err(ImageError::Unsupported("unusable white balance".into()))
 }
 
+/// As much of a photo as there is.
+const ALL: Frame = Frame {
+    left: 0,
+    top: 0,
+    width: u32::MAX,
+    height: u32::MAX,
+};
+
 /// An open RAW file.
 pub struct RawFile {
     path: CString,
@@ -147,6 +163,8 @@ pub struct RawFile {
     /// LibRaw closes the file when it fails on part of it, although other
     /// parts may be fine. It is then opened again for the next call.
     has_failed: bool,
+    /// The file is closed, and only sensor data is there.
+    is_kept: bool,
 }
 
 impl RawFile {
@@ -161,6 +179,7 @@ impl RawFile {
             handle,
             info,
             has_failed: false,
+            is_kept: false,
         })
     }
 
@@ -259,7 +278,7 @@ impl RawFile {
     /// over squares of `by` pixels, which must be even. `Unsupported` for
     /// sensors without the usual mosaic of 2 x 2 colors.
     pub fn sensor(&mut self, by: u32) -> Result<SensorBuf, ImageError> {
-        self.attempt(|raw| raw.read_sensor(by, None))
+        self.attempt(|raw| raw.read_sensor(by, ALL, None))
     }
 
     /// The same, but clipped highlights are made neutral before they are
@@ -267,7 +286,37 @@ impl RawFile {
     /// that red, green and blue will get.
     pub fn sensor_for(&mut self, by: u32, multipliers: [f32; 3]) -> Result<SensorBuf, ImageError> {
         check_multipliers(multipliers)?;
-        self.attempt(|raw| raw.read_sensor(by, Some(multipliers)))
+        self.attempt(|raw| raw.read_sensor(by, ALL, Some(multipliers)))
+    }
+
+    /// The same for a part of the photo, given in sensor pixels. All its numbers
+    /// must be multiples of `by`.
+    pub fn sensor_for_part(
+        &mut self,
+        by: u32,
+        part: Frame,
+        multipliers: [f32; 3],
+    ) -> Result<SensorBuf, ImageError> {
+        let frame = self.info.frame;
+        let fits = |number: u32| by != 0 && number.is_multiple_of(by);
+        if !part.is_inside((frame.width, frame.height))
+            || ![part.left, part.top, part.width, part.height]
+                .into_iter()
+                .all(fits)
+        {
+            return Err(ImageError::Unsupported("not a part of the photo".into()));
+        }
+        check_multipliers(multipliers)?;
+        self.attempt(|raw| raw.read_sensor(by, part, Some(multipliers)))
+    }
+
+    /// Reads the sensor data and closes the file. From then on, sensor data can be
+    /// had as often as wanted, whatever happens to the file, but nothing else.
+    pub fn keep(&mut self) -> Result<(), ImageError> {
+        // SAFETY: the handle is open.
+        self.attempt(|raw| check(unsafe { ffi::shim_keep(raw.handle.as_ptr()) }))?;
+        self.is_kept = true;
+        Ok(())
     }
 
     /// What the sensor measured in a part of [`RawInfo::frame`], with a pixel
@@ -351,7 +400,8 @@ impl RawFile {
             self.handle = handle;
         }
         let result = call(self);
-        self.has_failed = result.is_err();
+        // Opening it again could give another photo.
+        self.has_failed = result.is_err() && !self.is_kept;
         result
     }
 
@@ -368,12 +418,14 @@ impl RawFile {
     fn read_sensor(
         &mut self,
         by: u32,
+        part: Frame,
         multipliers: Option<[f32; 3]>,
     ) -> Result<SensorBuf, ImageError> {
+        let raw = self.handle.as_ptr();
+        let (mut width, mut height) = (part.width / by.max(1), part.height / by.max(1));
         let by = c_int::try_from(by).unwrap_or(c_int::MAX);
-        let (mut width, mut height) = (0, 0);
         // SAFETY: the handle is open and both outputs are writable.
-        check(unsafe { ffi::shim_sensor(self.handle.as_ptr(), by, &mut width, &mut height) })?;
+        check(unsafe { ffi::shim_sensor(raw, by, part.left, part.top, &mut width, &mut height) })?;
         let mut rgb = vec![0u16; width as usize * height as usize * 3];
         // SAFETY: `rgb` holds three samples for each pixel of the size that
         // shim_sensor just gave, and the multipliers are three numbers or null.

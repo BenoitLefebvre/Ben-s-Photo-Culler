@@ -72,15 +72,22 @@ int shim_decode_copy(shim_raw *raw, uint16_t *dst, size_t row_bytes);
 int shim_decode_rows(shim_raw *raw, uint32_t top, uint32_t rows, uint16_t *dst);
 void shim_decode_free(shim_raw *raw);
 
-// Reads the sensor data and gives the size of the photo's frame, averaged over
-// squares of `by` x `by` pixels; `by` must be even. shim_sensor_copy then writes
+// Reads the sensor data and closes the file. What is about sensor data works as
+// often as needed after that, and nothing else does.
+int shim_keep(shim_raw *raw);
+
+// Reads the sensor data of the photo's frame from `left` and `top` on, which must
+// be even, averaged over squares of `by` x `by` pixels; `by` must be even.
+// `width` and `height` are the most to give and become what there is.
+// shim_sensor_copy then writes
 // width * height * 3 samples to `dst`: the sensor's own red, green and blue, with
 // black at 2000 and the level at which it is full at 62000.
 //
 // If `multipliers` are given, the white balance for red, green and blue, every
 // square of 2 x 2 sensor pixels is made neutral before averaging as far as it is
 // between `nearly_full` and 1: its balanced colors come down to `limit`.
-int shim_sensor(shim_raw *raw, int by, uint32_t *width, uint32_t *height);
+int shim_sensor(shim_raw *raw, int by, uint32_t left, uint32_t top, uint32_t *width,
+                uint32_t *height);
 int shim_sensor_copy(shim_raw *raw, const float *multipliers, float limit, float nearly_full,
                      uint16_t *dst);
 
