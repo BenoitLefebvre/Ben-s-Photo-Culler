@@ -38,7 +38,9 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     panel.show(ui, |ui| {
         // Below the button, which takes its own clicks.
         let whole = ui.max_rect();
-        let empty = ui.interact(whole, ui.scope_id().with("empty"), Sense::click_and_drag());
+        // Not reached with Tab, as it does nothing for the keyboard.
+        let sense = Sense::CLICK | Sense::DRAG;
+        let empty = ui.interact(whole, ui.scope_id().with("empty"), sense);
         if !app.is_dismissing && title_bar.act(ui.ctx(), &empty) {
             app.is_moving_window = true;
         }
