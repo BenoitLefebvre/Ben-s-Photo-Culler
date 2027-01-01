@@ -58,7 +58,7 @@ fn a_photo_gets_all_pieces_on_screen() {
     // The same pixels are in both, where they touch.
     let (left, right) = (&close.pieces[0].image, &close.pieces[1].image);
     assert_eq!((left.width, right.width), (513, 514));
-    let pixel = |image: &culler_image::PixelBuf, x: usize| image.rgb[x * 3];
+    let pixel = |image: &crate::jobs::Pixels, x: usize| image.rgb[x * 3];
     assert_eq!(pixel(left, 511), pixel(right, 0));
     assert_eq!(pixel(left, 512), pixel(right, 1));
     assert!(pixel(left, 0) < pixel(right, 500));
@@ -189,7 +189,10 @@ fn new_edits_keep_the_old_picture_and_its_pieces_until_they_are_developed() {
     });
     let after = look(&mut bench.library, id, ALL);
     assert!(after.pieces[0].key.revision > old);
-    assert_ne!(after.pieces[0].image, before.pieces[0].image);
+    assert_ne!(
+        after.pieces[0].image.rgb[..],
+        before.pieces[0].image.rgb[..]
+    );
     // It is not read again for that.
     let asked = bench.held.closely.lock().unwrap().clone();
     assert_eq!(asked.iter().filter(|(_, by)| by.is_none()).count(), 1);

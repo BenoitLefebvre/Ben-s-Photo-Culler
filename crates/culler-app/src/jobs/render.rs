@@ -24,7 +24,7 @@ use super::{
 };
 use crate::cache::{self, Cache};
 use crate::clipping::Marks;
-use crate::library::memory::Memory;
+use crate::library::memory::{Dropped, Memory};
 
 /// Reads photo files. See [`DecoderPool`], which tests replace.
 pub(crate) trait Decoder: Send + Sync {
@@ -243,7 +243,7 @@ impl Tools {
     }
 
     /// The same, but the caller has to free the images removed, which takes time.
-    pub fn exchange_images(&self, change: impl FnOnce(&mut Memory)) -> Vec<Arc<PixelBuf>> {
+    pub fn exchange_images(&self, change: impl FnOnce(&mut Memory)) -> Vec<Dropped> {
         let mut images = self.images();
         change(&mut images);
         self.queue.set_held(images.held());

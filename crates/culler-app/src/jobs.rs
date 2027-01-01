@@ -24,6 +24,8 @@ use crate::sidecars::SidecarEvent;
 use crate::watch::Changes;
 
 pub(crate) use estimate::{FOR_PIECES, FULL_RAW, MOSAIC};
+#[cfg(test)]
+pub(crate) use pieces::Pixels;
 pub(crate) use pieces::{
     AT_REST, Area, Closeup, Closeups, Kept, Piece, PieceKey, SIDE as PIECE, Trouble, Wish,
 };

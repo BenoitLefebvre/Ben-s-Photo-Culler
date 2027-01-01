@@ -18,6 +18,7 @@ use culler_core::PhotoId;
 use culler_develop::{Brightness, Noise, Params, Whole, noise_patches, uses_lens_profile, whole};
 use culler_image::{Frame, KeepError, KeptRaw, PixelBuf, Sensor};
 use eframe::egui::Rect;
+use memmap2::MmapMut;
 
 use super::render::{Tools, geometry, problem};
 use super::{Job, Look, Problem, Recipe, Size};
@@ -78,6 +79,26 @@ pub(crate) struct PieceKey {
     pub row: u32,
 }
 
+/// The pixels of one piece. They go back to the system as soon as they are dropped.
+/// On macOS, the usual memory of hundreds of pictures of this size would stay with
+/// the app, which then uses it for nothing else: that was 260 MB.
+#[derive(Debug)]
+pub(crate) struct Pixels {
+    pub width: u32,
+    pub height: u32,
+    /// Tightly packed RGB.
+    pub rgb: MmapMut,
+}
+
+impl Pixels {
+    /// Copies them. Panics if the system has no memory left.
+    pub fn new(width: u32, height: u32, from: &[u8]) -> Self {
+        let mut rgb = MmapMut::map_anon(from.len()).expect("no memory for a piece");
+        rgb.copy_from_slice(from);
+        Self { width, height, rgb }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Piece {
     pub key: PieceKey,
@@ -86,7 +107,7 @@ pub(crate) struct Piece {
     /// Where the piece is in it.
     pub place: Frame,
     /// With one more pixel on each side where the photo goes on.
-    pub image: Arc<PixelBuf>,
+    pub image: Arc<Pixels>,
     /// Those with the same number appear together.
     pub group: u64,
 }
@@ -737,11 +758,7 @@ fn cut(image: &PixelBuf, part: Frame, key: PieceKey, size: (u32, u32)) -> Piece 
             width,
             height,
         },
-        image: Arc::new(PixelBuf {
-            width: columns.len() as u32,
-            height: rows.len() as u32,
-            rgb,
-        }),
+        image: Arc::new(Pixels::new(columns.len() as u32, rows.len() as u32, &rgb)),
         group: 0,
     }
 }

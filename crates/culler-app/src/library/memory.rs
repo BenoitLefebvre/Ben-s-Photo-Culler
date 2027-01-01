@@ -1,5 +1,6 @@
 //! The images held in memory.
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -9,6 +10,8 @@ use culler_image::PixelBuf;
 use crate::jobs::{Facts, Look, PIECE, Piece, PieceKey, Size, Wish};
 
 pub(crate) type ImageKey = (PhotoId, Size, Look);
+/// An image or a piece that is only still to be freed.
+pub(crate) type Dropped = Arc<dyn Any + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Key {
@@ -36,7 +39,7 @@ pub(crate) struct Memory {
     /// The bytes of images on their way from the workers.
     coming: usize,
     /// Images removed, to be freed without holding the lock.
-    dropped: Vec<Arc<PixelBuf>>,
+    dropped: Vec<Dropped>,
     images: HashMap<ImageKey, Entry>,
     /// Of photos that are looked at closely, each with when it was last used.
     pieces: HashMap<PieceKey, (Arc<Piece>, u64)>,
@@ -282,7 +285,7 @@ impl Memory {
         if let Some((piece, last_used)) = self.pieces.remove(&key) {
             self.used -= piece.image.rgb.len();
             self.by_age.remove(&last_used);
-            self.dropped.push(Arc::clone(&piece.image));
+            self.dropped.push(piece);
         }
     }
 
@@ -336,7 +339,7 @@ impl Memory {
     }
 
     /// The images removed since the last time.
-    pub fn take_dropped(&mut self) -> Vec<Arc<PixelBuf>> {
+    pub fn take_dropped(&mut self) -> Vec<Dropped> {
         std::mem::take(&mut self.dropped)
     }
 
@@ -351,7 +354,7 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jobs::Origin;
+    use crate::jobs::{Origin, Pixels};
 
     const FACTS: Facts = Facts {
         origin: Origin::File,
@@ -411,7 +414,7 @@ mod tests {
                 width: 1,
                 height: 1,
             },
-            image: image(bytes),
+            image: Arc::new(Pixels::new(1, 1, &vec![0; bytes])),
             group: 0,
         })
     }

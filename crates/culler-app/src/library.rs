@@ -96,7 +96,7 @@ pub use files::{FileProgress, PUT_RIGHT_FIRST, STILL_MOVING, UndoHint};
 pub use folders::FolderChange;
 pub use framing::Focus;
 pub(crate) use held::HeldEvent;
-use memory::{ImageKey, Memory};
+use memory::{Dropped, ImageKey, Memory};
 pub(crate) use moved::Places;
 pub(crate) use pieces::Close;
 pub use ratings::UnsavedChange;
@@ -167,7 +167,7 @@ pub struct Library {
     tools: Arc<Tools>,
     finished: Receiver<Finished>,
     /// Images to be freed.
-    trash: Sender<Vec<Arc<PixelBuf>>>,
+    trash: Sender<Vec<Dropped>>,
     watch: Option<Watch>,
     /// With the thread that moves photos.
     shared: Shared,
@@ -284,7 +284,7 @@ impl Library {
             }
         });
         let (trash, dropped) = unbounded();
-        thread::spawn(move || dropped.iter().for_each(drop::<Vec<Arc<PixelBuf>>>));
+        thread::spawn(move || dropped.iter().for_each(drop::<Vec<Dropped>>));
         let (retries, due) = unbounded::<DueRetry>();
         thread::spawn(move || {
             // All wait equally long, so they are due in the order they come.

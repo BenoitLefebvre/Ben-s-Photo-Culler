@@ -197,9 +197,10 @@ fn pixels(piece: &Piece) -> ColorImage {
 #[cfg(test)]
 mod tests {
     use culler_core::PhotoId;
-    use culler_image::{Frame, PixelBuf};
+    use culler_image::Frame;
 
     use super::*;
+    use crate::jobs::Pixels;
 
     /// One of a row of pieces, each 4 x 4 pixels of a photo of this width.
     fn piece(column: u32, by: u32, group: u64, width: u32) -> Arc<Piece> {
@@ -221,11 +222,11 @@ mod tests {
                 width: 4.min(width - left),
                 height: 4,
             },
-            image: Arc::new(PixelBuf {
-                width: to - from,
-                height: 4,
-                rgb: colors.flatten().collect(),
-            }),
+            image: Arc::new(Pixels::new(
+                to - from,
+                4,
+                &colors.flatten().collect::<Vec<_>>(),
+            )),
             group,
         })
     }
