@@ -110,18 +110,21 @@ build libjpeg-turbo "$work/libjpeg-turbo" -DENABLE_SHARED=OFF -DWITH_JPEG8=ON \
 unpack libraw 0.22.3 "LGPL-2.1-only OR CDDL-1.0" \
     789f3c33466210a1a0907f747a97c715d21bbf4af712f257fcbbd90111b227e4 \
     https://www.libraw.org/data/LibRaw-0.22.3.tar.gz COPYRIGHT LICENSE.LGPL LICENSE.CDDL
-# By name, so that it cannot be the system's.
+# The parts are given by name, so that they cannot be the system's. With -O3, LibRaw
+# took much longer to unpack CR3 files than with -O2; this was measured on macOS.
 if [ -n "$windows" ]; then
     zlib=$(cd "$out/lib" && ls libz*.lib) jpeg=jpeg-static.lib
     # LLVM's OpenMP library, as elsewhere. Microsoft's could not be passed on.
     llvm=$(cygpath -m "$PROGRAMFILES/LLVM")
-    openmp=(-DCMAKE_CXX_COMPILER="$llvm/bin/clang-cl.exe" -DOpenMP_CXX_FLAGS=-openmp
-        -DOpenMP_CXX_LIB_NAMES=libomp -DOpenMP_libomp_LIBRARY="$llvm/lib/libomp.lib")
+    options=(-DCMAKE_CXX_COMPILER="$llvm/bin/clang-cl.exe" -DOpenMP_CXX_FLAGS=-options
+        -DOpenMP_CXX_LIB_NAMES=libomp -DOpenMP_libomp_LIBRARY="$llvm/lib/libomp.lib"
+        -DCMAKE_CXX_FLAGS_RELEASE="-O2 -clang:-O2 -DNDEBUG")
     mkdir -p "$out/bin"
     cp "$llvm/bin/libomp.dll" "$out/bin/"
     version=$("$llvm/bin/clang-cl" --version)
 else
-    zlib=libz.a jpeg=libjpeg.a openmp=()
+    zlib=libz.a jpeg=libjpeg.a
+    options=(-DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG")
     version=$(clang --version)
     library=$(clang -print-file-name=libomp.so.5)
     [ ! -f "$library" ] || cp -L "$library" "$out/lib/"
@@ -133,7 +136,7 @@ fetch fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4 \
 mkdir -p "$out/licenses/libomp"
 cp "$out/downloads/LICENSE.TXT" "$out/licenses/libomp/"
 about[${#about[@]}]="libomp $version, Apache-2.0 WITH LLVM-exception AND NCSA, https://github.com/llvm/llvm-project/releases/tag/llvmorg-$version"
-build libraw "$here/native" ${openmp[@]+"${openmp[@]}"} -DSOURCE="$prefix/work/libraw" \
+build libraw "$here/native" ${options[@]+"${options[@]}"} -DSOURCE="$prefix/work/libraw" \
     -DZLIB_LIBRARY="$prefix/lib/$zlib" -DJPEG_LIBRARY="$prefix/lib/$jpeg"
 
 # --- libheif ---
