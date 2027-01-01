@@ -119,8 +119,9 @@ pub fn open_page(address: &str) {
     let address = address.to_owned();
     thread::spawn(move || {
         autoreleasepool(|_| {
-            if let Some(url) = NSURL::URLWithString(&NSString::from_str(&address)) {
-                NSWorkspace::sharedWorkspace().openURL(&url);
+            let url = NSURL::URLWithString(&NSString::from_str(&address));
+            if !url.is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url)) {
+                eprintln!("The browser did not open {address}");
             }
         });
     });

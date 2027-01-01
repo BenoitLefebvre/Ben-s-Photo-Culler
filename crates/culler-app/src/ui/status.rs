@@ -40,7 +40,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             };
             ui.set_max_width(match has_files {
                 true => (width - files).max(width * FILES_LEAVE),
-                false => width - controls,
+                false => (width - controls).max(0.0),
             });
             let all = text.clone();
             let all = ui.painter().layout_no_wrap(all, theme::body(), theme::TEXT);

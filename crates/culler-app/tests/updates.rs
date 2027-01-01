@@ -18,18 +18,28 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
 use window::Window;
 
-const VERSION: &str = "Version 0.20";
+/// As the app shows them.
+const VERSION: &str = short(concat!("Version ", env!("CARGO_PKG_VERSION")));
+const OWN: &str = short(concat!("v", env!("CARGO_PKG_VERSION")));
 const SHORTCUTS: &str = "Keyboard shortcuts (?)";
-const UPDATE: &str = "Update to v0.21";
+const UPDATE: &str = "Update to v900";
 const CHECKBOX: &str = "Check for updates when the app opens";
 const NOW: &str = "Check now";
 const LATEST: &str = "You have the latest version.";
-const AVAILABLE: &str = "v0.21 is available.";
+const AVAILABLE: &str = "v900 is available.";
 const FAILED: &str = "Could not check for updates.";
-const PAGE: &str = "https://github.com/BenoitLefebvre/BenPhotoCuller/releases/tag/v0.21";
+const PAGE: &str = "https://github.com/BenoitLefebvre/BenPhotoCuller/releases/tag/v900";
+
+/// Without a third number that is zero.
+const fn short(version: &str) -> &str {
+    match version.as_bytes() {
+        [start @ .., b'.', b'0'] => version.split_at(start.len()).0,
+        _ => version,
+    }
+}
 
 fn answer(tag: &str) -> Option<Vec<u8>> {
-    let page = PAGE.replace("v0.21", tag);
+    let page = PAGE.replace("v900", tag);
     Some(format!(r#"{{"tag_name": "{tag}", "html_url": "{page}"}}"#).into_bytes())
 }
 
@@ -96,7 +106,7 @@ const SMALL: (f32, f32) = (900.0, 600.0);
 fn with_update(fixture: &Fixture) -> (World, Window) {
     let world = World::default();
     let mut window = world.launch(fixture, SMALL, 1.0);
-    world.answer(&mut window, answer("v0.21"));
+    world.answer(&mut window, answer("v900"));
     (world, window)
 }
 
@@ -130,7 +140,7 @@ fn painted(window: &Window, text: &str) -> Vec<Rect> {
 #[test]
 fn there_is_no_button_without_a_newer_version() {
     let fixture = photos();
-    for other in [None, answer("v0.20"), answer("v0.19"), Some(b"?".to_vec())] {
+    for other in [None, answer(OWN), answer("v0.0.1"), Some(b"?".to_vec())] {
         let world = World::default();
         let mut window = world.launch(&fixture, SMALL, 1.0);
         assert_eq!(world.requests(), 1);
@@ -315,10 +325,10 @@ fn an_answer_on_its_way_is_dropped_when_the_check_is_turned_off() {
     let mut window = world.launch(&fixture, SMALL, 1.0);
     window.click(VERSION);
     window.click(CHECKBOX);
-    world.answer(&mut window, answer("v0.21"));
+    world.answer(&mut window, answer("v900"));
     assert!(!has(&window, UPDATE) && !has(&window, AVAILABLE));
     window.click(NOW);
-    world.answer(&mut window, answer("v0.21"));
+    world.answer(&mut window, answer("v900"));
     assert!(has(&window, UPDATE) && has(&window, AVAILABLE));
 }
 
@@ -333,8 +343,8 @@ fn check_now_works_when_off_and_has_three_answers() {
     window.click(VERSION);
     for (given, text) in [
         (None, FAILED),
-        (answer("v0.20"), LATEST),
-        (answer("v0.21"), AVAILABLE),
+        (answer(OWN), LATEST),
+        (answer("v900"), AVAILABLE),
     ] {
         assert_eq!(world.requests(), 0);
         window.click(NOW);
@@ -408,12 +418,11 @@ fn tab_goes_past_both_buttons() {
     assert!(reached > 10, "{reached}");
 }
 
-/// As on the Mac, where the bar does not grow with the rest. Zoomed in further, there
-/// is no room for the status bar: for that, there is a test in `ui::updates`.
+/// As on the Mac, where the bar does not grow with the rest.
 #[test]
 fn everything_fits_in_the_smallest_window_when_zoomed() {
     let fixture = photos();
-    for zoom in [0.5, 1.0, 2.0, 2.5] {
+    for zoom in [0.5, 1.0, 2.0, 5.0] {
         let world = World::default();
         let size = (900.0 / zoom, 600.0 / zoom);
         let mut window = world.launch(&fixture, size, zoom);
@@ -443,7 +452,7 @@ fn everything_fits_in_the_smallest_window_when_zoomed() {
             opened.left() > places[2].right() - 300.0,
             "{zoom}: {opened:?}"
         );
-        for given in [None, answer("v0.20"), answer("v0.21")] {
+        for given in [None, answer(OWN), answer("v900")] {
             window.click(NOW);
             world.answer(&mut window, given.clone());
             let text = match given {
@@ -485,12 +494,12 @@ fn the_version_looks_the_same_until_the_pointer_is_on_it() {
         let is_fill = |shape: &Shape| matches!(shape, Shape::Rect(it) if it.rect == place && it.fill != Color32::TRANSPARENT);
         shapes.filter(|clipped| is_fill(&clipped.shape)).count()
     };
-    let text = painted(&window, "v0.20");
+    let text = painted(&window, OWN);
     assert_eq!(fills(&window), 0);
     window.harness.hover_at(place.center());
     window.harness.run();
     assert_eq!(fills(&window), 1);
-    assert_eq!(painted(&window, "v0.20"), text, "it does not move");
+    assert_eq!(painted(&window, OWN), text, "it does not move");
 }
 
 /// To look at: `CULLER_FRAMES=<folder> cargo test -p culler-app --test updates -- --ignored`
@@ -505,7 +514,7 @@ fn frames_of_the_button_and_the_menu() {
         let world = World::default();
         let size = (900.0 / zoom, 600.0 / zoom);
         let mut window = world.launch(&fixture, size, zoom * density);
-        world.answer(&mut window, answer("v0.21"));
+        world.answer(&mut window, answer("v900"));
         let save = |window: &mut Window, name: &str| {
             std::thread::sleep(Duration::from_millis(500));
             window.harness.run_ok();
