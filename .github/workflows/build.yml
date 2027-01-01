@@ -107,9 +107,6 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked $PARTS --all-targets -- -D warnings
 
-      - name: Tests
-        run: cargo test --locked --no-fail-fast $PARTS
-
       - name: Package
         if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         id: package
@@ -191,6 +188,11 @@ jobs:
             target/package/*.tar.gz
             target/window-*.png
           retention-days: 14
+
+      # Last, since these take long: the packages are there before.
+      - name: Tests
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
+        run: cargo test --locked --no-fail-fast $PARTS
 
       - name: Keep the packages
         if: always() && steps.packages.outcome == 'success' && steps.packages.outputs.cache-hit != 'true'

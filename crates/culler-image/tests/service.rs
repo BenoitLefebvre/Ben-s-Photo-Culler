@@ -565,11 +565,11 @@ fn the_packaged_helper_decodes_every_kind_of_file() {
     let photos = PathBuf::from(given("CULLER_PHOTOS"));
     let files = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files");
     let jpeg = encoded(&red_blue(64, 40), ImageFormat::Jpeg);
-    std::fs::write(photos.join("a.jpg"), jpeg).unwrap();
+    std::fs::write(photos.join("plain.jpg"), jpeg).unwrap();
     for name in ["plain.heic", "plain.avif"] {
         std::fs::copy(files.join(name), photos.join(name)).unwrap();
     }
-    for name in ["a.jpg", "plain.heic", "plain.avif"] {
+    for name in ["plain.jpg", "plain.heic", "plain.avif"] {
         let decoded = pool.image(&photos.join(name), FULL).unwrap();
         assert_red_blue(name, &decoded, (64, 40));
     }
