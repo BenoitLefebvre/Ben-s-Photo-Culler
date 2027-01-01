@@ -10,7 +10,7 @@ use culler_image::{ImageError, KeepError};
 use eframe::egui::pos2;
 
 use super::*;
-use crate::files::Order;
+use crate::files::{How, Order};
 use crate::jobs::PieceKey;
 use crate::library::ImageState;
 use crate::library::developed::tests::{Bench, Held, LARGE, look_at, sidecar};
@@ -816,13 +816,14 @@ fn the_next_photo_waits_until_the_view_is_whole() {
 fn the_next_photo_waits_no_longer_once_the_view_is_left() {
     ahead(|bench, a, b| {
         // Zoomed out. Nothing else tells the queue.
+        assert!(bench.library.tools.queue.holds_ahead());
         bench.library.leave_closeup(a);
+        assert!(!bench.library.tools.queue.holds_ahead());
         bench.until("the next photo", |library| {
             library.set_priority(Some(a), &[], &[b]);
             library.image(b, LARGE, Look::Edited);
             library.is_developed(b, LARGE)
         });
-        assert_eq!(bench.held.hanging(), 1);
     });
     ahead(|bench, _, _| {
         // No more frames are drawn, as when the window is hidden.
@@ -849,10 +850,282 @@ fn the_next_photo_waits_no_longer_after_a_failure() {
     ahead(|bench, a, b| {
         let closeup = bench.library.tools.closeups.get(a).unwrap();
         closeup.note_lack_of_memory();
+        look_beside(&mut bench.library, a, &[b], ALL);
+        assert!(!bench.library.tools.queue.holds_ahead());
         bench.until("the next photo", |library| {
             look_beside(library, a, &[b], ALL);
             library.is_developed(b, LARGE)
         });
-        assert_eq!(bench.held.hanging(), 1);
     });
+}
+
+/// Draws a frame of a photo zoomed in with "Keep zoom". Whether its own view is
+/// whole, and those of its neighbors.
+fn step(library: &mut Library, id: PhotoId, near: &[PhotoId], visible: Rect) -> (bool, bool) {
+    let is_whole = look_beside(library, id, near, visible).is_complete;
+    let is_ahead = is_whole && near.iter().all(|&id| library.pieces_ahead(id, visible, 1));
+    (is_whole, is_ahead)
+}
+
+#[test]
+fn with_the_zoom_kept_the_neighbors_have_their_view_and_no_helper() {
+    let mut bench = opened(&["a", "b", "c"]);
+    let [a, b, c] = ["a", "b", "c"].map(|name| bench.id(name));
+    let held = Arc::clone(&bench.held);
+    bench.until("the neighbors", |library| {
+        assert!(held.alive() <= 2);
+        step(library, b, &[c, a], CORNER) == (true, true)
+    });
+    for id in [a, c] {
+        assert!(bench.library.tools.closeups.get(id).is_none());
+    }
+    assert!(bench.library.tools.closeups.get(b).is_some());
+    assert_eq!(held.alive(), 1);
+    // And then nothing more is done, also once the helper left alone would have ended.
+    bench.until("end", |library| {
+        step(library, b, &[c, a], CORNER);
+        !library.tools.queue.is_busy()
+    });
+    let asked = held.closely.lock().unwrap().len();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        assert_eq!(step(&mut bench.library, b, &[c, a], CORNER), (true, true));
+        bench.library.poll();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(held.closely.lock().unwrap().len(), asked);
+    assert_eq!(held.alive(), 1);
+    // Only what is seen was made of them.
+    let images = bench.library.tools.images();
+    for id in [a, c] {
+        let keys = Area::of((1200, 800), ALL, 0).keys(id, &wish_of(&bench.library, id));
+        assert_eq!(keys.filter(|key| images.has_piece(key)).count(), 1);
+    }
+    drop(images);
+    // The next one is sharp in its first frame, before anything is asked for.
+    bench.library.set_priority(Some(c), &[], &[b]);
+    let close = bench.library.pieces(c, CORNER, 1, false);
+    assert!(close.is_complete && close.pieces.len() == 1);
+}
+
+#[test]
+fn a_neighbor_that_is_unpacked_when_the_user_gets_there_goes_on() {
+    let mut bench = opened(&["a", "b", "c"]);
+    let [a, b, c] = ["a", "b", "c"].map(|name| bench.id(name));
+    complete(&mut bench, a, CORNER);
+    let held = Arc::clone(&bench.held);
+    held.hold_helpers(true);
+    bench.until("its neighbor", |library| {
+        step(library, a, &[b], CORNER);
+        held.closely.lock().unwrap().contains(&(1, None))
+    });
+    look_beside(&mut bench.library, b, &[c, a], ALL);
+    held.hold_helpers(false);
+    bench.until("its pieces", |library| {
+        look_beside(library, b, &[c, a], ALL).is_complete
+    });
+    let asked = held.closely.lock().unwrap().clone();
+    let unpacked: Vec<_> = asked.iter().filter(|(_, by)| by.is_none()).collect();
+    assert_eq!(unpacked, [&(0, None), &(1, None)]);
+
+    // One that the user jumps away from ends at once.
+    held.hold_helpers(true);
+    bench.until("the next", |library| {
+        step(library, b, &[c, a], ALL);
+        held.closely.lock().unwrap().contains(&(2, None))
+    });
+    bench.library.set_priority(Some(a), &[], &[b]);
+    assert!(held.ended.lock().unwrap().contains(&2));
+    assert!(bench.library.tools.closeups.get(c).is_none());
+}
+
+#[test]
+fn neighbors_give_way_to_the_view() {
+    let mut bench = opened(&["a", "b"]);
+    let (a, b) = (bench.id("a"), bench.id("b"));
+    let held = Arc::clone(&bench.held);
+    // Without room, no helper is begun.
+    complete(&mut bench, a, CORNER);
+    bench
+        .library
+        .change_images(|images| images.reserve(99, 1 << 40));
+    let start = Instant::now();
+    while start.elapsed() < AT_REST * 2 {
+        assert_eq!(step(&mut bench.library, a, &[b], CORNER), (true, false));
+        bench.library.poll();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        held.closely
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(one, _)| *one == 0)
+    );
+    bench.library.change_images(|images| images.release(99));
+    // What is unpacked while the user moves on in the photo goes no further.
+    held.hold_helpers(true);
+    bench.until("its neighbor", |library| {
+        step(library, a, &[b], CORNER);
+        held.closely.lock().unwrap().contains(&(1, None))
+    });
+    held.hold_helpers(false);
+    held.hold_parts(true);
+    held.parts.lock().unwrap().clear();
+    bench.library.change_images(|images| {
+        images.retain_pieces(|key| (key.column, key.row) == (0, 0));
+    });
+    bench.until("a part", |library| {
+        step(library, a, &[b], ALL);
+        held.hanging() == 1
+    });
+    let start = Instant::now();
+    while start.elapsed() < AT_REST * 2 {
+        step(&mut bench.library, a, &[b], ALL);
+        bench.library.poll();
+        thread::sleep(Duration::from_millis(2));
+    }
+    held.hold_parts(false);
+    bench.until("the view", |library| step(library, a, &[b], ALL).0);
+    let parts = held.parts.lock().unwrap().clone();
+    let first_of_b = parts.iter().position(|(one, _)| *one == 1);
+    assert!(first_of_b.is_none_or(|at| at >= 2), "{parts:?}");
+    bench.until("its neighbor", |library| step(library, a, &[b], ALL).1);
+}
+
+/// The focused photo is unpacked first, and nothing is made around it before all
+/// that is on screen is there.
+#[test]
+fn compared_photos_all_get_what_is_on_screen_first() {
+    let mut bench = opened(&["a", "b", "c", "d"]);
+    // As the window does, the focused one asks first.
+    let ids = ["b", "a", "c", "d"].map(|name| bench.id(name));
+    let others = [ids[1], ids[2], ids[3]];
+    let see = |library: &mut Library, by: u32, visible: Rect| {
+        library.set_compared(Some(ids[0]), &others, &others);
+        ids.map(|id| {
+            library.image(id, LARGE, Look::Edited);
+            library.pieces(id, visible, by, true)
+        })
+    };
+    let held = Arc::clone(&bench.held);
+    bench.until("large images", |library| {
+        library.set_compared(Some(ids[0]), &others, &others);
+        ids.iter().all(|&id| {
+            library.image(id, LARGE, Look::Edited);
+            library.is_developed(id, LARGE)
+        })
+    });
+    held.hold_helpers(true);
+    bench.until("two helpers", |library| {
+        see(library, 1, CORNER);
+        held.hanging() == 2
+    });
+    let kept = held.closely.lock().unwrap().clone();
+    assert!(kept.contains(&(0, None)), "{kept:?}");
+    held.hold_helpers(false);
+    bench.until("all four", |library| {
+        see(library, 1, CORNER)
+            .iter()
+            .all(|close| close.is_complete)
+    });
+    assert_eq!(held.alive(), 4);
+    let parts = held.parts.lock().unwrap().clone();
+    let first: std::collections::HashSet<_> = parts[..4].iter().map(|(one, _)| *one).collect();
+    assert_eq!(first.len(), 4, "{parts:?}");
+
+    // New edits of one: the others stay as they are.
+    let old = bench.library.states[&ids[2]].image_revision;
+    fs::write(bench.folder.path().join("c.xmp"), sidecar("-1.00")).unwrap();
+    bench.library.refocused();
+    bench.until("new edits", |library| {
+        let all = see(library, 1, CORNER);
+        for at in [0, 1, 3] {
+            assert!(all[at].is_complete);
+        }
+        all[2].is_complete && library.states[&ids[2]].image_revision > old
+    });
+}
+
+/// Zooming back and forth over the border between the levels.
+#[test]
+fn no_piece_is_of_the_wrong_level() {
+    let mut bench = opened(&["a"]);
+    let id = bench.id("a");
+    complete(&mut bench, id, ALL);
+    for round in 0..40_u32 {
+        let by = 1 + round % 2;
+        for _ in 0..5 {
+            look_at(&mut bench.library, id);
+            let close = bench.library.pieces(id, ALL, by, true);
+            let size = (1200 / by, 800 / by);
+            for piece in &close.pieces {
+                assert_eq!((piece.key.by, piece.size), (by, size));
+            }
+            bench.library.poll();
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    bench.until("half of the pixels", |library| {
+        look_at(library, id);
+        library.pieces(id, ALL, 2, true).is_complete
+    });
+    complete(&mut bench, id, ALL);
+    // And then there is an end.
+    bench.until("end", |library| {
+        look(library, id, ALL);
+        !library.tools.queue.is_busy()
+    });
+}
+
+#[test]
+fn a_photo_moved_away_while_its_helper_works_leaves_nothing() {
+    for while_unpacking in [true, false] {
+        let mut bench = opened(&["a", "b"]);
+        let (id, other) = (bench.id("a"), bench.id("b"));
+        hang(&mut bench, id, while_unpacking);
+        let to = tempfile::tempdir().unwrap();
+        let order = Order::Transfer {
+            to: to.path().to_owned(),
+            how: How::Move,
+        };
+        bench.start(id, order);
+        bench.until("one photo less", |library| {
+            library.photos().len() == 1 && library.take_outcome().is_some()
+        });
+        let held = Arc::clone(&bench.held);
+        let_go(&held);
+        bench.until("its helper to end", |_| held.alive() == 0);
+        assert!(to.path().join("a.cr3").exists());
+        let images = bench.library.tools.images();
+        assert!(
+            Area::of((1200, 800), ALL, 0)
+                .keys(
+                    id,
+                    &Wish {
+                        revision: 1,
+                        by: 1,
+                        visible: ALL
+                    }
+                )
+                .all(|key| !images.has_piece(&key))
+        );
+        drop(images);
+        complete(&mut bench, other, ALL);
+    }
+}
+
+#[test]
+fn a_photo_renamed_while_a_part_is_read_keeps_its_pieces() {
+    let mut bench = opened(&["a"]);
+    let id = bench.id("a");
+    hang(&mut bench, id, false);
+    bench.start(id, Order::Rename(vec![(id, "b".to_owned())]));
+    bench.until("new name", |library| {
+        let primary = &library.photos()[0].primary;
+        primary.file_stem().unwrap() == "b"
+    });
+    let_go(&bench.held);
+    assert_eq!(complete(&mut bench, id, ALL).pieces.len(), 6);
+    assert_eq!(bench.library.photos()[0].problem, None);
 }

@@ -182,6 +182,8 @@ struct State {
     no_memory_for: Option<(Wish, Instant)>,
     /// Whether some of what is on screen is missing and will come.
     is_awaited: bool,
+    /// It is not on screen: only the view is made that it will have there.
+    is_ahead: bool,
     has_ended: bool,
 }
 
@@ -208,12 +210,28 @@ impl Closeup {
     /// Says what is on screen. To be called in each frame.
     pub fn ask(&self, wish: Wish) {
         let now = Instant::now();
-        let has_moved = self.lock().wish.replace(wish) != Some(wish);
+        let has_moved = {
+            let mut state = self.lock();
+            state.is_ahead = false;
+            state.wish.replace(wish) != Some(wish)
+        };
         let mut times = self.times();
         times.0 = now;
         if has_moved {
             times.1 = now;
         }
+    }
+
+    /// Says what will be on screen once the user goes on to this photo.
+    pub fn ask_ahead(&self, wish: Wish) {
+        self.ask(wish);
+        let mut state = self.lock();
+        state.is_ahead = true;
+        state.is_awaited = false;
+    }
+
+    pub fn is_ahead(&self) -> bool {
+        self.lock().is_ahead
     }
 
     /// How long the view has been the same.
@@ -339,10 +357,40 @@ impl Closeups {
     /// Nobody looks at the others any more. They stay for a moment.
     pub fn leave_all_but(&self, photos: &[PhotoId]) {
         for (photo, closeup) in &*self.lock() {
-            if !photos.contains(photo) {
+            if !photos.contains(photo) && !closeup.is_ahead() {
                 closeup.leave();
             }
         }
+    }
+
+    /// Ends those that are looked at only ahead, except of these photos.
+    pub fn end_ahead(&self, but: &[PhotoId]) {
+        self.end_where(|photo, closeup| closeup.is_ahead() && !but.contains(&photo));
+    }
+
+    pub fn end_all_left(&self) {
+        self.end_where(|_, closeup| !closeup.is_asked_for());
+    }
+
+    fn end_where(&self, is_over: impl Fn(PhotoId, &Closeup) -> bool) {
+        self.lock().retain(|&photo, closeup| {
+            let is_over = is_over(photo, closeup);
+            if is_over {
+                closeup.end();
+            }
+            !is_over
+        });
+    }
+
+    pub fn has_ahead(&self) -> bool {
+        self.lock().values().any(|closeup| closeup.is_ahead())
+    }
+
+    /// Whether pieces on screen of another photo are missing.
+    pub fn are_others_awaited(&self, photo: PhotoId) -> bool {
+        let all = self.lock();
+        all.iter()
+            .any(|(&other, closeup)| other != photo && closeup.is_awaited())
     }
 
     pub fn end(&self, photo: PhotoId) {
@@ -517,10 +565,14 @@ impl Tools {
         claimed: &Mutex<HashSet<PieceKey>>,
         course: &mut Course,
     ) -> Result<Option<Read>, Trouble> {
-        let wish = {
+        let (wish, is_ahead) = {
             let state = closeup.lock();
-            state.wish.filter(|_| !state.has_ended)
+            (state.wish.filter(|_| !state.has_ended), state.is_ahead)
         };
+        // The photo on screen comes first. It is asked for again after that.
+        if is_ahead && self.queue.holds_ahead() {
+            return Ok(None);
+        }
         let Some(wish) = wish.filter(|wish| wish.revision == plan.revision) else {
             return Ok(None);
         };
@@ -542,9 +594,11 @@ impl Tools {
             missing
         };
         let mut area = Area::of(size, wish.visible, 0);
-        let mut needed = missing(&area, false);
+        let mut needed = missing(&area, is_ahead);
         // That would hold up the large images of others, which are not there yet.
-        if needed.is_empty() && closeup.rest() >= AT_REST && !self.queue.others_wait(job.photo) {
+        let others_wait =
+            || self.queue.others_wait(job.photo) || self.closeups.are_others_awaited(job.photo);
+        if needed.is_empty() && !is_ahead && closeup.rest() >= AT_REST && !others_wait() {
             area = Area::of(size, wish.visible, 1);
             needed = missing(&area, true);
         }

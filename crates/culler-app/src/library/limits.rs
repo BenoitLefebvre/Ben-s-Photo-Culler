@@ -279,8 +279,10 @@ fn look_closely(full: &mut Full, at: usize, look: Look, waits: bool) {
         let is_sharp = is_sharp(library, id, look, SEEN);
         if is_ready && is_sharp {
             for id in near {
-                // For these, no pieces are made ahead.
-                is_ready &= library.has_pieces(id, look) || is_there(library, id, Size::Full, look);
+                is_ready &= match library.has_pieces(id, look) {
+                    true => library.pieces_ahead(id, SEEN, 1),
+                    false => is_there(library, id, Size::Full, look),
+                };
             }
         }
         is_sharp && (is_ready || !waits)

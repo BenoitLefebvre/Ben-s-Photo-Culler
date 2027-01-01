@@ -18,6 +18,8 @@ use culler_image::{
 use culler_xmp::{Change, Rating};
 use tempfile::TempDir;
 
+use std::collections::HashSet;
+
 use super::*;
 use crate::files::{How, Moment, Order, Tools};
 use crate::jobs::{Decoder, Kept};
@@ -172,6 +174,12 @@ impl Held {
     /// Makes helpers hang that are asked for a part, or lets them go on.
     pub fn hold_parts(&self, holds: bool) {
         self.holds_parts.store(holds, Ordering::SeqCst);
+    }
+
+    /// How many helpers were begun and not ended.
+    pub fn alive(&self) -> usize {
+        let ended: HashSet<_> = self.ended.lock().unwrap().iter().copied().collect();
+        self.helpers.load(Ordering::SeqCst) - ended.len()
     }
 
     /// How many helpers hang now.

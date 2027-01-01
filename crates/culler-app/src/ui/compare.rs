@@ -161,7 +161,11 @@ fn show_panes(ui: &mut Ui, app: &mut CullerApp, area: Rect, panes: &mut [Pane]) 
     }
     let responses = shown.iter().map(|shown| shown.response.clone()).collect();
     let mut shows_full = false;
-    for (pane, mut shown) in panes.iter_mut().zip(shown) {
+    // The focused one first: no more than two are unpacked at once, and the first to ask
+    // are the first to get it.
+    let mut in_turn: Vec<_> = panes.iter_mut().zip(shown).collect();
+    in_turn.sort_by_key(|(pane, _)| Some(pane.id) != focused);
+    for (pane, mut shown) in in_turn {
         shown.images.has_room = pane.has_room;
         let is_focused = Some(pane.id) == focused;
         frame(ui, app, pane, &shown, is_focused);

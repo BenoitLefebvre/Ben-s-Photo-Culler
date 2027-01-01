@@ -158,9 +158,12 @@ fn with_the_zoom_kept_each_photo_gets_its_pieces() {
     window.until("the first", |app| app.has_all_pieces(ids[0]));
     let before = view(&mut window);
     for id in [ids[1], ids[2]] {
+        // The next one has its view before it is looked at, and nobody looks at it
+        // closely once it is there.
+        window.until("the next view", |app| app.library.has_view_ahead(id));
         window.press(Key::ArrowRight);
-        assert!(!window.app().has_all_pieces(id), "those of the last one");
-        window.until("its pieces", |app| app.has_all_pieces(id));
+        assert!(window.app().has_all_pieces(id));
+        assert!(!has(&window, "Loading"));
         assert_eq!(view(&mut window), before);
     }
     assert_no_full(&mut window, &ids);

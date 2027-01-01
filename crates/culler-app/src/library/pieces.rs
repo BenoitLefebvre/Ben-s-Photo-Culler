@@ -143,7 +143,10 @@ impl Library {
             }
             return close;
         }
-        if !closeup.has_room_around(&wish) || self.tools.queue.others_wait(id) {
+        if !closeup.has_room_around(&wish) || self.tools.queue.others_wait(id)
+            // All that is on screen comes first.
+            || self.tools.closeups.are_others_awaited(id)
+        {
             is_ring_due = false;
         }
         if is_ring_due {
@@ -157,6 +160,89 @@ impl Library {
             self.request(id, index, Task::Pieces, true);
         }
         close
+    }
+
+    /// Makes the same view of the next or the previous photo, before anybody asks for
+    /// it, and then ends its helper. Whether it is there. One at a time, and only if
+    /// there is room; to be called in each frame in which the photo on screen has all
+    /// of its own.
+    pub(crate) fn pieces_ahead(&mut self, id: PhotoId, visible: Rect, by: u32) -> bool {
+        let (Some(state), Some(&index)) = (self.states.get(&id), self.index.get(&id)) else {
+            return false;
+        };
+        let wish = Wish {
+            revision: state.image_revision,
+            by,
+            visible,
+        };
+        let file_revision = state.file_revision;
+        let Some((width, height)) = self.framing(id).map(|framing| framing.shown_size()) else {
+            return false;
+        };
+        let found = self.tools.closeups.get(id);
+        let found = found.filter(|one| one.file_revision == file_revision);
+        let size = found.as_ref().and_then(|closeup| closeup.size(&wish));
+        let (mut is_next, mut missing) = (false, 0);
+        self.change_images(|images| {
+            let size = size.or_else(|| images.size_of_pieces(id, &wish));
+            // Good enough to count them.
+            let size = size.unwrap_or((width / by, height / by));
+            let keys: Vec<_> = Area::of(size, visible, 0).keys(id, &wish).collect();
+            let count = keys.len();
+            missing = count - images.ask_pieces(keys, false).len();
+            let shown = images.revision((id, Size::Large, Look::Developed));
+            is_next = shown == Some(wish.revision);
+        });
+        if missing == 0 {
+            if found.is_some_and(|one| one.is_ahead()) {
+                self.tools.closeups.end(id);
+            }
+            return is_next;
+        }
+        if !is_next {
+            return false;
+        }
+        let closeup = match found {
+            Some(closeup) => closeup,
+            None => {
+                if self.tools.closeups.has_ahead() {
+                    return false;
+                }
+                // Never more than two unpacked photos: this one, and that on screen.
+                self.tools.closeups.end_all_left();
+                let bytes = self.bytes_unpacked(id) as usize;
+                if !self.tools.images().has_room_for(missing, bytes) {
+                    return false;
+                }
+                match self.closeup(id, index, true) {
+                    Some(closeup) => closeup,
+                    None => return false,
+                }
+            }
+        };
+        // Then it ends by itself, and is tried again after that.
+        if closeup.lacks_memory_for(&wish) || !closeup.has_room_around(&wish) {
+            return false;
+        }
+        closeup.ask_ahead(wish);
+        let task = match closeup.is_kept() {
+            true => Task::Pieces,
+            false => Task::Keep,
+        };
+        self.request(id, index, task, true);
+        false
+    }
+
+    /// The user has zoomed out: the neighbors need nothing more.
+    pub(crate) fn end_ahead(&self) {
+        self.tools.closeups.end_ahead(&[]);
+    }
+
+    /// Whether the view that was asked for ahead is there and its helper gone, for
+    /// tests.
+    #[doc(hidden)]
+    pub fn has_view_ahead(&self, id: PhotoId) -> bool {
+        self.tools.closeups.get(id).is_none() && self.tools.images().has_pieces_ahead(id)
     }
 
     /// The photo in its helper, which is begun if `may_begin`.

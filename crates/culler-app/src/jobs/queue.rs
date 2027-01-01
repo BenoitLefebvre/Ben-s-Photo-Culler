@@ -472,6 +472,10 @@ impl Queue {
         }
     }
 
+    pub fn holds_ahead(&self) -> bool {
+        self.lock().holds_ahead
+    }
+
     /// Waits for the next job. `None` means that there will be no more. Call
     /// `done` or `put_back` after it.
     ///

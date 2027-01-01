@@ -383,6 +383,9 @@ pub fn paint(
         app.loupe.pieces.clear();
         app.library.leave_closeup(id);
     }
+    if !wants_full || !images.has_room {
+        app.library.end_ahead();
+    }
     if !wants_full || images.large == ImageState::Loading {
         app.loupe.full.clear();
     } else if !images.has_room {
@@ -390,8 +393,7 @@ pub fn paint(
         shortcoming = Some("not enough memory for all photos at once".into());
     } else if has_pieces {
         app.loupe.full.clear();
-        let by = if view.factor() > EVERY_PIXEL { 1 } else { 2 };
-        let close = app.library.pieces(id, visible, by, rest <= 0.0);
+        let close = app.library.pieces(id, visible, level(view), rest <= 0.0);
         // Those of older edits belong to the older large image.
         if close.is_next || !images.is_current {
             let pieces = &mut app.loupe.pieces;
@@ -407,7 +409,7 @@ pub fn paint(
         };
         ui.ctx().request_repaint_after(again);
         if close.is_complete {
-            prepare_neighbours(app, view, near);
+            prepare_neighbours(ui, app, view, near);
         }
         shortcoming = shortcoming.or(close.shortcoming);
     } else if let Some(image) = full {
@@ -420,7 +422,7 @@ pub fn paint(
         if shortcoming.is_none() && app.look != Look::Original && app.library.lacks_pieces(id) {
             is_approximate = !is_waiting;
         }
-        prepare_neighbours(app, view, near);
+        prepare_neighbours(ui, app, view, near);
     } else {
         app.loupe.full.clear();
         if rest > 0.0 {
@@ -445,20 +447,40 @@ pub fn paint(
 
 /// With the zoom kept, the next photo needs all of its pixels too. They would go
 /// again for each photo that is still to be developed.
-fn prepare_neighbours(app: &mut CullerApp, view: &View, near: &[PhotoId]) {
+fn prepare_neighbours(ui: &Ui, app: &mut CullerApp, view: &View, near: &[PhotoId]) {
     let mut all = app.loupe.photo.iter().chain(near);
     let is_edited = app.look != Look::Original;
     if is_edited && all.any(|&id| app.library.awaits_developed(id, Size::Large)) {
         return;
     }
+    if !app.settings.keeps_zoom || view.is_fit() {
+        return;
+    }
     let bytes = view.size().x * view.size().y * 3.0;
-    if app.settings.keeps_zoom && !view.is_fit() && bytes < AHEAD {
-        for &id in near {
-            if !app.library.has_pieces(id, app.look) {
+    for &id in near {
+        if !app.library.has_pieces(id, app.look) {
+            if bytes < AHEAD {
                 app.library.image(id, Size::Full, app.look);
             }
+            continue;
+        }
+        let Some((width, height)) = app.library.framing(id).map(|framing| framing.shown_size())
+        else {
+            continue;
+        };
+        // As it will be seen there.
+        let size = vec2(width as f32, height as f32);
+        let next = View::new(size, view.area(), ui.pixels_per_point(), view.zoom());
+        // One after the other.
+        if wants_full(&next) && !app.library.pieces_ahead(id, next.visible(), level(&next)) {
+            return;
         }
     }
+}
+
+/// How many pixels of an edited RAW are averaged for this, across and down.
+fn level(view: &View) -> u32 {
+    if view.factor() > EVERY_PIXEL { 1 } else { 2 }
 }
 
 /// Says in a corner if the photo is not as sharp as it should be.

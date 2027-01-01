@@ -239,8 +239,21 @@ impl Memory {
 
     /// Whether so many more pieces can be held without pushing out others that are.
     pub fn has_room_ahead(&self, pieces: usize) -> bool {
+        self.has_room_for(pieces, 0)
+    }
+
+    /// The same with so many bytes beside them.
+    pub fn has_room_for(&self, pieces: usize, bytes: usize) -> bool {
         const EACH: usize = (PIECE as usize + 2).pow(2) * 3;
-        self.held() + pieces * EACH <= self.limit
+        self.held() + pieces * EACH + bytes <= self.limit
+    }
+
+    /// Whether pieces were asked for ahead of a photo, and all of them are there.
+    pub fn has_pieces_ahead(&self, photo: PhotoId) -> bool {
+        let asked = self.asked_pieces.iter();
+        let mut asked = asked.filter(|(key, (_, on_screen))| key.photo == photo && !on_screen);
+        let all = asked.clone().all(|(key, _)| self.has_piece(key));
+        asked.next().is_some() && all
     }
 
     pub fn insert_piece(&mut self, piece: Arc<Piece>) {
