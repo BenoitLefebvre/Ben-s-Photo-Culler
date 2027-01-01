@@ -373,6 +373,7 @@ fn show_group(window: &mut Window) {
     let settings = &mut window.app().settings;
     settings.filter_columns = vec![Section::Sharpness.title().to_owned()];
     settings.folds_more_filters = false;
+    settings.folded_filters.clear();
     window.harness.run();
 }
 
@@ -426,6 +427,25 @@ fn rest(window: &mut Window) {
         window.harness.step();
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn at_first_the_group_is_folded_and_nothing_is_measured_until_it_is_opened() {
+    let fixture = four();
+    let recorder = Recorder::new();
+    let mut config = fixture.window_config();
+    config.library.decoder = recorder.decoder();
+    let mut window = fixture.window_with(config);
+    window.until("the photos", |app| {
+        app.library.progress() == (4, 4) && app.selection.visible().len() == 4
+    });
+    let before = recorder.requests(".jpg");
+    rest(&mut window);
+    assert!(has(&window, "Sharpness") && !has(&window, NOTE));
+    assert_eq!(recorder.requests(".jpg"), before);
+    window.click("Sharpness");
+    window.until_text("Blurred (1)");
+    assert!(recorder.requests(".jpg") > before);
 }
 
 #[test]

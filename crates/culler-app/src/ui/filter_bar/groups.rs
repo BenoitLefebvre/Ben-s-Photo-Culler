@@ -66,11 +66,11 @@ pub fn show(
         .collect();
     let mut change = None;
     let (title, rest) = area.split_top_bottom_at_y(area.top() + TITLE);
-    // A click on the title opens it. The groups come with the next frame, or they
-    // would take this click for one of their own.
     let is_low = app.settings.folds_more_filters;
-    title_row(ui, app, state, title, &others, &mut change);
+    title_row(ui, app, title, &others, &mut change);
     if is_low {
+        // What was listed is old by the time it is opened again.
+        state.lists.clear();
         return change;
     }
     let mut child = ui.new_child(UiBuilder::new().id_salt("groups").max_rect(rest));
@@ -176,7 +176,6 @@ impl Page {
 fn title_row(
     ui: &mut Ui,
     app: &mut CullerApp,
-    state: &mut SectionState,
     row: Rect,
     others: &[Section],
     change: &mut Option<Change>,
@@ -188,23 +187,21 @@ fn title_row(
         let center = pos2(row.right() - 4.0 - (from_right + 0.5) * BUTTON, middle);
         Rect::from_center_size(center, size)
     };
-    if app.settings.folds_more_filters {
-        opener(ui, app, state, row.with_max_x(place(1.0).left()), NAME);
-    } else {
-        let at = pos2(row.left() + PADDING, middle);
-        let color = theme::WEAK_TEXT;
-        ui.painter()
-            .text(at, Align2::LEFT_CENTER, NAME, theme::body(), color);
-    }
+    fold_title(ui, app, row.with_max_x(place(1.0).left()), NAME);
     ui.add_enabled_ui(!others.is_empty(), |ui| {
         add_button(ui, place(1.0), others, change);
     });
     pin(ui, app, place(0.0));
 }
 
-/// The title while nothing else is shown: a click opens the section.
-fn opener(ui: &Ui, app: &mut CullerApp, state: &mut SectionState, rect: Rect, name: &str) {
-    let checks = in_section(&app.filter).count();
+/// The title folds the section as those of the groups fold them. Then it says how
+/// many checks are out of sight.
+fn fold_title(ui: &Ui, app: &mut CullerApp, rect: Rect, name: &str) {
+    let is_low = app.settings.folds_more_filters;
+    let checks = match is_low {
+        true => in_section(&app.filter).count(),
+        false => 0,
+    };
     let response = ui.interact(rect, ui.scope_id().with("title"), Sense::click());
     response.widget_info(|| {
         let text = match checks {
@@ -214,12 +211,12 @@ fn opener(ui: &Ui, app: &mut CullerApp, state: &mut SectionState, rect: Rect, na
         WidgetInfo::labeled(Role::Button, true, text)
     });
     ui.ctx()
-        .accesskit_node_builder(response.id, |node| node.set_expanded(false));
+        .accesskit_node_builder(response.id, |node| node.set_expanded(!is_low));
     hover_plate(ui, rect.shrink(1.0), &response);
     let painter = ui.painter();
     let middle = rect.center().y;
     let arrow = pos2(rect.left() + PADDING + CHECK_BOX / 2.0, middle);
-    marks::chevron(painter, arrow, false, theme::WEAK_TEXT);
+    marks::chevron(painter, arrow, !is_low, theme::WEAK_TEXT);
     let at = pos2(rect.left() + PADDING + CHECK_BOX + GAP, middle);
     painter.text(at, Align2::LEFT_CENTER, name, theme::body(), theme::TEXT);
     if let Some(badge) = Badge::new(painter, checks) {
@@ -227,9 +224,9 @@ fn opener(ui: &Ui, app: &mut CullerApp, state: &mut SectionState, rect: Rect, na
         badge.show(painter, center);
     }
     if is_clicked(app, &response) {
-        app.settings.folds_more_filters = false;
-        // Its groups are where the title was.
-        state.has_replaced = true;
+        app.settings.folds_more_filters = !is_low;
+        // A second click right after it is not for what is in its place then.
+        app.note_closed(ui.ctx());
     }
 }
 
@@ -548,8 +545,7 @@ fn search_field(ui: &mut Ui, section: Section, list: &mut List, row: Rect) {
 }
 
 /// Whether this click was for what was here before: the second half of a double
-/// click on the button that has made the list longer or shorter, or on the title
-/// that has opened the section.
+/// click on the button that has made the list longer or shorter.
 fn is_late(response: &Response, has_replaced: bool) -> bool {
     has_replaced && (response.double_clicked() || response.triple_clicked())
 }

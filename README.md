@@ -59,8 +59,9 @@ favorites included.
   the three dots beside it move, change or remove it. "+" adds a group, and the
   pin keeps the filter when you open another folder. Drag the line above the
   section to give it more or less room, or all the way down to leave only its
-  title; a click on the title opens it again. A double click on the line makes
-  both parts equal.
+  title; a click on the title does the same, and opens it again. A double click
+  on the line makes both parts equal. "Sharpness" is folded at first, because the
+  app measures every photo in the folder while it is open.
 - **Above the photos:** the path of the open folder. Click a part of it to go
   there.
 - **Middle:** the folders inside the open one, then its photos. "Include

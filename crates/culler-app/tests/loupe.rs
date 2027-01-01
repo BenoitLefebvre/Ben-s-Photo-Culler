@@ -205,6 +205,8 @@ fn the_camera_display_is_there_while_the_photo_is_read_and_after() {
     let gate = Gate::new();
     let mut config = fixture.window_config();
     config.library.decoder = gate.decoder();
+    // Its groups have the same names.
+    config.settings.folds_more_filters = true;
     let mut window = fixture.window_with(config);
     window.until("the list", |app| app.selection.visible().len() == 2);
     window.press(Key::ArrowRight);

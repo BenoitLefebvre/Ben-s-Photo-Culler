@@ -191,6 +191,14 @@ fn count(window: &Window) -> Option<String> {
     clear.accesskit_node().description()
 }
 
+/// Only the title is left.
+fn is_low(window: &Window) -> bool {
+    let has_groups = window
+        .harness
+        .query_all_by_label_contains("Change the group ");
+    has_groups.count() == 0
+}
+
 /// Drags the line down until only the title is left.
 fn lower(window: &mut Window) {
     let from = line(window);
@@ -210,7 +218,8 @@ fn it_is_always_below_the_folders_also_for_who_had_it_hidden() {
         assert!(window.app().settings.pins_filter);
         window.app().settings.pins_filter = false;
         window.harness.run();
-        assert!(window.harness.query_by_label(MORE).is_none(), "no button");
+        let title = place(&window, MORE);
+        assert!(title.top() > top(&window) && title.right() <= 220.0);
         for tab in ["Favorites", "Volumes", "Places"] {
             window.click(tab);
             window.harness.run_steps(12);
@@ -261,12 +270,12 @@ fn dragged_down_only_its_title_is_left_and_no_photo_moves() {
             assert_eq!(window.selected(), ["p00"]);
             window.click("Clear all filters");
             lower(&mut window);
-            assert!(has(&window, MORE));
+            assert!(is_low(&window));
         }
         // It is remembered, with its height.
         let share = 0.3;
         let mut window = opened(&fixture, size, 30);
-        assert!(has(&window, MORE) && !has(&window, "Edits"));
+        assert!(is_low(&window));
         window.app().settings.filter_share = share;
         window.harness.get_by_label(MORE).focus();
         window.harness.run();
@@ -290,7 +299,7 @@ fn dragging_the_line_up_opens_it_at_its_last_height() {
     // A little is not enough.
     let from = line(&window);
     drag(&mut window, from, from - vec2(0.0, 12.0));
-    assert!(has(&window, MORE));
+    assert!(is_low(&window));
     drag(&mut window, from, from - vec2(0.0, 120.0));
     assert!((top(&window) - high).abs() < 1.5, "{} {high}", top(&window));
     // Beyond that it follows the pointer.
@@ -342,17 +351,101 @@ fn a_double_click_on_the_title_opens_it_and_checks_nothing() {
 }
 
 #[test]
+fn a_click_on_the_title_folds_it_too_and_a_second_one_opens_no_folder() {
+    let fixture = keywords(3);
+    for number in 0..30 {
+        fs::create_dir(fixture.path(&format!("F{number:02}"))).unwrap();
+    }
+    let mut window = opened(&fixture, SMALL, 3);
+    window.click("Open the folder Photos");
+    until_row(&mut window, "F00");
+    window.harness.run_steps(12);
+    let (before, at) = (top(&window), place(&window, MORE).center());
+    slow_double_click(&mut window, at);
+    assert!(is_low(&window));
+    let below = |row: &(String, Rect)| row.1.contains(at);
+    assert!(rows(&window).iter().any(below), "a folder is there now");
+    let folder = window.app().settings.last_folder.clone();
+    assert_eq!(folder.as_deref(), Some(fixture.folder.path()));
+    window.click(MORE);
+    window.harness.run_steps(12);
+    assert!((top(&window) - before).abs() < 1.0);
+    // The pin beside it is a button of its own.
+    window.click(PIN);
+    assert!(!is_low(&window) && window.app().settings.pins_filter);
+}
+
+#[test]
+fn what_came_while_only_the_title_was_left_is_listed_at_once() {
+    let fixture = keywords(3);
+    let mut window = opened(&fixture, LARGE, 3);
+    window.app().settings.filter_share = 0.9;
+    groups(
+        &mut window,
+        &[
+            Section::Keywords,
+            Section::Edits,
+            Section::FileType,
+            Section::Camera,
+            Section::Lens,
+            Section::Iso,
+            Section::Aperture,
+            Section::Shutter,
+            Section::Focal,
+            Section::Orientation,
+            Section::AspectRatio,
+            Section::ColorMode,
+            Section::DateModified,
+        ],
+    );
+    window.click(MORE);
+    assert!(is_low(&window));
+    fixture.write("p00.xmp", about(&["Another"], ""));
+    let id = window.id("p00");
+    window.until("the keyword", |app| {
+        let photo = app.photo(id).unwrap();
+        photo.xmp.keywords.iter().any(|word| word == "Another")
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    window.harness.run_steps(5);
+    window.click(MORE);
+    window.harness.run_steps(5);
+    assert!(has(&window, "Another (1)"));
+}
+
+#[test]
+fn the_number_beside_clear_is_explained_and_counts_all_that_is_not_in_view() {
+    let fixture = keywords(3);
+    let mut window = opened(&fixture, LARGE, 3);
+    window.click("Show photos without a rating (3)");
+    window.click("Not edited (3)");
+    let at = place(&window, "Clear all filters").center();
+    point(&mut window, at);
+    window.harness.run_steps(12);
+    let tip = "Clear all filters. 1 checked in “More filters”.";
+    assert!(has(&window, tip));
+    window.press(Key::ArrowRight);
+    window.press(Key::Space);
+    window.harness.run_steps(12);
+    assert_eq!(count(&window).as_deref(), Some("2 checked"));
+    let at = place(&window, "Clear all filters").center();
+    point(&mut window, at);
+    window.harness.run_steps(12);
+    assert!(has(&window, "Clear all filters. 2 checked."));
+}
+
+#[test]
 fn the_buttons_in_the_title_work_while_only_that_is_shown() {
     let fixture = keywords(3);
     let mut window = opened(&fixture, SMALL, 3);
     lower(&mut window);
     window.click(PIN);
     assert!(window.app().settings.pins_filter);
-    assert!(has(&window, MORE), "it stays as it is");
+    assert!(is_low(&window), "it stays as it is");
     window.click(PLUS);
     window.click("Keywords");
     window.harness.run_steps(20);
-    assert!(!has(&window, MORE));
+    assert!(!is_low(&window));
     let (_, end) = panel(&window, 600.0);
     let last = place(&window, "Word 00 (1)");
     assert!(
@@ -806,7 +899,7 @@ fn nothing_can_be_dropped_on_the_section() {
     drag(&mut window, photo, at);
     drag(&mut window, first, at);
     assert_eq!(window.app().settings.favorites, favorites);
-    assert!(has(&window, MORE), "that is no click");
+    assert!(is_low(&window), "that is no click");
     window.click(MORE);
     window.harness.run_steps(12);
     assert!(fixture.path("p01.jpg").exists());
