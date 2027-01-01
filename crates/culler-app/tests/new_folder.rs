@@ -1069,10 +1069,17 @@ fn a_place_that_takes_none_says_why() {
     until(&mut window, "the answer", |window| {
         find_row(window, missing).is_some()
     });
+    // Windows tells that a folder takes nothing only when it is tried: there
+    // the entry can be chosen, and the refusal comes after the click, see
+    // `a_folder_that_became_locked_says_so_after_the_click`.
+    let known_before = if cfg!(windows) { 1 } else { 2 };
     for (name, reason) in [
         (missing, "This folder was not found."),
         ("Web", "This folder is read-only or locked."),
-    ] {
+    ]
+    .into_iter()
+    .take(known_before)
+    {
         let at = row(&window, name).center();
         click(&mut window, at, PointerButton::Secondary);
         let is_disabled = |window: &Window| {
