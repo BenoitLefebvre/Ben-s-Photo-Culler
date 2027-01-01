@@ -1290,3 +1290,121 @@ fn renames_of_6000_photos_take() {
     );
     assert_eq!(outcome.done.len(), 6_000);
 }
+
+/// Photos without a sidecar, as another app finds them.
+fn bare(names: &[&str]) -> Desk {
+    let mut desk = Desk::new(names);
+    for bare in &mut desk.photos {
+        fs::remove_file(&bare.sidecar.path).unwrap();
+        *bare = photo(bare.id.0, &bare.primary);
+    }
+    desk
+}
+
+/// Writes `file` once, right before the file at `at` is moved.
+fn writing(file: PathBuf, at: PathBuf) -> Tools {
+    tools(move |moment, path| {
+        if moment == Moment::Step && path == at && !file.exists() {
+            fs::write(&file, "rating").unwrap();
+        }
+        Ok(())
+    })
+}
+
+/// The run has looked by then. Without another look, b would lie beside it.
+#[test]
+fn a_sidecar_written_as_its_photo_leaves_the_name_keeps_the_photo_there() {
+    let desk = bare(&["a", "b"]);
+    let plan = desk.plan(&desk.rename(&["b", "a"]));
+    let (a, sidecar) = (desk.input().join("a.cr3"), desk.input().join("a.xmp"));
+    let (outcome, moves) = desk.carry_out(&plan, &writing(sidecar, a));
+    assert_eq!(
+        reasons(&outcome),
+        [("a.cr3", CHANGED), ("b.cr3", CHANGED)].map(|(name, reason)| (name.to_owned(), reason))
+    );
+    assert!(!outcome.needs_repair);
+    assert_eq!(moves, []);
+    let files = files(&desk.input());
+    assert_eq!(files["a.cr3"], "photo a");
+    assert_eq!(files["a.xmp"], "rating");
+    assert_eq!(files["b.cr3"], "photo b");
+    assert_eq!(files.len(), 5, "{files:?}");
+}
+
+/// Nobody takes the old name here. The sidecar would be left without a photo.
+#[test]
+fn a_sidecar_written_as_its_photo_leaves_is_not_left_alone() {
+    let desk = bare(&["a", "b"]);
+    let plan = desk.plan(&desk.rename(&["n", "m"]));
+    let (a, sidecar) = (desk.input().join("a.cr3"), desk.input().join("a.xmp"));
+    let (outcome, moves) = desk.carry_out(&plan, &writing(sidecar, a));
+    assert_eq!(reasons(&outcome), [("a.cr3".to_owned(), CHANGED)]);
+    assert!(!outcome.needs_repair);
+    assert_eq!(moves.len(), 1);
+    let names: Vec<String> = files(&desk.input()).into_keys().collect();
+    assert_eq!(names, ["a.cr3", "a.cr3.dop", "a.xmp", "m.cr3", "m.cr3.dop"]);
+}
+
+/// The old sidecar has gone ahead, and its name is taken when it comes back.
+#[test]
+fn a_sidecar_written_anew_where_the_old_one_was_is_told_as_unfinished() {
+    let desk = Desk::new(&["a"]);
+    let plan = desk.plan(&desk.rename(&["n"]));
+    let (a, sidecar) = (desk.input().join("a.cr3"), desk.input().join("a.xmp"));
+    let (outcome, _) = desk.carry_out(&plan, &writing(sidecar, a));
+    assert!(outcome.needs_repair);
+    assert_eq!(outcome.done, []);
+    let files = files(&desk.input());
+    assert_eq!(files["a.cr3"], "photo a");
+    assert_eq!(files["a.xmp"], "rating");
+    assert_eq!(files["n.xmp"], "sidecar of a");
+    let reason = &outcome.failed[0].reason;
+    assert!(reason.starts_with(CHANGED), "{reason}");
+    let before = desk.files();
+    assert!(reason.contains("n.xmp"), "{reason}");
+    // Both sidecars are named then, and stay.
+    let repaired = repair_with(&desk.journal(), &plain());
+    assert!(!repaired.is_over);
+    assert!(repaired.lines[0].contains("a.xmp or"), "{repaired:?}");
+    assert_eq!(desk.files(), before);
+}
+
+/// Written after a has left the name and the run has looked there: for a file
+/// that is gone. The photo that is to get the name must not get it, too.
+#[test]
+fn a_sidecar_written_at_a_name_that_is_free_for_a_moment_keeps_the_next_photo_away() {
+    // Exchanged in one unit, and one after the other with names that shift.
+    for (new, left) in [(["b", "a"], "a"), (["b", "c"], "b")] {
+        let desk = bare(&["a", "b"]);
+        let before = desk.files();
+        let plan = desk.plan(&desk.rename(&new));
+        let photo = desk.input().join(format!("{left}.cr3"));
+        let sidecar = photo.with_extension("xmp");
+        let (outcome, moves) = desk.carry_out(&plan, &writing_after(sidecar, photo));
+        let failed = reasons(&outcome);
+        assert!(!outcome.needs_repair);
+        let mut after = desk.files();
+        assert_eq!(after.remove(&format!("in/{left}.xmp")).unwrap(), "rating");
+        if left == "a" {
+            assert_eq!(failed.len(), 2, "{failed:?}");
+            assert_eq!((after, moves.len()), (before, 0));
+        } else {
+            // It is beside no photo now: b is c.
+            assert_eq!(failed, [("a.cr3".to_owned(), CHANGED)]);
+            assert_eq!(after["in/c.cr3"], "photo b");
+            assert_eq!(after["in/a.cr3"], "photo a");
+            assert!(!after.contains_key("in/b.cr3"));
+        }
+    }
+}
+
+/// Writes `file` once, right before the first file is moved after the one at `at`
+/// was there, and is not any more.
+fn writing_after(file: PathBuf, at: PathBuf) -> Tools {
+    tools(move |moment, _| {
+        if moment == Moment::Step && !at.exists() && !file.exists() {
+            fs::write(&file, "rating").unwrap();
+        }
+        Ok(())
+    })
+}

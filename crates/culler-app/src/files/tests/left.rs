@@ -1225,6 +1225,65 @@ fn a_new_sidecar_is_never_left_at_a_parked_name() {
     assert_eq!(desk.files(), before);
 }
 
+/// Cuts the exchange of a and b off when only the parked photo has to get its
+/// name: b is at a's name then.
+fn cut_off_in_exchange(desk: &Desk) {
+    let plan = desk.plan(&desk.rename(&["b", "a"]));
+    let mut steps = plan.units[0].steps.iter();
+    let last = steps.rfind(|step| step.role == Role::Photo).unwrap();
+    let last = last.from.clone();
+    let is_last = move |now, path: &Path| now == Moment::Step && path == last;
+    assert!(crash_when(desk, &plan, is_last));
+    assert_eq!(files(&desk.input())["a.cr3"], "photo b");
+}
+
+/// The work knows the name: a's sidecar was there. But that is elsewhere by now,
+/// and what is there belongs to the photo that has the name.
+#[test]
+fn a_sidecar_written_where_another_one_was_keeps_its_photo_in_a_repair() {
+    let mut desk = Desk::new(&["a", "b"]);
+    fs::remove_file(desk.input().join("b.xmp")).unwrap();
+    desk.photos[1] = photo(1, &desk.input().join("b.cr3"));
+    cut_off_in_exchange(&desk);
+    let sidecar = desk.input().join("a.xmp");
+    assert!(!sidecar.exists(), "{:?}", desk.files());
+    fs::write(&sidecar, "rating of b").unwrap();
+    let before = desk.files();
+    let repaired = repair_with(&desk.journal(), &plain());
+    assert!(!repaired.is_over, "{repaired:?}");
+    assert!(repaired.lines[0].contains("a.xmp"), "{repaired:?}");
+    assert_eq!(desk.files(), before);
+    // The same the next time.
+    repair_with(&desk.journal(), &plain());
+    assert_eq!(desk.files(), before);
+}
+
+/// The repair has looked at the photos by then.
+#[test]
+fn a_sidecar_written_as_its_photo_is_put_back_keeps_the_photo_there() {
+    let desk = bare(&["a", "b"]);
+    cut_off_in_exchange(&desk);
+    let (a, sidecar) = (desk.input().join("a.cr3"), desk.input().join("a.xmp"));
+    let repaired = repair_with(&desk.journal(), &writing(sidecar, a));
+    assert!(!repaired.is_over, "{repaired:?}");
+    assert!(
+        repaired.lines[0].contains("a.xmp was written while"),
+        "{repaired:?}"
+    );
+    let after = files(&desk.input());
+    assert_eq!(after["a.cr3"], "photo b");
+    assert_eq!(after["a.xmp"], "rating");
+    assert!(!after.contains_key("b.cr3"), "{after:?}");
+    // The next one sees it before it moves anything.
+    let repaired = repair_with(&desk.journal(), &plain());
+    assert!(!repaired.is_over);
+    assert!(
+        repaired.lines[0].contains("a.xmp was written after"),
+        "{repaired:?}"
+    );
+    assert_eq!(files(&desk.input())["a.cr3"], "photo b");
+}
+
 /// Without the copy of the photo, nobody could tell the next time that the
 /// sidecar belongs to it.
 #[test]
