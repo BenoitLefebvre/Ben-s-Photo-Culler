@@ -49,8 +49,16 @@ later; it was tried on macOS 27 only.
    Security, and click "Open Anyway". The button is there for about an hour after
    you tried to open the app. Confirm with your password.
 
-This is needed once for each version. Do it only if you have the app from the
-releases page above. Apple explains it in
+**Or with one command:** instead of steps 3 and 4, open the Terminal app, paste this
+line, and press Return. It takes away the mark that macOS puts on downloads
+("quarantine"), and the app then opens like any other.
+
+```sh
+xattr -dr com.apple.quarantine "/Applications/Ben's Photo Culler.app"
+```
+
+Either way is needed once for each version. Do it only if you have the app from the
+releases page above, because macOS then no longer warns you about it. Apple explains it in
 [Open an app by overriding security settings](https://support.apple.com/guide/mac-help/mh40617/mac).
 
 macOS asks for access when you first open a folder on an external or network
