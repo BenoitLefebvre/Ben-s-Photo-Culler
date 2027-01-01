@@ -339,6 +339,7 @@ const FACTS: Facts = Facts {
     origin: Origin::File,
     marks: None,
     brightness: None,
+    shift: None,
 };
 
 /// In a view with all three photos zoomed in, and with images of another one.

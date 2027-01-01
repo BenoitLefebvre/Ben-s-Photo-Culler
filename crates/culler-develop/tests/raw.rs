@@ -51,6 +51,7 @@ fn photo(
         origin: (0, 0),
         reduced: 1,
         neutral_for: None,
+        shift: Default::default(),
         full_size: (width, height),
         orientation: 1,
         multipliers,

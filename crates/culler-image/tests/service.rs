@@ -1,6 +1,7 @@
+use culler_image::raw::RawFile;
 use culler_image::{
-    Decoded, DecoderPool, FileStamp, Frame, ImageError, KeepError, KeptRaw, LARGE_IMAGE, Modest,
-    PixelBuf, Sensor, Want, usual_bytes,
+    ColorShift, Curve, Decoded, DecoderPool, FileStamp, Frame, ImageError, KeepError, KeptRaw,
+    LARGE_IMAGE, Modest, PixelBuf, Sensor, SensorBuf, Want, usual_bytes,
 };
 use image::{ExtendedColorType, ImageEncoder, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use std::io::Cursor;
@@ -788,6 +789,7 @@ fn request_with(path: &Path, code: u8, min_edge: u32, allow_large: bool) -> Vec<
 fn part_request(path: &Path, part: [u32; 4]) -> Vec<u8> {
     let mut more: Vec<u8> = part.iter().flat_map(|v| v.to_le_bytes()).collect();
     more.extend(WHITE.iter().flat_map(|v| v.to_le_bytes()));
+    more.push(1);
     with_more(request_with(path, 5, 0, true), &more)
 }
 
@@ -809,6 +811,11 @@ fn keep_request(path: &Path) -> Vec<u8> {
 fn piece_request(part: [u32; 4]) -> Vec<u8> {
     let mut more: Vec<u8> = part.iter().flat_map(|v| v.to_le_bytes()).collect();
     more.extend(WHITE.iter().flat_map(|v| v.to_le_bytes()));
+    let shift = turning();
+    for curve in [shift.red, shift.blue] {
+        let numbers = curve.factors.into_iter().chain([curve.end]);
+        more.extend(numbers.flat_map(f32::to_le_bytes));
+    }
     with_more(request_with(Path::new(""), 10, 1, false), &more)
 }
 
@@ -2010,12 +2017,17 @@ fn clipped_highlights_are_neutral_before_they_are_averaged() {
                 (balanced.min(limit) - balanced) * full / multipliers[i]
             })
         };
+        // As they are measured. The reader then moves red and blue a little.
+        let mut raw = RawFile::open(&path).unwrap();
+        let pixels = raw.sensor_for(4, multipliers.map(|m| m as f32)).unwrap();
         let sensor = f
             .pool
-            .sensor_for(&path, 20, multipliers.map(|m| m as f32))
+            .sensor_for(&path, 20, multipliers.map(|m| m as f32), false)
             .unwrap();
         assert_eq!(sensor.reduced, 4);
         assert_eq!(sensor.neutral_for, Some(multipliers.map(|m| m as f32)));
+        assert_ne!(sensor.pixels, pixels);
+        let sensor = Sensor { pixels, ..sensor };
         let plain = f.pool.sensor(&path, 20).unwrap();
         assert_ne!(sensor.pixels.rgb, plain.pixels.rgb);
         let from = cells.pixels.rgb.as_chunks::<3>().0;
@@ -2036,7 +2048,11 @@ fn clipped_highlights_are_neutral_before_they_are_averaged() {
         }
     }
     for wrong in [0.0, -1.0, f32::NAN] {
-        assert!(f.pool.sensor_for(&path, 20, [1.0, wrong, 1.0]).is_err());
+        assert!(
+            f.pool
+                .sensor_for(&path, 20, [1.0, wrong, 1.0], false)
+                .is_err()
+        );
     }
 }
 
@@ -2140,7 +2156,7 @@ fn a_part_has_every_pixel_and_all_colors() {
                 part(74, 0, 6, 33),
                 part(30, 18, 21, 5),
             ] {
-                let sensor = f.pool.sensor_part(&path, box_, WHITE).unwrap();
+                let sensor = f.pool.sensor_part(&path, box_, WHITE, false).unwrap();
                 assert_eq!((sensor.reduced, sensor.neutral_for), (1, Some(WHITE)));
                 assert_eq!(sensor.full_size, (80, 60));
                 assert_eq!(sensor.origin, (box_.left, box_.top));
@@ -2168,7 +2184,7 @@ fn a_part_shows_what_is_at_its_place() {
         width: 120,
         height: 80,
     };
-    let whole = f.pool.sensor_part(&path, all, WHITE).unwrap();
+    let whole = f.pool.sensor_part(&path, all, WHITE, false).unwrap();
     for (i, pixel) in whole.pixels.rgb.as_chunks::<3>().0.iter().enumerate() {
         let (x, y) = (i as u32 % 120, i as u32 / 120);
         // Nearer to the edge of the sensor, there is less to go by.
@@ -2188,7 +2204,12 @@ fn a_part_shows_what_is_at_its_place() {
             width,
             height,
         };
-        let found = f.pool.sensor_part(&path, part, WHITE).unwrap().pixels.rgb;
+        let found = f
+            .pool
+            .sensor_part(&path, part, WHITE, false)
+            .unwrap()
+            .pixels
+            .rgb;
         let expected: Vec<u16> = (top..top + height)
             .flat_map(|y| {
                 let start = ((y * 120 + left) * 3) as usize;
@@ -2372,7 +2393,7 @@ fn parts_that_make_no_sense_are_errors_and_harm_nothing() {
             width,
             height,
         };
-        f.pool.sensor_part(&path, part, WHITE)
+        f.pool.sensor_part(&path, part, WHITE, false)
     };
     for (left, top, width, height) in [
         (64, 0, 2, 2),
@@ -2402,9 +2423,9 @@ fn parts_that_make_no_sense_are_errors_and_harm_nothing() {
         width: 4,
         height: 4,
     };
-    assert!(f.pool.sensor_part(&path, part, WHITE).is_err());
+    assert!(f.pool.sensor_part(&path, part, WHITE, false).is_err());
     let jpeg = f.write("c.jpg", encoded(&red_blue(64, 40), ImageFormat::Jpeg));
-    assert!(f.pool.sensor_part(&jpeg, part, WHITE).is_err());
+    assert!(f.pool.sensor_part(&jpeg, part, WHITE, false).is_err());
 }
 
 #[test]
@@ -2622,7 +2643,7 @@ fn a_kept_photo_gives_pieces_without_its_file() {
     let kept = kept(&f.pool, &path);
     let about = kept.keep().unwrap();
     assert_eq!(about, f.pool.sensor_colors(&path).unwrap());
-    let piece = kept.piece(PLACE, 1, WHITE).unwrap();
+    let piece = kept.piece(PLACE, 1, WHITE, &STILL).unwrap();
     let mut raw = culler_image::raw::RawFile::open(&path).unwrap();
     assert_eq!(piece.pixels, raw.piece(PLACE, WHITE, 1).unwrap());
     assert_eq!((piece.origin, piece.reduced), ((8, 4), 1));
@@ -2630,8 +2651,15 @@ fn a_kept_photo_gives_pieces_without_its_file() {
 
     // Reduced pieces are parts of the reduced photo.
     for by in [2, 4] {
-        let all = raw.sensor_for(by, WHITE).unwrap();
-        let reduced = kept.piece(PLACE, by, WHITE).unwrap();
+        let Frame { width, height, .. } = raw.info().frame;
+        let all = Frame {
+            left: 0,
+            top: 0,
+            width: width - width % by,
+            height: height - height % by,
+        };
+        let all = raw.aligned(by, all, WHITE, &STILL, 1).unwrap();
+        let reduced = kept.piece(PLACE, by, WHITE, &STILL).unwrap();
         assert_eq!((reduced.origin, reduced.reduced), ((8, 4), by));
         assert_eq!(reduced.pixels.width, 100 / by);
         let rows = reduced.pixels.rgb.chunks_exact(300 / by as usize);
@@ -2644,12 +2672,12 @@ fn a_kept_photo_gives_pieces_without_its_file() {
     // The file does not matter any more.
     let moved = f.dir.path().join("b.dng");
     std::fs::rename(&path, &moved).unwrap();
-    assert_eq!(kept.piece(PLACE, 1, WHITE).unwrap(), piece);
+    assert_eq!(kept.piece(PLACE, 1, WHITE, &STILL).unwrap(), piece);
     f.write("a.dng", "another file");
-    assert_eq!(kept.piece(PLACE, 1, WHITE).unwrap(), piece);
+    assert_eq!(kept.piece(PLACE, 1, WHITE, &STILL).unwrap(), piece);
     std::fs::remove_file(&moved).unwrap();
     let frames = [PLACE, Frame { left: 10, ..PLACE }];
-    let several = kept.pieces(&frames, 1, WHITE).unwrap();
+    let several = kept.pieces(&frames, 1, WHITE, &STILL).unwrap();
     assert_eq!(several[0], piece);
     assert_eq!(several[1].origin, (10, 4));
 
@@ -2668,10 +2696,10 @@ fn a_kept_photo_gives_pieces_without_its_file() {
         (PLACE, 3),
         (PLACE, 0),
     ] {
-        assert_failed(kept.piece(frame, by, WHITE), is_refused);
+        assert_failed(kept.piece(frame, by, WHITE, &STILL), is_refused);
     }
-    assert_failed(kept.piece(PLACE, 1, [0.0, 1.0, 1.0]), is_refused);
-    assert_eq!(kept.piece(PLACE, 1, WHITE).unwrap(), piece);
+    assert_failed(kept.piece(PLACE, 1, [0.0, 1.0, 1.0], &STILL), is_refused);
+    assert_eq!(kept.piece(PLACE, 1, WHITE, &STILL).unwrap(), piece);
 }
 
 /// Or a drive could not be ejected while one of its photos is looked at.
@@ -2687,7 +2715,7 @@ fn assert_closed_once_kept(path: &Path) {
     assert!(files.contains("culler-decoder"), "{files}");
     let name = path.file_name().unwrap().to_str().unwrap();
     assert!(!files.contains(name), "it is still open");
-    kept.piece(PLACE, 1, WHITE).unwrap();
+    kept.piece(PLACE, 1, WHITE, &STILL).unwrap();
 }
 
 #[cfg(target_os = "macos")]
@@ -2715,7 +2743,7 @@ fn a_kept_photo_does_not_occupy_the_pool() {
     kept.keep().unwrap();
     pool.metadata(&path).unwrap();
     pool.metadata(&path).unwrap();
-    kept.piece(PLACE, 1, WHITE).unwrap();
+    kept.piece(PLACE, 1, WHITE, &STILL).unwrap();
     let pids = pids(f.dir.path());
     assert_eq!(pids.len(), 2);
     drop(kept);
@@ -2736,14 +2764,14 @@ fn a_changed_file_is_not_kept() {
     let path = f.write("a.dng", varied());
     let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
     let first = kept(&pool, &path);
-    let piece = first.piece(PLACE, 1, WHITE).unwrap();
+    let piece = first.piece(PLACE, 1, WHITE, &STILL).unwrap();
     // Replaced, and the helper crashes: the new file is not taken for the old one.
     let mut other = varied();
     other.push(0);
     f.write("a.dng", other);
-    assert_eq!(first.piece(PLACE, 1, WHITE).unwrap(), piece);
+    assert_eq!(first.piece(PLACE, 1, WHITE, &STILL).unwrap(), piece);
     kill(&pids(f.dir.path())[0]);
-    let result = first.piece(PLACE, 1, WHITE);
+    let result = first.piece(PLACE, 1, WHITE, &STILL);
     assert!(matches!(result, Err(KeepError::Changed)), "{result:?}");
     // Also if only the time differs.
     let second = kept(&pool, &path);
@@ -2762,21 +2790,21 @@ fn a_kept_helper_that_ends_is_started_once_more() {
     let path = f.write("a.dng", varied());
     let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
     let kept = kept(&pool, &path);
-    let piece = kept.piece(PLACE, 1, WHITE).unwrap();
+    let piece = kept.piece(PLACE, 1, WHITE, &STILL).unwrap();
     // The photo was moved meanwhile, which only matters now.
     let moved = f.dir.path().join("b.dng");
     std::fs::rename(&path, &moved).unwrap();
     kill(&pids(f.dir.path())[0]);
     let is_gone = |err: &ImageError| matches!(err, ImageError::Io(err) if err.kind() == std::io::ErrorKind::NotFound);
-    assert_failed(kept.piece(PLACE, 1, WHITE), is_gone);
+    assert_failed(kept.piece(PLACE, 1, WHITE, &STILL), is_gone);
     // That is no crash: once the file is found, it goes on.
     kept.moved_to(moved);
-    assert_eq!(kept.piece(PLACE, 1, WHITE).unwrap(), piece);
+    assert_eq!(kept.piece(PLACE, 1, WHITE, &STILL).unwrap(), piece);
     let before = pids(f.dir.path());
     kill(before.last().unwrap());
     for _ in 0..3 {
         let is_crash = |err: &ImageError| matches!(err, ImageError::Crashed(_));
-        assert_failed(kept.piece(PLACE, 1, WHITE), is_crash);
+        assert_failed(kept.piece(PLACE, 1, WHITE, &STILL), is_crash);
     }
     assert_eq!(pids(f.dir.path()), before);
 }
@@ -2791,7 +2819,7 @@ fn a_piece_that_crashes_or_hangs_is_tried_twice() {
         let kept = kept(&pool, &path);
         kept.keep().unwrap();
         for _ in 0..2 {
-            assert_failed(kept.piece(PLACE, 1, WHITE), |err| {
+            assert_failed(kept.piece(PLACE, 1, WHITE, &STILL), |err| {
                 matches!(err, ImageError::Crashed(_) | ImageError::Io(_))
             });
         }
@@ -2811,14 +2839,14 @@ fn a_piece_that_takes_too_much_memory_is_not_tried_again() {
     let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
     let kept = kept(&pool, &path);
     // Only pieces with every pixel do it.
-    let good = kept.piece(PLACE, 2, WHITE).unwrap();
+    let good = kept.piece(PLACE, 2, WHITE, &STILL).unwrap();
     for count in 1..=3 {
         let is_too_large = |err: &ImageError| matches!(err, ImageError::Unsupported(why) if why.contains("too large"));
-        assert_failed(kept.piece(PLACE, 1, WHITE), is_too_large);
+        assert_failed(kept.piece(PLACE, 1, WHITE, &STILL), is_too_large);
         let pids = pids(f.dir.path());
         assert_eq!(pids.len(), count);
         wait_for_end(&pids[count - 1]);
-        assert_eq!(kept.piece(PLACE, 2, WHITE).unwrap(), good);
+        assert_eq!(kept.piece(PLACE, 2, WHITE, &STILL).unwrap(), good);
     }
 }
 
@@ -2857,7 +2885,7 @@ fn ending_does_not_wait_for_what_hangs() {
         let kept = kept(&pool, &path);
         std::thread::scope(|scope| {
             // The second waits for the first.
-            let ask = || (kept.piece(PLACE, 1, WHITE), Instant::now());
+            let ask = || (kept.piece(PLACE, 1, WHITE, &STILL), Instant::now());
             let waiting = [scope.spawn(ask), scope.spawn(ask)];
             std::thread::sleep(Duration::from_millis(1500));
             let start = Instant::now();
@@ -2888,7 +2916,7 @@ fn ending_at_any_moment_leaves_no_helper() {
     for wait in 0..12 {
         let kept = kept(&pool, &path);
         std::thread::scope(|scope| {
-            let thread = scope.spawn(|| kept.piece(PLACE, 1, WHITE));
+            let thread = scope.spawn(|| kept.piece(PLACE, 1, WHITE, &STILL));
             std::thread::sleep(Duration::from_millis(wait * 5));
             kept.end();
             let result = thread.join().unwrap();
@@ -2901,6 +2929,382 @@ fn ending_at_any_moment_leaves_no_helper() {
         std::thread::sleep(Duration::from_millis(100));
         if f.dir.path().join("pids").exists() {
             pids(f.dir.path()).iter().for_each(|pid| wait_for_end(pid));
+        }
+    }
+}
+
+/// Without a shift.
+const STILL: ColorShift = ColorShift {
+    red: FLAT,
+    blue: FLAT,
+};
+const FLAT: Curve = Curve {
+    factors: [0.0; 3],
+    end: 0.0,
+};
+
+const PATTERNS: [[u8; 4]; 4] = [[0, 1, 1, 2], [2, 1, 1, 0], [1, 0, 2, 1], [1, 2, 0, 1]];
+
+/// A whole photo with red and blue where green is.
+fn aligned(raw: &mut RawFile, by: u32, shift: &ColorShift) -> SensorBuf {
+    let Frame { width, height, .. } = raw.info().frame;
+    let all = Frame {
+        left: 0,
+        top: 0,
+        width: width - width % by,
+        height: height - height % by,
+    };
+    raw.aligned(by, all, [1.0; 3], shift, 2).unwrap()
+}
+
+/// The pixels that are not at an edge, with their place.
+fn inner(image: &SensorBuf, margin: u32) -> impl Iterator<Item = (u32, u32, [u16; 3])> {
+    let (width, height) = (image.width, image.height);
+    let pixels = image.rgb.as_chunks::<3>().0.iter().enumerate();
+    let placed = pixels.map(move |(i, &pixel)| (i as u32 % width, i as u32 / width, pixel));
+    placed.filter(move |&(x, y, _)| {
+        (margin..width - margin).contains(&x) && (margin..height - margin).contains(&y)
+    })
+}
+
+/// In averages, the red pixels of a mosaic lie half a pixel to one side of the green
+/// ones, and the blue ones to the other. Gray must be gray in spite of that.
+#[test]
+fn averages_have_all_colors_at_one_place() {
+    let f = Fixture::new();
+    for pattern in PATTERNS {
+        let mosaic = Mosaic {
+            pattern,
+            ..Mosaic::new(240, 160)
+        };
+        let wave = |_, x: u32, y: u32| {
+            (6000.0 + 2500.0 * ((x as f32 * 0.14).sin() + (y as f32 * 0.12).sin())) as i32
+        };
+        let path = f.write("a.dng", mosaic.dng(wave));
+        let mut raw = RawFile::open(&path).unwrap();
+        for by in [2, 4] {
+            let found = aligned(&mut raw, by, &ColorShift::default());
+            let before = raw.sensor_for(by, [1.0; 3]).unwrap();
+            let apart = |image: &SensorBuf| {
+                let each = inner(image, 4).flat_map(|(_, _, [red, green, blue])| {
+                    [red.abs_diff(green), blue.abs_diff(green)]
+                });
+                each.max().unwrap()
+            };
+            assert!(apart(&before) > 1500, "{}", apart(&before));
+            assert!(apart(&found) < 150, "{pattern:?} {by}: {}", apart(&found));
+            let greens = |image: &SensorBuf| image.rgb.iter().skip(1).step_by(3).copied().collect();
+            let (now, then): (Vec<u16>, Vec<u16>) = (greens(&found), greens(&before));
+            assert!(now == then, "green was moved");
+        }
+    }
+}
+
+/// A number from 0 to 1 for a whole place, without a pattern.
+fn random(x: i32, y: i32) -> f32 {
+    let mixed = (x.wrapping_mul(374_761_393)).wrapping_add(y.wrapping_mul(668_265_263));
+    let mixed = (mixed ^ (mixed >> 13)).wrapping_mul(1_274_126_177);
+    ((mixed ^ (mixed >> 16)) & 1023) as f32 / 1023.0
+}
+
+/// Gray spots of about this many pixels, with soft edges, from 0 to 1.
+fn spots(x: f32, y: f32, size: f32) -> f32 {
+    let (x, y) = (x / size, y / size);
+    let (left, top) = (x.floor(), y.floor());
+    let soft = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (u, v) = (soft(x - left), soft(y - top));
+    let at = |dx: i32, dy: i32| random(left as i32 + dx, top as i32 + dy);
+    (at(0, 0) * (1.0 - u) + at(1, 0) * u) * (1.0 - v) + (at(0, 1) * (1.0 - u) + at(1, 1) * u) * v
+}
+
+/// Large enough that the shift hardly changes within a tile.
+const PHOTO: (u32, u32) = (3000, 2000);
+
+fn curve(factors: [f32; 3]) -> Curve {
+    Curve { factors, end: 1.0 }
+}
+
+/// Like that of a fast lens: it rises, turns, and changes its sign near the corners.
+fn turning() -> ColorShift {
+    ColorShift {
+        red: curve([3.4, -0.7, -3.0]),
+        blue: curve([-2.2, 0.45, 2.0]),
+    }
+}
+
+/// A photo of `scene`, which gives the level of a color at a place between pixels, by
+/// a lens that shifts red and blue.
+fn shot(
+    f: &Fixture,
+    (width, height): (u32, u32),
+    pattern: [u8; 4],
+    lens: &ColorShift,
+    scene: impl Fn(u8, f32, f32) -> f32,
+) -> RawFile {
+    let mosaic = Mosaic {
+        pattern,
+        ..Mosaic::new(width, height)
+    };
+    let (across, down) = (width as f32 / 2.0, height as f32 / 2.0);
+    let corner = across.hypot(down);
+    let level = |color: u8, x: u32, y: u32| {
+        let (x, y) = (x as f32 + 0.5 - across, y as f32 + 0.5 - down);
+        let far = x.hypot(y);
+        let shift = match color {
+            0 => lens.red.at(far / corner),
+            2 => lens.blue.at(far / corner),
+            _ => 0.0,
+        };
+        let part = shift / far.max(0.5);
+        (scene(color, x - x * part, y - y * part) * 12_000.0) as i32
+    };
+    RawFile::open(&f.write("shot.dng", mosaic.dng(level))).unwrap()
+}
+
+fn gray(_: u8, x: f32, y: f32) -> f32 {
+    0.1 + 0.6 * spots(x, y, 7.0)
+}
+
+/// How far red and blue are from green in a picture of something gray, on average.
+fn colored(image: &SensorBuf) -> f64 {
+    let (mut sum, mut count) = (0.0, 0.0);
+    for (.., [red, green, blue]) in inner(image, 8) {
+        sum += f64::from(red.abs_diff(green)) + f64::from(blue.abs_diff(green));
+        count += 2.0;
+    }
+    sum / count
+}
+
+#[track_caller]
+fn assert_close(found: &ColorShift, lens: &ColorShift) {
+    for (found, lens) in [(&found.red, &lens.red), (&found.blue, &lens.blue)] {
+        // Further out, there are hardly any tiles.
+        for r in [0.2_f32, 0.35, 0.5, 0.65, 0.8] {
+            let off = found.at(r) - lens.at(r);
+            assert!(off.abs() < 0.1, "{off} at {r}: {found:?} {lens:?}");
+        }
+    }
+}
+
+#[test]
+fn the_shift_of_a_lens_is_found_and_taken_away() {
+    let f = Fixture::new();
+    let straight = ColorShift {
+        red: curve([2.5, 0.0, 0.0]),
+        blue: curve([-1.5, 0.0, 0.0]),
+    };
+    for (pattern, lens) in [(PATTERNS[0], turning()), (PATTERNS[3], straight)] {
+        let mut raw = shot(&f, PHOTO, pattern, &lens, gray);
+        let found = raw.color_shift(2).unwrap();
+        assert_close(&found, &lens);
+        assert_eq!(found, raw.color_shift(1).unwrap());
+        for by in [1, 2] {
+            let before = colored(&aligned(&mut raw, by, &ColorShift::default()));
+            let after = colored(&aligned(&mut raw, by, &found));
+            println!("{pattern:?} {by}: {before:.0} {after:.0}");
+            assert!(after < before * 0.35, "{by}: {before} {after}");
+        }
+        let after = colored(&aligned(&mut raw, 1, &found));
+        // Without the lens, there is as little as that.
+        let mut clean = shot(&f, PHOTO, pattern, &ColorShift::default(), gray);
+        assert_eq!(clean.color_shift(2).unwrap(), ColorShift::default());
+        let best = colored(&aligned(&mut clean, 1, &ColorShift::default()));
+        println!("as good as {best:.0}, {after:.0}");
+    }
+}
+
+/// Edges that were clean get no color: without a shift, nothing is moved.
+#[test]
+fn nothing_is_found_where_there_is_no_shift() {
+    let f = Fixture::new();
+    let none = ColorShift::default();
+    let noise = |color: u8, x: f32, y: f32| {
+        let seed = i32::from(color) * 7919;
+        0.3 + 0.1 * random(x.floor() as i32 + seed, y.floor() as i32)
+    };
+    let sky = |color: u8, _: f32, y: f32| [0.2, 0.4, 0.6][usize::from(color)] + y * 1e-5;
+    let blurred = |_: u8, x: f32, y: f32| 0.1 + 0.6 * spots(x, y, 300.0);
+    // Each has a thin red line on its left, and only in one part of the photo.
+    let stripes = |color: u8, x: f32, y: f32| {
+        if x < 500.0 || y.abs() > 500.0 {
+            return 0.3;
+        }
+        let at = (x + y * 0.3).rem_euclid(24.0);
+        let edge = if color == 0 { 2.0 } else { 0.0 };
+        0.2 + 0.4
+            * (((at + edge - 6.0) / 2.0).clamp(0.0, 1.0) - ((at - 16.0) / 2.0).clamp(0.0, 1.0))
+    };
+    // A real photo has other things as well, which are as they should be.
+    let with_more = |color: u8, x: f32, y: f32| {
+        if x < 500.0 || y.abs() > 500.0 {
+            gray(color, x, y)
+        } else {
+            stripes(color, x, y)
+        }
+    };
+    type Scene<'a> = &'a dyn Fn(u8, f32, f32) -> f32;
+    let scenes: [(&str, Scene); 6] = [
+        ("noise", &noise),
+        ("sky", &sky),
+        ("blurred", &blurred),
+        ("stripes", &stripes),
+        ("stripes and more", &with_more),
+        ("black", &|_, _, _| 0.0),
+    ];
+    for (name, scene) in scenes {
+        let mut raw = shot(&f, PHOTO, PATTERNS[0], &none, scene);
+        assert_eq!(raw.color_shift(2).unwrap(), none, "{name}");
+    }
+    // Nor is there one for a photo with too little in it.
+    let mut small = shot(&f, (300, 200), PATTERNS[0], &turning(), gray);
+    assert_eq!(small.color_shift(2).unwrap(), none);
+}
+
+/// Grain is not shifted by the lens. It stays nearly as strong as it was, and gets only
+/// a little more colored: moved like the rest, it would have 2.5 times as much color.
+#[test]
+fn grain_stays_as_it_is() {
+    let f = Fixture::new();
+    let grain = |_: u8, x: f32, y: f32| {
+        let at = |seed: i32| random(x.round() as i32 + seed, y.round() as i32 - seed);
+        0.3 + 0.03 * (at(0) + at(5000) + at(9000) - 1.5)
+    };
+    let mut raw = shot(&f, (600, 400), PATTERNS[0], &ColorShift::default(), grain);
+    // The same all over the photo.
+    let strong = ColorShift {
+        red: curve([2.3, 0.0, 0.0]),
+        blue: curve([-1.2, 0.0, 0.0]),
+    };
+    let measure = |image: &SensorBuf| {
+        let mean = |value: fn([f64; 3]) -> f64| {
+            let all: Vec<f64> = inner(image, 8)
+                .map(|(.., pixel)| value(pixel.map(f64::from)))
+                .collect();
+            let steps = all.windows(2).map(|two| (two[0] - two[1]).abs());
+            steps.sum::<f64>() / all.len() as f64
+        };
+        let color = mean(|[r, g, _]| r - g) + mean(|[_, g, b]| b - g);
+        (mean(|[r, g, b]| 0.25 * r + 0.65 * g + 0.1 * b), color)
+    };
+    let (light, color) = measure(&aligned(&mut raw, 1, &ColorShift::default()));
+    let (light_now, color_now) = measure(&aligned(&mut raw, 1, &strong));
+    println!("light {light:.0} {light_now:.0}, color {color:.0} {color_now:.0}");
+    assert!(
+        (0.8..1.1).contains(&(light_now / light)),
+        "{light} {light_now}"
+    );
+    assert!(color_now < color * 1.6, "{color} {color_now}");
+}
+
+/// Else there would be lines between the pieces.
+#[test]
+fn a_part_without_the_shift_is_cut_out_of_the_whole() {
+    let f = Fixture::new();
+    for pattern in PATTERNS {
+        let mut raw = shot(&f, (610, 402), pattern, &turning(), gray);
+        for by in [1, 2, 4] {
+            let whole = aligned(&mut raw, by, &turning());
+            let (width, height) = (610 / by, 402 / by);
+            assert_eq!((whole.width, whole.height), (width, height));
+            for (left, top, across, down) in [
+                (0, 0, 9, 9),
+                (2, 4, 31, 70),
+                (120, 64, 30, 33),
+                (width / 2 * 2 - 10, height / 2 * 2 - 8, 6, 8),
+                (40, 0, 4, height),
+            ] {
+                let part = Frame {
+                    left: left * by,
+                    top: top * by,
+                    width: across * by,
+                    height: down * by,
+                };
+                let found = raw.aligned(by, part, [1.0; 3], &turning(), 3).unwrap();
+                for (y, row) in found.rgb.chunks_exact(across as usize * 3).enumerate() {
+                    let start = ((top as usize + y) * width as usize + left as usize) * 3;
+                    assert!(row == &whole.rgb[start..][..row.len()], "{by} {part:?} {y}");
+                }
+            }
+        }
+    }
+    // Without a shift, every pixel is as it is read.
+    let mut raw = shot(&f, (610, 402), PATTERNS[0], &turning(), gray);
+    let all = Frame {
+        left: 0,
+        top: 0,
+        width: 610,
+        height: 402,
+    };
+    let plain = raw.piece(all, [1.0; 3], 2).unwrap();
+    assert!(aligned(&mut raw, 1, &ColorShift::default()) == plain);
+}
+
+/// A lamp that fills the sensor, on black: no colored rim is made, and the one that the
+/// lens has made gets smaller.
+#[test]
+fn a_lamp_gets_no_colored_rim() {
+    let f = Fixture::new();
+    let lamps = |_: u8, x: f32, y: f32| {
+        let (x, y) = (x.rem_euclid(80.0) - 40.0, y.rem_euclid(80.0) - 40.0);
+        0.01 + 2.0 * ((16.0 - x.hypot(y)) / 4.0).clamp(0.0, 1.0)
+    };
+    let full = |color: u8, x: f32, y: f32| lamps(color, x, y).min(1.0);
+    let rim = |image: &SensorBuf| {
+        let pixels = inner(image, 12);
+        let over = pixels.map(|(.., [red, green, blue])| {
+            let most = i64::from(red).max(i64::from(blue));
+            (most - i64::from(green)).max(0)
+        });
+        let (most, sum) = over.fold((0, 0), |(most, sum), over| (over.max(most), sum + over));
+        (most, sum / i64::from(image.width * image.height))
+    };
+    let lens = turning();
+    let mut raw = shot(&f, (1200, 800), PATTERNS[0], &lens, full);
+    let rims = [1, 2].map(|by| {
+        let now = rim(&aligned(&mut raw, by, &ColorShift::default()));
+        (by, now, rim(&aligned(&mut raw, by, &lens)))
+    });
+    let mut clean = shot(&f, (1200, 800), PATTERNS[1], &ColorShift::default(), full);
+    for (by, now, after) in rims {
+        let clean = rim(&aligned(&mut clean, by, &ColorShift::default()));
+        println!("{by}: {now:?}, {after:?}, without a shift {clean:?}");
+        assert!(after.0 < now.0 * 3 / 5, "{by}: {now:?} {after:?}");
+        assert!(after.1 < now.1 * 3 / 5, "{by}: {now:?} {after:?}");
+    }
+}
+
+/// The app gets the measured shift with the large picture, and gives it back for each
+/// piece of the photo that is kept. That one can be measured too, and is the same.
+#[test]
+fn a_kept_photo_has_the_shift_of_the_large_one() {
+    let f = Fixture::new();
+    let lens = turning();
+    drop(shot(&f, PHOTO, PATTERNS[0], &lens, gray));
+    let path = f.dir.path().join("shot.dng");
+    let plain = f.pool.sensor_for(&path, 1200, WHITE, false).unwrap();
+    assert_eq!(plain.shift, STILL);
+    let large = f.pool.sensor_for(&path, 1200, WHITE, true).unwrap();
+    assert_close(&large.shift, &lens);
+    assert!(colored(&large.pixels) < colored(&plain.pixels) * 0.35);
+    let corner = Frame {
+        left: 100,
+        top: 40,
+        width: 400,
+        height: 300,
+    };
+    let part = f.pool.sensor_part(&path, corner, WHITE, true).unwrap();
+    assert_eq!(part.shift, large.shift);
+
+    let kept = kept(&f.pool, &path);
+    assert_eq!(kept.keep().unwrap().shift, STILL, "that would take time");
+    assert_eq!(kept.color_shift().unwrap(), large.shift);
+    assert!(kept.piece(corner, 1, WHITE, &large.shift).unwrap() == part);
+    for (from, shift) in [(&large, &large.shift), (&plain, &STILL)] {
+        let piece = kept.piece(corner, 2, WHITE, shift).unwrap();
+        assert_eq!(piece.shift, *shift);
+        for (y, row) in (20..).zip(piece.pixels.rgb.as_chunks::<600>().0) {
+            let start = (y * from.pixels.width as usize + 50) * 3;
+            assert!(row[..] == from.pixels.rgb[start..][..600], "{y}");
         }
     }
 }

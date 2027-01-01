@@ -373,6 +373,7 @@ mod tests {
         origin: Origin::File,
         marks: None,
         brightness: None,
+        shift: None,
     };
 
     fn key(photo: u32) -> ImageKey {

@@ -1,9 +1,11 @@
 //! RAW files, read through LibRaw.
 
 use crate::fill::{Levels, MARGIN, fill};
+use crate::fringes;
 use crate::sensor::check_part;
+use crate::shift::{Around, REACH, align};
 use crate::{
-    Frame, ImageError, LinearBuf, NEARLY_FULL, PixelBuf, RawInfo, SensorBuf, ThumbInfo,
+    ColorShift, Frame, ImageError, LinearBuf, NEARLY_FULL, PixelBuf, RawInfo, SensorBuf, ThumbInfo,
     clipped_level, color,
 };
 use std::ffi::{CStr, CString, c_char, c_int};
@@ -343,6 +345,137 @@ impl RawFile {
         })
     }
 
+    /// A part as [`Self::piece`] gives it if `by` is 1, else as
+    /// [`Self::sensor_for_part`] does, but with red and blue where green is: without
+    /// this `shift`, and without the half pixel between the colors of an average.
+    /// Green is not touched. A pixel is the same in every part that shows it.
+    pub fn aligned(
+        &mut self,
+        by: u32,
+        part: Frame,
+        multipliers: [f32; 3],
+        shift: &ColorShift,
+        threads: usize,
+    ) -> Result<SensorBuf, ImageError> {
+        if by == 0 || !shift.is_sound() {
+            return Err(ImageError::Unsupported("not a part of the photo".into()));
+        }
+        if by == 1 && shift.is_none() {
+            return self.piece(part, multipliers, threads);
+        }
+        let full_size = (self.info.frame.width, self.info.frame.height);
+        let size = (full_size.0 / by, full_size.1 / by);
+        let fits = |number: u32| number.is_multiple_of(by);
+        let corner = [part.left, part.top];
+        if !part.is_inside(full_size)
+            || !corner
+                .iter()
+                .chain(&[part.width, part.height])
+                .all(|&n| fits(n))
+            || corner.iter().any(|n| !n.is_multiple_of(2))
+        {
+            return Err(ImageError::Unsupported("not a part of the photo".into()));
+        }
+        let offsets = self.color_offsets()?;
+        let mut rgb = vec![0; (part.width / by) as usize * (part.height / by) as usize * 3];
+        let mut rest = &mut rgb[..];
+        for strip in strips_of(part, by) {
+            // In pixels of the result, as far as the photo goes.
+            let place = Frame {
+                left: strip.left / by,
+                top: strip.top / by,
+                width: strip.width / by,
+                height: strip.height / by,
+            };
+            let around = |at: u32, length: u32, full: u32| {
+                let start = at.saturating_sub(REACH);
+                (start, (at + length + REACH).min(full) - start)
+            };
+            let (left, width) = around(place.left, place.width, size.0);
+            let (top, height) = around(place.top, place.height, size.1);
+            let read = Frame {
+                left: left * by,
+                top: top * by,
+                width: width * by,
+                height: height * by,
+            };
+            let found = match by {
+                1 => self.piece(read, multipliers, threads)?,
+                _ => self.sensor_for_part(by, read, multipliers)?,
+            };
+            let from = Around {
+                rgb: &found.rgb,
+                frame: Frame {
+                    left,
+                    top,
+                    width,
+                    height,
+                },
+                size,
+                full_size,
+                by,
+                offsets,
+            };
+            let count = place.width as usize * place.height as usize * 3;
+            let (out, after) = rest.split_at_mut(count);
+            rest = after;
+            align(&from, place, shift, threads, out);
+        }
+        Ok(SensorBuf {
+            width: part.width / by,
+            height: part.height / by,
+            rgb,
+        })
+    }
+
+    /// How far the lens draws red and blue from green, measured in the photo. Nothing
+    /// if that is not certain, or too little to be seen. Reads the whole mosaic, and
+    /// is the same however many `threads` there are.
+    pub fn color_shift(&mut self, threads: usize) -> Result<ColorShift, ImageError> {
+        self.color_tiles(threads)
+            .map(|tiles| fringes::curves(&tiles))
+    }
+
+    /// What that is found from. Only for measuring.
+    #[doc(hidden)]
+    pub fn color_tiles(&mut self, threads: usize) -> Result<Vec<fringes::Tile>, ImageError> {
+        let offsets = self.color_offsets()?;
+        let corner = Frame {
+            left: 0,
+            top: 0,
+            width: 2,
+            height: 2,
+        };
+        self.attempt(|raw| {
+            let levels = raw.read_levels(corner, [1.0; 3], Vec::new())?;
+            let mosaic = fringes::Mosaic {
+                levels: &OpenLevels(raw),
+                size: (raw.info.frame.width, raw.info.frame.height),
+                colors: levels.colors,
+                offsets,
+            };
+            mosaic.tiles(threads)
+        })
+    }
+
+    /// How far right and down of the middle of a square of 2 x 2 red is, and blue,
+    /// in sensor pixels.
+    pub(crate) fn color_offsets(&mut self) -> Result<[(f32, f32); 2], ImageError> {
+        let corner = Frame {
+            left: 0,
+            top: 0,
+            width: 2,
+            height: 2,
+        };
+        let levels = self.attempt(|raw| raw.read_levels(corner, [1.0; 3], Vec::new()))?;
+        // The margins are even.
+        let place = |color: u8| levels.colors.iter().position(|&c| c == color).unwrap_or(0);
+        Ok([0, 2].map(|color| {
+            let at = place(color);
+            ((at % 2) as f32 - 0.5, (at / 2) as f32 - 0.5)
+        }))
+    }
+
     /// Every pixel of [`RawInfo::frame`] on the levels of [`Self::sensor`], with
     /// the missing colors filled in by LibRaw: `quality` 0 is quick, 3 its usual
     /// one. Colors are balanced with `multipliers` only for that. An edge can lose
@@ -441,6 +574,24 @@ impl RawFile {
         const AROUND: u32 = 2 * MARGIN as u32;
         let (width, height) = (part.width + AROUND, part.height + AROUND);
         let corner = |at: u32| at as i32 - MARGIN as i32;
+        let corner = (corner(part.left), corner(part.top));
+        let colors = self.levels_at(corner, (width, height), multipliers, &mut values)?;
+        Ok(Levels {
+            width: width as usize,
+            values,
+            colors,
+        })
+    }
+
+    /// The balanced levels from `left` and `top` on, and the colors of the first
+    /// square. Reads the file if that is not done yet, and changes nothing else.
+    fn levels_at(
+        &self,
+        (left, top): (i32, i32),
+        (width, height): (u32, u32),
+        multipliers: [f32; 3],
+        values: &mut Vec<f32>,
+    ) -> Result<[u8; 4], ImageError> {
         values.resize(width as usize * height as usize, 0.0);
         let mut colors = [0; 4];
         // SAFETY: the handle is open, `multipliers` are three numbers, and there
@@ -449,19 +600,15 @@ impl RawFile {
             ffi::shim_levels(
                 self.handle.as_ptr(),
                 multipliers.as_ptr(),
-                corner(part.left),
-                corner(part.top),
+                left,
+                top,
                 width,
                 height,
                 values.as_mut_ptr(),
                 colors.as_mut_ptr(),
             )
         })?;
-        Ok(Levels {
-            width: width as usize,
-            values,
-            colors,
-        })
+        Ok(colors)
     }
 
     /// Gives the width, height and number of channels.
@@ -506,6 +653,24 @@ impl Drop for RawFile {
     }
 }
 
+/// A mosaic that has been read, for several threads.
+struct OpenLevels<'a>(&'a RawFile);
+
+// SAFETY: once the file is read, shim_levels only looks at what is in memory. Nothing
+// else can use the handle meanwhile, since the file is borrowed.
+unsafe impl Sync for OpenLevels<'_> {}
+
+impl fringes::Levels for OpenLevels<'_> {
+    fn read(
+        &self,
+        corner: (i32, i32),
+        size: (u32, u32),
+        into: &mut Vec<f32>,
+    ) -> Result<(), ImageError> {
+        self.0.levels_at(corner, size, [1.0; 3], into).map(|_| ())
+    }
+}
+
 /// The most pixels that are filled in at a time, which takes their levels
 /// beside the result.
 const STRIP: u32 = 4_000_000;
@@ -518,9 +683,22 @@ pub(crate) fn part_bytes(part: Frame) -> u64 {
     6 * pixels + 4 * pixels.min(u64::from(STRIP)) + 24 * pixels.min(AT_WORK)
 }
 
+/// What is read to align colors, beside what reading takes.
+pub(crate) fn aligned_bytes(part: Frame, by: u32) -> u64 {
+    /// What all threads work on, in pixels of 4 bytes.
+    const AT_WORK: u64 = 12_000_000;
+    let pixels = u64::from(part.width / by) * u64::from(part.height / by);
+    6 * pixels.min(u64::from(STRIP)) + AT_WORK
+}
+
 /// A part from top to bottom, each strip with an even number of rows.
 fn strips(part: Frame) -> impl Iterator<Item = Frame> {
-    let rows = ((STRIP / part.width) & !1).max(2);
+    strips_of(part, 1)
+}
+
+/// The same for averages of `by`, with as many of those in each.
+fn strips_of(part: Frame, by: u32) -> impl Iterator<Item = Frame> {
+    let rows = ((STRIP / (part.width / by).max(1)) & !1).max(2) * by;
     (0..part.height)
         .step_by(rows as usize)
         .map(move |done| Frame {

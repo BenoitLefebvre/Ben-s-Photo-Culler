@@ -2,8 +2,8 @@
 //! the helper process.
 
 use crate::decode::{Budget, Kind, Stop, identify};
-use crate::raw::{RawFile, part_bytes};
-use crate::{Frame, ImageError, RawInfo};
+use crate::raw::{RawFile, aligned_bytes, part_bytes};
+use crate::{ColorShift, Frame, ImageError, RawInfo};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -51,10 +51,16 @@ pub(crate) enum Extent {
     WholeFor {
         min_edge: u32,
         multipliers: [f32; 3],
+        /// Whether red and blue are put back to where the lens should have drawn them.
+        aligns: bool,
     },
     /// Every pixel in a part of the photo. Clipped highlights are neutral for the
     /// white balance.
-    Part { part: Frame, multipliers: [f32; 3] },
+    Part {
+        part: Frame,
+        multipliers: [f32; 3],
+        aligns: bool,
+    },
     /// No pixels, only what is said about them.
     Nothing,
 }
@@ -64,6 +70,13 @@ impl Extent {
     pub fn is_answer(&self, sensor: &Sensor) -> bool {
         let SensorBuf { width, height, .. } = sensor.pixels;
         let by = sensor.reduced;
+        let aligns = match *self {
+            Extent::WholeFor { aligns, .. } | Extent::Part { aligns, .. } => aligns,
+            _ => false,
+        };
+        if !aligns && !sensor.shift.is_none() {
+            return false;
+        }
         match *self {
             Extent::Whole { .. } | Extent::WholeFor { .. } => {
                 let (full_width, full_height) = sensor.full_size;
@@ -96,6 +109,9 @@ pub struct Sensor {
     /// The white balance for which clipped highlights are neutral already.
     /// `None` if that is still to be done.
     pub neutral_for: Option<[f32; 3]>,
+    /// How far the lens shifts red and blue, as measured in the photo. The pixels are
+    /// without that already.
+    pub shift: ColorShift,
     /// Size of the full-resolution photo, as [`crate::Decoded::full_size`].
     pub full_size: (u32, u32),
     /// EXIF orientation, 1 to 8, still to be applied.
@@ -156,6 +172,7 @@ fn about(info: &RawInfo) -> Result<Sensor, ImageError> {
         origin: (0, 0),
         reduced: 0,
         neutral_for: None,
+        shift: ColorShift::default(),
         full_size: (info.frame.width, info.frame.height),
         orientation: info.orientation,
         multipliers,
@@ -180,27 +197,47 @@ pub(crate) fn sensor(path: &Path, extent: Extent, budget: &Budget) -> Result<Sen
     let about = about(&info)?;
     let full_size = about.full_size;
     let mut neutral_for = None;
+    let mut shift = ColorShift::default();
     let (pixels, origin, reduced) = match extent {
         Extent::Nothing => (SensorBuf::default(), (0, 0), 0),
         Extent::WholeFor {
             min_edge,
             multipliers,
+            aligns,
         } => {
             let reduced = reduction(full_size, min_edge);
-            budget.check(working_bytes(&info, reduced))?;
+            let whole = Frame {
+                left: 0,
+                top: 0,
+                width: full_size.0 - full_size.0 % reduced,
+                height: full_size.1 - full_size.1 % reduced,
+            };
+            budget.check(working_bytes(&info, reduced) + aligned_bytes(whole, reduced))?;
             neutral_for = Some(multipliers);
-            (raw.sensor_for(reduced, multipliers)?, (0, 0), reduced)
+            if aligns {
+                shift = raw.color_shift(THREADS)?;
+            }
+            let pixels = raw.aligned(reduced, whole, multipliers, &shift, THREADS)?;
+            (pixels, (0, 0), reduced)
         }
         Extent::Whole { min_edge } => {
             let reduced = reduction(full_size, min_edge);
             budget.check(working_bytes(&info, reduced))?;
             (raw.sensor(reduced)?, (0, 0), reduced)
         }
-        Extent::Part { part, multipliers } => {
+        Extent::Part {
+            part,
+            multipliers,
+            aligns,
+        } => {
             check_part(part, full_size)?;
-            budget.check(mosaic_bytes(&info) + part_bytes(part))?;
+            let more = if aligns { aligned_bytes(part, 1) } else { 0 };
+            budget.check(mosaic_bytes(&info) + part_bytes(part) + more)?;
             neutral_for = Some(multipliers);
-            let pixels = raw.piece(part, multipliers, THREADS)?;
+            if aligns {
+                shift = raw.color_shift(THREADS)?;
+            }
+            let pixels = raw.aligned(1, part, multipliers, &shift, THREADS)?;
             (pixels, (part.left, part.top), 1)
         }
     };
@@ -209,6 +246,7 @@ pub(crate) fn sensor(path: &Path, extent: Extent, budget: &Budget) -> Result<Sen
         origin,
         reduced,
         neutral_for,
+        shift,
         ..about
     })
 }
@@ -239,6 +277,8 @@ pub(crate) struct Piece {
     pub frame: Frame,
     /// The white balance for which clipped highlights are neutral.
     pub multipliers: [f32; 3],
+    /// What was measured in the photo, see [`Sensor::shift`].
+    pub shift: ColorShift,
 }
 
 /// The most pixels that a piece may have. More is asked for in several.
@@ -280,17 +320,24 @@ impl Kept {
             by,
             frame,
             multipliers,
+            shift,
         } = *piece;
         check_piece(piece, self.about.full_size)?;
-        let pixels = match by {
-            1 => self.raw.piece(frame, multipliers, THREADS)?,
-            _ => self.raw.sensor_for_part(by, frame, multipliers)?,
-        };
+        let pixels = (self.raw).aligned(by, frame, multipliers, &shift, THREADS)?;
         Ok(Sensor {
             pixels,
             origin: (frame.left, frame.top),
             reduced: by,
             neutral_for: Some(multipliers),
+            shift,
+            ..self.about.clone()
+        })
+    }
+
+    /// What is known about the photo, with how far its lens shifts colors.
+    pub fn with_shift(&mut self) -> Result<Sensor, ImageError> {
+        Ok(Sensor {
+            shift: self.raw.color_shift(THREADS)?,
             ..self.about.clone()
         })
     }
@@ -353,6 +400,7 @@ mod tests {
                     height: largest.1,
                 },
                 multipliers: [1.0; 3],
+                shift: ColorShift::default(),
             };
             assert_eq!(check_piece(&piece, largest).is_ok(), is_allowed, "{by}");
         }
@@ -443,6 +491,7 @@ mod tests {
                     height,
                 },
                 multipliers: [1.0; 3],
+                shift: ColorShift::default(),
             };
             check_piece(&piece, full).is_ok()
         };

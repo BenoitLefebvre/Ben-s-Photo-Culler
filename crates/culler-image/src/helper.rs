@@ -197,10 +197,14 @@ fn answer(request: &Request, kept: &mut Option<Kept>) -> Reply {
                 Err(err) => Reply::Failed(err),
             }
         }
-        Request::Piece(piece) => {
+        Request::Piece(_) | Request::Shift => {
             let nothing = || ImageError::Decoder("no photo is kept".into());
-            let sensor = kept.as_mut().ok_or_else(nothing);
-            match sensor.and_then(|kept| kept.piece(piece)) {
+            let kept = kept.as_mut().ok_or_else(nothing);
+            let found = kept.and_then(|kept| match request {
+                Request::Piece(piece) => kept.piece(piece),
+                _ => kept.with_shift(),
+            });
+            match found {
                 Ok(sensor) => Reply::Sensor(Box::new(sensor)),
                 Err(err) => Reply::Failed(err),
             }

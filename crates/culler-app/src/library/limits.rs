@@ -91,6 +91,7 @@ impl Library {
                 origin: Origin::File,
                 marks: None,
                 brightness: None,
+                shift: None,
             };
             self.tools
                 .change_images(|images| images.insert(key, Arc::new(image), facts, 0));

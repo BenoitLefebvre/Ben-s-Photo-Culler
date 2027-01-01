@@ -40,7 +40,7 @@ pub(super) fn bytes(job: &Job) -> usize {
             let edge = size.max_edge().unwrap_or(u32::MAX);
             let part = sensor_part((width, height), &geometry(&job.recipe, 1), edge);
             let part = part.map_or(0, |part| part.width as usize * part.height as usize);
-            pixels * 22 / 10 + (result * 1_000_000).max(part * 12 + 20_000_000)
+            pixels * 22 / 10 + (result * 1_000_000).max(part * 12 + 24_000_000)
         }
         // Without a JPEG of this size in the file, all of it is developed.
         Task::Image(Size::Full, _) if kind == Some(FileKind::Raw) => pixels * FULL_RAW,

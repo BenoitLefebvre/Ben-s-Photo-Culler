@@ -3,17 +3,18 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Instant;
 
-use culler_image::{ImageError, KeepError};
+use culler_image::{ColorShift, ImageError, KeepError};
 use eframe::egui::{pos2, vec2};
 
 use super::*;
 use crate::files::{How, Order};
-use crate::jobs::PieceKey;
+use crate::jobs::{Facts, PieceKey};
 use crate::library::ImageState;
-use crate::library::developed::tests::{Bench, Held, LARGE, look_at, sidecar};
+use crate::library::developed::tests::{Bench, Held, LARGE, SHIFT, look_at, sidecar};
 
 const ALL: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 /// One of the six pieces.
@@ -1275,4 +1276,89 @@ fn a_photo_renamed_while_a_part_is_read_keeps_its_pieces() {
     let_go(&bench.held);
     assert_eq!(complete(&mut bench, id, ALL).pieces.len(), 6);
     assert_eq!(bench.library.photos()[0].problem, None);
+}
+
+/// The sidecar that asks for it, or not.
+fn aligning(asks: bool) -> String {
+    let value = u8::from(asks);
+    let with = format!("crs:AutoLateralCA=\"{value}\" crs:HasSettings");
+    sidecar("+0.50").replace("crs:HasSettings", &with)
+}
+
+/// The large image has measured what the lens shifts, and its pieces are without the
+/// same. With other settings, all of it is made anew.
+#[test]
+fn pieces_have_the_same_colors_as_the_large_image_under_them() {
+    let mut bench = opened(&["a"]);
+    let id = bench.id("a");
+    let held = Arc::clone(&bench.held);
+    let none = ColorShift::default();
+    complete(&mut bench, id, ALL);
+    let mut before = bench.library.states[&id].image_revision;
+    for (asks, expected) in [(true, SHIFT), (false, none), (true, SHIFT)] {
+        let used = std::mem::take(&mut *held.shifts.lock().unwrap());
+        assert!(!used.is_empty());
+        assert!(
+            used.iter()
+                .all(|shift| (*shift == none) != (expected == none)),
+            "{used:?}"
+        );
+        fs::write(bench.folder.path().join("a.xmp"), aligning(asks)).unwrap();
+        bench.library.refocused();
+        bench.until("new pieces", |library| {
+            let close = look(library, id, ALL);
+            let images = library.tools.images();
+            let facts = images.facts((id, LARGE, Look::Developed));
+            if library.states[&id].image_revision > before && close.is_next {
+                let shift = facts.expect("no large image").shift;
+                assert_eq!(shift, asks.then_some(SHIFT));
+                return close.is_complete;
+            }
+            false
+        });
+        let now = bench.library.states[&id].image_revision;
+        let close = look(&mut bench.library, id, ALL);
+        assert!(close.pieces.iter().all(|piece| piece.key.revision == now));
+        before = now;
+    }
+    assert!(held.shifts.lock().unwrap().contains(&SHIFT));
+    assert_eq!(
+        held.shifts_measured.load(Ordering::SeqCst),
+        0,
+        "it was known"
+    );
+}
+
+/// Then it is measured once more, and never left out.
+#[test]
+fn the_shift_is_measured_if_the_large_image_lacks_it() {
+    let mut bench = opened(&["a"]);
+    let id = bench.id("a");
+    fs::write(bench.folder.path().join("a.xmp"), aligning(true)).unwrap();
+    bench.library.refocused();
+    let key = (id, LARGE, Look::Developed);
+    bench.until("the large image", |library| {
+        look_at(library, id);
+        let images = library.tools.images();
+        images.facts(key).is_some_and(|facts| facts.shift.is_some())
+    });
+    bench.library.change_images(|images| {
+        let revision = images.revision(key).unwrap();
+        let facts = Facts {
+            shift: None,
+            ..images.facts(key).unwrap().clone()
+        };
+        let (image, _) = images.get(key).unwrap();
+        images.insert(key, image, facts, revision);
+    });
+    complete(&mut bench, id, ALL);
+    let held = &bench.held;
+    assert_eq!(held.shifts_measured.load(Ordering::SeqCst), 1);
+    assert!(
+        held.shifts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|shift| *shift == SHIFT)
+    );
 }

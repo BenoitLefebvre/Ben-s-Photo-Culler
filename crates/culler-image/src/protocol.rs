@@ -14,8 +14,8 @@
 use crate::pages;
 use crate::sensor::{Extent, FileStamp, Piece};
 use crate::{
-    ColorMode, Decoded, FocusArea, Frame, ImageError, Metadata, PixelBuf, Sensor, SensorBuf,
-    Sharpness, Want,
+    ColorMode, ColorShift, Curve, Decoded, FocusArea, Frame, ImageError, Metadata, PixelBuf,
+    Sensor, SensorBuf, Sharpness, Want,
 };
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -61,6 +61,8 @@ pub(crate) enum Request {
     },
     /// A piece of the photo that is kept.
     Piece(Piece),
+    /// How far the lens shifts colors in the photo that is kept. Answered like `Keep`.
+    Shift,
 }
 
 #[derive(Debug)]
@@ -107,6 +109,7 @@ pub(crate) fn write_request(to: &mut impl Write, id: u64, request: &Request) -> 
         Request::Ping => (3, 0, false, nowhere),
         Request::Keep { path, .. } => (9, 0, false, path.as_path()),
         Request::Piece(piece) => (10, piece.by, false, nowhere),
+        Request::Shift => (11, 0, false, nowhere),
         Request::Sensor {
             path,
             extent,
@@ -130,11 +133,17 @@ pub(crate) fn write_request(to: &mut impl Write, id: u64, request: &Request) -> 
             body.extend(modest.to_le_bytes());
         }
         Request::Sensor {
-            extent: Extent::Part { part, multipliers },
+            extent:
+                Extent::Part {
+                    part,
+                    multipliers,
+                    aligns,
+                },
             ..
         } => {
             put_frame(&mut body, part);
             put_three(&mut body, multipliers);
+            body.push((*aligns).into());
         }
         Request::Keep { stamp, .. } => {
             body.extend(stamp.size.to_le_bytes());
@@ -149,11 +158,20 @@ pub(crate) fn write_request(to: &mut impl Write, id: u64, request: &Request) -> 
         Request::Piece(piece) => {
             put_frame(&mut body, &piece.frame);
             put_three(&mut body, &piece.multipliers);
+            put_shift(&mut body, &piece.shift);
         }
         Request::Sensor {
-            extent: Extent::WholeFor { multipliers, .. },
+            extent:
+                Extent::WholeFor {
+                    multipliers,
+                    aligns,
+                    ..
+                },
             ..
-        } => put_three(&mut body, multipliers),
+        } => {
+            put_three(&mut body, multipliers);
+            body.push((*aligns).into());
+        }
         _ => {}
     }
     body.extend(path_bytes(path));
@@ -182,10 +200,12 @@ pub(crate) fn read_request(from: &mut impl Read) -> io::Result<Option<(u64, Requ
         5 => Extent::Part {
             part: f.frame()?,
             multipliers: f.three()?,
+            aligns: f.u8()? == 1,
         },
         6 => Extent::WholeFor {
             min_edge,
             multipliers: f.three()?,
+            aligns: f.u8()? == 1,
         },
         7 => Extent::Nothing,
         _ => Extent::Whole { min_edge },
@@ -195,6 +215,7 @@ pub(crate) fn read_request(from: &mut impl Read) -> io::Result<Option<(u64, Requ
             by: min_edge,
             frame: f.frame()?,
             multipliers: f.three()?,
+            shift: f.shift()?,
         };
         f.end()?;
         return Ok(Some((id, Request::Piece(piece))));
@@ -215,6 +236,7 @@ pub(crate) fn read_request(from: &mut impl Read) -> io::Result<Option<(u64, Requ
         1 => image(Want::Full),
         2 => Request::Metadata(path),
         3 => Request::Ping,
+        11 => Request::Shift,
         4..=7 => Request::Sensor {
             path,
             extent,
@@ -476,6 +498,13 @@ fn put_three(out: &mut Vec<u8>, numbers: &[f32; 3]) {
     out.extend(numbers.iter().flat_map(|number| number.to_le_bytes()));
 }
 
+fn put_shift(out: &mut Vec<u8>, shift: &ColorShift) {
+    for curve in [&shift.red, &shift.blue] {
+        put_three(out, &curve.factors);
+        out.extend(curve.end.to_le_bytes());
+    }
+}
+
 /// Everything but the samples.
 fn put_sensor(out: &mut Vec<u8>, sensor: &Sensor) {
     for number in [
@@ -498,6 +527,7 @@ fn put_sensor(out: &mut Vec<u8>, sensor: &Sensor) {
         out.extend(number.to_le_bytes());
     }
     put_option(out, sensor.neutral_for, |out, m| put_three(out, &m));
+    put_shift(out, &sensor.shift);
     put_option(out, sensor.as_shot, |out, (kelvin, tint)| {
         out.extend(kelvin.to_le_bytes());
         out.extend(tint.to_le_bytes());
@@ -700,6 +730,21 @@ impl<'a> Fields<'a> {
         Ok([self.f32()?, self.f32()?, self.f32()?])
     }
 
+    fn shift(&mut self) -> io::Result<ColorShift> {
+        let mut curve = || -> io::Result<Curve> {
+            Ok(Curve {
+                factors: self.three()?,
+                end: self.f32()?,
+            })
+        };
+        let (red, blue) = (curve()?, curve()?);
+        let shift = ColorShift { red, blue };
+        match shift.is_sound() {
+            true => Ok(shift),
+            false => Err(malformed("color shift")),
+        }
+    }
+
     /// Everything but the samples.
     fn sensor(&mut self) -> io::Result<Sensor> {
         let pixels = SensorBuf {
@@ -717,6 +762,7 @@ impl<'a> Fields<'a> {
         let multipliers = self.three()?;
         let cam_xyz = [self.three()?, self.three()?, self.three()?];
         let neutral_for = self.option(Self::three)?;
+        let shift = self.shift()?;
         let is_usable = |m: &[f32; 3]| m.iter().all(|m| m.is_finite() && *m > 0.0);
         if !is_usable(&multipliers)
             || neutral_for.is_some_and(|m| !is_usable(&m))
@@ -732,6 +778,7 @@ impl<'a> Fields<'a> {
             orientation,
             multipliers,
             neutral_for,
+            shift,
             cam_xyz,
             as_shot: self.option(|f| Ok((f.f32()?, f.f32()?)))?,
             model: self.text()?,
@@ -865,6 +912,17 @@ mod tests {
         }
     }
 
+    const SHIFT: ColorShift = ColorShift {
+        red: Curve {
+            factors: [4.0, 0.5, -3.0],
+            end: 0.9,
+        },
+        blue: Curve {
+            factors: [-2.0, 0.25, 1.5],
+            end: 0.8,
+        },
+    };
+
     #[test]
     fn requests_arrive_as_sent() {
         let requests = [
@@ -896,6 +954,7 @@ mod tests {
                         height: 1,
                     },
                     multipliers: [2.1, 1.0, 1.4],
+                    aligns: true,
                 },
                 allow_large: false,
             },
@@ -904,6 +963,7 @@ mod tests {
                 extent: Extent::WholeFor {
                     min_edge: 512,
                     multipliers: [1.9, 1.0, 0.7],
+                    aligns: false,
                 },
                 allow_large: false,
             },
@@ -946,7 +1006,9 @@ mod tests {
                     height: 4,
                 },
                 multipliers: [1.9, 1.0, 1.5],
+                shift: SHIFT,
             }),
+            Request::Shift,
         ];
         let mut bytes = Vec::new();
         for (id, request) in (1..).zip(&requests) {
@@ -993,10 +1055,12 @@ mod tests {
             sensor(Extent::Part {
                 part: frame,
                 multipliers,
+                aligns: false,
             }),
             sensor(Extent::WholeFor {
                 min_edge: 1,
                 multipliers,
+                aligns: false,
             }),
             sensor(Extent::Nothing),
             Request::Sharpness {
@@ -1015,7 +1079,9 @@ mod tests {
                 by: 1,
                 frame,
                 multipliers,
+                shift: ColorShift::default(),
             }),
+            Request::Shift,
         ];
         // After the length and the number of the message.
         const KIND: usize = 12;
@@ -1023,7 +1089,7 @@ mod tests {
             match request {
                 Request::Image { .. } | Request::Metadata(_) | Request::Ping => {}
                 Request::Sensor { .. } | Request::Sharpness { .. } => {}
-                Request::Keep { .. } | Request::Piece(_) => {}
+                Request::Keep { .. } | Request::Piece(_) | Request::Shift => {}
             }
             let mut bytes = Vec::new();
             write_request(&mut bytes, 7, request).unwrap();
@@ -1088,6 +1154,7 @@ mod tests {
             orientation: 8,
             multipliers: [1.9, 1.0, 1.5],
             neutral_for: Some([1.7, 1.0, 1.6]),
+            shift: SHIFT,
             cam_xyz: [[0.9, -0.2, -0.1], [-0.4, 1.2, 0.2], [0.0, 0.1, 0.6]],
             as_shot: Some((5200.0, 4.5)),
             model: "Caméra".into(),
@@ -1217,6 +1284,12 @@ mod tests {
         for wrong in [f32::NAN, f32::NEG_INFINITY] {
             let mut sensor = sensor(2, 2);
             sensor.cam_xyz[2][1] = wrong;
+            colors.push(sensor);
+        }
+        // Nor would a shift of more than is ever measured make sense.
+        for wrong in [f32::NAN, f32::INFINITY, 5.0] {
+            let mut sensor = sensor(2, 2);
+            sensor.shift.blue.factors = [wrong, 0.0, 0.0];
             colors.push(sensor);
         }
         for sensor in colors {
