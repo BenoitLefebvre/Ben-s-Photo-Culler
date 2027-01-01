@@ -1,5 +1,6 @@
 //! One request to the internet.
 
+use std::ptr;
 use std::sync::Mutex;
 use std::thread;
 
@@ -19,7 +20,8 @@ use crate::update::Answered;
 const TIME_LIMIT: f64 = 10.0;
 
 /// Gets what is at `address`. `answered` is called on another thread, with `None` if
-/// that fails, takes too long, is longer than `limit` bytes or is somewhere else.
+/// that fails, takes too long, is longer than `limit` bytes or is not at
+/// GitHub any more.
 pub fn fetch(address: &str, limit: usize, answered: Answered) {
     let address = address.to_owned();
     // The first use of the network in a process takes a moment.
@@ -101,17 +103,22 @@ define_class!(
 
     // SAFETY: the signature is that of the protocol.
     unsafe impl NSURLSessionTaskDelegate for Collector {
-        /// Without this, macOS would go wherever the site sends it.
+        /// GitHub does this when the repository has got another name. Without this
+        /// method, macOS would go wherever it is sent.
         #[unsafe(method(URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:))]
         fn sent_on(
             &self,
             _: &NSURLSession,
             _: &NSURLSessionTask,
             _: &NSHTTPURLResponse,
-            _: &NSURLRequest,
+            request: &NSURLRequest,
             go_on: &DynBlock<dyn Fn(*mut NSURLRequest)>,
         ) {
-            go_on.call((std::ptr::null_mut(),));
+            let request = match is_github(request) {
+                true => ptr::from_ref(request).cast_mut(),
+                false => ptr::null_mut(),
+            };
+            go_on.call((request,));
         }
 
         #[unsafe(method(URLSession:task:didCompleteWithError:))]
@@ -149,6 +156,20 @@ impl Collector {
         // SAFETY: the signature of `init` of NSObject.
         unsafe { msg_send![super(this), init] }
     }
+}
+
+/// Whether it goes to where releases are asked for, and safely.
+fn is_github(request: &NSURLRequest) -> bool {
+    let Some(url) = request.URL() else {
+        return false;
+    };
+    let is = |part: Option<Retained<NSString>>, expected: &str| {
+        part.is_some_and(|part| part.to_string().eq_ignore_ascii_case(expected))
+    };
+    is(url.scheme(), "https")
+        && is(url.host(), "api.github.com")
+        && url.port().is_none_or(|port| port.as_i64() == 443)
+        && url.user().is_none()
 }
 
 fn is_found(task: &NSURLSessionTask) -> bool {
@@ -205,7 +226,9 @@ mod tests {
             let host = url.host().unwrap().to_string();
             let (status, bytes) = match host.as_str() {
                 "silent" => return,
-                "moved" => (301, b"{}".to_vec()),
+                // Where a request was sent on to.
+                _ if url.scheme().unwrap().to_string() != "stub" => (200, b"there".to_vec()),
+                moved if moved.starts_with("moved-") => (301, b"{}".to_vec()),
                 "missing" => (404, b"{}".to_vec()),
                 "long" => (200, vec![b'x'; LIMIT + 1]),
                 "fits" => (200, vec![b'x'; LIMIT]),
@@ -230,7 +253,8 @@ mod tests {
             let response: &NSURLResponse = &response;
             let client = self.client().unwrap();
             if status == 301 {
-                let other = super::request("stub://fits/").unwrap();
+                let number: usize = host["moved-".len()..].parse().unwrap();
+                let other = super::request(MOVED[number].0).unwrap();
                 client.URLProtocol_wasRedirectedToRequest_redirectResponse(self, &other, response);
             }
             client.URLProtocol_didReceiveResponse_cacheStoragePolicy(
@@ -266,11 +290,31 @@ mod tests {
         assert_eq!(get("missing", 10.0), None);
     }
 
+    /// Where a site sends a request on to, and whether it goes there.
+    const MOVED: [(&str, bool); 10] = [
+        (
+            "https://api.github.com/repositories/1/releases/latest",
+            true,
+        ),
+        ("https://API.github.com:443/repositories/1", true),
+        ("http://api.github.com/repositories/1", false),
+        ("https://api.github.com:8443/repositories/1", false),
+        ("https://github.com/repositories/1", false),
+        ("https://api.github.com.example.com/", false),
+        ("https://api.github.com@example.com/", false),
+        ("https://name:word@api.github.com/", false),
+        ("https://example.com/api.github.com", false),
+        ("stub://fits/", false),
+    ];
+
     #[test]
-    fn no_other_address_is_asked_than_the_one_given() {
-        let start = Instant::now();
-        assert_eq!(get("moved", 10.0), None);
-        assert!(start.elapsed() < Duration::from_secs(9), "it was answered");
+    fn a_request_is_sent_on_only_within_github() {
+        for (number, (address, goes_there)) in MOVED.into_iter().enumerate() {
+            let start = Instant::now();
+            let answer = get(&format!("moved-{number}"), 10.0);
+            assert_eq!(answer, goes_there.then(|| b"there".to_vec()), "{address}");
+            assert!(start.elapsed() < Duration::from_secs(9), "{address}");
+        }
     }
 
     #[test]
