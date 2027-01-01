@@ -527,12 +527,12 @@ fn rows_stay_in_place_while_a_folder_is_read() {
     let mut config = fixture.window_config();
     config.library.decoder = gate.decoder();
     config.settings.shows_filter = true;
+    config.settings.filter_share = 0.9;
     let mut window = fixture.window_with(config);
     window.until("the list", |app| app.selection.visible().len() == 30);
     let header = window.harness.get_by_label("Camera, 30 to read").rect();
-    window
-        .harness
-        .hover_at(header.center_bottom() + vec2(0.0, 60.0));
+    let at = header.center_bottom() + vec2(0.0, 60.0);
+    window.harness.hover_at(at);
     window.harness.run();
     gate.open();
     let start = Instant::now();
@@ -543,6 +543,10 @@ fn rows_stay_in_place_while_a_folder_is_read() {
         let cameras = |label: &String| label.starts_with("Camera ");
         let now: Vec<_> = options(&window).into_iter().filter(cameras).collect();
         assert!(now.starts_with(&seen), "{seen:?} became {now:?}");
+        if !now.is_empty() && seen.is_empty() {
+            let first = window.harness.get_by_label(&now[0]).rect();
+            assert!(first.top() < at.y && at.y < 760.0, "it is on the rows");
+        }
         seen = now;
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1141,23 +1145,77 @@ fn photos_that_are_not_read_yet_wait_for_checks_that_need_it() {
     window.harness.get_by_label("No photos match the filter");
 }
 
-#[test]
-fn a_group_without_options_fills_under_the_pointer() {
+/// Two photos of which nothing is read until the gate opens.
+fn unread(gate: &Gate, sections: &[Section]) -> (Fixture, Window) {
     let fixture = Fixture::with(&["a.jpg", "b.jpg"]);
-    let gate = Gate::new();
     let mut config = fixture.window_config();
     config.library.decoder = gate.decoder();
     let mut window = fixture.window_with(config);
     window.until("the list", |app| app.selection.visible().len() == 2);
-    show_groups(&mut window, &[Section::Orientation]);
-    let header = window.harness.get_by_label("Orientation, 2 to read").rect();
-    window
-        .harness
-        .hover_at(header.center_bottom() + vec2(0.0, 12.0));
+    show_groups(&mut window, sections);
+    window.harness.run_steps(12);
+    (fixture, window)
+}
+
+#[test]
+fn a_group_without_options_fills_under_the_pointer() {
+    let sections = [Section::Orientation, Section::AspectRatio];
+    // On the title of the second one, below it, and on the first.
+    for (title, below) in [
+        ("Aspect ratio, 2 to read", 0.0),
+        ("Aspect ratio, 2 to read", 14.0),
+        ("Orientation, 2 to read", 14.0),
+    ] {
+        let gate = Gate::new();
+        let (_fixture, mut window) = unread(&gate, &sections);
+        let header = window.harness.get_by_label(title).rect();
+        let at = header.center() + vec2(0.0, below);
+        window.harness.hover_at(at);
+        window.harness.run();
+        gate.open();
+        window.until("the photos", |app| app.library.progress() == (2, 2));
+        window.until_text("Landscape (2)");
+        window.until_text("3:2 (2)");
+    }
+}
+
+#[test]
+fn an_empty_group_waits_while_rows_are_under_the_pointer() {
+    let gate = Gate::new();
+    let sections = [
+        Section::Orientation,
+        Section::AspectRatio,
+        Section::FileType,
+    ];
+    let (_fixture, mut window) = unread(&gate, &sections);
+    let row = window.harness.get_by_label("JPEG (2)").rect();
+    window.harness.hover_at(row.center());
     window.harness.run();
     gate.open();
     window.until("the photos", |app| app.library.progress() == (2, 2));
-    window.until_text("Landscape (2)");
+    window.until_text("Orientation, more to list");
+    window.harness.run_steps(20);
+    assert_eq!(window.harness.get_by_label("JPEG (2)").rect(), row);
+    assert!(!has(&window, "Landscape (2)"));
+    window.harness.hover_at(pos2(700.0, 500.0));
+    window.harness.run();
+    assert!(has(&window, "Landscape (2)") && has(&window, "3:2 (2)"));
+}
+
+/// This one is there also without keywords.
+#[test]
+fn all_keywords_does_not_move_under_the_pointer_when_groups_fill() {
+    let gate = Gate::new();
+    let sections = [Section::Orientation, Section::Keywords];
+    let (_fixture, mut window) = unread(&gate, &sections);
+    let row = window.harness.get_by_label("All keywords").rect();
+    window.harness.hover_at(row.center());
+    window.harness.run();
+    gate.open();
+    window.until("the photos", |app| app.library.progress() == (2, 2));
+    window.until_text("Orientation, more to list");
+    window.harness.run_steps(20);
+    assert_eq!(window.harness.get_by_label("All keywords").rect(), row);
 }
 
 #[test]

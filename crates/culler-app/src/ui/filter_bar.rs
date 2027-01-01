@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 
 use culler_core::{Filter, Name, Options, Section, Value};
 use eframe::egui::{
-    Color32, CornerRadius, CursorIcon, Painter, PointerButton, Pos2, Rect, Response, Sense, Shape,
-    Stroke, StrokeKind, Ui, UiBuilder, vec2,
+    Color32, CornerRadius, CursorIcon, Painter, PointerButton, Pos2, Rangef, Rect, Response, Sense,
+    Shape, Stroke, StrokeKind, Ui, UiBuilder, vec2,
 };
 
 use super::marks;
@@ -63,6 +63,9 @@ pub struct SectionState {
     end: Option<f32>,
     /// How far the pointer is below the line that it drags.
     grip: f32,
+    /// The last click changed what is under the pointer, so the second half of a
+    /// double click is not for what is there now.
+    has_replaced: bool,
 }
 
 /// The rows of one group. None may move away from under the pointer, so while it
@@ -85,12 +88,17 @@ struct List {
     shows_all: bool,
     /// Those that were shown last, if they were only a few of all.
     few: Vec<Value>,
-    /// Where the rows began in the last frame.
-    top: Option<f32>,
+    /// Where the rows were in the last frame.
+    place: Option<Rangef>,
+    /// The option that had the keyboard then. It stays also without its check,
+    /// or the next key would be for the photos.
+    focused: Option<Value>,
 }
 
 impl List {
     fn follow(&mut self, now: &Options, number: usize, is_held: bool) {
+        let is_listed = |value: &Value| now.values.iter().any(|(other, _)| other == value);
+        let is_held = is_held || self.focused.as_ref().is_some_and(|value| !is_listed(value));
         if self.number == number && (is_held || !self.is_behind) {
             return;
         }
@@ -113,8 +121,8 @@ impl List {
     }
 
     /// The options that have what is searched for, and those that are checked,
-    /// since these can always be unchecked. Only a few, unless the user wants all.
-    /// Also how many these are.
+    /// since these can always be unchecked, and the one with the keyboard. Only a
+    /// few, unless the user wants all. Also how many these are.
     fn shown(
         &mut self,
         section: Section,
@@ -131,9 +139,12 @@ impl List {
             self.options.values.iter().map(has_it).collect()
         });
         let options = self.options.values.iter().zip(found);
-        let is_checked = |option: &(Value, usize)| filter.is_checked(section, &option.0);
+        let focused = self.focused.as_ref();
+        let stays = |option: &(Value, usize)| {
+            filter.is_checked(section, &option.0) || focused == Some(&option.0)
+        };
         let all: Vec<_> = options
-            .filter(|(option, has_it)| **has_it || is_checked(option))
+            .filter(|(option, has_it)| **has_it || stays(option))
             .map(|(option, _)| option)
             .collect();
         let count = all.len();
@@ -142,17 +153,16 @@ impl List {
             return (all, count);
         }
         if !is_held || self.few.is_empty() {
-            let checked = all.iter().filter(|option| is_checked(option)).count();
-            let mut room = FEW.saturating_sub(checked);
+            let staying = all.iter().filter(|option| stays(option)).count();
+            let mut room = FEW.saturating_sub(staying);
             let few = all.iter().filter(|option| {
-                let has_room = !is_checked(option) && room > 0;
+                let has_room = !stays(option) && room > 0;
                 room -= usize::from(has_room);
-                has_room || is_checked(option)
+                has_room || stays(option)
             });
             self.few = few.map(|(value, _)| value.clone()).collect();
         }
-        let is_shown =
-            |option: &&(Value, usize)| self.few.contains(&option.0) || is_checked(option);
+        let is_shown = |option: &&(Value, usize)| self.few.contains(&option.0) || stays(option);
         (all.into_iter().filter(is_shown).collect(), count)
     }
 }

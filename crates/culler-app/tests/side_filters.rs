@@ -687,6 +687,149 @@ fn no_row_moves_under_the_pointer_when_a_group_above_it_grows() {
     window.until_text("Another (1)");
 }
 
+/// With some frames between the clicks, so that the second one meets what is there then.
+fn slow_double_click(window: &mut Window, at: Pos2) {
+    window.harness.run_steps(40);
+    let options = |window: &Window, delay: f64| {
+        let change = |options: &mut eframe::egui::Options| {
+            options.input_options.max_double_click_delay = delay;
+        };
+        window.harness.ctx.options_mut(change);
+    };
+    options(window, 60.0);
+    point(window, at);
+    for _ in 0..2 {
+        let click = [true, false].map(|pressed| button(at, pressed));
+        window.harness.input_mut().events.extend(click);
+        window.harness.run_steps(12);
+    }
+    options(window, 0.3);
+    window.harness.run_steps(5);
+}
+
+#[test]
+fn a_double_click_on_the_button_for_all_checks_nothing() {
+    let fixture = keywords(43);
+    let mut window = opened(&fixture, LARGE, 43);
+    window.app().settings.filter_share = 0.9;
+    window.click(MORE);
+    groups(&mut window, &[Section::Keywords, Section::Edits]);
+    let at = place(&window, "Show all 43").center();
+    slow_double_click(&mut window, at);
+    assert!(options(&window).len() > 20, "it is open");
+    let row = place(&window, "Word 08 (1)");
+    assert!(row.contains(at), "an option is there now");
+    assert!(!window.app().filter.is_on());
+    // The next click there is for it.
+    window.harness.run_steps(10);
+    window.click("Word 08 (1)");
+    assert_eq!(window.shown(), ["p08"]);
+    // And so is a quick second one.
+    slow_double_click(&mut window, at);
+    assert_eq!(window.shown(), ["p08"]);
+    window.click("Word 08 (1)");
+
+    // With other groups below, there is one of their options where the button was.
+    let sections = [
+        Section::Keywords,
+        Section::Camera,
+        Section::Lens,
+        Section::Iso,
+        Section::Aperture,
+        Section::Shutter,
+        Section::Focal,
+        Section::Edits,
+        Section::FileType,
+    ];
+    groups(&mut window, &sections);
+    while !all(&window, Role::Button)
+        .iter()
+        .any(|(name, rect)| name == "Show fewer" && rect.bottom() < 700.0)
+    {
+        scroll(&mut window, at, -200.0);
+    }
+    let at = place(&window, "Show fewer").center();
+    slow_double_click(&mut window, at);
+    window.harness.run_steps(20);
+    assert!(has(&window, "Show all 43"));
+    let boxes = all(&window, Role::CheckBox);
+    assert!(
+        boxes.iter().any(|(_, rect)| rect.contains(at)),
+        "an option is there now: {at:?} {boxes:?}"
+    );
+    assert!(!window.app().filter.is_on());
+    assert_eq!(window.shown().len(), 43);
+}
+
+#[test]
+fn an_option_unchecked_with_the_keyboard_keeps_its_place_and_the_focus() {
+    let fixture = keywords(43);
+    let mut window = opened(&fixture, LARGE, 43);
+    window.app().settings.filter_share = 0.9;
+    window.click(MORE);
+    groups(&mut window, &[Section::Keywords]);
+    let name = "Word 40 (1)";
+    window.filter_by(&[(Section::Keywords, Value::Name(Name::new("Word 40")))]);
+    window.harness.run_steps(5);
+    let before = options(&window);
+    let at = place(&window, name);
+    window.harness.get_by_label(name).focus();
+    window.harness.run_steps(3);
+    for is_on in [false, true, false] {
+        window.press(Key::Space);
+        window.harness.run_steps(20);
+        assert_eq!(window.app().filter.is_on(), is_on);
+        assert_eq!(window.app().mode, Mode::Grid, "the key was for the option");
+        assert_eq!(
+            (options(&window), place(&window, name)),
+            (before.clone(), at)
+        );
+        let option = window.harness.get_by_label(name);
+        assert!(option.accesskit_node().is_focused());
+    }
+    window.press(Key::Tab);
+    window.harness.run_steps(5);
+    assert!(!has(&window, name));
+    assert!(has(&window, "Word 07 (1)"));
+
+    // The same for one that the search leaves out.
+    window.filter_by(&[(Section::Keywords, Value::Name(Name::new("Word 40")))]);
+    window.harness.get_by_role(Role::TextInput).focus();
+    window.harness.run();
+    window.harness.event(Event::Text("Word 1".into()));
+    window.harness.run_steps(5);
+    window.harness.get_by_label(name).focus();
+    window.harness.run_steps(3);
+    window.press(Key::Space);
+    window.harness.run_steps(20);
+    assert!(!window.app().filter.is_on() && has(&window, name));
+    window.press(Key::Tab);
+    window.harness.run_steps(5);
+    assert!(!has(&window, name));
+}
+
+/// Without photos it is listed only while it is checked.
+#[test]
+fn an_option_without_photos_keeps_the_focus_when_it_is_unchecked() {
+    let fixture = keywords(3);
+    let mut window = opened(&fixture, LARGE, 3);
+    window.click(MORE);
+    groups(&mut window, &[Section::Keywords]);
+    let gone = Value::Name(Name::new("Gone"));
+    window.filter_by(&[(Section::Keywords, gone)]);
+    window.until_text("Gone (0)");
+    window.harness.get_by_label("Gone (0)").focus();
+    window.harness.run_steps(3);
+    window.press(Key::Space);
+    window.harness.run_steps(20);
+    let option = window.harness.get_by_label("Gone (0)");
+    assert!(option.accesskit_node().is_focused());
+    assert_eq!(window.app().mode, Mode::Grid);
+    window.press(Key::Tab);
+    window.harness.run_steps(5);
+    assert!(!has(&window, "Gone (0)"));
+}
+
 #[test]
 fn it_is_for_the_thumbnails_only() {
     let fixture = keywords(3);
@@ -769,6 +912,7 @@ fn varied() -> Fixture {
     let cameras = ["Canon EOS R5", "Canon EOS R6 Mark II", "X100V"];
     let lenses = [
         "RF 24-70mm F2.8 L IS USM",
+        "RF 70-200mm F2.8 L IS USM",
         "RF 100-500mm F4.5-7.1 L IS USM with an extender",
         "23mm F2",
     ];
@@ -788,7 +932,7 @@ fn varied() -> Fixture {
             program: None,
         };
         let iso = 100 << (number % 7);
-        let exif = exposure_exif(cameras[at % 3], lenses[at / 2 % 3], iso, &exposure);
+        let exif = exposure_exif(cameras[at % 3], lenses[at / 2 % 4], iso, &exposure);
         fixture.write(&format!("view_{number:02}.jpg"), jpeg(&image, Some(exif)));
         let keyword = match number % 9 {
             0 => "A long keyword that says much about one evening at the lake".to_owned(),

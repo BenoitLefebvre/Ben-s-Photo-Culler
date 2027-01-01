@@ -2,8 +2,8 @@
 
 use culler_core::{Section, Value};
 use eframe::egui::{
-    Align2, Button, Galley, Label, PointerButton, Popup, Pos2, Rect, Response, RichText, Role,
-    ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, WidgetInfo, pos2, vec2,
+    Align2, Button, Galley, Label, PointerButton, Popup, Pos2, Rangef, Rect, Response, RichText,
+    Role, ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
 use std::sync::Arc;
 
@@ -77,6 +77,23 @@ pub fn show(
             .intersect(view);
         let pointer = ui.ctx().pointer_hover_pos();
         let pointer = pointer.filter(|_| ui.rect_contains_pointer(on_groups));
+        let is_repeated = ui.input(|input| {
+            let pointer = &input.pointer;
+            pointer.button_double_clicked(PointerButton::Primary)
+                || pointer.button_triple_clicked(PointerButton::Primary)
+        });
+        let is_clicked = ui.input(|input| input.pointer.primary_clicked());
+        state.has_replaced &= is_repeated || !is_clicked;
+        let holds = pointer.map(|at| Hold {
+            at,
+            is_on_rows: shown.iter().any(|section| {
+                let list = state.lists.get(section);
+                let is_keywords = *section == Section::Keywords;
+                list.is_some_and(|list| {
+                    list.has_rows_at_or_below(at.y) || is_keywords && list.is_just_above_rows(at.y)
+                })
+            }),
+        });
         let mut page = Page {
             left: all.left(),
             width: ui.available_width(),
@@ -95,7 +112,7 @@ pub fn show(
                 others: &others,
             };
             let top = page.y;
-            group(ui, app, state, &mut page, pointer, &menu, &mut change);
+            group(ui, app, state, &mut page, holds, &menu, &mut change);
             if state.wants == Some(*section) {
                 state.wants = None;
                 let bottom = page.y.min(top + view.height());
@@ -111,6 +128,27 @@ pub fn show(
         ui.advance_cursor_after_rect(Rect::from_min_size(all.min, used));
     });
     change
+}
+
+/// The pointer is on the groups, and nothing may move away from under it.
+#[derive(Clone, Copy)]
+struct Hold {
+    at: Pos2,
+    /// There are rows under it or further down. Without any, a group that is still
+    /// empty can be filled.
+    is_on_rows: bool,
+}
+
+impl List {
+    fn has_rows_at_or_below(&self, y: f32) -> bool {
+        !self.options.values.is_empty() && self.place.is_some_and(|place| place.max > y)
+    }
+
+    /// On “All keywords”, which is there even without keywords.
+    fn is_just_above_rows(&self, y: f32) -> bool {
+        let is_above = |place: Rangef| (place.min - ROW..place.min).contains(&y);
+        self.place.is_some_and(is_above)
+    }
 }
 
 /// Hands out rows from the top down.
@@ -262,13 +300,12 @@ impl Menu<'_> {
     }
 }
 
-/// `pointer` is where it is, if it is on the groups.
 fn group(
     ui: &mut Ui,
     app: &mut CullerApp,
     state: &mut SectionState,
     page: &mut Page,
-    pointer: Option<Pos2>,
+    hold: Option<Hold>,
     menu: &Menu<'_>,
     change: &mut Option<Change>,
 ) {
@@ -277,8 +314,11 @@ fn group(
     let is_folded = app.is_folded(section);
     // Before the title, which says what is new, and before the search field is there
     // or not, so that it does not push down rows that are on screen already.
-    let is_held = match (pointer, list.top) {
-        (Some(at), Some(top)) => at.y >= top,
+    let is_held = match (hold, list.place) {
+        (Some(hold), Some(place)) => {
+            let is_empty = list.options.values.is_empty();
+            hold.at.y >= place.min && (hold.is_on_rows || !is_empty)
+        }
         _ => false,
     };
     if let Some(options) = app.summary.options.get(&section) {
@@ -290,25 +330,32 @@ fn group(
     };
     let checks = app.filter.checked(section).len();
     let title = header(ui, title, section, list, is_folded.then_some(checks));
-    if is_clicked(app, &title) {
+    if is_clicked(app, &title) && !is_late(&title, state.has_replaced) {
         app.toggle_fold(section);
     }
     let more = Rect::from_center_size(more.center() - vec2(1.0, 0.0), vec2(BUTTON, 20.0));
     menu.show(ui, more, change);
     if is_folded {
-        list.top = None;
+        list.place = None;
+        list.focused = None;
         return;
     }
     if section == Section::Keywords {
-        all_keywords(ui, app, page.take(ROW));
+        all_keywords(ui, app, page.take(ROW), state.has_replaced);
     }
     if list.options.values.len() > MANY || !list.search.is_empty() {
         search_field(ui, section, list, page.take(SEARCH));
     }
-    list.top = Some(page.y);
-    if rows(ui, app, section, list, page, is_held) {
-        state.wants = Some(section);
+    let top = page.y;
+    match rows(ui, app, section, list, page, is_held, state.has_replaced) {
+        Some(More::All) => state.has_replaced = true,
+        Some(More::Few) => {
+            state.has_replaced = true;
+            state.wants = Some(section);
+        }
+        None => {}
     }
+    list.place = Some(Rangef::new(top, page.y));
     if section == Section::Sharpness {
         note(ui, page);
     }
@@ -413,7 +460,7 @@ fn note(ui: &mut Ui, page: &mut Page) {
 }
 
 /// The check box above the keywords.
-fn all_keywords(ui: &Ui, app: &mut CullerApp, row: Rect) {
+fn all_keywords(ui: &Ui, app: &mut CullerApp, row: Rect, has_replaced: bool) {
     let name = "All keywords";
     let is_checked = app.filter.all_keywords;
     let id = ui.scope_id().with("all keywords");
@@ -430,7 +477,8 @@ fn all_keywords(ui: &Ui, app: &mut CullerApp, row: Rect) {
         .text(at, align, name, theme::body(), theme::TEXT);
     let tip = "Show only photos that have every checked keyword. If “No keywords” is \
                checked too, photos without keywords are shown as well.";
-    if is_clicked(app, &response.on_hover_text(tip)) {
+    let response = response.on_hover_text(tip);
+    if is_clicked(app, &response) && !is_late(&response, has_replaced) {
         app.filter.all_keywords = !is_checked;
     }
 }
@@ -465,8 +513,19 @@ fn search_field(ui: &mut Ui, section: Section, list: &mut List, row: Rect) {
     }
 }
 
-/// The options, and below them the button for all of them if they are many. True if
-/// it was clicked to have only a few again.
+/// Whether this click was for what was here before: the second half of a double
+/// click on the button that has made the list longer or shorter.
+fn is_late(response: &Response, has_replaced: bool) -> bool {
+    has_replaced && (response.double_clicked() || response.triple_clicked())
+}
+
+/// What the button below the options was clicked for.
+enum More {
+    All,
+    Few,
+}
+
+/// The options, and below them the button for all of them if they are many.
 fn rows(
     ui: &mut Ui,
     app: &mut CullerApp,
@@ -474,7 +533,8 @@ fn rows(
     list: &mut List,
     page: &mut Page,
     is_held: bool,
-) -> bool {
+    has_replaced: bool,
+) -> Option<More> {
     let is_search = !list.search.is_empty();
     let shows_all = list.shows_all;
     let (shown, all) = list.shown(section, &app.filter, is_held);
@@ -489,31 +549,37 @@ fn rows(
     let first = before(clip.top()).saturating_sub(SPARE);
     let end = before(clip.bottom()) + 1 + SPARE;
     let mut toggled = None;
+    let mut focused = None;
     for (index, (value, photos)) in shown.iter().enumerate().take(end).skip(first) {
         let top = area.top() + index as f32 * ROW;
         let rect = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), ROW));
         let is_checked = app.filter.is_checked(section, value);
         let response = row(ui, rect, section, value, *photos, is_checked);
-        if is_clicked(app, &response) {
+        if is_clicked(app, &response) && !is_late(&response, has_replaced) {
             toggled = Some(value.clone());
+        }
+        if response.has_focus() {
+            focused = Some(value.clone());
         }
     }
     let is_long = shown.len() < all || (shows_all && all > super::FEW);
+    list.focused = focused;
     if let Some(value) = toggled {
         app.filter.toggle(section, value);
     }
     if !is_long {
-        return false;
+        return None;
     }
     let text = match shows_all {
         true => "Show fewer".to_owned(),
         false => format!("Show all {}", count(all)),
     };
-    let is_wanted = is_clicked(app, &more_button(ui, page.take(ROW), section, &text));
-    if is_wanted {
-        list.shows_all = !shows_all;
+    let button = more_button(ui, page.take(ROW), section, &text);
+    if !is_clicked(app, &button) || is_late(&button, has_replaced) {
+        return None;
     }
-    is_wanted && shows_all
+    list.shows_all = !shows_all;
+    Some(if shows_all { More::Few } else { More::All })
 }
 
 fn more_button(ui: &Ui, row: Rect, section: Section, text: &str) -> Response {
@@ -535,6 +601,7 @@ fn more_button(ui: &Ui, row: Rect, section: Section, text: &str) -> Response {
     }
     response
 }
+
 /// An option with its number of photos. A click checks it.
 fn row(
     ui: &Ui,
@@ -567,6 +634,7 @@ fn row(
     let shown = match section {
         // The name of the photographer comes first, and often a long text after.
         Section::Copyright => start_of(ui, &name, room),
+        Section::Lens => shorten_lens(ui, &name, room),
         _ => marks::shorten(ui, &name, &theme::body(), room),
     };
     let is_short = shown != name;
@@ -594,4 +662,61 @@ fn start_of(ui: &Ui, text: &str, room: f32) -> String {
     });
     let start: String = fitting.collect();
     format!("{}…", start.trim_end())
+}
+
+/// Shortens the name of a lens behind the focal length, which tells it from others.
+fn shorten_lens(ui: &Ui, name: &str, room: f32) -> String {
+    let font = theme::body();
+    ui.fonts_mut(|fonts| shorten_lens_with(name, room, |letter| fonts.glyph_width(&font, letter)))
+        .unwrap_or_else(|| marks::shorten(ui, name, &font, room))
+}
+
+/// `None` for a name without a focal length.
+fn shorten_lens_with(
+    name: &str,
+    room: f32,
+    mut measure: impl FnMut(char) -> f32,
+) -> Option<String> {
+    let letters: Vec<_> = name
+        .chars()
+        .map(|letter| (letter, measure(letter)))
+        .collect();
+    if letters.iter().map(|(_, width)| width).sum::<f32>() <= room {
+        return Some(name.to_owned());
+    }
+    let focal = letters.windows(3).position(|part| {
+        let [(a, _), (b, _), (c, _)] = part else {
+            return false;
+        };
+        a.is_ascii_digit() && b.eq_ignore_ascii_case(&'m') && c.eq_ignore_ascii_case(&'m')
+    })?;
+    let (start, rest) = letters.split_at(focal + 3);
+    let mut left = room - measure('…');
+    let mut fits = |letter: &&(char, f32)| {
+        left -= letter.1;
+        left >= 0.0
+    };
+    let first: String = start.iter().take_while(&mut fits).map(|it| it.0).collect();
+    let end = rest.iter().rev().take_while(&mut fits).count();
+    let last: String = rest[rest.len() - end..].iter().map(|it| it.0).collect();
+    Some(format!("{}…{}", first.trim_end(), last.trim_start()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_lens_name_keeps_the_focal_length() {
+        let short = |name: &str, room| shorten_lens_with(name, room, |_| 1.0);
+        let some = |name: &str| Some(name.to_owned());
+        assert_eq!(short("RF 24-70mm F2.8 L", 17.0), some("RF 24-70mm F2.8 L"));
+        assert_eq!(short("RF 24-70mm F2.8 L", 15.0), some("RF 24-70mm….8 L"));
+        assert_eq!(short("RF 24-70mm F2.8 L", 11.0), some("RF 24-70mm…"));
+        // The start of it, if there is no room for more.
+        assert_eq!(short("RF 70-200mm F2.8 L", 9.0), some("RF 70-20…"));
+        assert_eq!(short("RF 70-200mm F2.8 L", 0.0), some("…"));
+        assert_eq!(short("EF70-200MM f/4", 13.0), some("EF70-200MM…/4"));
+        assert_eq!(short("A lens without numbers", 9.0), None);
+    }
 }
