@@ -62,6 +62,7 @@ mod held;
 mod marks;
 pub(crate) mod memory;
 mod moved;
+mod pieces;
 mod ratings;
 mod rejects;
 mod sharpness;
@@ -84,7 +85,7 @@ use culler_image::{DecoderPool, Metadata, PixelBuf};
 
 use crate::cache::Cache;
 use crate::files::{FileWorker, TrashCan};
-use crate::jobs::{Decoder, Finished, Outbox, Problem, Queue, Task, Tools, work};
+use crate::jobs::{Closeups, Decoder, Finished, Outbox, Problem, Queue, Task, Tools, Wish, work};
 pub use crate::jobs::{Look, Origin, Size};
 use crate::moved::{Shared, lock};
 use crate::sidecars::SidecarStore;
@@ -100,8 +101,9 @@ pub use framing::Focus;
 pub(crate) use held::HeldEvent;
 pub(crate) use held::reason as io_reason;
 use held::{Place, find_all};
-use memory::{ImageKey, Memory};
+use memory::{Dropped, ImageKey, Memory};
 pub(crate) use moved::Places;
+pub(crate) use pieces::Close;
 pub use ratings::UnsavedChange;
 use ratings::{DueRetry, Ratings};
 
@@ -176,7 +178,7 @@ pub struct Library {
     tools: Arc<Tools>,
     finished: Receiver<Finished>,
     /// Images to be freed.
-    trash: Sender<Vec<Arc<PixelBuf>>>,
+    trash: Sender<Vec<Dropped>>,
     watch: Option<Watch>,
     has_folder_events: bool,
     /// With the thread that moves photos.
@@ -247,6 +249,8 @@ pub struct Library {
     history_updates: usize,
     #[cfg(test)]
     sorts: usize,
+    /// The view of a neighbor for which there was no room, and when that was.
+    no_room_ahead: Option<(PhotoId, Wish, Instant)>,
 }
 
 impl Library {
@@ -268,6 +272,7 @@ impl Library {
             decoder,
             cache: Cache::new(cfg.compressed_limit),
             images: Mutex::new(Memory::new(cfg.memory_limit)),
+            closeups: Closeups::default(),
             outbox: Arc::clone(&outbox),
         });
         for _ in 0..workers {
@@ -296,7 +301,7 @@ impl Library {
             }
         });
         let (trash, dropped) = unbounded();
-        thread::spawn(move || dropped.iter().for_each(drop::<Vec<Arc<PixelBuf>>>));
+        thread::spawn(move || dropped.iter().for_each(drop::<Vec<Dropped>>));
         let (retries, due) = unbounded::<DueRetry>();
         thread::spawn(move || {
             // All wait equally long, so they are due in the order they come.
@@ -349,6 +354,7 @@ impl Library {
             folder_fault: None,
             again: None,
             found: None,
+            no_room_ahead: None,
             decoder_fault: None,
             shutdown_limits: cfg.shutdown_limits,
             is_closed: false,
@@ -363,13 +369,17 @@ impl Library {
     /// Shows another folder, or the same one from the start. Its photos appear
     /// after a later `poll`, with new ids. Changes made before are still saved.
     pub fn open(&mut self, folder: PathBuf, recursive: bool) {
+        self.tools.closeups.end_all();
         self.tools.queue.clear();
         self.ratings.unlist_all();
         self.photos.clear();
         self.index.clear();
         self.states.clear();
         self.ids.clear();
-        self.change_images(|images| images.retain(|_| false));
+        self.change_images(|images| {
+            images.retain(|_| false);
+            images.retain_pieces(|_| false);
+        });
         self.undo.forget_marks();
         self.ratings.take_news();
         self.learned.clear();
@@ -465,6 +475,10 @@ impl Library {
             return ImageState::Missing;
         };
         let revision = state.image_revision;
+        if size == Size::Full {
+            // Every pixel of it takes as much memory as the unpacked photo.
+            self.tools.closeups.end(id);
+        }
         let look = match state.look(look) {
             Look::Developed => Look::Edited,
             look => look,
@@ -505,6 +519,10 @@ impl Library {
                 ImageState::Failed(fault.unwrap_or_else(|| "the folder is not available".into()))
             }
             Some(Problem::Decoder(_)) => ImageState::Missing,
+            None if look == Look::Edited && self.keeps_developed(id, size) => {
+                self.request(id, index, Task::Image(size, Look::Developed), true);
+                ImageState::Loading
+            }
             None => {
                 self.request(id, index, Task::Image(size, look), true);
                 ImageState::Loading
@@ -547,7 +565,7 @@ impl Library {
     ) {
         // Among thumbnails, only the details of the focused photo may need it, and
         // in the filmstrip its neighbors.
-        if self.show(focused, visible, near, near) && !visible.is_empty() {
+        if self.show(focused, visible, near, near, &[]) && !visible.is_empty() {
             let beside = near.iter().filter(|id| visible.contains(id));
             let kept: Vec<_> = beside.chain(&focused).copied().collect();
             self.tools.queue.drop_large_developing(&kept);
@@ -562,16 +580,18 @@ impl Library {
         others: &[PhotoId],
         sharp: &[PhotoId],
     ) {
-        self.show(focused, others, &[], sharp);
+        self.show(focused, others, &[], sharp, sharp);
     }
 
-    /// Whether this is news.
+    /// Pieces are made only of `focused` and the photos `closely` looked at. Returns
+    /// whether this is news.
     fn show(
         &mut self,
         focused: Option<PhotoId>,
         visible: &[PhotoId],
         near: &[PhotoId],
         with_full: &[PhotoId],
+        closely: &[PhotoId],
     ) -> bool {
         let is_same = (focused, visible, near) == (self.focused, &self.visible[..], &self.near[..]);
         // Before the queue learns of it, so that it knows how much room there is.
@@ -585,6 +605,11 @@ impl Library {
                 images.set_shown(on_screen, near.iter().copied());
             }
         });
+        let closely: Vec<_> = focused.iter().chain(closely).copied().collect();
+        self.tools.closeups.leave_all_but(&closely);
+        let ahead: Vec<_> = closely.iter().chain(near).copied().collect();
+        self.tools.closeups.end_ahead(&ahead);
+        self.tools.hold_work_ahead();
         if is_same {
             return false;
         }
@@ -775,6 +800,7 @@ impl Library {
 
     fn save_all(&mut self) -> bool {
         self.is_closed = true;
+        self.tools.closeups.end_all();
         self.close_files();
         // It may wait for another app, which is not heard of any more.
         self.settle_repair();

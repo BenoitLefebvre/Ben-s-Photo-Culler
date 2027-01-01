@@ -176,6 +176,7 @@ impl Library {
         let facts = crate::jobs::Facts {
             origin: Origin::File,
             marks: None,
+            brightness: None,
         };
         self.change_images(|images| images.insert(key, Arc::new(image), facts, revision));
     }

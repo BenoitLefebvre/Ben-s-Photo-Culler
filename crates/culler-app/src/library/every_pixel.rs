@@ -221,7 +221,7 @@ fn unpacked(photo: &Photo, steps: &mut Steps) -> RawFile {
         height: 2,
     };
     // Unpacks everything first.
-    raw.sensor_part(tiny, photo.sensor.multipliers).unwrap();
+    raw.piece(tiny, photo.sensor.multipliers, 1).unwrap();
     steps.end("read: unpack");
     raw
 }
@@ -303,20 +303,29 @@ fn all_of(photo: &Photo, steps: &mut Steps, sensor: &Sensor) {
     steps.end("whole, in pieces: all steps, results not kept");
 }
 
-/// Reads with the app's own way to fill in colors, which serves small crops today:
+/// Reads with the app's own way to fill in colors, which serves small crops:
 /// everything, whose mean levels it gives, and only what a screen shows.
 fn own_reader(photo: &Photo, steps: &mut Steps) -> [f64; 3] {
     let full = photo.sensor.full_size;
     let multipliers = photo.sensor.multipliers;
     let mut raw = unpacked(photo, steps);
-    let whole = Frame {
-        left: 0,
-        top: 0,
+    steps.begin();
+    let mut pixels = SensorBuf {
         width: full.0,
         height: full.1,
+        rgb: Vec::new(),
     };
-    steps.begin();
-    let pixels = raw.sensor_part(whole, multipliers).unwrap();
+    for top in (0..full.1).step_by(PIECE as usize) {
+        let strip = Frame {
+            left: 0,
+            top,
+            width: full.0,
+            height: PIECE.min(full.1 - top),
+        };
+        pixels
+            .rgb
+            .extend(raw.piece(strip, multipliers, 4).unwrap().rgb);
+    }
     steps.end("read: own way, everything");
     let mean = mean(&pixels);
     drop(pixels);
@@ -330,7 +339,7 @@ fn own_reader(photo: &Photo, steps: &mut Steps) -> [f64; 3] {
         // With what the filters reach around it.
         let part = sensor_part(full, &geometry, u32::MAX).expect("a small part");
         steps.begin();
-        let pixels = raw.sensor_part(part, multipliers).unwrap();
+        let pixels = raw.piece(part, multipliers, 4).unwrap();
         steps.end(&format!("{name}: read, once unpacked"));
         let sensor = photo.sensor(pixels, Some(part));
         let mut is_done = |step| steps.end(&format!("{name}: {step}"));

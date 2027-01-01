@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
@@ -12,24 +12,26 @@ use std::time::{Duration, Instant};
 use culler_core::PhotoId;
 use culler_core::files::OnClash;
 use culler_image::{
-    Decoded, FocusArea, Frame, ImageError, Measured, Metadata, Modest, PixelBuf, Sensor, SensorBuf,
-    Sharpness, Want,
+    Decoded, FileStamp, FocusArea, Frame, ImageError, KeepError, Measured, Metadata, Modest,
+    PixelBuf, Sensor, SensorBuf, Sharpness, Want,
 };
 use culler_xmp::{Change, Rating};
 use tempfile::TempDir;
 
+use std::collections::HashSet;
+
 use super::*;
 use crate::files::{How, Moment, Order, Tools, TrashCan};
-use crate::jobs::{Decoder, Problem};
+use crate::jobs::{Decoder, Kept, Problem};
 use crate::library::{Arc, ImageState, LibraryConfig};
 
-const SIZE: (u32, u32) = (1200, 800);
-const LARGE: Size = Size::Large;
+pub(in crate::library) const SIZE: (u32, u32) = (1200, 800);
+pub(in crate::library) const LARGE: Size = Size::Large;
 /// The most that is read for a thumbnail, which is not held.
 const THUMBNAIL: u32 = 1000;
 
 #[derive(Default)]
-struct Held {
+pub(in crate::library) struct Held {
     is_open: AtomicBool,
     /// The names of the photos that were read for a large image.
     read: Mutex<Vec<String>>,
@@ -37,16 +39,157 @@ struct Held {
     holds_measuring: AtomicBool,
     /// The names of the photos that were measured.
     measured: Mutex<Vec<String>>,
+    /// What the helpers of photos that are looked at closely were asked for: to
+    /// unpack one, or for parts in averages of so many. Each has its own number.
+    pub closely: Mutex<Vec<(usize, Option<u32>)>>,
+    /// Which parts, without the small ones for the noise.
+    pub parts: Mutex<Vec<(usize, Frame)>>,
+    /// While set, these helpers hang, until they are ended.
+    pub holds_helpers: AtomicBool,
+    /// The same only for those asked for a part, without the small ones.
+    holds_parts: AtomicBool,
+    /// How many hang now.
+    hanging: AtomicUsize,
+    /// How many of them read a part now, and how many did at once at most.
+    reading: AtomicUsize,
+    pub most_reading: AtomicUsize,
+    /// Those of them that were ended.
+    pub ended: Mutex<Vec<usize>>,
+    /// What the next one asked says.
+    pub trouble: Mutex<Option<KeepError>>,
+    helpers: AtomicUsize,
+}
+
+/// Gets brighter to the right, so that pieces in wrong places are found.
+struct KeptStandIn {
+    held: Arc<Held>,
+    number: usize,
+    /// How many bytes its file has: with more, all is a little brighter.
+    size: u32,
+}
+
+impl KeptStandIn {
+    fn note(&self, by: Option<u32>, is_part: bool) -> Result<(), KeepError> {
+        if self.held.ended.lock().unwrap().contains(&self.number) {
+            return Err(KeepError::Ended);
+        }
+        self.held.closely.lock().unwrap().push((self.number, by));
+        let held = &self.held;
+        let is_held = || {
+            held.holds_helpers.load(Ordering::SeqCst)
+                || is_part && held.holds_parts.load(Ordering::SeqCst)
+        };
+        let start = Instant::now();
+        let _hanging = is_held().then(|| Counted::new(&held.hanging));
+        while is_held() {
+            if self.held.ended.lock().unwrap().contains(&self.number) {
+                return Err(KeepError::Ended);
+            }
+            // So that a test in which the window waits for this fails, and ends.
+            assert!(start.elapsed() < Duration::from_secs(30), "nobody let go");
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.held.trouble.lock().unwrap().take().map_or(Ok(()), Err)
+    }
+}
+
+/// Counts as long as it is there.
+struct Counted<'a>(&'a AtomicUsize);
+
+impl<'a> Counted<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Kept for KeptStandIn {
+    fn keep(&self) -> Result<Sensor, KeepError> {
+        self.note(None, false)?;
+        Ok(Sensor {
+            pixels: SensorBuf::default(),
+            reduced: 0,
+            ..sensor(0)
+        })
+    }
+
+    fn pieces(
+        &self,
+        frames: &[Frame],
+        by: u32,
+        multipliers: [f32; 3],
+    ) -> Result<Vec<Sensor>, KeepError> {
+        let now = self.held.reading.fetch_add(1, Ordering::SeqCst) + 1;
+        self.held.most_reading.fetch_max(now, Ordering::SeqCst);
+        if let [frame] = frames {
+            self.held.parts.lock().unwrap().push((self.number, *frame));
+        }
+        let noted = self.note(Some(by), frames.len() == 1);
+        self.held.reading.fetch_sub(1, Ordering::SeqCst);
+        noted?;
+        let read = |frame: &Frame| {
+            let (width, height) = (frame.width / by, frame.height / by);
+            let level =
+                |at: u32| (4000 + 100 * self.size + 10 * (frame.left + at % width * by)) as u16;
+            Sensor {
+                pixels: SensorBuf {
+                    width,
+                    height,
+                    rgb: (0..width * height).flat_map(|at| [level(at); 3]).collect(),
+                },
+                origin: (frame.left, frame.top),
+                reduced: by,
+                neutral_for: Some(multipliers),
+                ..sensor(0)
+            }
+        };
+        Ok(frames.iter().map(read).collect())
+    }
+
+    fn end(&self) {
+        self.held.ended.lock().unwrap().push(self.number);
+    }
+
+    fn moved_to(&self, _: PathBuf) {}
 }
 
 impl Held {
-    fn read(&self) -> Vec<String> {
+    pub fn read(&self) -> Vec<String> {
         self.read.lock().unwrap().clone()
     }
 
-    fn open(&self) {
+    pub fn open(&self) {
         self.is_open.store(true, Ordering::SeqCst);
         self.holds_measuring.store(false, Ordering::SeqCst);
+        self.holds_helpers.store(false, Ordering::SeqCst);
+        self.holds_parts.store(false, Ordering::SeqCst);
+    }
+
+    /// Makes helpers hang that are asked for a part, or lets them go on.
+    pub fn hold_parts(&self, holds: bool) {
+        self.holds_parts.store(holds, Ordering::SeqCst);
+    }
+
+    /// How many helpers were begun and not ended.
+    pub fn alive(&self) -> usize {
+        let ended: HashSet<_> = self.ended.lock().unwrap().iter().copied().collect();
+        self.helpers.load(Ordering::SeqCst) - ended.len()
+    }
+
+    /// How many helpers hang now.
+    pub fn hanging(&self) -> usize {
+        self.hanging.load(Ordering::SeqCst)
+    }
+
+    /// Makes helpers hang from now on, or lets them go on.
+    pub fn hold_helpers(&self, holds: bool) {
+        self.holds_helpers.store(holds, Ordering::SeqCst);
     }
 
     fn measured(&self) -> usize {
@@ -131,8 +274,8 @@ impl Decoder for Arc<Held> {
         })
     }
 
-    fn sensor_part(&self, path: &Path, _: Frame) -> Result<Sensor, ImageError> {
-        self.sensor_for(path, SIZE.0, [1.0; 3])
+    fn sensor_part(&self, path: &Path, _: Frame, neutral: [f32; 3]) -> Result<Sensor, ImageError> {
+        self.sensor_for(path, SIZE.0, neutral)
     }
 
     fn sharpness(&self, path: &Path) -> Result<Sharpness, ImageError> {
@@ -147,9 +290,17 @@ impl Decoder for Arc<Held> {
     fn modest_sharpness(&self, path: &Path, _: u64) -> Result<Measured, ImageError> {
         self.sharpness(path).map(Measured::Sharpness)
     }
+
+    fn kept(&self, _: &Path, stamp: FileStamp) -> Box<dyn Kept> {
+        Box::new(KeptStandIn {
+            size: stamp.size as u32,
+            held: Arc::clone(self),
+            number: self.helpers.fetch_add(1, Ordering::SeqCst),
+        })
+    }
 }
 
-fn sidecar(exposure: &str) -> String {
+pub(in crate::library) fn sidecar(exposure: &str) -> String {
     format!(
         r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF
         xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description
@@ -159,10 +310,10 @@ fn sidecar(exposure: &str) -> String {
 }
 
 /// Edited photos, of which none has been asked for.
-struct Bench {
-    library: Library,
-    held: Arc<Held>,
-    folder: TempDir,
+pub(in crate::library) struct Bench {
+    pub library: Library,
+    pub held: Arc<Held>,
+    pub folder: TempDir,
     _journal: TempDir,
 }
 
@@ -174,12 +325,18 @@ impl Drop for Bench {
 }
 
 impl Bench {
-    fn new(names: &[&str]) -> Self {
+    pub fn new(names: &[&str]) -> Self {
+        let files: Vec<_> = names.iter().map(|&name| (name, name, "+0.50")).collect();
+        Self::with(&files)
+    }
+
+    /// With names, contents and exposures.
+    pub fn with(files: &[(&str, &str, &str)]) -> Self {
         let folder = tempfile::tempdir().unwrap();
-        for name in names {
-            fs::write(folder.path().join(name).with_extension("cr3"), name).unwrap();
+        for (name, content, exposure) in files {
+            fs::write(folder.path().join(name).with_extension("cr3"), content).unwrap();
             let xmp = folder.path().join(name).with_extension("xmp");
-            fs::write(xmp, sidecar("+0.50")).unwrap();
+            fs::write(xmp, sidecar(exposure)).unwrap();
         }
         let journal = tempfile::tempdir().unwrap();
         let held = Arc::new(Held::default());
@@ -203,13 +360,13 @@ impl Bench {
             _journal: journal,
         };
         this.until("the photos", |library| {
-            library.photos().len() == names.len()
+            library.photos().len() == files.len()
         });
         this
     }
 
     #[track_caller]
-    fn until(&mut self, what: &str, mut is_so: impl FnMut(&mut Library) -> bool) {
+    pub fn until(&mut self, what: &str, mut is_so: impl FnMut(&mut Library) -> bool) {
         let start = Instant::now();
         loop {
             self.library.poll();
@@ -221,7 +378,7 @@ impl Bench {
         }
     }
 
-    fn id(&self, name: &str) -> PhotoId {
+    pub fn id(&self, name: &str) -> PhotoId {
         let mut photos = self.library.photos().iter();
         let is_it = |photo: &&Photo| photo.primary.file_stem().unwrap() == name;
         photos.find(is_it).expect("no such photo").id
@@ -229,7 +386,7 @@ impl Bench {
 
     /// Orders work on the files of a photo.
     #[track_caller]
-    fn start(&mut self, id: PhotoId, order: Order) {
+    pub fn start(&mut self, id: PhotoId, order: Order) {
         self.library
             .prepare_files(&[id], order, OnClash::Skip)
             .unwrap();
@@ -268,7 +425,7 @@ impl Bench {
     }
 }
 
-fn look_at(library: &mut Library, id: PhotoId) -> Option<Arc<PixelBuf>> {
+pub(in crate::library) fn look_at(library: &mut Library, id: PhotoId) -> Option<Arc<PixelBuf>> {
     library.set_priority(Some(id), &[], &[]);
     match library.image(id, LARGE, Look::Edited) {
         ImageState::Ready(image) => Some(image),
@@ -703,7 +860,7 @@ fn a_photo_is_developed_while_another_is_measured() {
 }
 
 impl Bench {
-    fn path(&self, name: &str) -> std::path::PathBuf {
+    pub(in crate::library) fn path(&self, name: &str) -> std::path::PathBuf {
         self.folder.path().join(name)
     }
 
@@ -729,7 +886,7 @@ impl Bench {
     }
 
     #[track_caller]
-    fn holds_nothing_of(&self, id: PhotoId) {
+    pub(in crate::library) fn holds_nothing_of(&self, id: PhotoId) {
         let images = self.library.tools.images();
         for size in [Size::Grid, LARGE] {
             for look in [Look::Edited, Look::Developed] {

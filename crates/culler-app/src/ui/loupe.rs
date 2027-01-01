@@ -1,5 +1,7 @@
 //! One large photo, which can be zoomed and moved.
 
+use std::time::Duration;
+
 use culler_core::PhotoId;
 use culler_image::PixelBuf;
 use eframe::egui::{
@@ -10,6 +12,7 @@ use eframe::egui::{
 use super::{burst, inspect, loupe_bar, message, photo_menu};
 use crate::app::{Around, CullerApp, Said, why_no_focus};
 use crate::library::{Focus, ImageState, Look, Size};
+use crate::pieces::Pieces;
 use crate::theme;
 use crate::zoom::{View, Zoom, full_size};
 
@@ -18,6 +21,8 @@ use crate::zoom::{View, Zoom, full_size};
 const REST: f64 = 0.3;
 /// Shorter waits are not worth a mark that flickers.
 const PATIENCE: f64 = 0.15;
+/// From here on, every pixel of an edited RAW is developed, and below half of them.
+const EVERY_PIXEL: f32 = 0.7;
 /// The most bytes of a photo of which the next and the previous are decoded
 /// completely ahead of time, so that all three stay well within the memory for
 /// images.
@@ -148,7 +153,7 @@ fn picture(
     if app.loupe.view.replace(view) != Some(view) {
         ui.ctx().request_repaint();
     }
-    let awaits = awaits_full(app, id, &images, &view);
+    let awaits = awaits_full(app, id, &images, &view, &app.loupe.pieces);
     if app.library.await_full(awaits) {
         ui.ctx().request_repaint();
     }
@@ -320,8 +325,19 @@ fn wants_full(view: &View) -> bool {
 }
 
 /// Whether the photo waits for all of its pixels, or will once it is at rest.
-pub fn awaits_full(app: &CullerApp, id: PhotoId, images: &Images, view: &View) -> bool {
-    wants_full(view) && images.has_room && app.library.is_full_missing(id, app.look)
+pub fn awaits_full(
+    app: &CullerApp,
+    id: PhotoId,
+    images: &Images,
+    view: &View,
+    pieces: &Pieces,
+) -> bool {
+    let is_missing = match app.library.has_pieces(id, app.look) {
+        // Before that, the large image is what is waited for.
+        true => app.library.is_developed(id, Size::Large) && !pieces.is_done(),
+        false => app.library.is_full_missing(id, app.look),
+    };
+    wants_full(view) && images.has_room && is_missing
 }
 
 pub fn paint(
@@ -347,6 +363,7 @@ pub fn paint(
     }
     let mut is_waiting = images.large == ImageState::Loading;
     let mut shortcoming = None;
+    let mut is_approximate = false;
     match &images.large {
         ImageState::Ready(image) => {
             let tiles = &mut app.loupe.large;
@@ -362,11 +379,40 @@ pub fn paint(
     // Not with another image of an earlier state behind it.
     let full = app.library.current_image(id, Size::Full, app.look);
     let full = full.filter(|_| images.is_current || images.thumbnail.is_none());
+    let has_pieces = app.library.has_pieces(id, app.look);
+    if !has_pieces || !wants_full || !images.has_room {
+        app.loupe.pieces.clear();
+        app.library.leave_closeup(id);
+    }
+    if !wants_full || !images.has_room {
+        app.library.end_ahead();
+    }
     if !wants_full || images.large == ImageState::Loading {
         app.loupe.full.clear();
     } else if !images.has_room {
         app.loupe.full.clear();
         shortcoming = Some("not enough memory for all photos at once".into());
+    } else if has_pieces {
+        app.loupe.full.clear();
+        let close = app.library.pieces(id, visible, level(view), rest <= 0.0);
+        // Those of older edits belong to the older large image.
+        if close.is_next || !images.is_current {
+            let pieces = &mut app.loupe.pieces;
+            is_waiting |= !pieces.update(ui.ctx(), &close, now) && close.shortcoming.is_none();
+            pieces.paint(&painter, view.rect(), now);
+        } else {
+            app.loupe.pieces.clear();
+            is_waiting |= close.shortcoming.is_none();
+        }
+        let again = match rest > 0.0 {
+            true => close.again.min(Duration::from_secs_f64(rest)),
+            false => close.again,
+        };
+        ui.ctx().request_repaint_after(again);
+        if close.is_settled {
+            prepare_neighbours(ui, app, view, near);
+        }
+        shortcoming = shortcoming.or(close.shortcoming);
     } else if let Some(image) = full {
         let tiles = &mut app.loupe.full;
         is_waiting |= !tiles.update(ui.ctx(), &image, factor(&image), visible, false);
@@ -374,13 +420,16 @@ pub fn paint(
         if (image.width as f32) < view.size().x - 1.0 {
             shortcoming = Some("the file has no more pixels that can be read".into());
         }
-        prepare_neighbours(app, view, near);
+        if shortcoming.is_none() && app.look != Look::Original && app.library.lacks_pieces(id) {
+            is_approximate = !is_waiting;
+        }
+        prepare_neighbours(ui, app, view, near);
     } else {
         app.loupe.full.clear();
         if rest > 0.0 {
             // Zoomed in, it can be seen that something is still to come.
             is_waiting |= !view.is_fit();
-            let rest = std::time::Duration::from_secs_f64(rest);
+            let rest = Duration::from_secs_f64(rest);
             ui.ctx().request_repaint_after(rest);
         } else {
             match app.library.image(id, Size::Full, app.look) {
@@ -390,24 +439,49 @@ pub fn paint(
             }
         }
     }
-    app.loupe.shows_full = app.loupe.full.is_shown();
+    app.loupe.shows_full = app.loupe.full.is_shown() || app.loupe.pieces.is_shown();
+    if is_approximate {
+        message::in_the_corner(ui, app, rect, "Edits only approximate at this zoom");
+    }
     mark(ui, app, rect, is_waiting, shortcoming.as_deref());
 }
 
 /// With the zoom kept, the next photo needs all of its pixels too. They would go
 /// again for each photo that is still to be developed.
-fn prepare_neighbours(app: &mut CullerApp, view: &View, near: &[PhotoId]) {
+fn prepare_neighbours(ui: &Ui, app: &mut CullerApp, view: &View, near: &[PhotoId]) {
     let mut all = app.loupe.photo.iter().chain(near);
     let is_edited = app.look != Look::Original;
     if is_edited && all.any(|&id| app.library.awaits_developed(id, Size::Large)) {
         return;
     }
+    if !app.settings.keeps_zoom || view.is_fit() {
+        return;
+    }
     let bytes = view.size().x * view.size().y * 3.0;
-    if app.settings.keeps_zoom && !view.is_fit() && bytes < AHEAD {
-        for &id in near {
-            app.library.image(id, Size::Full, app.look);
+    for &id in near {
+        if !app.library.has_pieces(id, app.look) {
+            if bytes < AHEAD {
+                app.library.image(id, Size::Full, app.look);
+            }
+            continue;
+        }
+        let Some((width, height)) = app.library.framing(id).map(|framing| framing.shown_size())
+        else {
+            continue;
+        };
+        // As it will be seen there.
+        let size = vec2(width as f32, height as f32);
+        let next = View::new(size, view.area(), ui.pixels_per_point(), view.zoom());
+        // One after the other.
+        if wants_full(&next) && !app.library.pieces_ahead(id, next.visible(), level(&next)) {
+            return;
         }
     }
+}
+
+/// How many pixels of an edited RAW are averaged for this, across and down.
+fn level(view: &View) -> u32 {
+    if view.factor() > EVERY_PIXEL { 1 } else { 2 }
 }
 
 /// Says in a corner if the photo is not as sharp as it should be.
@@ -423,7 +497,7 @@ fn mark(ui: &Ui, app: &mut CullerApp, rect: Rect, is_waiting: bool, shortcoming:
     let since = *app.loupe.waiting.get_or_insert(now);
     let left = PATIENCE - (now - since);
     if left > 0.0 {
-        let left = std::time::Duration::from_secs_f64(left);
+        let left = Duration::from_secs_f64(left);
         ui.ctx().request_repaint_after(left);
     } else {
         message::in_the_corner(ui, app, rect, "Loading…");

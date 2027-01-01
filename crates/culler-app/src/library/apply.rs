@@ -7,7 +7,7 @@ use std::sync::Arc;
 use culler_core::{CameraKey, Correction, FileKind, Photo, PhotoId, Reading, Sidecar};
 use culler_develop::{Geometry, is_developed, output_size};
 use culler_image::{Metadata, Sharpness};
-use culler_xmp::{XmpData, merge};
+use culler_xmp::{Develop, XmpData, merge};
 
 use super::Library;
 use super::again::Again;
@@ -214,6 +214,7 @@ impl Library {
                 decoded,
             } => self.apply_image(&job, result, decoded),
             Finished::Sharpness { job, result } => self.apply_sharpness(&job, result),
+            Finished::Closeup { job, result } => self.apply_closeup(&job, result),
             Finished::Folder { opened, found } => {
                 if opened != self.opened {
                     return false;
@@ -397,6 +398,12 @@ impl Library {
                         Look::Original => {}
                     }
                     images.insert(key(*look), Arc::clone(image), facts.clone(), job.revision);
+                    if size == Size::Large {
+                        // Those of older edits were shown over the older one.
+                        images.retain_pieces(|key| {
+                            key.photo != job.photo || key.revision == job.revision
+                        });
+                    }
                 }
             });
         }
@@ -629,6 +636,7 @@ impl Library {
         for id in ids {
             self.states.remove(id);
             self.tools.queue.forget(*id);
+            self.tools.closeups.end(*id);
         }
         self.is_unsorted |= !ids.is_empty();
     }
@@ -646,7 +654,10 @@ impl Library {
         }
         let states = &self.states;
         self.photos.retain(|photo| states.contains_key(&photo.id));
-        self.change_images(|images| images.retain(|(id, ..)| states.contains_key(&id)));
+        self.change_images(|images| {
+            images.retain(|(id, ..)| states.contains_key(&id));
+            images.retain_pieces(|key| states.contains_key(&key.photo));
+        });
         self.photos.sort_by(|a, b| a.primary.cmp(&b.primary));
         let ids = self.photos.iter().map(|photo| photo.id);
         self.index = ids.zip(0..).collect();
@@ -679,6 +690,7 @@ impl Library {
             photo.problem = found.problem;
             state.source = source;
             state.start_over(revision);
+            self.tools.closeups.end(id);
             self.ratings.await_embedded(&photo.primary);
         }
     }
@@ -723,12 +735,19 @@ impl Library {
 
         let orientation = track.shown.orientation;
         if orientation != state.recipe.orientation || photo.xmp.develop != state.recipe.develop {
+            let crop = |develop: &Option<Develop>| develop.as_ref().and_then(|all| all.crop);
+            let has_moved = orientation != state.recipe.orientation
+                || crop(&photo.xmp.develop) != crop(&state.recipe.develop);
             state.recipe = Arc::new(Recipe::new(orientation, photo.xmp.develop.clone()));
             state.update_size();
             state.image_revision = revision;
             state.failed.clear();
             state.is_filled = false;
             state.is_developed_filled = false;
+            if has_moved {
+                // They would lie elsewhere now.
+                self.change_images(|images| images.retain_pieces(|key| key.photo != id));
+            }
         }
         self.spare_unrejected(id);
     }
@@ -798,11 +817,12 @@ impl Library {
             photo: id,
             task,
             revision: match task {
-                Task::Metadata | Task::Sharpness => state.file_revision,
-                Task::Image(..) => state.image_revision,
+                Task::Metadata | Task::Sharpness | Task::Keep => state.file_revision,
+                Task::Image(..) | Task::Pieces => state.image_revision,
             },
             fill: match task {
                 Task::Metadata | Task::Sharpness => true,
+                Task::Keep | Task::Pieces => false,
                 Task::Image(size, look) => {
                     let is_shown = [state.look(Look::Edited), Look::Developed].contains(&look);
                     size == Size::Grid && is_shown

@@ -16,3 +16,4 @@ rayon.workspace = true
 [dev-dependencies]
 libc.workspace = true
 image = { workspace = true, features = ["jpeg","png"] }
+tempfile.workspace = true

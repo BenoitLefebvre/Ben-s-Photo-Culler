@@ -104,13 +104,11 @@ impl Shot {
     /// As much as the app reads for a picture of this size.
     pub fn sensor(&self, pool: &DecoderPool, full_size: (u32, u32), edge: u32) -> Sensor {
         let geometry = self.geometry(1);
+        let colors = pool.sensor_colors(&self.raw).unwrap();
+        let balance = white_balance(&colors, &self.params()).unwrap();
         match sensor_part(full_size, &geometry, edge) {
-            Some(part) => pool.sensor_part(&self.raw, part),
-            None => {
-                let colors = pool.sensor_colors(&self.raw).unwrap();
-                let balance = white_balance(&colors, &self.params()).unwrap();
-                pool.sensor_for(&self.raw, sensor_edge(full_size, &geometry, edge), balance)
-            }
+            Some(part) => pool.sensor_part(&self.raw, part, balance),
+            None => pool.sensor_for(&self.raw, sensor_edge(full_size, &geometry, edge), balance),
         }
         .unwrap()
     }

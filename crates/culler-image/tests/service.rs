@@ -786,8 +786,9 @@ fn request_with(path: &Path, code: u8, min_edge: u32, allow_large: bool) -> Vec<
 /// A request for every pixel in a part of a photo.
 #[cfg(target_os = "macos")]
 fn part_request(path: &Path, part: [u32; 4]) -> Vec<u8> {
-    let numbers: Vec<u8> = part.iter().flat_map(|v| v.to_le_bytes()).collect();
-    with_more(request_with(path, 5, 0, true), &numbers)
+    let mut more: Vec<u8> = part.iter().flat_map(|v| v.to_le_bytes()).collect();
+    more.extend(WHITE.iter().flat_map(|v| v.to_le_bytes()));
+    with_more(request_with(path, 5, 0, true), &more)
 }
 
 /// To keep a photo.
@@ -2139,8 +2140,8 @@ fn a_part_has_every_pixel_and_all_colors() {
                 part(74, 0, 6, 33),
                 part(30, 18, 21, 5),
             ] {
-                let sensor = f.pool.sensor_part(&path, box_).unwrap();
-                assert_eq!(sensor.reduced, 1);
+                let sensor = f.pool.sensor_part(&path, box_, WHITE).unwrap();
+                assert_eq!((sensor.reduced, sensor.neutral_for), (1, Some(WHITE)));
                 assert_eq!(sensor.full_size, (80, 60));
                 assert_eq!(sensor.origin, (box_.left, box_.top));
                 let size = (sensor.pixels.width, sensor.pixels.height);
@@ -2167,10 +2168,11 @@ fn a_part_shows_what_is_at_its_place() {
         width: 120,
         height: 80,
     };
-    let whole = f.pool.sensor_part(&path, all).unwrap();
+    let whole = f.pool.sensor_part(&path, all, WHITE).unwrap();
     for (i, pixel) in whole.pixels.rgb.as_chunks::<3>().0.iter().enumerate() {
         let (x, y) = (i as u32 % 120, i as u32 / 120);
-        if (2..118).contains(&x) && (2..78).contains(&y) {
+        // Nearer to the edge of the sensor, there is less to go by.
+        if (3..117).contains(&x) && (3..77).contains(&y) {
             let expected = gray(x, y) as f32 * 5.0;
             for (value, balance) in pixel.iter().zip([2.0, 1.0, 1.5]) {
                 let found = (f32::from(*value) - 2000.0) * balance;
@@ -2186,7 +2188,7 @@ fn a_part_shows_what_is_at_its_place() {
             width,
             height,
         };
-        let found = f.pool.sensor_part(&path, part).unwrap().pixels.rgb;
+        let found = f.pool.sensor_part(&path, part, WHITE).unwrap().pixels.rgb;
         let expected: Vec<u16> = (top..top + height)
             .flat_map(|y| {
                 let start = ((y * 120 + left) * 3) as usize;
@@ -2370,7 +2372,7 @@ fn parts_that_make_no_sense_are_errors_and_harm_nothing() {
             width,
             height,
         };
-        f.pool.sensor_part(&path, part)
+        f.pool.sensor_part(&path, part, WHITE)
     };
     for (left, top, width, height) in [
         (64, 0, 2, 2),
@@ -2400,9 +2402,9 @@ fn parts_that_make_no_sense_are_errors_and_harm_nothing() {
         width: 4,
         height: 4,
     };
-    assert!(f.pool.sensor_part(&path, part).is_err());
+    assert!(f.pool.sensor_part(&path, part, WHITE).is_err());
     let jpeg = f.write("c.jpg", encoded(&red_blue(64, 40), ImageFormat::Jpeg));
-    assert!(f.pool.sensor_part(&jpeg, part).is_err());
+    assert!(f.pool.sensor_part(&jpeg, part, WHITE).is_err());
 }
 
 #[test]
@@ -2553,9 +2555,12 @@ fn reading_sensor_data_takes_modest_memory() {
             assert!((50..450).contains(&peak), "photo {place}: {peak} MB");
         }
         // Every pixel of the largest crop that needs them.
-        let peak = peak_of(&f, &part_request(path, [1000, 1000, 5200, 3500]));
+        let down = f.pool.metadata(path).unwrap().dimensions.1;
+        let part = [1000, 1000, 5200, 5380.min(down - 1000)];
+        let peak = peak_of(&f, &part_request(path, part));
         println!("photo {place}, a part: {peak} MB");
-        assert!((50..450).contains(&peak), "photo {place}: {peak} MB");
+        // The app plans with more, see `jobs/estimate.rs` there.
+        assert!((50..490).contains(&peak), "photo {place}: {peak} MB");
     }
 }
 

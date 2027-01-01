@@ -8,22 +8,23 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use culler_core::{FileKind, kind_of};
 use culler_develop::{
-    Geometry, Params, WhitePoint, apply_geometry, develop_preview, develop_raw, into_geometry,
-    match_tones, output_size, sensor_edge, sensor_part, uses_lens_profile, white_balance,
+    Geometry, Params, WhitePoint, apply_geometry, develop_preview, develop_raw_and_brightness,
+    into_geometry, match_tones, output_size, sensor_edge, sensor_part, uses_lens_profile,
+    white_balance,
 };
 use culler_image::{
-    Decoded, DecoderPool, Frame, ImageError, Measured, Metadata, Modest, PixelBuf, Sensor,
-    Sharpness, Want,
+    Decoded, DecoderPool, FileStamp, Frame, ImageError, KeptRaw, Measured, Metadata, Modest,
+    PixelBuf, Sensor, Sharpness, Want,
 };
 use culler_xmp::XmpData;
 
 use super::{
-    Facts, Finished, Job, Look, Made, Origin, Outbox, Place, Problem, Queue, Recipe, Size, Source,
-    Task, estimate,
+    Closeups, Facts, Finished, Job, Kept, Look, Made, Origin, Outbox, Place, Problem, Queue,
+    Recipe, Size, Source, Task, Trouble, estimate,
 };
 use crate::cache::{self, Cache};
 use crate::clipping::Marks;
-use crate::library::memory::Memory;
+use crate::library::memory::{Dropped, Memory};
 
 /// Reads photo files. See [`DecoderPool`], which tests replace.
 pub(crate) trait Decoder: Send + Sync {
@@ -37,9 +38,16 @@ pub(crate) trait Decoder: Send + Sync {
         min_edge: u32,
         multipliers: [f32; 3],
     ) -> Result<Sensor, ImageError>;
-    fn sensor_part(&self, path: &Path, part: Frame) -> Result<Sensor, ImageError>;
+    fn sensor_part(
+        &self,
+        path: &Path,
+        part: Frame,
+        multipliers: [f32; 3],
+    ) -> Result<Sensor, ImageError>;
     fn sharpness(&self, path: &Path) -> Result<Sharpness, ImageError>;
     fn modest_sharpness(&self, path: &Path, most: u64) -> Result<Measured, ImageError>;
+    /// A helper that will keep this RAW unpacked. It is not read yet.
+    fn kept(&self, path: &Path, stamp: FileStamp) -> Box<dyn Kept>;
 }
 
 impl Decoder for DecoderPool {
@@ -68,8 +76,13 @@ impl Decoder for DecoderPool {
         self.sensor_for(path, min_edge, multipliers)
     }
 
-    fn sensor_part(&self, path: &Path, part: Frame) -> Result<Sensor, ImageError> {
-        self.sensor_part(path, part)
+    fn sensor_part(
+        &self,
+        path: &Path,
+        part: Frame,
+        multipliers: [f32; 3],
+    ) -> Result<Sensor, ImageError> {
+        self.sensor_part(path, part, multipliers)
     }
 
     fn sharpness(&self, path: &Path) -> Result<Sharpness, ImageError> {
@@ -78,6 +91,10 @@ impl Decoder for DecoderPool {
 
     fn modest_sharpness(&self, path: &Path, most: u64) -> Result<Measured, ImageError> {
         self.modest_sharpness(path, most)
+    }
+
+    fn kept(&self, path: &Path, stamp: FileStamp) -> Box<dyn Kept> {
+        Box::new(KeptRaw::new(self, path.into(), stamp))
     }
 }
 
@@ -90,6 +107,7 @@ pub(crate) struct Tools {
     /// Shared with the library, so that work makes room for itself. The library
     /// cannot do that while the window is hidden.
     pub images: Mutex<Memory>,
+    pub closeups: Closeups,
 }
 
 /// Does jobs until the queue is closed.
@@ -112,6 +130,14 @@ pub(crate) fn work(tools: &Tools) {
                 };
                 tools.check(&job);
                 Finished::Sharpness { result, job }
+            }
+            Task::Keep | Task::Pieces => {
+                let result = catch_unwind(AssertUnwindSafe(|| match job.task {
+                    Task::Keep => tools.keep(&job),
+                    _ => tools.make_pieces(&job),
+                }));
+                let result = result.unwrap_or_else(|_| Err(Trouble::Problem(internal_error())));
+                Finished::Closeup { result, job }
             }
             Task::Image(size, look) => {
                 let mut decoded = false;
@@ -151,8 +177,11 @@ pub(crate) fn work(tools: &Tools) {
 /// Turns a panic into a problem of this one photo. Without this, a mistake in
 /// this app would cost it a worker.
 fn guarded<T>(work: impl FnOnce() -> Result<T, Problem>) -> Result<T, Problem> {
-    catch_unwind(AssertUnwindSafe(work))
-        .unwrap_or_else(|_| Err(Problem::Photo("this app made an internal error".into())))
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err(internal_error()))
+}
+
+fn internal_error() -> Problem {
+    Problem::Photo("this app made an internal error".into())
 }
 
 impl Tools {
@@ -167,6 +196,7 @@ impl Tools {
     pub fn done(&self, finished: &Finished, place: Place) {
         let (Finished::Metadata { job, .. }
         | Finished::Image { job, .. }
+        | Finished::Closeup { job, .. }
         | Finished::Sharpness { job, .. }) = finished
         else {
             return;
@@ -213,7 +243,7 @@ impl Tools {
     }
 
     /// The same, but the caller has to free the images removed, which takes time.
-    pub fn exchange_images(&self, change: impl FnOnce(&mut Memory)) -> Vec<Arc<PixelBuf>> {
+    pub fn exchange_images(&self, change: impl FnOnce(&mut Memory)) -> Vec<Dropped> {
         let mut images = self.images();
         change(&mut images);
         self.queue.set_held(images.held());
@@ -322,7 +352,11 @@ impl Tools {
             self.give_camera_tones(source, &mut decoded);
         }
         let (image, marks) = render(decoded, &job.recipe, size, look);
-        let facts = Facts { origin, marks };
+        let facts = Facts {
+            origin,
+            marks,
+            brightness: None,
+        };
         // A file that changed meanwhile is not the one the key names. The
         // folder watch reports it, and then it is decoded again.
         if let Some(key) = key
@@ -367,12 +401,16 @@ impl Tools {
         }
         let geometry = geometry(recipe, sensor.orientation);
         let with_lens = edits.is_some_and(uses_lens_profile);
-        let image = develop_raw(&sensor, &geometry, &params, Some(edge), with_lens);
+        let made = develop_raw_and_brightness(&sensor, &geometry, &params, Some(edge), with_lens);
         drop(sensor);
-        let Some(image) = image else {
+        let Some((image, brightness)) = made else {
             return Ok(Some(Made::NotDevelopable));
         };
-        let facts = developed_facts(&image);
+        let facts = Facts {
+            // Nothing is shown over a thumbnail.
+            brightness: (size == Size::Large).then(|| Arc::new(brightness)),
+            ..developed_facts(&image)
+        };
         if is_current(source) {
             self.keep_developed(job, size, &image, &facts);
         }
@@ -417,7 +455,7 @@ impl Tools {
         };
         let geometry = geometry(&job.recipe, colors.orientation);
         let sensor = match sensor_part(colors.full_size, &geometry, edge) {
-            Some(part) => self.decoder.sensor_part(path, part),
+            Some(part) => self.decoder.sensor_part(path, part, multipliers),
             None => {
                 let edge = sensor_edge(colors.full_size, &geometry, edge);
                 self.decoder.sensor_for(path, edge, multipliers)
@@ -502,10 +540,11 @@ fn developed_facts(image: &PixelBuf) -> Facts {
     Facts {
         origin: Origin::Developed,
         marks: Some(Arc::new(Marks::of(image))),
+        brightness: None,
     }
 }
 
-fn geometry(recipe: &Recipe, orientation: u8) -> Geometry {
+pub(super) fn geometry(recipe: &Recipe, orientation: u8) -> Geometry {
     Geometry {
         orientation: recipe.orientation.unwrap_or(orientation),
         crop: recipe.develop.as_ref().and_then(|develop| develop.crop),
@@ -541,7 +580,7 @@ fn is_current(source: &Source) -> bool {
     })
 }
 
-fn problem(source: &Source, error: &ImageError) -> Problem {
+pub(super) fn problem(source: &Source, error: &ImageError) -> Problem {
     match error {
         ImageError::Decoder(_) => Problem::Decoder(error.to_string()),
         _ if !source.root.is_dir() => Problem::Away,
@@ -567,6 +606,7 @@ mod tests {
     const FACTS: Facts = Facts {
         origin: Origin::CameraJpeg,
         marks: None,
+        brightness: None,
     };
 
     /// Of the photo that `StandIn` reads.
@@ -588,6 +628,8 @@ mod tests {
         asked: Mutex<Vec<Asked>>,
         model: &'static str,
         failure: Option<Failure>,
+        /// The white balance for which sensor data was asked for last.
+        neutral_for: Mutex<Option<[f32; 3]>>,
         /// What decoding takes, in bytes.
         takes: u64,
         /// How often it was more than allowed.
@@ -602,6 +644,7 @@ mod tests {
                 asked: Mutex::default(),
                 model: "EOS R5 Mark II",
                 failure: None,
+                neutral_for: Mutex::default(),
                 takes: 0,
                 refused: AtomicUsize::new(0),
                 reading: Box::new(|| {}),
@@ -708,9 +751,18 @@ mod tests {
             })
         }
 
-        fn sensor_part(&self, _: &Path, part: Frame) -> Result<Sensor, ImageError> {
+        fn sensor_part(
+            &self,
+            _: &Path,
+            part: Frame,
+            multipliers: [f32; 3],
+        ) -> Result<Sensor, ImageError> {
             self.note(Asked::Part(part));
-            self.read(part, 1)
+            *self.neutral_for.lock().unwrap() = Some(multipliers);
+            Ok(Sensor {
+                neutral_for: Some(multipliers),
+                ..self.read(part, 1)?
+            })
         }
 
         fn sharpness(&self, _: &Path) -> Result<Sharpness, ImageError> {
@@ -724,6 +776,10 @@ mod tests {
                 return Ok(Measured::Needs(self.takes));
             }
             self.sharpness(path).map(Measured::Sharpness)
+        }
+
+        fn kept(&self, _: &Path, _: FileStamp) -> Box<dyn Kept> {
+            unreachable!("no photo is looked at closely here")
         }
     }
 
@@ -745,6 +801,7 @@ mod tests {
                 cache: Cache::new(1 << 30),
                 outbox: Arc::new(Outbox::new(sender, Arc::new(|| {}))),
                 images: Mutex::new(Memory::new(1 << 30)),
+                closeups: Closeups::default(),
             });
             for _ in 0..8 {
                 let tools = Arc::clone(&tools);
@@ -969,7 +1026,11 @@ mod tests {
         };
         let develop = Develop {
             crop: Some(crop),
-            ..bright()
+            ..edits(&[
+                ("WhiteBalance", "Custom"),
+                ("Temperature", "3200"),
+                ("Tint", "10"),
+            ])
         };
         let (image, _) = bench.pixels(Size::Grid, Look::Developed, &develop);
         assert_eq!((image.width, image.height), (300, 200));
@@ -980,6 +1041,42 @@ mod tests {
             height: 280,
         };
         assert_eq!(bench.asked(), [Asked::Colors, Asked::Part(part)]);
+        // Clipped highlights are neutral for the edits, not for the camera.
+        let camera = bench.decoder.sensor(SensorBuf::default(), (0, 0), 0);
+        let white = white_balance(&camera, &Params::from_develop(&develop));
+        assert_ne!(white, Some(camera.multipliers));
+        assert_eq!(*bench.decoder.neutral_for.lock().unwrap(), white);
+    }
+
+    /// The pieces shown over it have to be as bright.
+    #[test]
+    fn a_large_developed_image_brings_its_brightness() {
+        let bench = Bench::new(StandIn::default());
+        let facts = |size| match bench.make(size, Look::Developed, &bright()) {
+            Ok(Made::Pixels { image, facts, .. }) => (facts.bytes_with(&image), facts),
+            made => panic!("{made:?}"),
+        };
+        let (bytes, large) = facts(Size::Large);
+        let brightness = large.brightness.clone().expect("none");
+        let without = Facts {
+            brightness: None,
+            ..large
+        };
+        let image = PixelBuf::default();
+        let pixels = (SIZE.0 * SIZE.1 * 3) as usize;
+        assert!(brightness.bytes() > 0);
+        assert_eq!(
+            bytes,
+            pixels + without.bytes_with(&image) + brightness.bytes()
+        );
+        // It is measured again for one that was kept compressed.
+        assert_eq!(facts(Size::Large).1.brightness, None);
+        let other = Bench::new(StandIn::default());
+        let made = other.make(Size::Grid, Look::Developed, &bright());
+        let Ok(Made::Pixels { facts, .. }) = made else {
+            panic!("{made:?}");
+        };
+        assert_eq!(facts.brightness, None);
     }
 
     /// Reading takes a second, so it is not done in vain.
@@ -1171,6 +1268,7 @@ mod tests {
             cache: Cache::new(1),
             outbox: Arc::clone(&bench.tools.outbox),
             images: Mutex::new(Memory::new(1_500_000_000)),
+            closeups: Closeups::default(),
         };
         let full = |photo| (PhotoId(photo), Size::Full, Look::Original);
         let image = Arc::new(PixelBuf {
@@ -1217,6 +1315,7 @@ mod tests {
             cache: Cache::new(400_000_000),
             outbox: Arc::clone(&bench.tools.outbox),
             images: Mutex::new(Memory::new(1_500_000_000)),
+            closeups: Closeups::default(),
         };
         tools.cache.fill();
         let before = tools.cache.usage().1;

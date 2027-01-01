@@ -1,14 +1,23 @@
 //! The images held in memory.
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use culler_core::PhotoId;
 use culler_image::PixelBuf;
 
-use crate::jobs::{Facts, Look, Size};
+use crate::jobs::{Facts, Look, PIECE, Piece, PieceKey, Size, Wish};
 
 pub(crate) type ImageKey = (PhotoId, Size, Look);
+/// An image or a piece that is only still to be freed.
+pub(crate) type Dropped = Arc<dyn Any + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Image(ImageKey),
+    Piece(PieceKey),
+}
 
 /// Images up to a number of bytes, of which the least recently used go first.
 /// What was just asked for of photos on screen or next to it stays, even if it is
@@ -30,10 +39,17 @@ pub(crate) struct Memory {
     /// The bytes of images on their way from the workers.
     coming: usize,
     /// Images removed, to be freed without holding the lock.
-    dropped: Vec<Arc<PixelBuf>>,
+    dropped: Vec<Dropped>,
     images: HashMap<ImageKey, Entry>,
+    /// Of photos that are looked at closely, each with when it was last used.
+    pieces: HashMap<PieceKey, (Arc<Piece>, u64)>,
+    /// The pieces asked for in this frame or the one before, with its number, and
+    /// whether they are on screen and not only next to it.
+    asked_pieces: HashMap<PieceKey, (u64, bool)>,
+    /// What unpacked photos take in their helpers, by the numbers of those.
+    reserved: HashMap<u64, usize>,
     /// The keys by when they were last used.
-    by_age: BTreeMap<u64, ImageKey>,
+    by_age: BTreeMap<u64, Key>,
     clock: u64,
 }
 
@@ -75,6 +91,9 @@ impl Memory {
             coming: 0,
             dropped: Vec::new(),
             images: HashMap::new(),
+            pieces: HashMap::new(),
+            asked_pieces: HashMap::new(),
+            reserved: HashMap::new(),
             by_age: BTreeMap::new(),
             clock: 0,
         }
@@ -95,7 +114,7 @@ impl Memory {
         let entry = self.images.get_mut(&key)?;
         self.clock += 1;
         self.by_age.remove(&entry.last_used);
-        self.by_age.insert(self.clock, key);
+        self.by_age.insert(self.clock, Key::Image(key));
         entry.last_used = self.clock;
         Some((Arc::clone(&entry.image), entry.revision))
     }
@@ -123,7 +142,7 @@ impl Memory {
             revision,
             last_used: self.clock,
         };
-        self.by_age.insert(self.clock, key);
+        self.by_age.insert(self.clock, Key::Image(key));
         self.images.insert(key, entry);
     }
 
@@ -132,6 +151,8 @@ impl Memory {
     pub fn begin_frame(&mut self) {
         self.frame += 1;
         self.asked.retain(|_, frame| *frame + 1 >= self.frame);
+        let asked = &mut self.asked_pieces;
+        asked.retain(|_, (frame, _)| *frame + 1 >= self.frame);
     }
 
     /// Says which photos are on screen or next to it.
@@ -150,7 +171,17 @@ impl Memory {
         self.asked.insert(key, self.frame).is_none() && self.images.contains_key(&key)
     }
 
-    fn hold(&self, key: &ImageKey) -> Hold {
+    fn hold(&self, key: &Key) -> Hold {
+        let key = match key {
+            Key::Image(key) => key,
+            Key::Piece(key) => {
+                return match self.asked_pieces.get(key) {
+                    None => Hold::Free,
+                    Some((_, true)) => Hold::Shown,
+                    Some((_, false)) => Hold::Ahead,
+                };
+            }
+        };
         let (photo, size, _) = key;
         if !self.asked.contains_key(key) {
             Hold::Free
@@ -166,10 +197,14 @@ impl Memory {
 
     /// The bytes that stay within the limit whatever it is.
     pub fn held(&self) -> usize {
-        let held = self.asked.keys().filter(|key| self.hold(key) != Hold::Free);
+        let is_held = |key: &&ImageKey| self.hold(&Key::Image(**key)) != Hold::Free;
+        let held = self.asked.keys().filter(is_held);
         let images = held.filter_map(|key| self.images.get(key));
-        let bytes: usize = images.map(Entry::bytes).sum();
-        bytes + self.coming
+        let images: usize = images.map(Entry::bytes).sum();
+        let pieces = self.asked_pieces.keys();
+        let pieces = pieces.filter_map(|key| self.pieces.get(key));
+        let pieces: usize = pieces.map(|(piece, _)| piece.image.rgb.len()).sum();
+        images + pieces + self.coming + self.reserved()
     }
 
     /// Counts an image that a worker sends to the library, which may take a
@@ -184,6 +219,96 @@ impl Memory {
         self.coming = self.coming.saturating_sub(bytes);
     }
 
+    fn reserved(&self) -> usize {
+        self.reserved.values().sum()
+    }
+
+    /// Counts what a helper will keep of a photo, until `release`.
+    pub fn reserve(&mut self, number: u64, bytes: usize) {
+        self.reserved.insert(number, bytes);
+        self.trim();
+    }
+
+    pub fn release(&mut self, number: u64) {
+        self.reserved.remove(&number);
+    }
+
+    pub fn has_piece(&self, key: &PieceKey) -> bool {
+        self.pieces.contains_key(key)
+    }
+
+    /// Whether so many more pieces can be held without pushing out others that are.
+    pub fn has_room_ahead(&self, pieces: usize) -> bool {
+        self.has_room_for(pieces, 0)
+    }
+
+    /// The same with so many bytes beside them.
+    pub fn has_room_for(&self, pieces: usize, bytes: usize) -> bool {
+        const EACH: usize = (PIECE as usize + 2).pow(2) * 3;
+        self.held() + pieces * EACH + bytes <= self.limit
+    }
+
+    /// Whether pieces were asked for ahead of a photo, and all of them are there.
+    pub fn has_pieces_ahead(&self, photo: PhotoId) -> bool {
+        let asked = self.asked_pieces.iter();
+        let mut asked = asked.filter(|(key, (_, on_screen))| key.photo == photo && !on_screen);
+        let all = asked.clone().all(|(key, _)| self.has_piece(key));
+        asked.next().is_some() && all
+    }
+
+    pub fn insert_piece(&mut self, piece: Arc<Piece>) {
+        self.remove_piece(piece.key);
+        self.used += piece.image.rgb.len();
+        self.trim();
+        self.clock += 1;
+        self.by_age.insert(self.clock, Key::Piece(piece.key));
+        self.pieces.insert(piece.key, (piece, self.clock));
+    }
+
+    /// Notes that these pieces are to be shown, or may be soon if not
+    /// `on_screen`, and gives those that are there.
+    pub fn ask_pieces(
+        &mut self,
+        keys: impl IntoIterator<Item = PieceKey>,
+        on_screen: bool,
+    ) -> Vec<Arc<Piece>> {
+        let mut found = Vec::new();
+        for key in keys {
+            self.asked_pieces.insert(key, (self.frame, on_screen));
+            if let Some((piece, last_used)) = self.pieces.get_mut(&key) {
+                self.clock += 1;
+                self.by_age.remove(last_used);
+                self.by_age.insert(self.clock, Key::Piece(key));
+                *last_used = self.clock;
+                found.push(Arc::clone(piece));
+            }
+        }
+        found
+    }
+
+    /// Of how many pixels the pieces in this state of a photo are, if any are there.
+    pub fn size_of_pieces(&self, photo: PhotoId, wish: &Wish) -> Option<(u32, u32)> {
+        let of = (photo, wish.revision, wish.by);
+        let mut pieces = self.pieces.values().map(|(piece, _)| piece);
+        let found = pieces.find(|piece| (piece.key.photo, piece.key.revision, piece.key.by) == of);
+        found.map(|piece| piece.size)
+    }
+
+    fn remove_piece(&mut self, key: PieceKey) {
+        if let Some((piece, last_used)) = self.pieces.remove(&key) {
+            self.used -= piece.image.rgb.len();
+            self.by_age.remove(&last_used);
+            self.dropped.push(piece);
+        }
+    }
+
+    pub fn retain_pieces(&mut self, keep: impl Fn(&PieceKey) -> bool) {
+        let dropped: Vec<_> = self.pieces.keys().copied().filter(|k| !keep(k)).collect();
+        for key in dropped {
+            self.remove_piece(key);
+        }
+    }
+
     /// Changes the limits, but the first never beyond that of `new`.
     pub fn set_limits(&mut self, limit: usize, hard_limit: usize) {
         self.limit = limit.min(self.most);
@@ -194,7 +319,7 @@ impl Memory {
     /// Removes the least recently used images until the others are within the
     /// limits.
     fn trim(&mut self) {
-        let mut left = self.used + self.coming;
+        let mut left = self.used + self.coming + self.reserved();
         let mut dropped = Vec::new();
         for (hold, limit) in [(Hold::Free, self.limit), (Hold::Ahead, self.hard_limit)] {
             for key in self.by_age.values() {
@@ -202,13 +327,19 @@ impl Memory {
                     break;
                 }
                 if self.hold(key) == hold {
-                    left -= self.images[key].bytes();
+                    left -= match key {
+                        Key::Image(key) => self.images[key].bytes(),
+                        Key::Piece(key) => self.pieces[key].0.image.rgb.len(),
+                    };
                     dropped.push(*key);
                 }
             }
         }
         for key in dropped {
-            self.remove(key);
+            match key {
+                Key::Image(key) => self.remove(key),
+                Key::Piece(key) => self.remove_piece(key),
+            }
         }
     }
 
@@ -221,7 +352,7 @@ impl Memory {
     }
 
     /// The images removed since the last time.
-    pub fn take_dropped(&mut self) -> Vec<Arc<PixelBuf>> {
+    pub fn take_dropped(&mut self) -> Vec<Dropped> {
         std::mem::take(&mut self.dropped)
     }
 
@@ -236,11 +367,12 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jobs::Origin;
+    use crate::jobs::{Origin, Pixels};
 
     const FACTS: Facts = Facts {
         origin: Origin::File,
         marks: None,
+        brightness: None,
     };
 
     fn key(photo: u32) -> ImageKey {
@@ -276,6 +408,70 @@ mod tests {
         assert_eq!(memory.used, 70);
         memory.retain(|_| false);
         assert_eq!((memory.used, memory.by_age.len()), (0, 0));
+    }
+
+    /// Of so many bytes.
+    fn piece(column: u32, bytes: usize) -> Arc<Piece> {
+        Arc::new(Piece {
+            key: PieceKey {
+                photo: PhotoId(1),
+                revision: 1,
+                by: 1,
+                column,
+                row: 0,
+            },
+            size: (1, 1),
+            place: culler_image::Frame {
+                left: 0,
+                top: 0,
+                width: 1,
+                height: 1,
+            },
+            image: Arc::new(Pixels::new(1, 1, &vec![0; bytes]).unwrap()),
+            group: 0,
+        })
+    }
+
+    #[test]
+    fn pieces_on_screen_stay_and_those_around_go_only_in_need() {
+        let mut memory = Memory::new(1000);
+        let pieces = [0, 1, 2].map(|column| piece(column, 100));
+        let keys = pieces.each_ref().map(|piece| piece.key);
+        for piece in pieces {
+            memory.insert_piece(piece);
+        }
+        assert_eq!(memory.ask_pieces([keys[0]], true).len(), 1);
+        memory.ask_pieces([keys[1]], false);
+        assert_eq!((memory.used(), memory.held()), (300, 200));
+        let there = |memory: &Memory| keys.map(|key| memory.has_piece(&key));
+        memory.set_limits(0, 1000);
+        assert_eq!(there(&memory), [true, true, false]);
+        memory.set_limits(0, 0);
+        assert_eq!(there(&memory), [true, false, false]);
+        assert_eq!(memory.take_dropped().len(), 2);
+        // Two frames later, nobody asks for it.
+        memory.begin_frame();
+        memory.begin_frame();
+        assert_eq!(memory.held(), 0);
+        memory.insert_piece(piece(0, 70));
+        assert_eq!(memory.used(), 70);
+        memory.retain_pieces(|_| false);
+        assert_eq!((memory.used(), memory.by_age.len()), (0, 0));
+    }
+
+    #[test]
+    fn what_helpers_keep_takes_room_from_images() {
+        let mut memory = Memory::new(100);
+        memory.insert(key(0), image(60), FACTS, 1);
+        memory.reserve(1, 30);
+        assert!(memory.get(key(0)).is_some());
+        memory.reserve(2, 30);
+        assert!(memory.get(key(0)).is_none());
+        assert_eq!(memory.held(), 60);
+        assert!(!memory.has_room_ahead(1));
+        memory.release(1);
+        memory.release(1);
+        assert_eq!(memory.held(), 30);
     }
 
     #[test]

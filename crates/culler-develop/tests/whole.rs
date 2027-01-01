@@ -1,9 +1,13 @@
 //! Developing made-up photos in pieces.
 
+#[path = "support/dng.rs"]
+mod dng;
+
 use culler_develop::{
     Brightness, Geometry, Noise, Params, Sharpening, Whole, apply_geometry, develop_raw,
     develop_raw_and_brightness, noise_patches, output_size, sensor_part, white_balance, whole,
 };
+use culler_image::raw::RawFile;
 use culler_image::{Frame, PixelBuf, SENSOR_BLACK, SENSOR_RANGE, Sensor, SensorBuf};
 use culler_xmp::Crop;
 
@@ -397,6 +401,99 @@ fn pieces_are_as_bright_as_the_smaller_picture() {
             }
         }
     }
+}
+
+/// Strong crops are read with every pixel for the smaller picture, and others
+/// reduced. Either way, hair and grain stay much as they are when pieces appear
+/// over it, and they do not depend on which way it was.
+#[test]
+fn hair_and_grain_stay_when_pieces_appear() {
+    const FULL: (u32, u32) = (900, 600);
+    const EDGE: u32 = 300;
+    // Hairs of a pixel and a half in many directions, and grain of the sensor.
+    let hairs = [(); 40].map({
+        let mut i = -1.0;
+        move |()| {
+            i += 1.0;
+            let (sin, cos) = (i * 0.4_f32).sin_cos();
+            (sin, cos, i * 7.0 - 140.0)
+        }
+    });
+    let s = photo(FULL, 0.0, |x, y| {
+        let (right, down) = (x as f32 - 450.0, y as f32 - 300.0);
+        let is_hair = |&(sin, cos, at)| f32::abs(right * sin + down * cos - at) < 0.75;
+        let light = if hairs.iter().any(is_hair) {
+            0.05
+        } else {
+            0.25
+        };
+        [0, 1, 2].map(|c| light + 0.05 * noise(x, y, c) * f32::sqrt(light))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dng");
+    std::fs::write(&path, dng::dng_of(&s.pixels, &s)).unwrap();
+    let mut raw = RawFile::open(&path).unwrap();
+    let p = Params::default();
+    let white = white_balance(&s, &p).unwrap();
+    let mut read = |part: Frame, by: u32| Sensor {
+        pixels: match by {
+            1 => raw.piece(part, white, 2),
+            _ => raw.sensor_for_part(by, part, white),
+        }
+        .unwrap(),
+        origin: (part.left, part.top),
+        reduced: by,
+        neutral_for: Some(white),
+        ..s.clone()
+    };
+    // How far green usually is from what is around it.
+    let detail = |image: &PixelBuf| {
+        let at = |x: u32, y: u32| f64::from(image.rgb[((y * image.width + x) * 3 + 1) as usize]);
+        let inner = (1..image.height - 1).flat_map(|y| (1..image.width - 1).map(move |x| (x, y)));
+        let bends = inner.map(|(x, y)| {
+            let around = at(x - 1, y) + at(x + 1, y) + at(x, y - 1) + at(x, y + 1);
+            (at(x, y) - around / 4.0).powi(2)
+        });
+        (bends.sum::<f64>() / f64::from(image.width * image.height)).sqrt()
+    };
+    let found = [(596.0, true), (604.0, false)].map(|(long, is_strong)| {
+        let share = long / FULL.0 as f32 / 2.0;
+        let g = Geometry {
+            orientation: 1,
+            crop: crop(0.5 - share, 0.5 - share, 0.5 + share, 0.5 + share, 0.0),
+        };
+        let part = sensor_part(FULL, &g, EDGE);
+        assert_eq!(part.is_some(), is_strong);
+        let large = match part {
+            Some(part) => read(part, 1),
+            None => read(all(FULL), 2),
+        };
+        let (large, brightness) =
+            develop_raw_and_brightness(&large, &g, &p, Some(EDGE), true).unwrap();
+        let whole = whole(&without_pixels(&s), &g, &p, true).unwrap();
+        let places = noise_patches(FULL).into_iter().step_by(13);
+        let patches: Vec<Sensor> = places.map(|place| read(place, 1)).collect();
+        let noise = whole.noise(&patches).unwrap();
+        let part = all(whole.size(1));
+        let sensor = read(whole.sensor_frame(part, 1).unwrap(), 1);
+        let pieces = whole.develop(&brightness, &noise, &sensor, part).unwrap();
+        let upright = Geometry {
+            orientation: 1,
+            crop: None,
+        };
+        let pieces = apply_geometry(&pieces, &upright, Some(EDGE));
+        assert_eq!((pieces.width, pieces.height), (large.width, large.height));
+        let pairs = pieces.rgb.iter().zip(&large.rgb);
+        let apart: u64 = pairs.map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+        let apart = apart as f64 / large.rgb.len() as f64;
+        let (pieces, large) = (detail(&pieces), detail(&large));
+        println!("{long}: {apart:.2} levels apart, detail {large:.2} becomes {pieces:.2}");
+        assert!(apart < 8.0, "{long}: {apart}");
+        assert!((0.95..1.15).contains(&(pieces / large)), "{long}");
+        large
+    });
+    let step = found[0] / found[1];
+    assert!((0.94..1.06).contains(&step), "{step}");
 }
 
 /// The one case where they are not: noise below black is cut off in each pixel,

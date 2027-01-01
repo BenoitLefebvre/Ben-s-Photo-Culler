@@ -19,6 +19,7 @@ culler-xmp = { path = "../culler-xmp" }
 eframe.workspace = true
 fast_image_resize.workspace = true
 image = { workspace = true, features = ["jpeg"] }
+memmap2.workspace = true
 notify.workspace = true
 rustix.workspace = true
 serde.workspace = true

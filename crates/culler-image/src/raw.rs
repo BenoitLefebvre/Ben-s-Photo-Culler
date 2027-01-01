@@ -103,15 +103,6 @@ mod ffi {
             nearly_full: f32,
             dst: *mut u16,
         ) -> c_int;
-        pub fn shim_sensor_part(
-            raw: *mut Raw,
-            multipliers: *const f32,
-            left: u32,
-            top: u32,
-            width: u32,
-            height: u32,
-            dst: *mut u16,
-        ) -> c_int;
         pub fn shim_levels(
             raw: *mut Raw,
             multipliers: *const f32,
@@ -320,25 +311,11 @@ impl RawFile {
     }
 
     /// What the sensor measured in a part of [`RawInfo::frame`], with a pixel
-    /// for each of its own. Two colors of each are interpolated, for which
-    /// `multipliers` are the white balance of red, green and blue.
-    pub fn sensor_part(
-        &mut self,
-        part: Frame,
-        multipliers: [f32; 3],
-    ) -> Result<SensorBuf, ImageError> {
-        if !part.is_inside((self.info.frame.width, self.info.frame.height)) {
-            return Err(ImageError::Unsupported("not a part of the photo".into()));
-        }
-        check_multipliers(multipliers)?;
-        self.attempt(|raw| raw.read_sensor_part(part, multipliers))
-    }
-
-    /// The same for being looked at closely: the colors are filled in along edges,
-    /// so that fine lines stay whole, which takes several times as long. Clipped
-    /// highlights are neutral for `multipliers`. The part must start on even
-    /// numbers, and has exactly the pixels that the whole would have there. Up to
-    /// `threads` work on it.
+    /// for each of its own. The two colors that each lacks are filled in along
+    /// edges, so that fine lines stay whole. `multipliers` are the white balance
+    /// of red, green and blue, and clipped highlights are neutral for it. The part
+    /// must start on even numbers, and has exactly the pixels that the whole would
+    /// have there. Up to `threads` work on it.
     pub fn piece(
         &mut self,
         part: Frame,
@@ -348,11 +325,21 @@ impl RawFile {
         let frame = self.info.frame;
         check_part(part, (frame.width, frame.height))?;
         check_multipliers(multipliers)?;
-        let levels = self.attempt(|raw| raw.read_levels(part, multipliers))?;
+        let mut rgb = vec![0; part.width as usize * part.height as usize * 3];
+        let mut rest = &mut rgb[..];
+        // One for all strips.
+        let mut values = Vec::new();
+        for strip in strips(part) {
+            let (out, after) = rest.split_at_mut(strip.width as usize * strip.height as usize * 3);
+            rest = after;
+            let mut levels = self.attempt(|raw| raw.read_levels(strip, multipliers, values))?;
+            fill(&mut levels, multipliers, threads, out);
+            values = levels.values;
+        }
         Ok(SensorBuf {
             width: part.width,
             height: part.height,
-            rgb: fill(levels, multipliers, threads),
+            rgb,
         })
     }
 
@@ -443,41 +430,18 @@ impl RawFile {
         Ok(SensorBuf { width, height, rgb })
     }
 
-    fn read_sensor_part(
+    /// The balanced levels of a part and [`MARGIN`] pixels around it.
+    /// Uses the memory of `values`.
+    fn read_levels(
         &mut self,
         part: Frame,
         multipliers: [f32; 3],
-    ) -> Result<SensorBuf, ImageError> {
-        let Frame {
-            left,
-            top,
-            width,
-            height,
-        } = part;
-        let mut rgb = vec![0u16; width as usize * height as usize * 3];
-        // SAFETY: the handle is open, `multipliers` are three numbers, and
-        // `rgb` holds three samples for each pixel of the part. The shim
-        // checks that the part is inside the sensor data.
-        check(unsafe {
-            ffi::shim_sensor_part(
-                self.handle.as_ptr(),
-                multipliers.as_ptr(),
-                left,
-                top,
-                width,
-                height,
-                rgb.as_mut_ptr(),
-            )
-        })?;
-        Ok(SensorBuf { width, height, rgb })
-    }
-
-    /// The balanced levels of a part and [`MARGIN`] pixels around it.
-    fn read_levels(&mut self, part: Frame, multipliers: [f32; 3]) -> Result<Levels, ImageError> {
+        mut values: Vec<f32>,
+    ) -> Result<Levels, ImageError> {
         const AROUND: u32 = 2 * MARGIN as u32;
         let (width, height) = (part.width + AROUND, part.height + AROUND);
         let corner = |at: u32| at as i32 - MARGIN as i32;
-        let mut values = vec![0.0; width as usize * height as usize];
+        values.resize(width as usize * height as usize, 0.0);
         let mut colors = [0; 4];
         // SAFETY: the handle is open, `multipliers` are three numbers, and there
         // is room for one number for each pixel and for four colors.
@@ -540,6 +504,30 @@ impl Drop for RawFile {
         // SAFETY: the handle came from shim_open and is closed only here.
         unsafe { ffi::shim_close(self.handle.as_ptr()) }
     }
+}
+
+/// The most pixels that are filled in at a time, which takes their levels
+/// beside the result.
+const STRIP: u32 = 4_000_000;
+
+/// What filling in the colors of a part takes at most, with the result.
+pub(crate) fn part_bytes(part: Frame) -> u64 {
+    /// What all threads work on at a time, which takes 24 bytes for each.
+    const AT_WORK: u64 = 3_300_000;
+    let pixels = u64::from(part.width) * u64::from(part.height);
+    6 * pixels + 4 * pixels.min(u64::from(STRIP)) + 24 * pixels.min(AT_WORK)
+}
+
+/// A part from top to bottom, each strip with an even number of rows.
+fn strips(part: Frame) -> impl Iterator<Item = Frame> {
+    let rows = ((STRIP / part.width) & !1).max(2);
+    (0..part.height)
+        .step_by(rows as usize)
+        .map(move |done| Frame {
+            top: part.top + done,
+            height: rows.min(part.height - done),
+            ..part
+        })
 }
 
 fn open_handle(path: &CStr) -> Result<(NonNull<ffi::Raw>, RawInfo), ImageError> {
@@ -646,7 +634,9 @@ fn exif_orientation(flip: i32) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use super::{STRIP, part_bytes, strips};
     use super::{check, exif_orientation, ffi};
+    use crate::Frame;
     use crate::ImageError;
     use std::mem::{offset_of, size_of};
 
@@ -712,5 +702,36 @@ mod tests {
         // SAFETY: the shim writes as many values as it returns, and has 26.
         assert_eq!(unsafe { ffi::shim_layout(cpp.as_mut_ptr()) }, cpp.len());
         assert_eq!(rust, cpp);
+    }
+
+    #[test]
+    fn strips_make_up_the_part() {
+        for (top, width, height) in [(6, 5200, 5384), (0, 1, 1), (2, 12_000, 2300), (0, 9000, 3)] {
+            let part = Frame {
+                left: 4,
+                top,
+                width,
+                height,
+            };
+            let mut next = top;
+            for strip in strips(part) {
+                assert_eq!((strip.left, strip.width, strip.top), (4, width, next));
+                assert!(strip.top.is_multiple_of(2) && strip.height > 0);
+                assert!(strip.width * strip.height <= STRIP);
+                next += strip.height;
+            }
+            assert_eq!(next, top + height);
+        }
+        let part = |width, height| Frame {
+            left: 0,
+            top: 0,
+            width,
+            height,
+        };
+        assert_eq!(part_bytes(part(1000, 1000)), 34_000_000);
+        assert_eq!(
+            part_bytes(part(5000, 5000)),
+            150_000_000 + 16_000_000 + 79_200_000
+        );
     }
 }

@@ -784,6 +784,7 @@ dependencies = [
  "fast_image_resize",
  "image",
  "libc",
+ "memmap2",
  "notify",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -820,6 +821,7 @@ dependencies = [
  "image",
  "libc",
  "rayon",
+ "tempfile",
 ]
 
 [[package]]
