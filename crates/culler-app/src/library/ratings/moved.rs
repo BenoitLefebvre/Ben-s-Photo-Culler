@@ -12,7 +12,7 @@ use culler_core::{FileKind, Photo, kind_of};
 use culler_xmp::Change;
 
 use super::super::held::Held;
-use super::super::track::Reason;
+use super::super::track::{Given, Reason};
 use super::{Before, Load, Ratings, Retry, Track, add, error_line, extensions, lose};
 use crate::moved::Moved;
 
@@ -102,7 +102,7 @@ impl Ratings {
         for (Moved { from, to }, (track, lost)) in moved.iter().zip(taken) {
             let now = to.as_ref().map_or(from, |to| &to.primary);
             if let Some(lost) = lost {
-                lose(&mut self.lost, now, &lost.change, &lost.reason, lost.file);
+                lose(&mut self.lost, now, &lost.change, &lost.reason, lost.given);
             }
             match (track, to) {
                 (Some(mut track), Some(to)) => {
@@ -162,7 +162,7 @@ impl Ratings {
                 known.note_replaced(raw);
             }
             // That was given for the JPEG.
-            self.add_change(raw, &change, None);
+            self.add_change(raw, &change, Given::Unclear);
         }
         // Its sidecar is read again, to compare them, and since it can have changed.
         self.reload(raw);
@@ -183,7 +183,7 @@ impl Ratings {
             // The folder scan was faster. What was changed there is newer.
             known.is_frozen |= track.is_frozen;
             known.given = match (known.is_pending(), track.is_pending()) {
-                (true, true) => known.given.filter(|file| Some(*file) == track.given),
+                (true, true) => known.given.with(track.given),
                 (true, false) => known.given,
                 (false, _) => track.given,
             };

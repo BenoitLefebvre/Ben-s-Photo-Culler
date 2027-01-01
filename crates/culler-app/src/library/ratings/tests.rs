@@ -593,7 +593,7 @@ fn what_was_refused_is_not_tried_again() {
         &failed,
         &change,
         "Why.",
-        Some(FILE),
+        Some(Given::File(FILE.0, FILE.1)),
     );
     let lost = [Held::new(&failed, FILE, None, &change)];
     assert_eq!(fixture.ratings.lost(), lost);

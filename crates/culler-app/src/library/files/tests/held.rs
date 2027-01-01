@@ -1399,3 +1399,46 @@ fn a_note_that_is_outdated_when_it_is_read_does_not_stay() {
     assert_eq!(desk.stars_of("b"), rate(5).rating);
     assert_eq!(desk.errors_with("b.cr3"), 1, "{:?}", desk.library.errors());
 }
+
+/// The rating could not be saved after the crash. By the end of the app it could be, but
+/// another app has given a newer one meanwhile. What is given in this run is then not
+/// tried again either, as both are told together.
+#[test]
+fn a_rating_of_a_crash_is_not_tried_again_at_the_end() {
+    use std::os::unix::fs::PermissionsExt;
+    for has_label in [false, true] {
+        let rated = ("in/a.cr3", &[][..], 1, rate(4), 1);
+        let mut desk = left_behind(&[("in/a.cr3", "a", 1)], &[rated]);
+        let folder = desk.path("in");
+        let allow = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o555);
+        desk.start_again("in");
+        desk.until(|library| (!library.errors().is_empty()).then_some(()));
+        if has_label {
+            let ids = desk.listed(1);
+            let label = Some(Some(Label::Red));
+            desk.library.mark(
+                &ids,
+                Change {
+                    rating: None,
+                    label,
+                },
+            );
+            desk.until(|library| (library.errors().len() == 2).then_some(()));
+        }
+        desk.library.shutdown();
+        allow(0o755);
+        fs::write(desk.path("in/a.xmp"), super::edges::sidecar(2, "CR3")).unwrap();
+        for _ in 0..2 {
+            desk.library.save_again();
+            assert_eq!(rating_in(&desk.path("in/a.xmp")), Some(Rating::Stars(2)));
+            let unsaved = desk.library.unsaved();
+            assert_eq!(unsaved.len(), 1);
+            assert_eq!(unsaved[0].change.rating, rate(4).rating);
+            assert_eq!(unsaved[0].change.label.is_some(), has_label);
+            let reason = unsaved[0].reason.as_deref().unwrap();
+            assert!(reason.contains("before the app was cut off"), "{reason}");
+            assert!(!reason.contains("read-only"), "{reason}");
+        }
+    }
+}

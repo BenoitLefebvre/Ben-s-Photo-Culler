@@ -32,13 +32,16 @@ use culler_xmp::{Change, XmpData};
 
 use super::held::{Held, Marks, Waiting};
 use super::track::{
-    Before, Embedded, Load, Noted, Retry, Source, Track, add, label_in, remove_settled,
+    Before, Embedded, Given, Load, Noted, Retry, Source, Track, add, label_in, remove_settled,
 };
 use crate::sidecars::{SidecarEvent, SidecarStore};
 
 /// How many loads the store has at a time. Few enough that a photo the user is
 /// waiting for soon has its turn, enough to keep the store busy between polls.
 const LOADS: usize = 128;
+
+/// Why a change is not tried again.
+pub(super) const UNCLEAR: &str = "It is not certain any more which photo this was given for.";
 
 /// A photo whose sidecar should be tried again, the number of this retry, and
 /// the time from which to wait.
@@ -84,9 +87,8 @@ pub(super) struct Ratings {
 struct Lost {
     change: Change,
     reason: String,
-    /// The size and date of the main file that it was given for. `None` if it must not be
-    /// tried again: that is not certain, or the sidecar has something newer.
-    file: Option<(u64, SystemTime)>,
+    /// `None` if the app has refused it on purpose.
+    given: Option<Given>,
 }
 
 /// What is different since the last time it was taken.
@@ -346,16 +348,18 @@ impl Ratings {
         if let Some(track) = self.by_photo.get_mut(primary) {
             track.note_change(change);
         }
-        self.add_change(primary, change, Some(file));
+        self.add_change(primary, change, Given::File(file.0, file.1));
     }
 
-    fn add_change(&mut self, primary: &Path, change: &Change, file: Option<(u64, SystemTime)>) {
+    fn add_change(&mut self, primary: &Path, change: &Change, given: Given) {
         let Some(track) = self.by_photo.get_mut(primary) else {
             return;
         };
         if *change != Change::default() {
-            let is_certain = !track.is_pending() || track.given == file;
-            track.given = file.filter(|_| is_certain);
+            track.given = match track.is_pending() {
+                true => track.given.with(given),
+                false => given,
+            };
         }
         let before = track.current();
         if change.rating.is_some() && before.rating.is_none() {
@@ -561,7 +565,13 @@ impl Ratings {
                     if let Some(on_disk) = &on_disk {
                         remove_settled(&mut change, on_disk);
                     }
-                    lose(&mut self.lost, &primary, &change, &message, track.given);
+                    lose(
+                        &mut self.lost,
+                        &primary,
+                        &change,
+                        &message,
+                        Some(track.given),
+                    );
                     track.problem = Some(message);
                 }
                 if is_newest {
@@ -604,7 +614,7 @@ impl Ratings {
                         track.update_shown();
                         self.news.refused.push(primary.clone());
                         let error = format!("The change was not saved. {message}");
-                        lose(&mut self.lost, &primary, &change, &error, track.given);
+                        lose(&mut self.lost, &primary, &change, &error, Some(track.given));
                         self.news.errors.push(error_line(&primary, &error));
                     }
                     Retry::Scheduled(_) | Retry::Used => {}
@@ -735,7 +745,8 @@ impl Ratings {
         let (mut change, newer) = (held.change(), track.pending());
         change.rating = change.rating.filter(|_| newer.rating.is_none());
         change.label = change.label.filter(|_| newer.label.is_none());
-        self.add_change(primary, &change, Some(held.file()));
+        let (size, modified) = held.file();
+        self.add_change(primary, &change, Given::File(size, modified));
         self.note_waiting(primary, held.file());
     }
 
@@ -795,7 +806,7 @@ impl Ratings {
                 before: left.before.clone(),
                 run: Some(left.run),
             });
-            self.add_change(primary, &change, Some(left.file()));
+            self.add_change(primary, &change, Given::Earlier);
         }
         let reason = "This was given before the app was cut off. The sidecar has something else \
                       since then, which stays.";
@@ -929,11 +940,26 @@ impl Ratings {
         self.lost.clear();
     }
 
-    /// What was given up and can be tried again, if its photo is still the same.
-    pub fn lost(&self) -> Vec<Held> {
-        let lost = self.lost.iter();
-        lost.filter_map(|(primary, lost)| Some(Held::new(primary, lost.file?, None, &lost.change)))
-            .collect()
+    /// What was given up and can be tried again, if its photo is still the same. The
+    /// user is told why the rest is not, unless the app has said so when it refused it.
+    pub fn lost(&mut self) -> Vec<Held> {
+        let mut again = Vec::new();
+        for (primary, lost) in &mut self.lost {
+            lost.reason = match lost.given {
+                Some(Given::File(size, modified)) => {
+                    again.push(Held::new(primary, (size, modified), None, &lost.change));
+                    continue;
+                }
+                Some(Given::Earlier) => {
+                    "This was given before the app was cut off. The sidecar can have something \
+                     newer since then, so it is not tried again."
+                }
+                Some(Given::Unclear) => UNCLEAR,
+                None => continue,
+            }
+            .into();
+        }
+        again
     }
 
     /// Why what was given up is still not saved.
@@ -957,7 +983,7 @@ impl Ratings {
     /// was given for. What was given since then stays.
     pub fn save_lost(&mut self, primary: &Path, id: PhotoId, photo: &Photo) {
         let Some(Lost {
-            mut change, file, ..
+            mut change, given, ..
         }) = self.lost.remove(primary)
         else {
             return;
@@ -974,7 +1000,7 @@ impl Ratings {
         let newer = newer.unwrap_or_default();
         change.rating = change.rating.filter(|_| newer.rating.is_none());
         change.label = change.label.filter(|_| newer.label.is_none());
-        self.add_change(now, &change, file);
+        self.add_change(now, &change, given.unwrap_or(Given::Unclear));
     }
 
     /// Makes the last attempts now, for changes that wait for something.
@@ -1017,18 +1043,17 @@ fn lose(
     photo: &Path,
     change: &Change,
     reason: &str,
-    file: Option<(u64, SystemTime)>,
+    given: Option<Given>,
 ) {
     if *change != Change::default() {
         let lost = lost.entry(photo.to_owned()).or_insert_with(|| Lost {
             change: Change::default(),
             reason: String::new(),
-            file,
+            given,
         });
         add(&mut lost.change, change);
         reason.clone_into(&mut lost.reason);
-        // Of two files, or not certain.
-        lost.file = lost.file.filter(|known| Some(*known) == file);
+        lost.given = lost.given.zip(given).map(|(old, new)| old.with(new));
     }
 }
 

@@ -1,5 +1,7 @@
 //! A note for the next start about ratings that could not be saved at the end.
 
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -11,7 +13,8 @@ use tempfile::NamedTempFile;
 
 use crate::files::flush;
 use crate::library::{UnsavedChange, io_reason};
-use crate::numbers::count;
+use crate::numbers::{count, plural};
+use crate::platform;
 use crate::theme::label_name;
 
 pub struct Unsaved {
@@ -109,17 +112,25 @@ pub enum Answer {
 /// Shows the question and waits for the answer, but not for good.
 pub type Ask = Arc<dyn Fn(&Question) -> Answer + Send + Sync>;
 
+/// The question as a message of the system, on the screen. Not for tests.
+pub fn system_message() -> Ask {
+    Arc::new(platform::ask_at_end)
+}
+
 /// How many photos the question names.
 const NAMED: usize = 10;
+/// How many different reasons it gives.
+const REASONS: usize = 3;
+/// Why something is not saved that was not given up.
+const TOO_LATE: &str = "The app closed before this was saved.";
 
 /// `told` is what the note would say besides `lost`, and `error` is why there is none.
 pub fn question(lost: &[UnsavedChange], told: &[String], error: &io::Error) -> Question {
-    let mut lines: Vec<_> = lost
+    let names = names(lost);
+    let mut lines: Vec<_> = names
         .iter()
-        .map(|lost| {
-            let name = lost.photo.file_name().unwrap_or(lost.photo.as_os_str());
-            format!("{}: {}", name.to_string_lossy(), marks_of(&lost.change))
-        })
+        .zip(lost)
+        .map(|(name, lost)| format!("{name}: {}", marks_of(&lost.change)))
         .chain(told.iter().cloned())
         .collect();
     let more = lines.len().saturating_sub(NAMED);
@@ -128,7 +139,6 @@ pub fn question(lost: &[UnsavedChange], told: &[String], error: &io::Error) -> Q
         lines.push(format!("and {} more", count(more)));
     }
     let list = lines.join("\n");
-    let reason = lost.iter().find_map(|lost| lost.reason.as_deref());
     let note = format!(
         "The list for the next start could not be written either: {}.",
         io_reason(error)
@@ -142,9 +152,18 @@ pub fn question(lost: &[UnsavedChange], told: &[String], error: &io::Error) -> Q
             ),
         };
     }
-    let why = match reason {
-        Some(reason) => format!("{reason} {note}"),
-        None => format!("They were still being saved. {note}"),
+    let why = match &reasons(lost)[..] {
+        [] => note,
+        [(reason, _)] => format!("{reason} {note}"),
+        all => {
+            let (said, rest) = all.split_at(all.len().min(REASONS));
+            let said = said.iter().map(|(reason, n)| (reason.as_str(), *n));
+            let rest = rest.iter().map(|(_, n)| n).sum();
+            let rest = (rest > 0).then_some(("other reasons.", rest));
+            let all = said.chain(rest);
+            let all = all.map(|(reason, n)| format!("{}: {reason}\n", plural(n, "photo")));
+            format!("{}\n{note}", all.collect::<String>())
+        }
     };
     let blocks = [
         "If Ben's Photo Culler quits now, these are lost:",
@@ -161,6 +180,55 @@ pub fn question(lost: &[UnsavedChange], told: &[String], error: &io::Error) -> Q
     }
 }
 
+/// What each photo is called: by its folder too if another one has the same name.
+fn names(lost: &[UnsavedChange]) -> Vec<String> {
+    let text = |path: &Path| {
+        path.file_name()
+            .unwrap_or(path.as_os_str())
+            .display()
+            .to_string()
+    };
+    let ways = lost.iter().map(|lost| {
+        let name = text(&lost.photo);
+        let folder = lost.photo.parent().unwrap_or(Path::new(""));
+        let near = format!("{name} in “{}”", text(folder));
+        let full = format!("{name} in “{}”", folder.display());
+        [name, near, full]
+    });
+    let ways: Vec<_> = ways.collect();
+    let mut counts = HashMap::new();
+    for way in ways.iter().flatten() {
+        *counts.entry(way.clone()).or_insert(0) += 1;
+    }
+    let only = |ways: [String; 3]| {
+        let [_, _, full] = &ways;
+        let full = full.clone();
+        ways.into_iter()
+            .find(|way| counts[way] == 1)
+            .unwrap_or(full)
+    };
+    ways.into_iter().map(only).collect()
+}
+
+/// Each reason with the number of photos that it is for, the most common first. That
+/// each names its own sidecar makes no difference.
+fn reasons(lost: &[UnsavedChange]) -> Vec<(String, usize)> {
+    let mut all: Vec<(String, usize)> = Vec::new();
+    for lost in lost {
+        let mut reason = lost.reason.clone().unwrap_or_else(|| TOO_LATE.into());
+        let names = [lost.photo.file_stem(), lost.photo.file_name()];
+        for name in names.into_iter().flatten() {
+            reason = reason.replace(&format!("“{}.xmp”", name.display()), "the sidecar");
+        }
+        match all.iter_mut().find(|(known, _)| *known == reason) {
+            Some((_, count)) => *count += 1,
+            None => all.push((reason, 1)),
+        }
+    }
+    all.sort_by_key(|(_, count)| Reverse(*count));
+    all
+}
+
 /// The line of the note about one photo: enough to find it and rate it again.
 pub fn line(lost: &UnsavedChange) -> String {
     let reason = lost.reason.as_deref();
@@ -168,7 +236,7 @@ pub fn line(lost: &UnsavedChange) -> String {
         "{}: {}. {}",
         lost.photo.display(),
         marks_of(&lost.change),
-        reason.unwrap_or("The app closed before this was saved.")
+        reason.unwrap_or(TOO_LATE)
     )
 }
 
@@ -292,7 +360,7 @@ mod tests {
     fn the_question_has_words_for_all_that_the_note_would_say() {
         let full = io::Error::from(ErrorKind::StorageFull);
         let text = question(&[lost(1, None)], &[], &full).text;
-        assert!(text.contains("still being saved"), "{text}");
+        assert!(text.contains("closed before this was saved"), "{text}");
         // Only the fact is known.
         let text = question(&[], &[], &full).text;
         assert!(text.contains("quits now, they are lost."), "{text}");
@@ -300,5 +368,64 @@ mod tests {
         let Question { title, text } = question(&[], &told, &full);
         assert_eq!(title, "Some ratings are in another sidecar");
         assert!(text.contains(&told[0]) && !text.contains("lost"), "{text}");
+    }
+
+    #[test]
+    fn photos_of_the_same_name_are_told_apart() {
+        let full = io::Error::from(ErrorKind::StorageFull);
+        let at = |photo: &str| UnsavedChange {
+            photo: photo.into(),
+            ..lost(0, Some("Why."))
+        };
+        let all = ["/one/a.jpg", "/two/a.jpg", "/two/b.jpg"].map(at);
+        let text = question(&all, &[], &full).text;
+        let list = "\na.jpg in “one”: 3 stars\na.jpg in “two”: 3 stars\nb.jpg: 3 stars\n";
+        assert!(text.contains(list), "{text}");
+        // Also their folders can have the same name.
+        let all = ["/one/raw/a.jpg", "/two/raw/a.jpg", "/x/a.jpg"].map(at);
+        let text = question(&all, &[], &full).text;
+        let list = "\na.jpg in “/one/raw”: 3 stars\na.jpg in “/two/raw”: 3 stars\n\
+                    a.jpg in “x”: 3 stars\n";
+        assert!(text.contains(list), "{text}");
+        // One of them is not shown.
+        let mut all: Vec<_> = (1..11).map(|n| lost(n, None)).collect();
+        all.insert(0, at("/one/a.jpg"));
+        all.push(at("/two/a.jpg"));
+        let text = question(&all, &[], &full).text;
+        assert!(text.contains("a.jpg in “one”: 3 stars\n"), "{text}");
+    }
+
+    #[test]
+    fn each_reason_is_said_with_how_many_photos_it_is_for() {
+        let full = io::Error::from(ErrorKind::StorageFull);
+        let failed = |n: usize, why: &str| {
+            lost(
+                n,
+                Some(&format!("The change to “p{n}.xmp” was not saved: {why}.")),
+            )
+        };
+        // The same but for the name of the sidecar.
+        let same = [
+            failed(1, "the drive is full"),
+            failed(2, "the drive is full"),
+        ];
+        let text = question(&same, &[], &full).text;
+        let why = "\n\nThe change to the sidecar was not saved: the drive is full. The list for";
+        assert!(text.contains(why), "{text}");
+
+        let mut all = vec![failed(0, "it is locked")];
+        all.extend(same);
+        all.push(lost(3, None));
+        let text = question(&all, &[], &full).text;
+        let why = "\n\n2 photos: The change to the sidecar was not saved: the drive is full.\n\
+                   1 photo: The change to the sidecar was not saved: it is locked.\n\
+                   1 photo: The app closed before this was saved.\n\nThe list for";
+        assert!(text.contains(why), "{text}");
+        all.extend([failed(4, "it is a link"), failed(5, "it is damaged")]);
+        let text = question(&all, &[], &full).text;
+        assert!(
+            text.contains("\n2 photos: other reasons.\n\nThe list for"),
+            "{text}"
+        );
     }
 }

@@ -65,6 +65,28 @@ impl Source {
     }
 }
 
+/// What a change that is not saved was given for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Given {
+    /// A main file of this size and date, in this run.
+    File(u64, SystemTime),
+    /// Some of it was given in a run before this one, so a sidecar can have something
+    /// newer.
+    Earlier,
+    /// Two files, or it is not certain which.
+    Unclear,
+}
+
+impl Given {
+    pub fn with(self, other: Self) -> Self {
+        match (self, other) {
+            _ if self == other => self,
+            (Self::Earlier, _) | (_, Self::Earlier) => Self::Earlier,
+            _ => Self::Unclear,
+        }
+    }
+}
+
 pub(super) struct Track {
     pub id: PhotoId,
     /// False once the photo is gone from the open folder.
@@ -117,9 +139,8 @@ pub(super) struct Track {
     pub later: Change,
     /// Changes the store has, but has neither saved nor given up.
     pub sent: Change,
-    /// The size and date of the main file that all these changes were given for, if that
-    /// is certain.
-    pub given: Option<(u64, SystemTime)>,
+    /// What all these changes were given for.
+    pub given: Given,
     /// The number of the last change handed to the store for `path`.
     pub newest: u64,
     pub rating_before: Source,
@@ -211,7 +232,7 @@ impl Track {
             is_doubtful: false,
             later: Change::default(),
             sent: Change::default(),
-            given: None,
+            given: Given::Unclear,
             newest: 0,
             rating_before: Source::Nobody,
             label_before: Source::Nobody,

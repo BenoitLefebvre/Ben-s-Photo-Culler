@@ -642,6 +642,6 @@ fn a_drive_that_is_away_when_tried_again_loses_nothing() {
         assert!(!fixture.path("a.xmp").exists());
         let note = note(&fixture).unwrap();
         assert!(note.contains("a.jpg: 3 stars"), "{note}");
-        assert!(note.contains("drive was disconnected"), "{note}");
+        assert!(note.contains("could not be reached in time"), "{note}");
     }
 }

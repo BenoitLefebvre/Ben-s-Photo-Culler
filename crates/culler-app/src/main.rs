@@ -1,5 +1,8 @@
 //! The culling application.
 
+use culler_app::app::{Config, run};
+use culler_app::unsaved::system_message;
+
 fn main() -> eframe::Result {
-    culler_app::app::run(culler_app::app::Config::from_environment())
+    run(Config::from_environment(system_message()))
 }

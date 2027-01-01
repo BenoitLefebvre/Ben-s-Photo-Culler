@@ -625,12 +625,12 @@ impl Library {
                     self.ratings.save_lost(&primary, id, &photo);
                     continue;
                 }
-                Place::Away => "The folder is missing, or the drive was disconnected.",
+                Place::Away => "Its folder or drive could not be reached in time.",
                 Place::Gone => {
                     "The photo was moved, renamed or deleted, or it was changed or is another one \
                      by now."
                 }
-                Place::Unclear => "It is not certain any more which photo this was given for.",
+                Place::Unclear => ratings::UNCLEAR,
             };
             self.ratings.keep_lost(&primary, reason);
         }

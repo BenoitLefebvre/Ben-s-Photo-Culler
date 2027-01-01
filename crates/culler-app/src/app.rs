@@ -97,8 +97,9 @@ pub struct Config {
 impl Config {
     /// Reads files, so it has to be called before the window opens.
     ///
-    /// `CULLER_CONFIG_DIR` replaces the usual folder.
-    pub fn from_environment() -> Self {
+    /// `CULLER_CONFIG_DIR` replaces the usual folder. Only the app itself asks with
+    /// `unsaved::system_message`, which shows on the screen.
+    pub fn from_environment(ask_at_end: Ask) -> Self {
         let usual = platform::folders();
         let chosen = std::env::var_os("CULLER_CONFIG_DIR").filter(|value| !value.is_empty());
         let config_folder = chosen.map_or_else(
@@ -123,7 +124,7 @@ impl Config {
         }
         Self {
             unsaved: Unsaved::open(config_folder.join("unsaved.txt")),
-            ask_at_end: Arc::new(platform::ask_at_end),
+            ask_at_end,
             problem: missing_decoder(&decoder),
             library: LibraryConfig {
                 journal: Some(config_folder.join("file-work.jsonl")),
