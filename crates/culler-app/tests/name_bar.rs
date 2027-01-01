@@ -21,7 +21,15 @@ use window::Window;
 /// As high as that of the user's other app.
 const HEIGHT: f32 = 52.0;
 const SHORTCUTS: &str = "Keyboard shortcuts (?)";
-const VERSION: &str = "Version 0.20";
+const VERSION: &str = short(concat!("Version ", env!("CARGO_PKG_VERSION")));
+
+/// Without a third number that is zero.
+const fn short(version: &str) -> &str {
+    match version.as_bytes() {
+        [start @ .., b'.', b'0'] => version.split_at(start.len()).0,
+        _ => version,
+    }
+}
 
 fn photos() -> Fixture {
     Fixture::with(&["a.jpg", "b.jpg"])

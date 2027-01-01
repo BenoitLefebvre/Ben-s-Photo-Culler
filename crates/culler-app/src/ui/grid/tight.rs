@@ -13,7 +13,7 @@ use eframe::egui::{
 use super::rows::GAP;
 use super::{Action, describe, fit, paint_image, respond};
 use crate::app::CullerApp;
-use crate::library::{ImageState, Size};
+use crate::library::Size;
 use crate::textures::Fine;
 use crate::theme;
 use crate::ui::{inspect, marks, plate, stacks};
@@ -108,8 +108,7 @@ pub fn show(
         Some(grid) => app.note_shape(ui.ctx(), id, grid.resolution()),
         None => {
             // One that failed, for whatever reason, is not waited for.
-            let state = app.library.image(id, Size::Grid, look);
-            app.grid.lacks_thumbnail |= state == ImageState::Loading;
+            app.grid.lacks_thumbnail |= !app.library.has_failed(id, Size::Grid, look);
         }
     }
     let shape = app.shape_of_place(id);
