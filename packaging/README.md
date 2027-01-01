@@ -149,6 +149,16 @@ The workflow then unpacks the result elsewhere, decodes a made-up JPEG, HEIC, AV
 and DNG with its helper, and opens the app with them. The picture of the window is
 beside the package.
 
+Then it fetches five public RAW files, from Canon, Fujifilm, Nikon, Sony and Leica,
+and compares what becomes of them with what a Mac makes of them. All are CC0;
+`crates/culler-develop/tests/public_raws/files.txt` has their addresses. GitHub keeps
+them, so that the site is asked rarely. To do the same elsewhere:
+
+```
+packaging/public-raws.sh path/to/folder
+CULLER_PUBLIC_RAWS=path/to/folder cargo test -p culler-develop --test public_raws -- --ignored --nocapture
+```
+
 Linux programs need the glibc of the system they were built on, or a later one, so
 they are built on the oldest one that GitHub has. On Windows, the runtime of
 Microsoft's compiler is inside the programs and libraries: the GPL does not let a

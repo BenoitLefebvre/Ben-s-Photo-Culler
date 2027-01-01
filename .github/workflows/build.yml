@@ -202,3 +202,84 @@ jobs:
             ~/.cargo/registry
             target
           key: ${{ steps.packages.outputs.cache-primary-key }}
+
+  # Files of real cameras, which are public and come from elsewhere. They have to
+  # look as on a Mac, which has written down what it makes of them.
+  cameras:
+    needs: build
+    # Also if a test has failed there: this only takes the libraries from it.
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      # One after the other, so that the second one finds the files of the first.
+      max-parallel: 1
+      matrix:
+        os: [ubuntu-22.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+
+      - name: Kept libraries
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native
+          key: native-${{ matrix.os }}-${{ hashFiles('packaging/native.sh', 'packaging/native/**') }}
+          fail-on-cache-miss: true
+
+      - name: Where the libraries are
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            native=$(cygpath -m "$CULLER_NATIVE")
+            # The package's own script would ask for vcpkg.
+            printf '%s\n' '[target.x86_64-pc-windows-msvc.heif]' 'rustc-link-lib = ["heif"]' \
+              "rustc-link-search = [\"$native/lib\"]" >>"${CARGO_HOME:-$HOME/.cargo}/config.toml"
+            cygpath -w "$CULLER_NATIVE/bin" >>"$GITHUB_PATH"
+          else
+            echo "PKG_CONFIG_PATH=$CULLER_NATIVE/lib/pkgconfig" >>"$GITHUB_ENV"
+            echo "LD_LIBRARY_PATH=$CULLER_NATIVE/lib" >>"$GITHUB_ENV"
+          fi
+
+      - name: Kept packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ matrix.os }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml') }}
+          restore-keys: cargo-${{ matrix.os }}-
+
+      - name: Kept photos
+        id: photos
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: public-raws
+          key: public-raws-${{ hashFiles('crates/culler-develop/tests/public_raws/files.txt') }}
+          enableCrossOsArchive: true
+
+      # Checks those that are there as well.
+      - name: Photos
+        run: packaging/public-raws.sh public-raws
+
+      - name: Keep the photos
+        if: steps.photos.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: public-raws
+          key: ${{ steps.photos.outputs.cache-primary-key }}
+          enableCrossOsArchive: true
+
+      - name: Compare with a Mac
+        run: |
+          CULLER_PUBLIC_RAWS=$PWD/public-raws cargo test --locked -p culler-develop \
+            --test public_raws -- --ignored --nocapture
