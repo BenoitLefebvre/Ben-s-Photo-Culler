@@ -9,6 +9,7 @@ use std::sync::Mutex;
 
 use culler_app::app::{Config, Mode};
 use culler_app::files::{How, Order, TrashCan};
+use culler_app::ui_zoom::LEAST_WINDOW;
 use culler_core::files::{FilePlan, OnClash, Work};
 use culler_core::{PhotoId, Section, Value};
 use eframe::egui::{
@@ -363,6 +364,40 @@ fn moves_and_copies_are_told_the_same_way() {
     assert!(!has(&window, "photos moved."));
     // Nothing of it was undone by that.
     assert_eq!(names(&fixture, "p"), 1);
+}
+
+#[test]
+fn files_that_a_move_leaves_behind_are_told() {
+    let videos = "The video of 2 Live Photos stayed in the old folder, such as “p0000.MOV”.";
+    let shared = "1 file stayed in the old folder, because two photos have its name: “p0002.acr”.";
+    for (how, is_told) in [(How::Move, true), (How::Copy, false)] {
+        let fixture = many(3);
+        for name in ["p0000.MOV", "p0001.MOV", "p0002.acr", "unrelated.MOV"] {
+            fixture.write(name, "video");
+        }
+        let image = jpeg(&RgbImage::from_pixel(8, 8, Rgb(RED)), None);
+        fixture.write("p0002.png", image);
+        let other = Fixture::new();
+        let mut window = loaded(&fixture, 4);
+        window.harness.set_size(LEAST_WINDOW);
+        let all = ids(&mut window);
+        let to = other.folder.path().to_owned();
+        start(&mut window, &all, Order::Transfer { to, how });
+        until_done(&mut window);
+        window.harness.run_steps(3);
+        for text in [videos, shared] {
+            assert_eq!(has(&window, text), is_told, "{text}");
+        }
+        if is_told {
+            let text = window.harness.get_by_label_contains(videos).rect();
+            let screen = Rect::from_min_size(Default::default(), LEAST_WINDOW);
+            assert!(screen.contains_rect(text), "{text:?}");
+            window.press_with(CMD, Key::Z);
+            until_done(&mut window);
+            assert!(!has(&window, "stayed in the old folder"));
+        }
+        assert!(fixture.path("p0001.MOV").exists() && fixture.path("p0002.acr").exists());
+    }
 }
 
 #[test]

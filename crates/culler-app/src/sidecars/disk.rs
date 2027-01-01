@@ -7,7 +7,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -25,6 +25,8 @@ const ATTEMPTS: u32 = 5;
 /// The first pause between attempts. Later ones are longer. All together must
 /// stay under half a second, since other sidecars wait meanwhile.
 const PAUSE: Duration = Duration::from_millis(40);
+
+const LARGEST: u64 = culler_core::LARGEST_SIDECAR;
 
 /// Temporary files are named `.NAME.xmp.RANDOM.culler-tmp`, so that two
 /// writers never touch each other's.
@@ -53,6 +55,13 @@ pub(super) enum Problem {
     Io(io::Error),
     Link,
     NotAFile,
+    /// It has more than [`LARGEST`].
+    TooLarge,
+    /// The photo has no sidecar of its own, and this one that may be its cannot be
+    /// used for the reason given.
+    Shared(PathBuf, Box<Problem>),
+    /// It could not be read, and can be now. The folder has to be read again.
+    Readable,
     /// The file changed during every attempt.
     Busy,
     /// The file has no content, but had some a moment ago or is about to.
@@ -93,6 +102,9 @@ impl Problem {
             }
             Self::Link => "it is a link to another file",
             Self::NotAFile => "it is not a regular file",
+            Self::TooLarge => "the file is too large for a sidecar",
+            Self::Shared(_, problem) => problem.reason(),
+            Self::Readable => "it can be read again; press Cmd + R first",
             Self::Busy => "another app keeps changing the file",
             Self::Emptied => "the file was just emptied, and another app may be saving it",
             Self::Foreign => "it belongs to another photo",
@@ -161,7 +173,20 @@ fn read_version(path: &Path) -> Result<Version, Problem> {
     if !fs::metadata(path)?.is_file() {
         return Err(Problem::NotAFile);
     }
-    Ok(Version::read(&File::open(path)?)?)
+    Version::read(&File::open(path)?)
+}
+
+/// What is in `file`, unless that is too much for a sidecar.
+pub(super) fn read_all(file: &File) -> Result<Vec<u8>, Problem> {
+    let mut bytes = Vec::new();
+    // It can grow while it is read.
+    if file.metadata()?.len() <= LARGEST {
+        file.take(LARGEST + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 <= LARGEST {
+            return Ok(bytes);
+        }
+    }
+    Err(Problem::TooLarge)
 }
 
 /// Applies `change` to the sidecar at `path`, and returns its new content. Also what
@@ -199,6 +224,9 @@ fn try_save(
     for attempt in 0..ATTEMPTS {
         thread::sleep(PAUSE * attempt);
         let existing = Existing::open(path)?;
+        if let (None, Some(shared)) = (&existing, &owner.unreadable) {
+            check_shared(shared, empty_age)?;
+        }
         hook(Step::BeforeApply);
         let content = existing.as_ref().map(|e| e.version.content(empty_age));
         let bytes = match content.transpose() {
@@ -242,6 +270,9 @@ fn try_save(
             }
             Err(problem) => return Err(problem),
         };
+        if new.len() as u64 > LARGEST {
+            return Err(Problem::TooLarge);
+        }
         let data = parse(&new)?;
         let temporary = write_temporary(path, &new, existing.as_ref())?;
         // The name it gets changes neither. Later, the file may be another one.
@@ -277,6 +308,23 @@ fn try_save(
         }
     }
     Err(problem)
+}
+
+/// Nothing is saved beside a sidecar that can be the photo's own and that nobody
+/// could read: it may have a rating. Once it can be read, the next scan says whose
+/// it is.
+fn check_shared(path: &Path, empty_age: Duration) -> Result<(), Problem> {
+    let problem = match read_version(path) {
+        Err(Problem::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(problem) => problem,
+        Ok(version) => match version.content(empty_age) {
+            // An empty one has no rating.
+            Ok(None) => return Ok(()),
+            Ok(Some(bytes)) => parse(bytes).err().map_or(Problem::Readable, Problem::from),
+            Err(problem) => problem,
+        },
+    };
+    Err(Problem::Shared(path.to_owned(), Box::new(problem)))
 }
 
 /// What is in the sidecar, if it is the photo's own.
@@ -345,11 +393,10 @@ struct Version {
 }
 
 impl Version {
-    fn read(mut file: &File) -> io::Result<Self> {
+    fn read(file: &File) -> Result<Self, Problem> {
         // Taken before reading, so that a change while reading shows.
         let stamp = Stamp::new(&file.metadata()?);
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        let bytes = read_all(file)?;
         Ok(Self { stamp, bytes })
     }
 
@@ -376,10 +423,15 @@ impl Version {
         if Stamp::of(path)?.as_ref() != Some(&self.stamp) {
             return Ok(false);
         }
-        match fs::read(path) {
+        match File::open(path)
+            .map_err(Problem::from)
+            .and_then(|file| read_all(&file))
+        {
             Ok(bytes) => Ok(bytes == self.bytes),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
+            // It has grown.
+            Err(Problem::TooLarge) => Ok(false),
+            Err(Problem::Io(error)) if error.kind() != ErrorKind::NotFound => Err(error),
+            Err(_) => Ok(false),
         }
     }
 }
@@ -522,7 +574,6 @@ fn folder(path: &Path) -> &Path {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
-    use std::path::PathBuf;
     use std::time::Instant;
 
     use culler_xmp::{Label, Rating};
@@ -545,6 +596,7 @@ mod tests {
             photo: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into(),
             extension: "CR3".into(),
             accepted: Vec::new(),
+            unreadable: None,
         }
     }
 
@@ -800,6 +852,66 @@ mod tests {
         ));
         assert!(save_five(&path, Step::BeforeApply, || {}).0.is_err());
         assert_eq!(fs::read(&path).unwrap(), b" \n");
+    }
+
+    /// Reading it would take the memory that the photos need.
+    #[test]
+    fn a_file_too_large_for_a_sidecar_is_left_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = sidecar(folder.path());
+        let file = File::create(&path).unwrap();
+        file.set_len(LARGEST + 1).unwrap();
+        let result = load(&path, AGE, &|_| {});
+        assert!(matches!(result, Err(Problem::TooLarge)), "{result:?}");
+        let (result, commits) = save_five(&path, Step::BeforeApply, || {});
+        assert!(matches!(result, Err(Problem::TooLarge)), "{result:?}");
+        assert_eq!(commits, 0);
+        assert_eq!(fs::metadata(&path).unwrap().len(), LARGEST + 1);
+        assert_eq!(count(folder.path()), 1);
+
+        file.set_len(LARGEST).unwrap();
+        let version = Version::read(&File::open(&path).unwrap()).unwrap();
+        assert_eq!(version.bytes.len() as u64, LARGEST);
+    }
+
+    #[test]
+    fn nothing_is_saved_beside_a_shared_file_unless_it_is_empty_or_gone() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = sidecar(folder.path());
+        let shared = folder.path().join("shared.xmp");
+        let owner = Owner {
+            unreadable: Some(shared.clone()),
+            ..owner()
+        };
+        let save = |age| save(&path, &owner, &FIVE, age, &|_| {});
+        let good = labelled("Mine");
+        for content in [&b"<x:xmpmeta"[..], &good, b""] {
+            fs::write(&shared, content).unwrap();
+            let result = save(AGE);
+            if content == good
+                && let Err(problem) = &result
+            {
+                assert!(problem.reason().contains("can be read again"));
+            }
+            assert!(matches!(result, Err(Problem::Shared(..))), "{result:?}");
+            assert!(!path.exists());
+        }
+        save(Duration::ZERO).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&shared).unwrap();
+        save(AGE).unwrap();
+        // It has its own now.
+        fs::write(&shared, "<x:xmpmeta").unwrap();
+        save(AGE).unwrap();
+    }
+
+    /// It says another size than it gives, as one that grows while it is read.
+    #[cfg(unix)]
+    #[test]
+    fn no_more_is_read_than_a_sidecar_may_have() {
+        let endless = File::open("/dev/zero").unwrap();
+        let result = read_all(&endless);
+        assert!(matches!(result, Err(Problem::TooLarge)), "{result:?}");
     }
 
     #[test]

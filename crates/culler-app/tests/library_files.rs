@@ -349,6 +349,27 @@ fn a_rename_is_undone_and_redone_with_the_same_names() {
     assert_eq!(app.rating(ids[0]), Some(Rating::Stars(0)));
 }
 
+/// The ratings are given before the folder is read again.
+#[test]
+fn a_damaged_shared_sidecar_refuses_ratings_after_a_rename_too() {
+    let fixture = Fixture::with(&["a.gif", "a.png"]);
+    fixture.write("a.xmp", "<x:xmpmeta");
+    let mut app = fixture.open_with(fixture.working());
+    let ids = app.loaded(2);
+    let outcome = run(&mut app, &ids, renaming(&ids, &["b", "b"]));
+    assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+    app.library.mark(&ids, rate(4));
+    app.until("the refusals", |library| {
+        (library.errors().len() == 2).then_some(())
+    });
+    for error in app.library.errors() {
+        let said = "The change to “b.xmp” was not saved: the file is damaged.";
+        assert!(error.contains(said), "{error}");
+    }
+    assert!(fixture.path("b.xmp").exists());
+    assert!(!fixture.path("b.gif.xmp").exists() && !fixture.path("b.png.xmp").exists());
+}
+
 #[test]
 fn a_plan_shows_clashes_and_the_last_question_counts() {
     let fixture = Fixture::with(&["a.jpg", "b.jpg"]);

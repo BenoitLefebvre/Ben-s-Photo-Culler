@@ -178,6 +178,8 @@ pub struct Outcome {
     /// undo them is to undo a `Work::Copy`.
     pub copied: Vec<Done>,
     pub failed: Vec<Skipped>,
+    /// Files of the photos in `done` that a move has left where they were.
+    pub left: Vec<PathBuf>,
     pub is_stopped: bool,
     /// The files of a photo are in two places and could not be put together
     /// again, or a drive went away in the middle of one, so that something may be
@@ -194,6 +196,7 @@ impl Outcome {
             done: Vec::new(),
             copied: Vec::new(),
             failed: Vec::new(),
+            left: Vec::new(),
             is_stopped: false,
             needs_repair: false,
         }

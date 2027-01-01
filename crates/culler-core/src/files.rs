@@ -56,7 +56,8 @@ pub struct Group {
     /// The primary first, then the paired files, the sidecar in use, other
     /// sidecars, and companions.
     pub members: Vec<Member>,
-    /// Companions that stay, because another photo has the same base name.
+    /// Companions that stay, because another photo has the same base name, and the
+    /// video of a Live Photo.
     pub left: Vec<PathBuf>,
     /// Files of others that are named like the photo, `left` among them.
     beside: Vec<PathBuf>,
@@ -161,9 +162,23 @@ pub struct FilePlan {
     pub work: Work,
     pub units: Vec<Unit>,
     pub skipped: Vec<Skipped>,
-    /// Companions of the photos in `units` that stay where they are, because
-    /// it is not known which of several photos they belong to.
+    /// Files of the photos in `units` that stay where they are: companions of
+    /// which it is not known to which of several photos they belong, and the videos
+    /// of Live Photos.
     pub left: Vec<PathBuf>,
+}
+
+/// What of `plan.left` belongs to the photos of these units, each once.
+pub fn left_behind<'a>(plan: &FilePlan, units: impl IntoIterator<Item = &'a Unit>) -> Vec<PathBuf> {
+    let key = |path: &Path| format!("{}{}", folder_key(path), fold(stem_of(name_of(path))));
+    let steps = units.into_iter().flat_map(|unit| &unit.steps);
+    let photos = steps.filter(|step| step.role == Role::Photo);
+    let photos: HashSet<String> = photos.map(|step| key(&step.from)).collect();
+    let mut left = plan.left.clone();
+    left.retain(|path| photos.contains(&key(path)));
+    left.sort();
+    left.dedup();
+    left
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -176,6 +191,10 @@ pub enum OnClash {
 const BASE_COMPANIONS: [&str; 4] = ["acr", "thm", "wav", "aae"];
 /// Files named after a photo's whole name: `A.CR3.dop`.
 const FILE_COMPANIONS: [&str; 2] = ["dop", "pp3"];
+
+/// The video of a Live Photo: `A.MOV` beside `A.HEIC`. It is not the photo that the
+/// user has picked, so it stays.
+const VIDEO: &str = "mov";
 
 const CHANGED: &str = "its files have just changed; try again";
 

@@ -94,6 +94,94 @@ fn many_ratings_are_saved_before_the_app_ends() {
 }
 
 #[test]
+fn a_sidecar_that_is_too_large_is_told_and_never_replaced() {
+    let fixture = Fixture::with(&["a.png"]);
+    let large = fixture.write("a.xmp", "<x:xmpmeta");
+    let size = 65 * 1024 * 1024;
+    let file = fs::File::options().write(true).open(&large).unwrap();
+    file.set_len(size).unwrap();
+    let mut app = fixture.open();
+    let id = app.loaded(1)[0];
+    let problem = app.photo(id).sidecar_problem.clone().unwrap();
+    let said = "“a.xmp” could not be read: the file is too large for a sidecar.";
+    assert_eq!(problem, said);
+
+    app.library.mark(&[id], rate(4));
+    app.until("the refusal", |library| {
+        (!library.errors().is_empty()).then_some(())
+    });
+    assert_eq!(app.rating(id), None);
+    assert_eq!(fs::metadata(&large).unwrap().len(), size);
+}
+
+/// Two photos that are no pair, and a sidecar that can be the one of either.
+#[test]
+fn a_shared_sidecar_that_cannot_be_read_refuses_the_ratings_of_both() {
+    for is_large in [false, true] {
+        let fixture = Fixture::with(&["a.gif", "a.png", "b.png"]);
+        let shared = fixture.write("a.xmp", "<x:xmpmeta");
+        if is_large {
+            let file = fs::File::options().write(true).open(&shared).unwrap();
+            file.set_len(65 * 1024 * 1024).unwrap();
+        }
+        let mut app = fixture.open();
+        let ids = app.loaded(3);
+        app.library.mark(&ids, rate(4));
+        app.until("the refusals", |library| {
+            (library.errors().len() == 2).then_some(())
+        });
+        app.until_on_disk(&fixture.path("b.xmp"), 4);
+        let reason = match is_large {
+            true => "the file is too large for a sidecar",
+            false => "the file is damaged",
+        };
+        let said = format!("The change to “a.xmp” was not saved: {reason}.");
+        for error in app.library.errors() {
+            assert!(error.contains(&said), "{error}");
+        }
+        for &id in &ids[..2] {
+            assert_eq!(app.rating(id), None);
+            assert!(app.photo(id).sidecar_problem.is_some());
+        }
+        for name in ["a.gif.xmp", "a.png.xmp"] {
+            assert!(!fixture.path(name).exists(), "{name}");
+        }
+
+        // Repaired: the first has it, and the other may have its own.
+        fs::write(&shared, sidecar(r#"xmp:Rating="1""#)).unwrap();
+        app.until_rating(ids[0], Some(1));
+        app.until("the end of the warnings", |library| {
+            let mut photos = library.photos().iter();
+            photos.all(|p| p.sidecar_problem.is_none()).then_some(())
+        });
+        app.library.mark(&ids[..2], rate(5));
+        app.until_on_disk(&shared, 5);
+        app.until_on_disk(&fixture.path("a.png.xmp"), 5);
+    }
+}
+
+#[test]
+fn a_photo_with_its_own_sidecar_is_rated_beside_a_damaged_shared_one() {
+    let fixture = Fixture::with(&["a.gif", "a.png"]);
+    let shared = fixture.write("a.xmp", "<x:xmpmeta");
+    let own = fixture.write("a.png.xmp", sidecar(r#"xmp:Rating="2""#));
+    let mut app = fixture.open();
+    let ids = app.loaded(2);
+    app.until_rating(ids[1], Some(2));
+    app.library.mark(&ids, rate(4));
+    app.until_on_disk(&own, 4);
+    app.until("the refusal", |library| {
+        (library.errors().len() == 1).then_some(())
+    });
+    assert_eq!(
+        (app.rating(ids[0]), app.rating(ids[1])),
+        (None, Some(Rating::Stars(4)))
+    );
+    assert!(!fixture.path("a.gif.xmp").exists());
+    assert_eq!(fs::read(&shared).unwrap(), b"<x:xmpmeta");
+}
+
+#[test]
 fn a_damaged_sidecar_refuses_ratings_but_not_the_image() {
     let fixture = Fixture::with(&["a.png"]);
     let sidecar_a = fixture.write("a.xmp", "<x:xmpmeta");

@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 use crossbeam_channel::Sender;
-use culler_core::{Photo, PhotoId, Values};
+use culler_core::{Photo, PhotoId, SharedSidecar, Values, file_name_key};
 use culler_xmp::{Change, XmpData};
 
 use super::held::{Held, Marks, Waiting};
@@ -145,12 +145,15 @@ impl Ratings {
     pub fn list(&mut self, id: PhotoId, photo: &Photo) {
         let primary = &photo.primary;
         let (extension, extensions) = extensions(photo);
+        let unreadable = unreadable(photo);
         let scanned = photo.sidecar.path.clone();
         if let Some(track) = self.by_photo.get_mut(primary) {
             track.id = id;
             track.is_listed = true;
             track.is_gone = false;
             track.heirs.clear();
+            let is_other = track.unreadable != unreadable;
+            track.unreadable = unreadable;
             if track.path == scanned {
                 track.exists = photo.sidecar.exists;
             }
@@ -161,10 +164,13 @@ impl Ratings {
                 track.extensions = extensions;
                 track.is_regrouped = true;
                 self.reload(primary);
+            } else if is_other {
+                self.reload(primary);
             }
             return;
         }
         let mut track = Track::new(id, extension, extensions, scanned.clone());
+        track.unreadable = unreadable;
         track.before = self.inherited.remove(primary).unwrap_or_default();
         self.by_photo.insert(primary.clone(), track);
         self.use_sidecar(primary, scanned);
@@ -1092,6 +1098,21 @@ impl Ratings {
     pub fn store(&mut self) -> &mut SidecarStore {
         &mut self.store
     }
+}
+
+/// See `Owner::unreadable`.
+fn unreadable(photo: &Photo) -> Option<PathBuf> {
+    let SharedSidecar::Unreadable(path) = &photo.shared_sidecar else {
+        return None;
+    };
+    let key = |path: &Path| file_name_key(&path.with_extension(""));
+    let is_beside = path.parent() == photo.primary.parent() && key(path) == key(&photo.primary);
+    // The photo can have got another name or place since the scan, as a rule
+    // together with that file. If nothing is there, it does not count.
+    Some(match is_beside {
+        true => path.clone(),
+        false => photo.primary.with_extension("xmp"),
+    })
 }
 
 /// Of the main file of a photo, and of all its files.

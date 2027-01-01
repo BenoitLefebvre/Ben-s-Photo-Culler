@@ -3,6 +3,7 @@
 mod disk;
 
 use std::collections::{HashMap, VecDeque};
+use std::fs::File;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -202,6 +203,9 @@ pub struct Owner {
     /// left alone. Empty if the name of the sidecar says whose it is, so that
     /// the content does not matter.
     pub accepted: Vec<String>,
+    /// `NAME.xmp`, if nobody knows whose it is because it could not be read. While it
+    /// is there, no new sidecar is made for the photo.
+    pub unreadable: Option<PathBuf>,
 }
 
 impl Owner {
@@ -557,7 +561,15 @@ impl Shared {
                     overtaken.label = overtaken.label.filter(|_| save.change.label.is_none());
                     let failed = Failed {
                         change: merged(&earlier.change, &save.change),
-                        message: message("The change to", &path, "was not saved", &problem),
+                        message: message(
+                            "The change to",
+                            match &problem {
+                                Problem::Shared(shared, _) => shared,
+                                _ => &path,
+                            },
+                            "was not saved",
+                            &problem,
+                        ),
                         overtaken,
                     };
                     let content = guarded(|| disk::read(&path, self.empty_age)).ok();
@@ -747,6 +759,11 @@ fn guarded<T>(work: impl FnOnce() -> Result<T, Problem>) -> Result<T, Problem> {
     catch_unwind(AssertUnwindSafe(work)).unwrap_or(Err(Problem::Internal))
 }
 
+/// The bytes of a sidecar, if they can be read and are not too many for one.
+pub(crate) fn bytes_of(path: &Path) -> Option<Vec<u8>> {
+    disk::read_all(&File::open(path).ok()?).ok()
+}
+
 fn message(before: &str, path: &Path, after: &str, problem: &Problem) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let sentence = format!("{before} “{name}” {after}: {}.", problem.reason());
@@ -778,6 +795,7 @@ mod tests {
             photo: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into(),
             extension: "CR3".into(),
             accepted: vec!["CR3".into(), "jpg".into()],
+            unreadable: None,
         }
     }
 
