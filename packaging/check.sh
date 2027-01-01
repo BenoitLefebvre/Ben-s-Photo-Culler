@@ -113,7 +113,7 @@ for place in DesktopFolder DocumentsFolder DownloadsFolder NetworkVolumes Remova
 done
 [ "$(value LSEnvironment.LIBHEIF_PLUGIN_PATH)" = /var/empty ] ||
     fault "Info.plist does not keep libheif from loading plug-ins from elsewhere"
-if grep -nE '/(Users|home)/[A-Za-z0-9]' "$plist" "$here"/* >&2; then
+if grep -rnE '/(Users|home)/[A-Za-z0-9]' "$plist" "$here"/* >&2; then
     fault "a path of a home folder is in the files above"
 fi
 
