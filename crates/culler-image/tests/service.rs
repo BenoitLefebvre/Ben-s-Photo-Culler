@@ -59,6 +59,42 @@ fn plug_ins(place: &str) -> String {
     std::fs::read_to_string(program.with_added_extension("told")).unwrap()
 }
 
+/// With the default, two Fujifilm RAW files read at once take about twice the time
+/// and work.
+#[test]
+fn helpers_are_told_how_threads_wait_for_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = script(dir.path(), "printf %s \"$KMP_LOCK_KIND\" > \"$0.told\"");
+    let pool = DecoderPool::new(program.clone(), 1);
+    assert!(pool.metadata(Path::new("a.raf")).is_err());
+    let told = std::fs::read_to_string(program.with_added_extension("told")).unwrap();
+    // What the user has set stays.
+    let given = std::env::var("KMP_LOCK_KIND");
+    assert_eq!(told, given.as_deref().unwrap_or("tas"));
+}
+
+/// Another version of that library may not know the value, and says so.
+#[test]
+fn a_kind_of_waiting_that_is_not_known_does_no_harm() {
+    let f = Fixture::new();
+    let heard = f.dir.path().join("heard");
+    let program = script(
+        f.dir.path(),
+        &format!(
+            "KMP_LOCK_KIND=nonsense KMP_WARNINGS=1 exec '{HELPER}' 2>> '{}'",
+            heard.display()
+        ),
+    );
+    let pool = DecoderPool::new(program, 1);
+    let bytes = Mosaic::new(200, 120).dng(|c, _, _| TENTHS[usize::from(c)]);
+    let path = f.write("a.dng", bytes);
+    // Twice, so that anything in the way of the first answer spoils the second.
+    for _ in 0..2 {
+        assert_tenths(&pool.sensor(&path, 50).unwrap());
+    }
+    println!("{}", std::fs::read_to_string(heard).unwrap());
+}
+
 #[test]
 fn only_a_decoder_in_a_bundle_is_kept_from_other_plug_ins() {
     let given = std::env::var("LIBHEIF_PLUGIN_PATH").unwrap_or_default();

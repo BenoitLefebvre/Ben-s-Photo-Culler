@@ -5,13 +5,15 @@ use crate::decode::{Budget, Stop};
 use crate::protocol::{
     MAX_REPLY, Reply, Request, SPENT, TOO_LARGE_STATUS, read_request, write_reply,
 };
-use crate::sensor::Kept;
+use crate::sensor::{Extent, Kept};
 use crate::{ImageError, decode, meta, sensor, sharpness};
+use std::ffi::{CStr, c_int, c_void};
 use std::fs::File;
 use std::io::{self, BufWriter};
 use std::os::fd::AsFd;
 use std::os::unix::process::parent_id;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -136,6 +138,66 @@ fn private_output() -> io::Result<File> {
     Ok(private.into())
 }
 
+/// How many threads OpenMP is to use, if the user has an opinion.
+const THREADS: &str = "OMP_NUM_THREADS";
+
+/// Lets LibRaw unpack a photo for a thumbnail with half of the processors. Two of
+/// those are read at once while the user goes through photos, whose quick images
+/// would have to wait. All are used for larger images, which the user waits for. A
+/// number that the user has set is left alone.
+fn limit_threads(extent: Extent) {
+    /// Thumbnails have 512 pixels, and up to three times as many with a crop.
+    const MOST: u32 = 1536;
+    if std::env::var_os(THREADS).is_some() {
+        return;
+    }
+    let Some(omp) = OpenMp::find() else { return };
+    static ALL: OnceLock<c_int> = OnceLock::new();
+    let all = *ALL.get_or_init(|| omp.threads());
+    let is_small = matches!(
+        extent,
+        Extent::Whole { min_edge } | Extent::WholeFor { min_edge, .. } if min_edge <= MOST
+    );
+    omp.set_threads(if is_small { (all / 2).max(1) } else { all });
+}
+
+/// The library for threads that LibRaw was built with, if it was. Nothing else here
+/// uses it, so it is looked up instead of linked.
+struct OpenMp {
+    get: unsafe extern "C" fn() -> c_int,
+    set: unsafe extern "C" fn(c_int),
+}
+
+impl OpenMp {
+    fn find() -> Option<Self> {
+        let find = |name: &CStr| {
+            // SAFETY: the name ends with a zero byte.
+            let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+            (!found.is_null()).then_some(found)
+        };
+        let (get, set) = (find(c"omp_get_max_threads")?, find(c"omp_set_num_threads")?);
+        // SAFETY: these are the types that the OpenMP standard gives them.
+        unsafe {
+            Some(Self {
+                get: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> c_int>(get),
+                set: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_int)>(set),
+            })
+        }
+    }
+
+    fn threads(&self) -> c_int {
+        // SAFETY: takes nothing and may be called at any time.
+        unsafe { (self.get)() }
+    }
+
+    /// For what this thread does from now on.
+    fn set_threads(&self, count: c_int) {
+        // SAFETY: the count is at least 1, and this is not called inside of a
+        // parallel part.
+        unsafe { (self.set)(count) }
+    }
+}
+
 fn answer(request: &Request, kept: &mut Option<Kept>) -> Reply {
     match request {
         Request::Image {
@@ -181,6 +243,7 @@ fn answer(request: &Request, kept: &mut Option<Kept>) -> Reply {
                 allow_large: *allow_large,
                 modest: u64::MAX,
             };
+            limit_threads(*extent);
             match sensor::sensor(path, *extent, &budget) {
                 Ok(sensor) => Reply::Sensor(Box::new(sensor)),
                 Err(Stop::Failed(err)) => Reply::Failed(err),
@@ -270,5 +333,49 @@ fn run_test_command(request: &Request, kept_path: &std::path::Path) {
     }
     if path.ends_with("print.test-command") {
         println!("something that a library might print");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumbnails_are_unpacked_with_half_of_the_threads() {
+        // So that LibRaw and what it needs are loaded.
+        assert!(crate::raw::RawFile::open(std::path::Path::new("/nothing.raf")).is_err());
+        let Some(omp) = OpenMp::find() else {
+            // LibRaw was built without it.
+            return;
+        };
+        let all = omp.threads();
+        let multipliers = [1.0; 3];
+        let whole = |min_edge| Extent::WholeFor {
+            min_edge,
+            multipliers,
+        };
+        let part = Extent::Part {
+            part: crate::Frame {
+                left: 0,
+                top: 0,
+                width: 600,
+                height: 400,
+            },
+            multipliers,
+        };
+        let half = match std::env::var_os(THREADS) {
+            Some(_) => all,
+            None => (all / 2).max(1),
+        };
+        // In this order, since each is for the one that follows as well.
+        for (extent, expected) in [
+            (whole(512), half),
+            (whole(2560), all),
+            (Extent::Whole { min_edge: 1094 }, half),
+            (part, all),
+        ] {
+            limit_threads(extent);
+            assert_eq!(omp.threads(), expected, "{extent:?}");
+        }
     }
 }
