@@ -14,7 +14,7 @@
 //! at the same time. Nothing about a photo is printed but its camera.
 
 use culler_develop::{
-    Brightness, Geometry, Noise, Params, Whole, develop_raw_and_brightness, noise_patches,
+    Brightness, Geometry, Job, Noise, Params, Whole, develop_raw_and_brightness, noise_patches,
     sensor_edge, white_balance, whole,
 };
 use culler_image::{DecoderPool, FileStamp, Frame, KeptRaw, Sensor};
@@ -105,7 +105,10 @@ fn measure(pool: &DecoderPool, path: &Path, rounds: usize) {
                     kinds[2].push(since(start));
                     kinds[1].push(first.unwrap());
                     jobs = parts.len();
-                    pixels = parts.iter().map(|part| part.width * part.height).sum();
+                    pixels = parts
+                        .iter()
+                        .map(|job| job.part.width * job.part.height)
+                        .sum();
                     if side > 1 {
                         let (left, top) = (shown.left.max(side), shown.top.max(side));
                         let column = Frame {
@@ -173,7 +176,7 @@ impl Photo<'_> {
         }
     }
 
-    fn develop(&self, parts: &[Frame], mut is_shown: impl FnMut()) {
+    fn develop(&self, jobs: &[Job], mut is_shown: impl FnMut()) {
         let read = |part: Frame| -> Sensor {
             let place = self.whole.sensor_frame(part, self.by).unwrap();
             let white = self.whole.multipliers();
@@ -192,7 +195,7 @@ impl Photo<'_> {
                 let (sender, sensors) = std::sync::mpsc::sync_channel(0);
                 let read = &read;
                 scope.spawn(move || {
-                    for &part in parts {
+                    for &Job { part, .. } in jobs {
                         sender.send((read(part), part)).unwrap();
                     }
                 });
@@ -201,7 +204,7 @@ impl Photo<'_> {
                 }
             });
         } else {
-            for &part in parts {
+            for &Job { part, .. } in jobs {
                 show(read(part), part);
             }
         }

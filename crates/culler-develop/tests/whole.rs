@@ -550,6 +550,58 @@ fn patches_lie_in_the_photo() {
     }
 }
 
+#[track_caller]
+fn assert_jobs(whole: &Whole, shown: Frame, side: u32, by: u32) {
+    let size = whole.size(by);
+    let jobs = whole.jobs(shown, side, by);
+    for job in &jobs {
+        // One pixel more on each side where the picture goes on.
+        let (part, pieces) = (job.part, job.pieces);
+        assert_eq!(part.left, pieces.left.saturating_sub(1));
+        assert_eq!(part.top, pieces.top.saturating_sub(1));
+        let right = (pieces.left + pieces.width + 1).min(size.0);
+        assert_eq!(part.left + part.width, right);
+        let bottom = (pieces.top + pieces.height + 1).min(size.1);
+        assert_eq!(part.top + part.height, bottom);
+        let read = whole.sensor_frame(part, by).unwrap();
+        let pixels = (read.width / by) * (read.height / by);
+        assert!(pixels <= 8_000_000, "{pixels}");
+    }
+    let (mut covered, mut right, mut bottom) = (0, 0, 0);
+    let (mut left, mut top) = (u32::MAX, u32::MAX);
+    for job in jobs.iter().map(|job| job.pieces) {
+        assert!(job.is_inside(size));
+        assert!(job.left.is_multiple_of(side) && job.top.is_multiple_of(side));
+        let ends = [
+            (job.left + job.width, size.0),
+            (job.top + job.height, size.1),
+        ];
+        assert!(
+            ends.iter()
+                .all(|&(end, most)| end == most || end.is_multiple_of(side))
+        );
+        covered += u64::from(job.width) * u64::from(job.height);
+        (left, top) = (left.min(job.left), top.min(job.top));
+        right = right.max(ends[0].0);
+        bottom = bottom.max(ends[1].0);
+        // No pixel twice.
+        let apart = |other: &Frame| {
+            job.left + job.width <= other.left
+                || other.left + other.width <= job.left
+                || job.top + job.height <= other.top
+                || other.top + other.height <= job.top
+        };
+        assert!(jobs.iter().filter(|other| !apart(&other.pieces)).count() == 1);
+    }
+    assert_eq!(covered, u64::from(right - left) * u64::from(bottom - top));
+    // And no piece that nobody sees.
+    assert!(left <= shown.left && left + side > shown.left);
+    assert!(top <= shown.top && top + side > shown.top);
+    let (end, low) = (shown.left + shown.width, shown.top + shown.height);
+    assert!(right >= end && right < end + side);
+    assert!(bottom >= low && bottom < low + side);
+}
+
 #[test]
 fn jobs_cover_what_is_shown_with_whole_pieces() {
     let full = (11648, 8736);
@@ -566,49 +618,17 @@ fn jobs_cover_what_is_shown_with_whole_pieces() {
             let size = whole.size(by);
             let width = (7211 / by).min(size.0 - 101);
             let height = (4056 / by).min(size.1 - 203);
-            let shown = Frame {
-                left: size.0 - width,
-                top: 203.min(size.1 - height),
-                width,
-                height,
-            };
-            let jobs = whole.jobs(shown, side, by);
-            let (mut covered, mut right, mut bottom) = (0, 0, 0);
-            let (mut left, mut top) = (u32::MAX, u32::MAX);
-            for job in &jobs {
-                assert!(job.is_inside(size));
-                assert!(job.left.is_multiple_of(side) && job.top.is_multiple_of(side));
-                let ends = [
-                    (job.left + job.width, size.0),
-                    (job.top + job.height, size.1),
-                ];
-                assert!(
-                    ends.iter()
-                        .all(|&(end, most)| end == most || end.is_multiple_of(side))
-                );
-                let read = whole.sensor_frame(*job, by).unwrap();
-                let pixels = (read.width / by) * (read.height / by);
-                assert!(pixels <= 8_000_000, "{pixels}");
-                covered += u64::from(job.width) * u64::from(job.height);
-                (left, top) = (left.min(job.left), top.min(job.top));
-                right = right.max(ends[0].0);
-                bottom = bottom.max(ends[1].0);
-                // No pixel twice.
-                let apart = |other: &Frame| {
-                    job.left + job.width <= other.left
-                        || other.left + other.width <= job.left
-                        || job.top + job.height <= other.top
-                        || other.top + other.height <= job.top
+            // In the right corner at the bottom, and further up on the left.
+            let middle = ((size.0 - width) / 2, 203.min(size.1 - height));
+            for (left, top) in [(size.0 - width, size.1 - height), middle] {
+                let shown = Frame {
+                    left,
+                    top,
+                    width,
+                    height,
                 };
-                assert!(jobs.iter().filter(|other| !apart(other)).count() == 1);
+                assert_jobs(&whole, shown, side, by);
             }
-            assert_eq!(covered, u64::from(right - left) * u64::from(bottom - top));
-            // And no piece that nobody sees.
-            assert!(left <= shown.left && left + side > shown.left);
-            assert!(top <= shown.top && top + side > shown.top);
-            let (end, low) = (shown.left + shown.width, shown.top + shown.height);
-            assert!(right >= end && right < end + side);
-            assert!(bottom >= low && bottom < low + side);
         }
         // Small jobs would read more around them.
         let shown = Frame {
@@ -625,5 +645,13 @@ fn jobs_cover_what_is_shown_with_whole_pieces() {
             ..shown
         };
         assert!(whole.jobs(outside, 512, 1).is_empty());
+        // There are no averages of 3.
+        let small = Frame {
+            left: 0,
+            top: 0,
+            width: 50,
+            height: 40,
+        };
+        assert!(whole.jobs(small, 1, 3).is_empty());
     }
 }

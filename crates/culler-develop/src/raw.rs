@@ -10,7 +10,7 @@ mod tone;
 mod whole;
 
 pub use camera::{Camera, LensLight, camera, corner_light, is_developed};
-pub use whole::{Brightness, Noise, Whole, noise_patches, whole};
+pub use whole::{Brightness, Job, Noise, Whole, noise_patches, whole};
 
 use crate::cpu::{TABLE_SIZE, encode_table};
 use crate::geometry::{Frame, Geometry, View, crop_and_scale, orient};

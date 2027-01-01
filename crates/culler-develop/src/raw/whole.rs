@@ -83,6 +83,16 @@ impl Brightness {
     }
 }
 
+/// One of the [`Whole::jobs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Job {
+    /// The whole pieces that it is for.
+    pub pieces: Place,
+    /// What to develop: those and one pixel around them, as far as the picture goes.
+    /// The graphics chip mixes it in at the edges of pieces.
+    pub part: Place,
+}
+
 /// How much noise a photo has for its white balance, with every pixel or in
 /// averages of 2 x 2.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -218,8 +228,8 @@ impl Whole {
     /// What to develop, one after the other, so that all of `shown` is there: whole
     /// pieces with this `side`, or exactly that if it is 1. They are cut so that as
     /// little as possible is read twice, and none takes much memory. Empty if there is
-    /// no such part.
-    pub fn jobs(&self, shown: Place, side: u32, by: u32) -> Vec<Place> {
+    /// no such part, or no way to cut it like that.
+    pub fn jobs(&self, shown: Place, side: u32, by: u32) -> Vec<Job> {
         let size = self.size(by);
         if side == 0 || !shown.is_inside(size) {
             return Vec::new();
@@ -228,7 +238,7 @@ impl Whole {
         let columns = span(shown.left, shown.width);
         let rows = span(shown.top, shown.height);
         // Jobs of so many columns and rows.
-        let cut = |across: u32, down: u32| -> Vec<Place> {
+        let cut = |across: u32, down: u32| -> Vec<Job> {
             let starts = |(start, end): (u32, u32), step: u32| (start..end).step_by(step as usize);
             starts(rows, down)
                 .flat_map(|row| starts(columns, across).map(move |column| (column, row)))
@@ -237,23 +247,27 @@ impl Whole {
                     let end = |start: u32, step: u32, last: u32, limit: u32| {
                         (start + step).min(last).saturating_mul(side).min(limit)
                     };
-                    Place {
+                    let pieces = Place {
                         left,
                         top,
                         width: end(column, across, columns.1, size.0) - left,
                         height: end(row, down, rows.1, size.1) - top,
+                    };
+                    Job {
+                        pieces,
+                        part: with_neighbors(pieces, size),
                     }
                 })
                 .collect()
         };
         // On the sensor, where a job for a turned picture is larger.
-        let cost = |job: &Place| -> Option<u64> {
-            let read = self.sensor_frame(*job, by)?;
+        let cost = |job: &Job| -> Option<u64> {
+            let read = self.sensor_frame(job.part, by)?;
             let pixels = u64::from(read.width / by) * u64::from(read.height / by);
             (pixels <= MAX_JOB).then_some(pixels)
         };
         let count = |(start, end): (u32, u32)| end - start;
-        let mut best: Option<(u64, Vec<Place>)> = None;
+        let mut best: Option<(u64, Vec<Job>)> = None;
         for (across, down) in (1..=MAX_CUTS).flat_map(|a| (1..=MAX_CUTS).map(move |d| (a, d))) {
             let (across, down) = (count(columns).div_ceil(across), count(rows).div_ceil(down));
             let jobs = cut(across, down);
@@ -263,7 +277,7 @@ impl Whole {
                 best = Some((sum, jobs));
             }
         }
-        best.map_or_else(|| cut(1, 1), |(_, jobs)| jobs)
+        best.map_or_else(Vec::new, |(_, jobs)| jobs)
     }
 
     /// Develops a `part` of the picture from what was read for it, in averages of
@@ -403,6 +417,22 @@ impl Whole {
         let top = start(frame.top(), size.1, self.full_size.1) + part.top - corner.1;
         let place = Frame::whole_pixels(left, top, (part.width, part.height));
         crop_and_scale(view, &place, (part.width, part.height))
+    }
+}
+
+/// One pixel more on each side, as far as a picture of this size goes.
+fn with_neighbors(part: Place, size: (u32, u32)) -> Place {
+    let span = |start: u32, length: u32, limit: u32| {
+        let low = start.saturating_sub(1);
+        (low, (start + length + 1).min(limit) - low)
+    };
+    let (left, width) = span(part.left, part.width, size.0);
+    let (top, height) = span(part.top, part.height, size.1);
+    Place {
+        left,
+        top,
+        width,
+        height,
     }
 }
 
