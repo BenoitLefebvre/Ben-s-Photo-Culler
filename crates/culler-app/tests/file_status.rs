@@ -205,9 +205,9 @@ fn the_number_of_selected_photos_is_never_cut_off() {
         let (_folder, decoder) = stuck_at(&last);
         let mut config = working(&fixture);
         config.library.decoder = decoder;
-        // One is stuck, one stays free for what is on screen, and one has to read a
-        // photo again if it was renamed while it was read.
-        config.library.workers = 3;
+        // The last photo takes up two of them for good: one is not enough to read
+        // the others, since one worker is always kept free for what is on screen.
+        config.library.workers = 4;
         let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
         window.app().open(fixture.folder.path().to_owned());
         window.until("the list", |app| app.selection.visible().len() == count);
