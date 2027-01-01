@@ -345,7 +345,7 @@ fn the_focus_far_down_is_brought_into_view_on_the_way_up() {
     window.until("the folder", |app| app.focused_folder().is_some());
     window.harness.run();
     let cell = window.cell("Shoot 150, folder").rect();
-    assert!(cell.top() > 118.0 && cell.bottom() < 780.0, "{cell:?}");
+    assert!(cell.top() > 126.0 && cell.bottom() < 780.0, "{cell:?}");
     // Another folder begins at its top, not where this one was.
     for number in 0..200 {
         fs::create_dir(fixture.path(&format!("Shoot 7/{number}"))).unwrap();
@@ -353,7 +353,7 @@ fn the_focus_far_down_is_brought_into_view_on_the_way_up() {
     window.app().go_to(fixture.path("Shoot 7"));
     listed(&mut window);
     assert_eq!(window.tiles()[0], "0");
-    assert!(window.cell("0, folder").rect().top() < 132.0);
+    assert!(window.cell("0, folder").rect().top() < 140.0);
 }
 
 #[test]
@@ -1722,7 +1722,7 @@ fn the_row_follows_the_pointer_in_a_drag() {
     let cursor = window.harness.output().platform_output.cursor_icon;
     assert_eq!(cursor, CursorIcon::Grab);
     // Nothing else is there.
-    let to = row.center() + vec2(0.0, 200.0);
+    let to = row.center() + vec2(0.0, 180.0);
     // Where its name comes, beside the pointer, which is in the picture too.
     let mut part = Rect::from_center_size(to + vec2(0.0, 24.0), row.size());
     part.set_right(to.x - 20.0);

@@ -339,7 +339,7 @@ fn a_long_stack_closed_from_its_end_stays_in_view() {
     assert_eq!(window.shown().len(), 61);
     let label = cell_label(&window, "p000");
     let place = window.cell(&label).rect();
-    assert!(place.top() > 118.0 && place.bottom() < 780.0, "{place:?}");
+    assert!(place.top() > 126.0 && place.bottom() < 780.0, "{place:?}");
 }
 
 #[test]
@@ -915,8 +915,8 @@ fn toolbar(window: &Window) -> Vec<egui::Rect> {
     let roles = [Role::CheckBox, Role::Button, Role::ComboBox].into_iter();
     let nodes = roles.flat_map(|role| window.harness.query_all_by_role(role));
     let mut places: Vec<_> = nodes.map(|node| node.rect()).collect();
-    // The toolbar is below the name bar, which is 44 points high.
-    places.retain(|rect| (44.0..64.0).contains(&rect.top()));
+    // The toolbar is below the name bar, which is 52 points high.
+    places.retain(|rect| (52.0..72.0).contains(&rect.top()));
     places.sort_by(|a, b| a.left().total_cmp(&b.left()));
     places
 }

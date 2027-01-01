@@ -24,6 +24,7 @@ pub mod sidecars;
 mod textures;
 mod theme;
 mod tiles;
+pub mod title_bar;
 pub mod tree;
 mod ui;
 pub mod unsaved;

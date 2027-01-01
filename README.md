@@ -51,6 +51,9 @@ favorites included.
 
 ## Finding your way
 
+- **Black bar:** drag it to move the window, or double-click it for what System
+  Settings say, as with the title bar of any other app. At the right are the list
+  of shortcuts and the version of the app.
 - **Left:** folders, in three tabs. Favorites are folders you choose yourself,
   Places are your home and Pictures folders, and Volumes are your drives. Click
   the star on a folder to make it a favorite. Below the folders is
