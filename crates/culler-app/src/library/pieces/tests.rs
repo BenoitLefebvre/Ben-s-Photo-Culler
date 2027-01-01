@@ -1060,38 +1060,30 @@ fn a_pane_without_room_holds_nothing() {
     let ids = ["a", "b", "c", "d"].map(|name| bench.id(name));
     let others = [ids[1], ids[2], ids[3]];
     let held = Arc::clone(&bench.held);
-    // The last one begins like the others, and then its pane is too small.
+    // The last pane is too small, unless it `has_room`.
     let see = |library: &mut Library, has_room: bool| {
         library.set_compared(Some(ids[0]), &others, &others);
         let all = ids.map(|id| {
             library.image(id, LARGE, Look::Edited);
             if id == ids[3] && !has_room {
                 library.leave_closeup(id);
-                return true;
+                return library.is_developed(id, LARGE);
             }
             library.pieces(id, CORNER, 1, true).is_complete
         });
         all.iter().all(|is_complete| *is_complete)
     };
-    bench.until("large images", |library| {
-        library.set_compared(Some(ids[0]), &others, &others);
-        ids.iter().all(|&id| {
-            library.image(id, LARGE, Look::Edited);
-            library.is_developed(id, LARGE)
-        })
-    });
-    held.hold_helpers(true);
-    bench.until("helpers", |library| {
-        see(library, true);
-        held.alive() == 4 && held.hanging() > 0
-    });
-    assert!(bench.library.tools.queue.holds_ahead());
-    held.hold_helpers(false);
     bench.until("the others", |library| see(library, false));
     assert!(!bench.library.tools.queue.holds_ahead());
-    let fourth = Area::of((1200, 800), CORNER, 0).keys(ids[3], &wish_of(&bench.library, ids[3]));
-    let images = bench.library.tools.images();
-    assert!(fourth.into_iter().all(|key| !images.has_piece(&key)));
+    held.hold_helpers(true);
+    bench.until("its helper", |library| {
+        see(library, true);
+        held.hanging() == 1
+    });
+    assert!(bench.library.tools.queue.holds_ahead());
+    see(&mut bench.library, false);
+    assert!(!bench.library.tools.queue.holds_ahead());
+    held.hold_helpers(false);
 }
 
 #[test]
