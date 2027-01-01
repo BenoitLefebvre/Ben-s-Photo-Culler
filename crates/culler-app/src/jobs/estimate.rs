@@ -1,9 +1,10 @@
 //! How much memory a job takes, in the app and its helper together.
 
 use culler_core::{FileKind, kind_of};
+use culler_develop::sensor_part;
 use culler_image::{SHARPNESS_EDGE, usual_bytes};
 
-use super::render::source_edge;
+use super::render::{geometry, source_edge};
 use super::{Job, Look, Size, Task};
 
 /// For photos whose size is not known yet, unless the file is larger.
@@ -25,7 +26,11 @@ pub(super) fn bytes(job: &Job) -> usize {
         // The sensor data, and from 2560 pixels on also what is made of it.
         Task::Image(size, Look::Developed) => {
             let result = if size == Size::Grid { 20 } else { 230 };
-            pixels * 22 / 10 + result * 1_000_000
+            // Every pixel of a small crop, once more in the app when it is sent.
+            let edge = size.max_edge().unwrap_or(u32::MAX);
+            let part = sensor_part((width, height), &geometry(&job.recipe, 1), edge);
+            let part = part.map_or(0, |part| part.width as usize * part.height as usize);
+            pixels * 22 / 10 + (result * 1_000_000).max(part * 12 + 20_000_000)
         }
         // Without a JPEG of this size in the file, all of it is developed.
         Task::Image(Size::Full, _) if kind == Some(FileKind::Raw) => pixels * FULL_RAW,
@@ -177,6 +182,34 @@ mod tests {
         };
         assert!(bytes(&large(None)) < 150_000_000);
         assert!(bytes(&large(Some(half))) > 8192 * 5464 * 3 * 2);
+    }
+
+    /// Measured: the helper alone takes up to 470 MB for the largest of them with
+    /// 102 megapixels, and sends 170.
+    #[test]
+    fn developing_a_small_crop_is_planned_with_every_pixel_of_it() {
+        let crop = |width: f32, height: f32| Crop {
+            left: 0.2,
+            top: 0.2,
+            right: 0.2 + width,
+            bottom: 0.2 + height,
+            angle: 0.0,
+        };
+        let planned = |crop| {
+            let mut job = large(crop);
+            job.task = Task::Image(Size::Large, Look::Developed);
+            job.dimensions = Some((11_648, 8736));
+            bytes(&job)
+        };
+        let usual = planned(None);
+        assert_eq!(
+            planned(Some(crop(0.5, 0.5))),
+            usual,
+            "it is read at half the size"
+        );
+        let most = planned(Some(crop(0.43, 0.58)));
+        assert!((usual + 50_000_000..620_000_000).contains(&most), "{most}");
+        assert_eq!(planned(Some(crop(0.1, 0.1))), usual);
     }
 
     #[test]

@@ -515,7 +515,7 @@ fn developed_facts(image: &PixelBuf) -> Facts {
     }
 }
 
-fn geometry(recipe: &Recipe, orientation: u8) -> Geometry {
+pub(super) fn geometry(recipe: &Recipe, orientation: u8) -> Geometry {
     Geometry {
         orientation: recipe.orientation.unwrap_or(orientation),
         crop: recipe.develop.as_ref().and_then(|develop| develop.crop),

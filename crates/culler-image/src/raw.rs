@@ -325,10 +325,16 @@ impl RawFile {
         let frame = self.info.frame;
         check_part(part, (frame.width, frame.height))?;
         check_multipliers(multipliers)?;
-        let mut rgb = Vec::with_capacity(part.width as usize * part.height as usize * 3);
+        let mut rgb = vec![0; part.width as usize * part.height as usize * 3];
+        let mut rest = &mut rgb[..];
+        // One for all strips.
+        let mut values = Vec::new();
         for strip in strips(part) {
-            let levels = self.attempt(|raw| raw.read_levels(strip, multipliers))?;
-            rgb.extend(fill(levels, multipliers, threads));
+            let (out, after) = rest.split_at_mut(strip.width as usize * strip.height as usize * 3);
+            rest = after;
+            let mut levels = self.attempt(|raw| raw.read_levels(strip, multipliers, values))?;
+            fill(&mut levels, multipliers, threads, out);
+            values = levels.values;
         }
         Ok(SensorBuf {
             width: part.width,
@@ -425,11 +431,17 @@ impl RawFile {
     }
 
     /// The balanced levels of a part and [`MARGIN`] pixels around it.
-    fn read_levels(&mut self, part: Frame, multipliers: [f32; 3]) -> Result<Levels, ImageError> {
+    /// Uses the memory of `values`.
+    fn read_levels(
+        &mut self,
+        part: Frame,
+        multipliers: [f32; 3],
+        mut values: Vec<f32>,
+    ) -> Result<Levels, ImageError> {
         const AROUND: u32 = 2 * MARGIN as u32;
         let (width, height) = (part.width + AROUND, part.height + AROUND);
         let corner = |at: u32| at as i32 - MARGIN as i32;
-        let mut values = vec![0.0; width as usize * height as usize];
+        values.resize(width as usize * height as usize, 0.0);
         let mut colors = [0; 4];
         // SAFETY: the handle is open, `multipliers` are three numbers, and there
         // is room for one number for each pixel and for four colors.
@@ -494,17 +506,16 @@ impl Drop for RawFile {
     }
 }
 
-/// The most pixels that are filled in at a time, which takes [`FILLING`] bytes for
-/// each beside the result.
-const STRIP: u32 = 8_000_000;
-/// The level of a pixel, and its colors until they are with the others.
-const FILLING: u64 = 4 + 6;
+/// The most pixels that are filled in at a time, which takes their levels
+/// beside the result.
+const STRIP: u32 = 4_000_000;
 
-/// What filling in the colors of a part takes at most, with the result. What the
-/// threads need is little beside that.
+/// What filling in the colors of a part takes at most, with the result.
 pub(crate) fn part_bytes(part: Frame) -> u64 {
+    /// What all threads work on at a time, which takes 24 bytes for each.
+    const AT_WORK: u64 = 3_300_000;
     let pixels = u64::from(part.width) * u64::from(part.height);
-    6 * pixels + FILLING * pixels.min(u64::from(STRIP))
+    6 * pixels + 4 * pixels.min(u64::from(STRIP)) + 24 * pixels.min(AT_WORK)
 }
 
 /// A part from top to bottom, each strip with an even number of rows.
@@ -717,7 +728,10 @@ mod tests {
             width,
             height,
         };
-        assert_eq!(part_bytes(part(1000, 1000)), 16_000_000);
-        assert_eq!(part_bytes(part(5000, 5000)), 150_000_000 + 80_000_000);
+        assert_eq!(part_bytes(part(1000, 1000)), 34_000_000);
+        assert_eq!(
+            part_bytes(part(5000, 5000)),
+            150_000_000 + 16_000_000 + 79_200_000
+        );
     }
 }

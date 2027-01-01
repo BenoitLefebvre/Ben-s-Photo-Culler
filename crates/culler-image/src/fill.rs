@@ -35,11 +35,13 @@ fn band(width: usize) -> usize {
 /// All colors of each pixel, without the margins, on the levels of
 /// [`crate::SensorBuf`]. A pixel has the same ones in every part that shows it.
 /// Clipped highlights are neutral for this white balance.
-pub(crate) fn fill(mut levels: Levels, multipliers: [f32; 3], threads: usize) -> Vec<u16> {
-    make_clipped_neutral(&mut levels, multipliers);
+///
+/// `out` has to have room for just that.
+pub(crate) fn fill(levels: &mut Levels, multipliers: [f32; 3], threads: usize, out: &mut [u16]) {
+    make_clipped_neutral(levels, multipliers);
     let width = levels.width - 2 * MARGIN;
     let height = levels.values.len() / levels.width - 2 * MARGIN;
-    let mut out = vec![0; width * height * 3];
+    assert_eq!(out.len(), width * height * 3);
     let band = band(width);
     let bands = Mutex::new(out.chunks_mut(width * band * 3).enumerate());
     let next = || bands.lock().unwrap_or_else(PoisonError::into_inner).next();
@@ -57,7 +59,6 @@ pub(crate) fn fill(mut levels: Levels, multipliers: [f32; 3], threads: usize) ->
         }
         work();
     });
-    out
 }
 
 /// Takes balanced colors down to where clipped highlights end, by the rule for
@@ -284,12 +285,14 @@ mod tests {
             let (x, y) = (x as i32 - MARGIN as i32, y as i32 - MARGIN as i32);
             value(color, x, y) * multipliers[color]
         });
-        let levels = Levels {
+        let mut levels = Levels {
             width: across,
             values: values.collect(),
             colors,
         };
-        fill(levels, multipliers, 2).as_chunks::<3>().0.to_vec()
+        let mut out = vec![0; width * height * 3];
+        fill(&mut levels, multipliers, 2, &mut out);
+        out.as_chunks::<3>().0.to_vec()
     }
 
     fn filled(
