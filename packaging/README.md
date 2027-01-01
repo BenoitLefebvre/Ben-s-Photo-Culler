@@ -55,6 +55,8 @@ Homebrew's libheif, which reads AVIF with libaom.
 `Contents/Resources/Licenses` in the app holds:
 
 - `LICENSE` and `LICENSING.md`, the terms of the app.
+- `Sources.txt`, where the source of the app and of the libraries is, and how to
+  put in another build of a library. It is made from `sources.txt`.
 - `Libraries.txt`, the libraries in `Contents/Frameworks` with their version,
   license and source, and a folder with the texts for each.
 - `Crates.txt`, the Rust packages in the programs, with all texts, those of the
@@ -62,9 +64,10 @@ Homebrew's libheif, which reads AVIF with libaom.
 - `rust`, the same for Rust's own library.
 
 `bundle.sh` stops if a library or package is under the GPL alone, if it does not
-say what it is under, or if it has no text. Some Rust packages have their texts
+say what it is under, or if it has no text. libomp's terms are in the script,
+since Homebrew's data names others than its text. Some Rust packages have their texts
 only in their repository. `crate-licenses.txt` lists those with the reason, and
-the script fetches the texts once.
+the script fetches the texts once, and checks their SHA-256 each time.
 
 ## Using another build of a library
 

@@ -71,21 +71,25 @@ done
 # --- Licenses ---
 
 licenses=$contents/Resources/Licenses
-for text in LICENSE LICENSING.md Libraries.txt Crates.txt rust/COPYRIGHT-library.html; do
+for text in LICENSE LICENSING.md Sources.txt Libraries.txt Crates.txt rust/COPYRIGHT-library.html \
+    rust/MIT.txt rust/Apache-2.0.txt; do
     [ -s "$licenses/$text" ] || fault "the licenses have no $text"
 done
 for library in "$contents"/Frameworks/*.dylib; do
     grep -q "^$(basename "$library"): " "$licenses/Libraries.txt" 2>/dev/null ||
         fault "Libraries.txt does not name $(basename "$library")"
 done
-# Lines are "name, license, more". With a part that is under the GPL alone, the
-# app could not be had under any other license. "GPL or something else" is fine.
+# Lines are "name, license, more", in Crates.txt between the heading and the
+# first text; any other line there is a fault as well. With a part that is under
+# the GPL alone, the app could not be had under any other license. "GPL or
+# something else" is fine.
 while IFS= read -r line; do
-    fault "under the GPL alone, or under no known license: $line"
-done < <(cat "$licenses"/Libraries.txt "$licenses"/Crates.txt 2>/dev/null | /usr/bin/perl -ne '
+    fault "$line"
+done < <(/usr/bin/perl -ne '
+    next if $ARGV =~ /Crates\.txt$/ ? $. == 1 || !/\S/ : !/^\S+\.dylib: /;
     last if /^-{80}$/;
-    unless (/^\S+(?:: \S+)? [^ ,]+, ([^,]*), /) {
-        print if /^\S+\.dylib: /;
+    unless (/^\S+(?:: \S+)? [^ ,]+, ([^,]*), \S/) {
+        print "cannot read this line about licenses: $_";
         next;
     }
     my $terms = $1;
@@ -94,8 +98,10 @@ done < <(cat "$licenses"/Libraries.txt "$licenses"/Crates.txt 2>/dev/null | /usr
         # Brackets would need more than this.
         $free &&= $terms !~ /[()]/ && grep { !/\bA?GPL/ } split m{ OR |/}, $terms;
     }
-    print unless $free;
-')
+    print "under the GPL alone, or under no known license: $_" unless $free;
+} continue {
+    close ARGV if eof;
+' "$licenses"/Libraries.txt "$licenses"/Crates.txt)
 
 # --- Signature and description ---
 

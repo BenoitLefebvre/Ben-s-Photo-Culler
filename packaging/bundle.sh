@@ -35,15 +35,21 @@ target=$(cd "$target" && pwd)
 work=$(mktemp -d "$target/bundle/new.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
+has_sum() {
+    [ "$(shasum -a 256 "$1" | cut -d ' ' -f 1)" = "$2" ]
+}
+
 # Makes sure that the file with this SHA-256 is in downloads/, named by it.
 fetch() {
     local sum=$1 url=$2 file=$target/downloads/$1
-    [ ! -f "$file" ] || return 0
+    if [ -f "$file" ]; then
+        ! has_sum "$file" "$sum" || return 0
+        echo "Fetching $(basename "$url") again: the file in downloads/ is damaged"
+    fi
     curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 -o "$work/download" "$url" ||
         fail "cannot fetch $url"
-    [ "$(shasum -a 256 "$work/download" | cut -d ' ' -f 1)" = "$sum" ] ||
-        fail "$url is not the file that was expected"
-    mv "$work/download" "$file"
+    has_sum "$work/download" "$sum" || fail "$url is not the file that was expected"
+    mv -f "$work/download" "$file"
 }
 
 # --- libheif ---
@@ -82,10 +88,12 @@ build_heif() {
         -DCMAKE_INSTALL_PREFIX="$heif" \
         -DCMAKE_INSTALL_NAME_DIR="$heif/lib" \
         -DCMAKE_OSX_DEPLOYMENT_TARGET="$minimum" \
-        -DCMAKE_C_FLAGS="-ffile-prefix-map=$work=." \
-        -DCMAKE_CXX_FLAGS="-ffile-prefix-map=$work=."
+        -DCMAKE_C_FLAGS="\"-ffile-prefix-map=$work=.\"" \
+        -DCMAKE_CXX_FLAGS="\"-ffile-prefix-map=$work=.\""
     quietly cmake --build "$build" --parallel "${CARGO_BUILD_JOBS:-$(sysctl -n hw.ncpu)}"
     quietly cmake --install "$build"
+    # pkg-config takes an unmarked space in a path for its end.
+    sed -i '' -E '/^prefix=/s/[^A-Za-z0-9_.=/+-]/\\&/g' "$heif/lib/pkgconfig/libheif.pc"
     cp "$source/COPYING" "$heif/"
     # As the package manager describes its own packages.
     cat >"$heif/sbom.spdx.json" <<JSON
@@ -228,6 +236,13 @@ for source in "$work"/sources/*; do
             print "$_->{versionInfo}, $_->{licenseConcluded}, $_->{downloadLocation}"
                 if $_->{SPDXID} =~ /^SPDXRef-Archive-.*-src$/;
         }' "$package/sbom.spdx.json") || fail "$title does not say which license it has"
+    if [ "$title" = libomp ]; then
+        # Homebrew says MIT, but the text has these two, the second for older parts.
+        grep -q 'Apache License v2.0 with LLVM Exceptions' "$licenses/$title/LICENSE.TXT" &&
+            grep -q 'University of Illinois/NCSA' "$licenses/$title/LICENSE.TXT" ||
+            fail "libomp has another license than before: see its text, and change its terms here"
+        terms=${terms/, MIT,/, Apache-2.0 WITH LLVM-exception AND NCSA,}
+    fi
     printf '%s: %s %s\n' "$(basename "$source")" "$title" "$terms"
 done >"$licenses/Libraries.txt"
 if [ -d "$licenses/jpeg-turbo" ]; then
@@ -235,6 +250,10 @@ if [ -d "$licenses/jpeg-turbo" ]; then
         >>"$licenses/Libraries.txt"
 fi
 printf '\n%s\n' "Of the licenses that LibRaw offers, this app uses the LGPL." >>"$licenses/Libraries.txt"
+
+repository=$(sed -n 's/^const REPOSITORY: &str = "\(.*\)";$/\1/p' crates/culler-app/src/update.rs)
+[ -n "$repository" ] || fail "update.rs does not name the repository"
+sed "s|REPOSITORY|https://github.com/$repository|" packaging/sources.txt >"$licenses/Sources.txt"
 
 while read -r sum url; do
     fetch "$sum" "$url"
@@ -251,6 +270,8 @@ cp "$notices" "$licenses/rust/"
 for text in "$(dirname "$notices")"/licenses/*.txt; do
     ! grep -qF "$(basename "$text" .txt)" "$notices" || cp "$text" "$licenses/rust/"
 done
+[ -s "$licenses/rust/MIT.txt" ] && [ -s "$licenses/rust/Apache-2.0.txt" ] ||
+    fail "Rust came without the license texts of its library"
 chmod -R u+w "$licenses"
 
 # --- Icon and description ---
