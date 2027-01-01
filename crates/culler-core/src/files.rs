@@ -20,7 +20,7 @@ pub use group::{group, groups};
 pub use rename::plan_rename;
 pub use repair::{Begun, Found, Repair, related, repair};
 pub use transfer::{clashes, plan_transfer, plan_trash};
-pub use undo::{Done, Folder, Stamp, plan_undo};
+pub use undo::{Done, Folder, Stamp, UNKNOWN_PLACE, plan_undo};
 
 use crate::{PhotoId, file_name_key, kind_of};
 

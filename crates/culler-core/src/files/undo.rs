@@ -70,6 +70,13 @@ const GONE: &str = "it is no longer there";
 const CHANGED: &str = "it has changed since";
 const REPLACED: &str = "it was changed or replaced since";
 const TOGETHER: &str = "another photo that shared its name cannot go back";
+/// Why a file that went to the Trash cannot be taken out of it. macOS mostly
+/// says where it is there. Windows never does, so there it is always this.
+#[cfg(not(windows))]
+pub const UNKNOWN_PLACE: &str = "it is not known where it is now";
+#[cfg(windows)]
+pub const UNKNOWN_PLACE: &str =
+    "Windows does not say where it is in the Recycle Bin; put it back from there in File Explorer";
 
 /// The plan that takes `done` back, the last unit first. `listing` has the
 /// folders where the photos were and where they are, all but the Trash: that the
@@ -333,7 +340,7 @@ impl<'a> Past<'a> {
 
     fn check_files(&self, files: &[Moved]) -> Result<(), String> {
         if files.iter().any(|f| f.to.is_none()) {
-            return Err("it is not known where it is now".to_owned());
+            return Err(UNKNOWN_PLACE.to_owned());
         }
         for file in files {
             let ends = [Some(file.from.as_path()), file.to.as_deref()];

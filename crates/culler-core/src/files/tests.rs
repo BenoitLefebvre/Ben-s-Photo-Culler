@@ -1004,7 +1004,7 @@ fn undoing_trash_needs_the_places_there() {
     );
     assert_eq!(
         reasons(&undo.skipped),
-        [("B.CR3".into(), "it is not known where it is now")]
+        [("B.CR3".into(), UNKNOWN_PLACE)]
     );
 }
 

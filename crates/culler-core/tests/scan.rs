@@ -346,16 +346,28 @@ fn a_shared_sidecar_that_is_too_large_is_not_read_and_given_to_neither_file() {
     );
 }
 
-#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 #[test]
 fn an_unreadable_shared_sidecar_is_given_to_neither_file() {
     let dir = folder(&["A.CR3", "A.psd", "A.CR3.xmp"]);
     let shared = dir.path().join("A.xmp");
     fs::write(&shared, sidecar_for("CR3")).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&shared, fs::Permissions::from_mode(0o000)).unwrap();
+    // Windows has rules instead: one that lets nobody read what is in it.
+    #[cfg(windows)]
+    {
+        let rule = std::process::Command::new("icacls")
+            .arg(&shared)
+            .args(["/deny", "*S-1-1-0:(RD)"])
+            .output()
+            .unwrap();
+        assert!(rule.status.success(), "{rule:?}");
+    }
     // Root reads it regardless.
     if fs::read(&shared).is_err() {
         assert_shared_sidecar_refused(dir.path());
+    } else if cfg!(windows) {
+        panic!("it can be read");
     }
 }
 
