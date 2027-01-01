@@ -1048,3 +1048,103 @@ fn a_developed_thumbnail_waits_for_its_sharp_picture() {
     bench.until("the sharp picture", |library| frame(library).is_some());
     assert!(bench.held.read().contains(&"a".to_owned()));
 }
+
+/// The names of two photos are exchanged, and that is taken back. One is read when the
+/// other has its name, and that ends only when all is as before.
+#[test]
+fn an_exchange_that_is_taken_back_leaves_no_picture_of_the_other_photo() {
+    let mut bench = Bench::with(&[("a", "a", "+0.50"), ("b", "other", "+0.50")]);
+    let id = bench.id("a");
+    bench.until("all thumbnails", |library| {
+        let mut states = library.states.values();
+        states.all(|state| state.read.is_some() && state.is_filled && state.is_developed_filled)
+            && !library.tools.queue.is_busy()
+    });
+    // It is developed once the quick image is there.
+    bench.library.await_full(true);
+    bench.until("the quick image", |library| look_at(library, id).is_some());
+    let (is_exchanged, goes_on) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+    let (reached, waits_for) = (Arc::clone(&is_exchanged), Arc::clone(&goes_on));
+    let file = bench.path("a.cr3");
+    let hook = move |moment, _: &Path| {
+        let has_other = || fs::read(&file).is_ok_and(|content| content == b"other");
+        if moment != Moment::Step || reached.load(Ordering::SeqCst) || !has_other() {
+            return Ok(());
+        }
+        reached.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        while !waits_for.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(60) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        Err(io::Error::other("failed"))
+    };
+    let tools = Tools {
+        trash: Box::new(|_| Err("not in a test".into())),
+        hook: Box::new(hook),
+    };
+    let journal = bench._journal.path().join("moves.jsonl");
+    bench.library.work_with(journal, tools);
+    let ids = [id, bench.id("b")];
+    let names = vec![(ids[0], "b".to_owned()), (ids[1], "a".to_owned())];
+    bench
+        .library
+        .prepare_files(&ids, Order::Rename(names), OnClash::Skip)
+        .unwrap();
+    bench.until("the exchange", |library| {
+        if let Some(prepared) = library.take_prepared() {
+            library.run_files(prepared.plan);
+        }
+        is_exchanged.load(Ordering::SeqCst)
+    });
+    bench.library.await_full(false);
+    bench.until_reading(id);
+    goes_on.store(true, Ordering::SeqCst);
+    let mut outcome = None;
+    bench.until("the end of the work", |library| {
+        outcome = outcome.take().or_else(|| library.take_outcome());
+        outcome.is_some() && !library.is_working_on_files() && library.frozen.is_empty()
+    });
+    let outcome = outcome.unwrap();
+    assert_eq!((outcome.failed.len(), outcome.needs_repair), (2, false));
+    assert_eq!(fs::read(bench.path("a.cr3")).unwrap(), b"a");
+    bench.held.open();
+    bench.until_developed(id);
+    bench.finish();
+    // That of the other photo is not used, and not kept either.
+    assert_eq!(bench.held.read(), ["a", "a"]);
+    assert_eq!(bench.library.photos()[0].problem, None);
+}
+
+/// As while it is still being copied here. It is read again when the folder is looked
+/// at again, which has its pauses, and not each time it was another file after reading.
+#[test]
+fn a_file_that_is_being_written_is_not_read_again_and_again() {
+    let mut bench = Bench::new(&["a"]);
+    let id = bench.id("a");
+    bench.held.open();
+    let (path, is_over) = (bench.path("a.cr3"), Arc::<AtomicBool>::default());
+    let ends = Arc::clone(&is_over);
+    let writer = thread::spawn(move || {
+        let mut file = fs::File::options().append(true).open(path).unwrap();
+        while !ends.load(Ordering::SeqCst) {
+            io::Write::write_all(&mut file, b"more").unwrap();
+            thread::sleep(Duration::from_millis(2));
+        }
+    });
+    let start = Instant::now();
+    bench.until("some time", |library| {
+        look_at(library, id);
+        assert_eq!(library.photos()[0].problem, None);
+        start.elapsed() > Duration::from_secs(3)
+    });
+    let count = bench.held.read().len() as u64;
+    let most = 2 + 4 * start.elapsed().as_secs();
+    is_over.store(true, Ordering::SeqCst);
+    writer.join().unwrap();
+    assert!((1..=most).contains(&count), "{count} times");
+    // The last look at the folder is at the whole file.
+    let size = fs::metadata(bench.path("a.cr3")).unwrap().len();
+    bench.until("all of it", |library| library.photos()[0].size == size);
+    bench.until_developed(id);
+    assert_eq!(bench.library.photos()[0].problem, None);
+}
