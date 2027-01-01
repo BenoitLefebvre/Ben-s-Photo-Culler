@@ -58,7 +58,7 @@ xattr -dr com.apple.quarantine "/Applications/Ben's Photo Culler.app"
 ```
 
 Either way is needed once for each version. Do it only if you have the app from the
-releases page above, because macOS then no longer warns you about it. Apple explains it in
+releases page above, because macOS then no longer warns you about it. Apple explains the first way in
 [Open an app by overriding security settings](https://support.apple.com/guide/mac-help/mh40617/mac).
 
 macOS asks for access when you first open a folder on an external or network
