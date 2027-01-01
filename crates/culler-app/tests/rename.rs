@@ -7,9 +7,13 @@ mod window;
 use std::collections::BTreeMap;
 
 use culler_app::app::{Config, CullerApp, Mode};
+use culler_app::ui_zoom::LEAST_WINDOW;
 use culler_core::{PhotoId, Section, SortKey, Value};
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Event, Id, Key, Modifiers, Shape, vec2};
+use eframe::egui::{
+    Event, Id, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Pos2, Rect, Shape, TouchPhase,
+    vec2,
+};
 use egui_kittest::Node;
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::exif::Exif;
@@ -631,6 +635,37 @@ fn a_pattern_is_saved_chosen_and_removed() {
     assert_eq!(window.app().settings.rename_patterns, [USUAL]);
     window.press(Key::Escape);
     assert!(is_open(&window), "Escape has only closed the list");
+}
+
+#[test]
+fn the_last_of_many_saved_patterns_can_be_chosen_in_the_least_window() {
+    let fixture = four();
+    let mut config = working(&fixture);
+    let patterns = (1..=40).map(|number| format!("{{name}}-{number:02}"));
+    config.settings.rename_patterns = patterns.collect();
+    let mut window = Window::new(config, LEAST_WINDOW, 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    settle(&mut window, 4);
+    open_for_all(&mut window);
+    window.click("Saved patterns");
+    window.harness.run_steps(4);
+    let screen = Rect::from_min_size(Pos2::ZERO, LEAST_WINDOW);
+    let first = window.harness.get_by_label("{name}-01").rect();
+    assert!(screen.contains_rect(first), "{first:?}");
+    window.harness.hover_at(first.center());
+    window.harness.step();
+    window.harness.event(Event::MouseWheel {
+        unit: MouseWheelUnit::Point,
+        delta: vec2(0.0, -5_000.0),
+        phase: TouchPhase::Move,
+        source: MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    });
+    window.harness.run_steps(10);
+    let last = window.harness.get_by_label("{name}-40").rect();
+    assert!(screen.contains_rect(last), "{last:?}");
+    window.click("{name}-40");
+    assert_eq!(pattern(&window), "{name}-40");
 }
 
 #[test]

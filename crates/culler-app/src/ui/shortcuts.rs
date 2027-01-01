@@ -1,11 +1,12 @@
 //! The sheet with all shortcuts. A test compares it with the keys themselves.
 
 use eframe::egui::{
-    Color32, CornerRadius, Frame, Id, Key, Label, Layout, Margin, Modal, Modifiers, RichText,
+    Color32, CornerRadius, Frame, Id, Key, Label, Layout, Margin, Modal, Modifiers, Rect, RichText,
     ScrollArea, Ui, Vec2, vec2,
 };
 
 use crate::app::CullerApp;
+use crate::app::shortcuts::Drawn;
 use crate::theme;
 
 /// How wide a column gets at most.
@@ -129,8 +130,10 @@ const RIGHT: &[Group] = &[
     },
 ];
 
-pub fn show(ui: &Ui, app: &CullerApp) {
-    if !app.shortcuts.is_open {
+pub fn show(ui: &Ui, app: &mut CullerApp) {
+    let shortcuts = &mut app.shortcuts;
+    if !shortcuts.is_open {
+        shortcuts.drawn = None;
         return;
     }
     let frame = Frame::popup(ui.style()).inner_margin(MARGIN);
@@ -142,9 +145,15 @@ pub fn show(ui: &Ui, app: &CullerApp) {
     let column = COLUMN.min((most.x - bar - GAP) / 2.0).max(KEYS);
     // Else a long line may reach into the gap.
     let wraps = column < COLUMN;
-    modal.show(ui.ctx(), |ui| {
+    let mut area = ScrollArea::vertical().max_height(most.y);
+    // It opens at its top.
+    let first = shortcuts.drawn.is_none().then_some(0.0);
+    if let Some(offset) = first.or(shortcuts.scroll_to.take()) {
+        area = area.vertical_scroll_offset(offset);
+    }
+    let shown = modal.show(ui.ctx(), |ui| {
         ui.set_max_height(most.y);
-        ScrollArea::vertical().max_height(most.y).show(ui, |ui| {
+        area.show(ui, |ui| {
             ui.set_width(2.0 * column + GAP);
             let title = RichText::new("Keyboard shortcuts").heading();
             ui.add(Label::new(title.color(theme::TEXT)).selectable(false));
@@ -159,7 +168,18 @@ pub fn show(ui: &Ui, app: &CullerApp) {
                     });
                 }
             });
-        });
+        })
+    });
+    let shown = shown.inner;
+    let view = shown.inner_rect;
+    let most = (shown.content_size.y - view.height()).max(0.0);
+    let place = Rect::from_min_max(view.right_top(), view.right_bottom() + vec2(bar, 0.0));
+    shortcuts.drawn = Some(Drawn {
+        offset: shown.state.clamped_offset().y,
+        most,
+        height: view.height(),
+        // As egui decides it, which rounds.
+        bar: (view.height().ceil() < shown.content_size.y).then_some(place),
     });
 }
 

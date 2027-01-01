@@ -1,6 +1,6 @@
 //! When the sheet with all shortcuts opens and closes.
 
-use eframe::egui::{self, Event, Key, PointerButton, Popup};
+use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Popup, Rect};
 
 use super::CullerApp;
 use crate::command::{self, Command};
@@ -10,6 +10,45 @@ pub(crate) struct Shortcuts {
     pub is_open: bool,
     /// The key that a question mark was typed with, until it is let go.
     held: Option<Key>,
+    /// How the sheet was drawn last, while it is open.
+    pub drawn: Option<Drawn>,
+    /// Where a key has it scroll to.
+    pub scroll_to: Option<f32>,
+    /// The mouse button went down on the scroll bar.
+    is_on_bar: bool,
+}
+
+/// All of it is in points.
+#[derive(Clone, Copy)]
+pub(crate) struct Drawn {
+    /// How far it is scrolled, and how far that goes. Zero if all of it fits.
+    pub offset: f32,
+    pub most: f32,
+    /// How much of it is in view.
+    pub height: f32,
+    /// Where the scroll bar is, if there is one.
+    pub bar: Option<Rect>,
+}
+
+/// How far an arrow key scrolls.
+const LINE: f32 = 40.0;
+
+impl Drawn {
+    /// Where `key` scrolls to.
+    fn after(&self, key: Key) -> Option<f32> {
+        // So that the last line in view stays in view.
+        let page = (self.height - LINE).max(LINE);
+        let to = match key {
+            Key::ArrowUp => self.offset - LINE,
+            Key::ArrowDown => self.offset + LINE,
+            Key::PageUp => self.offset - page,
+            Key::PageDown => self.offset + page,
+            Key::Home => 0.0,
+            Key::End => self.most,
+            _ => return None,
+        };
+        Some(to.clamp(0.0, self.most))
+    }
 }
 
 impl Shortcuts {
@@ -54,11 +93,31 @@ impl Shortcuts {
         });
         found
     }
+
+    fn scroll(&mut self, events: &[Event]) {
+        let Some(mut drawn) = self.drawn else {
+            return;
+        };
+        for event in events {
+            if let Event::Key {
+                key,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+                ..
+            } = event
+                && let Some(to) = drawn.after(*key)
+            {
+                drawn.offset = to;
+                self.scroll_to = Some(to);
+            }
+        }
+    }
 }
 
 impl CullerApp {
     /// To be called in each frame before anything reads the keys. While the sheet
-    /// is open, and in the frames where it opens or closes, it takes them out.
+    /// is open, and in the frames where it opens or closes, it takes them out. Those
+    /// that scroll it are for the sheet.
     pub(super) fn update_shortcuts(&mut self, ctx: &egui::Context) {
         let is_for_field = self.was_typing
             || self.search.wants_keyboard
@@ -75,10 +134,19 @@ impl CullerApp {
         if self.shortcuts.is_open {
             let is_closed = ctx.input_mut(|input| {
                 let is_escape = input.key_pressed(Key::Escape);
+                self.shortcuts.scroll(&input.events);
                 input.events.retain(|event| !is_typing(event));
                 // The second half of a double click on the button that opened it.
                 let is_second = input.pointer.button_double_clicked(PointerButton::Primary);
-                let is_clicked = input.pointer.any_click() && !is_second;
+                let pointer = &input.pointer;
+                if pointer.any_pressed() {
+                    // With both halves of a click in one frame, it is over already.
+                    let at = pointer.press_origin().or(pointer.interact_pos());
+                    let bar = self.shortcuts.drawn.and_then(|drawn| drawn.bar);
+                    self.shortcuts.is_on_bar =
+                        at.is_some_and(|at| bar.is_some_and(|bar| bar.contains(at)));
+                }
+                let is_clicked = pointer.any_click() && !is_second && !self.shortcuts.is_on_bar;
                 typed_at.is_some() || is_escape || is_clicked
             });
             self.shortcuts.is_open = !is_closed;

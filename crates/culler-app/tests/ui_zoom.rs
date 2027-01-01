@@ -299,18 +299,20 @@ fn no_key_rates_a_photo_that_has_no_room() {
         let mut window = opened(&fixture, SMALL, view, is_tight);
         for mode in [Mode::Grid, Mode::Loupe] {
             // Too low, then too narrow beside the panels.
-            for size in [vec2(900.0, 150.0), vec2(390.0, 600.0)] {
+            for (size, way) in [
+                (vec2(900.0, 150.0), "Make the window larger."),
+                (
+                    vec2(390.0, 600.0),
+                    "Make the window larger or hide the panels (P).",
+                ),
+            ] {
                 let what = format!("{view:?} {is_tight} {mode:?} {size:?}");
                 window.harness.set_size(size);
                 window.harness.run_steps(12);
                 let name = window.selected().remove(0);
                 for key in [Key::Num3, Key::X, Key::Num6] {
                     window.press(key);
-                    check_said(
-                        &mut window,
-                        size,
-                        "Make the window larger or hide the panels (P).",
-                    );
+                    check_said(&mut window, size, way);
                     let id = window.id(&name);
                     let xmp = window.app().photo(id).unwrap().xmp.clone();
                     assert_eq!((xmp.rating, xmp.label), (None, None), "{what} {key:?}");
