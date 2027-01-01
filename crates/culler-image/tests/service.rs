@@ -92,7 +92,9 @@ fn a_kind_of_waiting_that_is_not_known_does_no_harm() {
     for _ in 0..2 {
         assert_tenths(&pool.sensor(&path, 50).unwrap());
     }
-    println!("{}", std::fs::read_to_string(heard).unwrap());
+    // So it was read, and told where it does not get between the answers.
+    let heard = std::fs::read_to_string(heard).unwrap();
+    assert!(heard.contains("KMP_LOCK_KIND"), "{heard:?}");
 }
 
 #[test]

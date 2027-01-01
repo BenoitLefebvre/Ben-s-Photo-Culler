@@ -145,7 +145,7 @@ const THREADS: &str = "OMP_NUM_THREADS";
 /// those are read at once while the user goes through photos, whose quick images
 /// would have to wait. All are used for larger images, which the user waits for. A
 /// number that the user has set is left alone.
-fn limit_threads(extent: Extent) {
+fn limit_threads(request: &Request) {
     /// Thumbnails have 512 pixels, and up to three times as many with a crop.
     const MOST: u32 = 1536;
     if std::env::var_os(THREADS).is_some() {
@@ -154,10 +154,14 @@ fn limit_threads(extent: Extent) {
     let Some(omp) = OpenMp::find() else { return };
     static ALL: OnceLock<c_int> = OnceLock::new();
     let all = *ALL.get_or_init(|| omp.threads());
-    let is_small = matches!(
-        extent,
-        Extent::Whole { min_edge } | Extent::WholeFor { min_edge, .. } if min_edge <= MOST
-    );
+    let is_small = match request {
+        Request::Sensor {
+            extent: Extent::Whole { min_edge } | Extent::WholeFor { min_edge, .. },
+            ..
+        } => *min_edge <= MOST,
+        _ => false,
+    };
+    // The number stays for the requests that follow, so it is set for each.
     omp.set_threads(if is_small { (all / 2).max(1) } else { all });
 }
 
@@ -199,6 +203,7 @@ impl OpenMp {
 }
 
 fn answer(request: &Request, kept: &mut Option<Kept>) -> Reply {
+    limit_threads(request);
     match request {
         Request::Image {
             path,
@@ -243,7 +248,6 @@ fn answer(request: &Request, kept: &mut Option<Kept>) -> Reply {
                 allow_large: *allow_large,
                 modest: u64::MAX,
             };
-            limit_threads(*extent);
             match sensor::sensor(path, *extent, &budget) {
                 Ok(sensor) => Reply::Sensor(Box::new(sensor)),
                 Err(Stop::Failed(err)) => Reply::Failed(err),
@@ -339,43 +343,56 @@ fn run_test_command(request: &Request, kept_path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Frame, Want};
 
     #[test]
     fn thumbnails_are_unpacked_with_half_of_the_threads() {
+        assert!(
+            std::env::var_os(THREADS).is_none(),
+            "cannot be tested with {THREADS}"
+        );
+        let path = PathBuf::from("/nothing.raf");
         // So that LibRaw and what it needs are loaded.
-        assert!(crate::raw::RawFile::open(std::path::Path::new("/nothing.raf")).is_err());
-        let Some(omp) = OpenMp::find() else {
-            // LibRaw was built without it.
-            return;
-        };
+        assert!(crate::raw::RawFile::open(&path).is_err());
+        let omp = OpenMp::find().expect("LibRaw must be built with OpenMP, as Homebrew's is");
         let all = omp.threads();
+        let half = (all / 2).max(1);
+        let sensor = |extent| Request::Sensor {
+            path: path.clone(),
+            extent,
+            allow_large: false,
+        };
         let multipliers = [1.0; 3];
-        let whole = |min_edge| Extent::WholeFor {
-            min_edge,
-            multipliers,
+        let whole = |min_edge| {
+            sensor(Extent::WholeFor {
+                min_edge,
+                multipliers,
+            })
         };
-        let part = Extent::Part {
-            part: crate::Frame {
-                left: 0,
-                top: 0,
-                width: 600,
-                height: 400,
-            },
-            multipliers,
+        let part = Frame {
+            left: 0,
+            top: 0,
+            width: 600,
+            height: 400,
         };
-        let half = match std::env::var_os(THREADS) {
-            Some(_) => all,
-            None => (all / 2).max(1),
+        let image = Request::Image {
+            path: path.clone(),
+            want: Want::Full,
+            allow_large: false,
+            modest: u64::MAX,
         };
-        // In this order, since each is for the one that follows as well.
-        for (extent, expected) in [
+        // In this order, since each number would stay for the next request.
+        for (request, expected) in [
+            (whole(512), half),
+            (image, all),
             (whole(512), half),
             (whole(2560), all),
-            (Extent::Whole { min_edge: 1094 }, half),
-            (part, all),
+            (sensor(Extent::Whole { min_edge: 1094 }), half),
+            (sensor(Extent::Part { part, multipliers }), all),
         ] {
-            limit_threads(extent);
-            assert_eq!(omp.threads(), expected, "{extent:?}");
+            // There is no such file, but the number is set before it is opened.
+            answer(&request, &mut None);
+            assert_eq!(omp.threads(), expected, "{request:?}");
         }
     }
 }
