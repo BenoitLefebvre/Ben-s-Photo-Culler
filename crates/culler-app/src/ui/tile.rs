@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use eframe::egui::{Align2, Id, Rect, Role, Sense, Ui, WidgetInfo};
+use eframe::egui::{Align2, Id, Pos2, Rect, Role, Sense, Ui, WidgetInfo, vec2};
 
 use super::grid::{self, Action};
 use super::{drag, folders, icon, marks, new_folder};
@@ -20,6 +20,17 @@ const SIDES: [f32; 12] = [
 fn side(room: f32) -> f32 {
     let fitting = SIDES.into_iter().rev().find(|side| *side <= room);
     fitting.unwrap_or(SIDES[0])
+}
+
+/// The middle and the side of the icon, and the place of the name beside it, in a tile
+/// that is hardly higher than them.
+fn beside(rect: Rect) -> (Pos2, f32, Rect) {
+    let inside = rect.shrink2(vec2(8.0, 3.0));
+    let side = inside.height();
+    let (icon, name) = inside.split_left_right_at_x(inside.left() + side);
+    let name = name.with_min_x(name.left() + 6.0);
+    let name = Rect::from_center_size(name.center(), vec2(name.width(), 22.0));
+    (icon.center(), side, name)
 }
 
 pub fn show(
@@ -45,10 +56,16 @@ pub fn show(
         if app.drag_over(ui, rect, folder, absence) == Some(true) {
             drag::mark_target(ui.painter(), rect);
         }
-        let (image, name_row) = grid::image_and_name(rect, app.settings.thumbnails_only);
-        let scale = ui.pixels_per_point();
-        let side = side(image.width().min(image.height()) * scale) / scale;
-        icon::show(ui, app, folder, image.center(), side, false);
+        let (center, side, name_row) = match app.settings.thumbnails_only {
+            true => beside(rect),
+            false => {
+                let (image, name_row) = grid::image_and_name(rect, false);
+                let scale = ui.pixels_per_point();
+                let side = side(image.width().min(image.height()) * scale) / scale;
+                (image.center(), side, name_row)
+            }
+        };
+        icon::show(ui, app, folder, center, side, false);
         if app.new_folder.is_field_at(&Place::Tile, folder) {
             return new_folder::field(ui, app, name_row, theme::small());
         }

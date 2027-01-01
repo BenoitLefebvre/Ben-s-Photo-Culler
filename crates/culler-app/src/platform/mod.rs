@@ -53,19 +53,19 @@ pub use macos::{apps_for, choose_app, open_in, show_in_finder, trash};
 pub use other::{apps_for, choose_app, open_in, show_in_finder, trash};
 
 #[cfg(target_os = "macos")]
-pub use macos::{child_processes, memory_of};
+pub use macos::{child_processes, fetch, memory_of, open_page};
 #[cfg(target_os = "macos")]
 pub use macos::{
     choose_folder, folders, icon, is_left_out, is_package, is_plain_folder, name_app, pointer,
-    prepare_window, tag_display_p3, volumes,
+    prepare_window, tag_display_p3, title_bar, volumes,
 };
 #[cfg(not(target_os = "macos"))]
-pub use other::{child_processes, memory_of};
+pub use other::{child_processes, fetch, memory_of, open_page};
 
 #[cfg(not(target_os = "macos"))]
 pub use other::{
     choose_folder, folders, icon, is_left_out, is_package, is_plain_folder, name_app, pointer,
-    prepare_window, tag_display_p3, volumes,
+    prepare_window, tag_display_p3, title_bar, volumes,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -79,6 +79,7 @@ mod other {
     use super::{App, DragResult, Folders};
     use crate::icons::IconSize;
     use crate::tree::{Chosen, Root};
+    use crate::update::Answered;
 
     pub fn folders() -> Option<Folders> {
         let home = std::env::home_dir()?;
@@ -159,6 +160,10 @@ mod other {
 
     pub fn end_drag_input(_: &mut RawInput) {}
 
+    pub fn title_bar(_: &eframe::Frame) -> Option<crate::title_bar::TitleBar> {
+        None
+    }
+
     pub fn icon(_: &Path, _: IconSize) -> Option<ColorImage> {
         None
     }
@@ -166,6 +171,12 @@ mod other {
     pub fn pointer(_: &eframe::Frame) -> Option<Pos2> {
         None
     }
+
+    pub fn fetch(_: &str, _: usize, answered: Answered) {
+        answered(None);
+    }
+
+    pub fn open_page(_: &str) {}
 
     pub fn child_processes() -> Vec<u32> {
         Vec::new()

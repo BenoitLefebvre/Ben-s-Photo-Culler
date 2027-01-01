@@ -73,8 +73,24 @@ fn dark(window: &mut Window, area: Rect) -> usize {
     pixels(window, area, |color| color.iter().all(|&v| v < 140))
 }
 
+/// Until nothing will move anymore. The last sorting may come a moment after the last
+/// photo, and then the window has asked for a later frame.
+fn until_quiet(window: &mut Window) {
+    let start = Instant::now();
+    let is_quiet = |window: &Window| {
+        let mut all = window.harness.output().viewport_output.values();
+        all.all(|viewport| viewport.repaint_delay == Duration::MAX)
+    };
+    window.harness.step();
+    while !is_quiet(window) {
+        assert!(start.elapsed() < LIMIT, "it never rests");
+        std::thread::sleep(Duration::from_millis(5));
+        window.harness.step();
+    }
+}
+
+/// Where the window was `until_quiet`, so that it is as it was when `area` was read.
 fn pixels(window: &mut Window, area: Rect, is_so: impl Fn([u8; 3]) -> bool) -> usize {
-    window.harness.run_ok();
     let image = window.harness.render().unwrap();
     let columns = area.left() as u32..area.right() as u32;
     let rows = area.top() as u32..area.bottom() as u32;
@@ -86,12 +102,11 @@ fn pixels(window: &mut Window, area: Rect, is_so: impl Fn([u8; 3]) -> bool) -> u
     .count()
 }
 
-/// The part of the cell of `name` where only the picture is.
+/// The picture of `name`, without its edge.
 fn inside(window: &Window, name: &str) -> Rect {
     let cell = cell(window, name);
-    let height = cell.height() - 14.0;
     let shape = if name == "b" { 2.0 / 3.0 } else { 1.5 };
-    let width = (height * shape).min(cell.width() - 14.0);
+    let width = (cell.height() * shape).min(cell.width());
     Rect::from_center_size(cell.center(), vec2(width, width / shape)).shrink(2.0)
 }
 
@@ -131,7 +146,7 @@ fn marks_stand_on_a_dark_ground_only_where_there_are_any() {
         let mut window = fixture.loaded_window(8);
         window.app().settings.thumbnail_size = size;
         window.app().settings.thumbnails_only = true;
-        window.harness.run_steps(6);
+        until_quiet(&mut window);
         let empty = inside(&window, "e");
         assert_eq!(dark(&mut window, empty), 0);
         for name in ["a", "b", "d"] {
@@ -344,9 +359,11 @@ fn the_line_around_a_selected_stack_is_whole() {
         app.library.progress() == (4, 4) && app.selection.visible().len() == 1
     });
     window.click_cell("s0.jpg, closed stack of 4 photos", Modifiers::NONE);
+    until_quiet(&mut window);
     let cell = cell(&window, "s0");
     let middle = cell.center().y - 20.0..=cell.center().y + 20.0;
-    let line = Rect::from_x_y_ranges(cell.right() - 2.5..=cell.right() - 0.5, middle);
+    let edge = cell.right();
+    let line = Rect::from_x_y_ranges(edge - 4.0..=edge + 0.5, middle);
     // Blue and green, and much less red.
     let is_line = |[r, g, b]: [u8; 3]| g > 150 && b > 150 && r < 130;
     let count = pixels(&mut window, line, is_line);
@@ -643,10 +660,10 @@ fn frames_of_the_filmstrip() {
             for key in [Key::Num5, Key::Num6, Key::ArrowRight, Key::Num5, Key::Num7] {
                 window.press(key);
             }
-            window.app().settings.shows_filter = true;
+            window.app().settings.folds_more_filters = false;
             window.harness.run_steps(20);
-            save(&mut window, &name("strip-filter-bar"));
-            window.app().settings.shows_filter = false;
+            save(&mut window, &name("strip-more-filters"));
+            window.app().settings.folds_more_filters = true;
         }
     }
 }

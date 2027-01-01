@@ -204,6 +204,9 @@ impl Library {
             self.relocate(&followed, false);
             for to in followed.iter().filter_map(|moved| moved.to.as_ref()) {
                 self.ratings.reload(&to.primary);
+                if let Some(&id) = self.ids.get(&to.primary) {
+                    self.note_again(|again| again.add_changed(id));
+                }
             }
         }
         left

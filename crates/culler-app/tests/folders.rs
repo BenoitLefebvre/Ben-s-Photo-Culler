@@ -136,8 +136,10 @@ fn path(window: &Window) -> Vec<String> {
     let buttons = window.harness.get_all_by_role(Role::Button);
     let parts = buttons.filter(|button| {
         let rect = button.rect();
-        let is_menu = part_name(button) == "Open in another app, and more";
-        !is_menu && rect.left() >= bar.right() && (rect.center().y - bar.center().y).abs() < 2.0
+        let others = ["Open in another app, and more", "Refresh (Cmd+R)"];
+        !others.contains(&part_name(button).as_str())
+            && rect.left() >= bar.right()
+            && (rect.center().y - bar.center().y).abs() < 2.0
     });
     let mut parts: Vec<_> = parts
         .map(|part| {
@@ -345,7 +347,7 @@ fn the_focus_far_down_is_brought_into_view_on_the_way_up() {
     window.until("the folder", |app| app.focused_folder().is_some());
     window.harness.run();
     let cell = window.cell("Shoot 150, folder").rect();
-    assert!(cell.top() > 118.0 && cell.bottom() < 780.0, "{cell:?}");
+    assert!(cell.top() > 126.0 && cell.bottom() < 780.0, "{cell:?}");
     // Another folder begins at its top, not where this one was.
     for number in 0..200 {
         fs::create_dir(fixture.path(&format!("Shoot 7/{number}"))).unwrap();
@@ -353,7 +355,7 @@ fn the_focus_far_down_is_brought_into_view_on_the_way_up() {
     window.app().go_to(fixture.path("Shoot 7"));
     listed(&mut window);
     assert_eq!(window.tiles()[0], "0");
-    assert!(window.cell("0, folder").rect().top() < 132.0);
+    assert!(window.cell("0, folder").rect().top() < 140.0);
 }
 
 #[test]
@@ -644,7 +646,7 @@ fn dropped_folders_become_favorites_and_files_do_not() {
     // Not on the photos or on another tab.
     for at in [
         egui::pos2(600.0, 500.0),
-        egui::pos2(100.0, 500.0),
+        egui::pos2(100.0, 350.0),
         center(&window, "Volumes"),
     ] {
         drop_at(&mut window, at, &paths);
@@ -658,11 +660,11 @@ fn dropped_folders_become_favorites_and_files_do_not() {
     assert_eq!(window.app().settings.tab, Tab::Favorites);
     // In the list, and one of them again.
     let more = [fixture.path("Shoot 2"), fixture.path("Été d'or")];
-    drop_at(&mut window, egui::pos2(100.0, 500.0), &more);
+    drop_at(&mut window, egui::pos2(100.0, 350.0), &more);
     window.until("the favorite", |app| app.settings.favorites.len() == 3);
     drop_at(
         &mut window,
-        egui::pos2(100.0, 500.0),
+        egui::pos2(100.0, 350.0),
         &[fixture.path("a.jpg")],
     );
     settle(&mut window);
@@ -1722,7 +1724,7 @@ fn the_row_follows_the_pointer_in_a_drag() {
     let cursor = window.harness.output().platform_output.cursor_icon;
     assert_eq!(cursor, CursorIcon::Grab);
     // Nothing else is there.
-    let to = row.center() + vec2(0.0, 200.0);
+    let to = row.center() + vec2(0.0, 180.0);
     // Where its name comes, beside the pointer, which is in the picture too.
     let mut part = Rect::from_center_size(to + vec2(0.0, 24.0), row.size());
     part.set_right(to.x - 20.0);
@@ -1863,8 +1865,8 @@ fn the_list_scrolls_while_a_favorite_is_held_at_its_edge() {
     window.app().settings.favorites = names.iter().map(|name| fixture.path(name)).collect();
     window.click("Favorites");
     let first = last_row(&window, "Shoot 0");
-    let all = rows(&window);
-    let bottom = last_row(&window, &all[all.len() - 2]).center();
+    let section = window.harness.get_by_label("Add a group").rect();
+    let bottom = egui::pos2(first.center().x, section.top() - 24.0);
     drag_to(&mut window, "Shoot 0", bottom);
     let wait_for = |window: &mut Window, name: &str| {
         let start = Instant::now();

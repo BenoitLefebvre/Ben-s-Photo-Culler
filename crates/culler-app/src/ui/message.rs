@@ -51,6 +51,8 @@ fn said(ui: &Ui, app: &mut CullerApp, rect: Rect) {
     let left = time - (now - since);
     if left <= 0.0 {
         app.message = Message::default();
+        // Another text may be waiting for the place.
+        ui.ctx().request_repaint();
         return;
     }
     ui.ctx()
@@ -72,7 +74,7 @@ fn said(ui: &Ui, app: &mut CullerApp, rect: Rect) {
         .constrain_to(rect)
         .fade_in(false);
     let shown = area.show(ui.ctx(), |ui| {
-        ui.set_max_width((rect.width() - 24.0).min(WIDTH));
+        ui.set_max_width((rect.width() - 24.0).clamp(0.0, WIDTH));
         frame().show(ui, |ui| match said {
             Said::Text(text) => {
                 ui.add(Label::new(text).wrap());

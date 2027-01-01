@@ -15,7 +15,7 @@ use culler_xmp::{Change, XmpData};
 
 #[cfg(test)]
 pub(crate) use disk::Step as SaveStep;
-use disk::{Content, Problem, Step};
+use disk::{Problem, Step, Written};
 
 use crate::files::Seen;
 
@@ -106,6 +106,10 @@ pub enum SidecarEvent {
         data: XmpData,
         /// The state of the file with this content, if there is one.
         seen: Option<Seen>,
+        /// For a save, what was in the sidecar before it. If several share this
+        /// result, before the first, unless another app wrote to it in between:
+        /// then that.
+        before_save: Option<Box<XmpData>>,
     },
     /// Everything asked for is in the file.
     Saved {
@@ -131,6 +135,8 @@ pub enum SidecarEvent {
         on_disk: Option<XmpData>,
         /// As for `Loaded`.
         seen: Option<Seen>,
+        /// The same, if there is `on_disk`.
+        before_save: Option<Box<XmpData>>,
     },
 }
 
@@ -380,7 +386,17 @@ struct Save {
     change: Change,
     failed: Option<Failed>,
     /// The content of the file after the previous save, not yet reported.
-    unreported: Option<Content>,
+    unreported: Option<Written>,
+}
+
+impl Written {
+    /// With what was there before all of it, if `earlier` was not reported.
+    fn after(mut self, earlier: Option<&Self>) -> Self {
+        if let Some(earlier) = earlier.filter(|it| it.content.0 == self.before_save) {
+            self.before_save = earlier.before_save.clone();
+        }
+        self
+    }
 }
 
 /// Earlier changes to the path that could not be saved, not yet reported.
@@ -431,9 +447,9 @@ impl Shared {
                 continue;
             }
             let (on_disk, failed) = match result {
-                Ok(data) => {
+                Ok(written) => {
                     let failed = save.failed.and_then(|f| f.without(&save.change));
-                    (Some(data), failed)
+                    (Some(written), failed)
                 }
                 Err(problem) => {
                     let failed = Failed {
@@ -443,10 +459,16 @@ impl Shared {
                         },
                         message: message("The change to", &path, "was not saved", &problem),
                     };
-                    let on_disk = guarded(|| disk::read(&path, self.empty_age)).ok();
+                    let content = guarded(|| disk::read(&path, self.empty_age)).ok();
+                    // This save has changed nothing of it.
+                    let on_disk = content.map(|content| Written {
+                        before_save: content.0.clone(),
+                        content,
+                    });
                     (on_disk, Some(failed))
                 }
             };
+            let on_disk = on_disk.map(|it| it.after(save.unreported.as_ref()));
 
             state = self.lock();
             state.writing = None;
@@ -496,17 +518,18 @@ impl Shared {
         path: &Path,
         id: PhotoId,
         change: u64,
-        on_disk: Option<Content>,
-        unreported: Option<Content>,
+        on_disk: Option<Written>,
+        unreported: Option<Written>,
         failed: Option<Failed>,
     ) {
         let path = path.to_owned();
-        let loaded = |(data, seen)| SidecarEvent::Loaded {
+        let loaded = |written: Written| SidecarEvent::Loaded {
             path: path.clone(),
             id,
             change,
-            data,
-            seen,
+            data: written.content.0,
+            seen: written.content.1,
+            before_save: Some(Box::new(written.before_save)),
         };
         if let Some(Failed { message, .. }) = failed {
             if on_disk.is_none()
@@ -514,7 +537,10 @@ impl Shared {
             {
                 self.send(loaded(data));
             }
-            let (on_disk, seen) = on_disk.unzip();
+            let (content, before_save) = on_disk
+                .map(|it| (it.content, Box::new(it.before_save)))
+                .unzip();
+            let (on_disk, seen) = content.unzip();
             self.send(SidecarEvent::Failed {
                 path,
                 id,
@@ -522,6 +548,7 @@ impl Shared {
                 message,
                 on_disk,
                 seen: seen.flatten(),
+                before_save,
             });
         } else {
             if let Some(data) = on_disk {
@@ -565,6 +592,7 @@ impl Shared {
                     change,
                     data,
                     seen,
+                    before_save: None,
                 },
                 Err(problem) => SidecarEvent::Failed {
                     message: message("", &path, "could not be read", &problem),
@@ -573,6 +601,7 @@ impl Shared {
                     change,
                     on_disk: None,
                     seen: None,
+                    before_save: None,
                 },
             });
         }
@@ -845,6 +874,44 @@ mod tests {
         assert_eq!((data.rating, data.label), (Some(Rating::Stars(3)), None));
         assert_eq!(p.failed(2), None);
         assert!(!shoot.exists());
+    }
+
+    #[test]
+    fn a_result_says_what_was_there_before_the_app_wrote() {
+        for is_changed in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let p = Paused::at_commit(&folder);
+            let labeled = |label| culler_xmp::apply(None, &set_label(label), "2026", "CR3");
+            let (first, other) = (
+                labeled(Label::Blue).unwrap(),
+                labeled(Label::Green).unwrap(),
+            );
+            fs::write(p.path(), &first).unwrap();
+            p.save(rate(3));
+            p.await_step();
+            // Both share one result.
+            p.save(rate(4));
+            p.go_on();
+            p.await_step();
+            if is_changed {
+                fs::write(p.path(), &other).unwrap();
+                p.go_on();
+                p.await_step();
+            }
+            p.go_on();
+            let SidecarEvent::Loaded {
+                data, before_save, ..
+            } = p.next()
+            else {
+                panic!("no values");
+            };
+            assert_eq!(data.rating, Some(Rating::Stars(4)));
+            let before = if is_changed { &other } else { &first };
+            assert_eq!(
+                before_save.as_deref(),
+                Some(&culler_xmp::parse(before).unwrap())
+            );
+        }
     }
 
     /// Such as two running copies of the app.

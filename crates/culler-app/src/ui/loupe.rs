@@ -85,6 +85,7 @@ pub fn photo(ui: &mut Ui, app: &mut CullerApp, thumbnails: &[PhotoId]) {
         return;
     };
     app.loupe.drawn = Some(id);
+    app.note_room(ui.ctx(), rect);
     let count = burst::count(ui, app, id, rect);
     picture(ui, app, id, rect, &response, count.as_ref(), thumbnails);
     if let Some(count) = count {
@@ -113,7 +114,7 @@ fn picture(
         let name = format!("Photo {name}{}", inspect::suffix(app, id));
         response.widget_info(|| WidgetInfo::labeled(Role::Image, true, &name));
     }
-    photo_menu::on_right_click(response, app, |app| app.targets_of_click(id));
+    photo_menu::on_large_photo(response, app, |app| app.targets_of_click(id));
     let near = neighbours(app, id);
     app.library.set_priority(Some(id), thumbnails, &near);
     for &neighbour in &near {

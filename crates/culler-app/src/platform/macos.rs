@@ -6,6 +6,8 @@ mod apps;
 #[allow(dead_code, reason = "for the work on files, which is still to come")]
 mod chooser;
 mod drag;
+mod fetch;
+mod title_bar;
 mod trash;
 
 use std::os::unix::fs::MetadataExt;
@@ -35,9 +37,11 @@ use crate::icons::IconSize;
 use crate::quit::calls_off;
 use crate::tree::Root;
 
-pub use apps::{apps_for, open_in, show_in_finder};
+pub use apps::{apps_for, open_in, open_page, show_in_finder};
 pub use chooser::{choose_app, choose_folder};
 pub use drag::{end_drag_input, modifiers, start_drag};
+pub use fetch::fetch;
+pub use title_bar::title_bar;
 pub use trash::trash;
 
 /// `None` if the home folder is not known.
@@ -72,6 +76,7 @@ pub fn prepare_window(
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
+    title_bar::prepare(cc);
     let ctx = cc.egui_ctx.clone();
     let quitting = Quitting {
         ctx,

@@ -18,7 +18,7 @@ pub mod open_in;
 mod progress;
 mod rename;
 mod search;
-mod shortcuts;
+pub(crate) mod shortcuts;
 mod stacks;
 mod views;
 
@@ -35,18 +35,22 @@ use eframe::egui::{self, ViewportCommand};
 use crate::command::{self, Command};
 use crate::exposure::Exposures;
 use crate::icons::{IconSource, Icons, system};
-use crate::library::{Library, LibraryConfig, Look, UndoHint};
+use crate::library::{Found, Library, LibraryConfig, Look, UndoHint};
+use crate::numbers::count;
 use crate::platform;
 use crate::quit::{self, Quit};
 use crate::settings::{Settings, SettingsFile};
 use crate::textures::Textures;
 use crate::theme;
+use crate::title_bar::{self, TitleBar};
 use crate::tree::{ChooseFolder, ListVolumes, Root, Tree};
 use crate::ui;
-use crate::ui::filter_bar::{BarState, Choices};
+use crate::ui::filter_bar::{Choices, SectionState};
 use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
+use crate::ui_zoom::UiZoom;
 use crate::unsaved::{self, Unsaved};
+use crate::update::{self, Fetch, OpenPage, Updates};
 pub(crate) use clocks::{AROUND, Cameras, ClockWindow, Draft, Moment};
 use compare::CompareState;
 pub(crate) use compare::Pane;
@@ -90,6 +94,10 @@ pub struct Config {
     /// What is wrong with the app as installed.
     pub problem: Option<String>,
     pub unsaved: Unsaved,
+    /// Asks for the latest release. Only `run` does so without the user.
+    pub fetch_release: Fetch,
+    /// For the page of a release.
+    pub open_page: OpenPage,
 }
 
 impl Config {
@@ -140,6 +148,8 @@ impl Config {
             icons: system(),
             other_apps: open_in::system(),
             drag: drag::system(),
+            fetch_release: update::system(),
+            open_page: Arc::new(platform::open_page),
         }
     }
 }
@@ -179,8 +189,33 @@ pub(crate) struct Summary {
     pub number: usize,
     /// How many are rated, labeled or rejected.
     pub reviewed: usize,
-    /// What the filter bar lists.
+    /// What the filter lists.
     pub options: BTreeMap<Section, Options>,
+}
+
+/// What the status bar says for a moment.
+pub(crate) struct News {
+    pub text: String,
+    /// When it was first drawn.
+    pub since: Option<f64>,
+}
+
+fn found_text(found: &Found) -> String {
+    let counts = [
+        (found.new, "new"),
+        (found.changed, "changed"),
+        (found.gone, "gone"),
+    ];
+    let counts = counts.iter().filter(|(number, _)| *number > 0);
+    let counts: Vec<_> = counts
+        .map(|(number, what)| format!("{} {what}", count(*number)))
+        .collect();
+    let what = match (counts.is_empty(), found.has_other_folders) {
+        (false, _) => format!("{}.", counts.join(", ")),
+        (true, true) => "The folders in it have changed.".to_owned(),
+        (true, false) => "Nothing has changed.".to_owned(),
+    };
+    format!("Folder refreshed. {what}")
 }
 
 pub struct CullerApp {
@@ -193,9 +228,20 @@ pub struct CullerApp {
     /// Which look the photos are shown in.
     pub look: Look,
     pub quit: Quit,
+    pub updates: Updates,
+    pub(crate) open_page: OpenPage,
+    /// The title bar of the window, which the black bar takes the place of.
+    pub title_bar: TitleBar,
+    pub ui_zoom: UiZoom,
+    /// Where the focused photo would be, the last frame had no room to show it.
+    pub(crate) lacks_room: bool,
+    /// That was for want of width alone, which hiding the side panels gives.
+    pub(crate) lacks_width: bool,
+    /// The system has taken over the press that moves the window.
+    pub(crate) is_moving_window: bool,
     pub(crate) grid: GridState,
     pub(crate) panel: PanelState,
-    pub(crate) filter_bar: BarState,
+    pub(crate) filter_bar: SectionState,
     pub(crate) search: NameSearch,
     pub(crate) filter_choices: Choices,
     pub(crate) loupe: LoupeState,
@@ -210,6 +256,7 @@ pub struct CullerApp {
     pub(crate) drag: PhotoDrag,
     pub(crate) inspection: Inspection,
     pub(crate) message: Message,
+    pub(crate) news: Option<News>,
     pub(crate) icons: Icons,
     pub(crate) choose_folder: ChooseFolder,
     /// The folders in the open one that the grid shows, before the photos.
@@ -307,6 +354,7 @@ impl CullerApp {
         let icons = Icons::new(config.icons, wake.clone());
         let open_in = OpenIn::new(config.other_apps, wake.clone());
         let files = FileWindow::new(config.choose_target, wake.clone());
+        let updates = Updates::new(config.fetch_release, wake.clone());
         config.settings_file.when_it_fails(wake);
         let mut app = Self {
             library,
@@ -317,11 +365,18 @@ impl CullerApp {
             mode: Mode::Grid,
             look: Look::Edited,
             quit: Quit::No,
+            updates,
+            open_page: config.open_page,
             grid: GridState::default(),
             panel: PanelState::default(),
-            filter_bar: BarState::default(),
+            filter_bar: SectionState::default(),
             search: NameSearch::default(),
             filter_choices: Choices::default(),
+            title_bar: TitleBar::default(),
+            ui_zoom: UiZoom::default(),
+            lacks_room: false,
+            lacks_width: false,
+            is_moving_window: false,
             loupe: LoupeState::default(),
             compare: CompareState::default(),
             stacks: StackState::default(),
@@ -367,6 +422,7 @@ impl CullerApp {
             was_typing: false,
             shortcuts: Shortcuts::default(),
             copied: None,
+            news: None,
             index: HashMap::new(),
             is_stale: false,
             had_fault: false,
@@ -378,6 +434,13 @@ impl CullerApp {
             app.open(folder);
         }
         app
+    }
+
+    /// For the program itself, when it starts.
+    pub fn check_at_launch(&mut self) {
+        if self.settings.check_for_updates {
+            self.updates.check_quietly();
+        }
     }
 
     /// Shows the photos of another folder, or of the same one from the start.
@@ -394,6 +457,7 @@ impl CullerApp {
         self.mode = Mode::Grid;
         self.follows_first = self.is_strip();
         self.message = Message::default();
+        self.news = None;
         self.grid = GridState::default();
         self.grid.start_over(false);
         self.textures.clear();
@@ -469,6 +533,7 @@ impl CullerApp {
             Command::NextUnreviewed => self.go_to_unreviewed(),
             Command::CopyNames => self.copy_names_by_key(),
             Command::Rename => self.open_rename(self.compared_or_targets()),
+            Command::ReadAgain => self.read_again(),
             Command::Trash => self.open_trash(self.compared_or_targets()),
             Command::ToggleZoom => self.loupe.toggle = Some(Around::Pointer),
             Command::ToggleLook => {
@@ -871,6 +936,7 @@ impl CullerApp {
             photo.is_some()
         });
         self.search.follow(self.library.photos());
+        self.grid.shapes_changed();
         self.arrange();
         self.is_stale = false;
         self.sorted_at = Instant::now();
@@ -923,9 +989,11 @@ impl CullerApp {
 
     /// Takes in what other threads have done.
     fn poll(&mut self, ctx: &egui::Context) {
+        self.updates.poll();
         self.tree.poll();
         self.take_tree_news();
         self.is_stale |= self.library.poll();
+        self.take_found();
         self.update_file_work();
         self.update_new_folder(ctx);
         // Its drive may have been away for so short a time that nobody noticed.
@@ -1003,6 +1071,31 @@ impl CullerApp {
         }
     }
 
+    /// Reads the open folder again, and looks at the folders in the panel.
+    pub(crate) fn read_again(&mut self) {
+        if self.library.read_again() {
+            self.news = None;
+            self.tree.refresh();
+        }
+    }
+
+    fn take_found(&mut self) {
+        // There is one place for messages there, and another may say that a rating was
+        // refused. What was found waits until it is gone.
+        if self.is_full_screen() && self.message.said.is_some() {
+            return;
+        }
+        let Some(found) = self.library.take_found() else {
+            return;
+        };
+        let text = found_text(&found);
+        // There is no status bar there.
+        match self.is_full_screen() {
+            true => self.say(Said::Text(text)),
+            false => self.news = Some(News { text, since: None }),
+        }
+    }
+
     fn notice_focus(&mut self, ctx: &egui::Context) {
         let is_focused = ctx.input(|input| input.viewport().focused.unwrap_or(true));
         if is_focused && !self.was_focused {
@@ -1028,10 +1121,17 @@ impl eframe::App for CullerApp {
     /// eframe calls it before each frame.
     fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
         (self.drag.system.end_input)(raw);
+        if std::mem::take(&mut self.is_moving_window) {
+            title_bar::end_press(raw);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         platform::tag_display_p3(frame);
+        if let Some(bar) = platform::title_bar(frame) {
+            self.title_bar = bar.at_zoom(ui.ctx().zoom_factor());
+        }
+        self.ui_zoom.update(ui.ctx());
         self.note_drag(ui.ctx(), frame);
         self.follow_drag(ui.ctx(), frame);
         self.end_following(ui.ctx());
@@ -1056,6 +1156,7 @@ impl eframe::App for CullerApp {
             let typed_from = command::click_into_text(ui.ctx(), self.search.opener);
             let mut is_unseen = false;
             let mut is_too_early = false;
+            let mut is_too_small = false;
             for command in command::pressed(ui.ctx(), is_typing, typed_from) {
                 if command == Command::Back && is_dragging {
                     continue;
@@ -1066,12 +1167,18 @@ impl eframe::App for CullerApp {
                 // Without that, it would be keys for the photos.
                 let opens_field = matches!(command, Command::Search | Command::Rename);
                 // With nothing selected, the keys after it can only do less.
-                let is_always_used = opens_field || command == Command::UnselectAll;
+                let is_always_used =
+                    opens_field || matches!(command, Command::UnselectAll | Command::ReadAgain);
                 let is_for_photo = command.is_mark() || command == Command::Trash;
                 is_too_early |= (is_unseen || is_replaced) && is_for_photo;
                 // Nothing after it is used either: its photo stays on screen, so that
                 // the key can be pressed again.
                 if is_too_early && !is_always_used {
+                    continue;
+                }
+                // The other keys may lead to where there is room.
+                if is_for_photo && self.lacks_room {
+                    is_too_small = true;
                     continue;
                 }
                 is_unseen |= match command {
@@ -1105,6 +1212,8 @@ impl eframe::App for CullerApp {
             }
             if is_too_early && self.selection.focused().is_some() {
                 self.say_too_early("A key", "Press it");
+            } else if is_too_small && self.selection.focused().is_some() {
+                self.say_no_room();
             }
         }
         self.update_loupe(ui.ctx());
@@ -1115,6 +1224,7 @@ impl eframe::App for CullerApp {
         self.inspection.begin_frame();
         // A window drawn over the photos may still change it for the next frame.
         self.is_reordered = false;
+        self.lacks_room = false;
         ui::show(ui, self);
         self.finish_drag(ui.ctx());
         self.update_measuring();
@@ -1168,6 +1278,11 @@ fn window_options() -> eframe::NativeOptions {
             .with_title(TITLE)
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([900.0, 600.0])
+            // The black bar takes the place of the title bar. The window keeps its
+            // title for the Window menu and for VoiceOver.
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false)
             // Empty, so that the Dock keeps the icon of the bundle. Without this,
             // eframe would show its own.
             .with_icon(egui::IconData::default()),
@@ -1182,7 +1297,8 @@ pub fn run(config: Config) -> eframe::Result {
         TITLE,
         window_options(),
         Box::new(|cc| {
-            let app = CullerApp::new(&cc.egui_ctx, config);
+            let mut app = CullerApp::new(&cc.egui_ctx, config);
+            app.check_at_launch();
             platform::prepare_window(
                 cc,
                 Arc::clone(&app.is_unsaved),
@@ -1197,6 +1313,7 @@ pub fn run(config: Config) -> eframe::Result {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs;
+    use std::sync::atomic::AtomicUsize;
 
     use culler_core::files::OnClash;
     use culler_xmp::{Change, Rating};
@@ -1237,7 +1354,38 @@ pub(crate) mod tests {
             drag: drag::system(),
             problem: None,
             unsaved: Unsaved::open(path("unsaved.txt")),
+            fetch_release: Arc::new(|_| panic!("nobody asked for updates")),
+            open_page: Arc::new(|_| panic!("nobody asked for a page")),
         }
+    }
+
+    #[test]
+    fn only_the_program_looks_for_updates_and_only_if_it_may() {
+        let folder = tempfile::tempdir().unwrap();
+        let requests = Arc::<AtomicUsize>::default();
+        let launch = |is_on| {
+            let asked = Arc::clone(&requests);
+            let mut config = config_in(folder.path());
+            config.settings.check_for_updates = is_on;
+            config.fetch_release = Arc::new(move |answered| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                answered(Some(br#"{"tag_name": "v900"}"#.to_vec()));
+            });
+            Harness::builder().build_eframe(|cc| CullerApp::new(&cc.egui_ctx, config))
+        };
+        let mut harness = launch(true);
+        harness.run_steps(3);
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        assert_eq!(harness.state().updates.newer(), None);
+        harness.state_mut().check_at_launch();
+        harness.step();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(harness.state().updates.newer().unwrap().version, "v900");
+
+        let mut harness = launch(false);
+        harness.state_mut().check_at_launch();
+        harness.step();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 
     /// A logout is called off by that.

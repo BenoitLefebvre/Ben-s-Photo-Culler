@@ -85,6 +85,9 @@ pub(super) struct Ratings {
 pub(super) struct News {
     /// Photos to be looked at again.
     pub changed: Vec<PathBuf>,
+    /// Photos whose sidecar was found to be not as the app left it, or could not be
+    /// read before, or cannot now.
+    pub reread: Vec<PathBuf>,
     /// Photos whose last change was given up.
     pub refused: Vec<PathBuf>,
     /// What undo has to go back to, for photos changed before it was known.
@@ -275,7 +278,7 @@ impl Ratings {
         track.is_urgent = false;
         track.exists = false;
         track.is_unreadable = false;
-        track.confirmed = None;
+        track.earlier = track.confirmed.take().or(track.earlier.take());
         track.seen = None;
         if self.by_sidecar.get(&old).is_some_and(|p| p == primary) {
             self.by_sidecar.remove(&old);
@@ -482,11 +485,24 @@ impl Ratings {
         let is_newest = change == track.newest;
         let is_moot = change > track.newest;
         match event {
-            SidecarEvent::Loaded { data, seen, .. } => {
+            SidecarEvent::Loaded {
+                data,
+                seen,
+                before_save,
+                ..
+            } => {
                 if !owner.owns(&data) {
                     self.use_own_sidecar(&primary);
                     self.note_foreign(&primary, &path, Some(&data));
                     return;
+                }
+                let before = track.confirmed.take().or(track.earlier.take());
+                // What the app has written itself does not count.
+                let found = before_save.as_deref().unwrap_or(&data);
+                let is_other = before.map_or(track.is_unreadable, |before| before != *found);
+                track.earlier = None;
+                if is_other {
+                    self.news.reread.push(primary.clone());
                 }
                 track.is_answered = true;
                 track.is_unreadable = false;
@@ -539,8 +555,16 @@ impl Ratings {
                 message,
                 on_disk,
                 seen,
+                before_save,
                 ..
             } if !is_answer => {
+                let before = track.confirmed.as_ref().or(track.earlier.as_ref());
+                if before
+                    .zip(before_save.as_deref())
+                    .is_some_and(|(a, b)| a != b)
+                {
+                    self.news.reread.push(primary.clone());
+                }
                 if !is_moot {
                     self.news.errors.push(error_line(&primary, &message));
                     let mut change = track.sent.clone();
@@ -566,6 +590,9 @@ impl Ratings {
                 track.update_shown();
             }
             SidecarEvent::Failed { message, .. } => {
+                if track.is_answered && track.problem.is_none() {
+                    self.news.reread.push(primary.clone());
+                }
                 track.is_answered = true;
                 track.is_unreadable = track.confirmed.is_none();
                 if track.load != Load::Queued {
@@ -884,6 +911,13 @@ impl Ratings {
         }
         self.differences.clear();
         Some(text.join(" "))
+    }
+
+    /// Whether a sidecar in the open folder is still to be read, for the first time
+    /// or again.
+    pub fn is_loading(&self) -> bool {
+        let mut listed = self.by_photo.values().filter(|track| track.is_listed);
+        listed.any(|track| track.is_stale || matches!(track.load, Load::Queued | Load::Asked))
     }
 
     /// The number of photos with changes that are neither saved nor given up.

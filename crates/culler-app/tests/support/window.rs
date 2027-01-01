@@ -88,6 +88,8 @@ impl Fixture {
             drag: no_drag(),
             problem: None,
             unsaved: Unsaved::open(self.config.path().join("unsaved.txt")),
+            fetch_release: Arc::new(|_| panic!("nobody asked for updates")),
+            open_page: Arc::new(|_| panic!("nobody asked for a page")),
         }
     }
 
@@ -133,13 +135,24 @@ impl Window {
     /// Draws frames until `is_done`.
     #[track_caller]
     pub fn until(&mut self, what: &str, is_done: impl Fn(&mut CullerApp) -> bool) {
+        self.until_within(LIMIT, what, is_done);
+    }
+
+    /// The same for what takes long by itself.
+    #[track_caller]
+    pub fn until_within(
+        &mut self,
+        limit: Duration,
+        what: &str,
+        is_done: impl Fn(&mut CullerApp) -> bool,
+    ) {
         let start = Instant::now();
         loop {
             self.harness.step();
             if is_done(self.app()) {
                 return;
             }
-            assert!(start.elapsed() < LIMIT, "waited too long for {what}");
+            assert!(start.elapsed() < limit, "waited too long for {what}");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -187,7 +200,7 @@ impl Window {
     }
 
     /// Shows only photos with one of these values, as if they were checked in
-    /// the filter bar.
+    /// the filter.
     pub fn filter_by(&mut self, checks: &[(Section, Value)]) {
         let mut filter = Filter::default();
         for (section, value) in checks {

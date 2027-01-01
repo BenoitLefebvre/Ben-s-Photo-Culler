@@ -8,6 +8,7 @@ use eframe::egui::{self, MouseWheelSource, Pos2, Rect, TouchPhase, Vec2, Viewpor
 use super::{CullerApp, Mode};
 use crate::theme;
 use crate::tiles::Tiles;
+use crate::ui_zoom::has_room;
 use crate::wheel::Wheel;
 use crate::zoom::{View, Zoom};
 
@@ -293,6 +294,27 @@ impl CullerApp {
         self.say(Said::Text(format!(
             "{what} came too early for this photo and was not used. {again} again."
         )));
+    }
+
+    /// Says that a key was not used because the photo cannot be seen.
+    pub(crate) fn say_no_room(&mut self) {
+        let has_panels = self.settings.shows_folders || self.settings.shows_details;
+        let way = match has_panels && self.lacks_width && !self.is_full_screen() {
+            true => " or hide the panels (P)",
+            false => "",
+        };
+        self.say(Said::Text(format!(
+            "The key was not used, as there is no room to show the photo. \
+             Make the window larger{way}."
+        )));
+    }
+
+    /// To be called with where the focused photo is shown, if anywhere.
+    pub(crate) fn note_room(&mut self, ctx: &egui::Context, area: Rect) {
+        let window = ctx.content_rect();
+        self.lacks_room = !has_room(area, window);
+        let as_wide = Rect::from_x_y_ranges(window.x_range(), area.y_range());
+        self.lacks_width = self.lacks_room && has_room(as_wide, window);
     }
 
     fn marks_of(&self, id: PhotoId, name: bool) -> Option<Said> {

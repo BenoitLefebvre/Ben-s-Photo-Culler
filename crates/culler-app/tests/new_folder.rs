@@ -201,6 +201,39 @@ fn a_folder_is_made_in_a_row_and_named() {
 }
 
 #[test]
+fn a_folder_is_named_above_the_open_filters() {
+    let fixture = shoot();
+    for number in 0..30 {
+        fs::create_dir(fixture.path(&format!("Z{number:02}"))).unwrap();
+    }
+    let mut window = loaded(&fixture);
+    window.harness.run_steps(12);
+    let section = |window: &Window| window.harness.get_by_label("Add a group").rect().top() - 7.0;
+    // The lowest row that is whole.
+    let last = (0..30).rev().find(|number| {
+        let row = find_row(&window, &format!("Z{number:02}"));
+        row.is_some_and(|row| row.bottom() <= section(&window))
+    });
+    let parent = format!("Z{:02}", last.expect("some row"));
+    make_in_row(&mut window, &parent);
+    // Its row would be behind the section, and is brought into view.
+    window.harness.run_steps(20);
+    let place = field(&window).unwrap();
+    assert!(place.bottom() <= section(&window), "{place:?}");
+    assert!(place.top() > row(&window, &parent).top());
+    // The letters are for the name only.
+    type_name(&mut window, "Portraits");
+    window.press(Key::P);
+    window.press(Key::Num1);
+    assert!(window.app().settings.shows_folders);
+    window.press(Key::Enter);
+    until_named(&mut window, &fixture.path(&parent).join("Portraits"));
+    assert!(row(&window, "Portraits").bottom() <= section(&window) + 1.0);
+    assert_unrated(&mut window);
+    assert!(!window.app().filter.is_on());
+}
+
+#[test]
 fn a_taken_name_is_numbered_and_escape_keeps_it() {
     let fixture = shoot();
     fs::create_dir(fixture.path("Web/new folder")).unwrap();

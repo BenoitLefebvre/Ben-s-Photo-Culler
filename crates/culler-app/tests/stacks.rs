@@ -339,7 +339,7 @@ fn a_long_stack_closed_from_its_end_stays_in_view() {
     assert_eq!(window.shown().len(), 61);
     let label = cell_label(&window, "p000");
     let place = window.cell(&label).rect();
-    assert!(place.top() > 118.0 && place.bottom() < 780.0, "{place:?}");
+    assert!(place.top() > 126.0 && place.bottom() < 780.0, "{place:?}");
 }
 
 #[test]
@@ -623,10 +623,9 @@ fn stacks_are_made_of_what_the_filter_leaves() {
 }
 
 #[test]
-fn the_filter_bar_counts_photos_not_cells() {
+fn the_filter_counts_photos_not_cells() {
     let fixture = two_bursts();
     let mut window = loaded(&fixture, 7);
-    window.app().settings.shows_filter = true;
     let unrated = (Section::Ratings, Value::Missing);
     window.filter_by(&[unrated]);
     window.until_text("7 of 7 photos");
@@ -916,15 +915,15 @@ fn toolbar(window: &Window) -> Vec<egui::Rect> {
     let roles = [Role::CheckBox, Role::Button, Role::ComboBox].into_iter();
     let nodes = roles.flat_map(|role| window.harness.query_all_by_role(role));
     let mut places: Vec<_> = nodes.map(|node| node.rect()).collect();
-    // The toolbar is below the name bar, which is 44 points high.
-    places.retain(|rect| (44.0..64.0).contains(&rect.top()));
+    // The toolbar is below the name bar, which is 52 points high.
+    places.retain(|rect| (52.0..72.0).contains(&rect.top()));
     places.sort_by(|a, b| a.left().total_cmp(&b.left()));
     places
 }
 
 #[test]
 fn nothing_in_the_toolbar_moves_for_the_stacks() {
-    for (width, count) in [(900.0, 22), (999.0, 22), (1000.0, 24), (1440.0, 24)] {
+    for (width, count) in [(900.0, 21), (999.0, 21), (1000.0, 23), (1440.0, 23)] {
         let fixture = two_bursts();
         let mut window = Window::new(fixture.window_config(), vec2(width, 1200.0), 1.0);
         window.app().settings.thumbnail_size = 130.0;
@@ -992,7 +991,6 @@ fn the_filters_count_photos_also_in_closed_stacks() {
     window.click("Show photos with 3 stars (4)");
     assert_eq!(window.shown(), ["b", "g"]);
     window.harness.get_by_label_contains("4 of 7 photos");
-    window.click("More filters");
     window.until_text("JPEG (7)");
 }
 

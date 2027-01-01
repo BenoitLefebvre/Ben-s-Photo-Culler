@@ -1,17 +1,21 @@
 //! The sheet with all shortcuts. A test compares it with the keys themselves.
 
 use eframe::egui::{
-    Color32, CornerRadius, Frame, Id, Key, Label, Layout, Margin, Modal, Modifiers, RichText,
-    ScrollArea, Ui, vec2,
+    Color32, CornerRadius, Frame, Id, Key, Label, Layout, Margin, Modal, Modifiers, Rect, RichText,
+    ScrollArea, Ui, Vec2, vec2,
 };
 
 use crate::app::CullerApp;
+use crate::app::shortcuts::Drawn;
 use crate::theme;
 
+/// How wide a column gets at most.
 const COLUMN: f32 = 384.0;
 const GAP: f32 = 28.0;
 const KEYS: f32 = 124.0;
 const MARGIN: i8 = 20;
+/// What is left of the app around it, on both sides together.
+const AROUND: f32 = 16.0;
 
 const NONE: Modifiers = Modifiers::NONE;
 const SHIFT: Modifiers = Modifiers::SHIFT;
@@ -23,6 +27,8 @@ enum Keys {
     /// From the first digit to the last.
     Digits(&'static [Key]),
     Arrows(Modifiers),
+    /// Each of them alone.
+    Each(Modifiers, &'static [Key]),
     /// A character, wherever it is on the keyboard.
     Typed(&'static str),
     Mouse(&'static [&'static str]),
@@ -74,6 +80,7 @@ const LEFT: &[Group] = &[
         lines: &[
             (Keys::One(NONE, Key::Enter), "Open the folder"),
             (Keys::One(CMD, Key::ArrowUp), "Go to the parent folder"),
+            (Keys::One(CMD, Key::R), "Refresh the folder"),
             (Keys::One(CMD, Key::F), "Find photos by name"),
             (Keys::One(SHIFT_CMD, Key::R), "Rename the selected photos"),
             (Keys::One(SHIFT_CMD, Key::C), "Copy the names"),
@@ -101,6 +108,10 @@ const RIGHT: &[Group] = &[
                 Keys::One(NONE, Key::P),
                 "Hide both side panels, or show them",
             ),
+            (
+                Keys::Each(CMD, &[Key::Plus, Key::Minus, Key::Num0]),
+                "Larger, smaller or normal size of the app",
+            ),
             (Keys::One(NONE, Key::Escape), "Back"),
             (Keys::Typed("?"), "Show or close this list"),
         ],
@@ -126,38 +137,61 @@ const RIGHT: &[Group] = &[
     },
 ];
 
-pub fn show(ui: &Ui, app: &CullerApp) {
-    if !app.shortcuts.is_open {
+pub fn show(ui: &Ui, app: &mut CullerApp) {
+    let shortcuts = &mut app.shortcuts;
+    if !shortcuts.is_open {
+        shortcuts.drawn = None;
         return;
     }
     let frame = Frame::popup(ui.style()).inner_margin(MARGIN);
     let modal = Modal::new(Id::unique("shortcuts"))
         .frame(frame)
         .backdrop_color(Color32::from_black_alpha(150));
-    let most = ui.ctx().content_rect().height() - 2.0 * f32::from(MARGIN) - 24.0;
-    modal.show(ui.ctx(), |ui| {
-        ui.set_max_height(most);
-        ScrollArea::vertical().max_height(most).show(ui, |ui| {
-            ui.set_width(2.0 * COLUMN + GAP);
+    let most = ui.ctx().content_rect().size() - Vec2::splat(2.0 * f32::from(MARGIN) + AROUND);
+    let bar = ui.spacing().scroll.allocated_width();
+    let column = COLUMN.min((most.x - bar - GAP) / 2.0).max(KEYS);
+    // Else a long line may reach into the gap.
+    let wraps = column < COLUMN;
+    let mut area = ScrollArea::vertical().max_height(most.y);
+    // It opens at its top.
+    let first = shortcuts.drawn.is_none().then_some(0.0);
+    if let Some(offset) = first.or(shortcuts.scroll_to.take()) {
+        area = area.vertical_scroll_offset(offset);
+    }
+    let shown = modal.show(ui.ctx(), |ui| {
+        ui.set_max_height(most.y);
+        area.show(ui, |ui| {
+            ui.set_width(2.0 * column + GAP);
             let title = RichText::new("Keyboard shortcuts").heading();
             ui.add(Label::new(title.color(theme::TEXT)).selectable(false));
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = GAP;
                 for groups in [LEFT, RIGHT] {
-                    let size = vec2(COLUMN, 0.0);
+                    let size = vec2(column, 0.0);
                     ui.allocate_ui_with_layout(size, Layout::default(), |ui| {
-                        ui.set_width(COLUMN);
+                        ui.set_width(column);
                         ui.spacing_mut().item_spacing = vec2(4.0, 1.0);
-                        groups.iter().for_each(|group| show_group(ui, group));
+                        groups.iter().for_each(|group| show_group(ui, group, wraps));
                     });
                 }
             });
-        });
+        })
+    });
+    let shown = shown.inner;
+    let view = shown.inner_rect;
+    let most = (shown.content_size.y - view.height()).max(0.0);
+    let place = Rect::from_min_max(view.right_top(), view.right_bottom() + vec2(bar, 0.0));
+    shortcuts.drawn = Some(Drawn {
+        offset: shown.state.clamped_offset().y,
+        most,
+        height: view.height(),
+        // As egui decides it, which rounds.
+        bar: (view.height().ceil() < shown.content_size.y).then_some(place),
     });
 }
 
-fn show_group(ui: &mut Ui, group: &Group) {
-    ui.add_space(7.0);
+fn show_group(ui: &mut Ui, group: &Group, wraps: bool) {
+    ui.add_space(5.0);
     let name = RichText::new(group.name).small().color(theme::WEAK_TEXT);
     ui.add(Label::new(name).selectable(false));
     for (keys, text) in group.lines {
@@ -170,7 +204,8 @@ fn show_group(ui: &mut Ui, group: &Group) {
                     show_cap(ui, &cap);
                 }
             });
-            ui.add(Label::new(*text).selectable(false));
+            let text = Label::new(*text).selectable(false);
+            ui.add(if wraps { text.wrap() } else { text });
         });
     }
 }
@@ -201,6 +236,12 @@ impl Keys {
         match self {
             Self::One(modifiers, key) => with(modifiers, name(*key)),
             Self::Arrows(modifiers) => with(modifiers, "Arrows"),
+            Self::Each(modifiers, keys) => {
+                let names: Vec<_> = keys.iter().map(|key| name(*key)).collect();
+                let mut caps = with(modifiers, names[0]);
+                caps.extend(names[1..].iter().map(|&name| name.to_owned()));
+                caps
+            }
             Self::Digits(keys) => {
                 let ends = [keys.first(), keys.last()].map(|key| key.map_or("", |key| name(*key)));
                 [ends[0], "–", ends[1]].map(str::to_owned).to_vec()
@@ -215,12 +256,17 @@ fn name(key: Key) -> &'static str {
     match key {
         Key::Escape => "Esc",
         Key::ArrowUp => "Up",
+        Key::Plus => "+",
+        Key::Minus => "-",
         key => key.name(),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use eframe::egui::KeyboardShortcut;
+    use eframe::egui::gui_zoom::kb_shortcuts::{ZOOM_IN, ZOOM_OUT, ZOOM_RESET};
+
     use super::*;
     use crate::command::command_for;
 
@@ -230,6 +276,7 @@ mod tests {
             .flat_map(|(keys, _)| match keys {
                 Keys::One(modifiers, key) => vec![(*modifiers, *key)],
                 Keys::Digits(keys) => keys.iter().map(|&key| (NONE, key)).collect(),
+                Keys::Each(modifiers, keys) => keys.iter().map(|&key| (*modifiers, key)).collect(),
                 Keys::Arrows(modifiers) => [
                     Key::ArrowLeft,
                     Key::ArrowRight,
@@ -269,7 +316,10 @@ mod tests {
                     assert_eq!(count, 0, "{key:?}");
                     continue;
                 }
-                let expected = usize::from(command.is_some());
+                // These are no commands, as they work everywhere.
+                let sizes = [ZOOM_IN, ZOOM_OUT, ZOOM_RESET];
+                let is_size = sizes.contains(&KeyboardShortcut::new(modifiers, key));
+                let expected = usize::from(command.is_some() || is_size);
                 assert_eq!(count, expected, "{modifiers:?} {key:?}");
             }
         }
@@ -282,5 +332,28 @@ mod tests {
         assert_eq!(caps(Keys::One(CMD, Key::ArrowUp)), "Cmd Up");
         assert_eq!(caps(Keys::Digits(&[Key::Num6, Key::Num9])), "6 – 9");
         assert_eq!(caps(Keys::Arrows(SHIFT)), "Shift Arrows");
+    }
+
+    #[test]
+    fn the_readme_has_the_same_keys() {
+        let readme = include_str!("../../../../README.md");
+        let (_, section) = readme.split_once("\n## Keys\n").unwrap();
+        let rows = section.split("\n## ").next().unwrap().lines();
+        let rows = rows.filter_map(|line| line.strip_prefix("| ")).skip(1);
+        // There, "+" stands between keys, and is a key only in backticks.
+        let in_readme = rows.map(|row| {
+            let keys = row.split(" | ").next().unwrap().split_whitespace();
+            let keys = keys.filter(|key| *key != "+").map(|key| match key {
+                "to" => "–",
+                key => key.trim_matches('`'),
+            });
+            keys.collect::<Vec<_>>().join(" ").to_lowercase()
+        });
+        let lines = LEFT.iter().chain(RIGHT).flat_map(|group| group.lines);
+        let in_app = lines.map(|(keys, _)| keys.caps().join(" ").to_lowercase());
+        let [mut in_readme, mut in_app]: [Vec<_>; 2] = [in_readme.collect(), in_app.collect()];
+        in_readme.sort();
+        in_app.sort();
+        assert_eq!(in_readme, in_app);
     }
 }

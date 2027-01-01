@@ -6,11 +6,12 @@ mod window;
 
 use culler_app::app::Mode;
 use culler_app::quit::Quit;
+use culler_app::ui_zoom::LEAST_WINDOW;
 use culler_xmp::Label;
 use eframe::egui::accesskit::Role;
 use eframe::egui::{
-    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Options, PointerButton, Pos2, Rect,
-    TouchPhase, vec2,
+    Color32, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Options, PointerButton, Pos2,
+    Rect, Shape, TouchPhase, vec2,
 };
 use egui_kittest::kittest::Queryable;
 use support::*;
@@ -348,6 +349,120 @@ fn a_click_closes_it_and_does_nothing_else() {
     assert_eq!(state(&mut window), before);
 }
 
+/// So low that the sheet scrolls.
+fn low(fixture: &Fixture) -> Window {
+    let mut window = opened(fixture);
+    window.harness.set_size(LEAST_WINDOW);
+    window.harness.run_steps(8);
+    window
+}
+
+fn title_top(window: &Window) -> f32 {
+    let title = window.harness.query_by_label(TITLE);
+    title.map_or(f32::NEG_INFINITY, |title| title.rect().top())
+}
+
+/// The last line of a column, if it is in the window.
+fn sees_the_end(window: &Window) -> bool {
+    let inside = Rect::from_min_size(Pos2::ZERO, LEAST_WINDOW).shrink(12.0);
+    let end = window.harness.query_by_label("Move the zoomed area");
+    end.is_some_and(|end| inside.contains_rect(end.rect()))
+}
+
+/// On the scroll bar of the sheet, `down` from its upper end to the lower one.
+fn on_bar(window: &Window, down: f32) -> Pos2 {
+    let shapes = window.harness.output().shapes.iter();
+    // The photos have one too, below what darkens them.
+    let dark = Color32::from_black_alpha(150);
+    let of_sheet =
+        shapes.skip_while(|clipped| !matches!(&clipped.shape, Shape::Rect(it) if it.fill == dark));
+    let bar = of_sheet
+        .filter_map(|clipped| match &clipped.shape {
+            Shape::Rect(it) if it.rect.width() == 8.0 => Some(it.rect),
+            _ => None,
+        })
+        .reduce(Rect::union)
+        .expect("it scrolls");
+    Pos2::new(bar.center().x, bar.top() + down * bar.height())
+}
+
+#[test]
+fn a_click_on_its_scroll_bar_scrolls_and_keeps_it_open() {
+    let fixture = photos();
+    let mut window = low(&fixture);
+    let before = state(&mut window);
+    type_question_mark(&mut window, Key::Slash);
+    assert!(!sees_the_end(&window));
+    let end = on_bar(&window, 0.97);
+    click_at(&mut window, end);
+    assert!(sees_the_end(&window));
+    // A press on it that ends beside it is for it too.
+    let start = on_bar(&window, 0.03);
+    window.harness.run_steps(30);
+    window.harness.hover_at(start);
+    window.harness.run_steps(2);
+    pointer(&window, start, true);
+    window.harness.run_steps(1);
+    window.harness.hover_at(start - vec2(5.5, 0.0));
+    pointer(&window, start - vec2(5.5, 0.0), false);
+    window.harness.run_steps(4);
+    assert!(is_open(&window) && !sees_the_end(&window));
+    // Beside it, a click closes as anywhere.
+    let beside = on_bar(&window, 0.5) - vec2(60.0, 0.0);
+    click_at(&mut window, beside);
+    assert!(!is_open(&window));
+    assert_eq!(state(&mut window), before);
+}
+
+#[test]
+fn keys_scroll_it_where_it_does_not_fit_and_reach_no_photo() {
+    let fixture = photos();
+    let mut window = low(&fixture);
+    for mode in [Mode::Grid, Mode::Loupe] {
+        if mode == Mode::Loupe {
+            window.press(Key::Space);
+            window.harness.run_steps(8);
+        }
+        let before = state(&mut window);
+        type_question_mark(&mut window, Key::Slash);
+        let top = title_top(&window);
+        window.press(Key::ArrowUp);
+        assert_eq!(title_top(&window), top, "already there");
+        window.press(Key::ArrowDown);
+        let line = top - title_top(&window);
+        assert!(line > 10.0 && line < 80.0, "{line}");
+        window.press(Key::ArrowUp);
+        assert_eq!(title_top(&window), top);
+        for (down, up) in [(Key::PageDown, Key::PageUp), (Key::End, Key::Home)] {
+            window.press(down);
+            assert!(sees_the_end(&window), "{down:?}");
+            window.press(down);
+            assert!(sees_the_end(&window), "not further: {down:?}");
+            window.press(up);
+            assert_eq!(title_top(&window), top, "{up:?}");
+        }
+        for (pressed, modifiers) in [
+            (Key::ArrowLeft, Modifiers::NONE),
+            (Key::ArrowRight, Modifiers::NONE),
+            (Key::ArrowDown, Modifiers::SHIFT),
+            (Key::ArrowUp, CMD),
+            (Key::Num3, Modifiers::NONE),
+        ] {
+            window.press_with(modifiers, pressed);
+            assert_eq!(title_top(&window), top, "{pressed:?}");
+        }
+        window.press(Key::End);
+        window.press(Key::Escape);
+        assert!(window.harness.query_by_label("Rate").is_none());
+        assert_eq!(state(&mut window), before);
+        // It begins at its top again.
+        type_question_mark(&mut window, Key::Slash);
+        assert_eq!(title_top(&window), top);
+        type_question_mark(&mut window, Key::Slash);
+        assert!(!is_open(&window));
+    }
+}
+
 #[test]
 fn the_question_on_quitting_takes_its_place() {
     let fixture = photos();
@@ -379,8 +494,8 @@ fn a_button_at_the_end_of_the_name_bar_opens_it() {
     let fixture = photos();
     let mut window = opened(&fixture);
     let button = window.harness.get_by_label(BUTTON).rect();
-    assert!(button.bottom() < 44.0, "{button:?}");
-    assert!((870.0..=890.0).contains(&button.right()), "{button:?}");
+    assert!(button.bottom() < 52.0, "{button:?}");
+    assert!((815.0..=845.0).contains(&button.right()), "{button:?}");
     let before = state(&mut window);
     click_at(&mut window, button.center());
     assert!(is_open(&window));
@@ -415,7 +530,13 @@ fn all_of_it_fits_the_smallest_window() {
     let mut window = opened(&fixture);
     type_question_mark(&mut window, Key::Slash);
     let inside = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0)).shrink(12.0);
-    for text in [TITLE, "Give 1 to 5 stars", "Show or close this list"] {
+    for text in [
+        TITLE,
+        "Give 1 to 5 stars",
+        "Refresh the folder",
+        "Show or close this list",
+        "Larger, smaller or normal size of the app",
+    ] {
         let rect = window.harness.get_by_label(text).rect();
         assert!(inside.contains_rect(rect), "{text} {rect:?}");
     }

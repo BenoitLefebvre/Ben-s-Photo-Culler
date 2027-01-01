@@ -4,7 +4,7 @@
 use culler_core::Photo;
 use culler_develop::{Badge, badge};
 use culler_xmp::{Label, Rating};
-use eframe::egui::{Color32, CornerRadius, Painter, Rect, Stroke, StrokeKind, pos2, vec2};
+use eframe::egui::{Color32, CornerRadius, Painter, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
 
 use super::burst::{EDGE, GROUND};
 use super::marks;
@@ -24,59 +24,120 @@ const SIGN: f32 = 11.0;
 /// edits and the second file of a photo are left to the tooltip: they would stand
 /// on nearly every picture. That a rating is not saved is no such thing.
 pub fn show(painter: &Painter, photo: &Photo, picture: Rect, area: Rect) {
-    let stars = match photo.xmp.rating {
-        Some(Rating::Stars(stars)) => f32::from(stars),
-        _ => 0.0,
-    };
-    let is_rejected = photo.xmp.rating == Some(Rating::Rejected);
-    let label = photo.xmp.label.as_ref();
-    let widths = [
-        (photo.sidecar_problem.is_some(), SIGN),
-        (is_rejected, SIGN),
-        (stars > 0.0, stars * STAR),
-        (label.is_some(), LABEL),
-    ];
-    let widths = widths.iter().filter(|(is_there, _)| *is_there);
-    let (count, sum) = widths.fold((0, 0.0), |(n, sum), (_, width)| (n + 1, sum + width));
-    if count == 0 {
+    let marks = Marks::of(photo);
+    if marks.count() == 0 {
         return;
     }
-    let size = vec2(sum + (count - 1) as f32 * GAP + 2.0 * PADDING, HEIGHT);
+    let size = marks.size();
     // A tall picture can be narrower than it.
     let left = match size.x + 2.0 * AWAY <= picture.width() {
         true => picture.left() + AWAY,
         false => (picture.center().x - size.x / 2.0).max(area.left()),
     };
-    let plate = Rect::from_min_size(pos2(left, picture.bottom() - AWAY - HEIGHT), size);
-    let edge = Stroke::new(1.0, EDGE);
-    painter.rect(
-        plate,
-        CornerRadius::same(4),
-        GROUND,
-        edge,
-        StrokeKind::Inside,
-    );
+    let at = pos2(left, picture.bottom() - AWAY - HEIGHT);
+    marks.paint(painter, Rect::from_min_size(at, size));
+}
 
-    let mut at = plate.left_center() + vec2(PADDING, 0.0);
-    if photo.sidecar_problem.is_some() {
-        marks::warning(painter, at + vec2(SIGN / 2.0, 0.0), 5.0, theme::WARNING);
-        at.x += SIGN + GAP;
-    }
-    if is_rejected {
-        let stroke = Stroke::new(2.0, Color32::WHITE);
-        marks::cross(painter, at + vec2(SIGN / 2.0, 0.0), 5.5, stroke);
-        at.x += SIGN + GAP;
-    }
-    if stars > 0.0 {
-        for n in 0..stars as u8 {
-            let center = at + vec2((f32::from(n) + 0.5) * STAR, 0.0);
-            marks::star(painter, center, 4.8, Color32::WHITE);
+/// The same `away` from the edges of `picture`, on which nothing else is beside it. If
+/// it is too narrow, the stars stand below the others.
+pub fn show_within(painter: &Painter, photo: &Photo, picture: Rect, away: f32) {
+    let all = Marks::of(photo);
+    let room = picture.shrink(away);
+    let lines = match all.size().x <= room.width() {
+        true => vec![all],
+        false => {
+            let stars = Marks {
+                stars: all.stars,
+                ..Marks::default()
+            };
+            vec![stars, Marks { stars: 0, ..all }]
         }
-        at.x += stars * STAR + GAP;
+    };
+    let mut bottom = room.bottom();
+    for marks in lines.iter().filter(|marks| marks.count() > 0) {
+        let size = marks.size();
+        // In the middle, if the picture is hardly wider.
+        let left = room.left().min(picture.center().x - size.x / 2.0);
+        marks.paint(
+            painter,
+            Rect::from_min_size(pos2(left, bottom - HEIGHT), size),
+        );
+        bottom -= HEIGHT + 1.0;
     }
-    if let Some(label) = label {
-        let swatch = Rect::from_min_size(at - vec2(0.0, 4.0), vec2(LABEL, 8.0));
-        marks::label(painter, swatch, label);
+}
+
+#[derive(Clone, Copy, Default)]
+struct Marks<'a> {
+    has_problem: bool,
+    is_rejected: bool,
+    stars: u8,
+    label: Option<&'a Label>,
+}
+
+impl<'a> Marks<'a> {
+    fn of(photo: &'a Photo) -> Self {
+        let stars = match photo.xmp.rating {
+            Some(Rating::Stars(stars)) => stars,
+            _ => 0,
+        };
+        Self {
+            has_problem: photo.sidecar_problem.is_some(),
+            is_rejected: photo.xmp.rating == Some(Rating::Rejected),
+            stars,
+            label: photo.xmp.label.as_ref(),
+        }
+    }
+
+    fn widths(&self) -> impl Iterator<Item = f32> {
+        let widths = [
+            (self.has_problem, SIGN),
+            (self.is_rejected, SIGN),
+            (self.stars > 0, f32::from(self.stars) * STAR),
+            (self.label.is_some(), LABEL),
+        ];
+        widths.into_iter().filter(|(is, _)| *is).map(|(_, w)| w)
+    }
+
+    fn count(&self) -> usize {
+        self.widths().count()
+    }
+
+    fn size(&self) -> Vec2 {
+        let gaps = self.count().saturating_sub(1) as f32 * GAP;
+        vec2(self.widths().sum::<f32>() + gaps + 2.0 * PADDING, HEIGHT)
+    }
+
+    fn paint(&self, painter: &Painter, plate: Rect) {
+        let edge = Stroke::new(1.0, EDGE);
+        painter.rect(
+            plate,
+            CornerRadius::same(4),
+            GROUND,
+            edge,
+            StrokeKind::Inside,
+        );
+
+        let mut at = plate.left_center() + vec2(PADDING, 0.0);
+        if self.has_problem {
+            marks::warning(painter, at + vec2(SIGN / 2.0, 0.0), 5.0, theme::WARNING);
+            at.x += SIGN + GAP;
+        }
+        if self.is_rejected {
+            let stroke = Stroke::new(2.0, Color32::WHITE);
+            marks::cross(painter, at + vec2(SIGN / 2.0, 0.0), 5.5, stroke);
+            at.x += SIGN + GAP;
+        }
+        if self.stars > 0 {
+            for n in 0..self.stars {
+                let center = at + vec2((f32::from(n) + 0.5) * STAR, 0.0);
+                marks::star(painter, center, 4.8, Color32::WHITE);
+            }
+            at.x += f32::from(self.stars) * STAR + GAP;
+        }
+        if let Some(label) = self.label {
+            let swatch = Rect::from_min_size(at - vec2(0.0, 4.0), vec2(LABEL, 8.0));
+            marks::label(painter, swatch, label);
+        }
     }
 }
 

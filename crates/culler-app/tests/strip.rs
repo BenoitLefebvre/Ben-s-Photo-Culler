@@ -175,7 +175,7 @@ fn the_highlighted_photo_is_large_above_one_row_of_thumbnails() {
     }
     assert!(photo.height() > 2.0 * all[0].1.height());
     // It is a place to be: the filters are still there.
-    assert!(has(&window, "More filters"));
+    assert!(has(&window, "Add a group"));
 
     window.press(Key::ArrowRight);
     assert_large(&window, "p001");
@@ -379,7 +379,7 @@ fn every_photo_of_a_closed_stack_is_in_the_strip() {
         assert_large(&window, name);
         assert_eq!(window.selected(), [name]);
     }
-    assert!(has(&window, "3 of 4"));
+    assert!(has(&window, "Photo 3 of 4 in this burst"));
     // Nothing is hidden, so nothing says so, and no number opens anything.
     assert!(!has(&window, "hidden in"));
     assert!(!has(&window, "the stack of 4"));

@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::thread;
 
 use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
@@ -118,6 +119,19 @@ pub fn show_in_finder(files: &[PathBuf], may_ask: &dyn Fn() -> bool) {
             NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&files);
         });
     }
+}
+
+/// Opens a page in the browser of the user. Returns at once.
+pub fn open_page(address: &str) {
+    let address = address.to_owned();
+    thread::spawn(move || {
+        autoreleasepool(|_| {
+            let url = NSURL::URLWithString(&NSString::from_str(&address));
+            if !url.is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url)) {
+                eprintln!("The browser did not open {address}");
+            }
+        });
+    });
 }
 
 /// Those of all of `files`, or else the first one that has none.

@@ -251,29 +251,34 @@ fn saved(ui: &mut Ui, app: &mut CullerApp, window: &mut RenameWindow) {
                 ui.label(weak("No pattern is saved."));
             }
             let mut removed = None;
-            for (at, pattern) in patterns.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    let cross = marks::button(
-                        ui,
-                        vec2(20.0, 20.0),
-                        &format!("Remove {pattern}"),
-                        false,
-                        |painter, at, color| {
-                            marks::cross(painter, at, 5.0, Stroke::new(1.4, color));
-                        },
-                    );
-                    if cross.clicked() {
-                        removed = Some(at);
-                    }
-                    let text = RichText::new(pattern).monospace();
-                    if ui.selectable_label(*pattern == window.text, text).clicked() {
-                        window.text.clone_from(pattern);
-                        window.text_changed();
-                        window.cursor = Some(pattern.chars().count());
-                        ui.close();
-                    }
-                });
-            }
+            // So that the last of many can be reached in a small window too.
+            let most = ui.ctx().content_rect().height() / 2.0;
+            let list = ScrollArea::vertical().max_height(most);
+            list.show(ui, |ui| {
+                for (at, pattern) in patterns.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let cross = marks::button(
+                            ui,
+                            vec2(20.0, 20.0),
+                            &format!("Remove {pattern}"),
+                            false,
+                            |painter, at, color| {
+                                marks::cross(painter, at, 5.0, Stroke::new(1.4, color));
+                            },
+                        );
+                        if cross.clicked() {
+                            removed = Some(at);
+                        }
+                        let text = RichText::new(pattern).monospace();
+                        if ui.selectable_label(*pattern == window.text, text).clicked() {
+                            window.text.clone_from(pattern);
+                            window.text_changed();
+                            window.cursor = Some(pattern.chars().count());
+                            ui.close();
+                        }
+                    });
+                }
+            });
             if let Some(at) = removed {
                 patterns.remove(at);
             }

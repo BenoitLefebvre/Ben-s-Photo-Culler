@@ -986,3 +986,50 @@ fn undo_reaches_a_jpeg_whose_raw_has_come_since() {
         assert!(!by_hand.folder.path().join("0000.jpg.xmp").exists());
     }
 }
+
+#[test]
+fn a_photo_that_is_gone_is_not_counted_as_changed() {
+    let unreadable = |folder: &Path, is_so: bool| {
+        let mode = if is_so { 0o000 } else { 0o644 };
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        fs::set_permissions(folder.join("0000.xmp"), mode).unwrap();
+    };
+    let mut by_hand = ByHand::with(2, |folder| {
+        let text = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF
+            xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description
+            xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="2"/></rdf:RDF></x:xmpmeta>"#;
+        fs::write(folder.join("0000.xmp"), text).unwrap();
+        unreadable(folder, true);
+    });
+    let gone = by_hand.ids()[0];
+    by_hand.library.mark(&[gone], rate(4));
+    fs::remove_file(by_hand.folder.path().join("0000.jpg")).unwrap();
+    by_hand.library.refocused();
+    by_hand.until(|library| library.photos.len() == 1);
+    assert_eq!(by_hand.library.pending_saves(), 1, "its rating is kept");
+
+    unreadable(by_hand.folder.path(), false);
+    assert!(by_hand.library.read_again());
+    // The sidecar is read before the scan has ended.
+    let (mut is_read, mut scanned) = (false, None);
+    while !is_read || scanned.is_none() {
+        match by_hand
+            .library
+            .finished
+            .recv_timeout(LIMIT)
+            .expect("no news")
+        {
+            end @ Finished::Scanned { .. } => scanned = Some(end),
+            other => {
+                is_read |= matches!(&other, Finished::Sidecar(SidecarEvent::Loaded { .. }));
+                by_hand.library.apply(other);
+            }
+        }
+        by_hand.library.ratings.load_more();
+    }
+    by_hand.library.apply(scanned.unwrap());
+    while by_hand.library.is_reading_again() {
+        by_hand.library.poll();
+    }
+    assert_eq!(by_hand.library.take_found(), Some(Found::default()));
+}

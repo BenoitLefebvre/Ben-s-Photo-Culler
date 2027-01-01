@@ -211,6 +211,10 @@ pub(crate) enum Finished {
         opened: u64,
         found: Result<Changes, String>,
     },
+    /// A scan that was asked for is over, and its report sent, if it has one.
+    Scanned {
+        opened: u64,
+    },
     /// Photos that the app has moved. Sent while the gate is held.
     Moved {
         mover: u64,

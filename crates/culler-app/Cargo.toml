@@ -16,6 +16,7 @@ culler-develop = { path = "../culler-develop" }
 culler-image.workspace = true
 culler-xmp = { path = "../culler-xmp" }
 eframe.workspace = true
+fast_image_resize.workspace = true
 image = { workspace = true, features = ["jpeg"] }
 notify.workspace = true
 rustix.workspace = true
