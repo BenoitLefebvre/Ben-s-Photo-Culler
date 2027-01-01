@@ -64,7 +64,7 @@ Creating or changing develop edits, cloud sync, AI picking, a catalog to import 
 
 **Check for updates** (requested by the user): when the app opens, it looks once whether a newer version has been released, and if so offers to open the download page in the browser. It can be turned off. Calls:
 
-- The check asks the releases of the app on GitHub for the latest one (drafts and early versions do not count) and compares the numbers in its tag, "v0.21", with the app's own. The address stands in one place in the code.
+- The check asks the releases of the app on GitHub for the latest one (drafts and early versions do not count) and compares the numbers in its tag, "v0.21", with the app's own. The address stands in one place in the code. The repository becomes public with version 1.0.0 (decided by the user); until then the check finds nothing and stays silent.
 - It runs in the background and never delays or blocks anything. Without internet, without an answer within 10 seconds, or with an answer that makes no sense, nothing is shown.
 - It sends nothing about the user, the Mac or the photos: only the request itself, with "BenPhotoCuller" as the name of the program. It leaves no cookies and no cache on the disk. It is the only thing for which the app uses the internet.
 - With a newer version, a button "Update to v0.21" stands in the black bar, left of the "?" button. No window opens and no key is taken. A click opens the page of that release in the browser; the app downloads and installs nothing by itself. Only a page of the app's own releases is ever opened.
