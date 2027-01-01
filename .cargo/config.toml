@@ -1,0 +1,4 @@
+# The GPL does not allow Microsoft's runtime as DLLs in the package, so it goes
+# into the programs. The same in tests, to try what is passed on.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -48,9 +48,26 @@ struct Reader : LibRaw {
   }
 };
 
+#ifdef _WIN32
+// LibRaw's own way to open a file keeps others from changing, renaming and
+// deleting it until it is closed.
+struct SharedFile : LibRaw_bigfile_buffered_datastream {
+  explicit SharedFile(const wchar_t *path) : LibRaw_bigfile_buffered_datastream(L"") {
+    fhandle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    LARGE_INTEGER size;
+    if (valid() && GetFileSizeEx(fhandle, &size))
+      _fsize = size.QuadPart;
+  }
+};
+#endif
+
 } // namespace
 
 struct shim_raw {
+#ifdef _WIN32
+  std::unique_ptr<SharedFile> file; // longer there than `lib`, which reads it
+#endif
   Reader lib;
   shim_info info{}; // as the file was opened
   bool unpacked = false;
@@ -299,8 +316,14 @@ bool read_row(const shim_raw &raw, const Mosaic &mosaic, const float *multiplier
 int shim_open(const shim_path_char *path, shim_raw **out, shim_info *info) {
   return guarded([&] {
     auto raw = std::make_unique<shim_raw>();
+#ifdef _WIN32
+    raw->file = std::make_unique<SharedFile>(path);
+    if (int err = raw->lib.open_datastream(raw->file.get()))
+      return err;
+#else
     if (int err = raw->lib.open_file(path))
       return err;
+#endif
     fill_info(raw->lib, *info);
     raw->info = *info;
     *out = raw.release();
@@ -401,6 +424,9 @@ int shim_keep(shim_raw *raw) {
     if (int err = open_mosaic(raw))
       return err;
     raw->lib.recycle_datastream();
+#ifdef _WIN32
+    raw->file.reset();
+#endif
     return 0;
   });
 }

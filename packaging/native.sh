@@ -3,11 +3,12 @@
 #
 # They are made from the official source archives, each checked by its SHA-256. The
 # folder then has include/, lib/, on Windows also bin/, and licenses/. libheif can
-# only read, as in bundle.sh, and nothing in here is under the GPL alone.
+# only read, as in bundle.sh, and nothing in here is under the GPL alone. On Windows,
+# they have Microsoft's runtime inside: the GPL does not allow its DLLs in a package.
 #
 # On Linux it needs clang, its OpenMP library, cmake, ninja, nasm and python3. On
 # Windows it runs in Git's bash, started where Microsoft's compiler is set up,
-# and needs cmake, ninja and python.
+# and needs LLVM in its usual place, cmake, ninja and python.
 set -euo pipefail
 
 out=${1:?usage: native.sh <folder>}
@@ -85,7 +86,7 @@ build() {
     cmake -S "$from" -B "$work/$name-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_PREFIX_PATH="$prefix" \
         -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-        -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL \
+        -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \
         -DCMAKE_POLICY_DEFAULT_CMP0091=NEW "$@"
     cmake --build "$work/$name-build"
     cmake --install "$work/$name-build"
@@ -102,7 +103,7 @@ unpack libjpeg-turbo 3.2.2 "IJG AND Zlib AND BSD-3-Clause" \
     https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.2/libjpeg-turbo-3.2.2.tar.gz \
     LICENSE.md README.ijg
 build libjpeg-turbo "$work/libjpeg-turbo" -DENABLE_SHARED=OFF -DWITH_JPEG8=ON \
-    -DWITH_TURBOJPEG=OFF -DWITH_TOOLS=OFF -DWITH_TESTS=OFF -DWITH_CRT_DLL=ON
+    -DWITH_TURBOJPEG=OFF -DWITH_TOOLS=OFF -DWITH_TESTS=OFF
 
 # --- LibRaw ---
 
@@ -112,10 +113,27 @@ unpack libraw 0.22.3 "LGPL-2.1-only OR CDDL-1.0" \
 # By name, so that it cannot be the system's.
 if [ -n "$windows" ]; then
     zlib=$(cd "$out/lib" && ls libz*.lib) jpeg=jpeg-static.lib
+    # LLVM's OpenMP library, as elsewhere. Microsoft's could not be passed on.
+    llvm=$(cygpath -m "$PROGRAMFILES/LLVM")
+    openmp=(-DCMAKE_CXX_COMPILER="$llvm/bin/clang-cl.exe" -DOpenMP_CXX_FLAGS=-openmp
+        -DOpenMP_CXX_LIB_NAMES=libomp -DOpenMP_libomp_LIBRARY="$llvm/lib/libomp.lib")
+    mkdir -p "$out/bin"
+    cp "$llvm/bin/libomp.dll" "$out/bin/"
+    version=$("$llvm/bin/clang-cl" --version)
 else
-    zlib=libz.a jpeg=libjpeg.a
+    zlib=libz.a jpeg=libjpeg.a openmp=()
+    version=$(clang --version)
+    library=$(clang -print-file-name=libomp.so.5)
+    [ ! -f "$library" ] || cp -L "$library" "$out/lib/"
 fi
-build libraw "$here/native" -DSOURCE="$prefix/work/libraw" \
+version=$(sed -n 's/.*clang version \([0-9.]*\).*/\1/p' <<<"$version")
+llvm_text=openmp/LICENSE.TXT
+fetch fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4 \
+    "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-20.1.8/$llvm_text"
+mkdir -p "$out/licenses/libomp"
+cp "$out/downloads/LICENSE.TXT" "$out/licenses/libomp/"
+about[${#about[@]}]="libomp $version, Apache-2.0 WITH LLVM-exception AND NCSA, https://github.com/llvm/llvm-project/releases/tag/llvmorg-$version"
+build libraw "$here/native" ${openmp[@]+"${openmp[@]}"} -DSOURCE="$prefix/work/libraw" \
     -DZLIB_LIBRARY="$prefix/lib/$zlib" -DJPEG_LIBRARY="$prefix/lib/$jpeg"
 
 # --- libheif ---
@@ -129,7 +147,7 @@ unpack dav1d 1.6.0 BSD-2-Clause 5df52713ac44bb3465aa423ff6000974a783ff09d6b0bff4
     https://code.videolan.org/videolan/dav1d/-/archive/1.6.0/dav1d-1.6.0.tar.bz2 COPYING
 "$python" "$work/meson-1.13.1/meson.py" setup "$work/dav1d-build" "$work/dav1d" \
     --prefix "$prefix" --libdir lib --buildtype release --default-library shared \
-    -Denable_tools=false -Denable_tests=false -Db_vscrt=md
+    -Denable_tools=false -Denable_tests=false -Db_vscrt=mt
 "$python" "$work/meson-1.13.1/meson.py" install -C "$work/dav1d-build"
 
 unpack libheif 1.23.7 LGPL-3.0-or-later \

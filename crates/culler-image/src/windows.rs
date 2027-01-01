@@ -120,12 +120,11 @@ pub(crate) fn private_output() -> io::Result<File> {
     Ok(private.into())
 }
 
-/// A function of the OpenMP library that comes with Microsoft's compiler, if
-/// LibRaw has loaded it.
+/// A function of LLVM's OpenMP library, if LibRaw has loaded it.
 pub(crate) fn openmp_function(name: &CStr) -> Option<*mut c_void> {
     // SAFETY: both names end with a zero byte.
     unsafe {
-        let library = GetModuleHandleA(c"vcomp140.dll".as_ptr().cast());
+        let library = GetModuleHandleA(c"libomp.dll".as_ptr().cast());
         if library.is_null() {
             return None;
         }

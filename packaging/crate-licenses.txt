@@ -3,7 +3,7 @@
 # package's repository, at the commit that .cargo_vcs_info.json names, and add it
 # here with its SHA-256. A * in a name stands for anything.
 
-crates: accesskit accesskit_consumer accesskit_macos accesskit_winit
+crates: accesskit accesskit_*
 reason: The texts are only in the repository.
 text: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3 https://raw.githubusercontent.com/AccessKit/accesskit/6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8/LICENSE-MIT
 text: 62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a https://raw.githubusercontent.com/AccessKit/accesskit/6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8/LICENSE-APACHE
@@ -32,3 +32,11 @@ text: 10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551 https://r
 crates: nom-exif
 reason: It names no license, but its file has the text of the MIT license.
 terms: MIT
+
+crates: spirv
+reason: The text is only in the repository.
+text: cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30 https://raw.githubusercontent.com/gfx-rs/rspirv/8afc3d0ac8e158128cd1410bb2e4b4c26ab11bb4/LICENSE
+
+crates: clipboard-win
+reason: The text is only in the repository.
+text: c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566 https://raw.githubusercontent.com/DoumanAsh/clipboard-win/f5c82a7986ab40b61fc11969cdc10a243e73c175/LICENSE

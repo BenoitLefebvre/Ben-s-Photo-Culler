@@ -1,0 +1,14 @@
+SOURCE CODE
+
+Ben's Photo Culler: REPOSITORY
+The libraries, which are the .dll files: the addresses are in Libraries.txt.
+The Rust packages in Crates.txt: https://crates.io, by name and version.
+
+
+USING ANOTHER BUILD OF A LIBRARY
+
+libheif (heif.dll), libde265 (libde265.dll) and LibRaw (raw_r.dll) are under the
+GNU Lesser General Public License. You may change them and use your own build in
+this app. Close the app and put your file in place of the old one. It needs the
+same file name, has to be for 64-bit Windows, and has to fit the old one. If it
+needs other DLLs that are not part of Windows, put them beside it.
