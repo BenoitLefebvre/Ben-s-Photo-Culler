@@ -107,15 +107,15 @@ pub fn choose_folder(start: &Path, message: &str, chosen: Chosen) {
         // Nobody calls a window off this quickly: it never opened. Windows
         // always has one.
         if cfg!(target_os = "linux") && folder.is_none() && start.elapsed() < NEVER_SHOWN {
-            *notice() = Some(NO_CHOOSER.to_owned());
+            note(NO_CHOOSER);
         }
         chosen(folder);
     });
 }
 
 /// A window of the system that is called off sooner than this was never there.
-const NEVER_SHOWN: std::time::Duration = std::time::Duration::from_millis(400);
-const NO_CHOOSER: &str = "The window for choosing a folder could not open. It needs \
+pub(super) const NEVER_SHOWN: std::time::Duration = std::time::Duration::from_millis(400);
+pub(super) const NO_CHOOSER: &str = "The window for choosing could not open. It needs \
     xdg-desktop-portal with a part for files, such as xdg-desktop-portal-gtk, or zenity.";
 static NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -123,6 +123,11 @@ fn notice() -> std::sync::MutexGuard<'static, Option<String>> {
     NOTICE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Leaves `text` for the user to read.
+pub(super) fn note(text: &str) {
+    *notice() = Some(text.to_owned());
 }
 
 /// What the system could not do since the last call, for the user to read. The

@@ -12,7 +12,7 @@ use std::thread;
 
 use chrono::Local;
 
-use super::desktop::{file_name, is_gone, is_page, problem_of};
+use super::desktop::{NEVER_SHOWN, NO_CHOOSER, file_name, is_gone, is_page, note, problem_of};
 use super::file::{home_trash, is_not_offered, rename_unless_taken};
 use super::{App, Folders};
 use crate::files::NO_TRASH;
@@ -27,17 +27,59 @@ pub fn folders() -> Option<Folders> {
     let home = std::env::home_dir()?;
     let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     let config = config.filter(|config| config.is_absolute());
+    let config = config.unwrap_or_else(|| home.join(".config"));
+    let named = fs::read_to_string(config.join("user-dirs.dirs")).ok();
+    let pictures = named.and_then(|named| pictures_in(&named, &home));
     Some(Folders {
-        pictures: home.join("Pictures"),
-        config: config.unwrap_or_else(|| home.join(".config")),
+        pictures: pictures.unwrap_or_else(|| home.join("Pictures")),
+        config,
         home,
     })
 }
 
-/// Left out: Linux has no message of its own that shows without a window. The
-/// ratings that were not saved are noted, and the app tells of them when it is
-/// started again.
-pub fn ask_at_end(_: &Question) -> Answer {
+/// Where the desktop keeps pictures, as its list of folders says: in another
+/// language the folder has another name.
+fn pictures_in(named: &str, home: &Path) -> Option<PathBuf> {
+    let lines = named.lines().map(str::trim);
+    let mut values = lines.filter_map(|line| line.strip_prefix("XDG_PICTURES_DIR="));
+    let value = values.next_back()?.trim().trim_matches('"');
+    let folder = match value.strip_prefix("$HOME") {
+        Some(rest) => home.join(rest.trim_start_matches('/')),
+        None => PathBuf::from(value),
+    };
+    // The desktop writes the home folder itself for "none".
+    (folder.is_absolute() && folder != home).then_some(folder)
+}
+
+/// Linux has no message of its own that shows without a window, so a program
+/// for such messages is asked, if the desktop has one. Without one nobody is
+/// asked: what could be neither saved nor noted is then lost without a word
+/// at the end, though each refusal was told when it happened.
+pub fn ask_at_end(question: &Question) -> Answer {
+    ask_with(None, question)
+}
+
+/// The same with the programs of `folder` instead of those of the system.
+fn ask_with(folder: Option<&Path>, question: &Question) -> Answer {
+    let text = format!("{}\n\nTry again? “No” quits without saving.", question.text);
+    let title = question.title.as_str();
+    let ways: [(&str, Vec<&str>); 2] = [
+        (
+            "zenity",
+            vec!["--question", "--no-markup", "--title", title, "--text", &text],
+        ),
+        ("kdialog", vec!["--title", title, "--warningyesno", &text]),
+    ];
+    for (program, arguments) in ways {
+        let program = folder.map_or(PathBuf::from(program), |folder| folder.join(program));
+        // Both end with 0 for yes and with 1 for no.
+        match quiet(Command::new(program).args(arguments)).status() {
+            Ok(answer) if answer.code() == Some(0) => return Answer::TryAgain,
+            Ok(answer) if answer.code() == Some(1) => return Answer::Quit,
+            // It is not there, or could not show its window.
+            _ => {}
+        }
+    }
     Answer::Nothing
 }
 
@@ -108,7 +150,14 @@ pub fn choose_app(chosen: Chosen) {
         .set_title("Choose the app to open the photos in.")
         .add_filter("Apps", &["desktop"])
         .set_directory(APPS);
-    thread::spawn(move || chosen(dialog.pick_file()));
+    thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let app = dialog.pick_file();
+        if app.is_none() && start.elapsed() < NEVER_SHOWN {
+            note(NO_CHOOSER);
+        }
+        chosen(app);
+    });
 }
 
 /// Opens a page in the browser of the user. Returns at once.
@@ -341,10 +390,21 @@ pub fn open_in(
 /// The Trash of the user takes what is on the drive of the home folder. Another
 /// drive has its own, which is made if the drive lets the user.
 pub fn trash(file: &Path) -> Result<PathBuf, String> {
-    let file = std::path::absolute(file).map_err(|error| failed(file, error))?;
+    let file = where_it_is(file).map_err(|error| failed(file, error))?;
     let found = fs::symlink_metadata(&file).map_err(|error| failed(&file, error))?;
     let (trash, top) = trash_of(&file, found.dev()).ok_or_else(|| NO_TRASH.to_owned())?;
     put_in(&file, &trash, top.as_deref())
+}
+
+/// The path of `file` through no link but itself, if it is one. A folder that
+/// is a link to another drive would otherwise count as the top of that drive,
+/// and get a Trash that no file manager looks in.
+fn where_it_is(file: &Path) -> std::io::Result<PathBuf> {
+    let file = std::path::absolute(file)?;
+    match (file.parent(), file.file_name()) {
+        (Some(folder), Some(name)) => Ok(fs::canonicalize(folder)?.join(name)),
+        _ => Ok(file),
+    }
 }
 
 fn failed(file: &Path, error: std::io::Error) -> String {
@@ -471,6 +531,52 @@ mod tests {
     }
 
     #[test]
+    fn pictures_are_where_the_desktop_says() {
+        let home = Path::new("/home/a");
+        let named = "# made by the desktop\nXDG_MUSIC_DIR=\"$HOME/Musique\"\n\
+                     XDG_PICTURES_DIR=\"$HOME/Images\"\n";
+        assert_eq!(pictures_in(named, home), Some(home.join("Images")));
+        let elsewhere = "XDG_PICTURES_DIR=\"/data/Bilder\"\n";
+        assert_eq!(pictures_in(elsewhere, home), Some("/data/Bilder".into()));
+        for none in ["", "XDG_PICTURES_DIR=\"$HOME/\"\n", "XDG_PICTURES_DIR=\"a\"\n"] {
+            assert_eq!(pictures_in(none, home), None, "{none}");
+        }
+    }
+
+    /// With programs that are made up: the desktop of a test has none, and no
+    /// screen for them.
+    #[test]
+    fn the_question_at_the_end_is_asked_by_a_program_of_the_desktop() {
+        use std::os::unix::fs::PermissionsExt;
+        let question = Question {
+            title: "Not saved".to_owned(),
+            text: "“a.cr3”: 4 stars".to_owned(),
+        };
+        let folder = tempfile::tempdir().unwrap();
+        // None is there.
+        assert_eq!(ask_with(Some(folder.path()), &question), Answer::Nothing);
+        let asked = folder.path().join("asked");
+        let program = |name: &str, answer: u8| {
+            let path = folder.path().join(name);
+            let text = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >'{}'\nexit {answer}\n",
+                asked.display()
+            );
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        program("kdialog", 1);
+        assert_eq!(ask_with(Some(folder.path()), &question), Answer::Quit);
+        let said = fs::read_to_string(&asked).unwrap();
+        assert!(said.contains("Not saved\n") && said.contains("“a.cr3”: 4 stars"), "{said}");
+        // The first one that can show its window answers.
+        program("zenity", 0);
+        assert_eq!(ask_with(Some(folder.path()), &question), Answer::TryAgain);
+        program("zenity", 5);
+        assert_eq!(ask_with(Some(folder.path()), &question), Answer::Quit);
+    }
+
+    #[test]
     fn an_address_has_nothing_that_stands_for_something_else() {
         assert_eq!(
             address(Path::new("/a b/é,c.cr3")),
@@ -552,5 +658,60 @@ mod tests {
         let place = put_in(&link, &trash, None).unwrap();
         assert!(fs::symlink_metadata(&place).unwrap().is_symlink());
         assert_eq!(fs::read_to_string(&photo).unwrap(), "photo");
+    }
+
+    /// The drive is the memory that Linux offers as one, and the Trash is made
+    /// at its top, where a file manager looks. What the test puts there, it
+    /// takes away again.
+    #[test]
+    fn a_file_in_a_linked_folder_goes_to_the_trash_of_its_drive() {
+        let top = Path::new("/dev/shm");
+        let device = |path: &Path| fs::metadata(path).map(|found| found.dev());
+        let drive = tempfile::tempdir_in(top);
+        let here = tempfile::tempdir().unwrap();
+        let (Ok(drive), Ok(of_top)) = (drive, device(top)) else {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "no drive");
+            return;
+        };
+        if of_top == device(here.path()).unwrap() || of_top == device(Path::new("/dev")).unwrap() {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "one drive");
+            return;
+        }
+        let shoot = drive.path().join("shoot");
+        fs::create_dir(&shoot).unwrap();
+        fs::write(shoot.join("a.cr3"), "photo").unwrap();
+        std::os::unix::fs::symlink(&shoot, shoot.join("l.cr3")).unwrap();
+        let link = here.path().join("Shoot");
+        std::os::unix::fs::symlink(&shoot, &link).unwrap();
+
+        let user = rustix::process::getuid().as_raw();
+        let bin = top.join(format!(".Trash-{user}"));
+        let was_there = bin.exists();
+        let in_drive = drive.path().strip_prefix(top).unwrap().to_str().unwrap();
+        for (name, content) in [("a.cr3", Some("photo")), ("l.cr3", None)] {
+            let place = trash(&link.join(name)).unwrap();
+            let note = place.file_name().unwrap().to_str().unwrap();
+            let note = bin.join(format!("info/{note}.trashinfo"));
+            let text = fs::read_to_string(&note).unwrap();
+            let found = fs::symlink_metadata(&place).unwrap();
+            let content_there = fs::read_to_string(&place).ok();
+            fs::remove_file(&place).unwrap();
+            fs::remove_file(&note).unwrap();
+            assert!(place.starts_with(bin.join("files")), "{place:?}");
+            assert!(!shoot.join(name).exists());
+            // A link in the folder goes itself.
+            assert_eq!(found.is_symlink(), content.is_none());
+            if content.is_some() {
+                assert_eq!(content_there.as_deref(), content);
+            }
+            let path = format!("Path={in_drive}/shoot/{name}\n");
+            assert!(text.contains(&path), "{text}");
+        }
+        assert!(!shoot.join(format!(".Trash-{user}")).exists());
+        if !was_there {
+            for part in ["files", "info", ""] {
+                let _ = fs::remove_dir(bin.join(part));
+            }
+        }
     }
 }
