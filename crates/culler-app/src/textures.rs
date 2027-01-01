@@ -168,9 +168,12 @@ impl Textures {
             return;
         }
         let Some(image) = library.current_image(id, Size::Large, look) else {
-            // While the new one is made, this is the one from before a change.
+            // While the new one is made, this is the one from before a change. It is so as
+            // well if there will be no new one, and then nothing is awaited.
             let state = library.image(id, Size::Large, look);
-            if matches!(state, ImageState::Loading | ImageState::Ready(_)) {
+            if matches!(state, ImageState::Loading | ImageState::Ready(_))
+                && !library.has_failed(id, Size::Large, look)
+            {
                 self.asked.insert(id);
                 self.awaited += 1;
             }
@@ -351,8 +354,25 @@ fn color_image(image: &PixelBuf, is_halved: bool) -> ColorImage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A folder whose photos are all listed and none of them can be decoded.
+    pub(crate) fn without_decoder(folder: &std::path::Path, count: usize) -> Library {
+        for n in 0..count {
+            std::fs::write(folder.join(format!("p{n}.cr3")), "").unwrap();
+        }
+        let config = crate::app::tests::config_in(folder).library;
+        let mut library = Library::new(config, Arc::new(|| {}));
+        library.open(folder.to_owned(), false);
+        let start = std::time::Instant::now();
+        while library.photos().len() < count {
+            assert!(start.elapsed().as_secs() < 20, "no photos");
+            library.poll();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        library
+    }
 
     fn image(width: u32, height: u32, value: impl Fn(u32, u32) -> u8) -> PixelBuf {
         let pixels = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
@@ -407,6 +427,34 @@ mod tests {
             all.sort();
             println!("{width}: {:?}, {:?}, {:?}", all[0], all[10], all[19]);
             assert!(all[10] < std::time::Duration::from_millis(8));
+        }
+    }
+
+    #[test]
+    fn a_large_image_that_will_not_come_keeps_no_other_waiting() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut library = without_decoder(folder.path(), 3);
+        let ids: Vec<_> = library.photos().iter().map(|photo| photo.id).collect();
+        for &id in &ids {
+            library.pretend_image(id, Size::Large, image(30, 20, |_, _| 0), id == ids[2]);
+        }
+        let ctx = egui::Context::default();
+        let mut textures = Textures::default();
+        let mut refine = |library: &mut Library| {
+            textures.begin_frame(0.0);
+            for &id in &ids {
+                textures.refine(&ctx, library, id, Look::Edited, Fine::Middle);
+            }
+            let made = textures.refined(library, ids[2], Look::Edited, Fine::Middle);
+            (textures.awaited, made.is_some())
+        };
+        // The new ones of the first two are on their way.
+        assert_eq!(refine(&mut library), (2, false));
+        let start = std::time::Instant::now();
+        while refine(&mut library) != (0, true) {
+            assert!(start.elapsed().as_secs() < 20, "the last one waits");
+            library.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 

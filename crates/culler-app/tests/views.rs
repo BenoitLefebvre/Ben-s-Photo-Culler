@@ -73,8 +73,24 @@ fn dark(window: &mut Window, area: Rect) -> usize {
     pixels(window, area, |color| color.iter().all(|&v| v < 140))
 }
 
+/// Until nothing will move anymore. The last sorting may come a moment after the last
+/// photo, and then the window has asked for a later frame.
+fn until_quiet(window: &mut Window) {
+    let start = Instant::now();
+    let is_quiet = |window: &Window| {
+        let mut all = window.harness.output().viewport_output.values();
+        all.all(|viewport| viewport.repaint_delay == Duration::MAX)
+    };
+    window.harness.step();
+    while !is_quiet(window) {
+        assert!(start.elapsed() < LIMIT, "it never rests");
+        std::thread::sleep(Duration::from_millis(5));
+        window.harness.step();
+    }
+}
+
+/// Where the window was `until_quiet`, so that it is as it was when `area` was read.
 fn pixels(window: &mut Window, area: Rect, is_so: impl Fn([u8; 3]) -> bool) -> usize {
-    window.harness.run_ok();
     let image = window.harness.render().unwrap();
     let columns = area.left() as u32..area.right() as u32;
     let rows = area.top() as u32..area.bottom() as u32;
@@ -130,9 +146,7 @@ fn marks_stand_on_a_dark_ground_only_where_there_are_any() {
         let mut window = fixture.loaded_window(8);
         window.app().settings.thumbnail_size = size;
         window.app().settings.thumbnails_only = true;
-        // The last sorting may still move them.
-        std::thread::sleep(Duration::from_millis(350));
-        window.harness.run_steps(8);
+        until_quiet(&mut window);
         let empty = inside(&window, "e");
         assert_eq!(dark(&mut window, empty), 0);
         for name in ["a", "b", "d"] {
@@ -345,6 +359,7 @@ fn the_line_around_a_selected_stack_is_whole() {
         app.library.progress() == (4, 4) && app.selection.visible().len() == 1
     });
     window.click_cell("s0.jpg, closed stack of 4 photos", Modifiers::NONE);
+    until_quiet(&mut window);
     let cell = cell(&window, "s0");
     let middle = cell.center().y - 20.0..=cell.center().y + 20.0;
     // The other photos of the stack look out behind it.

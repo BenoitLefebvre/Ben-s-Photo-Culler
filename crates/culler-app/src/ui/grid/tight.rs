@@ -13,7 +13,7 @@ use eframe::egui::{
 use super::rows::GAP;
 use super::{Action, describe, fit, paint_image, respond};
 use crate::app::CullerApp;
-use crate::library::Size;
+use crate::library::{ImageState, Size};
 use crate::textures::Fine;
 use crate::theme;
 use crate::ui::{inspect, marks, plate, stacks};
@@ -107,8 +107,9 @@ pub fn show(
     match &grid {
         Some(grid) => app.note_shape(ui.ctx(), id, grid.resolution()),
         None => {
-            let has_failed = app.photo(id).is_some_and(|photo| photo.problem.is_some());
-            app.grid.lacks_thumbnail |= !has_failed;
+            // One that failed, for whatever reason, is not waited for.
+            let state = app.library.image(id, Size::Grid, look);
+            app.grid.lacks_thumbnail |= state == ImageState::Loading;
         }
     }
     let shape = app.shape_of_place(id);
@@ -220,7 +221,11 @@ fn paint_line(
 
 #[cfg(test)]
 mod tests {
+    use culler_image::PixelBuf;
+    use eframe::egui::{Context, RawInput};
+
     use super::*;
+    use crate::textures::tests::without_decoder;
 
     #[test]
     fn a_picture_gets_the_pixels_that_it_needs() {
@@ -231,6 +236,65 @@ mod tests {
         for shape in [5.0, 0.2] {
             assert_eq!(fine(1700.0, shape), Some(Fine::Whole));
         }
+    }
+
+    #[test]
+    fn a_thumbnail_that_fails_keeps_no_other_picture_soft() {
+        let folder = tempfile::tempdir().unwrap();
+        let config = crate::app::tests::config_in(folder.path());
+        let mut app = CullerApp::new(&Context::default(), config);
+        app.library = without_decoder(folder.path(), 2);
+        let ids: Vec<_> = app.library.photos().iter().map(|photo| photo.id).collect();
+        let (failing, other) = (ids[0], ids[1]);
+        for (size, width) in [(Size::Grid, 512), (Size::Large, 2560)] {
+            let image = PixelBuf {
+                width,
+                height: 2,
+                rgb: vec![0; width as usize * 6],
+            };
+            app.library.pretend_image(other, size, image, true);
+        }
+        let ctx = Context::default();
+        let mut time = 0.0;
+        let mut draw = |app: &mut CullerApp| {
+            time += REST;
+            let input = RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            app.textures.begin_frame(0.0);
+            app.grid.lacks_thumbnail = false;
+            let mut output = ctx.run_ui(input, |ui| {
+                for (n, id) in [failing, other].into_iter().enumerate() {
+                    let place =
+                        Rect::from_min_size(pos2(0.0, 200.0 * n as f32), vec2(900.0, 150.0));
+                    show(ui, app, id, place, &mut None);
+                }
+                refine(ui, app, 0.0);
+            });
+            output.textures_delta.clear();
+            app.textures.held().1
+        };
+        // It may still come, and is more urgent.
+        for _ in 0..4 {
+            assert_eq!(draw(&mut app), 0);
+        }
+        let start = std::time::Instant::now();
+        while draw(&mut app) == 0 {
+            assert!(
+                start.elapsed().as_secs() < 20,
+                "the other one is still soft"
+            );
+            app.library.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Nothing was said about the photo itself.
+        assert!(
+            app.library
+                .photos()
+                .iter()
+                .all(|photo| photo.problem.is_none())
+        );
     }
 
     #[test]

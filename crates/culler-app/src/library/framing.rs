@@ -122,6 +122,13 @@ impl Library {
         self.states.get(&id).map(|state| state.image_revision)
     }
 
+    /// Whether an image could not be made of the photo as it is now. `image` may still
+    /// give an earlier one then.
+    pub(crate) fn has_failed(&self, id: PhotoId, size: Size, look: Look) -> bool {
+        let state = self.states.get(&id);
+        state.is_some_and(|state| state.failed.contains_key(&(size, state.look(look))))
+    }
+
     /// Forgets an image that is of no more use, unless the photo is the focused one
     /// or beside it.
     pub(crate) fn let_go(&mut self, id: PhotoId, size: Size, look: Look) {
@@ -154,6 +161,19 @@ impl Library {
         };
         state.recipe = Arc::new(crate::jobs::Recipe::new(None, Some(develop)));
         state.update_size();
+    }
+
+    /// As if an image had been made, of the photo as it is now or as it was before.
+    #[cfg(test)]
+    pub(crate) fn pretend_image(&mut self, id: PhotoId, size: Size, image: PixelBuf, is_now: bool) {
+        let state = &self.states[&id];
+        let key = (id, size, state.look(Look::Edited));
+        let revision = state.image_revision - u64::from(!is_now);
+        let facts = crate::jobs::Facts {
+            origin: Origin::File,
+            marks: None,
+        };
+        self.memory.insert(key, Arc::new(image), facts, revision);
     }
 
     /// Whether an image is in memory, without asking for it. For tests.
