@@ -75,6 +75,18 @@ impl Values {
     }
 
     fn of_image(image: &PixelBuf) -> Values {
+        // Once only, for a comparison of whole pictures: Canon developed,
+        // Fujifilm close, Leica full.
+        static NTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let nth = NTH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let (Some(folder), true) = (
+            std::env::var_os("CULLER_PICTURES"),
+            [2, 7, 13].contains(&nth),
+        ) {
+            let name = format!("{nth:02}-{}x{}.rgb", image.width, image.height);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(PathBuf::from(folder).join(name), &image.rgb).unwrap();
+        }
         let rgb: Vec<u16> = image.rgb.iter().map(|&value| value.into()).collect();
         Self::of((image.width, image.height), &rgb)
     }
