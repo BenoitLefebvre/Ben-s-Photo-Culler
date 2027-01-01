@@ -334,6 +334,16 @@ impl Drop for SettingsFile {
     }
 }
 
+/// Without the text of the error, which can hold a whole path.
+fn reason(error: &io::Error) -> &'static str {
+    use io::ErrorKind::{PermissionDenied, QuotaExceeded, ReadOnlyFilesystem, StorageFull};
+    match error.kind() {
+        StorageFull | QuotaExceeded => "the disk is full",
+        PermissionDenied | ReadOnlyFilesystem => "the app may not write there",
+        _ => "the disk reported an error",
+    }
+}
+
 /// Calls `report` when a write fails, and when one works again.
 fn write_changes(file: &Path, changes: &Receiver<Settings>, report: impl Fn(Option<String>)) {
     let mut has_failed = false;
@@ -344,7 +354,7 @@ fn write_changes(file: &Path, changes: &Receiver<Settings>, report: impl Fn(Opti
         let result = settings.write(file);
         if has_failed || result.is_err() {
             has_failed = result.is_err();
-            let problem = |error| format!("The settings could not be saved: {error}.");
+            let problem = |error| format!("The settings could not be saved: {}.", reason(&error));
             report(result.err().map(problem));
         }
     }
