@@ -89,6 +89,20 @@ struct WindowState {
     is_ending: bool,
 }
 
+impl CullerApp {
+    /// For tests: the first photos are expected to take this much longer than usual.
+    #[doc(hidden)]
+    pub fn expect_slow_loading(&mut self, slowness: f64) {
+        self.loupe.times.expect_slow(slowness);
+    }
+
+    /// Of how many kinds of work it is known how long they take, for tests.
+    #[doc(hidden)]
+    pub fn known_loading_times(&self) -> usize {
+        self.loupe.times.count()
+    }
+}
+
 impl LoupeState {
     pub fn texture_bytes(&self) -> usize {
         self.large.bytes() + self.full.bytes() + self.pieces.bytes()

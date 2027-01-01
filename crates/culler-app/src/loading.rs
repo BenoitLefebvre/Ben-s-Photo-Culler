@@ -15,6 +15,11 @@ const PATIENCE: f64 = 1.0 / 3.0;
 const CALM: f64 = 0.25;
 /// Where the number waits if it takes longer than usual.
 const USUAL: f64 = 90.0;
+/// How often to look even if the number stays. Else nobody could tell whether the
+/// window was hidden meanwhile.
+const LOOK: f64 = 1.0;
+/// After a longer pause than this, it was.
+const HIDDEN: f64 = 3.0;
 /// More than this is not said before all is there.
 const MOST: f64 = 99.0;
 
@@ -61,19 +66,46 @@ impl Work {
 }
 
 /// How long work has taken on this Mac, since the app was opened.
-#[derive(Default)]
-pub struct Times(HashMap<Work, f64>);
+pub struct Times {
+    learned: HashMap<Work, f64>,
+    /// For tests, how much longer than usual the first guesses are.
+    slowness: f64,
+}
+
+impl Default for Times {
+    fn default() -> Self {
+        Self {
+            learned: HashMap::new(),
+            slowness: 1.0,
+        }
+    }
+}
+
+/// By how much one time can differ from what was known. A drive may have to wake up.
+const TRUST: f64 = 3.0;
 
 impl Times {
+    pub fn count(&self) -> usize {
+        self.learned.len()
+    }
+
+    pub fn expect_slow(&mut self, slowness: f64) {
+        self.slowness = slowness;
+    }
+
     fn of(&self, work: &Work) -> Option<f64> {
-        self.0.get(work).copied().or_else(|| work.guess())
+        let guess = || Some(work.guess()? * self.slowness);
+        self.learned.get(work).copied().or_else(guess)
     }
 
     /// The last ones count most, as the Mac may have less to do now.
     fn learn(&mut self, work: Work, each: f64) {
-        let before = self.0.get(&work).copied();
+        let each = self
+            .of(&work)
+            .map_or(each, |known| each.clamp(known / TRUST, known * TRUST));
+        let before = self.learned.get(&work).copied();
         let now = before.map_or(each, |before| (before + each) / 2.0);
-        self.0.insert(work, now);
+        self.learned.insert(work, now);
     }
 }
 
@@ -83,10 +115,12 @@ pub struct Need {
     pub work: Work,
     pub amount: f64,
     pub there: f64,
+    /// It has been asked for, or is as soon as what comes before it is done.
+    pub has_begun: bool,
 }
 
 impl Need {
-    fn is_done(&self) -> bool {
+    pub fn is_done(&self) -> bool {
         self.there >= self.amount
     }
 }
@@ -109,7 +143,7 @@ pub(crate) struct Wanted {
     pub first: Vec<Need>,
     /// Done when all of these are.
     pub then: Option<Need>,
-    /// What is only for a closer look begins after this.
+    /// What has not begun yet begins after this.
     pub rest: f64,
     /// Others are waited for besides, so the time it takes says nothing.
     pub is_one_of_many: bool,
@@ -122,7 +156,7 @@ pub struct Mark {
     pub is_shown: bool,
     /// `None` if nobody can tell.
     pub percent: Option<u32>,
-    pub again: Option<f64>,
+    pub again: f64,
 }
 
 /// For one photo on screen.
@@ -133,6 +167,8 @@ struct Wait {
     target: Target,
     /// Since when anything was missing.
     since: f64,
+    /// When it was drawn last.
+    seen: f64,
     /// Since when this target is waited for, and how long that should take.
     began: f64,
     total: Option<f64>,
@@ -151,6 +187,8 @@ struct Started {
     work: Work,
     at: f64,
     there: f64,
+    /// The window was hidden meanwhile, so it may have ended long before that is seen.
+    is_unsure: bool,
 }
 
 impl Loading {
@@ -169,6 +207,12 @@ impl Loading {
         let mut before =
             before.filter(|wait| (wait.target.photo, wait.target.look) == (photo, look));
         if let Some(wait) = &mut before {
+            if now - wait.seen > HIDDEN {
+                for started in &mut wait.started {
+                    started.is_unsure = true;
+                }
+            }
+            wait.seen = now;
             wait.learn(times, wanted, now);
         }
         if !is_waiting {
@@ -199,6 +243,7 @@ impl Wait {
         Self {
             target: wanted.target.clone(),
             since,
+            seen: now,
             began: now,
             total: None,
             there: wanted.then.as_ref().map_or(0.0, |need| need.there),
@@ -221,7 +266,8 @@ impl Wait {
                 return false;
             };
             let (took, made) = (now - started.at, need.amount - started.there);
-            if need.is_done() && !wanted.is_one_of_many && took > 0.0 && made > 0.0 {
+            let is_known = !started.is_unsure && !wanted.is_one_of_many;
+            if need.is_done() && is_known && took > 0.0 && made > 0.0 {
                 times.learn(started.work.clone(), took / made);
             }
             !need.is_done()
@@ -233,13 +279,12 @@ impl Wait {
         let is_next = wanted.first.iter().all(Need::is_done);
         let then = wanted.then.iter().filter(|_| is_next);
         for need in wanted.first.iter().chain(then) {
-            let is_closer = !matches!(need.work.step, Step::Large | Step::Developed);
-            let rest = if is_closer { wanted.rest } else { 0.0 };
-            if !need.is_done() && self.started(need).is_none() {
+            if !need.is_done() && need.has_begun && self.started(need).is_none() {
                 self.started.push(Started {
                     work: need.work.clone(),
-                    at: now + rest,
+                    at: now,
                     there: need.there,
+                    is_unsure: false,
                 });
             }
         }
@@ -260,9 +305,10 @@ impl Wait {
             let over = self.started(need).map_or(0.0, |started| now - started.at);
             Some((all - over).max(0.0))
         };
-        let mut longest = 0.0_f64;
+        let rest = |need: &Need| if need.has_begun { 0.0 } else { wanted.rest };
+        let mut longest = wanted.then.as_ref().map_or(0.0, rest);
         for need in &wanted.first {
-            longest = longest.max(left(need)?);
+            longest = longest.max(rest(need) + left(need)?);
         }
         let then = wanted.then.as_ref().map_or(Some(0.0), left)?;
         Some(longest + then)
@@ -290,13 +336,13 @@ impl Wait {
             return Mark {
                 is_shown: false,
                 percent: None,
-                again: Some(patience),
+                again: patience,
             };
         }
         let mut mark = Mark {
             is_shown: true,
             percent: None,
-            again: None,
+            again: LOOK,
         };
         if self.total.is_none() {
             return mark;
@@ -308,7 +354,7 @@ impl Wait {
             .filter(|&(said, since)| said != percent && now - since < CALM);
         if let Some((said, since)) = held {
             mark.percent = Some(said);
-            mark.again = Some(CALM - (now - since));
+            mark.again = CALM - (now - since);
             return mark;
         }
         if self.said.is_none_or(|(said, _)| said != percent) {
@@ -317,7 +363,7 @@ impl Wait {
         mark.percent = Some(percent);
         // Else only something that arrives changes it, and that wakes the window.
         let moves = self.counted_from.is_none() && self.percent < USUAL;
-        mark.again = moves.then_some(CALM);
+        mark.again = if moves { CALM } else { LOOK };
         mark
     }
 }
@@ -341,6 +387,7 @@ mod tests {
             work: work(step),
             amount,
             there,
+            has_begun: true,
         }
     }
 
@@ -372,9 +419,9 @@ mod tests {
     /// One second to open, and one for 20 pieces.
     fn known() -> Times {
         let mut times = Times::default();
-        times.learn(work(Step::Opened), 0.02);
-        times.learn(work(Step::Piece), 0.05);
-        times.learn(work(Step::Whole), 0.04);
+        times.learned.insert(work(Step::Opened), 0.02);
+        times.learned.insert(work(Step::Piece), 0.05);
+        times.learned.insert(work(Step::Whole), 0.04);
         times
     }
 
@@ -390,7 +437,7 @@ mod tests {
         let wanted = close(1, false, 0);
         let mark = loading.update(&mut times, &wanted, true, 5.0).unwrap();
         assert!(!mark.is_shown);
-        assert!((mark.again.unwrap() - PATIENCE).abs() < 0.001);
+        assert!((mark.again - PATIENCE).abs() < 0.001);
         let mark = loading.update(&mut times, &wanted, true, 5.3).unwrap();
         assert!(!mark.is_shown);
         assert_eq!(percent(loading.update(&mut times, &wanted, true, 5.5)), 22);
@@ -415,7 +462,7 @@ mod tests {
             if now > 2.5 {
                 assert_eq!(percent, 90);
                 // Nothing changes by itself any more.
-                assert_eq!(mark.unwrap().again, None);
+                assert_eq!(mark.unwrap().again, LOOK);
             }
         }
     }
@@ -475,7 +522,7 @@ mod tests {
         for frame in 0..120 {
             let now = f64::from(frame) / 60.0;
             let mark = loading.update(&mut times, &wanted, true, now).unwrap();
-            assert!(mark.again.is_none_or(|again| again > 0.0 && again < 0.4));
+            assert!(mark.again > 0.0 && mark.again < 0.4);
             if mark.is_shown {
                 said.push(mark.percent);
             }
@@ -490,56 +537,111 @@ mod tests {
         loading.update(&mut times, &close(1, true, 0), true, 0.0);
         loading.update(&mut times, &close(1, true, 5), true, 0.5);
         let mark = loading.update(&mut times, &close(1, true, 10), true, 0.6);
-        assert!((mark.unwrap().again.unwrap() - 0.15).abs() < 0.001);
+        assert!((mark.unwrap().again - 0.15).abs() < 0.001);
         let later = loading.update(&mut times, &close(1, true, 10), true, 0.76);
         assert!(percent(later) > percent(mark));
-        assert_eq!(later.unwrap().again, None);
+        assert_eq!(later.unwrap().again, LOOK);
+    }
+
+    /// Draws twice a second, up to `end`.
+    fn wait(loading: &mut Loading, times: &mut Times, wanted: &Wanted, start: f64, end: f64) {
+        let mut now = start;
+        while now < end {
+            loading.update(times, wanted, true, now);
+            now += 0.5;
+        }
     }
 
     /// Opens photo `id` in `open` seconds, and then makes its pieces in `pieces`.
     fn watch(times: &mut Times, id: u32, start: f64, open: f64, pieces: f64) {
         let mut loading = Loading::default();
-        loading.update(times, &close(id, false, 0), true, start);
-        loading.update(times, &close(id, true, 0), true, start + open);
-        let end = start + open + pieces;
+        let (opened, end) = (start + open, start + open + pieces);
+        wait(&mut loading, times, &close(id, false, 0), start, opened);
+        wait(&mut loading, times, &close(id, true, 0), opened, end);
         assert_eq!(
             loading.update(times, &close(id, true, 20), false, end),
             None
         );
     }
 
+    fn usual(times: &Times, step: Step) -> f64 {
+        times.of(&work(step)).unwrap()
+    }
+
     #[test]
     fn it_learns_from_the_last_photos() {
         let mut times = Times::default();
-        watch(&mut times, 1, 0.0, 4.0, 4.0);
+        // A guess counts nothing any more.
+        watch(&mut times, 1, 0.0, 0.5, 0.5);
+        assert!((usual(&times, Step::Opened) - 0.01).abs() < 0.0001);
+        assert!((usual(&times, Step::Piece) - 0.025).abs() < 0.0001);
+        // The last one counts half.
+        watch(&mut times, 2, 10.0, 1.0, 1.0);
+        assert!((usual(&times, Step::Opened) - 0.015).abs() < 0.0001);
+        assert!((usual(&times, Step::Piece) - 0.0375).abs() < 0.0001);
         let mut loading = Loading::default();
-        loading.update(&mut times, &close(2, false, 0), true, 100.0);
-        let mark = loading.update(&mut times, &close(2, false, 0), true, 104.0);
+        loading.update(&mut times, &close(3, false, 0), true, 100.0);
+        let mark = loading.update(&mut times, &close(3, false, 0), true, 100.75);
         assert_eq!(percent(mark), 45);
         // Another camera has times of its own.
-        let mut other = close(3, false, 0);
+        let mut other = close(4, false, 0);
         for need in other.first.iter_mut().chain(&mut other.then) {
             need.work.camera = "Canon EOS R6".into();
         }
         let mut loading = Loading::default();
         loading.update(&mut times, &other, true, 200.0);
-        let mark = loading.update(&mut times, &other, true, 204.0);
+        let mark = loading.update(&mut times, &other, true, 200.75);
         assert_eq!(percent(mark), 90);
-        // The last one counts half.
-        watch(&mut times, 4, 300.0, 2.0, 2.0);
-        assert!((times.of(&work(Step::Opened)).unwrap() - 0.06).abs() < 0.001);
-        assert!((times.of(&work(Step::Piece)).unwrap() - 0.15).abs() < 0.001);
+    }
+
+    #[test]
+    fn one_photo_changes_little() {
+        for (took, factor) in [(60.0, 3.0), (0.001, 1.0 / 3.0)] {
+            let mut times = Times::default();
+            let guess = usual(&times, Step::Opened);
+            watch(&mut times, 1, 0.0, took, 1.0);
+            let first = usual(&times, Step::Opened);
+            assert!((first / guess - factor).abs() < 0.001, "{took}");
+            watch(&mut times, 2, 100.0, took, 1.0);
+            let change = usual(&times, Step::Opened) / first;
+            assert!((change - (1.0 + factor) / 2.0).abs() < 0.001, "{took}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_learned_while_the_window_is_hidden() {
+        let mut times = known();
+        let before = times.learned.clone();
+        let mut loading = Loading::default();
+        loading.update(&mut times, &close(1, false, 0), true, 0.0);
+        // It is there when the window is back,
+        loading.update(&mut times, &close(1, true, 20), false, 5.0);
+        // or a little later.
+        loading.update(&mut times, &close(2, false, 0), true, 10.0);
+        loading.update(&mut times, &close(2, false, 0), true, 15.0);
+        loading.update(&mut times, &close(2, true, 0), true, 15.5);
+        assert_eq!(times.learned, before);
+        // What begins after that counts again.
+        loading.update(&mut times, &close(2, true, 20), false, 16.0);
+        assert!(usual(&times, Step::Piece) < 0.05);
+        assert_eq!(usual(&times, Step::Opened), 0.02);
     }
 
     #[test]
     fn nothing_is_learned_from_what_did_not_end() {
         let mut times = known();
-        let before = times.0.clone();
+        let before = times.learned.clone();
         let mut loading = Loading::default();
         loading.update(&mut times, &close(1, false, 0), true, 0.0);
         // A message took its place.
         loading.update(&mut times, &close(1, false, 0), false, 0.1);
         loading.update(&mut times, &close(1, true, 0), true, 50.0);
+        // The large image cannot be shown, so nobody waits for it any more.
+        let mut large = close(1, true, 0);
+        large.first = vec![need(Step::Large, 50.0, 0.0)];
+        loading.update(&mut times, &large, true, 50.05);
+        large.first.clear();
+        loading.update(&mut times, &large, true, 50.08);
         // The next photo, of which all is there.
         loading.update(&mut times, &close(2, true, 20), false, 50.1);
         // Zoomed out while pieces were made.
@@ -548,12 +650,12 @@ mod tests {
         out.target.pieces = None;
         loading.update(&mut times, &out, false, 60.1);
         // Side by side with others.
-        for (is_open, pieces, now) in [(false, 0, 70.0), (true, 0, 79.0), (true, 20, 99.0)] {
+        for (is_open, pieces, now) in [(false, 0, 70.0), (true, 0, 71.0), (true, 20, 72.5)] {
             let mut one = close(4, is_open, pieces);
             one.is_one_of_many = true;
             loading.update(&mut times, &one, pieces == 0, now);
         }
-        assert_eq!(times.0, before);
+        assert_eq!(times.learned, before);
     }
 
     #[test]
@@ -562,16 +664,35 @@ mod tests {
         let whole = |rest, there| Wanted {
             target: target(1, 0.0),
             first: Vec::new(),
-            then: Some(need(Step::Whole, 50.0, there)),
+            then: Some(Need {
+                has_begun: rest == 0.0,
+                ..need(Step::Whole, 50.0, there)
+            }),
             rest,
             is_one_of_many: false,
         };
         loading.update(&mut times, &whole(0.5, 0.0), true, 0.0);
+        loading.update(&mut times, &whole(0.0, 0.0), true, 0.5);
         let mark = loading.update(&mut times, &whole(0.0, 0.0), true, 1.25);
         assert_eq!(percent(mark), 45);
         loading.update(&mut times, &whole(0.0, 50.0), false, 2.5);
         // It took 2 s, as before.
-        assert!((times.of(&work(Step::Whole)).unwrap() - 0.04).abs() < 0.001);
+        assert!((usual(&times, Step::Whole) - 0.04).abs() < 0.001);
+    }
+
+    #[test]
+    fn opening_begins_when_it_is_asked_for() {
+        let (mut loading, mut times) = (Loading::default(), known());
+        let mut wanted = close(1, false, 0);
+        wanted.first[1].has_begun = false;
+        wanted.rest = 0.5;
+        loading.update(&mut times, &wanted, true, 0.0);
+        // 0.5 s of rest, one to open, and one for the pieces.
+        let mark = loading.update(&mut times, &wanted, true, 1.25);
+        assert_eq!(percent(mark), 45);
+        loading.update(&mut times, &close(1, false, 0), true, 2.0);
+        loading.update(&mut times, &close(1, true, 0), true, 3.0);
+        assert!((usual(&times, Step::Opened) - 0.02).abs() < 0.0001);
     }
 
     #[test]
@@ -589,7 +710,7 @@ mod tests {
         let mark = loading.update(&mut times, &wanted, true, 1.0).unwrap();
         assert_eq!(
             (mark.is_shown, mark.percent, mark.again),
-            (true, None, None)
+            (true, None, LOOK)
         );
         wanted.then.as_mut().unwrap().there = 50.0;
         loading.update(&mut times, &wanted, false, 2.0);

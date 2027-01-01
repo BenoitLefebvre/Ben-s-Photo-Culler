@@ -150,10 +150,6 @@ impl Gate {
     pub fn open(&self) {
         fs::write(self.folder.path().join("open"), "").unwrap();
     }
-
-    pub fn close(&self) {
-        fs::remove_file(self.folder.path().join("open")).unwrap();
-    }
 }
 
 /// A decoder that writes down what it is asked.

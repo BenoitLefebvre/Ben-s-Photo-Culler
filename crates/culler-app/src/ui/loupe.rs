@@ -504,7 +504,7 @@ const USUAL_SIZE: f64 = 30.0;
 
 /// The large image alone, and that all else begins only after `rest`.
 fn wanted(app: &CullerApp, id: PhotoId, images: &Images, rest: f64) -> Wanted {
-    let is_there = images.large != ImageState::Loading;
+    let large = |is_there| vec![need(app, id, Step::Large, is_there)];
     Wanted {
         target: Target {
             photo: id,
@@ -512,7 +512,12 @@ fn wanted(app: &CullerApp, id: PhotoId, images: &Images, rest: f64) -> Wanted {
             is_close: false,
             pieces: None,
         },
-        first: vec![need(app, id, Step::Large, is_there)],
+        first: match images.large {
+            ImageState::Loading => large(false),
+            ImageState::Ready(_) => large(true),
+            // It has ended, but not as it usually does.
+            ImageState::Failed(_) | ImageState::Missing => Vec::new(),
+        },
         then: None,
         rest: rest.max(0.0),
         is_one_of_many: app.is_comparing(),
@@ -537,13 +542,18 @@ fn need(app: &CullerApp, id: PhotoId, step: Step, is_done: bool) -> Need {
         },
         amount,
         there: if is_done { amount } else { 0.0 },
+        has_begun: true,
     }
 }
 
 fn want_every_pixel(app: &CullerApp, wanted: &mut Wanted, is_there: bool) {
     let id = wanted.target.photo;
     wanted.target.is_close = true;
-    wanted.then = Some(need(app, id, Step::Whole, is_there));
+    let has_begun = wanted.rest <= 0.0 && wanted.first.iter().all(Need::is_done);
+    wanted.then = Some(Need {
+        has_begun,
+        ..need(app, id, Step::Whole, is_there)
+    });
 }
 
 fn want_pieces(app: &CullerApp, wanted: &mut Wanted, view: &View, close: &Close) {
@@ -563,8 +573,10 @@ fn want_pieces(app: &CullerApp, wanted: &mut Wanted, view: &View, close: &Close)
     wanted.first = vec![need(app, id, Step::Developed, close.is_next)];
     // If all pieces are there already, it makes no difference, and nobody sees when it ends.
     if close.is_kept || !close.is_complete {
-        let opened = need(app, id, Step::Opened, close.is_kept);
-        wanted.first.push(opened);
+        wanted.first.push(Need {
+            has_begun: close.is_begun,
+            ..need(app, id, Step::Opened, close.is_kept)
+        });
     }
     wanted.then = Some(Need {
         amount: count as f64,
@@ -591,10 +603,8 @@ fn mark(
         }
         return;
     };
-    if let Some(again) = mark.again {
-        let again = Duration::from_secs_f64(again);
-        ui.ctx().request_repaint_after(again);
-    }
+    let again = Duration::from_secs_f64(mark.again);
+    ui.ctx().request_repaint_after(again);
     match mark.percent {
         _ if !mark.is_shown => {}
         // The widest digits.
@@ -622,4 +632,61 @@ pub fn neighbours(app: &CullerApp, id: PhotoId) -> Vec<PhotoId> {
         .chain(previous)
         .copied()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_large_image_that_failed_is_not_one_that_is_done() {
+        let folder = tempfile::tempdir().unwrap();
+        let config = crate::app::tests::config_in(folder.path());
+        let app = CullerApp::new(&eframe::egui::Context::default(), config);
+        let image = PixelBuf {
+            width: 1,
+            height: 1,
+            rgb: vec![0; 3],
+        };
+        for (large, is_done) in [
+            (ImageState::Loading, Some(false)),
+            (ImageState::Ready(image.into()), Some(true)),
+            (ImageState::Failed("the drive does not answer".into()), None),
+            (ImageState::Missing, None),
+        ] {
+            let images = Images {
+                large,
+                thumbnail: None,
+                is_current: true,
+                has_room: true,
+            };
+            let wanted = wanted(&app, PhotoId(1), &images, 0.0);
+            assert_eq!(wanted.first.first().map(Need::is_done), is_done);
+        }
+    }
+
+    #[test]
+    fn nothing_is_opened_before_there_is_a_picture() {
+        let folder = tempfile::tempdir().unwrap();
+        let config = crate::app::tests::config_in(folder.path());
+        let app = CullerApp::new(&eframe::egui::Context::default(), config);
+        let images = Images {
+            large: ImageState::Loading,
+            thumbnail: None,
+            is_current: true,
+            has_room: true,
+        };
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
+        let view = View::new(vec2(6000.0, 4000.0), area, 1.0, Zoom::FIT);
+        for is_begun in [false, true] {
+            let close = Close {
+                is_begun,
+                ..Close::default()
+            };
+            let mut wanted = wanted(&app, PhotoId(1), &images, 0.0);
+            want_pieces(&app, &mut wanted, &view, &close);
+            let opened = wanted.first.iter().find(|it| it.work.step == Step::Opened);
+            assert_eq!(opened.unwrap().has_begun, is_begun);
+        }
+    }
 }

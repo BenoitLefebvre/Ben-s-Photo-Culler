@@ -176,53 +176,86 @@ fn next_frame(window: &Window) -> Duration {
     all.map(|viewport| viewport.repaint_delay).min().unwrap()
 }
 
-#[test]
-fn a_file_being_opened_has_a_number_that_rises_and_waits() {
-    let (fixture, gate) = (edited(2), Gate::for_unpacking());
-    let mut window = gated(&fixture, &gate, 2);
+/// Zoomed in on the first photo, which cannot be opened while the gate is shut.
+fn waiting(fixture: &Fixture, gate: &Gate, slowness: f64) -> (Window, PhotoId) {
+    let mut window = gated(fixture, gate, 1);
+    window.app().expect_slow_loading(slowness);
     window.press(Key::ArrowRight);
     window.press(Key::Space);
-    let zoom_in = |window: &mut Window, name: &str| {
-        let id = window.id(name);
-        window.until("the large image", |app| app.library.is_developed(id, LARGE));
-        window.harness.run_steps(8);
-        assert_eq!(marks(window), []);
-        window.press(Key::Z);
-        window.until_text("Loading… ");
-        id
-    };
-    // It is small, so that it should be open soon, and is not: that takes 5 s at least.
-    let id = zoom_in(&mut window, "a");
-    window.harness.run_steps(20);
-    assert_eq!(marks(&window)[0].0, 90);
-    // Only the usual look at the photo once a second.
-    assert!(next_frame(&window) > Duration::from_millis(500));
-    gate.open();
-    window.until("the pieces", |app| app.has_all_pieces(id));
+    let id = window.id("a");
+    window.until("the large image", |app| app.library.is_developed(id, LARGE));
     window.harness.run_steps(8);
     assert_eq!(marks(&window), []);
-    assert!(next_frame(&window) > Duration::from_millis(500));
+    window.press(Key::Z);
+    window.until_text("Loading… ");
+    (window, id)
+}
 
-    // So the next one is expected to take that long as well.
-    gate.close();
-    window.press(Key::ArrowRight);
-    zoom_in(&mut window, "b");
+#[test]
+fn a_file_being_opened_has_a_number_that_rises_and_waits() {
+    let (fixture, gate) = (edited(1), Gate::for_unpacking());
+    // Else it is so small that it should be there at once.
+    let (mut window, id) = waiting(&fixture, &gate, 100.0);
     let (first, place) = marks(&window)[0];
     assert!(first < 40, "{first}");
     let mut numbers = vec![first];
-    // How many frames that took depends on what else the Mac does.
-    let start = Instant::now();
-    while numbers.last() != Some(&90) {
-        assert!(start.elapsed() < LIMIT, "{numbers:?}");
+    for _ in 0..80 {
         window.harness.step();
         let now = marks(&window)[0];
         assert_eq!(now.1, place, "nothing moves");
         numbers.push(now.0);
     }
     assert!(numbers.is_sorted());
+    assert_eq!(numbers.last(), Some(&90));
     numbers.dedup();
     assert!(numbers.len() > 8, "{numbers:?}");
+    // Only a look at the photo once a second.
+    assert!(next_frame(&window) > Duration::from_millis(500));
+    let known = window.app().known_loading_times();
     gate.open();
+    window.until("the pieces", |app| app.has_all_pieces(id));
+    window.harness.run_steps(8);
+    assert_eq!(marks(&window), []);
+    assert!(next_frame(&window) > Duration::from_millis(500));
+    assert_eq!(window.app().known_loading_times(), known + 2);
+}
+
+#[test]
+fn a_mark_ends_with_a_failure_and_nothing_is_learned() {
+    let (fixture, gate) = (edited(1), Gate::for_unpacking());
+    let (mut window, id) = waiting(&fixture, &gate, 1.0);
+    let known = window.app().known_loading_times();
+    // Without it, every helper ends, and none can be started.
+    drop(gate);
+    window.until("the failure", |app| !app.library.is_looked_at_closely(id));
+    let start = Instant::now();
+    while !marks(&window).is_empty() {
+        assert!(start.elapsed() < LIMIT);
+        window.harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    window.until_text("Edits only approximate at this zoom");
+    window.harness.run_steps(8);
+    assert_eq!(marks(&window), []);
+    assert_eq!(window.app().known_loading_times(), known);
+}
+
+#[test]
+fn a_mark_ends_while_the_window_is_hidden_and_nothing_is_learned() {
+    let (fixture, gate) = (edited(1), Gate::for_unpacking());
+    let (mut window, id) = waiting(&fixture, &gate, 1.0);
+    let known = window.app().known_loading_times();
+    // It is not drawn for five minutes.
+    let now = window.harness.ctx.input(|input| input.time);
+    window.harness.input_mut().time = Some(now + 300.0);
+    window.harness.step();
+    window.harness.input_mut().time = None;
+    gate.open();
+    window.until("the pieces", |app| app.has_all_pieces(id));
+    window.harness.run_steps(8);
+    assert_eq!(marks(&window), []);
+    // Only the pieces, which were made after that.
+    assert_eq!(window.app().known_loading_times(), known + 1);
 }
 
 #[test]
