@@ -1,9 +1,14 @@
 //! Random sequences of all that the user can do with a burst of photos that only their
 //! exact dates tell apart, with the app cut off again and again. Whatever happens, no
 //! photo gets a rating that was not for it, and none gets lost without a word.
+//!
+//! From seed 1000 on, things also go wrong around the note about waiting ratings: the
+//! disk is full, another instance of the app has the lock, the one before has not quite
+//! ended, or nobody may look into the Trash.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::os::unix::fs::PermissionsExt;
 use std::time::SystemTime;
 
 use culler_xmp::Label;
@@ -13,6 +18,10 @@ use super::*;
 const NOTE: &str = "held-ratings.json";
 const OTHER: &str = "other drive";
 const UNPLUGGED: &str = "unplugged";
+const LOCK: &str = "held-ratings.lock";
+const FULL: &str = "disk is full";
+/// Below this, a seed does what it did before there were faults.
+const FAULTS_FROM: u64 = 1000;
 const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
 
 /// Random numbers, the same for each seed.
@@ -102,6 +111,19 @@ struct Burst {
     /// Most photos have no label then, so that one which was not for them does not differ
     /// from what the note says was there before.
     is_rarely_rated: bool,
+    /// What goes wrong around the note, if anything does. With numbers of its own, so
+    /// that the rest of a seed stays what it was.
+    faults: Option<Dice>,
+    /// As another instance of the app has it. With a time if that is the one before,
+    /// which ends then.
+    lock: Option<(fs::File, Option<Instant>)>,
+}
+
+/// Also when a test fails, for the one who clears up.
+impl Drop for Burst {
+    fn drop(&mut self) {
+        self.open_trash();
+    }
 }
 
 fn library_in(root: &Path, pause: &Arc<Pause>) -> Library {
@@ -139,6 +161,9 @@ fn label_in(path: &Path) -> Option<String> {
 impl Burst {
     fn new(seed: u64) -> Self {
         let mut dice = Dice::new(seed);
+        let mut faults = (seed >= FAULTS_FROM).then(|| Dice::new(seed ^ 0x5EED));
+        // Then nothing but the place tells the photos apart.
+        let is_all_twins = faults.as_mut().is_some_and(|dice| dice.is_one_in(3));
         let desk = Desk::new(&[]);
         fs::create_dir(desk.path(OTHER)).unwrap();
         fs::write(desk.path("no patience"), "").unwrap();
@@ -155,7 +180,10 @@ impl Burst {
                 let file = fs::File::options().write(true).open(path).unwrap();
                 file.set_modified(date).unwrap();
             }
-            date += Duration::from_millis([0, 500, 1000, 2000][dice.below(4)]);
+            let later = Duration::from_millis([0, 500, 1000, 2000][dice.below(4)]);
+            if !is_all_twins {
+                date += later;
+            }
             let nothing = Given {
                 labels: vec![None],
                 floor: 0,
@@ -172,12 +200,14 @@ impl Burst {
             pause: Arc::default(),
             given,
             told: String::new(),
-            log: format!("seed {seed}"),
+            log: format!("seed {seed}, all twins: {is_all_twins}"),
             home: "in",
             open: "in".to_owned(),
             last_label: 0,
             held: None,
             is_rarely_rated,
+            faults,
+            lock: None,
         };
         burst.desk.library.shutdown();
         burst.start();
@@ -188,8 +218,71 @@ impl Burst {
         write!(self.log, "\n{text}").unwrap();
     }
 
+    /// Whether this goes wrong now, once in so many times.
+    fn is_wrong(&mut self, count: usize) -> bool {
+        self.faults
+            .as_mut()
+            .is_some_and(|dice| dice.is_one_in(count))
+    }
+
+    fn open_trash(&self) {
+        let trash = self.desk.path(".Trash");
+        let _ = fs::set_permissions(trash, fs::Permissions::from_mode(0o755));
+    }
+
+    fn is_trash_closed(&self) -> bool {
+        let trash = self.desk.path(".Trash");
+        trash.exists() && fs::read_dir(trash).is_err()
+    }
+
+    fn free_lock(&mut self) {
+        if self.lock.take().is_some() {
+            self.log("the lock is free");
+        }
+    }
+
+    /// What goes wrong before the app is started.
+    fn start_faults(&mut self) -> bool {
+        self.lock = None;
+        let has_note = [NOTE, "held-ratings.doubtful.json"]
+            .iter()
+            .any(|name| self.desk.path(name).exists());
+        if self.is_wrong(3) {
+            let lock = fs::File::create(self.desk.path(LOCK)).unwrap();
+            lock.lock().unwrap();
+            // An instance that is still there would have taken what the note has.
+            let end = has_note.then(|| Instant::now() + Duration::from_secs(1));
+            self.lock = Some((lock, end));
+            self.log(&format!("the lock is held, for a moment: {has_note}"));
+            return has_note;
+        }
+        if self.desk.path(".Trash").exists() && self.is_wrong(3) {
+            self.log("the Trash is closed");
+            let closed = fs::Permissions::from_mode(0o000);
+            fs::set_permissions(self.desk.path(".Trash"), closed).unwrap();
+        }
+        false
+    }
+
+    /// What goes wrong, or is right again, between two things that the user does.
+    fn change_faults(&mut self) {
+        if self.is_trash_closed() && self.is_wrong(3) {
+            self.log("the Trash is open");
+            self.open_trash();
+        }
+        let full = self.desk.path(FULL);
+        if full.exists() && self.is_wrong(3) {
+            self.log("the disk has room");
+            fs::remove_file(full).unwrap();
+        } else if !full.exists() && self.is_wrong(5) {
+            self.log("the disk is full");
+            fs::write(full, "").unwrap();
+        }
+    }
+
     fn start(&mut self) {
         let root = self.desk.folder.path().to_owned();
+        let is_early = self.start_faults();
         self.desk.library = library_in(&root, &self.pause);
         self.held = None;
         if self.dice.is_one_in(2) {
@@ -201,6 +294,11 @@ impl Burst {
         }
         self.log(&format!("start, held: {}", self.held.is_some()));
         self.open_folder();
+        if is_early {
+            // Before the app has heard of the note.
+            self.work_of(2, true);
+            self.free_lock();
+        }
     }
 
     fn open_folder(&mut self) {
@@ -215,9 +313,19 @@ impl Burst {
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(time) {
             self.desk.library.poll();
+            self.end_lock();
             std::thread::sleep(Duration::from_millis(1));
         }
         self.listen();
+    }
+
+    /// The instance before this one has ended.
+    fn end_lock(&mut self) {
+        let is_over =
+            |(_, end): &(fs::File, Option<Instant>)| end.is_some_and(|end| end < Instant::now());
+        if self.lock.as_ref().is_some_and(is_over) {
+            self.free_lock();
+        }
     }
 
     /// Waits for something that need not come.
@@ -225,6 +333,7 @@ impl Burst {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(5) {
             self.desk.library.poll();
+            self.end_lock();
             if is_over(&mut self.desk.library) {
                 self.listen();
                 return true;
@@ -367,10 +476,11 @@ impl Burst {
     /// or the app is cut off.
     fn work(&mut self) {
         let kind = self.dice.below(5);
-        self.work_of(kind);
+        self.work_of(kind, false);
     }
 
-    fn work_of(&mut self, kind: usize) {
+    /// If `is_rated`, it waits soon, and the user rates meanwhile.
+    fn work_of(&mut self, kind: usize, is_rated: bool) {
         let ids = self.listed();
         if ids.is_empty() {
             return;
@@ -421,9 +531,14 @@ impl Burst {
         let Some(prepared) = found.filter(|found| found.problem.is_none()) else {
             return self.log("no plan");
         };
-        let steps = self.dice.below(16);
+        let steps = self.dice.below(if is_rated { 3 } else { 16 });
         let stop = self.pause_after(steps);
         self.desk.library.run_files(prepared.plan);
+        let is_waiting =
+            |library: &mut Library| stop.is_reached() || !library.is_working_on_files();
+        if is_rated && self.wait_for(is_waiting) && stop.is_reached() {
+            self.rate();
+        }
         self.go_on(&stop);
     }
 
@@ -518,6 +633,7 @@ impl Burst {
 
     /// Ends the app as the user does it.
     fn close(&mut self) {
+        self.free_lock();
         self.desk.stops.iter().for_each(Stop::open);
         let library = &mut self.desk.library;
         library.shutdown();
@@ -537,6 +653,8 @@ impl Burst {
     /// The app is killed. What is on the disk now is there again at the next start,
     /// whatever the old app does to come to its end.
     fn cut_off(&mut self) {
+        self.free_lock();
+        self.open_trash();
         let root = self.desk.folder.path().to_owned();
         let kept = tempfile::tempdir().unwrap();
         // First the notes: what was saved since is in them too, as in a real one.
@@ -604,7 +722,14 @@ impl Burst {
         self.go_on(&stop);
         // What was left waits for the search, and the names change meanwhile.
         while self.held.is_some() && !self.dice.is_one_in(3) {
-            self.work_of(0);
+            self.work_of(0, false);
+        }
+        // Or a place where it can be is not to be looked at any more.
+        if self.held.is_some() && self.is_wrong(3) {
+            match self.is_wrong(2) {
+                true => self.work_of(2, false),
+                false => self.plug(false),
+            }
         }
         if self.dice.is_one_in(2) {
             self.find();
@@ -620,8 +745,9 @@ impl Burst {
     }
 
     fn step(&mut self) {
+        self.change_faults();
         match self.dice.below(16) {
-            0..=3 if self.is_rarely_rated => self.work_of(0),
+            0..=3 if self.is_rarely_rated => self.work_of(0, false),
             0..=3 => self.rate(),
             4..=8 => self.work(),
             9 | 10 => self.step_back(),
@@ -651,6 +777,9 @@ impl Burst {
         self.close();
         self.plug(true);
         self.desk.library.shutdown();
+        self.faults = None;
+        self.open_trash();
+        let _ = fs::remove_file(self.desk.path(FULL));
         self.start();
         self.desk.stops.iter().for_each(Stop::open);
         for folder in [self.home, "out", OTHER] {
@@ -760,7 +889,13 @@ fn run(seed: u64) {
 fn whatever_happens_to_a_burst_each_photo_keeps_its_own_ratings() {
     // The later ones have found a rating for the photo next to it, and answers of a search
     // that were used after the photos had swapped their names.
-    for seed in [0, 1, 2, 23, 104, 137, 152, 207, 744] {
+    // From 1000 on: a rating given on the way to the Trash was lost when the note could not
+    // be written (1006, 1247) or was read late (1104, 1247). With 1837, one waited for good,
+    // as a place in the Trash was noted that its photo never had. With 3250, a note that
+    // was outdated when it was read stayed for the next start.
+    for seed in [
+        0, 1, 2, 23, 104, 137, 152, 207, 744, 1006, 1104, 1247, 1837, 3250,
+    ] {
         run(seed);
     }
 }

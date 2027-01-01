@@ -715,6 +715,26 @@ impl Ratings {
         Some(Held::new(primary, file, before, &change))
     }
 
+    /// What `take_waiting` has taken is for this photo again, which is where the app has
+    /// put it. What was given since then is newer.
+    pub fn give_back(&mut self, id: PhotoId, photo: &Photo, held: &Held) {
+        let primary = &photo.primary;
+        if !self.by_photo.contains_key(primary) {
+            self.list(id, photo);
+            if let Some(track) = self.by_photo.get_mut(primary) {
+                track.is_listed = false;
+            }
+        }
+        let Some(track) = self.by_photo.get_mut(primary) else {
+            return;
+        };
+        let (mut change, newer) = (held.change(), track.pending());
+        change.rating = change.rating.filter(|_| newer.rating.is_none());
+        change.label = change.label.filter(|_| newer.label.is_none());
+        self.add_change(primary, &change);
+        self.note_waiting(primary, held.file());
+    }
+
     /// The user has changed this photo. Returns what was left for it and is outdated now.
     pub fn take_outdated(&mut self, primary: &Path, change: &Change) -> Vec<(PathBuf, Change)> {
         let Some(track) = self.by_photo.get_mut(primary) else {

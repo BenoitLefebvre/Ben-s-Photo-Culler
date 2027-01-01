@@ -19,6 +19,14 @@
 //! was found before such work is not used. Where that has put the photos is known, and
 //! they are looked for there. While work is going on, nothing is looked for.
 //!
+//! The file is read by a thread, and the app does not wait for it. What is done to the
+//! photos until then is kept, and done to what the file has once that is known.
+//!
+//! The file is a copy for the case of a crash, which cannot always be written. So what
+//! is given in this run stays with its photo in `Ratings`, where it counts as not saved
+//! until it is saved or told. One thing is kept here instead, a rating given to a photo
+//! on its way to the Trash, and only until `give_back_held` can hand it back.
+//!
 //! A thread of its own writes the file, also while the window draws nothing. A lock
 //! beside it keeps a second instance of the app from taking the ratings of the
 //! first one for those of a crash.
@@ -59,6 +67,9 @@ const GIVEN: &str = "This was given before the app was cut off. The photo was gi
                      since then, which stays.";
 
 const UNCLEAR: &str = "When the app was started again, it was not clear which photo this was for.";
+
+const ON_ITS_WAY: &str = "This was given while the photo was moved to the Trash, and the photo \
+                          is not where the app has put it, or cannot be looked at.";
 
 #[derive(Serialize, Deserialize)]
 struct Content {
@@ -333,8 +344,10 @@ impl Held {
         let path = match found[..] {
             [] if is_away => return Place::Away,
             [] => return Place::Gone,
-            [(path, _)] => path,
             [(path, _), ..] if self.is_copied && *path == self.photo => path,
+            // It can be where nobody can look now, and this its twin.
+            _ if is_away => return Place::Away,
+            [(path, _)] => path,
             _ => return Place::Unclear,
         };
         if self.is_given_up && !self.places.is_empty() {
@@ -440,6 +453,9 @@ struct Left {
     /// This run has put it into the Trash, and undo can bring it back. That leaves a
     /// sidecar there that was not there before, so none is written meanwhile.
     is_in_trash: bool,
+    /// It was given in this run, to a photo on its way to the Trash. No search is needed
+    /// for it, and the note need not have it: see `give_back_held`.
+    is_new: bool,
 }
 
 impl Left {
@@ -451,8 +467,27 @@ impl Left {
             answer: None,
             is_away: false,
             is_in_trash: false,
+            is_new: false,
         }
     }
+
+    fn given(held: Held) -> Self {
+        Self {
+            is_new: true,
+            ..Self::new(held)
+        }
+    }
+}
+
+/// What happens before the note is read. It counts for what the note has, too.
+enum Early {
+    /// The user has changed this photo.
+    Given(Box<Photo>, Change),
+    /// With the size and date of each photo before that, by its main file.
+    Moved(Vec<Moved>, HashMap<PathBuf, (u64, SystemTime)>),
+    Renamed(PathBuf, PathBuf),
+    Repairing(Vec<(PathBuf, PathBuf)>),
+    GivenUp(Vec<PathBuf>),
 }
 
 pub(super) struct HeldNote {
@@ -471,10 +506,11 @@ pub(super) struct HeldNote {
     pub(super) is_read: bool,
     /// The number of this run, once the note is read: higher than all in it.
     run: u64,
-    /// What the user has changed before the note was read.
-    given: Vec<(Photo, Change)>,
-    /// What was set last.
-    last: Vec<Waiting>,
+    /// In this order. Nothing, once the note is read.
+    early: Vec<Early>,
+    /// What was set last. `None` before the first time: the file can have what is
+    /// outdated before anything is set.
+    last: Option<Vec<Waiting>>,
 }
 
 impl HeldNote {
@@ -497,15 +533,23 @@ impl HeldNote {
             hold: None,
             is_read: false,
             run: 0,
-            given: Vec::new(),
-            last: Vec::new(),
+            early: Vec::new(),
+            last: None,
+        }
+    }
+
+    /// To be called with all that changes what the note says, before that is done.
+    fn keep_early(&mut self, event: impl FnOnce() -> Early) {
+        // Without a thread, it is never read.
+        if !self.is_read && self.thread.is_some() {
+            self.early.push(event());
         }
     }
 
     fn set(&mut self, waiting: Vec<Waiting>) {
         // Before that, nobody knows what the file has.
-        if self.is_read && waiting != self.last {
-            self.last.clone_from(&waiting);
+        if self.is_read && self.last.as_ref() != Some(&waiting) {
+            self.last = Some(waiting.clone());
             let _ = self.orders.send(Order::Set(waiting));
         }
     }
@@ -520,6 +564,7 @@ impl HeldNote {
             left.search.is_none()
                 && left.answer.is_none()
                 && !left.is_in_trash
+                && !left.is_new
                 && (all || !left.is_away)
         };
         for left in self.left.iter_mut().filter(is_next) {
@@ -618,11 +663,14 @@ impl HeldNote {
             };
             // Where it can be now, and its date there if that is another one.
             let (mut places, mut dates) = (Vec::new(), Vec::new());
+            // Whether it is in the Trash by this run: it has stayed there, or has just come.
+            let mut is_sent = false;
             for path in held.all_places() {
                 let composed = composed_path(path);
                 // What has come to a place where nothing was can be it, too.
                 let way = moves.get(&composed);
                 let Some((from, now)) = way.or_else(|| arrived.get(&composed).copied()) else {
+                    is_sent |= left.is_in_trash && is_in_trash(path);
                     places.push(path.clone());
                     continue;
                 };
@@ -633,6 +681,7 @@ impl HeldNote {
                 if places.iter().any(|place| place == now) {
                     continue;
                 }
+                is_sent |= is_in_trash(now);
                 places.push(now.to_path_buf());
                 if photo.primary == *now {
                     left.known.push(photo.clone());
@@ -653,7 +702,8 @@ impl HeldNote {
             let is_found = is_found && left.held.set_places(places);
             // Another one can have got its place.
             left.held.is_copied = false;
-            left.is_in_trash = left.held.all_places().any(|path| is_in_trash(path));
+            // Not for a place there that the note only takes for possible: that is looked at.
+            left.is_in_trash = is_sent;
             if !is_found {
                 lost.push(left.held.clone());
             }
@@ -692,15 +742,19 @@ impl HeldNote {
     /// it may be this one.
     fn take_outdated(&mut self, photo: &Photo, change: &Change) -> Vec<(PathBuf, Change)> {
         if !self.is_read {
-            self.given.push((photo.clone(), change.clone()));
+            self.keep_early(|| Early::Given(Box::new(photo.clone()), change.clone()));
             return Vec::new();
         }
         let mut outdated = Vec::new();
-        self.left.retain_mut(|Left { held, .. }| {
+        self.left.retain_mut(|Left { held, is_new, .. }| {
             let is_it = held.is_exactly(photo.size, photo.modified)
                 && held.all_places().any(|path| *path == photo.primary);
             if is_it {
-                outdated.push((held.photo.clone(), held.take_outdated(change)));
+                let old = held.take_outdated(change);
+                // The user has just replaced what was given in this run.
+                if !*is_new {
+                    outdated.push((held.photo.clone(), old));
+                }
             }
             !held.is_empty()
         });
@@ -713,7 +767,9 @@ impl HeldNote {
     fn take_found(&mut self) -> Vec<Left> {
         let is_waiting = |left: &Left| {
             let mut all = self.left.iter();
-            let is_due = |left: &Left| left.answer.is_none() && !left.is_away && !left.is_in_trash;
+            let is_due = |left: &Left| {
+                left.answer.is_none() && !left.is_away && !left.is_in_trash && !left.is_new
+            };
             all.any(|other| is_due(other) && other.held.can_be(&left.held))
         };
         let mut found = self.left.iter().filter(|left| left.answer.is_some());
@@ -741,8 +797,12 @@ impl HeldNote {
         };
         self.stop_looking();
         for left in &mut self.left {
+            let is_below = left.held.all_places().any(|path| path.starts_with(from));
+            if !is_below {
+                continue;
+            }
             left.known.clear();
-            left.is_away &= !left.held.all_places().any(|path| path.starts_with(from));
+            left.is_away = false;
             let places: Vec<_> = left.held.all_places().map(|path| renamed(path)).collect();
             left.held.set_places(places);
         }
@@ -1039,6 +1099,7 @@ fn time(nanoseconds: i64) -> SystemTime {
 impl Library {
     /// Has what waits for file work noted. Costs nothing if that is nothing.
     pub(super) fn note_held(&mut self) {
+        self.give_back_held();
         let Some(note) = &self.files.held_note else {
             return;
         };
@@ -1138,17 +1199,25 @@ impl Library {
                 .copied()
         };
         // If undo brings a photo back from the Trash, a sidecar that it has got only there
-        // would stay there.
+        // would stay there. At the end of the app, nothing is undone any more.
         for Moved { from, to } in moved {
             let file = before(from);
             if let Some(file) =
                 file.filter(|_| to.as_ref().is_some_and(|to| is_in_trash(&to.primary)))
+                && !self.is_closed
                 && let Some(mut held) = self.ratings.take_waiting(from, file)
             {
                 held.run = note.run;
-                note.left.push(Left::new(held));
+                note.left.push(Left::given(held));
             }
         }
+        note.keep_early(|| {
+            let files = moved
+                .iter()
+                .filter_map(|it| Some((&it.from, before(&it.from)?)));
+            let files = files.map(|(from, file)| (from.clone(), file));
+            Early::Moved(moved.to_vec(), files.collect())
+        });
         for held in note.follow(moved, before) {
             self.ratings.refuse(&held.photo, &held.change(), LOST);
         }
@@ -1157,7 +1226,9 @@ impl Library {
     /// The user leaves the unfinished work as it is.
     pub(super) fn give_up_held(&mut self) {
         if let Some(note) = &mut self.files.held_note {
-            note.give_up(self.files.leftover_photos.as_slice());
+            let photos = self.files.leftover_photos.as_slice();
+            note.keep_early(|| Early::GivenUp(photos.to_vec()));
+            note.give_up(photos);
         }
         self.note_held();
     }
@@ -1165,6 +1236,7 @@ impl Library {
     /// A repair is about to move the files of these photos.
     pub(super) fn repair_held(&mut self, steps: &[(PathBuf, PathBuf)]) {
         if let Some(note) = &mut self.files.held_note {
+            note.keep_early(|| Early::Repairing(steps.to_vec()));
             note.widen(steps);
         }
     }
@@ -1188,6 +1260,7 @@ impl Library {
         // Also those whose sidecars were just about to be read.
         let left = self.ratings.take_left_in(from);
         note.left.extend(left.into_iter().map(Left::new));
+        note.keep_early(|| Early::Renamed(from.to_owned(), to.to_owned()));
         note.rename_folder(from, to);
     }
 
@@ -1216,6 +1289,11 @@ impl Library {
                 note.is_read = true;
                 let runs = left.iter().chain(&doubtful).map(|held| held.run);
                 note.run = runs.max().unwrap_or(0) + 1;
+                // What was given in this run until now is not in the file.
+                let mut given_now = std::mem::take(&mut note.left);
+                for left in &mut given_now {
+                    left.held.run = note.run;
+                }
                 note.left = left.into_iter().map(Left::new).collect();
                 for held in &doubtful {
                     let reason = "This was given before the app was cut off. It may not be the \
@@ -1225,9 +1303,11 @@ impl Library {
                 if !doubtful.is_empty() {
                     let _ = note.orders.send(Order::Told);
                 }
-                let given = std::mem::take(&mut note.given);
-                for (photo, change) in given {
-                    self.note_given(&photo, &change);
+                for event in std::mem::take(&mut note.early) {
+                    self.apply_early(event);
+                }
+                if let Some(note) = &mut self.files.held_note {
+                    note.left.extend(given_now);
                 }
                 self.apply_sidecar_news();
                 self.look_for_held();
@@ -1259,6 +1339,24 @@ impl Library {
             }
         }
         self.note_held();
+    }
+
+    /// Does to what the note has what was done before it was read.
+    fn apply_early(&mut self, event: Early) {
+        let Some(note) = &mut self.files.held_note else {
+            return;
+        };
+        match event {
+            Early::Given(photo, change) => self.note_given(&photo, &change),
+            Early::Moved(moved, files) => {
+                for held in note.follow(&moved, |path| files.get(path).copied()) {
+                    self.ratings.refuse(&held.photo, &held.change(), LOST);
+                }
+            }
+            Early::Renamed(from, to) => note.rename_folder(&from, &to),
+            Early::Repairing(steps) => note.widen(&steps),
+            Early::GivenUp(photos) => note.give_up(&photos),
+        }
     }
 
     fn use_found(&mut self) {
@@ -1295,6 +1393,13 @@ impl Library {
             // An app may not look there without the user's leave.
             Some(Some(Place::Away)) if found.iter().any(|left| is_in_trash(&left.held.photo)) => {
                 "The photo is in the Trash."
+            }
+            Some(Some(Place::Away))
+                if found
+                    .iter()
+                    .any(|left| left.held.places.iter().any(|path| is_in_trash(path))) =>
+            {
+                "The photo can be in the Trash, where the app cannot look."
             }
             Some(Some(Place::Away)) => {
                 found.iter_mut().for_each(|left| left.is_away = true);
@@ -1345,12 +1450,70 @@ impl Library {
                 Err(both) => return self.refuse_held(*both, UNCLEAR),
             };
         }
+        let id = self.id_of(primary);
+        self.ratings.take_back(id, photo, held);
+    }
+
+    /// What was given to a photo on its way to the Trash is to be saved like all else
+    /// again: once undo has brought the photo back, or when the app ends and nothing can
+    /// be undone any more. Until then it waits in the note, but does not depend on it.
+    /// Returns whether some could not be, which the user is told.
+    pub(super) fn give_back_held(&mut self) -> bool {
+        let is_over = self.is_closed && !self.is_ending_files();
+        let frozen = &self.frozen;
+        let is_ready = |left: &mut Left| {
+            left.is_new
+                && (is_over || !left.is_in_trash)
+                && !left.held.all_places().any(|path| frozen.contains_key(path))
+        };
+        let Some(note) = &mut self.files.held_note else {
+            return false;
+        };
+        if !note.left.iter().any(|left| left.is_new) {
+            return false;
+        }
+        let ready: Vec<Left> = note.left.extract_if(.., is_ready).collect();
+        let mut is_refused = false;
+        for Left { held, known, .. } in ready {
+            // Only where the app itself has put the photo, and only if it is still that one.
+            let is_it = |photo: &&Photo| {
+                photo.primary == held.photo && held.is_exactly(photo.size, photo.modified)
+            };
+            let is_certain = held.places.is_empty() && held.is_still_at(&held.photo);
+            let Some(photo) = known.iter().find(is_it).filter(|_| is_certain) else {
+                self.ratings.refuse(&held.photo, &held.change(), ON_ITS_WAY);
+                is_refused = true;
+                continue;
+            };
+            let id = self.id_of(&photo.primary);
+            self.ratings.give_back(id, photo, &held);
+            self.refresh(id);
+        }
+        self.apply_sidecar_news();
+        self.ratings.load_more();
+        is_refused
+    }
+
+    /// The app ends. What `give_back_held` could not take is told. Returns whether there
+    /// was any.
+    pub(super) fn tell_held_of_this_run(&mut self) -> bool {
+        let Some(note) = &mut self.files.held_note else {
+            return false;
+        };
+        let rest: Vec<Left> = note.left.extract_if(.., |left| left.is_new).collect();
+        for Left { held, .. } in &rest {
+            self.ratings.refuse(&held.photo, &held.change(), ON_ITS_WAY);
+        }
+        self.apply_sidecar_news();
+        !rest.is_empty()
+    }
+
+    fn id_of(&mut self, primary: &Path) -> PhotoId {
         let next_id = &mut self.next_id;
-        let id = *self.ids.entry(primary.clone()).or_insert_with(|| {
+        *self.ids.entry(primary.to_owned()).or_insert_with(|| {
             *next_id += 1;
             PhotoId(*next_id - 1)
-        });
-        self.ratings.take_back(id, photo, held);
+        })
     }
 
     fn look_again(&mut self, left: Left) {

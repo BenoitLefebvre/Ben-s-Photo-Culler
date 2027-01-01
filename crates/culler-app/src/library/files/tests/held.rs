@@ -1160,3 +1160,242 @@ fn a_repair_makes_no_place_of_one_photo_that_of_another() {
     assert_eq!(desk.stars_of("c"), None);
     assert_eq!(desk.library.unsaved().len(), 1);
 }
+
+/// The app with the photos a and b is started once `first` is done. Work on their files
+/// waits at the second one.
+fn started_after<T>(first: impl FnOnce(&Desk) -> T) -> (Desk, Stop, T) {
+    let mut desk = Desk::with(&["a.cr3", "b.cr3"], Box::new(|_, _: &Path| Ok(())));
+    desk.library.shutdown();
+    desk.library.unsaved_are_noted();
+    let made = first(&desk);
+    let config = LibraryConfig::new("/does/not/exist".into());
+    desk.library = Library::new(config, Arc::new(|| {}));
+    let (hook, stop) = waits_at(Moment::Step);
+    desk.stops.push(stop.clone());
+    desk.library.work_with(desk.path("journal"), tools(hook));
+    desk.library.open(desk.path("in"), false);
+    (desk, stop, made)
+}
+
+/// As another instance of the app has it.
+fn locked(desk: &Desk) -> fs::File {
+    let lock = fs::File::create(desk.path("held-ratings.lock")).unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
+impl Desk {
+    /// Both photos go to the Trash, and b gets 4 stars on its way.
+    #[track_caller]
+    fn rate_on_the_way_to_the_trash(&mut self, stop: &Stop) {
+        let ids = self.listed(2);
+        self.start(&ids, Order::Trash, false);
+        self.until(|_| stop.is_reached().then_some(()));
+        self.library.mark(&ids[1..], rate(4));
+        stop.open();
+        self.idle();
+    }
+
+    fn is_note_read(&self) -> bool {
+        self.library.files.held_note.as_ref().unwrap().is_read
+    }
+}
+
+/// Nothing can be noted: another instance has the lock, or the disk is full. What was
+/// given on the way to the Trash is saved there when the app ends.
+#[test]
+fn a_rating_given_on_the_way_to_the_trash_does_not_depend_on_the_note() {
+    for is_locked in [true, false] {
+        let (mut desk, stop, _lock) = started_after(|desk| {
+            if is_locked {
+                return Some(locked(desk));
+            }
+            fs::write(desk.path("disk is full"), "").unwrap();
+            None
+        });
+        desk.rate_on_the_way_to_the_trash(&stop);
+        desk.wait_a_little();
+        assert!(!desk.path(NOTE).exists());
+        let is_saved = desk.library.shutdown();
+        assert_eq!(desk.library.unsaved(), [], "{is_locked}");
+        assert!(is_saved, "{is_locked}: {:?}", desk.library.errors());
+        let saved = rating_in(&desk.path(".Trash/b.xmp"));
+        assert_eq!(saved, rate(4).rating, "{is_locked}");
+    }
+}
+
+/// The app is started before the last one has quite ended, and hears of the note only
+/// after a photo was rated on its way to the Trash.
+#[test]
+fn a_rating_given_on_the_way_to_the_trash_stays_when_the_note_is_read_late() {
+    for is_undone in [false, true] {
+        let (mut desk, stop, lock) = started_after(|desk| {
+            fs::write(desk.path(NOTE), r#"{"version":1,"ratings":[]}"#).unwrap();
+            locked(desk)
+        });
+        desk.rate_on_the_way_to_the_trash(&stop);
+        assert!(!desk.is_note_read(), "too slow for this test");
+        drop(lock);
+        desk.until(|library| {
+            let note = library.files.held_note.as_ref().unwrap();
+            note.is_read.then_some(())
+        });
+        desk.until_noted(".Trash/b.cr3");
+        assert!(desk.note().contains("\"run\": 1"), "{}", desk.note());
+        if is_undone {
+            desk.undo();
+            desk.undo();
+            desk.listed(2);
+            desk.note_is_gone();
+            desk.quiet_now();
+            assert_eq!(rating_in(&desk.path("in/b.xmp")), rate(4).rating);
+            assert_eq!(desk.names(".Trash"), [""; 0]);
+        }
+        assert!(desk.library.shutdown(), "{is_undone}");
+        assert_eq!(desk.library.unsaved(), [], "{is_undone}");
+        let place = if is_undone { "in" } else { ".Trash" };
+        let saved = rating_in(&desk.path(place).join("b.xmp"));
+        assert_eq!(saved, rate(4).rating, "{is_undone}");
+    }
+}
+
+/// The photo comes back from the Trash, and the app ends before its rating is saved.
+#[test]
+fn a_rating_given_on_the_way_to_the_trash_counts_as_unsaved_once_the_photo_is_back() {
+    let (mut desk, stop, _) = started_after(|_| ());
+    // No search is needed to know which photo it is, and none gives an answer here.
+    let search = Stop::default();
+    desk.stops.push(search.clone());
+    let note = desk.library.files.held_note.as_mut().unwrap();
+    note.hold = Some(Arc::new(move || search.wait()));
+    desk.rate_on_the_way_to_the_trash(&stop);
+    desk.undo();
+    desk.library.undo();
+    desk.until(|library| {
+        let is_back = library.photos().len() == 2 && !library.is_working_on_files();
+        is_back.then_some(())
+    });
+    assert!(desk.library.shutdown());
+    assert_eq!(desk.library.unsaved(), []);
+    assert_eq!(rating_in(&desk.path("in/b.xmp")), rate(4).rating);
+}
+
+/// Another app has taken the photo out of the Trash. Then its rating cannot be saved, and
+/// the app does not end as if it was.
+#[test]
+fn a_rating_given_on_the_way_to_the_trash_is_told_if_its_photo_is_gone_at_the_end() {
+    let (mut desk, stop, _) = started_after(|_| ());
+    desk.rate_on_the_way_to_the_trash(&stop);
+    fs::remove_file(desk.path(".Trash/b.cr3")).unwrap();
+    assert!(!desk.library.shutdown());
+    let unsaved: Vec<_> = desk
+        .library
+        .unsaved()
+        .into_iter()
+        .map(|u| u.change)
+        .collect();
+    assert_eq!(unsaved, [rate(4)]);
+    assert!(!desk.path(".Trash/b.xmp").exists());
+    desk.library.unsaved_are_noted();
+    assert!(!desk.path(NOTE).exists());
+}
+
+/// a was rated and can be at two places by now. One of them cannot be looked at, and at
+/// the other is its twin b, which was never rated.
+#[test]
+fn a_twin_does_not_pass_for_a_photo_that_can_be_where_nobody_can_look() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for away in [".Trash", "unplugged"] {
+        let place = format!("{away}/a.cr3");
+        let rated = (place.as_str(), &["in/b.cr3"][..], 1, rate(4), 1);
+        let mut desk = left_behind(&[("in/b.cr3", "b", 1)], &[rated]);
+        let trash = desk.path(".Trash");
+        if away == ".Trash" {
+            fs::create_dir(&trash).unwrap();
+            fs::write(desk.path(&place), "photo a.cr3").unwrap();
+            let file = fs::File::options().write(true).open(desk.path(&place));
+            file.unwrap().set_modified(date(1)).unwrap();
+            fs::set_permissions(&trash, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        desk.start_again("in");
+        desk.listed(1);
+        let sidecar = desk.path("in/b.xmp");
+        desk.until(|library| {
+            let is_told = !library.unsaved().is_empty() || !library.missing_ratings().is_empty();
+            (is_told || sidecar.exists()).then_some(())
+        });
+        desk.quiet_now();
+        if away == ".Trash" {
+            fs::set_permissions(&trash, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(desk.stars_of("b"), None, "{away}");
+        let told = (
+            desk.library.unsaved().len(),
+            desk.library.missing_ratings().len(),
+        );
+        let expected = if away == ".Trash" { (1, 0) } else { (0, 1) };
+        assert_eq!(told, expected, "{away}");
+    }
+}
+
+/// The app is started before the last one has quite ended. The photo of its note gets
+/// another name, or its folder does, before the note is read.
+#[test]
+fn what_is_done_before_the_note_is_read_counts_for_what_it_has() {
+    for is_folder in [false, true] {
+        let rated = ("in/b.cr3", &[][..], 1, rate(4), 1);
+        let mut desk = left_behind(&[("in/b.cr3", "b", 1)], &[rated]);
+        let lock = locked(&desk);
+        if is_folder {
+            desk.start_again("out");
+            let named = Order::NameFolder {
+                folder: desk.path("in"),
+                name: "Web".into(),
+            };
+            desk.library.prepare_folder(named).unwrap();
+            let prepared = desk.until(Library::take_prepared_folder);
+            assert_eq!(prepared.problem, None);
+            desk.library.run_files(prepared.plan);
+            desk.idle();
+        } else {
+            desk.start_again("in");
+            desk.listed(1);
+            desk.rename(&[("b", "c")]);
+        }
+        assert!(!desk.is_note_read(), "too slow for this test");
+        drop(lock);
+        let sidecar = desk.path(if is_folder { "Web/b.xmp" } else { "in/c.xmp" });
+        desk.until(|library| {
+            let is_told = !library.unsaved().is_empty() || !library.missing_ratings().is_empty();
+            (is_told || sidecar.exists()).then_some(())
+        });
+        desk.quiet_now();
+        assert_eq!(desk.stars_of("b"), rate(4).rating, "{is_folder}");
+        assert_eq!(desk.library.unsaved(), [], "{is_folder}");
+        assert_eq!(desk.library.missing_ratings(), [""; 0], "{is_folder}");
+    }
+}
+
+/// The user rates the photo of the note before that is read. So nothing of the note is
+/// left to wait, and it must not stay as it is for the next start.
+#[test]
+fn a_note_that_is_outdated_when_it_is_read_does_not_stay() {
+    let rated = ("in/b.cr3", &[][..], 1, rate(4), 1);
+    let mut desk = left_behind(&[("in/b.cr3", "b", 1)], &[rated]);
+    let lock = locked(&desk);
+    desk.start_again("in");
+    let ids = desk.listed(1);
+    desk.library.mark(&ids, rate(5));
+    assert!(!desk.is_note_read(), "too slow for this test");
+    drop(lock);
+    desk.until(|library| {
+        let note = library.files.held_note.as_ref().unwrap();
+        note.is_read.then_some(())
+    });
+    desk.quiet_now();
+    desk.wait_a_little();
+    assert!(!desk.path(NOTE).exists(), "{}", desk.note());
+    assert_eq!(desk.stars_of("b"), rate(5).rating);
+    assert_eq!(desk.errors_with("b.cr3"), 1, "{:?}", desk.library.errors());
+}
