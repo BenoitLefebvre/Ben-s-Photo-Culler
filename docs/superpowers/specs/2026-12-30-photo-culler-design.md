@@ -46,7 +46,11 @@ Creating or changing develop edits, cloud sync, AI picking, a catalog to import 
 ## What the user sees
 
 ```
-┌ Folders ───┬ Filter: ★3+  Label  Rejects  Sort ┬ Details ────┐
+┌ Filter ▾ ───────────────────────────────────────────── Sort ─┐
+│ ☆ ★1 ★2 ★3 ★4 ★5  ✕  ■■■■■  Edited                           │
+│ File type │ Camera │ Lens │ ISO │ +             Pin   Clear  │
+├ Drive › Photos › 2026 › Shoot1 ──────────────────────────────┤
+├ Folders ───┬───────────────────────────────────┬ Details ────┤
 │ ▾ Pictures │ [img] [img] [img] [img]           │ [ preview ] │
 │   ▾ 2026   │ ★★★   ★     ✕     ★★★★★           │ name, size  │
 │     Shoot1 │ [img] [img] [img] [img]           │ camera,lens │
@@ -55,6 +59,17 @@ Creating or changing develop edits, cloud sync, AI picking, a catalog to import 
 │ 6,447 photos · 158 rated · 3 selected · loading 412          │
 └──────────────────────────────────────────────────────────────┘
 ```
+
+**Name bar** (requested by the user, as in their Fisheye Processor app): a black bar across the top of the window, above the toolbar, is also the window's title bar (requested by the user, who first had it under the gray one). Right after the red, yellow and green buttons of macOS it shows the app icon and "Ben's Photo Culler" in white at the left. It has the same measures as the bar of their Fisheye Processor app (requested by the user, so that the two apps look alike): 52 points high, the icon 32 points, the name 18 points in normal weight, 20 points of margin left and right. Calls: the three buttons stand in the middle of its height, as macOS places them in a bar that high; its height is the same in full screen where it is shown; they stay the real ones of macOS; the empty part of the bar moves the window, and a double click on it does what is set in System Settings; the window keeps its name for the Window menu, Mission Control and VoiceOver; when macOS hides the three buttons in full screen, the icon moves to the left edge; at the far right, after the "?" button, stands the version of the app in gray text, "v0.20" as in the other app (requested by the user), which is the version in `Cargo.toml` and in the bundle, and its second number goes up by one with each version the user gets; it is there in the grid and the loupe but not in full screen; the toolbar stays as it is below it; the icon is the round app icon, without the dark square around it (the user asked for the round one).
+
+**Check for updates** (requested by the user): when the app opens, it looks once whether a newer version has been released, and if so offers to open the download page in the browser. It can be turned off. Calls:
+
+- The check asks the releases of the app on GitHub for the latest one (drafts and early versions do not count) and compares the numbers in its tag, "v0.21", with the app's own. The address stands in one place in the code. The repository becomes public with version 1.0.0 (decided by the user); until then the check finds nothing and stays silent.
+- It runs in the background and never delays or blocks anything. Without internet, without an answer within 10 seconds, or with an answer that makes no sense, nothing is shown.
+- It sends nothing about the user, the Mac or the photos: only the request itself, with "BenPhotoCuller" as the name of the program. It leaves no cookies and no cache on the disk. It is the only thing for which the app uses the internet.
+- With a newer version, a button "Update to v0.21" stands in the black bar, left of the "?" button. No window opens and no key is taken. A click opens the page of that release in the browser; the app downloads and installs nothing by itself. Only a page of the app's own releases is ever opened.
+- A click on the version number in the black bar opens a small menu: a checkbox "Check for updates when the app opens", on at first and remembered, and "Check now", which works also when the checkbox is off and answers there: "You have the latest version.", "v0.21 is available.", or "Could not check for updates."
+- Turned off, the app makes no request unless "Check now" is clicked.
 
 All three panels are resizable, and the side panels can be hidden. Dark neutral theme (call), so the interface does not tint how color is judged.
 
@@ -69,8 +84,10 @@ The left panel has three tabs at its top (requested by the user, as in Bridge an
 - Volumes: the mounted volumes as roots.
 - Favorites: the folders the user has added, for quick access. A favorite opens with one click and expands to show its subfolders, like any other folder.
 - A folder is added with the button on its row, by right-clicking it in any tab or on its tile in the grid, with "Add current folder" in the Favorites tab, or by dragging a folder from Finder onto that tab. It is removed the same way. Removing a favorite never touches the folder itself.
-- Requested by the user: a favorite whose folder is not there, for example on a portable drive that is not connected, has a red X over its icon. Pointing at it says why: "This drive is not connected." or "This folder was not found." The X appears and goes away by itself when the drive is unplugged or connected again. A drive that is only slow to answer has no X.
-- Builder's calls: favorites keep the order they were added in and can be dragged into another; two with the same name also show their parent folder; a favorite that is not available stays listed, dimmed, and works again when the drive returns (see below); an empty Favorites tab says how to add one; the tab in use is remembered; switching tabs never changes the open folder. When a folder is opened from the path bar or the grid, the panel shows it in the current tab if that tab contains it, and otherwise switches to Places or Volumes.
+- Decided with the user: a favorite that is not available has a gray icon and a dimmed name. If its drive is not connected, that is normal, so there is no red: "Not connected" stands small at the right of the row, or a small unplugged symbol where there is no room. If the drive is there but the folder is not, the icon also has a red X. Pointing at either says why: "This drive is not connected." or "This folder was not found." Both appear and go away by themselves. A drive that is only slow to answer is shown as usual. Unavailable favorites keep their place in the list.
+- A favorite with the red X offers "Locate folder…" in its right-click menu. The folder chosen takes its place in the list; nothing on the disk changes. If the missing folder was the open one, the chosen folder opens at once.
+- Requested by the user: favorites can be put in any order by dragging them. While dragging, the row follows the pointer and a line shows where it will go; Esc cancels. This also works for unavailable favorites. The order is remembered.
+- Builder's calls: new favorites are added at the end; two with the same name also show their parent folder; a favorite that is not available stays listed, dimmed, and works again when the drive returns (see below); an empty Favorites tab says how to add one; the tab in use is remembered; switching tabs never changes the open folder. When a folder is opened from the path bar or the grid, the panel shows it in the current tab if that tab contains it, and otherwise switches to Places or Volumes.
 
 Folders expand lazily. Selecting one shows only its own photos; a toggle includes subfolders. The last folder reopens at launch. A disconnected volume shows a clear message and recovers when it returns.
 
@@ -79,7 +96,25 @@ Each row shows the icon macOS has for that folder or volume (requested by the us
 ### Thumbnails
 A virtualized grid with adjustable size. Each cell shows the image, name, stars, label color, reject mark, RAW+JPEG mark and edited badge. Sort by capture time (default), name, rating, size or date modified. Filters are described below. When a rating makes a photo leave the active filter, it stays until the selection moves on.
 
-**Filter menu** (requested by the user, modeled on BridgeCraft's filter panel; replaces the minimum-rating filter and the separate filter buttons): one Filter button opens a panel of sections that fold open and shut. Each section lists checkboxes with their number of photos, for example "5 stars (158)".
+**Views** (requested by the user), chosen with icons at the bottom right beside the thumbnail size, and remembered:
+
+- **Full gallery:** the grid as described above.
+- **Filmstrip:** the highlighted photo fills the space, and the thumbnails stand in one row below it that scrolls sideways. The large photo works as in the loupe: click, wheel and `Z` zoom, focus point, warnings, zoomed area in the preview.
+- **"Thumbnails only"**, a checkbox beside the icons, for both views: only the pictures, without names and rows of buttons, and closer together. The pictures stand side by side in rows, close to each other, without empty space around them (requested by the user after trying it with equal cells): all pictures of a row have the same height and each has the width of its own shape, so an upright photo takes less room; each row fills the width. Pictures are never cut off for this. The size slider sets the height of the rows. Stars, reject mark and label stand small over the lower edge of a picture, only where there are any, on a dark ground so that they can be read on any photo.
+- Calls: the filmstrip is a place to be, like the gallery, so the filters stay in the toolbar, and Space, `F` and `C` open the loupe, full screen and Compare from it and come back to it. Its keys rate what is selected, as in the gallery. The left and right arrows go through every photo, those of a closed stack too, so the strip shows each of them; those of one burst are joined by a line. Subfolders are not in the strip. The highlighted photo stays in view in the strip. The size slider changes the strip there and the thumbnails in the gallery, each remembered.
+- **Map:** left out for now (decided by the user). It needs coordinates, which most cameras do not record, and map pictures from the internet.
+
+**Filtering** (requested by the user, after BridgeCraft's filter panel, and changed by them after trying the first bar: stars and labels must be at hand all the time, "it will be quicker for my workflow"):
+
+- **In the toolbar, always visible, one click each:** no rating and each star rating, rejected, each label and no label. Several can be on at once, such as 3 and 5 stars. Their number of photos stands under each of them, so that they are close together in a taller row (requested by the user).
+- **"More filters"**, a section in the left panel under the folders, has everything else. It is always there, without a button (requested by the user, who first had it as a bar above the path bar, then behind a button). The photos stay visible and change while options are checked. Right after the labels in the toolbar stands "Clear" with an X while any filter is on; it clears all filters, those in the toolbar included, and shows how many checks are on in the section.
+- **Groups in the section:** one under the other, with Edits (edited, not edited) among them, each listing its options with checkboxes and their number of photos. A click on the arrow or title folds a group; folded, it still shows how many checks are on in it. The user picks which groups are shown and in which place: a menu on the title changes or removes a group, and "+" at the top of the section adds one. Edits, File type, Camera, Lens and ISO come first. The choice, and what is folded, are remembered.
+- The section scrolls as one, so that there is no list to scroll inside another. Calls: a group shows at most eight options, then "Show all 43"; checked options are always among those shown; long lists keep their search field.
+- The line between the folders and the section can be dragged; the place is remembered, and a double click on it goes back to half and half. Both sides keep a least height, and the folders scroll by themselves above it. "+" and the pin stand in the title row of the section, which does not scroll.
+- `P` and the panel button hide the section together with the folders; its filters stay on, and "Clear" with its number in the toolbar tells of them. How many photos are shown and are left to read or measure stands in the status bar.
+- Calls for the toolbar: the buttons never move, so ratings and labels without photos stay, in gray; the distance between them is the same in every window, and the numbers are always there; the row has the same height in the gallery, the loupe and Compare; in the loupe and in full screen these filters are not shown, so that no star there can be mistaken for the rating of the photo; they look different from the stars that rate a photo.
+- Aperture, shutter speed and focal length were requested by the user after trying the first filters. Calls: values that the camera display writes the same way are one option, so 1/199.8 and 1/200 are not listed twice; the focal length is the real one, without crop factor, as in the display; the ranges are there because a zoom lens leaves dozens of lengths, and like "All RAW photos" a range and single lengths can be checked together.
+- Calls: the line above the section can be dragged down until only its title row is left, which then shows the number of checks, so that the folders can have the whole height; a click on the title row does the same and opens it again at its last height. Removing or changing a group clears its checks, so no check is ever out of sight without a number that tells of it. The section is not shown in the loupe or in full screen, as the left panel is not. "Sharpness" starts folded, as the section is always there and measuring every folder that is opened would keep the Mac busy for minutes; unfolding it starts the measuring, and the app remembers it.
 
 | Section | Options |
 |---|---|
@@ -87,6 +122,7 @@ A virtualized grid with adjustable size. Each cell shows the image, name, stars,
 | Ratings | each star rating, no rating, rejected |
 | File type | all RAW photos, then each type by extension, such as CR3 or JPEG |
 | Edits | edited, not edited |
+| Sharpness | sharp, blurred, not sure |
 | Color mode | RGB, grayscale, CMYK, Lab and others; RAW photos count as RGB, or grayscale for a monochrome sensor |
 | Keywords | each keyword, no keywords |
 | Copyright | each copyright notice, no copyright |
@@ -97,15 +133,18 @@ A virtualized grid with adjustable size. Each cell shows the image, name, stars,
 | Camera | each camera model, unknown |
 | Lens | each lens, unknown |
 | ISO | each value, lowest first, unknown |
+| Aperture | each f-number, such as F2.8, from wide open to closed, unknown |
+| Shutter speed | each speed as cameras write it, such as 1/200 or 2.5 s, from fast to slow, bulb without a time, unknown |
+| Focal length | ranges first (under 24, 24 to 49, 50 to 99, 100 to 199, 200 to 399, 400 mm and longer), then each length in whole millimeters, unknown |
 
 - Only values that occur in the open folder are listed.
 - Any combination can be checked, for example 3 and 5 stars without 4. Checks within a section add up; sections narrow each other. Nothing checked in a section means no limit.
-- "All keywords", at the bottom, shows only photos that have every checked keyword instead of any of them.
-- The pin keeps the checks when another folder is opened. Without it, opening another folder clears them. The X clears all checks.
-- The menu stays open while checking, and the grid updates at once.
-- Builder's calls: Labels, Ratings and File type start open, the others shut, and the app remembers this. A shut section with a check in it says so. Counts cover the whole open folder and follow new ratings. A checked option stays listed even when its count falls to 0, so it can be unchecked. The button shows clearly that a filter is on, with the active choices named beside it where there is room. A long section scrolls with the panel.
+- "All keywords", in the Keywords group, shows only photos that have every checked keyword instead of any of them.
+- **Sharpness** (requested by the user: see only blurred photos, or leave them out): measured at the focus point, without AI, from the picture the camera put in the file. Blurred alone shows the blurred photos; Sharp and Not sure together leave them out. Limits, found in a trial: strong blur is mostly found, slight blur is not; a photo whose focus point lies on something else than the subject can be judged wrongly. So "not sure" is an answer of its own, also for photos without a recorded focus point, the group says that it is measured at the focus point, and nothing is ever rated, rejected or deleted because of it. Calls: photos are measured in the background, after the thumbnails, and only while its group is there, unfolded and in a section that can be seen, or one of its options is checked, since a large folder takes minutes; the results are kept in memory only, until another folder is opened.
+- The pin keeps the checks when another folder is opened. Without it, opening another folder clears them. Clear removes all checks.
+- Builder's calls: Counts cover the whole open folder and follow new ratings. A checked option stays listed even when its count falls to 0, so it can be unchecked. The active choices are named beside "Clear" while the section cannot be seen and there is room. A group with many options has a search field.
 - Orientation and aspect ratio are those of the photo as shown, after rotation and crop. A RAW+JPEG pair counts under both of its types. Keywords and copyright come from the sidecar, or from the file when the sidecar has none.
-- Color mode, keywords, copyright, capture date, orientation, aspect ratio, camera, lens and ISO need each photo to be read first. Until that is done the section says how many are left, and photos not yet read stay hidden while a check in that section is on.
+- Edits, color mode, keywords, copyright, capture date, orientation, aspect ratio, camera, lens, ISO, aperture, shutter speed and focal length need each photo to be read first. Until that is done the section says how many are left, and photos not yet read stay hidden while a check in that section is on.
 
 **Subfolders in the grid** (requested by the user): when the open folder has subfolders, each appears as a folder icon with its name, before the photos and in name order. The builder's calls:
 
@@ -119,6 +158,14 @@ A virtualized grid with adjustable size. Each cell shows the image, name, stars,
 ### Details
 Preview; file name, folder, size, dimensions, file dates; camera, lens, focal length, aperture, shutter, ISO, exposure compensation, flash, white balance, capture time, GPS as text; rating and label controls; a summary of develop edits, including those not shown. A collapsed section lists all remaining EXIF tags. Selected text can be copied.
 
+**Camera display** (requested by the user: the basic facts, read like the LCD on the top of a camera): directly below the preview image and the rating, before all other details, stands a block that looks like the top display of a camera: a slightly sunken dark panel with rounded corners and light characters.
+
+- It shows shutter speed and aperture large, ISO and focal length below them, all numbers in the segment shapes of a camera display, and the camera and the lens as plain text above.
+- It is always as wide as the details panel (requested by the user). In a wide panel it grows no taller: the numbers keep their size, those at the right stay at its right edge, and long camera and lens names get the room.
+- Values are written as cameras do: 1/200, 2"5 for two and a half seconds, F4.0, ISO 200, 50 mm.
+- A value that is not known shows dashes, as a camera does without a lens. While the photo is being read, the display is there but empty, so nothing below it jumps. With several photos selected it shows the focused one's values and says so.
+- Builder's calls: neutral grays only, since a tinted display would sway how colors are judged; unlit segments are faintly visible; it fits the narrowest panel, long lens names end in dots and are complete in the tooltip; the list below no longer repeats these six values; the whole display can be read by VoiceOver as one sentence.
+
 ### Full-screen and compare
 Space opens a loupe with next/previous; Space or Esc closes it.
 
@@ -126,8 +173,10 @@ Requested by the user: a full-screen option, click to zoom, zoom with the mouse 
 
 - **Full screen:** a button in the loupe's bar, and `F`, show the photo alone on the whole screen, without panels or bars, on neutral dark gray. The bar and the photo's name, rating and label appear when the pointer moves to the top edge. All rating keys work and briefly show the new rating. An option, "Open in full screen", makes Space go there directly. Esc returns to where full screen was opened from.
 - **Click to zoom:** a click zooms to the default zoom, keeping the clicked point under the pointer. Another click returns to fit. Dragging while zoomed pans and never counts as a click. `Z` does the same, around the pointer, or the center if the pointer is outside the photo.
-- **Scroll to zoom:** scrolling, or pinching on a trackpad, zooms smoothly around the pointer, from fit to 800%. Fit is the smallest size.
+- **Scroll to zoom:** scrolling zooms around the pointer in steps, as the user asked: fit, 50%, 100%, 150%, 200%, then by 100% up to 800%. One notch of the wheel is one step. Fit is the smallest size, and sizes below it are left out. Calls: a trackpad or a mouse without notches moves one step per short stretch of scrolling, never several from one flick; pinching stays smooth, since the fingers set the size directly; a step that would hardly differ from fit (less than 10%) is left out.
+- **Zoom shown:** every change of zoom, by scrolling, pinching, clicking or key, shows the percentage large and briefly near the bottom of the photo, in full screen (requested by the user) and in the loupe. Back at fit it says "Fit" with the percentage.
 - **Default zoom:** a menu at the top of the loupe: 50%, 100% (initial), 200%, 300%, 400% or Fill. The bar also shows the current zoom.
+- **Zoomed area in the preview:** while the photo in the loupe is zoomed in, the preview at the top of the details panel shows a rectangle around the part that is on screen (requested by the user). Dragging the rectangle moves the photo in the loupe at once. Calls: a click or drag elsewhere in the preview brings the rectangle there first; it stops at the edges; at fit there is no rectangle and nothing to drag; it is light with a dark edge, so it can be told from the focus point's frame and seen on any photo; when very small, at a high zoom, it keeps a size that can be grabbed. Full screen has no details panel, so there is no rectangle there.
 - **Keep zoom:** an option, off at first, keeps the zoom and position when moving to the next photo, to compare sharpness in a series. When it is off, each photo opens at fit.
 - 100% means one image pixel per physical screen pixel. These options are remembered between runs.
 
@@ -137,10 +186,20 @@ Compare shows 2 to 4 selected photos with synchronized zoom and pan; rating appl
 Requested by the user from a list of suggestions. The details are the builder's calls.
 
 - **Burst stacks:** photos taken by the same camera within half a second of the one before form a stack: one cell with the first photo or the highest rated one, and the number of photos. The gap can be set from 0.2 to 2 seconds. `G` or a click on the number opens and closes a stack; a button opens or closes all. "Keep the selected, reject the rest" (`Shift+X`) works inside an open stack and can be undone in one step. A rating, label or reject key on a closed stack changes only the photo it shows, never the hidden ones. Filters apply to photos first; stacks are made of what is left. Stacks are formed when sorted by capture time, and can be turned off. Capture times are read with their fractions of a second; photos without them never stack by the second alone.
-- **Focus point:** `A` marks where the camera focused and, in the loupe, zooms there at the default zoom. It follows rotation and crop. Several points are all marked. A photo that does not record it, or whose point was cropped away, says so.
-- **Highlight and shadow warnings:** `W` marks pure white and pure black areas in two colors. The details panel shows a small histogram. Both describe the image as displayed, so they say so when that is the camera's JPEG and not the RAW data.
+- **Bursts in the loupe and in full screen** (requested by the user): the left and right arrows go through every photo of a burst, also when its stack is closed in the grid. After its last photo, the right arrow goes to the next photo or burst; before its first, the left arrow goes to the last photo of the one before. While the photo belongs to a burst, "3 of 8" stands at the bottom, in the loupe and in full screen. The burst icon, the same as on the button for stacks in the toolbar, stands at the left of the numbers, so that it is clear that they count the burst and not the folder (requested by the user).
+- **Counters on the large photo** (requested by the user): two options, each on or off by itself. "Number in burst" shows the burst icon with "5 of 29"; "Number in folder" shows "47 of 253", the place of the photo among all photos that are shown, in their order. With both on, they stand side by side; with both off, nothing is drawn. Calls: the first is on and the second off until the user changes it; both are remembered; they apply to the loupe, full screen and the filmstrip alike, and are found under "Counters" at the top of the loupe and in the right-click menu of the large photo; the second number counts the photos in closed stacks too, as the arrows go through them, and follows the filters and the search. Calls: only photos that pass the filter count; Space on a closed stack opens the photo it shows, and the count says where in the burst that is; auto-advance and `N` go through the photos in the same way; a rating changes only the photo on screen; nothing here opens or closes a stack, and back in the grid the closed stack holds the focus and shows its best rated photo. In the grid, the arrows still go from cell to cell.
+- **Focus point:** `A`, "Focus" at the top of the loupe, or a button beside the filters in the toolbar, is an option that marks where the camera focused, on the photo, on the thumbnails and in the preview of the details panel (requested by the user, the button for the thumbnails too). The button shows a focus frame, green while the option is on, and is always there. It stays on from photo to photo, is remembered when the app is closed, and leaves the zoom alone. `Shift+A` zooms to the focus point at the default zoom, and back to fit. It follows rotation and crop. Several points are all marked. A photo that does not record it, or whose point was cropped away, says so.
+- **Highlight and shadow warnings:** `W` marks pure white and pure black areas in two colors. The details panel shows a small histogram. The histogram describes the image as displayed, edits included. The warnings describe the picture before the approximate edits, with the same crop and rotation, because those edits can turn a blown area gray or push normal white to the top; they show what the camera lost. Both say what they were made from: the camera's JPEG, where the RAW data may still have detail, or the RAW data. Once a photo has been developed from the RAW, the warnings describe that picture.
+- **How photos are shown, in one group in the toolbar** (approved by the user): the focus point button, one for the warnings and one for the edited or original look, with the same state as their keys and the buttons in the loupe. In a narrow window the last two are in a small menu beside the focus point button. Focus point and warnings are remembered when the app is closed; the look is not, so that nobody takes an original for a photo without edits the next day.
+- **Hide both side panels** (approved by the user): `P` hides the folders and the details, and brings back those that were shown before.
 - **Search by name** (Cmd+F): shows photos whose file name contains the text. A pasted list of names or numbers, separated by spaces, commas or lines, shows all of them and names those not found. It combines with the filter.
 - **Copy names** (Shift+Cmd+C): the file names of the selected photos, one per line, with or without extension.
+- **Camera clocks** (requested by the user, who also names files by time): photos of one event taken with two cameras are in the right order although their clocks differ. "Camera clocks…" in the sort menu lists the cameras of the open folder, each body by itself, with its number of photos and a correction in days, hours, minutes and seconds, forward or back.
+  - The easy way: select two photos of the same moment, one from each camera, and choose "Taken at the same moment…". The app asks which camera is right and works out the correction for the other. It shows the result, and the photos around it in the new order, before it is applied.
+  - The corrected time counts everywhere in the app: sorting, bursts, the capture date filter, and the date and time in batch rename. Details shows the corrected time, marked as such, with the camera's own time beside it.
+  - Nothing is written to a photo or sidecar, so other apps still see the camera's own time. The window says so, and that renaming by time carries the right order over to them.
+  - Calls: a correction is remembered for the folder where it was made and the folders inside it, since a clock can be set again later; the nearest one counts. A camera without a serial number counts by its model. Changing a correction can be undone, and it never renames anything by itself. The correction is in whole seconds, as finer matching by eye is not possible; fractions of a second are kept.
+- **Shortcut sheet** (requested by the user): `?` shows every key with what it does, in groups, over the window; `?`, Esc or a click closes it. It is also in the menu of the toolbar or window, for those who do not know the key. Keys do nothing else while it is open. The sheet is made from the same table as the keys themselves or checked against it by a test, so it cannot be out of date.
 - **Progress:** the status bar shows how many photos have been reviewed, meaning rated, labeled or rejected, for example "1,240 of 6,246 reviewed". `N` goes to the next photo not yet reviewed.
 
 ### Keys
@@ -153,11 +212,13 @@ Requested by the user from a list of suggestions. The details are the builder's 
 | `1`-`5`, `0` | rate, clear rating or rejection |
 | `X` | toggle reject |
 | `6`-`9` | red, yellow, green, blue label; pressing again clears it |
+| Cmd+A, Cmd+D | select all photos, unselect all (requested by the user); in the grid only |
 | Space, `F`, `Z`, `C`, Esc | loupe, full screen, default zoom, compare, back |
 | `G`, `Shift+X` | open or close a stack; keep the selected and reject the rest of it |
-| `A`, `W` | focus point, highlight and shadow warnings |
+| `?` | all shortcuts |
+| `A`, `Shift+A`, `W` | focus point, zoom to it, highlight and shadow warnings |
 | `N`, Cmd+F, Shift+Cmd+C | next photo not reviewed, search by name, copy names |
-| `O` | switch between camera original and edited look |
+| `O`, `P` | switch between camera original and edited look; hide or show both side panels |
 | Cmd+Z, Shift+Cmd+Z | undo and redo rating, label and reject changes |
 
 In the grid, a rating applies to the whole selection. An option (off by default) advances to the next photo after rating a single one.
@@ -169,9 +230,10 @@ Copy or move the selected or filtered photos to a chosen folder, with sidecars a
 Requested by the user: open photos in other apps, drag them out, create folders, and drag photos between folders. The rest of this section is the builder's call.
 
 - **Open in:** a menu, also on right click, lists the apps on the computer that can open the selected photos, the default first, plus "Other..." and recently used apps. It opens the original files, all in one request. A command shows the photos in Finder.
-- **Drag out:** dragging selected photos onto another app or a Finder window hands over the original image files, never a cached preview. Sidecars are not included, since most apps would reject them; an app that reads sidecars finds them beside the original. For a RAW+JPEG pair, the RAW is handed over. The other app can copy the files but not move them.
+- **Drag out:** dragging selected photos onto another app or a Finder window hands over the original image files, never a cached preview. Sidecars are not included, since most apps would reject them; an app that reads sidecars finds them beside the original. For a RAW+JPEG pair, the RAW is handed over. The other app can copy the files but not move them. Of a closed stack only the photo shown is handed over; a drop on a folder of our own asks about the hidden ones, since a move would part the burst.
 - **Batch rename** (requested by the user): renames the selected photos by a pattern with variables, for example `{date}_{time}_{name}` for "20260115_143005_IMG_0001.CR3".
   - Variables: date and time of capture (with a choice of format), current name, camera's own file name part, camera, lens, ISO, aperture, shutter, focal length, rating, label, folder name, and a counter with a start and a number of digits. Any text can go between them. Patterns can be saved.
+  - Date and time are the corrected ones if a camera's clock has a correction (requested by the user). The window says so, for example "The clock of the X-T5 is corrected by +1 min 20 s", and has a switch to use the camera's own time instead. If the photos come from several cameras and none has a correction, it offers "Camera clocks…".
   - A preview lists every old and new name before anything happens. Clashes, missing values and characters that are not allowed are shown there and must be solved first; nothing is ever overwritten. A name that already begins with the same date and time is pointed out.
   - Sidecars and paired files get the same new name. The extension stays. Cmd+Z undoes the whole batch. Stopping midway leaves every photo together with its sidecar.
   - The window warns that Lightroom Classic loses track of photos renamed outside it, so this belongs before the import.
@@ -198,6 +260,7 @@ Requested by the user: open photos in other apps, drag them out, create folders,
 - A malformed sidecar is never overwritten: the photo shows a warning and rating it is refused with the reason. A failed save (read-only or full disk) shows a persistent error and restores the previous rating on screen.
 - Originals are never modified. Consequence: Adobe apps normally keep metadata for JPEG, DNG, TIFF and PSD inside the file, so ratings written to a sidecar for those formats may not carry over. The help text says so.
 - Folder watching picks up sidecars changed by other apps.
+- **Refresh button** (requested by the user): a round arrow at the right end of the path bar, also Cmd+R, for what watching misses, as on network drives. It reads the open folder again: new, changed and missing photos, all sidecars, photos that could not be read before, the folders in the tree that are open, and which drives and favorites are there. Calls: what has not changed on the disk keeps its picture, so nothing flickers; the highlighted and selected photos, filters, sorting, stacks and place in the list stay; ratings that wait to be saved are never lost or replaced by older ones from the disk; the arrow turns while it works, and a second click then does nothing; at the end the status bar says "Folder refreshed" with what was found, such as "2 new, 1 changed, 1 gone", or "Folder refreshed. Nothing has changed."; if the folder cannot be read, the usual message for that appears and the photos shown stay.
 
 ## Image pipeline
 
@@ -205,7 +268,7 @@ Requested by the user: open photos in other apps, drag them out, create folders,
 2. **Stage 1:** embedded preview, oriented and cropped, with edits approximated on it. For photos without edits this is the final result, unless there is no usable preview, in which case the RAW is decoded.
 3. **Stage 2:** for edited RAWs, LibRaw decodes to linear sensor color at the resolution needed, then a develop pass on the graphics chip through `wgpu` applies the edits. The result replaces stage 1.
 
-Work order: the photo being viewed, then visible cells, then the next and previous photos, then the rest of the folder. Work that is no longer wanted is cancelled or dropped. The number of simultaneous RAW decodes is limited by available memory, since GFX files are very large.
+Work order: the photo being viewed (for an edited RAW first its large developed image, then, when zoomed in, the pieces on screen with every pixel; the full-size image only for photos without pieces), then visible cells, then the next and previous photos and what lies around the zoomed view, then the rest of the folder. Work that is no longer wanted is cancelled or dropped. The number of simultaneous RAW decodes is limited by available memory, since GFX files are very large.
 
 At 100% zoom, an embedded preview smaller than the photo is replaced by a full decode, with a visible loading mark.
 
@@ -214,8 +277,10 @@ Decided: crop is applied whenever edits are applied to a preview, in the grid, d
 
 Exposure, contrast, highlights, shadows, whites, blacks (the `2012` fields); temperature and tint; vibrance and saturation; crop and crop angle; parametric and point tone curves; per-color hue, saturation and luminance. The first two groups, with vibrance, saturation and crop, are what the user's files use and must be tuned first. Process versions older than 2012 get crop and rotation only and say so.
 
+**Sharpening** (decided with the user, who compared both with their exports and prefers the export "because it's sharper"): RAW photos rendered by this app are sharpened as their sidecar asks, with amount, radius, detail and masking; without a sidecar, with Adobe's usual values for RAW (40, 1.0, 25, 0). The measure is the export at 100%: the same crispness to the eye, without bright or dark outlines that the export does not have. Pictures from the camera's own JPEG are already sharpened and stay as they are.
+
 ### Edits not applied
-Masks, healing, lens corrections, perspective, texture, clarity, dehaze, grain, vignette, color grading, noise reduction, sharpening, creative looks and AI edits. Details lists the active ones by name. Lens corrections are on in every edited file in the reference shoot, so they appear in Details only and do not change the badge.
+Masks, healing, lens corrections, perspective, texture, clarity, dehaze, grain, vignette, color grading, luminance noise reduction, creative looks and AI edits. Details lists the active ones by name. Lens corrections are on in every edited file in the reference shoot, so they appear in Details only and do not change the badge.
 
 ### Badge
 Any photo shown with develop edits has an "Edited (approx.)" badge. If masks, healing, a creative look or AI edits are active, it reads "Edited (partial)". Adobe's default profiles, such as the "Adobe Color" look in the reference sidecars, do not count as a creative look: the baseline rendering is tuned to resemble Adobe Color.
@@ -226,7 +291,7 @@ Images are color managed: embedded profiles (sRGB, Adobe RGB, Display P3 and oth
 ### Cache
 **Nothing is cached on disk** (decided by the user). Rendered images live in memory only and are gone when the app exits, even after a crash.
 
-Thumbnails and larger previews are kept compressed in memory, beside the smaller set of decoded images on screen. Limits: 1 GB compressed and 1.5 GB decoded, least recently used removed first; a removed image is made again when needed. The key covers file path, size, modification time, the develop fields of the sidecar, renderer version and output size. A rating change must not invalidate an image. Returning to a folder within one run is fast; after a restart, its thumbnails are made again, visible ones first.
+Thumbnails and larger previews are kept compressed in memory, beside the smaller set of decoded images on screen. Limits: 1 GB compressed and 1.5 GB decoded, least recently used removed first; a removed image is made again when needed. While a larger RAW picture is being developed, which needs much memory itself, the decoded images are kept to 0.6 GB, but the photo being viewed and those on screen always stay. The key covers file path, size, modification time, the develop fields of the sidecar, renderer version and output size. A rating change must not invalidate an image. Returning to a folder within one run is fast; after a restart, its thumbnails are made again, visible ones first.
 
 The only files the app writes are sidecars, its settings, and a short note if ratings could not be saved at exit.
 
