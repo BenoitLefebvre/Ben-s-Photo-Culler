@@ -35,7 +35,7 @@ use super::track::{
     Before, Embedded, Given, Load, Noted, Retry, Source, Track, add, label_in, remove_settled,
     replaces,
 };
-use crate::sidecars::{SidecarEvent, SidecarStore};
+use crate::sidecars::{Expected, SidecarEvent, SidecarStore};
 
 /// How many loads the store has at a time. Few enough that a photo the user is
 /// waiting for soon has its turn, enough to keep the store busy between polls.
@@ -353,6 +353,12 @@ impl Ratings {
     }
 
     fn add_change(&mut self, primary: &Path, change: &Change, given: Given) {
+        self.add_bound(primary, change, Expected::default(), given);
+    }
+
+    /// Adds a change that is made only if the sidecar says what is `expected` when it
+    /// is saved. A newer change is not bound by that.
+    fn add_bound(&mut self, primary: &Path, change: &Change, expected: Expected, given: Given) {
         let Some(track) = self.by_photo.get_mut(primary) else {
             return;
         };
@@ -361,6 +367,12 @@ impl Ratings {
                 true => track.given.with(given),
                 false => given,
             };
+        }
+        if change.rating.is_some() {
+            track.expected.rating = expected.rating;
+        }
+        if change.label.is_some() {
+            track.expected.label = expected.label;
         }
         let before = track.current();
         if change.rating.is_some() && before.rating.is_none() {
@@ -451,7 +463,8 @@ impl Ratings {
             let change = std::mem::take(&mut track.held);
             add(&mut track.sent, &change);
             let owner = track.owner(primary);
-            track.newest = self.store.save(track.id, track.path.clone(), owner, change);
+            let (path, expected) = (track.path.clone(), track.expected.clone());
+            track.newest = self.store.save_if(track.id, path, owner, change, expected);
         }
     }
 
@@ -527,6 +540,7 @@ impl Ratings {
             SidecarEvent::Saved { .. } => {
                 track.exists = true;
                 if is_newest {
+                    track.expected = Expected::default();
                     let asked = std::mem::take(&mut track.sent);
                     track.update_shown();
                     if let Some(Lost { change: lost, .. }) = self.lost.get_mut(&primary) {
@@ -558,24 +572,37 @@ impl Ratings {
                 message,
                 on_disk,
                 seen,
+                overtaken,
                 ..
             } if !is_answer => {
                 if !is_moot {
-                    self.news.errors.push(error_line(&primary, &message));
                     let mut change = track.sent.clone();
                     if let Some(on_disk) = &on_disk {
                         remove_settled(&mut change, on_disk);
                     }
-                    lose(
-                        &mut self.lost,
-                        &primary,
-                        &change,
-                        &message,
-                        Some(track.given),
-                    );
-                    track.problem = Some(message);
+                    // Another app was faster. That is no fault of the file.
+                    let mut newer = Change::default();
+                    if overtaken.rating.is_some() {
+                        newer.rating = change.rating.take();
+                    }
+                    if overtaken.label.is_some() {
+                        newer.label = change.label.take();
+                    }
+                    tell(&mut self.news, &mut self.lost, &primary, &newer, OVERTAKEN);
+                    if change != Change::default() || overtaken == Change::default() {
+                        self.news.errors.push(error_line(&primary, &message));
+                        lose(
+                            &mut self.lost,
+                            &primary,
+                            &change,
+                            &message,
+                            Some(track.given),
+                        );
+                        track.problem = Some(message);
+                    }
                 }
                 if is_newest {
+                    track.expected = Expected::default();
                     track.sent = Change::default();
                     self.news.refused.push(primary.clone());
                 }
@@ -807,11 +834,15 @@ impl Ratings {
                 before: left.before.clone(),
                 run: Some(left.run),
             });
-            self.add_change(primary, &change, Given::Earlier);
+            // The sidecar was read some time ago. The save looks once more, at the
+            // very content that it replaces.
+            let expected = Expected {
+                rating: change.rating.map(|_| now.rating),
+                label: change.label.as_ref().map(|_| now.label.clone()),
+            };
+            self.add_bound(primary, &change, expected, Given::Earlier);
         }
-        let reason = "This was given before the app was cut off. The sidecar has something else \
-                      since then, which stays.";
-        self.refuse(primary, &refused, reason);
+        self.refuse(primary, &refused, OVERTAKEN);
     }
 
     /// The sidecar cannot be read, also not later.
@@ -831,12 +862,7 @@ impl Ratings {
 
     /// Tells the user that a change is not saved, and why.
     pub fn refuse(&mut self, primary: &Path, change: &Change, reason: &str) {
-        if *change != Change::default() {
-            let marks = crate::unsaved::marks_of(change);
-            let line = error_line(primary, &format!("{marks}. {reason}"));
-            self.news.errors.push(line);
-            lose(&mut self.lost, primary, change, reason, None);
-        }
+        tell(&mut self.news, &mut self.lost, primary, change, reason);
     }
 
     /// The sidecar at `path` is not that of this photo, and says `data`, if that is
@@ -1044,6 +1070,26 @@ fn extensions(photo: &Photo) -> (String, Vec<String>) {
 /// is no longer open.
 fn error_line(primary: &Path, message: &str) -> String {
     format!("{}: {message}", primary.display())
+}
+
+/// Why a rating or label of a run before this one is not saved over what the sidecar
+/// says by now.
+const OVERTAKEN: &str = "This was given before the app was cut off. The sidecar has something \
+                         else since then, which stays.";
+
+fn tell(
+    news: &mut News,
+    lost: &mut BTreeMap<PathBuf, Lost>,
+    primary: &Path,
+    change: &Change,
+    reason: &str,
+) {
+    if *change != Change::default() {
+        let marks = crate::unsaved::marks_of(change);
+        let line = error_line(primary, &format!("{marks}. {reason}"));
+        news.errors.push(line);
+        lose(lost, primary, change, reason, None);
+    }
 }
 
 fn lose(

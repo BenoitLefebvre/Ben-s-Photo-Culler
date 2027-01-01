@@ -193,6 +193,13 @@ impl Ratings {
                 older.rating = older.rating.filter(|_| newer.rating.is_none());
                 older.label = older.label.filter(|_| newer.label.is_none());
             }
+            // With what the sidecar has to say for it.
+            if older.rating.is_some() {
+                known.expected.rating = track.expected.rating;
+            }
+            if older.label.is_some() {
+                known.expected.label = track.expected.label;
+            }
             add(&mut known.held, &older);
             known.add_before(track.before);
             known.noted = known.noted.take().or(track.noted);

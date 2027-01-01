@@ -959,9 +959,10 @@ impl Note {
     fn give_up(&mut self, error: &io::Error, due: &[Held]) {
         if self.written.iter().any(|held| !due.contains(held)) {
             let doubtful = self.doubtful();
-            let is_aside = fs::rename(&self.file, &doubtful).is_ok();
-            self.has_doubtful |= is_aside;
-            if is_aside || fs::remove_file(&self.file).is_ok() {
+            // If not even that can be done, the file stays: it says too much then, which
+            // the next start tells, but nothing is lost.
+            if fs::rename(&self.file, &doubtful).is_ok() {
+                self.has_doubtful = true;
                 self.written.clear();
             }
         }
@@ -1487,8 +1488,8 @@ impl Library {
     /// What was given to a photo on its way to the Trash is to be saved like all else
     /// again: once undo has brought the photo back, or when the app ends and nothing can
     /// be undone any more. Until then it waits in the note, but does not depend on it.
-    /// Returns whether some could not be, which the user is told.
-    pub(super) fn give_back_held(&mut self) -> bool {
+    /// What cannot be is told, and is in `unsaved` then.
+    pub(super) fn give_back_held(&mut self) {
         let is_over = self.is_closed && !self.is_ending_files();
         let frozen = &self.frozen;
         let is_ready = |left: &mut Left| {
@@ -1497,13 +1498,12 @@ impl Library {
                 && !left.held.all_places().any(|path| frozen.contains_key(path))
         };
         let Some(note) = &mut self.files.held_note else {
-            return false;
+            return;
         };
         if !note.left.iter().any(|left| left.is_new) {
-            return false;
+            return;
         }
         let ready: Vec<Left> = note.left.extract_if(.., is_ready).collect();
-        let mut is_refused = false;
         for Left { held, known, .. } in ready {
             // Only where the app itself has put the photo, and only if it is still that one.
             let is_it = |photo: &&Photo| {
@@ -1512,7 +1512,6 @@ impl Library {
             let is_certain = held.places.is_empty() && held.is_still_at(&held.photo);
             let Some(photo) = known.iter().find(is_it).filter(|_| is_certain) else {
                 self.ratings.refuse(&held.photo, &held.change(), ON_ITS_WAY);
-                is_refused = true;
                 continue;
             };
             let id = self.id_of(&photo.primary);
@@ -1521,21 +1520,18 @@ impl Library {
         }
         self.apply_sidecar_news();
         self.ratings.load_more();
-        is_refused
     }
 
-    /// The app ends. What `give_back_held` could not take is told. Returns whether there
-    /// was any.
-    pub(super) fn tell_held_of_this_run(&mut self) -> bool {
+    /// The app ends. What `give_back_held` could not take is told.
+    pub(super) fn tell_held_of_this_run(&mut self) {
         let Some(note) = &mut self.files.held_note else {
-            return false;
+            return;
         };
         let rest: Vec<Left> = note.left.extract_if(.., |left| left.is_new).collect();
         for Left { held, .. } in &rest {
             self.ratings.refuse(&held.photo, &held.change(), ON_ITS_WAY);
         }
         self.apply_sidecar_news();
-        !rest.is_empty()
     }
 
     pub(super) fn id_of(&mut self, primary: &Path) -> PhotoId {

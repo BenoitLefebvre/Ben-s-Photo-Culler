@@ -674,7 +674,6 @@ impl Library {
                 all_saved &= self.apply_last(finished);
             }
             self.ratings.load_more();
-            all_saved &= !self.give_back_held();
             self.note_held();
             let is_saving = self.ratings.pending() > 0;
             if !is_saving && !is_working && !self.ratings.is_comparing() {
@@ -693,10 +692,12 @@ impl Library {
         }
         self.leave_files();
         // Also one whose photo is still on its way.
-        all_saved &= !self.give_back_held();
-        all_saved &= !self.tell_held_of_this_run();
-        all_saved &= self.ratings.pending() == 0;
+        self.give_back_held();
+        self.tell_held_of_this_run();
         self.note_held();
+        // Asked only now, so that it does not matter who has given one up, or when: also
+        // what was told before and not dismissed is not saved.
+        all_saved &= self.ratings.unsaved().is_empty();
         if let Some(text) = self.ratings.take_differences_so_far() {
             self.errors.push(text.clone());
             self.told_at_end.push(text);
