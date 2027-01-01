@@ -37,6 +37,10 @@ pub(in crate::library) struct Held {
     is_open: AtomicBool,
     /// The names of the photos that were read for a large image.
     read: Mutex<Vec<String>>,
+    /// What was in the files of these photos.
+    contents: Mutex<Vec<String>>,
+    /// While set, such a file is not opened yet.
+    holds_opening: AtomicBool,
     /// While set, measuring the sharpness waits.
     holds_measuring: AtomicBool,
     /// The names of the photos that were measured.
@@ -168,6 +172,7 @@ impl Held {
 
     pub fn open(&self) {
         self.is_open.store(true, Ordering::SeqCst);
+        self.holds_opening.store(false, Ordering::SeqCst);
         self.holds_measuring.store(false, Ordering::SeqCst);
         self.holds_helpers.store(false, Ordering::SeqCst);
         self.holds_parts.store(false, Ordering::SeqCst);
@@ -266,6 +271,11 @@ impl Decoder for Arc<Held> {
         if edge > THUMBNAIL {
             let name = path.file_stem().unwrap().to_string_lossy().into_owned();
             self.read.lock().unwrap().push(name);
+            while self.holds_opening.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let content = fs::read_to_string(path).unwrap_or_default();
+            self.contents.lock().unwrap().push(content);
             while !self.is_open.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(1));
             }
@@ -1112,6 +1122,77 @@ fn an_exchange_that_is_taken_back_leaves_no_picture_of_the_other_photo() {
     bench.finish();
     // That of the other photo is not used, and not kept either.
     assert_eq!(bench.held.read(), ["a", "a"]);
+    assert_eq!(bench.library.photos()[0].problem, None);
+}
+
+/// The same, but the exchange begins and is taken back while the photo is being read, so
+/// that its file is the right one before and after.
+#[test]
+fn an_exchange_during_the_reading_leaves_no_picture_of_the_other_photo() {
+    let mut bench = Bench::with(&[("a", "a", "+0.50"), ("b", "other", "+0.50")]);
+    let id = bench.id("a");
+    bench.until("all thumbnails", |library| {
+        let mut states = library.states.values();
+        states.all(|state| state.read.is_some() && state.is_filled && state.is_developed_filled)
+            && !library.tools.queue.is_busy()
+    });
+    // It is developed once the quick image is there.
+    bench.library.await_full(true);
+    bench.until("the quick image", |library| look_at(library, id).is_some());
+    bench.held.holds_opening.store(true, Ordering::SeqCst);
+    bench.library.await_full(false);
+    bench.until_reading(id);
+    let (is_exchanged, goes_on) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+    let (reached, waits_for) = (Arc::clone(&is_exchanged), Arc::clone(&goes_on));
+    let file = bench.path("a.cr3");
+    let hook = move |moment, _: &Path| {
+        let has_other = || fs::read(&file).is_ok_and(|content| content == b"other");
+        if moment != Moment::Step || reached.load(Ordering::SeqCst) || !has_other() {
+            return Ok(());
+        }
+        reached.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        while !waits_for.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(60) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        Err(io::Error::other("failed"))
+    };
+    let tools = Tools {
+        trash: Box::new(|_| Err("not in a test".into())),
+        hook: Box::new(hook),
+    };
+    let journal = bench._journal.path().join("moves.jsonl");
+    bench.library.work_with(journal, tools);
+    let ids = [id, bench.id("b")];
+    let names = vec![(ids[0], "b".to_owned()), (ids[1], "a".to_owned())];
+    bench
+        .library
+        .prepare_files(&ids, Order::Rename(names), OnClash::Skip)
+        .unwrap();
+    bench.until("the exchange", |library| {
+        if let Some(prepared) = library.take_prepared() {
+            library.run_files(prepared.plan);
+        }
+        is_exchanged.load(Ordering::SeqCst)
+    });
+    let held = Arc::clone(&bench.held);
+    held.holds_opening.store(false, Ordering::SeqCst);
+    bench.until("the other file", |_| {
+        !held.contents.lock().unwrap().is_empty()
+    });
+    goes_on.store(true, Ordering::SeqCst);
+    let mut outcome = None;
+    bench.until("the end of the work", |library| {
+        outcome = outcome.take().or_else(|| library.take_outcome());
+        outcome.is_some() && !library.is_working_on_files() && library.frozen.is_empty()
+    });
+    let outcome = outcome.unwrap();
+    assert_eq!((outcome.failed.len(), outcome.needs_repair), (2, false));
+    assert_eq!(fs::read(bench.path("a.cr3")).unwrap(), b"a");
+    bench.held.open();
+    bench.until_developed(id);
+    bench.finish();
+    assert_eq!(*held.contents.lock().unwrap(), ["other", "a"]);
     assert_eq!(bench.library.photos()[0].problem, None);
 }
 

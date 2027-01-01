@@ -5,8 +5,8 @@
 //! Each image is a JPEG in Display P3. It stays when another folder is opened.
 //! Nothing is written to the disk.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
@@ -314,6 +314,18 @@ impl Cache {
             state.by_age.insert(entry.last_used, *to);
             let source = Arc::clone(source);
             state.images.insert(*to, Entry { source, ..entry });
+        }
+        free_unlocked(state);
+    }
+
+    /// Removes all images of the photos at these places.
+    pub fn remove_photos(&self, places: &HashSet<PathBuf>) {
+        let mut state = self.lock();
+        let images = state.images.iter();
+        let theirs = images.filter(|(_, entry)| places.contains(&entry.source.path));
+        let theirs: Vec<_> = theirs.map(|(key, _)| *key).collect();
+        for key in &theirs {
+            state.remove(key);
         }
         free_unlocked(state);
     }

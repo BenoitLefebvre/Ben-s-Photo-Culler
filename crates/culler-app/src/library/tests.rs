@@ -10,6 +10,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::cache;
+use crate::files::FileEvent;
 use crate::jobs::{Facts, Job, Made, Origin, Recipe, Source};
 use crate::moved::{Lot, Moved, Mover};
 use crate::sidecars::{SaveStep, SidecarEvent, SidecarStore};
@@ -68,7 +69,7 @@ impl ByHand {
     fn step(&mut self) {
         match self.library.finished.recv_timeout(LIMIT).expect("no news") {
             metadata @ Finished::Metadata { .. } => self.kept.push(metadata),
-            Finished::Image { .. } => {}
+            Finished::Image { job, .. } => self.library.tools.queue.received(&job),
             other => {
                 self.library.apply(other);
             }
@@ -720,6 +721,82 @@ fn a_photo_that_was_not_moved_after_all_is_read_again_if_in_doubt() {
         .iter()
         .map(|id| by_hand.library.states[id].read.is_some());
     assert_eq!(is_current.collect::<Vec<_>>(), [false, true]);
+}
+
+/// Each look at the file of such a photo can have found the right one all the same.
+#[test]
+fn what_was_read_while_work_failed_is_read_again_and_its_images_go() {
+    let mut by_hand = ByHand::new(3);
+    let ids: [PhotoId; 3] = by_hand.ids().try_into().unwrap();
+    // The first one was read before, and the others are being read.
+    let results = by_hand.metadata(&Ok((Arc::default(), None))).into_iter();
+    let is_first =
+        |result: &Finished| matches!(result, Finished::Metadata { job, .. } if job.photo == ids[0]);
+    let (before, during): (Vec<_>, Vec<_>) = results.partition(is_first);
+    for result in before {
+        by_hand.library.apply(result);
+    }
+    let images =
+        [Look::Original, Look::Edited, Look::Developed].map(|look| Task::Image(Size::Grid, look));
+    by_hand.until(|library| {
+        let mut tasks = images.iter().chain(&[Task::Metadata, Task::Sharpness]);
+        !tasks.any(|&task| library.tools.queue.contains(ids[0], task))
+    });
+    let library = &mut by_hand.library;
+    let paths: Vec<_> = library.photos.iter().map(|p| p.primary.clone()).collect();
+    let mover = library.freeze(&paths);
+    for result in during {
+        library.apply(result);
+    }
+    let image = PixelBuf {
+        width: 1,
+        height: 1,
+        rgb: vec![100; 3],
+    };
+    let keys = ids.map(|id| {
+        let source = Arc::clone(&library.states[&id].source);
+        let key = cache::key(&source, &Recipe::default(), Size::Grid, Look::Original);
+        let cache = &library.tools.cache;
+        cache.store(key, &image, &FACTS, &source, true);
+        key
+    });
+    // The work on the last one did not fail.
+    library.apply_file_event(FileEvent::UnitFailed {
+        photos: paths[..2].to_vec(),
+        reason: "failed".to_owned(),
+    });
+    drop(mover);
+    by_hand.until(|library| library.frozen.is_empty());
+    let library = &by_hand.library;
+    let is_read = ids.map(|id| library.states[&id].read.is_some());
+    assert_eq!(is_read, [true, false, true]);
+    let is_kept = keys.map(|key| library.tools.cache.load(&key).is_some());
+    assert_eq!(is_kept, [true, false, true]);
+}
+
+/// As one that was read while it was still being copied.
+#[test]
+fn a_doubt_ends_when_the_photo_is_read_again_because_it_changed() {
+    let mut by_hand = ByHand::new(1);
+    let id = by_hand.ids()[0];
+    by_hand.library.tools.queue.doubt(id);
+    let mut found = by_hand.library.photos[0].clone();
+    found.size += 1;
+    by_hand.library.update(id, found);
+    assert!(!by_hand.library.tools.queue.is_doubtful(id));
+}
+
+/// What a scan finds then can be the photo that has the name for a moment.
+#[test]
+fn a_doubt_stays_when_a_photo_changes_while_it_moves() {
+    let mut by_hand = ByHand::new(1);
+    let id = by_hand.ids()[0];
+    let _mover = by_hand.freeze();
+    by_hand.library.tools.queue.doubt(id);
+    let mut found = by_hand.library.photos[0].clone();
+    found.size += 1;
+    by_hand.library.update(id, found);
+    assert!(by_hand.library.tools.queue.is_doubtful(id));
 }
 
 #[test]

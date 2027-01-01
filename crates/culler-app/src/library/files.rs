@@ -515,12 +515,13 @@ impl Library {
         self.files.leftover.as_deref()
     }
 
-    /// As if file work had ended with this error, and with what is left of it. For
-    /// tests of what the window makes of long texts.
+    /// As if file work had ended with this error, and with what is left of it after
+    /// a repair that failed. For tests of what the window makes of long texts.
     #[doc(hidden)]
     pub fn pretend_refused(&mut self, error: String, leftover: Option<Vec<String>>) {
         self.errors.push(error);
         self.files.leftover = leftover;
+        self.files.is_repairable = true;
     }
 
     /// Where the photos of `leftover` can be: each at its place before the work or
@@ -718,6 +719,11 @@ impl Library {
                 if let Some(job) = &mut self.files.job {
                     job.together = None;
                     job.progress.0 = (job.progress.0 + photos.len()).min(job.progress.1);
+                }
+                // Another photo can have had its name until that was taken back.
+                let frozen = photos.iter().filter(|it| self.frozen.contains_key(*it));
+                for id in frozen.filter_map(|photo| self.ids.get(photo)) {
+                    self.tools.queue.doubt_begun(*id);
                 }
             }
             FileEvent::Finished(outcome) => self.finish_files(outcome),

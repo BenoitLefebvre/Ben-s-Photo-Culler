@@ -67,6 +67,9 @@ impl Library {
         self.stop_looking_for_held();
         self.last_mover += 1;
         let number = self.last_mover;
+        let new = photos.iter().filter(|it| !self.frozen.contains_key(*it));
+        let new = new.filter_map(|primary| self.ids.get(primary).copied());
+        self.tools.queue.note_begun(&new.collect());
         for primary in photos {
             self.frozen.entry(primary.clone()).or_default().push(number);
             self.ratings.freeze(primary);
@@ -104,14 +107,27 @@ impl Library {
         let photos: Vec<_> = photos.map(|(primary, _)| primary.clone()).collect();
         self.release(mover, &photos);
         self.apply_sidecar_news();
+        // What was read in between may be of another file, see `follow`.
+        let (mut doubted, mut places) = (HashMap::new(), HashSet::new());
         for primary in &photos {
             let revision = self.new_revision();
+            if let Some(&id) = self.ids.get(primary)
+                && self.tools.queue.take_doubt(id)
+            {
+                self.tools.queue.keep_from(id, revision);
+                doubted.insert(id, revision);
+                places.insert(primary.clone());
+            }
+        }
+        if !places.is_empty() {
+            self.tools.cache.remove_photos(&places);
+        }
+        for primary in &photos {
             let Some(&id) = self.ids.get(primary) else {
                 continue;
             };
-            // What was read in between may be of another file, see `follow`.
             if let Some(state) = self.states.get_mut(&id)
-                && self.tools.queue.take_doubt(id)
+                && let Some(&revision) = doubted.get(&id)
             {
                 state.start_over(revision);
                 self.tools.closeups.end(id);

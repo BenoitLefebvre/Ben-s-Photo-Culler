@@ -374,6 +374,7 @@ impl Tools {
         {
             let is_wanted = self.queue.is_waited_for(job);
             self.cache.store(key, &image, &facts, source, is_wanted);
+            self.drop_if_outdated(job);
         }
         let image = Arc::new(image);
         Ok(Some(Made::Pixels { image, facts, look }))
@@ -424,12 +425,21 @@ impl Tools {
         };
         if was_current && is_current(source) {
             self.keep_developed(job, size, &image, &facts);
+            self.drop_if_outdated(job);
         }
         Ok(Some(Made::Pixels {
             image: Arc::new(image),
             facts,
             look: Look::Developed,
         }))
+    }
+
+    /// Keeps nothing that the library has come to doubt meanwhile. To be called after
+    /// storing, as it can do so at any time.
+    fn drop_if_outdated(&self, job: &Job) {
+        if !self.queue.can_keep(job) {
+            self.cache.remove_photos(&[job.source.path.clone()].into());
+        }
     }
 
     /// Stores a developed image, and the thumbnail that comes with a large one.

@@ -690,6 +690,11 @@ impl Library {
             photo.problem = found.problem;
             state.source = source;
             state.start_over(revision);
+            // Else it would count once the photo is moved. While it is being moved,
+            // what was found can be another photo with its name.
+            if !self.frozen.contains_key(&photo.primary) {
+                self.tools.queue.take_doubt(id);
+            }
             self.tools.closeups.end(id);
             self.ratings.await_embedded(&photo.primary);
         }

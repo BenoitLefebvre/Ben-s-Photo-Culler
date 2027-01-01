@@ -613,17 +613,17 @@ fn what_a_refused_rename_says_can_be_read_in_the_least_window() {
     let fixture = photos();
     let mut small = Small::new(&fixture, 1.0);
     let (new, old) = ("IMG_4203.xmp", "20260102_120001-0500_IMG_4203.xmp");
-    let keep = format!("Keep the one you want as {old} and move the other away, then");
     let refused = format!(
         "“IMG_4202.jpg” was not renamed: {new} was just written for the photo that is now \
-         20260102_120001-0500_IMG_4203.jpg, which has {old} already; {} try again.",
-        keep.replacen('K', "k", 1)
+         20260102_120001-0500_IMG_4203.jpg, which has {old} already; keep the \
+         one you want as {old} and move the other away, then try again."
     );
     let place = |name: &str| fixture.path(name).display().to_string();
     let left = format!(
         "{} was written after the work was cut off, so nothing of IMG_4203.jpg was changed. It is \
          for the photo that is now IMG_4203.jpg (before: 20260102_120001-0500_IMG_4203.jpg). \
-         There is a {old} already. {keep} choose Repair. Its files are: {}, {}.",
+         Move it away, choose Repair, and put it back when that is done, as {old}. Its files are: \
+         {}, {}.",
         place(new),
         place("IMG_4203.jpg"),
         place(old)
@@ -634,7 +634,7 @@ fn what_a_refused_rename_says_can_be_read_in_the_least_window() {
         let found = all.iter().find(|(text, _)| text.starts_with(start));
         found.unwrap_or_else(|| panic!("no {start} in {all:?}")).1
     };
-    let buttons = ["Show in Finder", "Dismiss", "Copy list"];
+    let buttons = ["Repair", "Show in Finder", "Dismiss", "Copy list"];
     let is_readable = |small: &Small, place: Rect| {
         assert!(screen.contains_rect(place), "{place:?}");
         let all = controls(&small.window).into_iter();

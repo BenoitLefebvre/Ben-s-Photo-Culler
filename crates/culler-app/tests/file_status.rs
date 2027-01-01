@@ -588,6 +588,44 @@ fn what_the_repair_could_not_solve_is_told_until_it_is_dismissed() {
     rename_again(&mut window, &fixture);
 }
 
+#[test]
+fn a_new_sidecar_stops_the_repair_until_it_is_moved_away() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let other = tempfile::tempdir().unwrap();
+    fixture.write("a.xmp", sidecar(r#"xmp:Rating="4""#));
+    fixture.write("a.dop", "other edits");
+    cut_off(&fixture, other.path());
+    // The photo is there too, and the last of its files is not.
+    let last = format!(
+        r#",{{"from":"{}","to":"{}","role":"companion","size":11}}]}}"#,
+        fixture.path("a.dop").display(),
+        other.path().join("n.dop").display()
+    );
+    let note = fs::read_to_string(journal(&fixture)).unwrap();
+    fs::write(journal(&fixture), note.replacen("]}", &last, 1)).unwrap();
+    fs::rename(fixture.path("a.jpg"), other.path().join("n.jpg")).unwrap();
+    let new = other.path().join("n.jpg.xmp");
+    fs::write(&new, sidecar(r#"xmp:Rating="2""#)).unwrap();
+    let mut window = Window::new(working(&fixture), vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until_text("n.jpg.xmp was written after the work was cut off");
+    window.click("Repair");
+    window.until_text("It could not be repaired yet.");
+    assert!(has(&window, "n.jpg.xmp was written after"));
+    assert!(other.path().join("n.jpg").exists());
+    fs::rename(&new, other.path().join("aside")).unwrap();
+    window.click("Repair");
+    window.until("the repair", |app| app.library.leftover().is_none());
+    window.until_text("put right");
+    assert!(!has(&window, "n.jpg.xmp was written after"));
+    assert!(window.harness.query_by_label("Repair").is_none());
+    let now = fs::read_to_string(fixture.path("a.xmp")).unwrap();
+    assert!(now.contains(r#"xmp:Rating="4""#), "{now}");
+    assert!(fixture.path("a.jpg").exists() && fixture.path("a.dop").exists());
+    assert!(!other.path().join("n.xmp").exists());
+    rename_again(&mut window, &fixture);
+}
+
 /// Many photos of work that was cut off, all changed since.
 fn leave_many_unsolved(count: usize, to: &Path) -> Fixture {
     let fixture = many(count);
