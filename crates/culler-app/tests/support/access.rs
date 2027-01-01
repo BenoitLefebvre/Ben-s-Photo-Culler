@@ -58,6 +58,7 @@ if (($mode -band 256) -eq 0) {
 }
 $item.SetAccessControl($rules)
 "#;
+    be_an_ordinary_user();
     let output = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
         .env("CULLER_ACCESS_PATH", path.as_ref())
@@ -70,6 +71,71 @@ $item.SetAccessControl($rules)
             String::from_utf8_lossy(&output.stderr).into_owned(),
         ))
     }
+}
+
+/// The computers of GitHub run the tests with the rights of a program that
+/// backs up and restores files, which no rule of access holds back: folders
+/// are listed and made, and files renamed and removed, whatever the rules say.
+/// A person's programs do not have these rights switched on, so this process
+/// gives them up for the rest of its time, and those it starts have none.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn be_an_ordinary_user() {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    #[repr(C)]
+    struct Privilege {
+        count: u32,
+        id: [u32; 2],
+        attributes: u32,
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(process: *mut core::ffi::c_void, access: u32, token: *mut isize)
+        -> i32;
+        fn LookupPrivilegeValueW(system: *const u16, name: *const u16, id: *mut [u32; 2]) -> i32;
+        fn AdjustTokenPrivileges(
+            token: isize,
+            disable_all: i32,
+            new: *const Privilege,
+            length: u32,
+            previous: *mut Privilege,
+            returned: *mut u32,
+        ) -> i32;
+    }
+    const ADJUST_AND_QUERY: u32 = 0x20 | 0x8;
+    const REMOVED: u32 = 4;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mut token = 0;
+        // SAFETY: the handle is the one of this process, and `token` outlives
+        // the call.
+        let opened =
+            unsafe { OpenProcessToken(GetCurrentProcess().0, ADJUST_AND_QUERY, &mut token) };
+        assert_ne!(opened, 0, "{}", io::Error::last_os_error());
+        for name in ["SeBackupPrivilege", "SeRestorePrivilege"] {
+            let name: Vec<u16> = std::ffi::OsStr::new(name)
+                .encode_wide()
+                .chain([0])
+                .collect();
+            let mut privilege = Privilege {
+                count: 1,
+                id: [0; 2],
+                attributes: REMOVED,
+            };
+            // SAFETY: the name ends with a zero, and the structures are as
+            // Windows lays them out and live to the end of the calls. Without
+            // the right in the first place, there is nothing to give up.
+            unsafe {
+                if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut privilege.id) != 0 {
+                    let (none, no_size) = (std::ptr::null_mut(), std::ptr::null_mut());
+                    AdjustTokenPrivileges(token, 0, &privilege, 0, none, no_size);
+                }
+            }
+        }
+    });
 }
 
 /// Gives the file the date of this moment. On its own drive, the Mac stamps a

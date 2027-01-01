@@ -173,10 +173,11 @@ fn count(path: &Path) {
     let _ = file.and_then(|mut file| file.write_all(b"\n"));
 }
 
-/// Until the gate is open. Ends the program if the folder is gone.
+/// Until the gate is open. Ends the program if the folder is gone, or its
+/// plan: Windows keeps the folder for as long as this program runs in it.
 fn wait(folder: &Path) {
     while !folder.join("open").exists() {
-        if !folder.is_dir() {
+        if !folder.join("stand-in.txt").is_file() {
             exit(0);
         }
         sleep(PAUSE);

@@ -169,6 +169,14 @@ impl Gate {
     }
 }
 
+impl Drop for Gate {
+    /// On Windows the folder stays while a stand-in runs in it. Without its
+    /// plan, each one ends and no new one does anything.
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.folder.path().join("stand-in.txt"));
+    }
+}
+
 /// A decoder that writes down what it is asked.
 pub struct Recorder {
     folder: TempDir,
