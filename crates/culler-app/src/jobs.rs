@@ -1,5 +1,6 @@
 //! What the worker threads have to do, and in what order.
 
+mod estimate;
 mod queue;
 mod render;
 
@@ -21,8 +22,9 @@ use crate::moved::{Gate, Moved};
 use crate::sidecars::SidecarEvent;
 use crate::watch::Changes;
 
-pub(crate) use queue::{Place, Queue};
-pub(crate) use render::{Tools, work};
+pub(crate) use estimate::FULL_RAW;
+pub(crate) use queue::{MOST_FOR_FULL, Place, Queue};
+pub(crate) use render::{Decoder, Tools, work};
 
 /// How large an image is. The number of pixels is that of the longer side,
 /// which is less only if the photo, once cropped, has no more.
@@ -53,6 +55,9 @@ pub enum Look {
     Edited,
     /// The camera's picture.
     Original,
+    /// Developed from the RAW, with the develop settings. Only the library asks
+    /// for it: it shows this in place of `Edited` once it is there.
+    Developed,
 }
 
 /// What the pixels of an image were made from.
@@ -63,16 +68,27 @@ pub enum Origin {
     /// The JPEG that the camera put inside a RAW file. The RAW data can have
     /// detail where this has none.
     CameraJpeg,
+    /// The RAW data, to which edits are applied as to a JPEG.
     RawData,
+    /// The RAW data, developed with the edits.
+    Developed,
 }
 
 /// What is known of the pixels of an image.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Facts {
     pub origin: Origin,
-    /// Of the picture before edits. Not for `Size::Full`, for which those of the
+    /// Of the picture before edits, or of the result if that was developed from
+    /// the RAW. Not for `Size::Full`, for which those of the
     /// smaller images are good enough.
     pub marks: Option<Arc<Marks>>,
+}
+
+impl Facts {
+    /// How much memory an image takes with its marks.
+    pub fn bytes_with(&self, image: &PixelBuf) -> usize {
+        image.rgb.len() + self.marks.as_ref().map_or(0, |marks| marks.bytes())
+    }
 }
 
 /// The photo file as the folder scan found it.
@@ -126,27 +142,43 @@ pub(crate) enum Task {
     Image(Size, Look),
 }
 
-const TASKS: [Task; 8] = [
+const TASKS: [Task; 11] = [
     Task::Image(Size::Grid, Look::Edited),
     Task::Image(Size::Grid, Look::Original),
     Task::Image(Size::Large, Look::Edited),
     Task::Image(Size::Large, Look::Original),
     Task::Metadata,
+    Task::Image(Size::Grid, Look::Developed),
+    Task::Image(Size::Large, Look::Developed),
     Task::Image(Size::Full, Look::Edited),
     Task::Image(Size::Full, Look::Original),
+    Task::Image(Size::Full, Look::Developed),
     Task::Sharpness,
 ];
 
 impl Task {
-    /// Quick work of one photo comes first.
+    /// Quick work of one photo comes first. Every pixel comes before developing,
+    /// which would make somebody who zooms in wait for seconds.
     fn step(self) -> u8 {
         match self {
+            // The large one brings the thumbnail, for which the file would have
+            // to be read once more.
+            Self::Image(Size::Grid, Look::Developed) => 5,
+            Self::Image(_, Look::Developed) => 4,
             Self::Image(Size::Grid, _) => 0,
             Self::Image(Size::Large, _) => 1,
             Self::Metadata => 2,
             Self::Image(Size::Full, _) => 3,
             Self::Sharpness => 4,
         }
+    }
+
+    fn is_full(self) -> bool {
+        matches!(self, Self::Image(Size::Full, _))
+    }
+
+    fn is_developing(self) -> bool {
+        matches!(self, Self::Image(_, Look::Developed))
     }
 }
 
@@ -162,6 +194,8 @@ pub(crate) struct Job {
     pub recipe: Arc<Recipe>,
     /// Of the whole photo, if known.
     pub dimensions: Option<(u32, u32)>,
+    /// How many bytes decoding takes, if the decoder has said so. Else 0.
+    pub needs: u64,
 }
 
 /// Why a job gave no result.
@@ -182,11 +216,21 @@ pub(crate) enum Problem {
 /// them.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Made {
-    Pixels(Arc<PixelBuf>, Facts),
+    Pixels {
+        image: Arc<PixelBuf>,
+        facts: Facts,
+        /// `Developed` also for a job that asked for `Edited`, if that was there
+        /// already.
+        look: Look,
+    },
     /// The image can be made, and was.
     Unseen,
-    /// There was no room to keep it, so it was not made.
+    /// There was no room to keep it, or nobody wants it any more, so it was not
+    /// made.
     Skipped,
+    /// This file cannot be developed from the RAW. That is no fault of the photo,
+    /// which is still shown as `Edited`.
+    NotDevelopable,
 }
 
 /// What other threads tell the library.

@@ -812,9 +812,12 @@ dependencies = [
 name = "culler-develop"
 version = "0.21.0"
 dependencies = [
+ "bytemuck",
  "culler-image",
  "culler-xmp",
  "fast_image_resize",
+ "image",
+ "libc",
  "rayon",
 ]
 

@@ -85,6 +85,10 @@ struct WindowState {
 }
 
 impl LoupeState {
+    pub fn texture_bytes(&self) -> usize {
+        self.large.bytes() + self.full.bytes()
+    }
+
     /// Another photo is shown from now on.
     pub fn change(&mut self, photo: PhotoId, keeps_zoom: bool, now: f64) {
         self.leave(keeps_zoom);
@@ -250,12 +254,20 @@ impl CullerApp {
                 self.step_back();
             }
         }
+        // The next photo opens zoomed in. What it needs for that is known only once
+        // it is drawn, and the details, which are drawn before it, ask for images.
+        let is_alone = self.has_large_photo() && self.mode != Mode::Compare;
+        let is_next = is_alone && self.loupe.photo != self.selection.focused();
+        if is_next && self.settings.keeps_zoom && !self.loupe.zoom.is_fit() {
+            self.library.await_full(true);
+        }
         // There may be no photo left to show.
         if self.mode == Mode::Grid {
             self.loupe.full_screen = None;
             self.loupe.is_opened_by_click = false;
         }
         if !self.has_large_photo() {
+            self.library.await_full(false);
             if self.loupe.photo.is_some() {
                 self.loupe.leave(self.settings.keeps_zoom);
             }

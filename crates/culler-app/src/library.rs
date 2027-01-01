@@ -47,16 +47,20 @@
 //! First for the sidecar, so that no photo shows without its crop. Edits can
 //! also be embedded in the photo, except in RAW files other than DNG. So the
 //! others wait for the metadata too, unless the sidecar has edits.
+//!
+//! An edited RAW is made twice: quickly, and once more by developing it. See
+//! `developed`.
 
 mod again;
 mod apply;
 mod clocks;
+mod developed;
 mod files;
 mod folders;
 mod framing;
 mod held;
 mod marks;
-mod memory;
+pub(crate) mod memory;
 mod moved;
 mod ratings;
 mod rejects;
@@ -70,17 +74,17 @@ pub(crate) use ratings::places_of_marks;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use culler_core::{Clocks, Photo, PhotoId, UndoStack, Values};
 use culler_image::{DecoderPool, Metadata, PixelBuf};
 
 use crate::cache::Cache;
 use crate::files::{FileWorker, TrashCan};
-use crate::jobs::{Finished, Outbox, Problem, Queue, Task, Tools, work};
+use crate::jobs::{Decoder, Finished, Outbox, Problem, Queue, Task, Tools, work};
 pub use crate::jobs::{Look, Origin, Size};
 use crate::moved::{Shared, lock};
 use crate::sidecars::SidecarStore;
@@ -94,7 +98,7 @@ pub use files::{FileProgress, PUT_RIGHT_FIRST, STILL_MOVING, UndoHint};
 pub use folders::FolderChange;
 pub use framing::Focus;
 pub(crate) use held::HeldEvent;
-use memory::Memory;
+use memory::{ImageKey, Memory};
 pub(crate) use moved::Places;
 pub use ratings::UnsavedChange;
 use ratings::{DueRetry, Ratings};
@@ -167,6 +171,8 @@ pub enum ImageState {
 pub struct Library {
     tools: Arc<Tools>,
     finished: Receiver<Finished>,
+    /// Images to be freed.
+    trash: Sender<Vec<Arc<PixelBuf>>>,
     watch: Option<Watch>,
     has_folder_events: bool,
     /// With the thread that moves photos.
@@ -203,7 +209,6 @@ pub struct Library {
     ids: HashMap<PathBuf, PhotoId>,
     next_id: u32,
     last_revision: u64,
-    memory: Memory,
     /// See `measure_sharpness`.
     measures_sharpness: bool,
     ratings: Ratings,
@@ -218,6 +223,8 @@ pub struct Library {
     focused: Option<PhotoId>,
     visible: Vec<PhotoId>,
     near: Vec<PhotoId>,
+    /// See `await_full`.
+    awaits_full: bool,
     errors: Vec<String>,
     /// The folders in the open one.
     folders: Arc<[PathBuf]>,
@@ -240,13 +247,23 @@ pub struct Library {
 
 impl Library {
     pub fn new(cfg: LibraryConfig, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let decoder = DecoderPool::new(cfg.decoder.clone(), cfg.workers.max(1));
+        Self::with_decoder(cfg, wake, Box::new(decoder))
+    }
+
+    fn with_decoder(
+        cfg: LibraryConfig,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        decoder: Box<dyn Decoder>,
+    ) -> Self {
         let (sender, finished) = unbounded();
         let outbox = Arc::new(Outbox::new(sender, wake));
         let workers = cfg.workers.max(1);
         let tools = Arc::new(Tools {
             queue: Queue::new(workers),
-            decoder: DecoderPool::new(cfg.decoder, workers),
+            decoder,
             cache: Cache::new(cfg.compressed_limit),
+            images: Mutex::new(Memory::new(cfg.memory_limit)),
             outbox: Arc::clone(&outbox),
         });
         for _ in 0..workers {
@@ -274,6 +291,8 @@ impl Library {
                 to.send(Finished::Sidecar(event));
             }
         });
+        let (trash, dropped) = unbounded();
+        thread::spawn(move || dropped.iter().for_each(drop::<Vec<Arc<PixelBuf>>>));
         let (retries, due) = unbounded::<DueRetry>();
         thread::spawn(move || {
             // All wait equally long, so they are due in the order they come.
@@ -287,6 +306,7 @@ impl Library {
         Self {
             tools,
             finished,
+            trash,
             watch: None,
             has_folder_events: cfg.has_folder_events,
             shared: Shared::default(),
@@ -307,7 +327,6 @@ impl Library {
             ids: HashMap::new(),
             next_id: 0,
             last_revision: 0,
-            memory: Memory::new(cfg.memory_limit),
             measures_sharpness: false,
             ratings: Ratings::new(store, retries),
             undo: UndoStack::default(),
@@ -318,6 +337,7 @@ impl Library {
             focused: None,
             visible: Vec::new(),
             near: Vec::new(),
+            awaits_full: false,
             errors: Vec::new(),
             folders: Arc::default(),
             notice: None,
@@ -345,7 +365,7 @@ impl Library {
         self.index.clear();
         self.states.clear();
         self.ids.clear();
-        self.memory.retain(|_| false);
+        self.change_images(|images| images.retain(|_| false));
         self.undo.forget_marks();
         self.ratings.take_news();
         self.learned.clear();
@@ -356,6 +376,7 @@ impl Library {
         self.focused = None;
         self.visible.clear();
         self.near.clear();
+        self.awaits_full = false;
         self.folder_fault = None;
         self.again = None;
         self.found = None;
@@ -400,6 +421,7 @@ impl Library {
         }
         self.settle_files();
         self.finish_list();
+        self.refill();
         self.update_history();
         if !self.finished.is_empty() {
             self.tools.outbox.wake();
@@ -431,28 +453,46 @@ impl Library {
     }
 
     /// The image of a photo, which is requested if it is not in memory. While a
-    /// changed photo is rendered again, this is still the earlier image.
+    /// changed photo is rendered again, this is still the earlier image. An edited
+    /// RAW is shown with its edits applied to the camera's picture until it has
+    /// been developed, which this asks for as well.
     pub fn image(&mut self, id: PhotoId, size: Size, look: Look) -> ImageState {
         let (Some(state), Some(&index)) = (self.states.get(&id), self.index.get(&id)) else {
             return ImageState::Missing;
         };
-        let look = state.look(look);
-        let mut image = self.memory.get((id, size, look));
-        if let Some((image, revision)) = &image
-            && *revision == state.image_revision
-        {
-            return ImageState::Ready(Arc::clone(image));
+        let revision = state.image_revision;
+        let look = match state.look(look) {
+            Look::Developed => Look::Edited,
+            look => look,
+        };
+        let mut found: Vec<_> = (self.looks(id, size, look).iter())
+            .filter_map(|&look| self.shown_image((id, size, look)))
+            .collect();
+        if let Some(at) = found.iter().position(|(_, shown)| *shown == revision) {
+            let image = found.swap_remove(at).0;
+            if look == Look::Edited {
+                self.request_developed(id, index, size);
+            }
+            return ImageState::Ready(image);
         }
+        // The one shown last.
+        let mut image = found.into_iter().max_by_key(|(_, shown)| *shown);
         if image.is_none() {
             // Edits that came or went may have changed which look is stored.
-            let other = match look {
-                Look::Edited => Look::Original,
-                Look::Original => Look::Edited,
+            let others: &[_] = match look {
+                Look::Original => &[Look::Developed, Look::Edited],
+                _ => &[Look::Original],
             };
-            let earlier = self.memory.get((id, size, other));
-            image = earlier.filter(|(_, revision)| *revision != state.image_revision);
+            let earlier = {
+                let images = self.tools.images();
+                let keys = others.iter().map(|&look| (id, size, look));
+                keys.filter_map(|key| Some((images.revision(key)?, key)))
+                    .filter(|(shown, _)| *shown != revision)
+                    .max_by_key(|(shown, _)| *shown)
+            };
+            image = earlier.and_then(|(_, key)| self.shown_image(key));
         }
-        let missing = match state.failed.get(&(size, look)) {
+        let missing = match self.states[&id].failed.get(&(size, look)) {
             Some(Problem::Photo(reason) | Problem::Passing(reason)) => {
                 return ImageState::Failed(reason.clone());
             }
@@ -469,22 +509,80 @@ impl Library {
         image.map_or(missing, |(image, _)| ImageState::Ready(image))
     }
 
+    /// Adds or removes images. Another thread frees them: that takes milliseconds,
+    /// and this one draws.
+    fn change_images(&self, change: impl FnOnce(&mut Memory)) {
+        let dropped = self.tools.exchange_images(change);
+        if !dropped.is_empty() {
+            let _ = self.trash.send(dropped);
+        }
+    }
+
+    /// An image from memory, which then stays there for now.
+    fn shown_image(&self, key: ImageKey) -> Option<(Arc<PixelBuf>, u64)> {
+        let mut images = self.tools.images();
+        if images.ask(key) {
+            self.tools.queue.set_held(images.held());
+        }
+        images.get(key)
+    }
+
     /// Says what the user is looking at. Work is done in this order: `focused`,
     /// `visible`, `near`, photos asked for otherwise, the rest of the folder.
     /// What was asked for before and is in none of the lists is dropped, so
     /// call this before `image`. Full images are kept only of `focused` and
-    /// `near` photos.
+    /// `near` photos, and those of `near` ones only if there is room.
+    ///
+    /// In the filmstrip, the photos next to the focused one are both `visible`, as
+    /// thumbnails, and `near`, which counts for their larger images.
     pub fn set_priority(
         &mut self,
         focused: Option<PhotoId>,
         visible: &[PhotoId],
         near: &[PhotoId],
     ) {
-        self.memory.retain(|(id, size, _)| {
-            size != Size::Full || focused == Some(id) || near.contains(&id)
+        // Among thumbnails, only the details of the focused photo may need it, and
+        // in the filmstrip its neighbors.
+        if self.show(focused, visible, near, near) && !visible.is_empty() {
+            let beside = near.iter().filter(|id| visible.contains(id));
+            let kept: Vec<_> = beside.chain(&focused).copied().collect();
+            self.tools.queue.drop_large_developing(&kept);
+        }
+    }
+
+    /// The same for photos that are on screen together. Those that are `sharp`,
+    /// among the `others`, keep their full images like the focused one.
+    pub fn set_compared(
+        &mut self,
+        focused: Option<PhotoId>,
+        others: &[PhotoId],
+        sharp: &[PhotoId],
+    ) {
+        self.show(focused, others, &[], sharp);
+    }
+
+    /// Whether this is news.
+    fn show(
+        &mut self,
+        focused: Option<PhotoId>,
+        visible: &[PhotoId],
+        near: &[PhotoId],
+        with_full: &[PhotoId],
+    ) -> bool {
+        let is_same = (focused, visible, near) == (self.focused, &self.visible[..], &self.near[..]);
+        // Before the queue learns of it, so that it knows how much room there is.
+        self.change_images(|images| {
+            images.begin_frame();
+            images.retain(|(id, size, _)| {
+                size != Size::Full || focused == Some(id) || with_full.contains(&id)
+            });
+            if !is_same {
+                let on_screen = focused.iter().chain(visible).copied();
+                images.set_shown(on_screen, near.iter().copied());
+            }
         });
-        if (focused, visible, near) == (self.focused, &self.visible[..], &self.near[..]) {
-            return;
+        if is_same {
+            return false;
         }
         self.focused = focused;
         self.visible = visible.to_vec();
@@ -502,11 +600,12 @@ impl Library {
             }
         }
         self.ratings.load_more();
+        true
     }
 
     /// How many bytes of images are kept in memory.
     pub fn memory_limit(&self) -> usize {
-        self.memory.limit()
+        self.tools.images().most()
     }
 
     /// Ratings and labels that could not be saved, and photos that could not be
@@ -711,5 +810,11 @@ impl Drop for Library {
     }
 }
 
+#[cfg(test)]
+mod every_pixel;
+#[cfg(test)]
+mod limits;
+#[cfg(test)]
+mod pace;
 #[cfg(test)]
 mod tests;

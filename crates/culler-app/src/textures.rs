@@ -22,6 +22,8 @@ const MIDDLE: u32 = 1280;
 /// How many images of 2560 pixels to ask for at a time, so that thumbnails that are
 /// scrolled to soon need not wait for all of them.
 const AT_A_TIME: usize = 2;
+/// The same for those developed from the RAW, which are made one by one anyway.
+const DEVELOPED_AT_A_TIME: usize = 1;
 /// The graphics chip mixes only four pixels, which is too few to shrink an image to
 /// less than half. Up to this size on screen, half a grid image is enough.
 const HALF: f32 = 256.0;
@@ -70,6 +72,8 @@ struct Entry {
     source: Weak<PixelBuf>,
     /// The state of the photo that it shows, if it was made by `refine`.
     revision: Option<u64>,
+    /// Whether that was developed from the RAW. Only known if made by `refine`.
+    is_developed: bool,
     last_frame: u64,
 }
 
@@ -86,6 +90,7 @@ pub struct Textures {
     /// Of this frame: how many of those are still to come, and whether a texture was
     /// made from one.
     awaited: usize,
+    developing: usize,
     has_refined: bool,
     memory_limit: Option<usize>,
 }
@@ -97,6 +102,7 @@ impl Textures {
         self.frame += 1;
         self.uploaded = 0;
         self.awaited = 0;
+        self.developing = 0;
         self.has_refined = false;
         self.halves_grid = grid_pixels <= HALF;
     }
@@ -164,7 +170,30 @@ impl Textures {
         look: Look,
         fine: Fine,
     ) {
-        if self.awaited >= AT_A_TIME || self.refined(library, id, look, fine).is_some() {
+        let now = library.image_revision(id);
+        let made = self.entries.get(&(id, fine.kind(), look));
+        let made = made.filter(|entry| entry.revision.is_some() && entry.revision == now);
+        let (is_made, is_final) = made.map_or((false, false), |it| (true, it.is_developed));
+        if is_final {
+            return;
+        }
+        let is_developed = library.is_shown_developed(id, Size::Large, look);
+        // A quick one would take the developed thumbnail's place with other colors.
+        let is_late = is_made || library.is_shown_developed(id, Size::Grid, look);
+        if is_late && !is_developed {
+            let has_room = self.developing < DEVELOPED_AT_A_TIME;
+            let is_better_coming = look != Look::Original
+                && library.awaits_developed(id, Size::Large)
+                && (!has_room || library.develop_large(id));
+            if is_better_coming && has_room {
+                self.developing += 1;
+                self.asked.insert(id);
+            }
+            if is_made || is_better_coming {
+                return;
+            }
+        }
+        if self.awaited >= AT_A_TIME {
             return;
         }
         let Some(image) = library.current_image(id, Size::Large, look) else {
@@ -193,6 +222,7 @@ impl Textures {
             texture: ctx.load_texture("photo", pixels, TextureOptions::LINEAR),
             source: Arc::downgrade(&image),
             revision: library.image_revision(id),
+            is_developed,
             last_frame: self.frame,
         };
         self.entries.insert((id, fine.kind(), look), entry);
@@ -263,6 +293,7 @@ impl Textures {
             texture: texture.clone(),
             source: Arc::downgrade(&image),
             revision: None,
+            is_developed: false,
             last_frame: self.frame,
         };
         self.entries.insert(key, entry);
@@ -270,11 +301,12 @@ impl Textures {
     }
 
     /// To be called after the last `get` of each frame. Frees what has not been
-    /// drawn for longest, if there is too much.
-    pub fn end_frame(&mut self) {
+    /// drawn for longest, if there is too much together with `others` bytes of
+    /// textures that are held elsewhere.
+    pub fn end_frame(&mut self, others: usize) {
         let limit = self.memory_limit.unwrap_or(MEMORY_LIMIT);
         let bytes = |entry: &Entry| entry.texture.byte_size();
-        let mut total: usize = self.entries.values().map(bytes).sum();
+        let mut total = others + self.entries.values().map(bytes).sum::<usize>();
         if total <= limit {
             return;
         }
@@ -473,6 +505,7 @@ pub(crate) mod tests {
                 texture,
                 source: Weak::new(),
                 revision: None,
+                is_developed: false,
                 last_frame: u64::from(id),
             };
             textures
@@ -485,11 +518,26 @@ pub(crate) mod tests {
             ids
         };
         textures.frame = 3;
-        textures.end_frame();
+        textures.end_frame(0);
         assert_eq!(left(&textures), [2, 3]);
+        textures.end_frame(100);
+        assert_eq!(left(&textures), [3], "together with other textures");
+        let texture = textures.entries[&(PhotoId(3), Kind::Of(Size::Grid), Look::Edited)]
+            .texture
+            .clone();
+        let entry = Entry {
+            texture,
+            source: Weak::new(),
+            revision: None,
+            is_developed: false,
+            last_frame: 2,
+        };
+        textures
+            .entries
+            .insert((PhotoId(2), Kind::Of(Size::Grid), Look::Edited), entry);
         // What is on screen stays, even if it is too much.
         textures.memory_limit = Some(1);
-        textures.end_frame();
+        textures.end_frame(0);
         assert_eq!(left(&textures), [3]);
     }
 }

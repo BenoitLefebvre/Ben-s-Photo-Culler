@@ -1,5 +1,7 @@
 //! "Thumbnails only": pictures close together, each as wide as its own shape.
 
+#[path = "support/raw.rs"]
+mod raw;
 mod support;
 #[path = "support/window.rs"]
 mod window;
@@ -945,6 +947,58 @@ fn nothing_large_is_asked_for_while_scrolling() {
     // Then it is.
     settle(&mut window);
     window.until("sharp pictures", |app| app.held_textures().1 > before);
+}
+
+/// A red JPEG in a RAW with gray sensor data, so that it is clear what is shown.
+#[test]
+fn an_edited_raw_becomes_sharp_as_developed_and_stays_so() {
+    const EDITS: &str =
+        r#"crs:ProcessVersion="15.4" crs:HasSettings="True" crs:Exposure2012="+0.50""#;
+    let fixture = Fixture::new();
+    let size = (1500, 1000);
+    let preview = jpeg(&RgbImage::from_pixel(600, 400, Rgb(RED)), None);
+    let camera = ["Canon", "Canon EOS R5 Mark II"];
+    let bytes = raw::dng_from(camera, size, |_, _| 9000, &preview, (600, 400));
+    for name in ["p000", "p001", "p002"] {
+        fixture.write(&format!("{name}.dng"), &bytes);
+        fixture.write(&format!("{name}.xmp"), sidecar(EDITS));
+    }
+    let mut window = at_twice_the_pixels(&fixture, LARGE, 3);
+    let middle = |window: &Window, name: &str| {
+        let cells = window.harness.query_all_by_role(Role::ListBoxOption);
+        let mut named = cells.map(|cell| (cell.accesskit_node().label().unwrap(), cell.rect()));
+        let (_, place) = named.find(|(label, _)| label.contains(name)).unwrap();
+        let spot = Rect::from_center_size(place.center(), vec2(4.0, 4.0));
+        Rect::from_min_max(spot.min * 2.0, spot.max * 2.0)
+    };
+    let places = ["p000", "p001", "p002"].map(|name| middle(&window, name));
+    let is_red = |[red, _, blue]: [u8; 3]| red / 2 > blue;
+    let mut developed = [false; 3];
+    let start = Instant::now();
+    let mut quiet = Instant::now();
+    while developed != [true; 3] || quiet.elapsed() < Duration::from_millis(1500) {
+        assert!(
+            start.elapsed() < LIMIT,
+            "not all are developed: {developed:?}"
+        );
+        window.harness.step();
+        for (place, was) in places.iter().zip(&mut developed) {
+            let is_camera = count(&mut window, *place, is_red) > 0;
+            assert!(!(*was && is_camera), "the camera's picture is back");
+            *was |= !is_camera;
+        }
+        if developed != [true; 3] || window.app().library.is_busy() {
+            quiet = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Sharp, and what they were made from is let go.
+    assert_eq!(window.app().held_textures().1, 3);
+    let ids = ["p000", "p001", "p002"].map(|name| window.id(name));
+    let library = &mut window.app().library;
+    let kept = ids.into_iter();
+    let kept = kept.filter(|&id| library.has_image(id, Size::Large, Look::Edited));
+    assert_eq!(kept.count(), 0);
 }
 
 /// One wide picture does not make all others finer than they need to be.

@@ -296,6 +296,13 @@ impl MarkTextures {
         painter.add(plain);
     }
 
+    /// The memory of its textures.
+    pub fn bytes(&self) -> usize {
+        let entries = self.entries.values();
+        let textures = entries.flat_map(|entry| entry.textures.values());
+        textures.map(TextureHandle::byte_size).sum()
+    }
+
     /// To be called after the last `paint` of each frame. Frees what it did not
     /// draw.
     pub fn end_frame(&mut self) {

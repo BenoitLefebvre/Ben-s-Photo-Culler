@@ -20,48 +20,35 @@ pub struct WhitePoint {
     pub tint: Option<f32>,
 }
 
-/// Applies the settings to a preview. `as_shot` is the camera's white balance;
-/// without it, white balance changes are left out.
-pub fn develop_preview(src: &PixelBuf, p: &Params, as_shot: Option<WhitePoint>) -> PixelBuf {
+/// Applies the settings to a preview, in place. `as_shot` is the camera's white
+/// balance; without it, white balance changes are left out.
+pub fn develop_preview(mut src: PixelBuf, p: &Params, as_shot: Option<WhitePoint>) -> PixelBuf {
     if p.is_identity() || src.rgb.is_empty() {
-        return src.clone();
+        return src;
     }
     let develop = Developer::new(p, as_shot);
-    let area = AreaTone::new(src, p, &develop);
+    let area = AreaTone::new(&src, p, &develop);
     let encode = encode_table();
     let width = src.width as usize;
 
-    let mut rgb = vec![0; src.rgb.len()];
-    rgb.par_chunks_exact_mut(width * 3)
-        .zip(src.rgb.par_chunks_exact(width * 3))
-        .enumerate()
-        .for_each(|(y, (out, row))| {
-            let gains = area.as_ref().map(|area| area.row(y));
-            for (x, (out, pixel)) in out
-                .as_chunks_mut::<3>()
-                .0
-                .iter_mut()
-                .zip(row.as_chunks::<3>().0)
-                .enumerate()
-            {
-                let mut c = develop.exposed(pixel);
-                if let Some(gains) = &gains {
-                    // Up to where the first channel is full: beyond that, the
-                    // others would catch up and the color would fade.
-                    let room = c[0].max(c[1]).max(c[2]).recip();
-                    let gain = gains.at(x, root_luma(c)).min(room);
-                    c = c.map(|v| (v * gain).min(1.0));
-                }
-                for (out, v) in out.iter_mut().zip(develop.finished(c)) {
-                    *out = encode[(v * TABLE_SIZE as f32 + 0.5) as usize];
-                }
+    let rows = src.rgb.par_chunks_exact_mut(width * 3).enumerate();
+    rows.for_each(|(y, row)| {
+        let gains = area.as_ref().map(|area| area.row(y));
+        for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let mut c = develop.exposed(pixel);
+            if let Some(gains) = &gains {
+                // Up to where the first channel is full: beyond that, the
+                // others would catch up and the color would fade.
+                let room = c[0].max(c[1]).max(c[2]).recip();
+                let gain = gains.at(x, root_luma(c)).min(room);
+                c = c.map(|v| (v * gain).min(1.0));
             }
-        });
-    PixelBuf {
-        width: src.width,
-        height: src.height,
-        rgb,
-    }
+            for (out, v) in pixel.iter_mut().zip(develop.finished(c)) {
+                *out = encode[(v * TABLE_SIZE as f32 + 0.5) as usize];
+            }
+        }
+    });
+    src
 }
 
 /// Everything that depends on the settings but not on the picture. Colors
@@ -126,11 +113,11 @@ impl Developer {
 }
 
 /// A -100 to 100 slider as -1 to 1.
-fn unit(slider: f32) -> f32 {
+pub(crate) fn unit(slider: f32) -> f32 {
     (slider / 100.0).clamp(-1.0, 1.0)
 }
 
-fn decode(v: f32) -> f32 {
+pub(crate) fn decode(v: f32) -> f32 {
     if v <= 0.04045 {
         v / 12.92
     } else {
@@ -138,7 +125,7 @@ fn decode(v: f32) -> f32 {
     }
 }
 
-fn encode(v: f32) -> f32 {
+pub(crate) fn encode(v: f32) -> f32 {
     if v <= 0.0031308 {
         v * 12.92
     } else {
@@ -147,7 +134,7 @@ fn encode(v: f32) -> f32 {
 }
 
 /// From the square root of linear light to stored levels.
-fn encode_table() -> Vec<u8> {
+pub(crate) fn encode_table() -> Vec<u8> {
     (0..=TABLE_SIZE)
         .map(|i| i as f32 / TABLE_SIZE as f32)
         .map(|v| (encode(v * v) * 255.0).round() as u8)
@@ -162,7 +149,7 @@ fn root_luma(c: [f32; 3]) -> f32 {
     luma(c.map(|v| v * v)).sqrt()
 }
 
-const TABLE_SIZE: usize = 4096;
+pub(crate) const TABLE_SIZE: usize = 4096;
 
 /// A function from 0..1 to 0..1.
 struct Table(Vec<f32>);
@@ -224,7 +211,7 @@ fn expose(v: f32, gain: f32) -> f32 {
 
 /// The four regions of the parametric curve. Each reaches over its
 /// neighbor, as in Lightroom.
-fn parametric(v: f32, p: &Parametric) -> f32 {
+pub(crate) fn parametric(v: f32, p: &Parametric) -> f32 {
     let mut splits = p.splits.map(|s| (s / 100.0).clamp(0.01, 0.99));
     splits.sort_by(f32::total_cmp);
     [
@@ -243,13 +230,13 @@ fn parametric(v: f32, p: &Parametric) -> f32 {
 
 /// A smooth curve through points that never overshoots them. With fewer than
 /// two points it is a straight line.
-struct PointCurve {
+pub(crate) struct PointCurve {
     /// Position, value and slope.
     knots: Vec<(f32, f32, f32)>,
 }
 
 impl PointCurve {
-    fn new(points: &[(f32, f32)]) -> PointCurve {
+    pub(crate) fn new(points: &[(f32, f32)]) -> PointCurve {
         let mut points: Vec<_> = points
             .iter()
             .map(|(x, y)| ((x / 255.0).clamp(0.0, 1.0), (y / 255.0).clamp(0.0, 1.0)))
@@ -278,7 +265,7 @@ impl PointCurve {
         PointCurve { knots }
     }
 
-    fn at(&self, v: f32) -> f32 {
+    pub(crate) fn at(&self, v: f32) -> f32 {
         let next = self.knots.partition_point(|k| k.0 <= v);
         let (a, b) = match (next.checked_sub(1), self.knots.get(next)) {
             (Some(i), Some(b)) => (self.knots[i], b),
@@ -317,6 +304,19 @@ fn white_balance(p: &Params, as_shot: WhitePoint) -> [f32; 3] {
 /// The color of the light that a temperature and tint describe, in linear
 /// Display P3.
 fn light(kelvin: f32, tint: f32) -> [f32; 3] {
+    let (x, z) = light_xz(kelvin, tint);
+    [
+        2.493_497 * x - 0.931_383_6 - 0.402_710_8 * z,
+        -0.829_489 * x + 1.762_664 + 0.023_624_7 * z,
+        0.035_845_8 * x - 0.076_172_4 + 0.956_884_5 * z,
+    ]
+    // Candle light has next to no blue.
+    .map(|v| v.max(0.05))
+}
+
+/// The same light as X and Z in CIE XYZ, for a Y of 1. Temperature and tint
+/// are limited to what Lightroom offers.
+pub(crate) fn light_xz(kelvin: f32, tint: f32) -> (f32, f32) {
     // Krystek's approximation of black body light in CIE 1960 (u, v).
     let black_body = |t: f32| {
         let u = (0.860_117_76 + 1.541_182_5e-4 * t + 1.286_412e-7 * t * t)
@@ -336,14 +336,7 @@ fn light(kelvin: f32, tint: f32) -> [f32; 3] {
 
     let scale = 2.0 * u - 8.0 * v + 4.0;
     let (x, y) = (3.0 * u / scale, 2.0 * v / scale);
-    let (x, z) = (x / y, (1.0 - x - y) / y);
-    [
-        2.493_497 * x - 0.931_383_6 - 0.402_710_8 * z,
-        -0.829_489 * x + 1.762_664 + 0.023_624_7 * z,
-        0.035_845_8 * x - 0.076_172_4 + 0.956_884_5 * z,
-    ]
-    // Candle light has next to no blue.
-    .map(|v| v.max(0.05))
+    (x / y, (1.0 - x - y) / y)
 }
 
 /// Highlights and shadows. They follow the brightness of the area around a
@@ -491,7 +484,7 @@ fn area_gain(v: f32, shadows: f32, highlights: f32) -> f32 {
 }
 
 /// The mean of the square around each cell, cut off at the borders.
-fn box_blur(values: &[f32], width: usize, radius: usize) -> Vec<f32> {
+pub(crate) fn box_blur(values: &[f32], width: usize, radius: usize) -> Vec<f32> {
     let across: Vec<f32> = values
         .chunks_exact(width)
         .flat_map(|row| running_mean(row.iter().copied(), radius))
@@ -519,14 +512,14 @@ fn running_mean(values: impl Iterator<Item = f32>, radius: usize) -> Vec<f32> {
 }
 
 /// Vibrance, saturation and the color mixer.
-struct ColorEdit {
+pub(crate) struct ColorEdit {
     saturation: f32,
     vibrance: f32,
     mixer: Option<[Hsl; 8]>,
 }
 
 impl ColorEdit {
-    fn new(p: &Params) -> Option<ColorEdit> {
+    pub(crate) fn new(p: &Params) -> Option<ColorEdit> {
         let mixer = p.hsl.map(|h| Hsl {
             hue: unit(h.hue),
             saturation: unit(h.saturation),
@@ -541,7 +534,7 @@ impl ColorEdit {
         is_used.then_some(edit)
     }
 
-    fn apply(&self, mut c: [f32; 3]) -> [f32; 3] {
+    pub(crate) fn apply(&self, mut c: [f32; 3]) -> [f32; 3] {
         let max = c[0].max(c[1]).max(c[2]);
         let min = c[0].min(c[1]).min(c[2]);
         if max == min {
@@ -649,7 +642,7 @@ mod tests {
     }
 
     fn develop(src: &PixelBuf, p: &Params) -> PixelBuf {
-        let out = develop_preview(src, p, None);
+        let out = develop_preview(src.clone(), p, None);
         assert_eq!((out.width, out.height), (src.width, src.height));
         assert_eq!(out.rgb.len(), src.rgb.len());
         out
@@ -664,7 +657,7 @@ mod tests {
     }
 
     fn color_at(src: [u8; 3], p: &Params, as_shot: Option<WhitePoint>) -> [f32; 3] {
-        let out = develop_preview(&flat(src), p, as_shot);
+        let out = develop_preview(flat(src), p, as_shot);
         [0, 1, 2].map(|i| f32::from(out.rgb[i]))
     }
 
@@ -991,7 +984,7 @@ mod tests {
                 ..Params::default()
             };
             for src in [ramp(), flat(SKIN), flat([3, 200, 90])] {
-                let out = develop_preview(&src, &same, as_shot);
+                let out = develop_preview(src.clone(), &same, as_shot);
                 let close = src
                     .rgb
                     .iter()
@@ -1152,5 +1145,24 @@ mod tests {
     fn empty_image_stays_empty() {
         let p = set(|p| &mut p.shadows, 50.0);
         assert_eq!(develop(&PixelBuf::default(), &p), PixelBuf::default());
+    }
+
+    /// Fixed numbers, from before RAW photos used the same light.
+    #[test]
+    fn the_light_of_a_white_balance_stays() {
+        let expected = [
+            (1000.0, 0.0, [2.187_376_5, 0.709_145_8, 0.108_503_16]),
+            (2000.0, 10.0, [2.174_099, 0.718_721, 0.063_308_42]),
+            (3000.0, -20.0, [1.643_146_5, 0.852_517_1, 0.429_355_14]),
+            (5273.0, 23.0, [1.069_614_8, 1.005_385_2, 0.751_973_6]),
+            (9000.0, 200.0, [0.388_058_9, 1.212_175, 0.916_117_37]),
+            (60000.0, -150.0, [1.495_827, 0.709_933_46, 2.098_773_5]),
+        ];
+        for (kelvin, tint, expected) in expected {
+            for (found, expected) in light(kelvin, tint).iter().zip(expected) {
+                let off: f32 = found - expected;
+                assert!(off.abs() < 2e-6, "{found} for {expected} at {kelvin}");
+            }
+        }
     }
 }

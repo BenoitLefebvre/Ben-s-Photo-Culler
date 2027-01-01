@@ -8,19 +8,30 @@ mod client;
 mod color;
 mod decode;
 mod embedded;
+mod fill;
 mod focus;
 mod heif;
 mod helper;
 mod iptc;
+mod kept;
 mod meta;
+mod pages;
 mod protocol;
 mod psd;
 pub mod raw;
+mod sensor;
 mod sharpness;
 mod tiff;
 
-pub use client::DecoderPool;
+pub use client::{DecoderPool, Measured, Modest};
+pub use decode::{LARGE as LARGE_IMAGE, gray::ENOUGH as SHARPNESS_EDGE, usual_bytes};
 pub use helper::helper_main;
+pub use kept::{KeepError, KeptRaw};
+pub use pages::{returnable, returnable_size};
+pub use sensor::{
+    FileStamp, MAX_PIECE, MAX_SENSOR_PART, NEARLY_FULL, SENSOR_BLACK, SENSOR_RANGE, Sensor,
+    SensorBuf, clipped_level,
+};
 pub use sharpness::{GrayPicture, Sharpness, sharpness};
 
 /// Tightly packed 8-bit RGB pixels.
@@ -78,12 +89,17 @@ pub struct RawInfo {
     pub as_shot_kelvin: Option<f32>,
     /// The tint, on Adobe's scale.
     pub as_shot_tint: Option<f32>,
+    /// XYZ (D65) to the sensor's colors; zeros if unknown.
+    pub cam_xyz: [[f32; 3]; 3],
     /// Previews without a color profile are in Adobe RGB, not sRGB.
     pub adobe_rgb: bool,
     /// The part of the image that the camera calls the photo.
     pub frame: Frame,
     /// The sensor has no color filters.
     pub is_monochrome: bool,
+    /// Size of the stored sensor data, with the parts that see no light.
+    pub raw_width: u32,
+    pub raw_height: u32,
 }
 
 /// A rectangle inside a decoded RAW image, in full-resolution pixels.
@@ -93,6 +109,16 @@ pub struct Frame {
     pub top: u32,
     pub width: u32,
     pub height: u32,
+}
+
+impl Frame {
+    /// Whether it has pixels and all of them are in an image of this size.
+    pub fn is_inside(&self, (width, height): (u32, u32)) -> bool {
+        let fits = |start: u32, length: u32, limit: u32| {
+            length > 0 && start.checked_add(length).is_some_and(|end| end <= limit)
+        };
+        fits(self.left, self.width, width) && fits(self.top, self.height, height)
+    }
 }
 
 /// How much of a photo to decode.

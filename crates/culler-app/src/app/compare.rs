@@ -33,6 +33,16 @@ pub(crate) struct CompareState {
     is_open: bool,
 }
 
+impl CompareState {
+    /// The memory of all tiles on the graphics chip.
+    pub fn texture_bytes(&self) -> usize {
+        let panes = self.panes.iter();
+        panes
+            .map(|pane| pane.large.bytes() + pane.full.bytes())
+            .sum()
+    }
+}
+
 impl CullerApp {
     /// The photos side by side, for tests.
     #[doc(hidden)]

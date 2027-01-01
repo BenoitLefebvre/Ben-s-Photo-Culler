@@ -159,6 +159,13 @@ impl Tiles {
         self.earlier = None;
     }
 
+    /// The memory of its textures.
+    pub fn bytes(&self) -> usize {
+        let sets = self.current.iter().chain(&self.earlier);
+        let textures = sets.flat_map(|set| set.tiles.values());
+        textures.map(TextureHandle::byte_size).sum()
+    }
+
     /// Whether something of it is drawn.
     pub fn is_shown(&self) -> bool {
         let mut sets = self.current.iter().chain(&self.earlier);
@@ -309,6 +316,11 @@ mod tests {
         let part = Rect::from_min_max(pos2(0.0, 0.0), pos2(0.2, 0.2));
         assert!(tiles.update(&ctx, &image, 1.0, part, true));
         assert_eq!(tiles.count(), 2);
+        // Four bytes for each pixel.
+        let sets = tiles.current.iter();
+        let sizes = sets.flat_map(|set| set.tiles.values().map(TextureHandle::resolution));
+        let pixels: usize = sizes.map(|[width, height]| width * height).sum();
+        assert_eq!(tiles.bytes(), pixels * 4);
         // Far away, the first ones are freed.
         let part = Rect::from_min_max(pos2(0.8, 0.8), pos2(1.0, 1.0));
         assert!(tiles.update(&ctx, &image, 1.0, part, true));

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use culler_core::{CameraKey, Correction, FileKind, Photo, PhotoId, Reading, Sidecar};
-use culler_develop::{Geometry, output_size};
+use culler_develop::{Geometry, is_developed, output_size};
 use culler_image::{Metadata, Sharpness};
 use culler_xmp::{XmpData, merge};
 
@@ -15,6 +15,13 @@ use super::clocks::set_time;
 use crate::files::FileEvent;
 use crate::jobs::{Finished, Job, Look, Made, Problem, Recipe, Size, Source, Task};
 use crate::watch::Changes;
+
+/// Whether RAW photos of this camera can be developed. `culler_develop` goes by
+/// the model alone, and this has the make before it.
+fn is_developed_name(camera: &str) -> bool {
+    let model = camera.split_once(' ').map_or(camera, |(_, model)| model);
+    is_developed(model)
+}
 
 /// What `Library` knows about a photo besides [`Photo`].
 pub(super) struct State {
@@ -43,6 +50,10 @@ pub(super) struct State {
     retried: HashSet<Task>,
     /// The thumbnail has been made, or cannot be, or there was no room for it.
     pub is_filled: bool,
+    /// The same for the one developed from the RAW.
+    pub is_developed_filled: bool,
+    /// The current file cannot be developed from the RAW, whatever the edits.
+    is_undevelopable: bool,
     /// Some image of the current file could be made.
     is_shown: bool,
     /// The warning of the folder scan.
@@ -87,6 +98,23 @@ impl State {
         }
     }
 
+    /// Whether the edits are worth developing the RAW, which is possible as far as
+    /// is known. That needs the metadata.
+    pub(super) fn is_developable(&self, kind: FileKind) -> bool {
+        self.has_raw_edits(kind)
+            && self.read == Some(Ok(()))
+            && (self.metadata.as_ref()).is_some_and(|metadata| is_developed_name(&metadata.camera))
+    }
+
+    /// The same, but it may not be known yet.
+    pub(super) fn may_be_developable(&self, kind: FileKind) -> bool {
+        self.is_developable(kind) || (self.has_raw_edits(kind) && self.read.is_none())
+    }
+
+    fn has_raw_edits(&self, kind: FileKind) -> bool {
+        kind == FileKind::Raw && self.recipe.params.is_some() && !self.is_undevelopable
+    }
+
     /// The photo has to be read and decoded again. Until then, the earlier image
     /// and metadata stay.
     pub(super) fn start_over(&mut self, revision: u64) {
@@ -97,6 +125,8 @@ impl State {
         self.retried.clear();
         self.failed.clear();
         self.is_filled = false;
+        self.is_developed_filled = false;
+        self.is_undevelopable = false;
         self.is_shown = false;
     }
 
@@ -104,7 +134,8 @@ impl State {
     /// the photo's.
     pub(super) fn has_own_problem(&self) -> bool {
         let is_own = |it: &Problem| matches!(it, Problem::Photo(_) | Problem::Passing(_));
-        let mut failed = self.failed.iter();
+        // Without a developed one, the photo is shown all the same.
+        let mut failed = (self.failed.iter()).filter(|((_, look), _)| *look != Look::Developed);
         matches!(&self.read, Some(Err(problem)) if is_own(problem))
             || failed.any(|((size, _), problem)| *size == Size::Grid && is_own(problem))
     }
@@ -125,12 +156,15 @@ impl State {
             .take_if(|r| r.as_ref().is_err_and(|p| !is_final(Task::Metadata, p)));
         self.sharpness
             .take_if(|s| s.as_ref().is_err_and(|p| !is_final(Task::Sharpness, p)));
-        let count = self.failed.len();
-        self.failed
-            .retain(|&(size, look), problem| is_final(Task::Image(size, look), problem));
-        if self.failed.len() < count {
-            self.is_filled = false;
-        }
+        let (is_filled, is_developed_filled) = (&mut self.is_filled, &mut self.is_developed_filled);
+        self.failed.retain(|&(size, look), problem| {
+            let stays = is_final(Task::Image(size, look), problem);
+            match look {
+                Look::Developed => *is_developed_filled &= stays,
+                _ => *is_filled &= stays,
+            }
+            stays
+        });
     }
 }
 
@@ -341,6 +375,31 @@ impl Library {
             return false;
         };
         let is_doubtful = self.is_doubtful(job.photo, result.is_err());
+        if let Ok(Made::Pixels { image, facts, look }) = &result {
+            let state = self.states.get(&job.photo);
+            let is_right = !is_doubtful
+                && state.is_some_and(|state| {
+                    state.image_revision == job.revision && state.source.path == job.source.path
+                });
+            // At once, so that nobody takes its room in between.
+            self.change_images(|images| {
+                images.arrived(facts.bytes_with(image));
+                let key = |look| (job.photo, size, look);
+                let developed = images.revision(key(Look::Developed));
+                // The better one takes the place of the other, or that would be
+                // shown again if this one had to go.
+                let is_late = *look == Look::Edited && developed == Some(job.revision);
+                if is_right && !is_late {
+                    match look {
+                        Look::Developed => images.remove(key(Look::Edited)),
+                        // That one is of older edits.
+                        Look::Edited => images.remove(key(Look::Developed)),
+                        Look::Original => {}
+                    }
+                    images.insert(key(*look), Arc::clone(image), facts.clone(), job.revision);
+                }
+            });
+        }
         let current = self.states.get_mut(&job.photo);
         let Some(state) = current.filter(|state| state.image_revision == job.revision) else {
             return false;
@@ -356,16 +415,20 @@ impl Library {
             return false;
         }
         let photo = &mut self.photos[self.index[&job.photo]];
-        state.is_filled |= job.fill;
+        match look {
+            // The large one brings the thumbnail.
+            Look::Developed => {
+                let is_made = matches!(result, Ok(Made::Pixels { .. } | Made::Unseen));
+                state.is_developed_filled |= job.fill || (size == Size::Large && is_made);
+            }
+            _ => state.is_filled |= job.fill,
+        }
         match result {
             Ok(Made::Skipped) => {}
-            Ok(made) => {
+            Ok(Made::NotDevelopable) => state.is_undevelopable = true,
+            Ok(_) => {
                 state.is_shown = true;
                 photo.problem = None;
-                if let Made::Pixels(image, facts) = made {
-                    self.memory
-                        .insert((job.photo, size, look), image, facts, job.revision);
-                }
                 if decoded {
                     self.decoder_works();
                 }
@@ -374,7 +437,7 @@ impl Library {
                 match &problem {
                     // A photo with a thumbnail can be shown after all.
                     Problem::Photo(reason) | Problem::Passing(reason)
-                        if !state.is_shown && size != Size::Full =>
+                        if !state.is_shown && size != Size::Full && look != Look::Developed =>
                     {
                         photo.problem = Some(reason.clone());
                     }
@@ -512,6 +575,8 @@ impl Library {
                 failed: HashMap::new(),
                 retried: HashSet::new(),
                 is_filled: false,
+                is_developed_filled: false,
+                is_undevelopable: false,
                 is_shown: false,
                 scan_warning: photo.sidecar_problem.take(),
             };
@@ -581,7 +646,7 @@ impl Library {
         }
         let states = &self.states;
         self.photos.retain(|photo| states.contains_key(&photo.id));
-        self.memory.retain(|(id, ..)| states.contains_key(&id));
+        self.change_images(|images| images.retain(|(id, ..)| states.contains_key(&id)));
         self.photos.sort_by(|a, b| a.primary.cmp(&b.primary));
         let ids = self.photos.iter().map(|photo| photo.id);
         self.index = ids.zip(0..).collect();
@@ -663,23 +728,49 @@ impl Library {
             state.image_revision = revision;
             state.failed.clear();
             state.is_filled = false;
+            state.is_developed_filled = false;
         }
         self.spare_unrejected(id);
     }
 
+    /// Makes thumbnails again that had to go for an image with every pixel.
+    pub(super) fn refill(&mut self) {
+        let missing = self.tools.cache.take_missing();
+        let here = missing
+            .iter()
+            .filter(|source| Arc::ptr_eq(&source.root, &self.root));
+        let ids: HashSet<_> = here
+            .filter_map(|source| self.ids.get(&source.path))
+            .collect();
+        for id in ids.into_iter().copied().collect::<Vec<_>>() {
+            if let Some(state) = self.states.get_mut(&id) {
+                state.is_filled = false;
+                state.is_developed_filled = false;
+                self.fill(id);
+            }
+        }
+    }
+
     /// Queues what every photo needs, whether it is on screen or not: the
-    /// metadata, the thumbnail and, if somebody wants to know, the sharpness.
+    /// metadata, the thumbnail, also as developed from the RAW, and the sharpness
+    /// if somebody wants to know. The last two come after all quick work of the
+    /// folder.
     pub(super) fn fill(&mut self, id: PhotoId) {
         let (Some(&index), Some(state)) = (self.index.get(&id), self.states.get(&id)) else {
             return;
         };
         let look = state.look(Look::Edited);
         let is_filled = state.is_filled;
+        let is_developing =
+            state.is_developable(self.photos[index].kind) && !state.is_developed_filled;
         if state.read.is_none() {
             self.request(id, index, Task::Metadata, false);
         }
         if !is_filled {
             self.request(id, index, Task::Image(Size::Grid, look), false);
+        }
+        if is_developing {
+            self.request(id, index, Task::Image(Size::Grid, Look::Developed), false);
         }
         self.measure(id);
     }
@@ -712,10 +803,14 @@ impl Library {
             },
             fill: match task {
                 Task::Metadata | Task::Sharpness => true,
-                Task::Image(size, look) => size == Size::Grid && look == state.look(Look::Edited),
+                Task::Image(size, look) => {
+                    let is_shown = [state.look(Look::Edited), Look::Developed].contains(&look);
+                    size == Size::Grid && is_shown
+                }
             },
             source: Arc::clone(&state.source),
             recipe: Arc::clone(&state.recipe),
+            needs: 0,
             dimensions: state
                 .metadata
                 .as_ref()

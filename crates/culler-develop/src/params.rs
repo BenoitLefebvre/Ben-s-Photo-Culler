@@ -22,6 +22,34 @@ pub struct Params {
     pub channel_curves: [Vec<(f32, f32)>; 3],
     /// Red, orange, yellow, green, aqua, blue, purple, magenta.
     pub hsl: [Hsl; 8],
+    /// Only for RAW photos that are developed from their sensor data. A JPEG
+    /// made by the camera is sharp already.
+    pub sharpening: Sharpening,
+}
+
+/// Starts as Lightroom does with a RAW photo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sharpening {
+    /// From 0 to 150.
+    pub amount: f32,
+    /// In pixels of the full photo, from 0.5 to 3.
+    pub radius: f32,
+    /// From 0 to 100: how much grain and texture are sharpened like edges,
+    /// and how little strong edges are held back.
+    pub detail: f32,
+    /// From 0 to 100: how far flat areas are left alone.
+    pub masking: f32,
+}
+
+impl Default for Sharpening {
+    fn default() -> Self {
+        Self {
+            amount: 40.0,
+            radius: 1.0,
+            detail: 25.0,
+            masking: 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,6 +91,7 @@ impl Params {
 
     fn read(d: &Develop) -> Params {
         let number = |name: &str| d.number(name).unwrap_or(0.0);
+        let usual = Sharpening::default();
         let curve = |name: &str| {
             let points = d.curves.get(name).cloned().unwrap_or_default();
             if is_straight(&points) { vec![] } else { points }
@@ -112,6 +141,12 @@ impl Params {
                 saturation: number(&format!("SaturationAdjustment{color}")),
                 luminance: number(&format!("LuminanceAdjustment{color}")),
             }),
+            sharpening: Sharpening {
+                amount: d.number("Sharpness").unwrap_or(usual.amount),
+                radius: d.number("SharpenRadius").unwrap_or(usual.radius),
+                detail: d.number("SharpenDetail").unwrap_or(usual.detail),
+                masking: d.number("SharpenEdgeMasking").unwrap_or(usual.masking),
+            },
         }
     }
 
@@ -346,7 +381,7 @@ pub fn not_shown(d: &Develop) -> Vec<&'static str> {
         (LENS_BLUR, d.has_ai),
         (CREATIVE_LOOK, creative_look),
         (BLACK_AND_WHITE, is_grayscale(d)),
-        ("Sharpening", is_sharpened(d)),
+        (SHARPENING, is_sharpened(d)),
     ]
     .into_iter()
     .chain(
@@ -368,6 +403,9 @@ pub fn not_shown(d: &Develop) -> Vec<&'static str> {
     }
     names
 }
+
+/// Its name in `not_shown`, though pictures developed from the RAW do show it.
+pub const SHARPENING: &str = "Sharpening";
 
 /// The look Lightroom gives every photo. Previews resemble it.
 const DEFAULT_LOOK: &str = "Adobe Color";
@@ -461,6 +499,31 @@ mod tests {
             p.channel_curves[1] = curve;
             assert!(p.is_identity());
         }
+    }
+
+    #[test]
+    fn sharpening_is_read_but_is_not_an_edit() {
+        let mut d = defaults();
+        for (name, value) in [
+            ("Sharpness", "75"),
+            ("SharpenRadius", "+1.6"),
+            ("SharpenDetail", "10"),
+            ("SharpenEdgeMasking", "60"),
+        ] {
+            d.fields.insert(name.into(), value.into());
+        }
+        let p = Params::from_develop(&d);
+        let expected = Sharpening {
+            amount: 75.0,
+            radius: 1.6,
+            detail: 10.0,
+            masking: 60.0,
+        };
+        assert_eq!(p.sharpening, expected);
+        // The camera's JPEG stays as it is.
+        assert!(p.is_identity());
+        let off = Params::from_develop(&with("Sharpness", "0"));
+        assert_eq!(off.sharpening.amount, 0.0);
     }
 
     #[test]

@@ -70,8 +70,9 @@ impl Library {
     ) -> Option<(Arc<Marks>, Origin)> {
         sizes.iter().find_map(|&size| {
             self.current_image(id, size, look)?;
-            let look = self.states.get(&id)?.look(look);
-            let facts = self.memory.facts((id, size, look))?;
+            let look = self.current_look(id, size, look)?;
+            let images = self.tools.images();
+            let facts = images.facts((id, size, look))?;
             Some((Arc::clone(facts.marks.as_ref()?), facts.origin))
         })
     }
@@ -85,8 +86,9 @@ impl Library {
 
     /// What an image in memory was made from.
     pub fn origin(&self, id: PhotoId, size: Size, look: Look) -> Option<Origin> {
-        let state = self.states.get(&id)?;
-        let facts = self.memory.facts((id, size, state.look(look)))?;
+        let look = self.current_look(id, size, look)?;
+        let images = self.tools.images();
+        let facts = images.facts((id, size, look))?;
         Some(facts.origin)
     }
 
@@ -112,9 +114,8 @@ impl Library {
     /// An image that is in memory and shows the photo as it is now. Unlike
     /// `image`, this does not ask for it, and gives no earlier one.
     pub fn current_image(&mut self, id: PhotoId, size: Size, look: Look) -> Option<Arc<PixelBuf>> {
-        let state = self.states.get(&id)?;
-        let (image, revision) = self.memory.get((id, size, state.look(look)))?;
-        (revision == state.image_revision).then_some(image)
+        let look = self.current_look(id, size, look)?;
+        Some(self.shown_image((id, size, look))?.0)
     }
 
     /// Another number for each state of the photo that changes how it looks.
@@ -135,9 +136,12 @@ impl Library {
         if self.focused == Some(id) || self.near.contains(&id) {
             return;
         }
-        if let Some(state) = self.states.get(&id) {
-            self.memory.remove((id, size, state.look(look)));
-        }
+        let looks = self.looks(id, size, look);
+        self.change_images(|images| {
+            for &look in looks {
+                images.remove((id, size, look));
+            }
+        });
     }
 
     /// As if the file and its sidecar said so.
@@ -173,20 +177,25 @@ impl Library {
             origin: Origin::File,
             marks: None,
         };
-        self.memory.insert(key, Arc::new(image), facts, revision);
+        self.change_images(|images| images.insert(key, Arc::new(image), facts, revision));
     }
 
     /// Whether an image is in memory, without asking for it. For tests.
     #[doc(hidden)]
     pub fn has_image(&mut self, id: PhotoId, size: Size, look: Look) -> bool {
-        let look = self.states.get(&id).map_or(look, |state| state.look(look));
-        self.memory.get((id, size, look)).is_some()
+        let looks = self.looks(id, size, look).iter();
+        let images = self.tools.images();
+        let mut keys = looks.map(|&look| (id, size, look));
+        keys.any(|key| images.revision(key).is_some())
     }
 
     /// Whether an image has been asked for and is not here yet. For tests.
     #[doc(hidden)]
     pub fn is_on_its_way(&self, id: PhotoId, size: Size, look: Look) -> bool {
-        let look = self.states.get(&id).map_or(look, |state| state.look(look));
+        let look = match (self.states.get(&id), look) {
+            (Some(state), Look::Edited) => state.look(look),
+            _ => look,
+        };
         self.tools.queue.contains(id, Task::Image(size, look))
     }
 

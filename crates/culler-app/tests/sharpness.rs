@@ -8,6 +8,7 @@ use culler_app::files::{How, Order, TrashCan};
 use culler_core::files::OnClash;
 use culler_core::{Section, Sharpness as Shown, Value, scan};
 use culler_image::Sharpness::{self, Blurred, NotSure, Sharp};
+use culler_image::{DecoderPool, Measured};
 use eframe::egui::{Key, accesskit::Role};
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::sharp::{discs, turned, without_focus};
@@ -67,6 +68,33 @@ fn every_photo_gets_its_answer() {
     assert_eq!(found, expected);
     let after = ["/d.jpg", "/e.jpg"].map(|name| recorder.requests(name));
     assert_eq!(after, before, "there is nothing to measure");
+}
+
+/// So that the app can plan with what it takes.
+#[test]
+fn a_modest_request_says_what_a_large_photo_needs() {
+    let fixture = Fixture::new();
+    let bytes = discs(BLUR);
+    let pool = DecoderPool::new(DECODER.into(), 1);
+    let small = fixture.write("small.jpg", &bytes);
+    let length = bytes.len() as u64;
+    let measured = pool.modest_sharpness(&small, u64::MAX).unwrap();
+    assert_eq!(measured, Measured::Sharpness(Blurred));
+    let Ok(Measured::Needs(needs)) = pool.modest_sharpness(&small, length) else {
+        panic!("expected it to be refused");
+    };
+    assert!(needs > length);
+    let measured = pool.modest_sharpness(&small, needs).unwrap();
+    assert_eq!(measured, Measured::Sharpness(Blurred));
+    // The length of the file counts too.
+    let large = fixture.write("large.jpg", &bytes);
+    let file = std::fs::File::options().write(true).open(&large).unwrap();
+    file.set_len(310_000_000).unwrap();
+    let Ok(Measured::Needs(needs)) = pool.modest_sharpness(&large, u64::MAX) else {
+        panic!("expected it to be refused");
+    };
+    assert!(needs >= 310_000_000);
+    assert_eq!(pool.sharpness(&large).unwrap(), Blurred);
 }
 
 #[test]

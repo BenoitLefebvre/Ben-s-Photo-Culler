@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 blake3 = "1"
 block2 = "0.6"
+bytemuck = "1"
 cc = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossbeam-channel = "0.5"

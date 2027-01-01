@@ -4,7 +4,7 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Local};
 use culler_core::{Correction, Photo};
-use culler_develop::{Params, not_shown};
+use culler_develop::{Params, SHARPENING, not_shown};
 use culler_image::Metadata;
 use culler_xmp::Develop;
 
@@ -106,8 +106,9 @@ pub fn other_tags(metadata: &Metadata) -> Vec<&(String, String)> {
         .collect()
 }
 
-/// The edits that the picture shows, and the names of those that it does not.
-pub fn edits(develop: &Develop) -> (Vec<Row>, Vec<&'static str>) {
+/// The edits that the picture shows, and the names of those that it does not. One
+/// that `is_developed` from the RAW is sharpened too.
+pub fn edits(develop: &Develop, is_developed: bool) -> (Vec<Row>, Vec<&'static str>) {
     let params = Params::from_develop(develop);
     let mut rows = Vec::new();
     let mut add = |name, value: f32, digits: usize| {
@@ -146,7 +147,9 @@ pub fn edits(develop: &Develop) -> (Vec<Row>, Vec<&'static str>) {
         };
         rows.push(("Crop", text));
     }
-    (rows, not_shown(develop))
+    let mut hidden = not_shown(develop);
+    hidden.retain(|&name| !(is_developed && name == SHARPENING));
+    (rows, hidden)
 }
 
 fn exposure(value: f32) -> String {
@@ -300,16 +303,19 @@ mod tests {
             ("ProcessVersion", "15.4"),
             ("Exposure2012", "+0.60"),
             ("Shadows2012", "-20"),
+            ("Sharpness", "60"),
         ] {
             develop.fields.insert(name.into(), value.into());
         }
-        let (rows, hidden) = edits(&develop);
+        let (rows, hidden) = edits(&develop, false);
         let expected = [
             ("Exposure", "+0.60"),
             ("Shadows", "-20"),
             ("Crop", "Yes, turned by -1.2°"),
         ];
         assert_eq!(rows, expected.map(|(name, value)| (name, value.to_owned())));
-        assert_eq!(hidden, ["Masks"]);
+        assert_eq!(hidden, ["Masks", "Sharpening"]);
+        // Only what is developed from the RAW is sharpened.
+        assert_eq!(edits(&develop, true), (rows, vec!["Masks"]));
     }
 }
