@@ -371,6 +371,12 @@ pub fn uses_lens_profile(d: &Develop) -> bool {
     d.number("LensProfileEnable") == Some(1.0)
 }
 
+/// Whether Lightroom takes away the colored edges that the lens makes by drawing red
+/// and blue larger or smaller than green.
+pub fn aligns_colors(d: &Develop) -> bool {
+    d.number("AutoLateralCA") == Some(1.0)
+}
+
 /// What to ask the reader for as its `min_edge`, which is for the whole photo
 /// of size `full`, so that the crop is `edge` pixels long.
 pub fn sensor_edge(full: (u32, u32), g: &Geometry, edge: u32) -> u32 {

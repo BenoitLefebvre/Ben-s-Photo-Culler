@@ -10,6 +10,8 @@ mod decode;
 mod embedded;
 mod fill;
 mod focus;
+#[doc(hidden)]
+pub mod fringes;
 mod heif;
 mod helper;
 mod iptc;
@@ -21,6 +23,7 @@ mod psd;
 pub mod raw;
 mod sensor;
 mod sharpness;
+mod shift;
 mod tiff;
 
 pub use client::{DecoderPool, Measured, Modest};
@@ -33,6 +36,7 @@ pub use sensor::{
     SensorBuf, clipped_level,
 };
 pub use sharpness::{GrayPicture, Sharpness, sharpness};
+pub use shift::{ColorShift, Curve};
 
 /// Tightly packed 8-bit RGB pixels.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

@@ -13,7 +13,7 @@ use std::time::SystemTime;
 use crossbeam_channel::Sender;
 use culler_core::PhotoId;
 use culler_develop::{Brightness, Params};
-use culler_image::{Metadata, PixelBuf, Sharpness};
+use culler_image::{ColorShift, Metadata, PixelBuf, Sharpness};
 use culler_xmp::{Develop, XmpData};
 
 use crate::clipping::Marks;
@@ -92,6 +92,9 @@ pub(crate) struct Facts {
     /// Of a large image developed from the RAW, for the pieces that are shown over
     /// it. Not if it was kept compressed, since this would take as much again.
     pub brightness: Option<Arc<Brightness>>,
+    /// How far the lens shifts red and blue, which this image is without. Of a large
+    /// one developed from the RAW whose edits ask for that.
+    pub shift: Option<ColorShift>,
 }
 
 impl Facts {

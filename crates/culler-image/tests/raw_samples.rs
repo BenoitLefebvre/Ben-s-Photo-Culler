@@ -1,6 +1,6 @@
-use culler_image::Frame;
 use culler_image::ImageError;
 use culler_image::raw::RawFile;
+use culler_image::{Curve, Frame};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -396,4 +396,37 @@ fn missing_file_is_an_io_error() {
         panic!("expected an I/O error");
     };
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+}
+
+/// How far tiles beyond 0.3 of the way to the corners usually are from `curve`.
+fn usually_left(tiles: &[culler_image::fringes::Tile], color: usize, curve: &Curve) -> f32 {
+    let outer = tiles.iter().filter(|tile| tile.distance > 0.3);
+    let off =
+        outer.filter_map(|tile| Some((tile.shifts[color]?.0 - curve.at(tile.distance)).abs()));
+    let mut off: Vec<f32> = off.collect();
+    off.sort_by(f32::total_cmp);
+    off.get(off.len() / 2).copied().unwrap_or(0.0)
+}
+
+/// The Fujifilm samples are from a lens that shifts colors a lot, and the Canon ones
+/// from lenses that hardly do. No photo gets worse.
+#[test]
+#[ignore = "needs CULLER_SAMPLES"]
+fn color_shifts_of_samples_are_found() {
+    let _turn = take_turn();
+    for extension in ["cr3", "raf"] {
+        for (number, path) in (1..).zip(samples(extension)) {
+            let mut raw = RawFile::open(&path).unwrap();
+            let shift = raw.color_shift(4).unwrap();
+            let tiles = raw.color_tiles(4).unwrap();
+            for (color, curve) in [shift.red, shift.blue].iter().enumerate() {
+                let before = usually_left(&tiles, color, &Curve::default());
+                let after = usually_left(&tiles, color, curve);
+                println!("{extension} {number}, color {color}: {before:.2} {after:.2}");
+                assert!(after <= before);
+                let most = if extension == "raf" { 0.35 } else { 0.7 };
+                assert!(after <= most, "{extension} {number}: {before} {after}");
+            }
+        }
+    }
 }

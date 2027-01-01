@@ -16,13 +16,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use culler_core::PhotoId;
-use culler_develop::{Brightness, Noise, Params, Whole, noise_patches, uses_lens_profile, whole};
-use culler_image::{Frame, KeepError, KeptRaw, PixelBuf, Sensor};
+use culler_develop::{
+    Brightness, Noise, Params, Whole, aligns_colors, noise_patches, uses_lens_profile, whole,
+};
+use culler_image::{ColorShift, Frame, KeepError, KeptRaw, PixelBuf, Sensor};
 use eframe::egui::Rect;
 use memmap2::MmapMut;
 
 use super::render::{Tools, geometry, problem};
-use super::{Job, Look, Problem, Recipe, Size};
+use super::{Facts, Job, Look, Problem, Recipe, Size};
 
 /// The side of a piece in its own pixels. Each is one texture.
 pub(crate) const SIDE: u32 = 512;
@@ -42,7 +44,9 @@ pub(crate) trait Kept: Send + Sync {
         frames: &[Frame],
         by: u32,
         multipliers: [f32; 3],
+        shift: &ColorShift,
     ) -> Result<Vec<Sensor>, KeepError>;
+    fn color_shift(&self) -> Result<ColorShift, KeepError>;
     fn end(&self);
     fn moved_to(&self, path: PathBuf);
 }
@@ -57,8 +61,13 @@ impl Kept for KeptRaw {
         frames: &[Frame],
         by: u32,
         multipliers: [f32; 3],
+        shift: &ColorShift,
     ) -> Result<Vec<Sensor>, KeepError> {
-        self.pieces(frames, by, multipliers)
+        self.pieces(frames, by, multipliers, shift)
+    }
+
+    fn color_shift(&self) -> Result<ColorShift, KeepError> {
+        self.color_shift()
     }
 
     fn end(&self) {
@@ -170,6 +179,9 @@ struct Plan {
     revision: u64,
     whole: Whole,
     brightness: OnceLock<Arc<Brightness>>,
+    /// What the lens has shifted, which pieces are without. Nothing if the edits do not
+    /// ask for that.
+    shift: OnceLock<ColorShift>,
     /// With every pixel, and with half of them.
     noise: [OnceLock<Noise>; 2],
 }
@@ -329,6 +341,10 @@ impl Closeup {
             revision,
             whole: whole(&about, &geometry, &params, with_lens)?,
             brightness: OnceLock::new(),
+            shift: match edits.is_some_and(aligns_colors) {
+                true => OnceLock::new(),
+                false => ColorShift::default().into(),
+            },
             noise: Default::default(),
         });
         state.plan = Some(Arc::clone(&plan));
@@ -660,11 +676,12 @@ impl Tools {
             .unwrap_or_else(PoisonError::into_inner)
             .extend(pieces_of(&part, job.photo, &wish));
         self.measure(job, closeup, plan, wish.by)?;
+        let shift = plan.shift.get().ok_or_else(impossible)?;
         let place = whole.sensor_frame(part.part, wish.by);
         let place = place.ok_or_else(impossible)?;
         let sensors = closeup
             .kept
-            .pieces(&[place], wish.by, whole.multipliers())
+            .pieces(&[place], wish.by, whole.multipliers(), shift)
             .map_err(|error| trouble(job, error))?;
         let sensor = sensors.into_iter().next().ok_or_else(impossible)?;
         Ok(Some(Read {
@@ -680,8 +697,29 @@ impl Tools {
         let Some(about) = closeup.lock().about.clone() else {
             return Ok(());
         };
+        let key = (job.photo, Size::Large, Look::Developed);
+        let beside = {
+            let images = self.images();
+            let is_current = images.revision(key) == Some(plan.revision);
+            images.facts(key).filter(|_| is_current).cloned()
+        };
+        let shift = match (plan.shift.get(), &beside) {
+            (Some(shift), _) => *shift,
+            (
+                None,
+                Some(Facts {
+                    shift: Some(shift), ..
+                }),
+            ) => *shift,
+            // The large image went away meanwhile.
+            _ => {
+                let shift = closeup.kept.color_shift();
+                shift.map_err(|error| trouble(job, error))?
+            }
+        };
+        let _ = plan.shift.set(shift);
         let read = |frames: &[Frame], by: u32| {
-            let read = closeup.kept.pieces(frames, by, whole.multipliers());
+            let read = closeup.kept.pieces(frames, by, whole.multipliers(), &shift);
             read.map_err(|error| trouble(job, error))
         };
         let level = &plan.noise[usize::from(by == 2)];
@@ -693,14 +731,7 @@ impl Tools {
         if plan.brightness.get().is_some() {
             return Ok(());
         }
-        let key = (job.photo, Size::Large, Look::Developed);
-        let beside = {
-            let images = self.images();
-            let is_current = images.revision(key) == Some(plan.revision);
-            let facts = images.facts(key).filter(|_| is_current);
-            facts.and_then(|facts| facts.brightness.clone())
-        };
-        let brightness = match beside {
+        let brightness = match beside.and_then(|facts| facts.brightness) {
             Some(brightness) => brightness,
             // It came back from the compressed images, without that.
             None => {

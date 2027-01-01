@@ -4,7 +4,7 @@
 use crate::client::{Ending, Failure, Helper, Starter, describe, wrong_reply};
 use crate::protocol::{Reply, Request, TOO_LARGE_STATUS, check_request};
 use crate::sensor::{FileStamp, Piece, check_piece};
-use crate::{DecoderPool, Frame, ImageError, Sensor};
+use crate::{ColorShift, DecoderPool, Frame, ImageError, Sensor};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
@@ -103,8 +103,17 @@ impl KeptRaw {
     /// filled in along edges, if `by` is 1, or averages of `by` x `by`. `frame` is
     /// in sensor pixels and must start on even numbers and consist of whole
     /// squares; see also [`crate::MAX_PIECE`]. Unpacks the photo if necessary.
-    pub fn piece(&self, frame: Frame, by: u32, multipliers: [f32; 3]) -> Result<Sensor, KeepError> {
-        self.pieces(&[frame], by, multipliers)?
+    ///
+    /// `shift` is what the lens has shifted, which is taken away: the one of
+    /// [`Self::color_shift`], or nothing.
+    pub fn piece(
+        &self,
+        frame: Frame,
+        by: u32,
+        multipliers: [f32; 3],
+        shift: &ColorShift,
+    ) -> Result<Sensor, KeepError> {
+        self.pieces(&[frame], by, multipliers, shift)?
             .pop()
             .ok_or_else(|| wrong_reply().into())
     }
@@ -115,6 +124,7 @@ impl KeptRaw {
         frames: &[Frame],
         by: u32,
         multipliers: [f32; 3],
+        shift: &ColorShift,
     ) -> Result<Vec<Sensor>, KeepError> {
         self.work(|helper, about, ending| {
             let mut pieces = Vec::new();
@@ -123,6 +133,7 @@ impl KeptRaw {
                     by,
                     frame,
                     multipliers,
+                    shift: *shift,
                 };
                 check_piece(&piece, about.full_size).map_err(Trouble::Final)?;
                 let request = Request::Piece(piece);
@@ -135,6 +146,22 @@ impl KeptRaw {
                 }
             }
             Ok(pieces)
+        })
+    }
+
+    /// How far the lens shifts colors, measured in all of the photo. The same as
+    /// [`DecoderPool::sensor_for`] finds, which takes a moment less if it is at hand.
+    pub fn color_shift(&self) -> Result<ColorShift, KeepError> {
+        self.work(|helper, about, ending| {
+            match ask(helper, &Request::Shift, self.piece_limit, ending)? {
+                Reply::Sensor(found)
+                    if found.reduced == 0 && found.full_size == about.full_size =>
+                {
+                    Ok(found.shift)
+                }
+                Reply::Failed(err) => Err(Trouble::Final(err)),
+                _ => Err(Trouble::Crash(wrong_reply())),
+            }
         })
     }
 
@@ -250,6 +277,7 @@ fn ask(
 fn is_answer(sensor: &Sensor, about: &Sensor, piece: &Piece) -> bool {
     let Piece { by, frame, .. } = *piece;
     sensor.reduced == by
+        && sensor.shift == piece.shift
         && sensor.full_size == about.full_size
         && sensor.origin == (frame.left, frame.top)
         && (sensor.pixels.width, sensor.pixels.height) == (frame.width / by, frame.height / by)

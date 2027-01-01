@@ -191,15 +191,20 @@ impl DecoderPool {
     /// The same, but clipped highlights are made neutral for the white balance
     /// that the photo will get, before they are averaged with what is around
     /// them. Without that, small dark things on clipped white get its tint.
+    ///
+    /// All colors of a pixel are at the same place, and if it `aligns` also without
+    /// what the lens has shifted: see [`Sensor::shift`].
     pub fn sensor_for(
         &self,
         path: &Path,
         min_edge: u32,
         multipliers: [f32; 3],
+        aligns: bool,
     ) -> Result<Sensor, ImageError> {
         let extent = Extent::WholeFor {
             min_edge,
             multipliers,
+            aligns,
         };
         self.read_sensor(path, extent)
     }
@@ -221,8 +226,14 @@ impl DecoderPool {
         path: &Path,
         part: Frame,
         multipliers: [f32; 3],
+        aligns: bool,
     ) -> Result<Sensor, ImageError> {
-        self.read_sensor(path, Extent::Part { part, multipliers })
+        let extent = Extent::Part {
+            part,
+            multipliers,
+            aligns,
+        };
+        self.read_sensor(path, extent)
     }
 
     fn read_sensor(&self, path: &Path, extent: Extent) -> Result<Sensor, ImageError> {

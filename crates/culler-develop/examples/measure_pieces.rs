@@ -17,7 +17,7 @@ use culler_develop::{
     Brightness, Geometry, Job, Noise, Params, Whole, develop_raw_and_brightness, noise_patches,
     sensor_edge, white_balance, whole,
 };
-use culler_image::{DecoderPool, FileStamp, Frame, KeptRaw, Sensor};
+use culler_image::{ColorShift, DecoderPool, FileStamp, Frame, KeptRaw, Sensor};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -47,7 +47,7 @@ fn measure(pool: &DecoderPool, path: &Path, rounds: usize) {
     let p = Params::default();
     let white = white_balance(&about, &p).expect("a known camera");
     let edge = sensor_edge(about.full_size, &g, LARGE);
-    let reduced = pool.sensor_for(path, edge, white).unwrap();
+    let reduced = pool.sensor_for(path, edge, white, true).unwrap();
     let made = develop_raw_and_brightness(&reduced, &g, &p, Some(LARGE), true);
     let (large, brightness) = made.unwrap();
     println!(
@@ -65,6 +65,7 @@ fn measure(pool: &DecoderPool, path: &Path, rounds: usize) {
         })
         .collect();
     println!("  brightness again {}", times(&mut again));
+    let shift = &reduced.shift.clone();
     drop((large, reduced));
     // Without the helper that has read the photo.
     let pool = &DecoderPool::new(std::env::current_exe().unwrap(), 1);
@@ -86,13 +87,14 @@ fn measure(pool: &DecoderPool, path: &Path, rounds: usize) {
                     let about = kept.keep().unwrap();
                     let whole = whole(&about, &g, &p, true).unwrap();
                     let frames = noise_patches(about.full_size);
-                    let noise = whole.noise(&kept.pieces(&frames, by, white).unwrap());
+                    let noise = whole.noise(&kept.pieces(&frames, by, white, shift).unwrap());
                     let photo = Photo {
                         kept: &kept,
                         whole: &whole,
                         brightness: &brightness,
                         noise: &noise.unwrap(),
                         by,
+                        shift,
                         overlaps,
                     };
                     kinds[0].push(since(start));
@@ -155,6 +157,7 @@ struct Photo<'a> {
     brightness: &'a Brightness,
     noise: &'a Noise,
     by: u32,
+    shift: &'a ColorShift,
     overlaps: bool,
 }
 
@@ -180,7 +183,7 @@ impl Photo<'_> {
         let read = |part: Frame| -> Sensor {
             let place = self.whole.sensor_frame(part, self.by).unwrap();
             let white = self.whole.multipliers();
-            self.kept.piece(place, self.by, white).unwrap()
+            self.kept.piece(place, self.by, white, self.shift).unwrap()
         };
         let mut show = |sensor: Sensor, part: Frame| {
             let image = self
