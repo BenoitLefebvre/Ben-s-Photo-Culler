@@ -11,6 +11,7 @@ use culler_app::app::{Mode, missing_decoder};
 use culler_app::files::{How, Order};
 use culler_app::library::Look;
 use culler_app::quit::Quit;
+use culler_app::title_bar::TitleBar;
 use culler_core::files::OnClash;
 use culler_core::{Section, SortKey, Value};
 use eframe::App as _;
@@ -1095,4 +1096,27 @@ fn undo_of_a_move_in_another_folder_asks_first() {
     window.press_with(CMD, Key::Z);
     window.until("the undo", |app| app.library.file_progress().is_none());
     assert!(fixture.path("a.jpg").exists());
+}
+
+/// As far as egui can be zoomed, in the smallest window: there is no room for most of
+/// it, but it has to be drawn.
+#[test]
+fn the_whole_window_is_drawn_at_the_largest_zoom() {
+    const ZOOM: f32 = 5.0;
+    let fixture = Fixture::with(&["a.jpg", "b.jpg"]);
+    let mut window = Window::new(fixture.window_config(), vec2(900.0, 600.0), 1.0);
+    // The bar of the Mac does not grow with the rest.
+    window.app().title_bar = TitleBar::default().at_zoom(ZOOM);
+    window.harness.set_pixels_per_point(ZOOM);
+    window.harness.step();
+    let size = vec2(900.0, 600.0) / ZOOM;
+    window.harness.set_size(size);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| app.library.progress() == (2, 2));
+    window.press(Key::ArrowRight);
+    assert_eq!(window.harness.ctx.content_rect().size(), size);
+    assert_eq!(window.app().mode, Mode::Grid);
+    window.press(Key::Space);
+    window.harness.run_steps(5);
+    assert_eq!(window.app().mode, Mode::Loupe);
 }

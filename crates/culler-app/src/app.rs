@@ -48,6 +48,7 @@ use crate::ui::filter_bar::{Choices, SectionState};
 use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
+use crate::update::{self, Fetch, OpenPage, Updates};
 pub(crate) use clocks::{AROUND, Cameras, ClockWindow, Draft, Moment};
 use compare::CompareState;
 pub(crate) use compare::Pane;
@@ -91,6 +92,10 @@ pub struct Config {
     /// What is wrong with the app as installed.
     pub problem: Option<String>,
     pub unsaved: Unsaved,
+    /// Asks for the latest release. Only `run` does so without the user.
+    pub fetch_release: Fetch,
+    /// For the page of a release.
+    pub open_page: OpenPage,
 }
 
 impl Config {
@@ -141,6 +146,8 @@ impl Config {
             icons: system(),
             other_apps: open_in::system(),
             drag: drag::system(),
+            fetch_release: update::system(),
+            open_page: Arc::new(platform::open_page),
         }
     }
 }
@@ -194,6 +201,8 @@ pub struct CullerApp {
     /// Which look the photos are shown in.
     pub look: Look,
     pub quit: Quit,
+    pub updates: Updates,
+    pub(crate) open_page: OpenPage,
     /// The title bar of the window, which the black bar takes the place of.
     pub title_bar: TitleBar,
     /// The system has taken over the press that moves the window.
@@ -312,6 +321,7 @@ impl CullerApp {
         let icons = Icons::new(config.icons, wake.clone());
         let open_in = OpenIn::new(config.other_apps, wake.clone());
         let files = FileWindow::new(config.choose_target, wake.clone());
+        let updates = Updates::new(config.fetch_release, wake.clone());
         config.settings_file.when_it_fails(wake);
         let mut app = Self {
             library,
@@ -322,6 +332,8 @@ impl CullerApp {
             mode: Mode::Grid,
             look: Look::Edited,
             quit: Quit::No,
+            updates,
+            open_page: config.open_page,
             grid: GridState::default(),
             panel: PanelState::default(),
             filter_bar: SectionState::default(),
@@ -385,6 +397,13 @@ impl CullerApp {
             app.open(folder);
         }
         app
+    }
+
+    /// For the program itself, when it starts.
+    pub fn check_at_launch(&mut self) {
+        if self.settings.check_for_updates {
+            self.updates.check_quietly();
+        }
     }
 
     /// Shows the photos of another folder, or of the same one from the start.
@@ -920,6 +939,7 @@ impl CullerApp {
 
     /// Takes in what other threads have done.
     fn poll(&mut self, ctx: &egui::Context) {
+        self.updates.poll();
         self.tree.poll();
         self.take_tree_news();
         self.is_stale |= self.library.poll();
@@ -1186,7 +1206,8 @@ pub fn run(config: Config) -> eframe::Result {
         TITLE,
         window_options(),
         Box::new(|cc| {
-            let app = CullerApp::new(&cc.egui_ctx, config);
+            let mut app = CullerApp::new(&cc.egui_ctx, config);
+            app.check_at_launch();
             platform::prepare_window(
                 cc,
                 Arc::clone(&app.is_unsaved),
@@ -1201,6 +1222,7 @@ pub fn run(config: Config) -> eframe::Result {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs;
+    use std::sync::atomic::AtomicUsize;
 
     use culler_core::files::OnClash;
     use culler_xmp::{Change, Rating};
@@ -1241,7 +1263,38 @@ pub(crate) mod tests {
             drag: drag::system(),
             problem: None,
             unsaved: Unsaved::open(path("unsaved.txt")),
+            fetch_release: Arc::new(|_| panic!("nobody asked for updates")),
+            open_page: Arc::new(|_| panic!("nobody asked for a page")),
         }
+    }
+
+    #[test]
+    fn only_the_program_looks_for_updates_and_only_if_it_may() {
+        let folder = tempfile::tempdir().unwrap();
+        let requests = Arc::<AtomicUsize>::default();
+        let launch = |is_on| {
+            let asked = Arc::clone(&requests);
+            let mut config = config_in(folder.path());
+            config.settings.check_for_updates = is_on;
+            config.fetch_release = Arc::new(move |answered| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                answered(Some(br#"{"tag_name": "v900"}"#.to_vec()));
+            });
+            Harness::builder().build_eframe(|cc| CullerApp::new(&cc.egui_ctx, config))
+        };
+        let mut harness = launch(true);
+        harness.run_steps(3);
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        assert_eq!(harness.state().updates.newer(), None);
+        harness.state_mut().check_at_launch();
+        harness.step();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(harness.state().updates.newer().unwrap().version, "v900");
+
+        let mut harness = launch(false);
+        harness.state_mut().check_at_launch();
+        harness.step();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 
     /// A logout is called off by that.

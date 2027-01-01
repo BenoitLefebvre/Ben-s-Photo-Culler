@@ -33,6 +33,7 @@ mod stacks;
 pub(crate) mod status;
 mod tile;
 mod toolbar;
+mod updates;
 mod view;
 mod views;
 

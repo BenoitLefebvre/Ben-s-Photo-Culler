@@ -53,7 +53,10 @@ favorites included.
 
 - **Black bar:** drag it to move the window, or double-click it for what System
   Settings say, as with the title bar of any other app. At the right are the list
-  of shortcuts and the version of the app.
+  of shortcuts and the version of the app. When it opens, the app asks GitHub
+  whether there is a newer version, and then shows a button that opens its page
+  in the browser. Click the version to turn that off, or to check now. The app
+  uses the internet for nothing else.
 - **Left:** folders, in three tabs. Favorites are folders you choose yourself,
   Places are your home and Pictures folders, and Volumes are your drives. Click
   the star on a folder to make it a favorite. Below the folders is
