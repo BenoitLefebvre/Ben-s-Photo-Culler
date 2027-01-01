@@ -1134,6 +1134,11 @@ fn a_new_sidecar_beside_a_photo_is_named_with_its_files() {
             format!("a new sidecar is at {}", new.display())
         };
         assert!(line.contains(&text), "{text}: {line}");
+        // Which one of two that is, only the user can know.
+        let hint = " If another app has just written one of these sidecars, it is enough to move \
+                    that one away and choose Repair, and put it back beside its photo when that \
+                    is done.";
+        assert_eq!(line.ends_with(hint), has_sidecar, "{line}");
     }
 }
 

@@ -665,7 +665,8 @@ fn whereabouts(started: &Started, done: Option<usize>, known: &Places) -> String
     let hint = match told.iter().any(is_at_two) {
         true => {
             " If another app has just written one of these sidecars, it is enough to move \
-                 that one away and choose Repair."
+                 that one away and choose Repair, and put it back beside its photo when \
+                 that is done."
         }
         false => "",
     };
