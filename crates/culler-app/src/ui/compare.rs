@@ -45,6 +45,7 @@ pub fn entry(ui: &mut Ui, app: &mut CullerApp, photos: &[PhotoId]) {
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     loupe::bar(ui, app);
     let (area, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    app.note_room(ui.ctx(), area);
     let mut panes = std::mem::take(&mut app.compare.panes);
     let shown = show_panes(ui, app, area, &mut panes);
     app.compare.panes = panes;

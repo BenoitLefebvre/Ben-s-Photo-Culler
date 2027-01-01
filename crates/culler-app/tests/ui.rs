@@ -12,6 +12,7 @@ use culler_app::files::{How, Order};
 use culler_app::library::Look;
 use culler_app::quit::Quit;
 use culler_app::title_bar::TitleBar;
+use culler_app::ui_zoom::UiZoom;
 use culler_core::files::OnClash;
 use culler_core::{Section, SortKey, Value};
 use eframe::App as _;
@@ -1107,6 +1108,7 @@ fn the_whole_window_is_drawn_at_the_largest_zoom() {
     let mut window = Window::new(fixture.window_config(), vec2(900.0, 600.0), 1.0);
     // The bar of the Mac does not grow with the rest.
     window.app().title_bar = TitleBar::default().at_zoom(ZOOM);
+    window.app().ui_zoom = UiZoom::without_limit(ZOOM);
     window.harness.set_pixels_per_point(ZOOM);
     window.harness.step();
     let size = vec2(900.0, 600.0) / ZOOM;

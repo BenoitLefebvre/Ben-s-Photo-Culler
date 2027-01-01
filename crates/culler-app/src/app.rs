@@ -47,6 +47,7 @@ use crate::ui;
 use crate::ui::filter_bar::{Choices, SectionState};
 use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
+use crate::ui_zoom::UiZoom;
 use crate::unsaved::{self, Unsaved};
 use crate::update::{self, Fetch, OpenPage, Updates};
 pub(crate) use clocks::{AROUND, Cameras, ClockWindow, Draft, Moment};
@@ -205,6 +206,9 @@ pub struct CullerApp {
     pub(crate) open_page: OpenPage,
     /// The title bar of the window, which the black bar takes the place of.
     pub title_bar: TitleBar,
+    pub ui_zoom: UiZoom,
+    /// Where the focused photo would be, the last frame had no room to show it.
+    pub(crate) lacks_room: bool,
     /// The system has taken over the press that moves the window.
     pub(crate) is_moving_window: bool,
     pub(crate) grid: GridState,
@@ -340,6 +344,8 @@ impl CullerApp {
             search: NameSearch::default(),
             filter_choices: Choices::default(),
             title_bar: TitleBar::default(),
+            ui_zoom: UiZoom::default(),
+            lacks_room: false,
             is_moving_window: false,
             loupe: LoupeState::default(),
             compare: CompareState::default(),
@@ -1055,6 +1061,7 @@ impl eframe::App for CullerApp {
         if let Some(bar) = platform::title_bar(frame) {
             self.title_bar = bar.at_zoom(ui.ctx().zoom_factor());
         }
+        self.ui_zoom.update(ui.ctx());
         self.note_drag(ui.ctx(), frame);
         self.follow_drag(ui.ctx(), frame);
         self.end_following(ui.ctx());
@@ -1079,6 +1086,7 @@ impl eframe::App for CullerApp {
             let typed_from = command::click_into_text(ui.ctx(), self.search.opener);
             let mut is_unseen = false;
             let mut is_too_early = false;
+            let mut is_too_small = false;
             for command in command::pressed(ui.ctx(), is_typing, typed_from) {
                 if command == Command::Back && is_dragging {
                     continue;
@@ -1095,6 +1103,11 @@ impl eframe::App for CullerApp {
                 // Nothing after it is used either: its photo stays on screen, so that
                 // the key can be pressed again.
                 if is_too_early && !is_always_used {
+                    continue;
+                }
+                // The other keys may lead to where there is room.
+                if is_for_photo && self.lacks_room {
+                    is_too_small = true;
                     continue;
                 }
                 is_unseen |= match command {
@@ -1128,6 +1141,8 @@ impl eframe::App for CullerApp {
             }
             if is_too_early && self.selection.focused().is_some() {
                 self.say_too_early("A key", "Press it");
+            } else if is_too_small && self.selection.focused().is_some() {
+                self.say_no_room();
             }
         }
         self.update_loupe(ui.ctx());
@@ -1138,6 +1153,7 @@ impl eframe::App for CullerApp {
         self.inspection.begin_frame();
         // A window drawn over the photos may still change it for the next frame.
         self.is_reordered = false;
+        self.lacks_room = false;
         ui::show(ui, self);
         self.finish_drag(ui.ctx());
         self.update_measuring();

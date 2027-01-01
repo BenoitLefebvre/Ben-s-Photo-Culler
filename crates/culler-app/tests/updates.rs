@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use culler_app::app::{Config, Mode};
 use culler_app::quit::Quit;
 use culler_app::title_bar::TitleBar;
+use culler_app::ui_zoom::UiZoom;
 use culler_app::update::Answered;
 use eframe::egui::accesskit::{Role, Toggled};
 use eframe::egui::{
@@ -68,6 +69,8 @@ impl World {
             ..TitleBar::default()
         }
         .at_zoom(SMALL.0 / size.0);
+        // There is a limit to it, but what is drawn must not depend on that.
+        window.app().ui_zoom = UiZoom::without_limit(scale);
         window.harness.set_pixels_per_point(scale);
         window.harness.step();
         window.harness.set_size(vec2(size.0, size.1));

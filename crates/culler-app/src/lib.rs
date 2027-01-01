@@ -27,6 +27,7 @@ mod tiles;
 pub mod title_bar;
 pub mod tree;
 mod ui;
+pub mod ui_zoom;
 pub mod unsaved;
 pub mod update;
 mod watch;

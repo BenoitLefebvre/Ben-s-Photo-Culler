@@ -85,6 +85,7 @@ pub fn photo(ui: &mut Ui, app: &mut CullerApp, thumbnails: &[PhotoId]) {
         return;
     };
     app.loupe.drawn = Some(id);
+    app.note_room(ui.ctx(), rect);
     let count = burst::count(ui, app, id, rect);
     picture(ui, app, id, rect, &response, count.as_ref(), thumbnails);
     if let Some(count) = count {

@@ -8,6 +8,7 @@ use culler_app::app::Mode;
 use culler_app::library::{Look, Size};
 use culler_app::settings::{THUMBNAIL_SIZES, View};
 use culler_app::title_bar::TitleBar;
+use culler_app::ui_zoom::UiZoom;
 use culler_core::Section;
 use eframe::egui::accesskit::Role;
 use eframe::egui::{
@@ -1210,13 +1211,15 @@ fn check_update(window: &Window, size: Vec2, height: f32) {
     assert!(places[0].right() < places[1].left(), "{places:?}");
 }
 
-/// egui can be zoomed until there is less room than the panels want.
+/// Past the limit of the zoom there is less room than the panels want. It is drawn all
+/// the same, and where the photo has no room, no key changes it.
 #[test]
 fn every_view_is_drawn_and_has_its_keys_at_any_zoom() {
-    let fixture = mixed(40);
     for zoom in [2.0, 3.0, 5.0] {
         let size = SMALL / zoom;
         for is_tight in [false, true] {
+            // Without what was rated before.
+            let fixture = mixed(40);
             let mut config = fixture.window_config();
             config.settings.thumbnails_only = is_tight;
             config.settings.view = View::Gallery;
@@ -1232,6 +1235,7 @@ fn every_view_is_drawn_and_has_its_keys_at_any_zoom() {
             window.app().check_at_launch();
             window.app().open(fixture.folder.path().to_owned());
             window.until("the photos", |app| app.library.progress() == (40, 40));
+            window.app().ui_zoom = UiZoom::without_limit(zoom);
             window.harness.set_pixels_per_point(zoom);
             window.harness.set_size(size);
             settle(&mut window);
@@ -1250,7 +1254,15 @@ fn every_view_is_drawn_and_has_its_keys_at_any_zoom() {
                     assert_ne!(window.selected(), before, "{zoom} {view:?} {key:?}");
                     window.press(Key::Num3);
                     let rated = window.selected().remove(0);
-                    assert_eq!(window.rating(&rated), Some(Rating::Stars(3)));
+                    let has_panels = window.app().settings.shows_folders;
+                    let has_room = match (zoom as u8, window.app().mode) {
+                        (2, Mode::Loupe) => !has_panels,
+                        (2 | 3, Mode::Grid) => true,
+                        _ => false,
+                    };
+                    let expected = has_room.then_some(Rating::Stars(3));
+                    let what = format!("{zoom} {view:?} {has_panels}");
+                    assert_eq!(window.rating(&rated), expected, "{what}");
                 }
             }
             window.until("the saves", |app| app.library.pending_saves() == 0);
@@ -1398,6 +1410,7 @@ fn frames_of_pictures_close_together() {
             if (size, scale) == (SMALL, 2.0) {
                 window.press(Key::Space);
                 window.app().title_bar = TitleBar::default().at_zoom(5.0);
+                window.app().ui_zoom = UiZoom::without_limit(5.0);
                 window.harness.set_pixels_per_point(10.0);
                 window.harness.set_size(size / 5.0);
                 save(&mut window, "tight-strip-zoom5");

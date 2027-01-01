@@ -347,6 +347,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         false => Arrangement::Equal(Layout::new(width, wanted, false)),
     };
     let area = ui.available_rect_before_wrap();
+    app.note_room(ui.ctx(), area);
     let before = app.grid.area.replace(area);
     if before.is_none_or(|before| before.width() != area.width()) {
         // More rows or fewer, as when a side panel goes.
