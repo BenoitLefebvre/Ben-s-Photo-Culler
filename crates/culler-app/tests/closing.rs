@@ -358,6 +358,7 @@ fn with_lost(
     config.ask_at_end = Arc::new(move |question| {
         let mut questions = questions.lock().unwrap();
         questions.push(question.clone());
+        assert!(questions.len() < 5, "{question:?}");
         answer(questions.len(), &photos, &notes)
     });
     let mut window = fixture.window_with(config);
