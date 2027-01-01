@@ -482,7 +482,7 @@ fn undo(work: Work, done: &[Done]) -> Result<Prepared, String> {
     Ok(found)
 }
 
-pub(super) fn is_in_trash(path: &Path) -> bool {
+pub(crate) fn is_in_trash(path: &Path) -> bool {
     let mut parts = path.components();
     parts.any(|part| part.as_os_str() == ".Trash" || part.as_os_str() == ".Trashes")
 }

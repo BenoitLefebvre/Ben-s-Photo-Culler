@@ -279,7 +279,7 @@ pub(crate) fn follow(who: &mut impl Follow, mut moved: Vec<Moved>) {
 }
 
 /// The file of `photo` that was `from` before, by its type.
-fn file_in<'a>(photo: &'a Photo, from: &Path) -> Option<&'a Path> {
+pub(in crate::library) fn file_in<'a>(photo: &'a Photo, from: &Path) -> Option<&'a Path> {
     let extension = |path: &Path| path.extension().unwrap_or_default().to_ascii_lowercase();
     let mut all = std::iter::once(&photo.primary).chain(&photo.paired);
     let found = all.find(|now| extension(now) == extension(from));

@@ -430,6 +430,38 @@ fn the_highlight_goes_to_the_pair_that_a_repair_brings_together() {
     assert_eq!(found, ["a.cr3", "a.jpg"]);
 }
 
+/// The rating and the highlight go the same way. Until it is saved, the note for a
+/// crash has it.
+#[test]
+fn a_rating_that_waits_while_a_repair_brings_a_pair_together_is_for_the_pair() {
+    let mut waited = Vec::new();
+    for (count, at) in (0..4).flat_map(|count| [(count, 0), (count, 1)]) {
+        let Some((mut desk, broken)) = halves(count) else {
+            continue;
+        };
+        let half = desk.ids()[at];
+        desk.highlight(half);
+        let name = desk.highlighted();
+        desk.repair(&broken);
+        desk.press(Key::Num4);
+        let note = desk.path("held-ratings.json");
+        let read = || fs::read_to_string(&note).unwrap_or_default();
+        if desk.app().library.pending_saves() > 0 {
+            desk.until("the note", |_| read().contains("\"stars\": 4"));
+            waited.push(name.clone());
+        }
+        broken.repairing.open();
+        desk.settled();
+        desk.listed(2);
+        assert_eq!(desk.highlighted(), "a.cr3", "{count}, {name}");
+        desk.assert_on_disk("in", &[("a.cr3", Some(4)), ("c.cr3", None)]);
+        desk.until("the end of the note", |_| !note.exists());
+        desk.assert_no_errors();
+        assert_eq!(desk.app().library.missing_ratings(), [""; 0]);
+    }
+    assert!(waited.iter().any(|name| name == "a.jpg"), "{waited:?}");
+}
+
 /// The JPEG and `c.cr3` are selected, but not the RAW, when a repair brings the pair
 /// together. In that very frame, no more may change than what was drawn as chosen.
 #[test]

@@ -8,9 +8,12 @@ use std::os::unix::fs::PermissionsExt;
 
 use culler_app::app::{Config, Mode};
 use culler_app::command::Command;
+use culler_app::files::{How, Order};
 use culler_app::library::UndoHint;
 use culler_app::quit::Quit;
+use culler_app::settings::View;
 use culler_app::tree::{Root, Tab};
+use culler_core::files::OnClash;
 use culler_core::{CameraKey, Correction};
 use eframe::egui::accesskit::Role;
 use eframe::egui::{
@@ -622,12 +625,12 @@ fn a_drive_that_goes_away_while_a_name_is_typed_is_told() {
     assert!(!path.exists());
 }
 
-/// Else the rating would be for a photo that is not at that place any more.
-#[test]
-fn a_folder_gets_its_name_after_the_rating_of_a_photo_in_it_is_saved() {
-    let fixture = shoot();
-    let slow = Gate::new();
-    let mut config = working(&fixture);
+/// "Mine" was typed for a folder with a rated photo. The rating is not saved until
+/// the decoder answers.
+#[track_caller]
+fn named_with_a_rating(fixture: &Fixture, slow: &Gate, view: View) -> Window {
+    let mut config = working(fixture);
+    config.settings.view = view;
     config.settings.include_subfolders = true;
     config.library.decoder = slow.decoder();
     let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
@@ -656,18 +659,121 @@ fn a_folder_gets_its_name_after_the_rating_of_a_photo_in_it_is_saved() {
     assert_eq!(window.app().library.pending_saves(), 1);
     type_name(&mut window, "Mine");
     window.press(Key::Enter);
+    window
+}
+
+fn stars_in(sidecar: &Path) -> Option<Rating> {
+    let saved = fs::read(sidecar).unwrap();
+    culler_xmp::parse(&saved).unwrap().rating
+}
+
+/// Else the rating would be for a photo that is not at that place any more.
+#[test]
+fn a_folder_gets_its_name_after_the_rating_of_a_photo_in_it_is_saved() {
+    let fixture = shoot();
+    let slow = Gate::new();
+    let mut window = named_with_a_rating(&fixture, &slow, View::Gallery);
+    let made = fixture.path("Web/New folder");
     let start = Instant::now();
     while start.elapsed() < Duration::from_millis(500) {
         window.harness.step();
         assert!(made.is_dir(), "it did not wait");
         std::thread::sleep(Duration::from_millis(5));
     }
+    // Each frame counts as a quarter of a second.
+    assert!(has(&window, "gets the name “Mine” once"));
     slow.open();
     let named = fixture.path("Web/Mine");
     until_named(&mut window, &named);
-    let saved = fs::read(named.join("z.xmp")).unwrap();
-    let saved = culler_xmp::parse(&saved).unwrap();
-    assert_eq!(saved.rating, Some(Rating::Stars(4)));
+    assert_eq!(stars_in(&named.join("z.xmp")), Some(Rating::Stars(4)));
+    assert_eq!(window.app().library.errors(), [""; 0]);
+    assert!(!has(&window, "gets the name “Mine” once"));
+}
+
+/// The photo on screen is another one than that in the folder. Keys reach it only
+/// once the name is given.
+#[test]
+fn beside_the_filmstrip_it_is_told_what_a_name_waits_for() {
+    let fixture = shoot();
+    let slow = Gate::new();
+    let mut window = named_with_a_rating(&fixture, &slow, View::Filmstrip);
+    until(&mut window, "the reason", |window| {
+        has(window, "gets the name “Mine” once")
+    });
+    window.harness.run_steps(4);
+    assert!(fixture.path("Web/New folder").is_dir(), "it did not wait");
+    let id = window.app().selection.focused().unwrap();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
+    let notice = window.harness.get_by_label_contains("gets the name “Mine”");
+    let notice = notice.rect();
+    assert!(screen.contains_rect(notice), "{notice:?}");
+    let cells = window.harness.query_all_by_role(Role::ListBoxOption);
+    let cells = cells.map(|cell| cell.rect());
+    let cells = cells.filter(|cell| cell.left() > 200.0);
+    let lowest = cells.map(|cell| cell.bottom()).fold(0.0, f32::max);
+    assert!(
+        (1.0..=notice.top()).contains(&lowest),
+        "{lowest} {notice:?}"
+    );
+    // The field still has the keyboard.
+    window.press(Key::ArrowRight);
+    window.press(Key::Num2);
+    assert_eq!(window.app().selection.ids(), [id]);
+    slow.open();
+    let named = fixture.path("Web/Mine");
+    until_named(&mut window, &named);
+    assert!(!has(&window, "gets the name “Mine” once"));
+    assert_unrated(&mut window);
+    window.press(Key::ArrowRight);
+    let next = window.app().selection.focused().unwrap();
+    assert_ne!(next, id);
+    window.press(Key::Num2);
+    window.until("the ratings", |app| app.library.pending_saves() == 0);
+    assert_eq!(window.app().selection.ids(), [next]);
+    let photos = window.app().library.photos().iter();
+    let rated = photos.filter(|photo| photo.xmp.rating == Some(Rating::Stars(2)));
+    assert_eq!(rated.map(|photo| photo.id).collect::<Vec<_>>(), [next]);
+    assert_eq!(stars_in(&named.join("z.xmp")), Some(Rating::Stars(4)));
+    assert_eq!(window.app().library.errors(), [""; 0]);
+}
+
+/// Such as an undo.
+#[test]
+fn a_folder_gets_its_name_after_other_work_that_began_while_it_waited() {
+    let fixture = shoot();
+    let slow = Gate::new();
+    let mut window = named_with_a_rating(&fixture, &slow, View::Gallery);
+    window.harness.run_steps(4);
+    let id = window.id("b");
+    let order = Order::Transfer {
+        to: fixture.path("Selects"),
+        how: How::Copy,
+    };
+    let library = &mut window.app().library;
+    library.prepare_files(&[id], order, OnClash::Skip).unwrap();
+    let start = Instant::now();
+    let poll = |library: &mut culler_app::library::Library| {
+        assert!(start.elapsed() < LIMIT);
+        library.poll();
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let plan = loop {
+        poll(library);
+        if let Some(prepared) = library.take_prepared() {
+            break prepared.plan;
+        }
+    };
+    slow.open();
+    while library.pending_saves() > 0 {
+        poll(library);
+    }
+    // No frame was drawn since the rating is saved.
+    library.run_files(plan);
+    assert!(library.is_working_on_files());
+    let named = fixture.path("Web/Mine");
+    until_named(&mut window, &named);
+    assert!(fixture.path("Selects/b.jpg").exists());
+    assert_eq!(stars_in(&named.join("z.xmp")), Some(Rating::Stars(4)));
     assert_eq!(window.app().library.errors(), [""; 0]);
 }
 
