@@ -1,9 +1,10 @@
 # Install
 
-This makes "Ben's Photo Culler.app" for the Mac it is built on.
+This makes "Ben's Photo Culler.app" for Macs with the same processor as the one it
+is built on, and macOS 14 or later. So far it was tried on macOS 27 only.
 
 1. Install what the build needs: Rust, Apple's command line tools, and
-   `brew install libraw libheif dav1d cmake librsvg pkgconf`.
+   `brew install cmake librsvg pkgconf python`.
 2. Choose a certificate to sign with, if you have one.
    `security find-identity -v -p codesigning` lists them. Take the long number
    in front of the name:
@@ -15,16 +16,13 @@ This makes "Ben's Photo Culler.app" for the Mac it is built on.
    Without a certificate the app works too, but after each new build macOS asks
    again for access to drives and folders.
 3. Run `packaging/bundle.sh`. It builds the app into `target/bundle/` and checks
-   it with `packaging/check.sh`.
+   it with `packaging/check.sh`. The first time, it also fetches and builds the
+   libraries, about 200 MB of source.
 4. Quit the app if it is open, and drag the new one into Applications.
 
 macOS asks once for access when you open a folder on an external drive, on a
 network drive, or in Desktop, Documents or Downloads. If you said no, change it
 in System Settings, Privacy & Security, Files and Folders.
-
-The app needs the macOS version that its libraries were built for, which is
-usually the one of this Mac. After an update of the libraries, build again: the
-app has its own copies.
 
 ## The icon in the window
 
@@ -37,18 +35,37 @@ sed 's/viewBox="0 0 200 200"/viewBox="19 19 162 162"/' icon.svg |
     rsvg-convert -w 128 -h 128 -o crates/culler-app/assets/icon-128.png
 ```
 
-## libheif without x265
+## The libraries
 
-Homebrew's libheif can also write HEIC files. For that it brings along x265,
-which is under the GPL alone, so that no one could get the app under another
-license. The app only reads these files. `bundle.sh` therefore builds its own
-libheif, which can only read: HEIC with libde265, and AVIF with dav1d.
+`libraries.sh` builds LibRaw, libheif and what they need from source, for macOS 14:
+Homebrew's only run on the macOS they were made for, or later. It takes fixed
+versions from the official addresses and checks the SHA-256 of each. The result
+stays in `target/libraries/` and is built again only when the script, the compiler
+or cmake changes. For a newer version, change the number and the SHA-256.
 
-It takes the source from the release page of libheif, in the version that
-Homebrew has, and checks its SHA-256. The result stays in `target/libheif/` and
-is built again only when something about it changes. For a newer version, change
-the number and the SHA-256 in `bundle.sh`. Development and the tests use
-Homebrew's libheif, which reads AVIF with libaom.
+- **libheif without x265:** Homebrew's libheif can also write HEIC files. For that
+  it brings along x265, which is under the GPL alone, so that no one could get the
+  app under another license. The app only reads these files, so this libheif can
+  only read: HEIC with libde265, and AVIF with dav1d.
+- **LibRaw** is built with `-O2`. With `-O3` it takes much longer to unpack CR3
+  files. Without lcms2, which Homebrew's has, the pictures are the same.
+
+Development and the tests use Homebrew's libraries. Its libheif reads AVIF with
+libaom.
+
+## The oldest macOS
+
+`minimum` in `bundle.sh` is the version that the app is built for. `check.sh` finds
+out whether anything in the app needs a newer one:
+
+- Each program and library says itself which macOS it was built for.
+- `newer.sh` gives every function that they take from macOS to the compiler, which
+  knows from Apple's headers when it came.
+- The C and C++ libraries do not build if they use anything newer without a check.
+
+None of them sees classes and methods of AppKit, Foundation and Metal, which Rust
+looks up by their name while the app runs. Before using a new one, look up since
+when it is there, and ask `respondsToSelector` if that is after macOS 14.
 
 ## Licenses
 
@@ -64,8 +81,7 @@ Homebrew's libheif, which reads AVIF with libaom.
 - `rust`, the same for Rust's own library.
 
 `bundle.sh` stops if a library or package is under the GPL alone, if it does not
-say what it is under, or if it has no text. libomp's terms are in the script,
-since Homebrew's data names others than its text. Some Rust packages have their texts
+say what it is under, or if it has no text. Some Rust packages have their texts
 only in their repository. `crate-licenses.txt` lists those with the reason, and
 the script fetches the texts once, and checks their SHA-256 each time.
 

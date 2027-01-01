@@ -21,7 +21,8 @@ The newest version is on the
 
 ### Mac
 
-You need a Mac with Apple silicon (M1 or later) and macOS 27.2 or later.
+You need a Mac with Apple silicon (M1 or later). The app should run on macOS 14 or
+later; it was tried on macOS 27 only.
 
 1. Download the file with `macOS` in its name, and open it if it does not unpack
    by itself.
