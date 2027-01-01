@@ -2,16 +2,19 @@
 
 use eframe::egui::{
     Color32, CornerRadius, Frame, Id, Key, Label, Layout, Margin, Modal, Modifiers, RichText,
-    ScrollArea, Ui, vec2,
+    ScrollArea, Ui, Vec2, vec2,
 };
 
 use crate::app::CullerApp;
 use crate::theme;
 
+/// How wide a column gets at most.
 const COLUMN: f32 = 384.0;
 const GAP: f32 = 28.0;
 const KEYS: f32 = 124.0;
 const MARGIN: i8 = 20;
+/// What is left of the app around it, on both sides together.
+const AROUND: f32 = 24.0;
 
 const NONE: Modifiers = Modifiers::NONE;
 const SHIFT: Modifiers = Modifiers::SHIFT;
@@ -134,21 +137,25 @@ pub fn show(ui: &Ui, app: &CullerApp) {
     let modal = Modal::new(Id::unique("shortcuts"))
         .frame(frame)
         .backdrop_color(Color32::from_black_alpha(150));
-    let most = ui.ctx().content_rect().height() - 2.0 * f32::from(MARGIN) - 24.0;
+    let most = ui.ctx().content_rect().size() - Vec2::splat(2.0 * f32::from(MARGIN) + AROUND);
+    let bar = ui.spacing().scroll.allocated_width();
+    let column = COLUMN.min((most.x - bar - GAP) / 2.0).max(KEYS);
+    // Else a long line may reach into the gap.
+    let wraps = column < COLUMN;
     modal.show(ui.ctx(), |ui| {
-        ui.set_max_height(most);
-        ScrollArea::vertical().max_height(most).show(ui, |ui| {
-            ui.set_width(2.0 * COLUMN + GAP);
+        ui.set_max_height(most.y);
+        ScrollArea::vertical().max_height(most.y).show(ui, |ui| {
+            ui.set_width(2.0 * column + GAP);
             let title = RichText::new("Keyboard shortcuts").heading();
             ui.add(Label::new(title.color(theme::TEXT)).selectable(false));
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = GAP;
                 for groups in [LEFT, RIGHT] {
-                    let size = vec2(COLUMN, 0.0);
+                    let size = vec2(column, 0.0);
                     ui.allocate_ui_with_layout(size, Layout::default(), |ui| {
-                        ui.set_width(COLUMN);
+                        ui.set_width(column);
                         ui.spacing_mut().item_spacing = vec2(4.0, 1.0);
-                        groups.iter().for_each(|group| show_group(ui, group));
+                        groups.iter().for_each(|group| show_group(ui, group, wraps));
                     });
                 }
             });
@@ -156,7 +163,7 @@ pub fn show(ui: &Ui, app: &CullerApp) {
     });
 }
 
-fn show_group(ui: &mut Ui, group: &Group) {
+fn show_group(ui: &mut Ui, group: &Group, wraps: bool) {
     ui.add_space(7.0);
     let name = RichText::new(group.name).small().color(theme::WEAK_TEXT);
     ui.add(Label::new(name).selectable(false));
@@ -170,7 +177,8 @@ fn show_group(ui: &mut Ui, group: &Group) {
                     show_cap(ui, &cap);
                 }
             });
-            ui.add(Label::new(*text).selectable(false));
+            let text = Label::new(*text).selectable(false);
+            ui.add(if wraps { text.wrap() } else { text });
         });
     }
 }

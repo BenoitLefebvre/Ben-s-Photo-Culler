@@ -22,6 +22,10 @@ const PICTURE: Vec2 = vec2(84.0, 60.0);
 
 /// How the photos of one moment look in the question.
 const QUESTION_WIDTH: f32 = 724.0;
+/// In a lower window than this, the pictures of the question get smaller, by
+/// `LESS_PICTURE` at most.
+const QUESTION_ROOM: f32 = 590.0;
+const LESS_PICTURE: f32 = 90.0;
 const CARD: Vec2 = vec2(355.0, 256.0);
 const CARD_PICTURE: f32 = 172.0;
 const SMALL_PICTURE: f32 = 64.0;
@@ -349,7 +353,12 @@ fn picture(ui: &Ui, app: &mut CullerApp, id: PhotoId, area: Rect) {
 }
 
 fn question(ui: &mut Ui, app: &mut CullerApp, moment: &mut Moment) -> Option<Decision> {
-    ui.set_width(QUESTION_WIDTH);
+    let screen = ui.ctx().content_rect().size();
+    let width = QUESTION_WIDTH.min(screen.x - 60.0);
+    let less = (QUESTION_ROOM - screen.y).clamp(0.0, LESS_PICTURE);
+    let gap = QUESTION_WIDTH - 2.0 * CARD.x;
+    let size = vec2((width - gap) / 2.0, CARD.y - less);
+    ui.set_width(width);
     ui.spacing_mut().item_spacing.y = 6.0;
     ui.heading("Which camera shows the right time?");
     let times = moment
@@ -369,15 +378,15 @@ fn question(ui: &mut Ui, app: &mut CullerApp, moment: &mut Moment) -> Option<Dec
     );
     ui.add_space(2.0);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = QUESTION_WIDTH - 2.0 * CARD.x;
+        ui.spacing_mut().item_spacing.x = gap;
         for at in 0..2 {
-            if card(ui, app, moment, at) {
+            if card(ui, app, moment, at, size) {
                 app.answer(moment, at);
             }
         }
     });
     ui.add_space(4.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(QUESTION_WIDTH, OUTCOME), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, OUTCOME), Sense::hover());
     outcome(&mut within(ui, rect), app, moment);
     ui.add_space(2.0);
     let Some(right) = moment.right else {
@@ -398,11 +407,11 @@ fn within(ui: &mut Ui, rect: Rect) -> Ui {
 }
 
 /// One of the two photos. True if the user says that it has the right time.
-fn card(ui: &mut Ui, app: &mut CullerApp, moment: &Moment, at: usize) -> bool {
+fn card(ui: &mut Ui, app: &mut CullerApp, moment: &Moment, at: usize, size: Vec2) -> bool {
     let id = moment.photos[at];
     let is_chosen = moment.right == Some(at);
     let name = moment.camera_name(&app.library, id);
-    let (rect, response) = ui.allocate_exact_size(CARD, Sense::click());
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let says = format!("The {name} is right");
     response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, is_chosen, &says));
     let fill = match (is_chosen, response.hovered()) {
@@ -420,7 +429,8 @@ fn card(ui: &mut Ui, app: &mut CullerApp, moment: &Moment, at: usize) -> bool {
     ui.painter()
         .rect_stroke(rect, radius, line, StrokeKind::Inside);
     let inside = rect.shrink(8.0);
-    let (area, below) = inside.split_top_bottom_at_y(inside.top() + CARD_PICTURE);
+    let (area, below) =
+        inside.split_top_bottom_at_y(inside.bottom() - (CARD.y - 16.0 - CARD_PICTURE));
     picture(ui, app, id, area);
     let Some(photo) = app.photo(id) else {
         return false;
@@ -518,7 +528,7 @@ fn outcome(ui: &mut Ui, app: &mut CullerApp, moment: &Moment) {
     ui.horizontal_top(|ui| {
         let gap = 6.0;
         ui.spacing_mut().item_spacing.x = gap;
-        let width = (QUESTION_WIDTH - gap * (AROUND - 1) as f32) / AROUND as f32;
+        let width = (ui.available_width() - gap * (AROUND - 1) as f32) / AROUND as f32;
         for (id, time) in around {
             small(ui, app, moment, (id, time), width);
         }

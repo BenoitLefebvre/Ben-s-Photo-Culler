@@ -298,9 +298,15 @@ impl CullerApp {
 
     /// Says that a key was not used because the photo cannot be seen.
     pub(crate) fn say_no_room(&mut self) {
-        let text = "The key was not used, as there is no room to show the photo. \
-                    Make the window larger.";
-        self.say(Said::Text(text.to_owned()));
+        let has_panels = self.settings.shows_folders || self.settings.shows_details;
+        let way = match has_panels && !self.is_full_screen() {
+            true => " or hide the panels (P)",
+            false => "",
+        };
+        self.say(Said::Text(format!(
+            "The key was not used, as there is no room to show the photo. \
+             Make the window larger{way}."
+        )));
     }
 
     /// To be called with where the focused photo is shown, if anywhere.
