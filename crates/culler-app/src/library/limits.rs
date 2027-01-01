@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use culler_core::FileKind;
 use tempfile::TempDir;
 
 use super::*;
@@ -31,6 +32,8 @@ use crate::jobs::{Facts, Made};
 const TEXTURES: u64 = 464_000_000;
 /// How often each sample is in the folder, so that there is work for a while.
 const COPIES: usize = 4;
+/// As many thumbnails as the filmstrip asks for at once in a wide window.
+const STRIP: usize = 30;
 
 /// A library that shows copies of the samples, with full caches.
 struct Full {
@@ -38,6 +41,8 @@ struct Full {
     raws: Vec<PhotoId>,
     /// The three largest, next to each other.
     largest: Vec<PhotoId>,
+    /// Thumbnails that are shown beside the photo in the loupe.
+    strip: Vec<PhotoId>,
     _folder: TempDir,
 }
 
@@ -103,6 +108,7 @@ impl Full {
             library,
             raws: Vec::new(),
             largest: Vec::new(),
+            strip: Vec::new(),
             _folder: folder,
         };
         until(&mut full.library, |library| {
@@ -233,7 +239,7 @@ fn look_closely(full: &mut Full, at: usize, look: Look, waits: bool) {
     until(&mut full.library, |library| {
         let is_missing = library.is_full_missing(id, look);
         library.await_full(is_missing);
-        library.set_priority(Some(id), &[], &near);
+        library.set_priority(Some(id), &full.strip, &near);
         let fitted = match look {
             Look::Original => look,
             _ => Look::Developed,
@@ -241,6 +247,9 @@ fn look_closely(full: &mut Full, at: usize, look: Look, waits: bool) {
         let mut is_ready = true;
         for id in [near[0], near[1], id] {
             is_ready &= is_there(library, id, Size::Large, fitted);
+        }
+        for &id in &full.strip {
+            is_ready &= is_there(library, id, Size::Grid, fitted);
         }
         let is_sharp = is_there(library, id, Size::Full, look);
         if is_ready && is_sharp {
@@ -255,6 +264,45 @@ fn look_closely(full: &mut Full, at: usize, look: Look, waits: bool) {
 fn zoomed(full: &mut Full, waits: bool) {
     for at in 1..4 {
         look_closely(full, at, Look::Edited, waits);
+    }
+}
+
+impl Full {
+    /// Shows the filmstrip, which begins with the largest photos.
+    fn show_strip(&mut self) {
+        self.strip = self.raws.iter().copied().take(STRIP).collect();
+    }
+}
+
+fn zoomed_in_the_strip(full: &mut Full) {
+    full.show_strip();
+    zoomed(full, true);
+}
+
+/// Steps through the filmstrip with "Keep zoom": first without waiting for any photo,
+/// and then from each as soon as its own pixels are there.
+fn stepping_zoomed_in_the_strip(full: &mut Full) {
+    full.show_strip();
+    let ids = full.largest.clone();
+    for at in 1..ids.len() - 1 {
+        let near = [ids[at + 1], ids[at - 1]];
+        let end = Instant::now() + Duration::from_millis(300);
+        until(&mut full.library, |library| {
+            let is_missing = library.is_full_missing(ids[at], Look::Edited);
+            library.await_full(is_missing);
+            library.set_priority(Some(ids[at]), &full.strip, &near);
+            for id in [near[0], near[1], ids[at]] {
+                is_there(library, id, Size::Large, Look::Edited);
+            }
+            for &id in &full.strip {
+                is_there(library, id, Size::Grid, Look::Edited);
+            }
+            is_there(library, ids[at], Size::Full, Look::Edited);
+            Instant::now() > end
+        });
+    }
+    for at in 1..ids.len() - 1 {
+        look_closely(full, at, Look::Edited, false);
     }
 }
 
@@ -281,6 +329,27 @@ fn comparing(full: &mut Full, looks: &[Look]) {
             missing.count() == 0
         });
     }
+}
+
+/// The same while the filter wants to know how sharp all photos are.
+fn comparing_and_measuring(full: &mut Full) {
+    full.library.measure_sharpness(true);
+    comparing(full, &[Look::Edited]);
+    // Large pictures of other kinds may have to wait for the memory.
+    let ids: Vec<_> = full
+        .library
+        .photos()
+        .iter()
+        .filter(|photo| matches!(photo.kind, FileKind::Raw | FileKind::Jpeg))
+        .map(|photo| photo.id)
+        .collect();
+    until(&mut full.library, |library| {
+        ids.iter().all(|&id| library.sharpness(id).is_some())
+    });
+    let states = &full.library.states;
+    let is_measured = |id: &&PhotoId| matches!(states[id].sharpness, Some(Ok(_)));
+    let measured = ids.iter().filter(is_measured).count();
+    assert!(measured > 0, "no sample has a focus point");
 }
 
 /// To see what the edits do.
@@ -358,9 +427,12 @@ limits! {
     developing_thumbnails: |full| thumbnails(&mut full.library, Look::Developed);
     developing_with_the_zoom_kept: |full| zoomed(full, true);
     switching_the_look_with_the_zoom_kept: switching;
+    zooming_in_the_filmstrip: zoomed_in_the_strip;
+    stepping_through_the_filmstrip_with_the_zoom_kept: stepping_zoomed_in_the_strip;
     back_to_the_grid: back;
     a_hidden_window: hidden;
     comparing_four: |full| comparing(full, &[Look::Edited]);
+    comparing_four_while_the_sharpness_is_measured: comparing_and_measuring;
     switching_the_look_of_four: |full| {
         comparing(full, &[Look::Edited, Look::Original, Look::Edited, Look::Original]);
     };

@@ -218,6 +218,15 @@ impl State {
                 // It may never be looked at.
                 continue;
             }
+            if waiting.job.task == Task::Sharpness
+                && place == Place::LargeAhead
+                && self.held > DEVELOPING_LIMIT
+                && self.held + waiting.bytes > ROOM + SPARE
+            {
+                // The memory is free again once other photos are looked at. With
+                // little held, it is done even if it never fits.
+                continue;
+            }
             // The photo being viewed gets its quick images one by one even
             // beside work that leaves no room, or moving on would have to wait
             // for that. And what never fits is done alone.
@@ -968,6 +977,39 @@ mod tests {
             queue.done(&one[0].0, one[0].1);
         }
         assert!(take_all(&queue).is_empty());
+        assert_all_ended(&queue);
+    }
+
+    #[test]
+    fn measuring_that_takes_much_waits_for_the_memory() {
+        let queue = Queue::new(8);
+        let large = |photo, needs| Job {
+            needs,
+            ..job(photo, Task::Sharpness)
+        };
+        queue.set_held(ROOM);
+        queue.put(large(1, LARGE_IMAGE + 1), false);
+        // More than there is room for at any time.
+        queue.put(large(2, ROOM as u64), false);
+        queue.put(job(3, Task::Sharpness), false);
+        let mut measured = Vec::new();
+        for (held, expected) in [
+            (ROOM, vec![3]),
+            (ROOM + SPARE - LARGE_IMAGE as usize, vec![]),
+            (ROOM - LARGE_IMAGE as usize, vec![1]),
+            (DEVELOPING_LIMIT + 1, vec![]),
+            (DEVELOPING_LIMIT, vec![2]),
+        ] {
+            queue.set_held(held);
+            let taken = take_all(&queue);
+            assert_eq!(photos(&taken), expected, "{held}");
+            for (job, place) in &taken {
+                queue.done(job, *place);
+                queue.received(job);
+            }
+            measured.extend(taken);
+        }
+        assert_eq!(measured.len(), 3);
         assert_all_ended(&queue);
     }
 
