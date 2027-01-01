@@ -4,6 +4,8 @@ mod support;
 #[path = "support/window.rs"]
 mod window;
 
+use std::collections::HashSet;
+
 use culler_app::app::{Mode, TITLE};
 use culler_app::title_bar::{DoubleClick, TitleBar};
 use eframe::App;
@@ -413,6 +415,24 @@ fn the_bar_over_the_large_photo_comes_below_that_of_the_system() {
         window.harness.run_steps(4);
         assert_eq!(controls(&window), None);
     }
+}
+
+#[test]
+fn tab_goes_past_the_bar() {
+    let fixture = photos();
+    let mut window = opened(&fixture, (900.0, 600.0), 1.0);
+    let mut reached = HashSet::new();
+    for _ in 0..80 {
+        window.press(Key::Tab);
+        let ctx = &window.harness.ctx;
+        let Some(id) = ctx.memory(|memory| memory.focused()) else {
+            continue;
+        };
+        reached.insert(id);
+        let place = ctx.read_response(id).map(|response| response.rect);
+        assert!(place.is_none_or(|place| place.top() >= HEIGHT), "{place:?}");
+    }
+    assert!(reached.len() > 10, "{}", reached.len());
 }
 
 #[test]

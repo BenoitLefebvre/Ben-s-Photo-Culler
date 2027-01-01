@@ -3,8 +3,8 @@
 use culler_develop::{Badge, badge};
 use eframe::egui::containers::menu::MenuButton;
 use eframe::egui::{
-    Align, Area, ComboBox, Frame, Id, Label, Layout, Margin, Order, Popup, Rect, RichText, Role,
-    Sense, Stroke, Ui, WidgetInfo, vec2,
+    Align, Area, Button, ComboBox, Frame, Id, Label, Layout, Margin, Order, Popup, Rect, RichText,
+    Role, Sense, Stroke, Ui, WidgetInfo, vec2,
 };
 
 use super::{burst, marks, photo_menu, rating};
@@ -204,7 +204,11 @@ fn counters(ui: &mut Ui, app: &mut CullerApp) {
         // There are none.
         return;
     }
-    let (button, _) = MenuButton::new("Counters")
+    // Without a ground of its own, or it looks like a chosen button beside it.
+    let menu = ui.next_auto_id().with("popup");
+    let is_open = Popup::is_id_open(ui.ctx(), menu);
+    let button = Button::new("Counters").frame_when_inactive(is_open);
+    let (button, _) = MenuButton::from_button(button)
         .config(photo_menu::stays_open())
         .ui(ui, |ui| burst::options(ui, app));
     // After a click, a key is for the photos again.
