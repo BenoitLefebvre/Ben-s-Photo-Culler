@@ -1506,11 +1506,11 @@ fn a_rating_in_a_folder_that_gets_its_name_is_kept_or_told() {
             saving.open();
         }
         // Windows gives a folder no other name while a file in it is open,
-        // as the one of the save that waits. The app says so, the photo and
-        // its rating stay, and the name is given once the save is done.
+        // as the one of a save that waits or is at work. The app says so, the
+        // photo and its rating stay, and the name is given once the save is
+        // done.
         let refused = "“New folder” was not named: the file or its folder is read-only or locked.";
         if cfg!(windows) && desk.library.errors().iter().any(|error| error == refused) {
-            assert!(step.is_some());
             desk.library.refocused();
             desk.is_listed(&["in/New folder/a.cr3"]);
             desk.quiet();

@@ -427,6 +427,44 @@ fn other_forms(known: &HashMap<PathBuf, Photo>, listed: &[Photo]) -> HashMap<Pat
 mod tests {
     use std::fs;
 
+    /// Whether the watch on an open folder keeps other programs from giving
+    /// the folder, or one above it, another name. Prints what Windows does.
+    #[cfg(windows)]
+    #[test]
+    fn what_a_watched_folder_lets_others_do() {
+        for recursive in [false, true] {
+            let place = tempfile::tempdir().unwrap();
+            let shoot = place.path().join("year").join("shoot");
+            fs::create_dir_all(shoot.join("inner")).unwrap();
+            fs::write(shoot.join("a.jpg"), "photo").unwrap();
+            let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+            let mode = match recursive {
+                true => RecursiveMode::Recursive,
+                false => RecursiveMode::NonRecursive,
+            };
+            watcher.watch(&shoot, mode).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            let tried = |from: PathBuf, to: PathBuf| {
+                let result = fs::rename(&from, &to).map_err(|error| error.raw_os_error());
+                if result.is_ok() {
+                    fs::rename(&to, &from).unwrap();
+                }
+                result
+            };
+            let file = tried(shoot.join("a.jpg"), shoot.join("b.jpg"));
+            let inner = tried(shoot.join("inner"), shoot.join("other"));
+            let itself = tried(shoot.clone(), place.path().join("year").join("named"));
+            let above = tried(place.path().join("year"), place.path().join("2027"));
+            println!(
+                "watched, recursive {recursive}: a file in it {file:?}, a folder in it \
+                 {inner:?}, the folder {itself:?}, the folder above {above:?}"
+            );
+            drop(watcher);
+            let after = tried(place.path().join("year"), place.path().join("2027"));
+            println!("after the watch: the folder above {after:?}");
+        }
+    }
+
     use crossbeam_channel::Receiver;
     use tempfile::TempDir;
 

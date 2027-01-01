@@ -17,41 +17,59 @@ pub fn try_set_access(path: impl AsRef<Path>, mode: u32) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
-/// Windows has rules instead: one that denies everyone. A folder without
-/// writing takes no new file and lets none of its own go or be renamed, as on
-/// unix; what is in its files can still be written. Nothing here keeps anyone
-/// from going through a folder.
+/// Windows has rules instead: some that deny everyone. A folder without
+/// writing takes no new file or folder and lets none of its own go or be
+/// renamed, as on unix; what is in its files can still be read and written.
+/// One without reading cannot be listed. Nothing here keeps anyone from going
+/// through a folder. `platform::file::access_tests` holds this to its word.
+///
+/// The rules are set through PowerShell, which says exactly which rights are
+/// meant: with `icacls`, files in a closed folder could not be read, and files
+/// could still be renamed.
 #[cfg(windows)]
 pub fn try_set_access(path: impl AsRef<Path>, mode: u32) -> io::Result<()> {
-    const EVERYONE: &str = "*S-1-1-0";
-    let path = path.as_ref();
-    let icacls = |rules: &[&str]| {
-        let output = std::process::Command::new("icacls")
-            .arg(path)
-            .args(rules)
-            .output()?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other(
-                String::from_utf8_lossy(&output.stdout).into_owned(),
-            ))
-        }
-    };
-    icacls(&["/remove:d", EVERYONE])?;
-    let is_folder = path.is_dir();
-    if mode & 0o200 == 0 {
-        if is_folder {
-            icacls(&["/deny", &format!("{EVERYONE}:(WD,AD,DC)")])?;
-            icacls(&["/deny", &format!("{EVERYONE}:(OI)(CI)(IO)(D)")])?;
-        } else {
-            icacls(&["/deny", &format!("{EVERYONE}:(WD,AD)")])?;
-        }
+    const SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$item = Get-Item -LiteralPath $env:CULLER_ACCESS_PATH -Force
+$everyone = New-Object System.Security.Principal.SecurityIdentifier('S-1-1-0')
+$rules = $item.GetAccessControl('Access')
+$old = $rules.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier])
+foreach ($rule in @($old)) {
+    if ($rule.AccessControlType -eq 'Deny' -and $rule.IdentityReference -eq $everyone) {
+        [void]$rules.RemoveAccessRuleSpecific($rule)
     }
-    if mode & 0o400 == 0 {
-        icacls(&["/deny", &format!("{EVERYONE}:(RD)")])?;
+}
+function Deny($rights, $inherit, $propagate) {
+    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+        $everyone, $rights, $inherit, $propagate, 'Deny')
+    $rules.AddAccessRule($rule)
+}
+$mode = [int]$env:CULLER_ACCESS_MODE
+if (($mode -band 128) -eq 0) {
+    if ($item.PSIsContainer) {
+        Deny 'CreateFiles, AppendData, DeleteSubdirectoriesAndFiles' 'None' 'None'
+        Deny 'Delete' 'ContainerInherit, ObjectInherit' 'InheritOnly'
+    } else {
+        Deny 'WriteData, AppendData' 'None' 'None'
     }
-    Ok(())
+}
+if (($mode -band 256) -eq 0) {
+    Deny 'ReadData' 'None' 'None'
+}
+$item.SetAccessControl($rules)
+"#;
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env("CULLER_ACCESS_PATH", path.as_ref())
+        .env("CULLER_ACCESS_MODE", mode.to_string())
+        .output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    }
 }
 
 /// Gives the file the date of this moment. On its own drive, the Mac stamps a
