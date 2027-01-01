@@ -135,13 +135,24 @@ impl Window {
     /// Draws frames until `is_done`.
     #[track_caller]
     pub fn until(&mut self, what: &str, is_done: impl Fn(&mut CullerApp) -> bool) {
+        self.until_within(LIMIT, what, is_done);
+    }
+
+    /// The same for what takes long by itself.
+    #[track_caller]
+    pub fn until_within(
+        &mut self,
+        limit: Duration,
+        what: &str,
+        is_done: impl Fn(&mut CullerApp) -> bool,
+    ) {
         let start = Instant::now();
         loop {
             self.harness.step();
             if is_done(self.app()) {
                 return;
             }
-            assert!(start.elapsed() < LIMIT, "waited too long for {what}");
+            assert!(start.elapsed() < limit, "waited too long for {what}");
             std::thread::sleep(Duration::from_millis(5));
         }
     }

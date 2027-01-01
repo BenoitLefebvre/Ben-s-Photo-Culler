@@ -18,7 +18,7 @@ pub mod open_in;
 mod progress;
 mod rename;
 mod search;
-mod shortcuts;
+pub(crate) mod shortcuts;
 mod stacks;
 mod views;
 
@@ -235,6 +235,8 @@ pub struct CullerApp {
     pub ui_zoom: UiZoom,
     /// Where the focused photo would be, the last frame had no room to show it.
     pub(crate) lacks_room: bool,
+    /// That was for want of width alone, which hiding the side panels gives.
+    pub(crate) lacks_width: bool,
     /// The system has taken over the press that moves the window.
     pub(crate) is_moving_window: bool,
     pub(crate) grid: GridState,
@@ -373,6 +375,7 @@ impl CullerApp {
             title_bar: TitleBar::default(),
             ui_zoom: UiZoom::default(),
             lacks_room: false,
+            lacks_width: false,
             is_moving_window: false,
             loupe: LoupeState::default(),
             compare: CompareState::default(),

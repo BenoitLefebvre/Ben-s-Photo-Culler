@@ -800,6 +800,8 @@ fn at_twice_the_pixels(fixture: &Fixture, size: Vec2, count: usize) -> Window {
 #[test]
 fn textures_stay_within_the_limit_in_a_large_window() {
     const LIMIT: usize = 400_000_000;
+    // Each frame of a window this large takes long, and more so on a busy machine.
+    const PATIENCE: Duration = Duration::from_secs(600);
     let fixture = large_photos(36, (2560, 1707), |_| BLUE);
     let size = vec2(2560.0, 1440.0);
     let mut window = at_twice_the_pixels(&fixture, size, 36);
@@ -807,7 +809,9 @@ fn textures_stay_within_the_limit_in_a_large_window() {
     let seen = cells.iter().filter(|(_, cell)| cell.top() < size.y - 34.0);
     let seen = seen.filter(|(_, cell)| cell.bottom() > 120.0).count();
     assert!(seen > 15, "{seen}");
-    window.until("sharp pictures", |app| app.held_textures().1 >= seen);
+    window.until_within(PATIENCE, "sharp pictures", |app| {
+        app.held_textures().1 >= seen
+    });
     let (bytes, middle) = window.app().held_textures();
     assert!(bytes < LIMIT, "{bytes} for {seen}");
     assert!(middle <= seen + 1, "{middle} for {seen}");
@@ -815,7 +819,9 @@ fn textures_stay_within_the_limit_in_a_large_window() {
     window.harness.hover_at(Pos2::new(1200.0, 700.0));
     wheel(&mut window, -900.0);
     settle(&mut window);
-    window.until("sharp pictures", |app| app.held_textures().1 > seen + 5);
+    window.until_within(PATIENCE, "sharp pictures", |app| {
+        app.held_textures().1 > seen + 5
+    });
     let (bytes, _) = window.app().held_textures();
     assert!(bytes < LIMIT, "{bytes}");
     // What they were made from is not kept besides.

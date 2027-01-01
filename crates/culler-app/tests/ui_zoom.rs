@@ -268,6 +268,23 @@ fn the_smallest_window_can_be_made_to_hold_more() {
     assert_eq!(zoom(&window), 0.2);
 }
 
+/// The message about the key ends so, and can be read whole, also where the photo has no
+/// room for it.
+#[track_caller]
+fn check_said(window: &mut Window, size: Vec2, end: &str) {
+    let said = "The key was not used, as there is no room";
+    window.until_text(said);
+    window.harness.run_steps(3);
+    let text = window.harness.get_by_label_contains(said);
+    let node = text.accesskit_node();
+    let words = node.label().or(node.value()).unwrap();
+    assert!(words.ends_with(end), "{words}");
+    let place = text.rect();
+    let screen = Rect::from_min_size(Pos2::ZERO, size);
+    assert!(screen.contains_rect(place), "{size:?}: {place:?}");
+    assert!(place.width() > 300.0, "{size:?}: {place:?}");
+}
+
 /// Should there be no room all the same, no key changes a photo that nobody sees.
 /// The other keys work, as they may lead to where there is room.
 #[test]
@@ -282,15 +299,20 @@ fn no_key_rates_a_photo_that_has_no_room() {
         let mut window = opened(&fixture, SMALL, view, is_tight);
         for mode in [Mode::Grid, Mode::Loupe] {
             // Too low, then too narrow beside the panels.
-            for size in [vec2(900.0, 150.0), vec2(390.0, 600.0)] {
+            for (size, way) in [
+                (vec2(900.0, 150.0), "Make the window larger."),
+                (
+                    vec2(390.0, 600.0),
+                    "Make the window larger or hide the panels (P).",
+                ),
+            ] {
                 let what = format!("{view:?} {is_tight} {mode:?} {size:?}");
                 window.harness.set_size(size);
                 window.harness.run_steps(12);
                 let name = window.selected().remove(0);
                 for key in [Key::Num3, Key::X, Key::Num6] {
                     window.press(key);
-                    let said = "The key was not used, as there is no room";
-                    window.until_text(said);
+                    check_said(&mut window, size, way);
                     let id = window.id(&name);
                     let xmp = window.app().photo(id).unwrap().xmp.clone();
                     assert_eq!((xmp.rating, xmp.label), (None, None), "{what} {key:?}");
@@ -315,6 +337,22 @@ fn no_key_rates_a_photo_that_has_no_room() {
             window.press(Key::Space);
         }
     }
+}
+
+#[test]
+fn without_panels_only_a_larger_window_helps() {
+    let fixture = photos();
+    let mut window = opened(&fixture, SMALL, View::Gallery, false);
+    window.press(Key::P);
+    let size = vec2(900.0, 150.0);
+    window.harness.set_size(size);
+    window.harness.run_steps(12);
+    window.press(Key::Num3);
+    check_said(
+        &mut window,
+        size,
+        "no room to show the photo. Make the window larger.",
+    );
 }
 
 #[test]

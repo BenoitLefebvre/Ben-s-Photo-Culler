@@ -87,6 +87,11 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         .show(ui, |ui| photos_or_message(ui, app));
     // In the filmstrip, only over the large photo.
     let place = app.grid.above.take().unwrap_or(shown.response.rect);
+    // Where a photo has no room, a message has none either.
+    let place = match app.lacks_room {
+        true => ui.ctx().content_rect(),
+        false => place,
+    };
     message::show(ui, app, place);
     // Before the clocks, which can be opened from there: Escape is for them.
     rename::show(ui, app);

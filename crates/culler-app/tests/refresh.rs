@@ -12,9 +12,12 @@ use culler_app::app::{Config, Mode};
 use culler_app::files::Order;
 use culler_app::library::Found;
 use culler_app::settings::View;
+use culler_app::title_bar::TitleBar;
+use culler_app::ui_zoom::LEAST_WINDOW;
 use culler_core::files::OnClash;
 use culler_core::{Section, Value};
-use eframe::egui::{Key, Modifiers, Rect, Vec2, vec2};
+use eframe::egui::accesskit::Role;
+use eframe::egui::{Key, Modifiers, Pos2, Rect, Vec2, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
 use window::{CMD, Window};
@@ -694,6 +697,82 @@ fn the_button_fits_at_the_right_end_of_small_windows() {
             window.until("the end", |app| !app.library.is_reading_again());
             let text = window.harness.get_by_label_contains(NOTHING).rect();
             assert!(text.left() >= 0.0 && text.bottom() <= size.y, "{text:?}");
+        }
+    }
+}
+
+#[test]
+fn the_button_is_beside_all_others_in_the_least_window() {
+    let fixture = Fixture::with(&["a.png"]);
+    let deep: PathBuf = (0..8).map(|n| format!("a long name {n}")).collect();
+    let deep = fixture.folder.path().join(deep);
+    fs::create_dir_all(&deep).unwrap();
+    fs::copy(fixture.path("a.png"), deep.join("a.png")).unwrap();
+    let mut config = config(&fixture);
+    config.fetch_release = Arc::new(|answered| {
+        answered(Some(br#"{"tag_name": "v900.10.10"}"#.to_vec()));
+    });
+    let mut window = Window::new(config, LEAST_WINDOW, 1.0);
+    window.app().title_bar = TitleBar {
+        buttons_end: 79.0,
+        ..TitleBar::default()
+    };
+    window.app().check_at_launch();
+    window.app().open(deep);
+    window.until("the photo", |app| app.library.progress() == (1, 1));
+    window.press(Key::ArrowRight);
+    for key in [None, Some(Key::Space)] {
+        if let Some(key) = key {
+            window.press(key);
+        }
+        window.harness.run_steps(8);
+        assert!(has(&window, "v900.10.10"), "the button for the update");
+        assert!(has(&window, "Show the hidden folders"));
+        let refresh = place(&window, BUTTON);
+        let screen = Rect::from_min_size(Pos2::ZERO, LEAST_WINDOW);
+        assert!(screen.contains_rect(refresh), "{refresh:?}");
+        let mut others = 0;
+        for button in window.harness.get_all_by_role(Role::Button) {
+            let rect = button.rect();
+            if rect != refresh {
+                others += 1;
+                let shared = rect.intersect(refresh);
+                assert!(!shared.is_positive(), "{rect:?} {refresh:?}");
+            }
+        }
+        assert!(others > 10, "{others}");
+    }
+}
+
+#[test]
+fn the_text_is_seen_where_the_photo_has_no_room() {
+    let fixture = Fixture::with(&["a.png"]);
+    let mut config = config(&fixture);
+    config.settings.shows_folders = true;
+    config.settings.shows_details = true;
+    let mut window = Window::new(config, LEAST_WINDOW, 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photo", |app| app.library.progress() == (1, 1));
+    window.press(Key::ArrowRight);
+    window.press(Key::Space);
+    // So small that no photo is large enough for a key.
+    let tiny = vec2(LEAST_WINDOW.x, 230.0);
+    for size in [LEAST_WINDOW, tiny] {
+        window.harness.set_size(size);
+        window.harness.run_steps(8);
+        if size == tiny {
+            window.press(Key::Num3);
+            window.until_text("there is no room to show the photo");
+            assert_eq!(window.rating("a"), None);
+        }
+        window.press_with(CMD, Key::R);
+        window.until_text(NOTHING);
+        let screen = Rect::from_min_size(Pos2::ZERO, size);
+        let text = window.harness.get_by_label_contains(NOTHING).rect();
+        assert!(screen.contains_rect(text), "{text:?}");
+        // The message that the key was not used lies over nothing of it.
+        if let Some(other) = window.harness.query_by_label_contains("The key was not") {
+            assert!(!other.rect().intersect(text).is_positive());
         }
     }
 }
