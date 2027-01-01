@@ -241,6 +241,7 @@ mod tests {
     const FACTS: Facts = Facts {
         origin: Origin::File,
         marks: None,
+        brightness: None,
     };
 
     fn key(photo: u32) -> ImageKey {

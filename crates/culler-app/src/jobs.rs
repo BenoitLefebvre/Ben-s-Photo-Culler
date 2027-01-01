@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use crossbeam_channel::Sender;
 use culler_core::PhotoId;
-use culler_develop::Params;
+use culler_develop::{Brightness, Params};
 use culler_image::{Metadata, PixelBuf, Sharpness};
 use culler_xmp::{Develop, XmpData};
 
@@ -82,12 +82,17 @@ pub(crate) struct Facts {
     /// the RAW. Not for `Size::Full`, for which those of the
     /// smaller images are good enough.
     pub marks: Option<Arc<Marks>>,
+    /// Of a large image developed from the RAW, for the pieces that are shown over
+    /// it. Not if it was kept compressed, since this would take as much again.
+    pub brightness: Option<Arc<Brightness>>,
 }
 
 impl Facts {
     /// How much memory an image takes with its marks.
     pub fn bytes_with(&self, image: &PixelBuf) -> usize {
-        image.rgb.len() + self.marks.as_ref().map_or(0, |marks| marks.bytes())
+        let marks = self.marks.as_ref().map_or(0, |marks| marks.bytes());
+        let brightness = self.brightness.as_ref().map_or(0, |found| found.bytes());
+        image.rgb.len() + marks + brightness
     }
 }
 

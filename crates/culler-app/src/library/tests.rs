@@ -338,6 +338,7 @@ fn undo_writes_no_rating_that_nobody_gave() {
 const FACTS: Facts = Facts {
     origin: Origin::File,
     marks: None,
+    brightness: None,
 };
 
 /// In a view with all three photos zoomed in, and with images of another one.

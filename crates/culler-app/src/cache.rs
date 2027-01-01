@@ -223,6 +223,7 @@ impl Cache {
         let facts = Facts {
             origin: stored.origin,
             marks: stored.marks.map(|marks| Arc::new(marks.unpack())),
+            brightness: None,
         };
         Some((image, facts))
     }
@@ -371,6 +372,7 @@ mod tests {
     const FACTS: Facts = Facts {
         origin: Origin::CameraJpeg,
         marks: None,
+        brightness: None,
     };
 
     fn image(level: u8) -> PixelBuf {
@@ -744,6 +746,7 @@ mod tests {
         let facts = Facts {
             origin: Origin::RawData,
             marks: Some(Arc::new(Marks::of(&picture))),
+            brightness: None,
         };
         let cache = Cache::new(PLENTY);
         let source = photo_in(&folder("a"));

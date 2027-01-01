@@ -44,6 +44,7 @@ pub struct Whole {
 }
 
 /// The brightness of areas of a photo, for its white balance and crop.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Brightness {
     area: Area,
     /// The size in pixels of the picture that this was measured on, and how much of

@@ -89,6 +89,7 @@ impl Library {
             let facts = Facts {
                 origin: Origin::File,
                 marks: None,
+                brightness: None,
             };
             self.tools
                 .change_images(|images| images.insert(key, Arc::new(image), facts, 0));

@@ -183,6 +183,7 @@ fn base(x: f32) -> f32 {
 /// Brightness of the area around each pixel of a small copy, log2. It comes
 /// from a guided filter: smooth, yet it follows strong edges, so there are no
 /// halos.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Area {
     /// Pixels per cell.
     cell: usize,

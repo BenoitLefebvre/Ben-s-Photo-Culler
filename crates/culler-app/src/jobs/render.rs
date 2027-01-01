@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use culler_core::{FileKind, kind_of};
 use culler_develop::{
-    Geometry, Params, WhitePoint, apply_geometry, develop_preview, develop_raw, into_geometry,
-    match_tones, output_size, sensor_edge, sensor_part, uses_lens_profile, white_balance,
+    Geometry, Params, WhitePoint, apply_geometry, develop_preview, develop_raw_and_brightness,
+    into_geometry, match_tones, output_size, sensor_edge, sensor_part, uses_lens_profile,
+    white_balance,
 };
 use culler_image::{
     Decoded, DecoderPool, Frame, ImageError, Measured, Metadata, Modest, PixelBuf, Sensor,
@@ -161,8 +162,11 @@ pub(crate) fn work(tools: &Tools) {
 /// Turns a panic into a problem of this one photo. Without this, a mistake in
 /// this app would cost it a worker.
 fn guarded<T>(work: impl FnOnce() -> Result<T, Problem>) -> Result<T, Problem> {
-    catch_unwind(AssertUnwindSafe(work))
-        .unwrap_or_else(|_| Err(Problem::Photo("this app made an internal error".into())))
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err(internal_error()))
+}
+
+fn internal_error() -> Problem {
+    Problem::Photo("this app made an internal error".into())
 }
 
 impl Tools {
@@ -332,7 +336,11 @@ impl Tools {
             self.give_camera_tones(source, &mut decoded);
         }
         let (image, marks) = render(decoded, &job.recipe, size, look);
-        let facts = Facts { origin, marks };
+        let facts = Facts {
+            origin,
+            marks,
+            brightness: None,
+        };
         // A file that changed meanwhile is not the one the key names. The
         // folder watch reports it, and then it is decoded again.
         if let Some(key) = key
@@ -377,12 +385,16 @@ impl Tools {
         }
         let geometry = geometry(recipe, sensor.orientation);
         let with_lens = edits.is_some_and(uses_lens_profile);
-        let image = develop_raw(&sensor, &geometry, &params, Some(edge), with_lens);
+        let made = develop_raw_and_brightness(&sensor, &geometry, &params, Some(edge), with_lens);
         drop(sensor);
-        let Some(image) = image else {
+        let Some((image, brightness)) = made else {
             return Ok(Some(Made::NotDevelopable));
         };
-        let facts = developed_facts(&image);
+        let facts = Facts {
+            // Nothing is shown over a thumbnail.
+            brightness: (size == Size::Large).then(|| Arc::new(brightness)),
+            ..developed_facts(&image)
+        };
         if is_current(source) {
             self.keep_developed(job, size, &image, &facts);
         }
@@ -512,6 +524,7 @@ fn developed_facts(image: &PixelBuf) -> Facts {
     Facts {
         origin: Origin::Developed,
         marks: Some(Arc::new(Marks::of(image))),
+        brightness: None,
     }
 }
 
@@ -577,6 +590,7 @@ mod tests {
     const FACTS: Facts = Facts {
         origin: Origin::CameraJpeg,
         marks: None,
+        brightness: None,
     };
 
     /// Of the photo that `StandIn` reads.
@@ -1011,6 +1025,37 @@ mod tests {
         let white = white_balance(&camera, &Params::from_develop(&develop));
         assert_ne!(white, Some(camera.multipliers));
         assert_eq!(*bench.decoder.neutral_for.lock().unwrap(), white);
+    }
+
+    /// The pieces shown over it have to be as bright.
+    #[test]
+    fn a_large_developed_image_brings_its_brightness() {
+        let bench = Bench::new(StandIn::default());
+        let facts = |size| match bench.make(size, Look::Developed, &bright()) {
+            Ok(Made::Pixels { image, facts, .. }) => (facts.bytes_with(&image), facts),
+            made => panic!("{made:?}"),
+        };
+        let (bytes, large) = facts(Size::Large);
+        let brightness = large.brightness.clone().expect("none");
+        let without = Facts {
+            brightness: None,
+            ..large
+        };
+        let image = PixelBuf::default();
+        let pixels = (SIZE.0 * SIZE.1 * 3) as usize;
+        assert!(brightness.bytes() > 0);
+        assert_eq!(
+            bytes,
+            pixels + without.bytes_with(&image) + brightness.bytes()
+        );
+        // It is measured again for one that was kept compressed.
+        assert_eq!(facts(Size::Large).1.brightness, None);
+        let other = Bench::new(StandIn::default());
+        let made = other.make(Size::Grid, Look::Developed, &bright());
+        let Ok(Made::Pixels { facts, .. }) = made else {
+            panic!("{made:?}");
+        };
+        assert_eq!(facts.brightness, None);
     }
 
     /// Reading takes a second, so it is not done in vain.
