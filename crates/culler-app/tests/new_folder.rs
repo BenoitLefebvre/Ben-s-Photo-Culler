@@ -1144,3 +1144,20 @@ fn quitting_keeps_the_name_typed_so_far() {
     window.until("the end", |app| app.quit == Quit::Now);
     assert!(fixture.path("Web/Mine").is_dir());
 }
+
+/// The rating of a photo in the folder is not saved before an unfinished move is put right.
+#[test]
+fn a_name_that_waits_for_a_repair_says_so() {
+    let fixture = shoot();
+    let slow = Gate::new();
+    let mut window = named_with_a_rating(&fixture, &slow, View::Gallery);
+    let journal = fixture.config.path().join("file-work.jsonl");
+    fs::write(journal, "nonsense\n").unwrap();
+    window.app().library.repair_files();
+    window.until("the leftover", |app| app.library.leftover().is_some());
+    window.until_text("gets the name “Mine” once the unfinished move is repaired.");
+    window.app().library.forget_leftover();
+    window.until_text("gets the name “Mine” once the ratings in it are saved.");
+    slow.open();
+    until_named(&mut window, &fixture.path("Web/Mine"));
+}

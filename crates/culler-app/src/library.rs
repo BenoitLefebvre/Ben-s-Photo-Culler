@@ -647,6 +647,7 @@ impl Library {
                 all_saved &= self.apply_last(finished);
             }
             self.ratings.load_more();
+            all_saved &= !self.give_back_held();
             self.note_held();
             let is_saving = self.ratings.pending() > 0;
             if !is_saving && !is_working && !self.ratings.is_comparing() {
@@ -664,6 +665,9 @@ impl Library {
             }
         }
         self.leave_files();
+        // Also one whose photo is still on its way.
+        all_saved &= !self.give_back_held();
+        all_saved &= !self.tell_held_of_this_run();
         all_saved &= self.ratings.pending() == 0;
         self.note_held();
         if let Some(text) = self.ratings.take_differences_so_far() {

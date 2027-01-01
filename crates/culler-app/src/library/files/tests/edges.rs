@@ -7,7 +7,7 @@ use culler_xmp::Label;
 use crate::library::track::Track;
 use crate::sidecars::{SaveStep, SidecarStore};
 
-fn sidecar(stars: u8, extension: &str) -> Vec<u8> {
+pub(super) fn sidecar(stars: u8, extension: &str) -> Vec<u8> {
     culler_xmp::apply(None, &rate(stars), "2026", extension).unwrap()
 }
 
@@ -1102,6 +1102,17 @@ impl Desk {
             left.contains(&format!("a.xmp is at {}", path.display()))
                 && rating_in(&path) == rate(4).rating
         });
+        // For when undo brings it back, or for the next start.
+        let note = || fs::read_to_string(self.path("held-ratings.json")).unwrap_or_default();
+        let is_noted = || note().contains(".Trash/a.cr3") && note().contains(r#""stars": 4"#);
+        let start = Instant::now();
+        while self.library.photos().is_empty()
+            && !is_in_trash
+            && !is_noted()
+            && start.elapsed() < Duration::from_secs(1)
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let library = &self.library;
         let is_unsaved = library.unsaved().iter().any(|lost| lost.change == rate(4));
         let is_told = library
@@ -1109,7 +1120,7 @@ impl Desk {
             .iter()
             .any(|line| self.finds_four_stars(line));
         assert!(
-            is_listed || is_in_trash || is_named || is_unsaved || is_told,
+            is_listed || is_in_trash || is_noted() || is_named || is_unsaved || is_told,
             "{case}: {:?}, {:?}, {:?}, {:?}",
             self.names("in"),
             self.names(".Trash"),

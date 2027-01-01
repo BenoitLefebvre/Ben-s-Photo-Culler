@@ -429,6 +429,8 @@ pub(crate) fn copy<'a>(
     copy_attributes(&reader, &writer);
     let _ = writer.set_permissions(metadata.permissions());
     copy_times(&metadata, &writer);
+    #[cfg(test)]
+    round_time(&temporary, &writer);
     flush(&writer).map_err(to_failed)?;
     let written = Stamp::new(&writer.metadata().map_err(to_failed)?);
     drop(writer);
@@ -734,8 +736,21 @@ fn copy_times(from: &Metadata, to: &File) {
     }
 }
 
+/// The stand-in for another drive keeps only every other second, if there is a file
+/// beside it that says so.
+#[cfg(test)]
+fn round_time(path: &Path, file: &File) {
+    let folder = path.parent().unwrap();
+    if folder.ends_with("other drive") && folder.with_file_name("drive rounds").exists() {
+        let modified = file.metadata().unwrap().modified().unwrap();
+        let since = modified.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        let since = Duration::from_secs(since.as_secs().div_ceil(2) * 2);
+        file.set_modified(SystemTime::UNIX_EPOCH + since).unwrap();
+    }
+}
+
 /// Whether `copy` can be the time `source` as another drive keeps it.
-pub(crate) fn is_same_time(source: Option<SystemTime>, copy: Option<SystemTime>) -> bool {
+fn is_same_time(source: Option<SystemTime>, copy: Option<SystemTime>) -> bool {
     let (Some(source), Some(copy)) = (source, copy) else {
         return false;
     };

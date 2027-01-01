@@ -3,7 +3,10 @@
 
 use std::process::{self, Command};
 
+use culler_xmp::Label;
+
 use super::*;
+use crate::library::held::{self as note, Held};
 
 const FOLDER: &str = "CULLER_TEST_HELD_FOLDER";
 const WORK: &str = "CULLER_TEST_HELD_WORK";
@@ -252,7 +255,12 @@ fn ratings_given_during_a_move_to_another_drive_survive_a_crash() {
         desk.start_again("in");
         desk.note_is_gone();
         for name in ["b", "c", "d", "e"] {
-            assert_eq!(desk.stars_of(name), rate(4).rating, "{work}, {name}");
+            assert_eq!(
+                desk.stars_of(name),
+                rate(4).rating,
+                "{work}, {name}, {:?}",
+                desk.library.errors()
+            );
         }
         for name in ["a", "f"] {
             assert_eq!(desk.stars_of(name), None, "{work}, {name}");
@@ -752,4 +760,642 @@ fn a_rating_that_cannot_be_saved_at_the_end_is_always_in_one_of_the_notes() {
     desk.library.unsaved_are_noted();
     assert!(!desk.path(NOTE).exists());
     stop.open();
+}
+
+/// Photos in "in", all with the same size, and what a run that was cut off has noted.
+/// The photos are where a repair has put them, and have dates so many seconds after the
+/// first. They are called by their last letter.
+fn left_behind(photos: &[(&str, &str, u64)], rated: &[(&str, &[&str], u64, Change, u64)]) -> Desk {
+    let mut desk = Desk::new(&[]);
+    for (place, name, seconds) in photos {
+        let path = desk.path(place);
+        fs::write(&path, format!("photo {name}.cr3")).unwrap();
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(date(*seconds)).unwrap();
+    }
+    desk.library.shutdown();
+    desk.library.unsaved_are_noted();
+    let held = rated.iter().map(|(place, others, seconds, change, run)| {
+        let size = "photo a.cr3".len() as u64;
+        let before = Some(note::Marks::default());
+        let mut held = Held::new(&desk.path(place), (size, date(*seconds)), before, change);
+        held.places = others.iter().map(|place| desk.path(place)).collect();
+        held.run = *run;
+        held
+    });
+    note::write(&desk.path(NOTE), &held.collect::<Vec<_>>()).unwrap();
+    desk
+}
+
+fn date(seconds: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + seconds)
+}
+
+/// The photos a and b of a burst were to be called b and c when the app was cut off, and
+/// a had just been rated. Then they are moved before it is found.
+#[test]
+fn a_rating_of_a_crash_goes_to_no_neighbor_in_a_burst() {
+    for is_rounding in [false, true] {
+        for seconds in [0, 1, 2, 3600] {
+            let photos = [("in/b.cr3", "a", 1), ("in/c.cr3", "b", 1 + seconds)];
+            let rated = ("in/a.cr3", &["in/b.cr3"][..], 1, rate(4), 1);
+            let mut desk = left_behind(&photos, &[rated]);
+            if is_rounding {
+                fs::write(desk.path("drive rounds"), "").unwrap();
+            }
+            let stop = desk.start_again_held("in");
+            let ids = desk.listed(2);
+            let outcome = desk.run(&ids, desk.to_other_drive());
+            assert_eq!(outcome.failed, []);
+            stop.open();
+            desk.note_is_gone();
+            desk.quiet_now();
+            let case = format!("{is_rounding}, {seconds}");
+            assert_eq!(desk.stars_of("b"), None, "{case}");
+            // With another date, it is not certain that it was the one at "b".
+            let (stars, told) = if is_rounding {
+                (None, 1)
+            } else {
+                (rate(4).rating, 0)
+            };
+            assert_eq!(desk.stars_of("a"), stars, "{case}");
+            assert_eq!(desk.library.unsaved().len(), told, "{case}");
+        }
+    }
+}
+
+/// The same, but the files are still as before the rename, and only b is moved.
+#[test]
+fn a_rating_of_a_crash_stays_when_only_the_neighbor_moves() {
+    for is_rounding in [false, true] {
+        let photos = [("in/a.cr3", "a", 1), ("in/b.cr3", "b", 2)];
+        let rated = ("in/a.cr3", &["in/b.cr3"][..], 1, rate(4), 1);
+        let mut desk = left_behind(&photos, &[rated]);
+        if is_rounding {
+            fs::write(desk.path("drive rounds"), "").unwrap();
+        }
+        let stop = desk.start_again_held("in");
+        let ids = desk.listed(2);
+        assert_eq!(desk.run(&ids[1..], desk.to_other_drive()).failed, []);
+        stop.open();
+        desk.note_is_gone();
+        desk.quiet_now();
+        assert_eq!(desk.stars_of("a"), rate(4).rating);
+        assert_eq!(desk.stars_of("b"), None);
+        assert_eq!(desk.library.unsaved(), []);
+    }
+}
+
+/// A drive has rounded its date. If it is certain which photo it was before, it gets its
+/// rating.
+#[test]
+fn a_rating_of_a_crash_follows_to_a_drive_that_rounds() {
+    let photos = [("in/a.cr3", "a", 1), ("in/b.cr3", "b", 2)];
+    let rated = ("in/a.cr3", &["other drive/a.cr3"][..], 1, rate(4), 1);
+    let mut desk = left_behind(&photos, &[rated]);
+    fs::write(desk.path("drive rounds"), "").unwrap();
+    let stop = desk.start_again_held("in");
+    let ids = desk.listed(2);
+    assert_eq!(desk.run(&ids, desk.to_other_drive()).failed, []);
+    stop.open();
+    desk.note_is_gone();
+    desk.quiet_now();
+    assert_eq!(desk.stars_of("a"), rate(4).rating);
+    assert_eq!(desk.stars_of("b"), None);
+    assert_eq!(desk.library.unsaved(), []);
+}
+
+/// The app was cut off twice before a rating could be saved.
+#[test]
+fn of_two_ratings_of_two_crashes_the_newer_one_counts() {
+    for (runs, stars) in [((1, 2), Some(5)), ((2, 1), Some(4)), ((0, 0), None)] {
+        for is_first in [true, false] {
+            let photos = [("in/a.cr3", "a", 1)];
+            let mut rated = vec![
+                ("in/a.cr3", &[][..], 1, rate(4), runs.0),
+                ("out/a.cr3", &["in/a.cr3"][..], 1, rate(5), runs.1),
+            ];
+            if !is_first {
+                rated.reverse();
+            }
+            let mut desk = left_behind(&photos, &rated);
+            desk.start_again("in");
+            desk.note_is_gone();
+            desk.quiet_now();
+            assert_eq!(desk.stars_of("a"), stars.map(Rating::Stars), "{runs:?}");
+            let told: Vec<_> = desk
+                .library
+                .errors()
+                .iter()
+                .filter(|e| e.contains("stars"))
+                .collect();
+            assert_eq!(told.len(), if stars.is_none() { 2 } else { 0 }, "{told:?}");
+        }
+    }
+}
+
+/// The user gives a photo a label and takes that away again while the older one is
+/// still looked for. Then the sidecar says what it said at first.
+#[test]
+fn a_rating_of_a_crash_does_not_come_back_over_what_was_done_since() {
+    let label = |label| Change {
+        rating: None,
+        label: Some(label),
+    };
+    let rated = ("in/a.cr3", &[][..], 1, label(Some(Label::Red)), 1);
+    let mut desk = left_behind(&[("in/a.cr3", "a", 1)], &[rated]);
+    let stop = desk.start_again_held("in");
+    let ids = desk.listed(1);
+    for change in [Some(Label::Blue), None] {
+        desk.library.mark(&ids, label(change));
+        desk.until(|library| (library.pending_saves() == 0).then_some(()));
+    }
+    stop.open();
+    desk.note_is_gone();
+    desk.quiet_now();
+    assert_eq!(desk.library.photos()[0].xmp.label, None);
+    assert_eq!(desk.errors_with("Red"), 1, "{:?}", desk.library.errors());
+}
+
+/// The disk was full, but in the end all is saved. The next start has nothing to tell.
+#[test]
+fn nothing_is_told_of_ratings_that_could_not_be_noted_but_were_saved() {
+    let (hook, stop) = waits_at(Moment::Copied);
+    let mut desk = Desk::with(&["a.cr3", "b.cr3", "c.cr3"], hook);
+    desk.stops.push(stop.clone());
+    let ids = desk.listed(3);
+    desk.start(&ids, desk.to_other_drive(), false);
+    desk.until(|_| stop.is_reached().then_some(()));
+    desk.library.mark(&ids[1..], rate(4));
+    let note = desk.path(NOTE);
+    desk.until(|_| note.exists().then_some(()));
+    fs::write(desk.path("disk is full"), "").unwrap();
+    desk.library.mark(&ids[2..], rate(5));
+    let doubtful = desk.path("held-ratings.doubtful.json");
+    desk.until(|_| doubtful.exists().then_some(()));
+    stop.open();
+    desk.idle();
+    desk.note_is_gone();
+    desk.until(|_| (!doubtful.exists()).then_some(()));
+    desk.start_again("other drive");
+    desk.quiet_now();
+    assert_eq!(desk.library.errors(), [""; 0]);
+    assert_eq!(desk.library.unsaved(), []);
+    assert_eq!(desk.stars_of("c"), rate(5).rating);
+}
+
+/// A photo is rated on its way to the Trash, and then brought back.
+#[test]
+fn a_rating_given_on_the_way_to_the_trash_comes_back_with_the_photo() {
+    for is_ended in [false, true] {
+        let (hook, stop) = waits_at(Moment::Step);
+        let mut desk = Desk::with(&["a.cr3", "b.cr3"], hook);
+        desk.stops.push(stop.clone());
+        let ids = desk.listed(2);
+        desk.start(&ids, Order::Trash, false);
+        desk.until(|_| stop.is_reached().then_some(()));
+        desk.library.mark(&ids[1..], rate(4));
+        stop.open();
+        desk.idle();
+        if is_ended {
+            desk.start_again("in");
+            desk.note_is_gone();
+            assert_eq!(rating_in(&desk.path(".Trash/b.xmp")), rate(4).rating);
+            continue;
+        }
+        // First the rating, which is not in the list any more.
+        desk.undo();
+        desk.undo();
+        desk.listed(2);
+        desk.note_is_gone();
+        desk.quiet_now();
+        assert_eq!(rating_in(&desk.path("in/b.xmp")), rate(4).rating);
+        assert_eq!(desk.names(".Trash"), [""; 0]);
+    }
+}
+
+/// Nothing but the place tells these two apart, and the rating that was left can be for
+/// either. The user gives the same one to b: that says nothing about a.
+#[test]
+fn the_same_rating_for_a_twin_does_not_hide_the_one_that_was_left() {
+    let photos = [("in/a.cr3", "a", 1), ("in/b.cr3", "b", 1)];
+    let rated = ("in/a.cr3", &["in/b.cr3"][..], 1, rate(4), 1);
+    let mut desk = left_behind(&photos, &[rated]);
+    let stop = desk.start_again_held("in");
+    let ids = desk.listed(2);
+    desk.library.mark(&ids[1..], rate(4));
+    stop.open();
+    desk.note_is_gone();
+    desk.quiet_now();
+    assert_eq!(desk.stars_of("b"), rate(4).rating);
+    assert_eq!(desk.stars_of("a"), None);
+    assert_eq!(desk.library.unsaved().len(), 1);
+}
+
+/// a was being moved to another drive, where it is now. Its twin b gets its old name
+/// before it is found, and must not pass for the original.
+#[test]
+fn a_twin_with_the_old_name_is_not_the_original_of_a_copy() {
+    let photos = [("in/b.cr3", "b", 1)];
+    let places = ["other drive/a.cr3", "in/b.cr3"];
+    let rated = ("in/a.cr3", &places[..], 1, rate(4), 1);
+    let mut desk = left_behind(&photos, &[rated]);
+    let copy = desk.path("other drive/a.cr3");
+    fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    fs::write(&copy, "photo a.cr3").unwrap();
+    let file = fs::File::options().write(true).open(copy).unwrap();
+    file.set_modified(date(1)).unwrap();
+    let note = fs::read_to_string(desk.path(NOTE)).unwrap();
+    let copied = note.replace("\"is_copied\": false", "\"is_copied\": true");
+    assert_ne!(copied, note);
+    fs::write(desk.path(NOTE), copied).unwrap();
+    let stop = desk.start_again_held("in");
+    let ids = desk.listed(1);
+    let order = Order::Rename(vec![(ids[0], "a".to_owned())]);
+    assert_eq!(desk.run(&ids, order).failed, []);
+    stop.open();
+    desk.note_is_gone();
+    desk.quiet_now();
+    assert_eq!(rating_in(&desk.path("in/a.xmp")), None);
+    assert_eq!(desk.library.unsaved().len(), 1);
+}
+
+/// Another instance has the lock, and has put ratings aside. That is its own affair.
+#[test]
+fn what_another_instance_has_put_aside_stays() {
+    let mut desk = Desk::with(&["a.cr3", "b.cr3"], Box::new(|_, _: &Path| Ok(())));
+    desk.library.shutdown();
+    desk.library.unsaved_are_noted();
+    let lock = fs::File::create(desk.path("held-ratings.lock")).unwrap();
+    lock.lock().unwrap();
+    let doubtful = desk.path("held-ratings.doubtful.json");
+    let other = Held::new(&desk.path("out/x.cr3"), (1, date(1)), None, &rate(1));
+    note::write(&doubtful, &[other]).unwrap();
+    assert!(doubtful.exists());
+    let config = LibraryConfig::new("/does/not/exist".into());
+    desk.library = Library::new(config, Arc::new(|| {}));
+    let (hook, stop) = waits_at(Moment::Copied);
+    desk.stops.push(stop.clone());
+    desk.library.work_with(desk.path("journal"), tools(hook));
+    desk.library.open(desk.path("in"), false);
+    let ids = desk.listed(2);
+    desk.until(|library| {
+        let note = library.files.held_note.as_ref().unwrap();
+        note.is_read.then_some(())
+    });
+    desk.start(&ids, desk.to_other_drive(), false);
+    desk.until(|_| stop.is_reached().then_some(()));
+    desk.library.mark(&ids[1..], rate(4));
+    desk.library.poll();
+    stop.open();
+    desk.idle();
+    desk.quiet_now();
+    // Its thread has done all once it has ended.
+    desk.library.shutdown();
+    desk.library.unsaved_are_noted();
+    assert_eq!(desk.stars_of("b"), rate(4).rating);
+    assert!(doubtful.exists());
+}
+
+/// A photo had no label when it was given one, and the app was cut off. Then the user
+/// says that it is to have none, which shows nothing new.
+#[test]
+fn a_label_that_was_left_does_not_come_back_over_none() {
+    let label = |label| Change {
+        rating: None,
+        label: Some(label),
+    };
+    let rated = ("in/a.cr3", &[][..], 1, label(Some(Label::Red)), 1);
+    let mut desk = left_behind(&[("in/a.cr3", "a", 1)], &[rated]);
+    let stop = desk.start_again_held("in");
+    let ids = desk.listed(1);
+    desk.library.mark(&ids, label(None));
+    stop.open();
+    desk.note_is_gone();
+    desk.quiet_now();
+    assert_eq!(desk.library.photos()[0].xmp.label, None);
+    assert_eq!(desk.errors_with("Red"), 1, "{:?}", desk.library.errors());
+}
+
+/// The note was written before the move that was cut off, so it does not know all
+/// places. The repair does.
+#[test]
+fn a_rating_of_a_crash_is_looked_for_where_the_repair_can_put_the_photo() {
+    let photos = [("in/b.cr3", "a", 1)];
+    let rated = ("in/a.cr3", &[][..], 1, rate(4), 1);
+    let mut desk = left_behind(&photos, &[rated]);
+    let stop = desk.start_again_held("in");
+    desk.listed(1);
+    let step = ["in/a.cr3", "in/b.cr3"].map(|place| desk.path(place));
+    desk.library.repair_held(&[step.into()]);
+    desk.library.look_for_held();
+    stop.open();
+    desk.note_is_gone();
+    desk.quiet_now();
+    assert_eq!(desk.stars_of("a"), rate(4).rating);
+    assert_eq!(desk.library.unsaved(), []);
+}
+
+/// The photo is missing, and the user leaves the unfinished work as it is. That only its
+/// twin is found says nothing then.
+#[test]
+fn a_rating_goes_to_no_twin_when_a_repair_is_given_up() {
+    // The photo is in the Trash, and its sidecar not yet.
+    let stop = Stop::default();
+    let waits = stop.clone();
+    let hook = move |moment, path: &Path| {
+        if moment == Moment::Step && path.ends_with("a.xmp") {
+            waits.wait();
+        }
+        Ok(())
+    };
+    let mut desk = Desk::with(&["a.cr3"], Box::new(hook));
+    fs::write(desk.path("in/a.xmp"), edges::sidecar(1, "CR3")).unwrap();
+    desk.library.refocused();
+    desk.listed(1);
+    desk.quiet_now();
+    desk.stops.push(stop.clone());
+    let ids = desk.listed(1);
+    desk.start(&ids, Order::Trash, false);
+    desk.until(|_| stop.is_reached().then_some(()));
+    let journal = fs::read(desk.path("journal")).unwrap();
+    stop.open();
+    desk.idle();
+    desk.library.shutdown();
+    desk.library.unsaved_are_noted();
+    fs::write(desk.path("journal"), journal).unwrap();
+    fs::rename(desk.path(".Trash/a.xmp"), desk.path("in/a.xmp")).unwrap();
+    fs::remove_file(desk.path(".Trash/a.cr3")).unwrap();
+    let twin = desk.path(".Trash/b.cr3");
+    fs::write(&twin, "photo b.cr3").unwrap();
+    let file = fs::File::options().write(true).open(&twin).unwrap();
+    file.set_modified(date(1)).unwrap();
+    let before = Some(note::Marks::default());
+    let mut held = Held::new(&desk.path("in/a.cr3"), (11, date(1)), before, &rate(4));
+    held.places = vec![twin];
+    note::write(&desk.path(NOTE), &[held]).unwrap();
+    desk.start_again("in");
+    desk.until(|library| library.leftover().is_some().then_some(()));
+    desk.library.forget_leftover();
+    desk.note_is_gone();
+    desk.quiet_now();
+    assert_eq!(rating_in(&desk.path(".Trash/b.xmp")), None);
+    assert_eq!(desk.library.unsaved().len(), 1);
+}
+
+/// Both were on their way to the Trash, and the place of a there was not noted any more.
+/// The place of its twin is none of its own.
+#[test]
+fn a_repair_makes_no_place_of_one_photo_that_of_another() {
+    let rated = ("in/a.cr3", &[][..], 1, rate(4), 1);
+    let mut desk = left_behind(&[("in/c.cr3", "c", 1)], &[rated]);
+    let stop = desk.start_again_held("in");
+    desk.listed(1);
+    let step = ["in/b.cr3", "in/c.cr3"].map(|place| desk.path(place));
+    desk.library.repair_held(&[step.into()]);
+    desk.library.look_for_held();
+    stop.open();
+    desk.note_is_gone();
+    desk.quiet_now();
+    assert_eq!(desk.stars_of("c"), None);
+    assert_eq!(desk.library.unsaved().len(), 1);
+}
+
+/// The app with the photos a and b is started once `first` is done. Work on their files
+/// waits at the second one.
+fn started_after<T>(first: impl FnOnce(&Desk) -> T) -> (Desk, Stop, T) {
+    let mut desk = Desk::with(&["a.cr3", "b.cr3"], Box::new(|_, _: &Path| Ok(())));
+    desk.library.shutdown();
+    desk.library.unsaved_are_noted();
+    let made = first(&desk);
+    let config = LibraryConfig::new("/does/not/exist".into());
+    desk.library = Library::new(config, Arc::new(|| {}));
+    let (hook, stop) = waits_at(Moment::Step);
+    desk.stops.push(stop.clone());
+    desk.library.work_with(desk.path("journal"), tools(hook));
+    desk.library.open(desk.path("in"), false);
+    (desk, stop, made)
+}
+
+/// As another instance of the app has it.
+fn locked(desk: &Desk) -> fs::File {
+    let lock = fs::File::create(desk.path("held-ratings.lock")).unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
+impl Desk {
+    /// Both photos go to the Trash, and b gets 4 stars on its way.
+    #[track_caller]
+    fn rate_on_the_way_to_the_trash(&mut self, stop: &Stop) {
+        let ids = self.listed(2);
+        self.start(&ids, Order::Trash, false);
+        self.until(|_| stop.is_reached().then_some(()));
+        self.library.mark(&ids[1..], rate(4));
+        stop.open();
+        self.idle();
+    }
+
+    fn is_note_read(&self) -> bool {
+        self.library.files.held_note.as_ref().unwrap().is_read
+    }
+}
+
+/// Nothing can be noted: another instance has the lock, or the disk is full. What was
+/// given on the way to the Trash is saved there when the app ends.
+#[test]
+fn a_rating_given_on_the_way_to_the_trash_does_not_depend_on_the_note() {
+    for is_locked in [true, false] {
+        let (mut desk, stop, _lock) = started_after(|desk| {
+            if is_locked {
+                return Some(locked(desk));
+            }
+            fs::write(desk.path("disk is full"), "").unwrap();
+            None
+        });
+        desk.rate_on_the_way_to_the_trash(&stop);
+        desk.wait_a_little();
+        assert!(!desk.path(NOTE).exists());
+        let is_saved = desk.library.shutdown();
+        assert_eq!(desk.library.unsaved(), [], "{is_locked}");
+        assert!(is_saved, "{is_locked}: {:?}", desk.library.errors());
+        let saved = rating_in(&desk.path(".Trash/b.xmp"));
+        assert_eq!(saved, rate(4).rating, "{is_locked}");
+    }
+}
+
+/// The app is started before the last one has quite ended, and hears of the note only
+/// after a photo was rated on its way to the Trash.
+#[test]
+fn a_rating_given_on_the_way_to_the_trash_stays_when_the_note_is_read_late() {
+    for is_undone in [false, true] {
+        let (mut desk, stop, lock) = started_after(|desk| {
+            fs::write(desk.path(NOTE), r#"{"version":1,"ratings":[]}"#).unwrap();
+            locked(desk)
+        });
+        desk.rate_on_the_way_to_the_trash(&stop);
+        assert!(!desk.is_note_read(), "too slow for this test");
+        drop(lock);
+        desk.until(|library| {
+            let note = library.files.held_note.as_ref().unwrap();
+            note.is_read.then_some(())
+        });
+        desk.until_noted(".Trash/b.cr3");
+        assert!(desk.note().contains("\"run\": 1"), "{}", desk.note());
+        if is_undone {
+            desk.undo();
+            desk.undo();
+            desk.listed(2);
+            desk.note_is_gone();
+            desk.quiet_now();
+            assert_eq!(rating_in(&desk.path("in/b.xmp")), rate(4).rating);
+            assert_eq!(desk.names(".Trash"), [""; 0]);
+        }
+        assert!(desk.library.shutdown(), "{is_undone}");
+        assert_eq!(desk.library.unsaved(), [], "{is_undone}");
+        let place = if is_undone { "in" } else { ".Trash" };
+        let saved = rating_in(&desk.path(place).join("b.xmp"));
+        assert_eq!(saved, rate(4).rating, "{is_undone}");
+    }
+}
+
+/// The photo comes back from the Trash, and the app ends before its rating is saved.
+#[test]
+fn a_rating_given_on_the_way_to_the_trash_counts_as_unsaved_once_the_photo_is_back() {
+    let (mut desk, stop, _) = started_after(|_| ());
+    // No search is needed to know which photo it is, and none gives an answer here.
+    let search = Stop::default();
+    desk.stops.push(search.clone());
+    let note = desk.library.files.held_note.as_mut().unwrap();
+    note.hold = Some(Arc::new(move || search.wait()));
+    desk.rate_on_the_way_to_the_trash(&stop);
+    desk.undo();
+    desk.library.undo();
+    desk.until(|library| {
+        let is_back = library.photos().len() == 2 && !library.is_working_on_files();
+        is_back.then_some(())
+    });
+    assert!(desk.library.shutdown());
+    assert_eq!(desk.library.unsaved(), []);
+    assert_eq!(rating_in(&desk.path("in/b.xmp")), rate(4).rating);
+}
+
+/// Another app has taken the photo out of the Trash. Then its rating cannot be saved, and
+/// the app does not end as if it was.
+#[test]
+fn a_rating_given_on_the_way_to_the_trash_is_told_if_its_photo_is_gone_at_the_end() {
+    let (mut desk, stop, _) = started_after(|_| ());
+    desk.rate_on_the_way_to_the_trash(&stop);
+    fs::remove_file(desk.path(".Trash/b.cr3")).unwrap();
+    assert!(!desk.library.shutdown());
+    let unsaved: Vec<_> = desk
+        .library
+        .unsaved()
+        .into_iter()
+        .map(|u| u.change)
+        .collect();
+    assert_eq!(unsaved, [rate(4)]);
+    assert!(!desk.path(".Trash/b.xmp").exists());
+    desk.library.unsaved_are_noted();
+    assert!(!desk.path(NOTE).exists());
+}
+
+/// a was rated and can be at two places by now. One of them cannot be looked at, and at
+/// the other is its twin b, which was never rated.
+#[test]
+fn a_twin_does_not_pass_for_a_photo_that_can_be_where_nobody_can_look() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for away in [".Trash", "unplugged"] {
+        let place = format!("{away}/a.cr3");
+        let rated = (place.as_str(), &["in/b.cr3"][..], 1, rate(4), 1);
+        let mut desk = left_behind(&[("in/b.cr3", "b", 1)], &[rated]);
+        let trash = desk.path(".Trash");
+        if away == ".Trash" {
+            fs::create_dir(&trash).unwrap();
+            fs::write(desk.path(&place), "photo a.cr3").unwrap();
+            let file = fs::File::options().write(true).open(desk.path(&place));
+            file.unwrap().set_modified(date(1)).unwrap();
+            fs::set_permissions(&trash, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        desk.start_again("in");
+        desk.listed(1);
+        let sidecar = desk.path("in/b.xmp");
+        desk.until(|library| {
+            let is_told = !library.unsaved().is_empty() || !library.missing_ratings().is_empty();
+            (is_told || sidecar.exists()).then_some(())
+        });
+        desk.quiet_now();
+        if away == ".Trash" {
+            fs::set_permissions(&trash, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(desk.stars_of("b"), None, "{away}");
+        let told = (
+            desk.library.unsaved().len(),
+            desk.library.missing_ratings().len(),
+        );
+        let expected = if away == ".Trash" { (1, 0) } else { (0, 1) };
+        assert_eq!(told, expected, "{away}");
+    }
+}
+
+/// The app is started before the last one has quite ended. The photo of its note gets
+/// another name, or its folder does, before the note is read.
+#[test]
+fn what_is_done_before_the_note_is_read_counts_for_what_it_has() {
+    for is_folder in [false, true] {
+        let rated = ("in/b.cr3", &[][..], 1, rate(4), 1);
+        let mut desk = left_behind(&[("in/b.cr3", "b", 1)], &[rated]);
+        let lock = locked(&desk);
+        if is_folder {
+            desk.start_again("out");
+            let named = Order::NameFolder {
+                folder: desk.path("in"),
+                name: "Web".into(),
+            };
+            desk.library.prepare_folder(named).unwrap();
+            let prepared = desk.until(Library::take_prepared_folder);
+            assert_eq!(prepared.problem, None);
+            desk.library.run_files(prepared.plan);
+            desk.idle();
+        } else {
+            desk.start_again("in");
+            desk.listed(1);
+            desk.rename(&[("b", "c")]);
+        }
+        assert!(!desk.is_note_read(), "too slow for this test");
+        drop(lock);
+        let sidecar = desk.path(if is_folder { "Web/b.xmp" } else { "in/c.xmp" });
+        desk.until(|library| {
+            let is_told = !library.unsaved().is_empty() || !library.missing_ratings().is_empty();
+            (is_told || sidecar.exists()).then_some(())
+        });
+        desk.quiet_now();
+        assert_eq!(desk.stars_of("b"), rate(4).rating, "{is_folder}");
+        assert_eq!(desk.library.unsaved(), [], "{is_folder}");
+        assert_eq!(desk.library.missing_ratings(), [""; 0], "{is_folder}");
+    }
+}
+
+/// The user rates the photo of the note before that is read. So nothing of the note is
+/// left to wait, and it must not stay as it is for the next start.
+#[test]
+fn a_note_that_is_outdated_when_it_is_read_does_not_stay() {
+    let rated = ("in/b.cr3", &[][..], 1, rate(4), 1);
+    let mut desk = left_behind(&[("in/b.cr3", "b", 1)], &[rated]);
+    let lock = locked(&desk);
+    desk.start_again("in");
+    let ids = desk.listed(1);
+    desk.library.mark(&ids, rate(5));
+    assert!(!desk.is_note_read(), "too slow for this test");
+    drop(lock);
+    desk.until(|library| {
+        let note = library.files.held_note.as_ref().unwrap();
+        note.is_read.then_some(())
+    });
+    desk.quiet_now();
+    desk.wait_a_little();
+    assert!(!desk.path(NOTE).exists(), "{}", desk.note());
+    assert_eq!(desk.stars_of("b"), rate(5).rating);
+    assert_eq!(desk.errors_with("b.cr3"), 1, "{:?}", desk.library.errors());
 }
