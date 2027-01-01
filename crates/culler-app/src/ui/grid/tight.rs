@@ -22,11 +22,6 @@ use crate::ui::{inspect, marks, plate, stacks};
 pub const MARKS: f32 = 40.0;
 /// Between the edge of the picture and what stands on it, clear of the thickest line.
 const AWAY: f32 = 6.0;
-/// The photos behind a closed stack look out this far, above and on the right.
-const BEHIND: f32 = 8.0;
-/// Those photos and their edges. Lighter than in cells with names, where the stack has
-/// more room around it.
-const SHEETS: (Color32, Color32) = (Color32::from_gray(0x58), Color32::from_gray(0xa8));
 /// Up to this many pixels on screen, a thumbnail of 512 is sharp enough.
 const SHARP: f32 = 640.0;
 /// From here on, a panorama is made from all there is. Other pictures never get as
@@ -136,21 +131,9 @@ pub fn show(
 
     let painter = ui.painter();
     stacks::paint_band(painter, place, GAP, stack);
-    let mut room = place;
-    if stack.is_some_and(|stack| !stack.is_open) {
-        room.min.y += BEHIND;
-        room.max.x -= BEHIND;
-    }
     let texture = fine.or(grid);
     let size = texture.as_ref().map(|texture| texture.resolution_vec2());
-    let mut picture = picture_in(room, size.unwrap_or(vec2(shape, 1.0)));
-    if stack.is_some_and(|stack| !stack.is_open) {
-        picture = picture.translate(room.left_bottom() - picture.left_bottom());
-    }
-    // They take all that is left of the place, also where the picture is narrower than
-    // the room for it.
-    let behind = (place.size() - picture.size()).min(Vec2::splat(1.6 * BEHIND));
-    stacks::paint_sheets(painter, picture, stack, behind / 2.0, SHEETS);
+    let picture = picture_in(place, size.unwrap_or(vec2(shape, 1.0)));
     match &texture {
         Some(texture) => {
             let light = if is_rejected { 80 } else { 255 };
@@ -189,7 +172,9 @@ pub fn show(
         false => Rect::from_min_max(pos2(place.left(), picture.top()), place.max),
     };
     let corner = corner.shrink(AWAY - 2.0);
-    let is_stack_clicked = !app.is_strip() && stacks::number(ui, id, &name, corner, stack);
+    // Nothing else tells a closed stack from a photo here.
+    let room = Some(picture.width() - 2.0 * AWAY);
+    let is_stack_clicked = !app.is_strip() && stacks::number(ui, id, &name, corner, stack, room);
     let clicked = stack.filter(|_| is_stack_clicked);
     let clicked = clicked.map(|stack| Action::Stack(stack.id));
     respond(ui, app, id, &response, clicked, action);

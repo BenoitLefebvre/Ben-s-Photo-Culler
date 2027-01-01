@@ -581,7 +581,7 @@ fn show_cell(
     }
     // Over the marks in the photo.
     let has_number = !app.is_strip();
-    let is_stack_clicked = has_number && stacks::number(ui, id, &name, image_area, stack);
+    let is_stack_clicked = has_number && stacks::number(ui, id, &name, image_area, stack, None);
 
     let clicked = match stack.filter(|_| is_stack_clicked) {
         Some(stack) => Some(Action::Stack(stack.id)),

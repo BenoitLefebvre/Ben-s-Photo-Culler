@@ -500,20 +500,22 @@ fn a_stack_looks_like_one_and_opens() {
         app.library.progress() == (6, 6) && app.selection.visible().len() == 3
     });
     settle(&mut window);
-    let closed = cell(&window, "p001");
-    // Two sheets above it, within its own place.
-    let above = Rect::from_min_size(closed.center_top(), vec2(1.0, 5.0));
-    assert_eq!(count(&mut window, above, |c| near(c, BLUE)), 0);
-    // Light enough to be seen on the dark ground without looking for them.
-    let sheets = Rect::from_min_size(closed.center_top(), vec2(1.0, 8.0));
-    let light = |[r, ..]: [u8; 3]| (0x50..0xc0).contains(&r);
-    assert!(count(&mut window, sheets, light) >= 6);
-    assert!(count(&mut window, sheets, |c| near(c, [0xa8; 3])) >= 2);
-    let alone = cell(&window, "p000");
-    let above = Rect::from_min_size(alone.center_top(), vec2(1.0, 5.0));
-    assert_eq!(count(&mut window, above, |c| near(c, BLUE)), 5);
+    // Its picture is as large as any other, up to all its edges, with nothing behind it.
+    let (alone, closed) = (cell(&window, "p000"), cell(&window, "p001"));
+    assert!((alone.size() - closed.size()).abs().max_elem() <= 1.0);
+    assert_eq!(closed.left() - alone.right(), GAP);
+    for place in [alone, closed] {
+        assert_eq!(not_blue_at_the_edges(&mut window, place), 0);
+    }
+    assert!(sign(&mut window, "Open the stack of 4 at “p001.jpg”") > 20);
     window.click("Open the stack of 4 at “p001.jpg”");
     assert_eq!(cells(&window).len(), 6);
+    // The first one has the line around a selected photo.
+    for name in ["p002", "p003", "p004"] {
+        let place = cell(&window, name);
+        assert_eq!(not_blue_at_the_edges(&mut window, place), 0);
+    }
+    assert!(sign(&mut window, "Close the stack of 4 at “p002.jpg”") > 20);
     let (one, next) = (cell(&window, "p001"), cell(&window, "p002"));
     // Joined in the gap between them.
     let gap = Rect::from_min_max(one.right_top(), next.left_bottom());
@@ -521,6 +523,43 @@ fn a_stack_looks_like_one_and_opens() {
     assert!(ground as f32 > one.height() * 3.0, "{ground}");
     window.click("Close the stack of 4 at “p001.jpg”");
     assert_eq!(cells(&window).len(), 3);
+}
+
+fn not_blue_at_the_edges(window: &mut Window, place: Rect) -> usize {
+    let inner = place.shrink(2.0);
+    count(window, place, |c| !near(c, BLUE)) - count(window, inner, |c| !near(c, BLUE))
+}
+
+/// How much white there is in the left half of this button, where its icon is.
+fn sign(window: &mut Window, button: &str) -> usize {
+    let mut place = window.harness.get_by_label(button).rect().shrink(4.0);
+    place.max.x = place.center().x;
+    count(window, place, |color| color.iter().all(|&v| v > 150))
+}
+
+#[test]
+fn the_number_of_a_stack_is_without_its_icon_on_a_narrow_picture() {
+    for (shape, has_icon) in [(WIDE, true), (TALL, true), ((10, 120), false)] {
+        let fixture = Fixture::new();
+        for n in 0..3 {
+            let exif = Exif::at(n * 200);
+            let bytes = jpeg(&picture(shape, BLUE), Some(exif.bytes()));
+            fixture.write(&format!("p{n:03}.jpg"), bytes);
+        }
+        let mut config = fixture.window_config();
+        config.settings.thumbnails_only = true;
+        let mut window = Window::new(config, SMALL, 1.0);
+        window.app().open(fixture.folder.path().to_owned());
+        window.until("the stack", |app| {
+            app.library.progress() == (3, 3) && app.selection.visible().len() == 1
+        });
+        settle(&mut window);
+        let name = "Open the stack of 3 at “p000.jpg”";
+        let place = window.harness.get_by_label(name).rect();
+        assert_eq!(place.width() > 34.0, has_icon, "{shape:?} {place:?}");
+        window.click(name);
+        assert_eq!(cells(&window).len(), 3);
+    }
 }
 
 #[test]
@@ -1392,6 +1431,8 @@ fn frames_of_pictures_close_together() {
             let stack = window.harness.get_by_label_contains("Open the stack of 3");
             stack.click();
             window.harness.run_steps(3);
+            window.harness.event(Event::PointerGone);
+            save(&mut window, &name("tight-open"));
             window.app().settings.thumbnail_size = 130.0;
             window.harness.event(Event::PointerGone);
             save(&mut window, &name("tight-small"));

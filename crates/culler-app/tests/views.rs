@@ -362,8 +362,7 @@ fn the_line_around_a_selected_stack_is_whole() {
     until_quiet(&mut window);
     let cell = cell(&window, "s0");
     let middle = cell.center().y - 20.0..=cell.center().y + 20.0;
-    // The other photos of the stack look out behind it.
-    let edge = cell.left() + (cell.height() - 8.0) * 1.5;
+    let edge = cell.right();
     let line = Rect::from_x_y_ranges(edge - 4.0..=edge + 0.5, middle);
     // Blue and green, and much less red.
     let is_line = |[r, g, b]: [u8; 3]| g > 150 && b > 150 && r < 130;

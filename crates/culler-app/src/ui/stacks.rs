@@ -15,6 +15,8 @@ use crate::theme;
 const BAND: Color32 = Color32::from_gray(0x2f);
 const EDGE: Color32 = Color32::from_gray(0x5a);
 const NUMBER: f32 = 18.0;
+/// Between the icon and the number.
+const AFTER_ICON: f32 = 4.0;
 /// How far each photo behind a closed stack looks out.
 const STEP: f32 = 2.5;
 
@@ -56,33 +58,33 @@ pub fn paint_band(painter: &Painter, rect: Rect, gap: f32, stack: Option<InStack
 
 /// The photos behind the one that a closed stack shows, which is at `image`.
 pub fn paint_behind(painter: &Painter, image: Rect, stack: Option<InStack>) {
-    let step = vec2(STEP, STEP);
-    paint_sheets(painter, image, stack, step, (theme::HOVERED, EDGE));
-}
-
-/// The same, with each photo looking out by `step`, in these colors: of the sheets and
-/// of their edges.
-pub fn paint_sheets(
-    painter: &Painter,
-    image: Rect,
-    stack: Option<InStack>,
-    step: Vec2,
-    (fill, edge): (Color32, Color32),
-) {
     let Some(stack) = stack.filter(|stack| !stack.is_open) else {
         return;
     };
-    let stroke = Stroke::new(1.0, edge);
+    let stroke = Stroke::new(1.0, EDGE);
     for number in (1..=(stack.count - 1).min(2)).rev() {
-        let offset = step * number as f32;
+        let offset = Vec2::splat(STEP) * number as f32;
         let sheet = image.translate(vec2(offset.x, -offset.y));
-        painter.rect(sheet, CornerRadius::ZERO, fill, stroke, StrokeKind::Inside);
+        painter.rect(
+            sheet,
+            CornerRadius::ZERO,
+            theme::HOVERED,
+            stroke,
+            StrokeKind::Inside,
+        );
     }
 }
 
-/// The number of photos, over the upper right corner of `area`. Returns whether
-/// it was clicked.
-pub fn number(ui: &Ui, id: PhotoId, name: &str, area: Rect, stack: Option<InStack>) -> bool {
+/// The number of photos, over the upper right corner of `area`. The icon of a stack is
+/// before it if both fit into `room`, if any. Returns whether it was clicked.
+pub fn number(
+    ui: &Ui,
+    id: PhotoId,
+    name: &str,
+    area: Rect,
+    stack: Option<InStack>,
+    room: Option<f32>,
+) -> bool {
     let Some(stack) = stack else {
         return false;
     };
@@ -106,7 +108,12 @@ pub fn number(ui: &Ui, id: PhotoId, name: &str, area: Rect, stack: Option<InStac
     let painter = ui.painter();
     let color = Color32::WHITE;
     let text = painter.layout_no_wrap(text, theme::small(), color);
-    let size = vec2((text.size().x + 12.0).max(24.0), NUMBER);
+    let mut size = vec2((text.size().x + 12.0).max(24.0), NUMBER);
+    let with_icon = size.x + SMALL_ICON.x + AFTER_ICON;
+    let has_icon = room.is_some_and(|room| with_icon <= room);
+    if has_icon {
+        size.x = with_icon;
+    }
     let place = Rect::from_min_size(area.right_top() + vec2(-size.x - 2.0, 2.0), size);
     // The number itself is part of it, so that a press is for nothing else once
     // the stack has changed.
@@ -124,7 +131,13 @@ pub fn number(ui: &Ui, id: PhotoId, name: &str, area: Rect, stack: Option<InStac
     let radius = CornerRadius::same(4);
     let stroke = Stroke::new(1.0, line);
     painter.rect(place, radius, fill, stroke, StrokeKind::Inside);
-    let at = Align2::CENTER_CENTER.anchor_size(place.center(), text.size());
+    let mut rest = place;
+    if has_icon {
+        let center = place.left_center() + vec2(6.0 + SMALL_ICON.x / 2.0, 0.0);
+        small_icon(painter, center, color);
+        rest.min.x += SMALL_ICON.x + AFTER_ICON;
+    }
+    let at = Align2::CENTER_CENTER.anchor_size(rest.center(), text.size());
     painter.galley(at.min, text, color);
     let is_clicked = response.clicked() && !response.double_clicked() && !response.triple_clicked();
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
