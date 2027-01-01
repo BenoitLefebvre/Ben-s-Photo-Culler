@@ -9,7 +9,11 @@
 //! how far each way is from what was there. `exports` compares with Lightroom.
 //! `whole` develops it in pieces, and says how far their brightness is from that
 //! of the picture of 2560 pixels, and how long they take. `levels` writes the
-//! sharpest piece with every pixel, and the same place with half of them.
+//! sharpest piece with every pixel, and the same place with half of them. `crops`
+//! says whether the crop of the sidecar is read with every pixel for the normal
+//! view, and writes that view with both readers; left, top, right and bottom of
+//! another crop can follow. `mosaic` writes squares of 2 x 2 of the sensor, in
+//! which red and blue are half a pixel away from green.
 
 #[path = "../tests/support/compare.rs"]
 #[allow(dead_code)]
@@ -88,6 +92,8 @@ fn main() {
         }
         "whole" => whole_photo(photo, &about),
         "levels" => levels(photo, &about, out),
+        "crops" => crops(photo, &about, out, &rest[2..]),
+        "mosaic" => mosaic(photo, &about, out),
         _ => panic!("what is {mode}?"),
     }
 }
@@ -278,6 +284,91 @@ fn whole_photo(photo: &Photo, about: &Sensor) {
             developing[developing.len() / 2] * 1000.0
         );
     }
+}
+
+fn crops(photo: &Photo, about: &Sensor, out: &Path, edges: &[String]) {
+    const EDGE: u32 = 2560;
+    const ROUNDS: usize = 3;
+    let full = about.full_size;
+    let params = Params::from_develop(&photo.develop);
+    let white = white_balance(about, &params).unwrap();
+    let with_lens = uses_lens_profile(&photo.develop);
+    let g = Geometry {
+        orientation: photo.orientation.unwrap_or(about.orientation),
+        crop: match edges
+            .iter()
+            .map(|edge| edge.parse().unwrap())
+            .collect::<Vec<f32>>()[..]
+        {
+            [left, top, right, bottom] => Some(culler_xmp::Crop {
+                left,
+                top,
+                right,
+                bottom,
+                angle: 0.0,
+            }),
+            _ => photo.develop.crop,
+        },
+    };
+    let size = whole(about, &g, &params, with_lens).unwrap().size(1);
+    let thumbnail = sensor_part(full, &g, 512).is_some();
+    let Some(part) = sensor_part(full, &g, EDGE) else {
+        println!("{}: {size:?} reduced", about.model);
+        return;
+    };
+    let mut file = RawFile::open(&photo.raw).unwrap();
+    // Unpacks it, which both need.
+    file.sensor_for(8, white).unwrap();
+    let mut made = Vec::new();
+    for is_new in [false, true] {
+        let (mut reading, mut developing) = (Vec::new(), Vec::new());
+        let mut image = None;
+        for _ in 0..ROUNDS {
+            let start = Instant::now();
+            let pixels = match is_new {
+                true => file.piece(part, white, 4),
+                false => file.sensor_part(part, about.multipliers),
+            };
+            let sensor = Sensor {
+                pixels: pixels.unwrap(),
+                origin: (part.left, part.top),
+                reduced: 1,
+                neutral_for: is_new.then_some(white),
+                ..about.clone()
+            };
+            reading.push(start.elapsed().as_secs_f64());
+            let start = Instant::now();
+            image = develop_raw(&sensor, &g, &params, Some(EDGE), with_lens);
+            developing.push(start.elapsed().as_secs_f64());
+        }
+        reading.sort_by(f64::total_cmp);
+        developing.sort_by(f64::total_cmp);
+        let image = image.unwrap();
+        let name = if is_new { "new" } else { "now" };
+        let file = format!("crop-{name}-{}x{}.rgb", image.width, image.height);
+        std::fs::write(out.join(file), &image.rgb).unwrap();
+        made.push((reading[ROUNDS / 2], developing[ROUNDS / 2], image));
+    }
+    let [(now_read, now_made, now), (new_read, new_made, new)] = &made[..] else {
+        unreachable!();
+    };
+    let all = [0.0, 0.0, 1.0, 1.0];
+    let (a, b) = (mean(now, all), mean(new, all));
+    println!(
+        "{}: {size:?} every pixel, thumbnail {thumbnail}, {:.1} MP; reading {now_read:.2} -> \
+         {new_read:.2} s, developing {now_made:.2} -> {new_made:.2} s; mean {a:.2?} -> {b:.2?}",
+        about.model,
+        f64::from(part.width) * f64::from(part.height) / 1e6,
+    );
+}
+
+fn mosaic(photo: &Photo, about: &Sensor, out: &Path) {
+    let params = Params::from_develop(&photo.develop);
+    let white = white_balance(about, &params).unwrap();
+    let pixels = RawFile::open(&photo.raw).unwrap().sensor(2).unwrap();
+    let file = format!("mosaic-{}x{}.u16", pixels.width, pixels.height);
+    std::fs::write(out.join(file), bytemuck::cast_slice(&pixels.rgb)).unwrap();
+    println!("{} {white:?} {}", about.model, about.lens);
 }
 
 fn levels(photo: &Photo, about: &Sensor, out: &Path) {
