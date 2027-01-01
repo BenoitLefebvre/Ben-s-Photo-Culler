@@ -181,6 +181,9 @@ impl Textures {
         // A quick one would take the developed thumbnail's place with other colors.
         let is_late = is_made || library.is_shown_developed(id, Size::Grid, look);
         if is_late && !is_developed {
+            if look != Look::Original && library.is_put_off(id) {
+                return;
+            }
             let has_room = self.developing < DEVELOPED_AT_A_TIME;
             let is_better_coming = look != Look::Original
                 && library.awaits_developed(id, Size::Large)

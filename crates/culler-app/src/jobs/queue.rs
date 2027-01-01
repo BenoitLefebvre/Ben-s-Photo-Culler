@@ -1708,7 +1708,6 @@ mod tests {
         }
     }
 
-    /// Takes all that can be done now.
     #[test]
     fn nobody_waits_for_what_is_developed_of_a_photo_that_is_gone_or_changed() {
         for task in [
@@ -1741,6 +1740,7 @@ mod tests {
         }
     }
 
+    /// Takes all that can be done now.
     fn take_all(queue: &Queue) -> Vec<(Job, Place)> {
         let is_free = || queue.lock().first_allowed(&queue.limits).is_some();
         std::iter::from_fn(|| is_free().then(|| queue.next().unwrap())).collect()

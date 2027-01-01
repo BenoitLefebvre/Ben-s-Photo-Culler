@@ -16,6 +16,7 @@ use culler_image::{
     PixelBuf, Sensor, SensorBuf, Sharpness, Want,
 };
 use culler_xmp::{Change, Rating};
+use eframe::egui;
 use tempfile::TempDir;
 
 use std::collections::HashSet;
@@ -24,6 +25,7 @@ use super::*;
 use crate::files::{How, Moment, Order, Tools, TrashCan};
 use crate::jobs::{Decoder, Kept, Problem};
 use crate::library::{Arc, ImageState, LibraryConfig};
+use crate::textures::{Fine, Textures};
 
 pub(in crate::library) const SIZE: (u32, u32) = (1200, 800);
 pub(in crate::library) const LARGE: Size = Size::Large;
@@ -1010,4 +1012,39 @@ fn a_failed_development_is_no_problem_of_the_photo() {
     assert!(state.failed.is_empty(), "it is tried again");
     state.failed.extend([failed(Look::Edited)]);
     assert!(state.has_own_problem());
+}
+
+/// While every pixel of the photo in the filmstrip is awaited, no large image is
+/// developed. The quick one has other colors than the thumbnail that is there.
+#[test]
+fn a_developed_thumbnail_waits_for_its_sharp_picture() {
+    let mut bench = Bench::new(&["a", "b"]);
+    let (id, viewed) = (bench.id("a"), bench.id("b"));
+    bench.held.open();
+    bench.until("the thumbnail", |library| {
+        library.image(id, Size::Grid, Look::Edited);
+        library.is_developed(id, Size::Grid)
+    });
+    bench.finish();
+    bench.library.await_full(true);
+    bench.library.set_priority(Some(viewed), &[id], &[]);
+    bench.until("the quick image", |library| {
+        library.image(id, LARGE, Look::Edited);
+        library.current_image(id, LARGE, Look::Edited).is_some()
+    });
+    assert!(!bench.library.is_developed(id, LARGE));
+
+    let ctx = egui::Context::default();
+    let mut textures = Textures::default();
+    let mut frame = |library: &mut Library| {
+        textures.begin_frame(1000.0);
+        textures.refine(&ctx, library, id, Look::Edited, Fine::Middle);
+        textures.refined(library, id, Look::Edited, Fine::Middle)
+    };
+    for _ in 0..3 {
+        assert!(frame(&mut bench.library).is_none(), "the camera's colors");
+    }
+    bench.library.await_full(false);
+    bench.until("the sharp picture", |library| frame(library).is_some());
+    assert!(bench.held.read().contains(&"a".to_owned()));
 }

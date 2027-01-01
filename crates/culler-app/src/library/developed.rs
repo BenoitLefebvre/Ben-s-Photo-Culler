@@ -84,6 +84,15 @@ impl Library {
         is_coming
     }
 
+    /// Whether the large developed image will come, but only once the user does not wait
+    /// for every pixel of a photo any more.
+    pub(crate) fn is_put_off(&self, id: PhotoId) -> bool {
+        let state = self.states.get(&id).zip(self.index.get(&id));
+        self.awaits_full
+            && state.is_some_and(|(state, &index)| state.is_developable(self.photos[index].kind))
+            && self.awaits_developed(id, Size::Large)
+    }
+
     /// Says whether the user waits for every pixel of a photo, or may do so soon.
     /// No large image is developed meanwhile, since that would hold it up for
     /// seconds, and one that has begun is given up. When this begins with another

@@ -583,7 +583,13 @@ fn all_that_is_said_over_a_photo_fits_the_least_window() {
             let is_it = |it: &str| it == text || !counts.contains(&text) && it.starts_with(text);
             let place = all.iter().find(|(it, _)| is_it(it));
             let place = place.unwrap_or_else(|| panic!("{zoom}: no {text} in {all:?}"));
-            (text, place.1)
+            // With the plate under it. The place of a count is that already.
+            let margin = match text {
+                "Loading… " => vec2(8.0, 4.0),
+                "The key was not" => vec2(12.0, 7.0),
+                _ => Vec2::ZERO,
+            };
+            (text, place.1.expand2(margin))
         });
         for (n, (text, place)) in places.iter().enumerate() {
             assert!(screen.contains_rect(*place), "{zoom}: {text} at {place:?}");

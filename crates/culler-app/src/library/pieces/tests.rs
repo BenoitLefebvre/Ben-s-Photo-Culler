@@ -1398,3 +1398,22 @@ fn a_raw_that_joins_its_jpeg_has_pieces_until_it_goes() {
     assert_ne!(bench.id("a"), id);
     bench.is_rid_of(id);
 }
+
+/// Nobody may look at it again, so its helper would keep the old file for a while.
+#[test]
+fn the_helper_of_a_photo_that_was_left_ends_when_its_file_changes() {
+    let mut bench = opened(&["a", "b"]);
+    let (id, other) = (bench.id("a"), bench.id("b"));
+    complete(&mut bench, id, ALL);
+    look_at(&mut bench.library, other);
+    let before = bench.library.states[&id].file_revision;
+    fs::write(bench.path("a.cr3"), "another photo").unwrap();
+    assert!(bench.library.tools.closeups.get(id).is_some());
+    assert!(bench.library.read_again());
+    let mut is_kept = true;
+    bench.until("another file", |library| {
+        is_kept = library.tools.closeups.get(id).is_some();
+        library.states[&id].file_revision > before
+    });
+    assert!(!is_kept);
+}
