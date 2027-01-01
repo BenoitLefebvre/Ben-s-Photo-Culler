@@ -144,13 +144,24 @@ jobs:
           printf '{"last_folder": "%s", "check_for_updates": false}' "$place/photos" \
             >"$CULLER_CONFIG_DIR/settings.json"
           cd "$place"/Bens*
+          export SAID="$place/said.txt"
           xvfb-run -a -s "-screen 0 1400x900x24" bash -c '
-            ./culler-app & app=$!
+            ./culler-app 2>"$SAID" & app=$!
             sleep 20
             import -window root "$SHOT"
+            cat "$SAID"
             kill -0 $app || { echo "the app has ended"; exit 1; }
             ps -o comm= --ppid $app | grep -q culler-decoder || { echo "no helper runs"; exit 1; }
-            kill $app'
+            # What it shows in its window when a program of it is missing.
+            ! grep -q "cannot be shown" "$SAID" || { echo "the app says that a part is missing"; exit 1; }
+            kill $app
+            # The check itself: without the helper, it must see that.
+            mv culler-decoder away
+            ./culler-app 2>"$SAID" & app=$!
+            sleep 8
+            kill $app
+            mv away culler-decoder
+            grep -q "cannot be shown" "$SAID" || { echo "a missing helper is not noticed"; exit 1; }'
 
       - name: Start the package on Windows
         if: ${{ !cancelled() && steps.package.outcome == 'success' && runner.os == 'Windows' }}
@@ -163,7 +174,9 @@ jobs:
           New-Item -ItemType Directory -Force $env:CULLER_CONFIG_DIR | Out-Null
           @{ last_folder = "$place\photos"; check_for_updates = $false } | ConvertTo-Json |
             Set-Content -Encoding utf8NoBOM "$env:CULLER_CONFIG_DIR\settings.json"
-          $app = Start-Process -PassThru (Get-Item "$place\Bens*\Ben's*.exe").FullName
+          $program = (Get-Item "$place\Bens*\Ben's*.exe").FullName
+          $said = "$place\said.txt"
+          $app = Start-Process -PassThru $program -RedirectStandardError $said
           Start-Sleep 20
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -178,6 +191,21 @@ jobs:
           Stop-Process -Force $app.Id
           Start-Sleep 2
           if (Get-Process -Id $helper.ProcessId -ErrorAction Ignore) { throw "the helper still runs" }
+          # What it shows in its window when a program of it is missing.
+          Get-Content $said
+          if (Select-String -Quiet -SimpleMatch "cannot be shown" $said) {
+            throw "the app says that a part is missing"
+          }
+          # The check itself: without the helper, it must see that.
+          $decoder = Join-Path (Split-Path $program) "culler-decoder.exe"
+          Rename-Item $decoder "away.exe"
+          $app = Start-Process -PassThru $program -RedirectStandardError $said
+          Start-Sleep 8
+          Stop-Process -Force $app.Id
+          Rename-Item (Join-Path (Split-Path $program) "away.exe") "culler-decoder.exe"
+          if (-not (Select-String -Quiet -SimpleMatch "cannot be shown" $said)) {
+            throw "a missing helper is not noticed"
+          }
 
       # Not the one for Windows, until the file work is proven there.
       - name: Keep the result
@@ -227,6 +255,8 @@ jobs:
       - name: Tests
         env:
           PART: ${{ matrix.part }}
+          # Lets the tests make and pull out a virtual disk, see vdisk.rs.
+          CULLER_TEST_VIRTUAL_DISK: ${{ runner.os == 'Windows' && '1' || '' }}
           TESTS: ${{ needs.plan.outputs.tests }}
           TIMES: ${{ needs.plan.outputs.times }}
         run: |

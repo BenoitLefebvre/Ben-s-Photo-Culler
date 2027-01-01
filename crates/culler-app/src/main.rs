@@ -8,5 +8,10 @@ use culler_app::unsaved::system_message;
 
 fn main() -> eframe::Result {
     culler_app::words::use_names_of_system();
-    run(Config::from_environment(system_message()))
+    let config = Config::from_environment(system_message());
+    // Also where a script can read it, such as the check of a package.
+    if let Some(problem) = &config.problem {
+        eprintln!("{problem}");
+    }
+    run(config)
 }

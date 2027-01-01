@@ -74,7 +74,12 @@ use stacks::StackState;
 const SORT_INTERVAL: Duration = Duration::from_millis(300);
 /// News from other threads within this time share a frame.
 const WAKE_DELAY: Duration = Duration::from_millis(20);
+/// The program that decodes photos, as its file is called beside the app.
+#[cfg(not(windows))]
 pub(crate) const DECODER: &str = "culler-decoder";
+/// Windows starts it without the ending too, but does not find the file so.
+#[cfg(windows)]
+pub(crate) const DECODER: &str = "culler-decoder.exe";
 
 /// Where things are. Tests give temporary folders.
 pub struct Config {

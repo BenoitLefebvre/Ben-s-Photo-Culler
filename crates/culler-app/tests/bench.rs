@@ -270,6 +270,7 @@ fn it_stops_in_time_without_a_single_image() {
     assert!(report.to_string().contains("Stopped after 2 seconds"));
 }
 
+#[cfg(unix)] // the photo that never ends is a pipe with a name, which only unix has
 #[test]
 fn it_stops_in_time_with_what_it_has() {
     let fixture = Fixture::with(&["a.jpg"]);
