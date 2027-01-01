@@ -1,6 +1,6 @@
 //! How work on files ended, as the status bar shows it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use culler_core::files::Work;
 
@@ -68,6 +68,7 @@ impl CullerApp {
         }
         let from_lightroom = std::mem::take(&mut self.file_work.from_lightroom);
         self.file_work.ended = ended(&outcome);
+        let left = left(&outcome.left);
         let failed = outcome.failed.iter();
         self.file_work.not_done = failed.map(|failed| name(&failed.photo)).collect();
         self.file_work.number = self.library.last_done();
@@ -76,11 +77,17 @@ impl CullerApp {
             && let Some(text) = &self.file_work.ended
         {
             // There is no status bar.
-            self.say(Said::Text(text.clone()));
+            let text = [Some(text.clone()), left.clone()];
+            let text: Vec<String> = text.into_iter().flatten().collect();
+            self.say(Said::Text(text.join(" ")));
         }
         if outcome.is_stopped {
             // The same is told here.
             self.library.dismiss_notice();
+        }
+        if let Some(left) = left {
+            let said = self.library.notice().map(|said| format!("{said} "));
+            self.library.notify(said.unwrap_or_default() + &left);
         }
         if outcome.work == Work::Rename && !outcome.done.is_empty() && from_lightroom > 0 {
             let (number, find) = match from_lightroom {
@@ -131,6 +138,36 @@ impl CullerApp {
     }
 }
 
+/// What to say of files that a move has left behind, if there are any.
+fn left(files: &[PathBuf]) -> Option<String> {
+    let is_video = |file: &&PathBuf| {
+        let extension = file.extension().unwrap_or_default();
+        extension.eq_ignore_ascii_case("mov")
+    };
+    let (videos, others): (Vec<_>, Vec<_>) = files.iter().partition(is_video);
+    let such_as = |files: &[&PathBuf]| match files {
+        [one] => format!(": “{}”.", name(one)),
+        _ => format!(", such as “{}”.", name(files[0])),
+    };
+    let mut lines = Vec::new();
+    if !videos.is_empty() {
+        let photos = plural(videos.len(), "Live Photo");
+        let end = such_as(&videos);
+        lines.push(format!(
+            "The video of {photos} stayed in the old folder{end}"
+        ));
+    }
+    if !others.is_empty() {
+        let files = plural(others.len(), "file");
+        let their = if others.len() == 1 { "its" } else { "their" };
+        let end = such_as(&others);
+        lines.push(format!(
+            "{files} stayed in the old folder, because two photos have {their} name{end}"
+        ));
+    }
+    (!lines.is_empty()).then(|| lines.join(" "))
+}
+
 /// `None` if there is nothing to say.
 fn ended(outcome: &Outcome) -> Option<String> {
     let verb = match outcome.work {
@@ -174,7 +211,6 @@ fn ended(outcome: &Outcome) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};

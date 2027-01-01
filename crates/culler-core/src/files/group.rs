@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::{
-    BASE_COMPANIONS, CHANGED, Entry, FILE_COMPANIONS, Group, Member, Role, Unclear, claims, fold,
-    folder_key, has_extension, is_photo, is_same_spelling, name_of, stem_of, unclear,
+    BASE_COMPANIONS, CHANGED, Entry, FILE_COMPANIONS, Group, Member, Role, Unclear, VIDEO, claims,
+    fold, folder_key, has_extension, is_photo, is_same_spelling, name_of, stem_of, unclear,
 };
 use crate::{FileKind, Photo, SharedSidecar, file_name_key, kind_of};
 
@@ -73,6 +73,9 @@ impl<'a> Listing<'a> {
         check_pairs(&photos, &others)?;
 
         let (sidecars, shared) = own_sidecars(photo, near, &photos, &others)?;
+        let can_be_live =
+            |e: &&Entry| matches!(kind_of(&e.path), Some(FileKind::Jpeg | FileKind::Heif));
+        let is_live = photos.iter().all(can_be_live);
         let mut companions = Vec::new();
         let mut left = Vec::new();
         for entry in near {
@@ -87,6 +90,8 @@ impl<'a> Listing<'a> {
                 && photos.iter().any(|p| is_named_after(entry, p))
             {
                 companions.push(*entry);
+            } else if is_live && has_extension(name, &[VIDEO]) && fold(stem_of(name)) == base {
+                left.push(entry.path.clone());
             }
         }
 
@@ -238,10 +243,10 @@ fn own_sidecars<'a>(
     if in_use.is_some_and(|e| e.path == shared.path) {
         return Ok((own, None));
     }
-    match photo.shared_sidecar {
+    match &photo.shared_sidecar {
         // New since the scan, so nobody has read whose it is.
         SharedSidecar::None => Err(CHANGED.to_owned()),
         SharedSidecar::Known => Ok((own, None)),
-        SharedSidecar::Unclear => Ok((own, Some(shared))),
+        SharedSidecar::Unclear | SharedSidecar::Unreadable(_) => Ok((own, Some(shared))),
     }
 }

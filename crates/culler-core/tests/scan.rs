@@ -3,8 +3,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use culler_core::{
-    FileKind, Photo, PhotoId, SharedSidecar, SidecarPath, kind_of, resolve_sidecar, scan,
-    subfolders,
+    FileKind, LARGEST_SIDECAR, Photo, PhotoId, SharedSidecar, SidecarPath, kind_of,
+    resolve_sidecar, scan, subfolders,
 };
 use tempfile::TempDir;
 
@@ -312,6 +312,8 @@ fn assert_shared_sidecar_refused(dir: &Path) {
     );
     for photo in photos {
         assert_eq!(photo.problem, None);
+        let unreadable = SharedSidecar::Unreadable(dir.join("A.xmp"));
+        assert_eq!(photo.shared_sidecar, unreadable);
         let problem = photo.sidecar_problem.unwrap();
         assert!(
             problem.contains("shared sidecar could not be read"),
@@ -325,6 +327,22 @@ fn a_malformed_shared_sidecar_is_given_to_neither_file() {
     let dir = folder(&["A.CR3", "A.psd", "A.CR3.xmp"]);
     write(dir.path(), "A.xmp", "<x:xmpmeta");
     assert_shared_sidecar_refused(dir.path());
+}
+
+#[test]
+fn a_shared_sidecar_that_is_too_large_is_not_read_and_given_to_neither_file() {
+    let dir = folder(&["A.CR3", "A.psd", "A.CR3.xmp"]);
+    write(dir.path(), "A.xmp", &sidecar_for("CR3"));
+    let shared = dir.path().join("A.xmp");
+    let file = fs::File::options().write(true).open(&shared).unwrap();
+    file.set_len(LARGEST_SIDECAR + 1).unwrap();
+    assert_shared_sidecar_refused(dir.path());
+    let photos = scan(dir.path(), false).unwrap();
+    let problem = photos[1].sidecar_problem.clone().unwrap();
+    assert!(
+        problem.ends_with("the file is too large for a sidecar"),
+        "{problem}"
+    );
 }
 
 #[test]

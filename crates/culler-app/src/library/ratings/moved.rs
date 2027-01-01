@@ -13,7 +13,7 @@ use culler_xmp::Change;
 
 use super::super::held::Held;
 use super::super::track::{Given, Reason};
-use super::{Before, Load, Ratings, Retry, Track, add, error_line, extensions, lose};
+use super::{Before, Load, Ratings, Retry, Track, add, error_line, extensions, lose, unreadable};
 use crate::moved::Moved;
 
 impl Ratings {
@@ -209,6 +209,7 @@ impl Ratings {
             return;
         }
         (track.extension, track.extensions) = extensions(to);
+        track.unreadable = unreadable(to);
         let sidecar = to.sidecar.path.clone();
         track.scanned.clone_from(&sidecar);
         track.path.clone_from(&sidecar);

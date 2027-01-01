@@ -1,6 +1,6 @@
 # Ben's Photo Culler
 
-A Mac app for choosing the best photos of a shoot. Open a folder, look through
+A free app for choosing the best photos of a shoot. Open a folder, look through
 the photos, and give them stars, color labels or a reject mark from the
 keyboard. There is nothing to import first.
 
@@ -10,44 +10,53 @@ keyboard. There is nothing to import first.
   sidecars. Lightroom Classic, Camera Raw and Bridge use the same kind of file.
 - Photos with edits from Lightroom or Camera Raw appear cropped, rotated and
   roughly as edited.
+- It groups bursts, compares up to four photos side by side, marks where the
+  camera focused, and filters by camera, lens, exposure, sharpness and more.
+- It renames, moves and copies photos together with their sidecars.
 
-The app is still being built. This page describes what works now.
+## Download
 
-## Build and run
+The newest version is on the
+[releases page](https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases).
 
-There is no ready-made app to download yet, so it has to be built once. You
-need a Mac with Apple silicon and [Homebrew](https://brew.sh).
+### Mac
 
-1. Open Terminal and install what the app is built with. Rust has to be version
-   1.100 or later.
+You need a Mac with Apple silicon (M1 or later). The app should run on macOS 14 or
+later; it was tried on macOS 27 only.
 
-   ```
-   xcode-select --install
-   brew install rust libraw libheif pkgconf
-   ```
+1. Download the file with `macOS` in its name, and open it if it does not unpack
+   by itself.
+2. Drag "Ben's Photo Culler" into your Applications folder.
+3. Open it. macOS says that it cannot check the app, and does not open it. That
+   is because Apple has not checked this app: it is not "notarized". Close the
+   message.
+4. Choose the Apple menu > System Settings > Privacy & Security, scroll down to
+   Security, and click "Open Anyway". The button is there for about an hour after
+   you tried to open the app. Confirm with your password.
 
-2. In the folder of this project, build the app. The first time takes several
-   minutes.
+This is needed once for each version. Do it only if you have the app from the
+releases page above. Apple explains it in
+[Open an app by overriding security settings](https://support.apple.com/guide/mac-help/mh40617/mac).
 
-   ```
-   cargo build --release
-   ```
+macOS asks for access when you first open a folder on an external or network
+drive, or in Desktop, Documents or Downloads. After an update of the app it asks
+again, because it takes the new version for another app. If you said no, or a
+folder cannot be read, change it in System Settings > Privacy & Security > Files
+and Folders.
 
-3. Start it:
+### Windows and Linux
 
-   ```
-   target/release/culler-app
-   ```
+Versions for Windows and Linux are in preparation. This page describes the Mac
+version.
 
-Build with the command above rather than `cargo run`, which leaves out
-`culler-decoder`, the helper program that opens the photos. The two have to stay
-in the same folder.
+## First steps
 
-If a folder cannot be read, macOS may be blocking access. You can allow it in
-System Settings > Privacy & Security > Files and Folders.
+1. Click a folder at the left, or drag one from the Finder onto "Favorites".
+2. Go through the photos with the arrow keys. Space shows one large.
+3. Press `1` to `5` for stars, `X` to reject, and Cmd + Z to take it back. `?`
+   shows all keys.
 
-**Run only one copy at a time.** Two copies overwrite each other's settings,
-favorites included.
+Try it with a copy of a few photos before you rely on it for a whole shoot.
 
 ## Finding your way
 
@@ -74,10 +83,11 @@ favorites included.
   drives.
 - **Middle:** the folders inside the open one, then its photos. "Include
   subfolders", on the left, shows the photos of all folders inside as well.
-- **Top:** which photos to show, by stars, label or rejects, and in what order. Below each star and label is how many photos have it. In a
-  narrow window, large numbers are short, such as 12k; point at one for the
-  exact number. "Clear" appears while anything is checked, here or in "More
-  filters", and says how many are checked there.
+- **Top:** which photos to show, by stars, label or rejects, and in what order.
+  Below each star and label is how many photos have it. In a narrow window, large
+  numbers are short, such as 12k; point at one for the exact number.
+  "Clear" appears while anything is checked, here or in "More filters", and says
+  how many are checked there.
 - **Beside the search button:** three buttons for how photos are shown. The small
   frame marks in green where the camera focused, on the thumbnails and on large
   photos. This works for Canon EOS and Fujifilm cameras. The next one colors what
@@ -142,6 +152,47 @@ favorites included.
 Among the thumbnails, a rating applies to all selected photos. In the large view
 it applies to the photo you see.
 
+## Working with files
+
+Right-click a photo, or the selected ones, to rename, move, copy or trash them,
+or to open them in another app. You can also drag photos onto a folder: that moves
+them within a drive and copies them to another one. Hold Option to copy or Cmd to
+move in any case.
+
+- **What goes along:** the sidecar, the JPEG or HEIC that is shown as one photo
+  with a RAW, and files of the same name that belong to the photo: `.acr`
+  from Camera Raw, `.thm`, `.wav`, `.aae`, `.dop` and `.pp3`. The video of a Live
+  Photo stays behind: move its `.MOV` file yourself. If two photos have the same
+  name but for the file type, files such as `.acr` stay behind as well.
+  After a move, the app says how many files it left and names one.
+- **Nothing is overwritten.** If a name is taken, you can skip those photos or
+  give them a number. When you rename, the window shows all new names first.
+- **Moving to another drive** copies each photo, reads the copy back and compares
+  it, and only then removes the original. That one does not go to the Trash.
+  Dates and Finder tags are kept as far as the other drive can store them; access
+  rights set for single users (access control lists) are not.
+- **The Trash:** photos go to the Trash of their drive, after a question. There is
+  no way to delete for good. On a drive without a Trash, such as many network
+  drives, the app refuses. Use Cmd + Z in the app to bring photos back, rather
+  than "Put Back" in the Finder, which may not know where they were.
+- **Undo:** Cmd + Z takes back moving, copying, renaming and the Trash, as long as
+  the files have not changed since and the app has not been closed.
+- **If work is cut off,** by a crash or a drive that was pulled out, the next start
+  puts the files right by itself and says so. If it cannot, it says where the
+  files are, and you can try again or leave them as they are. Until then, some
+  photos can have "(renaming)" in their names.
+- **Lightroom Classic** loses track of photos that are moved or renamed outside of
+  it. Do that before you import them.
+
+**How far this is tested:** moves between drives were tested on disk images. They
+were not tested with a drive unplugged in the middle, nor on network drives. For
+photos you have only once, copy them, look at the copies, and remove the originals
+yourself.
+
+While photos are being moved to another drive, let no other app, such as
+Lightroom, write to their folder. A sidecar written at the last moment would stay
+behind in the old folder.
+
 ## What it writes, and what it never touches
 
 **It never changes what is in a photo.** It moves, copies or renames photos, puts
@@ -151,35 +202,53 @@ writes only:
 - **Sidecars.** `IMG_0001.xmp` belongs to `IMG_0001.CR3`. Only the rating, the
   label and the date of that change are written; everything else in the file,
   such as Lightroom's edits, stays as it was. While saving, there is a hidden
-  temporary file beside it for a moment.
+  temporary file beside it for a moment. After a crash it can stay there, with
+  `.culler-tmp` at the end of its name. It does no harm, and goes away when the
+  same sidecar is saved again an hour or more later.
 - **Its settings,** in `Library/Application Support/BenPhotoCuller` in your home
   folder.
 - **A note in the same place,** if some ratings could not be saved when the app
   closed. The next start shows it.
 - **A note about work on files,** also there, while photos are moved, copied,
-  renamed or put in the Trash. If that is cut off, the next start offers to put it
-  right.
+  renamed or put in the Trash. If that is cut off, the next start
+  puts the files right by itself and says so.
+- **A note about ratings** given to photos that are on their way just then, also
+  there, with a `.lock` file beside it.
+- **Copies of photos** are written under a hidden name that ends in `.culler-tmp`,
+  and get their own name once they are complete.
 
 Thumbnails are kept in memory only, so they are made again after each start.
 
 A RAW file and a JPEG or HEIC with the same name are shown as one photo and
-rated together. If a sidecar is damaged, the app leaves it alone, puts a warning
-on the photo and does not save ratings for it. If a rating cannot be saved, for
-example on a read-only drive, a message says so and the old rating comes back.
+rated together. If a sidecar is damaged, or larger than 64 MB, the app leaves it
+alone, puts a warning on the photo and does not save ratings for it. If
+several photos have the name of that sidecar, this holds for each of them that has
+none of its own.
+If a rating cannot be saved, for example on a read-only drive, a message says so
+and the old rating comes back.
 
 ## The "Edited" badge
 
 A small mark beside a photo's name means that it has edits from Lightroom or
 Camera Raw. Point at the mark to read which kind:
 
-- **Edited (approx.)** The app imitates the edits on the preview, but not
-  exactly. Some, such as texture, clarity, grain and noise reduction, are left
-  out. Judge the photo by it, not the final colors.
+- **Edited (approx.)** The app imitates the edits, but not exactly. Some, such as
+  texture, clarity and grain, are left out. Judge the photo by it, not the final
+  colors.
 - **Edited (partial)** Something important is not shown, such as masks, healing
   or a creative look.
 
-A photo that is only cropped, rotated or corrected for its lens has no mark.
-Lens corrections are not shown.
+First you see the edits on the preview that the camera put into the file. RAW
+photos of the **Canon EOS R5 Mark II** and the **Fujifilm GFX100S II** are then
+developed from the RAW data, which comes closer to Lightroom. Photos of other
+cameras stay with the preview. Details says which one you see: "Quick preview" or
+"Developed from RAW".
+
+A photo that is only cropped, rotated or corrected for its lens has no mark. The
+distortion of a lens is not corrected.
+
+Some DNG files have a preview that already contains the edits. They are then shown
+twice, so the photo looks too strongly edited.
 
 ## Using the ratings in Adobe apps
 
@@ -188,6 +257,11 @@ Lens corrections are not shown.
   Metadata from File. This replaces what the catalog says about them, edits
   included, with what is in the files. So *before* rating in this app, select
   the photos in Lightroom and choose Metadata > Save Metadata to File.
+- **After rating here, do not use "Save Metadata to File" or "Overwrite Settings"
+  in Lightroom for these photos.** Both replace the ratings from this app with
+  those of the catalog. If Lightroom reports a conflict, "Import Settings from
+  Disk" takes the ratings from this app. It takes the edits from the file too, so
+  edits that were only in the catalog are lost.
 - **JPEG, DNG, TIFF and Photoshop files on their own:** Adobe apps normally keep
   the ratings of these inside the photo itself, which this app never changes. So
   its ratings for them may not reach Adobe apps. RAW files such as CR3, NEF, ARW
@@ -198,25 +272,64 @@ Lens corrections are not shown.
 - **Photoshop files:** save them with "Maximize Compatibility" on. Without it,
   the file has no finished picture for other apps to show, and may look blank.
 
-Try this with a few photos before you rely on it for a whole shoot.
+Try this with a few photos first, and keep a copy of their `.xmp` files.
 
-## Measuring the speed
+## Good to know
+
+- A photo that is still being copied into the open folder can look unfinished until
+  the copy is complete. Then it is read again by itself.
+- On network drives the app may not notice what other computers change. Cmd + R
+  reads the folder again.
+- Run only one copy of the app at a time. Two copies overwrite each other's
+  settings, favorites included.
+
+## For developers
+
+The design is in [docs/superpowers/specs](docs/superpowers/specs), and how the
+finished app is made is in [packaging](packaging/README.md).
+
+### Build and run
+
+On a Mac with Apple silicon and [Homebrew](https://brew.sh):
+
+1. Install what the app is built with. Rust has to be version 1.100 or later.
+
+   ```
+   xcode-select --install
+   brew install rust libraw libheif pkgconf
+   ```
+
+2. In the folder of this project, build the app. The first time takes several
+   minutes.
+
+   ```
+   cargo build --release
+   ```
+
+3. Start it:
+
+   ```
+   target/release/culler-app
+   ```
+
+Build with the command above rather than `cargo run`, which leaves out
+`culler-decoder`, the helper program that opens the photos. The two have to stay
+in the same folder.
+
+`cargo test --workspace` runs the tests.
+
+### Measuring the speed
 
 `culler-bench` shows how fast the app is with one of your folders. It takes a
 minute at most and only reads the folder. Quit the app first, so that the two do
 not slow each other down.
 
 ```
-target/release/culler-bench path/to/folder
+target/release/culler-bench "path/to/folder"
 ```
 
 Add `--json` for output that another program can read. It names neither the
 folder nor any photo.
-
-## For developers
-
-`cargo test --workspace` runs the tests. The design is in
-[docs/superpowers/specs](docs/superpowers/specs).
 
 ## License
 
