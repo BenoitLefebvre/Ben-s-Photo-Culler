@@ -466,6 +466,17 @@ impl Track {
         }
     }
 
+    /// What was sent has its result. What still waits keeps what the sidecar has to say
+    /// for it.
+    pub fn forget_expected(&mut self) {
+        if self.held.rating.is_none() && self.later.rating.is_none() {
+            self.expected.rating = None;
+        }
+        if self.held.label.is_none() && self.later.label.is_none() {
+            self.expected.label = None;
+        }
+    }
+
     /// The rating and label with all changes by the user.
     pub fn current(&self) -> Values {
         let mut on_disk = self.on_disk();

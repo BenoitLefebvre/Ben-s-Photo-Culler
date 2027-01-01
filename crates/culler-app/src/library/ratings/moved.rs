@@ -161,7 +161,8 @@ impl Ratings {
             if known.load == Load::Loaded {
                 known.note_replaced(raw);
             }
-            self.add_change(raw, &change);
+            // With what the sidecar has to say for it: as a rule it is the same file.
+            self.add_bound(raw, &change, track.expected);
         }
         // Its sidecar is read again, to compare them, and since it can have changed.
         self.reload(raw);
