@@ -1,9 +1,9 @@
 //! Color profiles and XMP inside PNG and WebP files. They are read here and not
 //! by the image decoders, which would unpack them at any size.
 
+use crate::read_at::ReadAt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
 
 /// Far more than any real color profile or other embedded block. Larger ones
 /// are ignored.

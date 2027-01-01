@@ -2,8 +2,8 @@
 //! library leaves out: the notes of camera makers, and texts in two parts.
 
 use crate::decode::Kind;
+use crate::read_at::ReadAt;
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::rc::Rc;
 

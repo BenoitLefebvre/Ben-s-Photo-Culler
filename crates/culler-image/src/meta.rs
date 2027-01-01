@@ -4,12 +4,12 @@
 use crate::block::{self, Part};
 use crate::decode::{self, Kind, LARGE, raster_decoder, raster_error};
 use crate::embedded::MAX_BLOCK;
+use crate::read_at::ReadAt;
 use crate::{ColorMode, ImageError, Metadata, RawInfo, embedded, focus, iptc, tiff};
 use image::{ImageDecoder, ImageFormat};
 use nom_exif::{EntryValue, Exif, ExifTag, IfdIndex, IfdKind, MediaParser, MediaSource};
 use std::fs::File;
 use std::io::BufReader;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 /// Longer values are data for programs, not text for people.

@@ -2,9 +2,9 @@
 
 use crate::color::{self, Converter, Finisher, Rows, Source};
 use crate::decode::{self, Budget, Stop};
+use crate::read_at::ReadAt;
 use crate::{ColorMode, ImageError, PixelBuf, embedded, iptc};
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 
 /// An open file. Its pixels are read only when decoded.
 pub(crate) struct PsdFile {

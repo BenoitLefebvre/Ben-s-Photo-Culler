@@ -852,6 +852,7 @@ dependencies = [
  "tempfile",
  "ureq",
  "windows",
+ "windows-core",
  "xattr",
 ]
 
@@ -892,6 +893,7 @@ dependencies = [
  "nom-exif",
  "pkg-config",
  "tempfile",
+ "windows-sys 0.61.2",
  "zune-jpeg",
 ]
 

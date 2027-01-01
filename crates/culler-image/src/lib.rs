@@ -16,15 +16,20 @@ mod heif;
 mod helper;
 mod iptc;
 mod kept;
+#[cfg(target_os = "linux")]
+mod linux;
 mod meta;
 mod pages;
 mod protocol;
 mod psd;
 pub mod raw;
+mod read_at;
 mod sensor;
 mod sharpness;
 mod shift;
 mod tiff;
+#[cfg(windows)]
+mod windows;
 
 pub use client::{DecoderPool, Measured, Modest};
 pub use decode::{LARGE as LARGE_IMAGE, gray::ENOUGH as SHARPNESS_EDGE, usual_bytes};

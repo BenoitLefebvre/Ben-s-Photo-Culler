@@ -79,9 +79,15 @@ template <size_t N> void copy_text(char (&dst)[N], const char *src) {
 // LibRaw read the camera's clock in this computer's time zone; undo that.
 int64_t camera_clock(time_t timestamp) {
   tm local;
+#ifdef _WIN32
+  if (timestamp <= 0 || localtime_s(&local, &timestamp))
+    return 0;
+  return _mkgmtime64(&local);
+#else
   if (timestamp <= 0 || !localtime_r(&timestamp, &local))
     return 0;
   return timegm(&local);
+#endif
 }
 
 void fill_frame(const Reader &lib, shim_info &info) {
@@ -290,7 +296,7 @@ bool read_row(const shim_raw &raw, const Mosaic &mosaic, const float *multiplier
 
 } // namespace
 
-int shim_open(const char *path, shim_raw **out, shim_info *info) {
+int shim_open(const shim_path_char *path, shim_raw **out, shim_info *info) {
   return guarded([&] {
     auto raw = std::make_unique<shim_raw>();
     if (int err = raw->lib.open_file(path))
