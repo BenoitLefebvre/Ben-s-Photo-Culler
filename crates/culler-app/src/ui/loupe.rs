@@ -124,6 +124,11 @@ fn picture(
     let Some((size, is_known)) = size_of(app, id, &images) else {
         app.loupe.view = None;
         nothing_to_show(ui, rect, &images);
+        // There are no pixels to come that its neighbors would have to wait for.
+        let is_lost = matches!(images.large, ImageState::Failed(_) | ImageState::Missing);
+        if is_lost && app.library.await_full(false) {
+            ui.ctx().request_repaint();
+        }
         return;
     };
 

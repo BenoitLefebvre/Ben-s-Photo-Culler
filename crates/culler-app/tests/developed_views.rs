@@ -157,15 +157,50 @@ fn with_the_zoom_kept_in_the_filmstrip_developing_is_in_nobodys_way() {
 /// Else it would draw without a pause while a photo is at rest.
 #[test]
 fn the_zoomed_filmstrip_comes_to_rest() {
-    let fixture = edited(1, WIDE);
-    let mut window = strip(&fixture, 1);
-    let id = window.id("a");
-    window.press(Key::Z);
-    window.until("everything", |app| {
-        app.library.has_image(id, Size::Full, EDITED)
-            && app.library.is_developed(id, LARGE)
-            && !app.library.is_busy()
+    for count in [1, 3] {
+        let fixture = edited(count, WIDE);
+        let mut window = strip(&fixture, count);
+        let ids: Vec<_> = NAMES[..count].iter().map(|name| window.id(name)).collect();
+        window.app().settings.keeps_zoom = count > 1;
+        // Before that, there is nothing to zoom.
+        window.until("the quick image", |app| {
+            app.library.has_image(ids[0], LARGE, EDITED)
+        });
+        window.harness.run_steps(2);
+        window.press(Key::Z);
+        assert!(!view(&mut window).is_fit());
+        if count > 1 {
+            window.press(Key::ArrowRight);
+            assert_eq!(window.selected(), ["b"]);
+        }
+        window.until("everything", |app| {
+            let library = &mut app.library;
+            let mut all = ids.iter();
+            all.all(|&id| library.has_image(id, Size::Full, EDITED))
+                && all_developed(app, &ids, LARGE)
+                && !app.library.is_busy()
+        });
+        assert!(!view(&mut window).is_fit());
+        window.harness.run_ok().expect("it draws without end");
+    }
+}
+
+/// Nobody waits for every pixel of that one.
+#[test]
+fn with_the_zoom_kept_the_neighbors_of_a_photo_that_cannot_be_shown_are_developed() {
+    let fixture = edited(3, WIDE);
+    fixture.write("b.dng", b"not a photo");
+    let mut window = strip(&fixture, 3);
+    let (a, c) = (window.id("a"), window.id("c"));
+    window.until("the developed image", |app| {
+        app.library.is_developed(a, LARGE)
     });
+    window.app().settings.keeps_zoom = true;
+    window.press(Key::Z);
+    window.press(Key::ArrowRight);
+    assert_eq!(window.selected(), ["b"]);
+    window.until_text("This photo cannot be shown");
+    window.until("its neighbor", |app| app.library.is_developed(c, LARGE));
     window.harness.run_ok().expect("it draws without end");
 }
 
