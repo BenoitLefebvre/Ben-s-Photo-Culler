@@ -282,7 +282,7 @@ fn beside(ui: &mut Ui, name: &str, text: impl FnOnce(&mut Ui), buttons: impl FnO
     ui.push_id(name, |ui| {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                ui.set_width(ui.available_width() - BUTTONS);
+                ui.set_width((ui.available_width() - BUTTONS).max(0.0));
                 text(ui);
             });
             ui.vertical(buttons);

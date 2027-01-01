@@ -7,6 +7,7 @@ mod window;
 use culler_app::app::Mode;
 use culler_app::library::{Look, Size};
 use culler_app::settings::{THUMBNAIL_SIZES, View};
+use culler_app::title_bar::TitleBar;
 use culler_core::Section;
 use eframe::egui::accesskit::Role;
 use eframe::egui::{
@@ -1111,7 +1112,7 @@ fn counters(window: &Window) -> Vec<(String, Rect)> {
 
 /// With and without the panels, whose place the photos take.
 #[test]
-fn every_view_fits_into_the_smallest_window_with_both_counters() {
+fn every_view_fits_into_the_smallest_window_with_counters_and_an_update() {
     let fixture = Fixture::new();
     for n in 0..60 {
         let exif = Exif::at(n / 3 * 5000 + n % 3 * 200).bytes();
@@ -1125,7 +1126,9 @@ fn every_view_fits_into_the_smallest_window_with_both_counters() {
             config.settings.shows_folder_number = true;
             // Not that of the window before.
             config.settings.view = View::Gallery;
+            config.fetch_release = newer();
             let mut window = Window::new(config, SMALL, 1.0);
+            window.app().check_at_launch();
             window.app().open(fixture.folder.path().to_owned());
             window.until("the photos", |app| {
                 app.library.progress() == (60, 60) && app.selection.visible().len() == 20
@@ -1156,6 +1159,7 @@ fn every_view_fits_into_the_smallest_window_with_both_counters() {
                 assert_eq!(window.selected(), [name.as_str()], "{what}");
                 let place = cell(&window, &name);
                 assert!(fits(place), "{what}: {place:?}");
+                check_update(&window, SMALL, 52.0);
                 if is_strip {
                     check_counters(&window, &["Photo 2 of 3 in this burst", "Photo 8 of 60"]);
                     let photo = large(&window);
@@ -1176,6 +1180,7 @@ fn every_view_fits_into_the_smallest_window_with_both_counters() {
             for is_hidden in [false, true, false] {
                 window.harness.run_steps(12);
                 check_counters(&window, &["Photo 1 of 3 in this burst", "Photo 22 of 60"]);
+                check_update(&window, SMALL, 52.0);
                 let now = large(&window);
                 assert!(now.height() > 340.0 && now.bottom() < SMALL.y, "{now:?}");
                 match is_hidden {
@@ -1186,6 +1191,69 @@ fn every_view_fits_into_the_smallest_window_with_both_counters() {
             }
             // The next window has the panels too.
             window.press(Key::P);
+        }
+    }
+}
+
+/// Answers that there is a newer version.
+fn newer() -> culler_app::update::Fetch {
+    Arc::new(|answered| answered(Some(br#"{"tag_name": "v900.10.10"}"#.to_vec())))
+}
+
+/// The button for it is in the black bar, which is so high, and on nothing else there.
+#[track_caller]
+fn check_update(window: &Window, size: Vec2, height: f32) {
+    let bar = Rect::from_min_size(Pos2::ZERO, vec2(size.x, height));
+    let places = ["Update to v900.10.10", "Keyboard shortcuts (?)"];
+    let places = places.map(|name| window.harness.get_by_label(name).rect());
+    assert!(places.iter().all(|place| bar.contains_rect(*place)));
+    assert!(places[0].right() < places[1].left(), "{places:?}");
+}
+
+/// egui can be zoomed until there is less room than the panels want.
+#[test]
+fn every_view_is_drawn_and_has_its_keys_at_any_zoom() {
+    let fixture = mixed(40);
+    for zoom in [2.0, 3.0, 5.0] {
+        let size = SMALL / zoom;
+        for is_tight in [false, true] {
+            let mut config = fixture.window_config();
+            config.settings.thumbnails_only = is_tight;
+            config.settings.view = View::Gallery;
+            config.settings.shows_folder_number = true;
+            config.fetch_release = newer();
+            let mut window = Window::new(config, SMALL, 1.0);
+            // As on the Mac, where the bar does not grow with the rest.
+            window.app().title_bar = TitleBar {
+                buttons_end: 79.0,
+                ..TitleBar::default()
+            }
+            .at_zoom(zoom);
+            window.app().check_at_launch();
+            window.app().open(fixture.folder.path().to_owned());
+            window.until("the photos", |app| app.library.progress() == (40, 40));
+            window.harness.set_pixels_per_point(zoom);
+            window.harness.set_size(size);
+            settle(&mut window);
+            assert_eq!(window.harness.ctx.content_rect().size(), size);
+            let first = window.app().selection.visible()[0];
+            window.app().selection.click(first);
+            for view in [View::Gallery, View::Filmstrip] {
+                window.app().settings.view = view;
+                // Of the panels, then as in the loupe.
+                for key in [Key::P, Key::P, Key::Space, Key::P, Key::P, Key::Space] {
+                    window.press(key);
+                    window.harness.run_steps(12);
+                    check_update(&window, size, 52.0 / zoom);
+                    let before = window.selected();
+                    window.press(Key::ArrowRight);
+                    assert_ne!(window.selected(), before, "{zoom} {view:?} {key:?}");
+                    window.press(Key::Num3);
+                    let rated = window.selected().remove(0);
+                    assert_eq!(window.rating(&rated), Some(Rating::Stars(3)));
+                }
+            }
+            window.until("the saves", |app| app.library.pending_saves() == 0);
         }
     }
 }
@@ -1282,7 +1350,9 @@ fn frames_of_pictures_close_together() {
             config.settings.view = View::Gallery;
             config.settings.thumbnail_size = 200.0;
             config.settings.folds_more_filters = true;
+            config.fetch_release = newer();
             let mut window = Window::new(config, size, scale);
+            window.app().check_at_launch();
             window.app().open(fixture.folder.path().to_owned());
             window.until("the photos", |app| app.library.progress() == (60, 60));
             settle(&mut window);
@@ -1325,6 +1395,17 @@ fn frames_of_pictures_close_together() {
             window.press(Key::ArrowRight);
             window.press(Key::Space);
             save(&mut window, &name("tight-loupe"));
+            if (size, scale) == (SMALL, 2.0) {
+                window.press(Key::Space);
+                window.app().title_bar = TitleBar::default().at_zoom(5.0);
+                window.harness.set_pixels_per_point(10.0);
+                window.harness.set_size(size / 5.0);
+                save(&mut window, "tight-strip-zoom5");
+                window.app().settings.view = View::Gallery;
+                save(&mut window, "tight-zoom5");
+                window.press(Key::P);
+                save(&mut window, "tight-zoom5-without-panels");
+            }
         }
     }
 }

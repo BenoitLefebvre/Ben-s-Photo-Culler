@@ -70,7 +70,7 @@ pub fn show_at_edge(ui: &Ui, app: &mut CullerApp, rect: Rect) {
                 .fill(theme::PANEL)
                 .inner_margin(Margin::symmetric(12, 8));
             frame.show(ui, |ui| {
-                ui.set_width(rect.width() - 24.0);
+                ui.set_width((rect.width() - 24.0).max(0.0));
                 ui.horizontal_wrapped(|ui| {
                     about_photo(ui, app);
                     ui.separator();

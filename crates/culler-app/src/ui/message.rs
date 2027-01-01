@@ -72,7 +72,7 @@ fn said(ui: &Ui, app: &mut CullerApp, rect: Rect) {
         .constrain_to(rect)
         .fade_in(false);
     let shown = area.show(ui.ctx(), |ui| {
-        ui.set_max_width((rect.width() - 24.0).min(WIDTH));
+        ui.set_max_width((rect.width() - 24.0).clamp(0.0, WIDTH));
         frame().show(ui, |ui| match said {
             Said::Text(text) => {
                 ui.add(Label::new(text).wrap());
