@@ -27,6 +27,9 @@ struct Reader : LibRaw {
     };
   }
 
+  // LibRaw does so only with files that it opened itself.
+  void forget_file() { libraw_internal_data.internal_data.input = nullptr; }
+
   int diagonal_width() const { return libraw_internal_data.internal_output_params.fuji_width; }
   bool reshapes() const { return diagonal_width() || imgdata.sizes.pixel_aspect != 1; }
 
@@ -425,6 +428,7 @@ int shim_keep(shim_raw *raw) {
       return err;
     raw->lib.recycle_datastream();
 #ifdef _WIN32
+    raw->lib.forget_file();
     raw->file.reset();
 #endif
     return 0;
