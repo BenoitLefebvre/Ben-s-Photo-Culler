@@ -337,16 +337,8 @@ jobs:
 
       - name: Compare with a Mac
         run: |
-          CULLER_PICTURES=$PWD/pictures CULLER_PUBLIC_RAWS=$PWD/public-raws cargo test --locked -p culler-develop \
+          CULLER_PUBLIC_RAWS=$PWD/public-raws cargo test --locked -p culler-develop \
             --test public_raws -- --ignored --nocapture
-
-      # Once only: three pictures of the public files, to compare whole with a Mac's.
-      - name: Keep three pictures for a day
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: once-pictures-${{ runner.os }}
-          path: pictures/*.rgb
-          retention-days: 1
 
       - name: Keep the packages
         if: always() && steps.prepare.outputs.key != ''
