@@ -207,9 +207,13 @@ fn take(bytes: usize, leaks: bool) {
 }
 
 fn run_test_command(request: &Request, kept_path: &std::path::Path) {
-    if let Request::Piece(_) = request {
+    if let Request::Piece(piece) = request {
         if kept_path.ends_with("piece-abort.test-command") {
             std::process::abort();
+        }
+        if kept_path.ends_with("piece-fill.test-command") && piece.by == 1 {
+            take(1_500_000_000, true);
+            std::thread::sleep(Duration::from_secs(1));
         }
         if kept_path.ends_with("piece-hang.test-command") {
             std::thread::sleep(Duration::from_secs(3600));

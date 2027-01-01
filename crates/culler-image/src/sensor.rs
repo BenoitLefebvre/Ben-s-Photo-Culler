@@ -339,6 +339,24 @@ mod tests {
     use crate::Frame;
 
     #[test]
+    fn a_whole_photo_can_be_had_in_averages_of_4() {
+        let largest = (11648, 8736);
+        for (by, is_allowed) in [(1, false), (2, false), (4, true)] {
+            let piece = Piece {
+                by,
+                frame: Frame {
+                    left: 0,
+                    top: 0,
+                    width: largest.0,
+                    height: largest.1,
+                },
+                multipliers: [1.0; 3],
+            };
+            assert_eq!(check_piece(&piece, largest).is_ok(), is_allowed, "{by}");
+        }
+    }
+
+    #[test]
     fn photos_are_reduced_by_even_numbers() {
         let canon = (8192, 5464);
         assert_eq!(reduction(canon, 512), 16);

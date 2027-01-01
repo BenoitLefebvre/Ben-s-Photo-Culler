@@ -3,12 +3,15 @@
 //!
 //! `cargo run --release -p culler-develop --example measure_pieces <rounds> <photo>...`
 //!
-//! For each photo and zoom, on a view of 5120 x 2880 pixels: `ready` is unpacking,
-//! noise and tables, `first` the time to the first pieces and `view` to all of them,
-//! both from the start; `pan` is one more column of pieces. `whole` is measuring the brightness again, for when the
-//! smaller picture did not leave it. `overlapped` reads the next pieces while the last
-//! ones are developed. The number in brackets is the longest. Memory is what the program and its helper
-//! have in use at most. Nothing about a photo is printed but its camera.
+//! For each photo and zoom, on a view of 5120 x 2880 pixels, with pieces of 1024 and
+//! 512 and with exactly what is seen: `ready` is unpacking, noise and tables, `first`
+//! the time to the first pieces and `view` to all of them, both from the start; `column`
+//! and `row` are one more of them after a pan. `overlapped` reads the next pieces while
+//! the last ones are developed. `brightness` is measuring that again, for when the
+//! smaller picture did not leave it. The number in brackets is the longest.
+//!
+//! Memory is what the system charges for, at most: this program, its helper, and both
+//! at the same time. Nothing about a photo is printed but its camera.
 
 use culler_develop::{
     Brightness, Geometry, Noise, Params, Whole, develop_raw_and_brightness, noise_patches,
@@ -16,16 +19,11 @@ use culler_develop::{
 };
 use culler_image::{DecoderPool, FileStamp, Frame, KeptRaw, Sensor};
 use std::path::Path;
-use std::process::Command;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const VIEW: (u32, u32) = (5120, 2880);
-const SIDE: u32 = 1024;
 const LARGE: u32 = 2560;
-/// Pieces are asked for in jobs of so many pixels at most.
-const JOB: u32 = 8_000_000;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -66,57 +64,85 @@ fn measure(pool: &DecoderPool, path: &Path, rounds: usize) {
             start.elapsed().as_secs_f64()
         })
         .collect();
-    println!("  whole {}", times(&mut again));
+    println!("  brightness again {}", times(&mut again));
     drop((large, reduced));
+    // Without the helper that has read the photo.
+    let pool = &DecoderPool::new(std::env::current_exe().unwrap(), 1);
+    println!("  before: {} MB", memory().0);
 
     let stamp = FileStamp::of(path).unwrap();
-    let cases = [(0.51, 2), (0.71, 1), (1.0, 1)];
-    for (zoom, by, overlaps) in cases
+    for (zoom, by, side) in [(0.51, 2), (0.71, 1), (1.0, 1)]
         .into_iter()
-        .flat_map(|(zoom, by)| [(zoom, by, false), (zoom, by, true)])
+        .flat_map(|(zoom, by)| [1024, 512, 1].map(|side| (zoom, by, side)))
     {
-        let mut kinds: [Vec<f64>; 4] = Default::default();
-        let (mut count, mut jobs) = (0, 0);
-        let (app, helper) = memory_while(|| {
-            for _ in 0..rounds {
-                let start = Instant::now();
-                let kept = KeptRaw::new(pool, path.into(), stamp);
-                let about = kept.keep().unwrap();
-                let whole = whole(&about, &g, &p, true).unwrap();
-                let frames = noise_patches(about.full_size);
-                let noise = whole.noise(&kept.pieces(&frames, by, white).unwrap());
-                let photo = Photo {
-                    kept: &kept,
-                    whole: &whole,
-                    brightness: &brightness,
-                    noise: &noise.unwrap(),
-                    by,
-                    overlaps,
-                };
-                kinds[0].push(start.elapsed().as_secs_f64());
-                let (columns, rows) = photo.pieces_in_view(zoom);
-                let mut first = None;
-                let made = photo.develop(columns, rows, || {
-                    first.get_or_insert_with(|| start.elapsed().as_secs_f64());
-                });
-                kinds[2].push(start.elapsed().as_secs_f64());
-                kinds[1].push(first.unwrap());
-                (count, jobs) = made;
-                let start = Instant::now();
-                photo.develop((columns.0.max(1) - 1, columns.0.max(1)), rows, || {});
-                kinds[3].push(start.elapsed().as_secs_f64());
-            }
-        });
-        let [ready, first, view, pan] = &mut kinds;
-        println!(
-            "  {:3.0}%{}, {count} pieces in {jobs} jobs: ready {}, first {}, view {}, pan {}; memory {app} + {helper} MB",
-            zoom * 100.0,
-            if overlaps { " overlapped" } else { "" },
-            times(ready),
-            times(first),
-            times(view),
-            times(pan)
-        );
+        for overlaps in [false, true] {
+            let mut kinds: [Vec<f64>; 5] = Default::default();
+            let (mut jobs, mut pixels) = (0, 0);
+            let memory = memory_while(|| {
+                for _ in 0..rounds {
+                    let start = Instant::now();
+                    let since = |start: Instant| start.elapsed().as_secs_f64();
+                    let kept = KeptRaw::new(pool, path.into(), stamp);
+                    let about = kept.keep().unwrap();
+                    let whole = whole(&about, &g, &p, true).unwrap();
+                    let frames = noise_patches(about.full_size);
+                    let noise = whole.noise(&kept.pieces(&frames, by, white).unwrap());
+                    let photo = Photo {
+                        kept: &kept,
+                        whole: &whole,
+                        brightness: &brightness,
+                        noise: &noise.unwrap(),
+                        by,
+                        overlaps,
+                    };
+                    kinds[0].push(since(start));
+                    let shown = photo.view(zoom);
+                    let mut first = None;
+                    let parts = whole.jobs(shown, side, by);
+                    photo.develop(&parts, || {
+                        first.get_or_insert_with(|| since(start));
+                    });
+                    kinds[2].push(since(start));
+                    kinds[1].push(first.unwrap());
+                    jobs = parts.len();
+                    pixels = parts.iter().map(|part| part.width * part.height).sum();
+                    if side > 1 {
+                        let (left, top) = (shown.left.max(side), shown.top.max(side));
+                        let column = Frame {
+                            left: left / side * side - side,
+                            width: side,
+                            ..shown
+                        };
+                        let row = Frame {
+                            top: top / side * side - side,
+                            height: side,
+                            ..shown
+                        };
+                        for (kind, shown) in [(3, column), (4, row)] {
+                            let start = Instant::now();
+                            photo.develop(&whole.jobs(shown, side, by), || {});
+                            kinds[kind].push(since(start));
+                        }
+                    }
+                }
+            });
+            let way = match side {
+                1 => "exactly".into(),
+                _ => format!("by {side}"),
+            };
+            let [ready, first, view, column, row] = kinds.each_mut().map(|kind| times(kind));
+            println!(
+                "  {:3.0}% {way}{}, {:.1} MP in {jobs} jobs: ready {ready}, first {first}, \
+                 view {view}, column {column}, row {row}; \
+                 memory {} + {} MB, together {}",
+                zoom * 100.0,
+                if overlaps { " overlapped" } else { "" },
+                f64::from(pixels) / 1e6,
+                memory.0,
+                memory.1,
+                memory.2
+            );
+        }
     }
 }
 
@@ -130,40 +156,24 @@ struct Photo<'a> {
 }
 
 impl Photo<'_> {
-    /// Columns and rows of the pieces that the middle of the photo needs.
-    fn pieces_in_view(&self, zoom: f64) -> ((u32, u32), (u32, u32)) {
+    /// What the middle of the photo shows.
+    fn view(&self, zoom: f64) -> Frame {
         let size = self.whole.size(self.by);
         let span = |length: u32, view: u32| {
             let shown = f64::from(view) / zoom / f64::from(self.by);
             let shown = (shown as u32).min(length);
-            let start = (length - shown) / 2;
-            (start / SIDE, (start + shown).div_ceil(SIDE))
+            ((length - shown) / 2, shown)
         };
-        (span(size.0, VIEW.0), span(size.1, VIEW.1))
+        let ((left, width), (top, height)) = (span(size.0, VIEW.0), span(size.1, VIEW.1));
+        Frame {
+            left,
+            top,
+            width,
+            height,
+        }
     }
 
-    /// Develops them, a few columns at a time. Gives the numbers of pieces and jobs.
-    fn develop(
-        &self,
-        columns: (u32, u32),
-        rows: (u32, u32),
-        mut is_shown: impl FnMut(),
-    ) -> (u32, u32) {
-        let size = self.whole.size(self.by);
-        let height = (rows.1 * SIDE).min(size.1) - rows.0 * SIDE;
-        let at_once = (JOB / (height * SIDE)).max(1);
-        let parts: Vec<Frame> = (columns.0..columns.1)
-            .step_by(at_once as usize)
-            .map(|left| {
-                let right = (left + at_once).min(columns.1);
-                Frame {
-                    left: left * SIDE,
-                    top: rows.0 * SIDE,
-                    width: (right * SIDE).min(size.0) - left * SIDE,
-                    height,
-                }
-            })
-            .collect();
+    fn develop(&self, parts: &[Frame], mut is_shown: impl FnMut()) {
         let read = |part: Frame| -> Sensor {
             let place = self.whole.sensor_frame(part, self.by).unwrap();
             let white = self.whole.multipliers();
@@ -180,7 +190,7 @@ impl Photo<'_> {
             std::thread::scope(|scope| {
                 // Hands over only what is waited for, so there are never more than two.
                 let (sender, sensors) = std::sync::mpsc::sync_channel(0);
-                let (read, parts) = (&read, &parts);
+                let read = &read;
                 scope.spawn(move || {
                     for &part in parts {
                         sender.send((read(part), part)).unwrap();
@@ -191,60 +201,74 @@ impl Photo<'_> {
                 }
             });
         } else {
-            for &part in &parts {
+            for &part in parts {
                 show(read(part), part);
             }
         }
-        let jobs = parts.len() as u32;
-        ((columns.1 - columns.0) * (rows.1 - rows.0), jobs)
     }
 }
 
 /// The middle one and the longest.
 fn times(seconds: &mut [f64]) -> String {
     seconds.sort_by(f64::total_cmp);
-    let longest = seconds.last().unwrap();
+    let Some(longest) = seconds.last() else {
+        return "-".into();
+    };
     format!("{:.2} ({longest:.2}) s", seconds[seconds.len() / 2])
 }
 
-/// The most megabytes that this program and all its helpers together had.
-fn memory_while(work: impl FnOnce()) -> (u64, u64) {
+/// The most megabytes that this program had, its helpers, and all of them at once.
+fn memory_while(work: impl FnOnce()) -> (u64, u64, u64) {
     let is_done = AtomicBool::new(false);
-    let most = Mutex::new((0, 0));
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        let most = scope.spawn(|| {
+            let mut most = (0, 0, 0);
             while !is_done.load(Ordering::Relaxed) {
                 let (app, helpers) = memory();
-                let mut most = most.lock().unwrap();
-                *most = (most.0.max(app), most.1.max(helpers));
-                drop(most);
-                std::thread::sleep(Duration::from_millis(30));
+                most.0 = app.max(most.0);
+                most.1 = helpers.max(most.1);
+                most.2 = (app + helpers).max(most.2);
+                std::thread::sleep(Duration::from_millis(3));
             }
+            most
         });
         work();
         is_done.store(true, Ordering::Relaxed);
-    });
-    most.into_inner().unwrap()
+        most.join().unwrap()
+    })
 }
 
+#[cfg(target_os = "macos")]
 fn memory() -> (u64, u64) {
-    let own = std::process::id().to_string();
-    let list = Command::new("ps")
-        .args(["-axo", "pid=,ppid=,rss=,comm="])
-        .output();
-    let list = String::from_utf8_lossy(&list.unwrap().stdout).into_owned();
-    let (mut app, mut helpers) = (0, 0);
-    for line in list.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let [pid, parent, size, name, ..] = fields[..] else {
-            continue;
-        };
-        let size: u64 = size.parse().unwrap_or(0);
-        if pid == own {
-            app = size;
-        } else if parent == own && name.ends_with("measure_pieces") {
-            helpers += size;
+    let own = std::process::id() as i32;
+    let mut children = [0_i32; 64];
+    // SAFETY: the system writes at most as many bytes as it is told there are.
+    let count = unsafe {
+        let size = size_of_val(&children) as i32;
+        libc::proc_listchildpids(own, children.as_mut_ptr().cast(), size)
+    };
+    let count = usize::try_from(count).unwrap_or(0);
+    let helpers = children.iter().take(count).map(|&pid| footprint(pid));
+    (footprint(own) / 1_000_000, helpers.sum::<u64>() / 1_000_000)
+}
+
+/// What the system charges a process for, also what it has compressed.
+#[cfg(target_os = "macos")]
+fn footprint(process: i32) -> u64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+    // SAFETY: this flavor writes one `rusage_info_v2`, and all zeros are a valid one.
+    unsafe {
+        let place = usage.as_mut_ptr().cast();
+        let result = libc::proc_pid_rusage(process, libc::RUSAGE_INFO_V2, place);
+        if result == 0 {
+            usage.assume_init().ri_phys_footprint
+        } else {
+            0
         }
     }
-    (app / 1024, helpers / 1024)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn memory() -> (u64, u64) {
+    (0, 0)
 }

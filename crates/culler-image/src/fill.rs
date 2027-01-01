@@ -24,8 +24,13 @@ pub(crate) struct Levels {
     pub colors: [u8; 4],
 }
 
-/// Rows that one thread works on. Even, so that colors start alike in each.
-const BAND: usize = 256;
+/// How many rows one thread works on at a time. Even, so that colors start alike in
+/// each. Fewer where they are long, since a thread needs memory for all of them.
+fn band(width: usize) -> usize {
+    const ROWS: usize = 256;
+    const LONG: usize = 3072;
+    (ROWS * LONG / width.max(LONG)).next_multiple_of(2).max(64)
+}
 
 /// All colors of each pixel, without the margins, on the levels of
 /// [`crate::SensorBuf`]. A pixel has the same ones in every part that shows it.
@@ -35,18 +40,19 @@ pub(crate) fn fill(mut levels: Levels, multipliers: [f32; 3], threads: usize) ->
     let width = levels.width - 2 * MARGIN;
     let height = levels.values.len() / levels.width - 2 * MARGIN;
     let mut out = vec![0; width * height * 3];
-    let bands = Mutex::new(out.chunks_mut(width * BAND * 3).enumerate());
+    let band = band(width);
+    let bands = Mutex::new(out.chunks_mut(width * band * 3).enumerate());
     let next = || bands.lock().unwrap_or_else(PoisonError::into_inner).next();
     let work = || {
         while let Some((index, out)) = next() {
             let rows = out.len() / (width * 3) + 2 * MARGIN;
-            let start = index * BAND * levels.width;
+            let start = index * band * levels.width;
             let values = &levels.values[start..start + rows * levels.width];
             follow_edges(values, levels.width, levels.colors, multipliers, out);
         }
     };
     std::thread::scope(|scope| {
-        for _ in 1..threads.min(height.div_ceil(BAND)) {
+        for _ in 1..threads.min(height.div_ceil(band)) {
             scope.spawn(work);
         }
         work();
@@ -166,7 +172,9 @@ fn follow_edges(v: &[f32], width: usize, colors: [u8; 4], multipliers: [f32; 3],
         for (change, (a, b)) in change[step..].iter_mut().zip(pairs) {
             *change = (a - b).abs();
         }
-        five(&five(&change, 1), width)
+        let along = five(&change, 1);
+        drop(change);
+        five(&along, width)
     });
     // What the way along rows counts, of 1.
     let part: Vec<f32> = (around[0].iter().zip(&around[1]))
@@ -175,6 +183,7 @@ fn follow_edges(v: &[f32], width: usize, colors: [u8; 4], multipliers: [f32; 3],
             column / (row + column)
         })
         .collect();
+    drop(around);
     let mix = |i: usize, row: f32, column: f32| part[i] * row + (1.0 - part[i]) * column;
 
     // Red and blue, less green.
@@ -380,7 +389,7 @@ mod tests {
     /// The same bits, with highlights that are clipped too.
     #[test]
     fn a_part_is_the_same_as_in_the_whole() {
-        let size = (300, BAND + 90);
+        let size = (300, band(300) + 90);
         let multipliers = [2.0, 1.0, 1.5];
         for colors in LAYOUTS {
             let at = |left: usize, top: usize| {

@@ -91,6 +91,10 @@ impl KeptRaw {
 
     /// Unpacks the photo if that is not done yet, and says about it what
     /// [`DecoderPool::sensor_colors`] says.
+    ///
+    /// Only crashes are counted. After any other failure, each call starts a helper
+    /// again, since a drive may have come back: whoever asks must remember what
+    /// failed.
     pub fn keep(&self) -> Result<Sensor, KeepError> {
         self.work(|_, about, _| Ok(about.clone()))
     }
@@ -168,6 +172,10 @@ impl KeptRaw {
             }
             match trouble {
                 Trouble::Final(err) => return Err(err.into()),
+                Trouble::Ended(err) => {
+                    link.helper = None;
+                    return Err(err.into());
+                }
                 Trouble::Changed => return Err(KeepError::Changed),
                 Trouble::Crash(err) => {
                     link.helper = None;
@@ -206,6 +214,8 @@ impl KeptRaw {
 enum Trouble {
     /// Asking again would not help.
     Final(ImageError),
+    /// The same, and the helper is gone.
+    Ended(ImageError),
     Changed,
     /// The helper is of no more use, but another may be.
     Crash(ImageError),
@@ -229,7 +239,7 @@ fn ask(
     let why = describe(&failure, status);
     Err(match failure {
         Failure::TooLong => Trouble::Crash(io::Error::new(io::ErrorKind::TimedOut, why).into()),
-        _ if status.and_then(|s| s.code()) == Some(TOO_LARGE_STATUS) => Trouble::Final(
+        _ if status.and_then(|s| s.code()) == Some(TOO_LARGE_STATUS) => Trouble::Ended(
             ImageError::Unsupported("the photo is too large to open".into()),
         ),
         _ => Trouble::Crash(ImageError::Crashed(why)),

@@ -786,11 +786,37 @@ fn request_with(path: &Path, code: u8, min_edge: u32, allow_large: bool) -> Vec<
 /// A request for every pixel in a part of a photo.
 #[cfg(target_os = "macos")]
 fn part_request(path: &Path, part: [u32; 4]) -> Vec<u8> {
-    let mut request = request_with(path, 5, 0, true);
-    let length = request.len() as u32 - 4 + 16;
+    let numbers: Vec<u8> = part.iter().flat_map(|v| v.to_le_bytes()).collect();
+    with_more(request_with(path, 5, 0, true), &numbers)
+}
+
+/// To keep a photo.
+#[cfg(target_os = "macos")]
+fn keep_request(path: &Path) -> Vec<u8> {
+    let stamp = culler_image::FileStamp::of(path).unwrap();
+    let time = stamp.modified.duration_since(std::time::UNIX_EPOCH);
+    let time = time.unwrap();
+    let mut more = stamp.size.to_le_bytes().to_vec();
+    more.push(0);
+    more.extend(time.as_secs().to_le_bytes());
+    more.extend(time.subsec_nanos().to_le_bytes());
+    with_more(request_with(path, 8, 0, false), &more)
+}
+
+/// Every pixel in a part of the photo that is kept.
+#[cfg(target_os = "macos")]
+fn piece_request(part: [u32; 4]) -> Vec<u8> {
+    let mut more: Vec<u8> = part.iter().flat_map(|v| v.to_le_bytes()).collect();
+    more.extend(WHITE.iter().flat_map(|v| v.to_le_bytes()));
+    with_more(request_with(Path::new(""), 9, 1, false), &more)
+}
+
+/// A request with something between its numbers and its path.
+#[cfg(target_os = "macos")]
+fn with_more(mut request: Vec<u8>, more: &[u8]) -> Vec<u8> {
+    let length = (request.len() - 4 + more.len()) as u32;
     request[..4].copy_from_slice(&length.to_le_bytes());
-    let numbers = part.iter().flat_map(|v| v.to_le_bytes());
-    request.splice(18..18, numbers);
+    request.splice(18..18, more.iter().copied());
     request
 }
 
@@ -2533,6 +2559,24 @@ fn reading_sensor_data_takes_modest_memory() {
     }
 }
 
+/// Panning up or down needs a low, wide part.
+#[cfg(target_os = "macos")]
+#[test]
+fn wide_parts_take_little_more_memory_than_narrow_ones() {
+    let f = Fixture::new();
+    let take = |width: u32, height: u32| {
+        let mosaic = Mosaic::new(width, height);
+        let path = f.write("a.dng", mosaic.dng(|_, _, _| 2000));
+        let mut requests = keep_request(&path);
+        requests.extend(piece_request([0, 0, width, height]));
+        peak_of(&f, &requests)
+    };
+    let (narrow, wide) = (take(2048, 4096), take(8192, 1024));
+    println!("narrow {narrow} MB, wide {wide} MB");
+    assert!(wide < narrow + 50, "narrow {narrow} MB, wide {wide} MB");
+    assert!(wide < 250, "{wide} MB");
+}
+
 const WHITE: [f32; 3] = [2.0, 1.0, 1.5];
 
 /// A mosaic with a different reading at each place, and a pattern in its black.
@@ -2752,9 +2796,31 @@ fn a_piece_that_crashes_or_hangs_is_tried_twice() {
     }
 }
 
+/// What took too much memory does not do so a second time, and does no harm to
+/// what comes after it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_piece_that_takes_too_much_memory_is_not_tried_again() {
+    let f = Fixture::new();
+    let path = f.write("piece-fill.test-command", varied());
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
+    let kept = kept(&pool, &path);
+    // Only pieces with every pixel do it.
+    let good = kept.piece(PLACE, 2, WHITE).unwrap();
+    for count in 1..=3 {
+        let is_too_large = |err: &ImageError| matches!(err, ImageError::Unsupported(why) if why.contains("too large"));
+        assert_failed(kept.piece(PLACE, 1, WHITE), is_too_large);
+        let pids = pids(f.dir.path());
+        assert_eq!(pids.len(), count);
+        wait_for_end(&pids[count - 1]);
+        assert_eq!(kept.piece(PLACE, 2, WHITE).unwrap(), good);
+    }
+}
+
 #[test]
 fn damaged_and_foreign_files_are_not_kept() {
     let f = Fixture::new();
+    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
     let bytes = varied();
     let png = encoded(&red_blue(16, 16), ImageFormat::Png);
     for (name, bytes) in [
@@ -2762,11 +2828,13 @@ fn damaged_and_foreign_files_are_not_kept() {
         ("a.png", &png),
         ("empty.cr3", &[]),
     ] {
-        let kept = kept(&f.pool, &f.write(name, bytes));
+        let kept = kept(&pool, &f.write(name, bytes));
         assert!(matches!(kept.keep(), Err(KeepError::Failed(_))), "{name}");
+        // So the file is closed, while `kept` is still there.
+        wait_for_end(pids(f.dir.path()).last().unwrap());
     }
+    std::fs::remove_file(f.dir.path().join("pids")).unwrap();
     let path = f.write("abort.test-command", &bytes);
-    let pool = DecoderPool::new(helper_with_test_commands(f.dir.path()), 1);
     assert_failed(kept(&pool, &path).keep(), |err| {
         matches!(err, ImageError::Crashed(_))
     });
