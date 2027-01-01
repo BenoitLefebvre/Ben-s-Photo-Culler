@@ -85,6 +85,10 @@ pub struct Settings {
     pub keeps_zoom: bool,
     /// Space opens a photo in full screen at once.
     pub opens_full_screen: bool,
+    /// On the large photo: which one of its burst it is.
+    pub shows_burst_number: bool,
+    /// And which one of all that are shown.
+    pub shows_folder_number: bool,
     /// Mark where the camera focused.
     pub shows_focus: bool,
     /// Mark what is pure white or pure black.
@@ -142,6 +146,8 @@ impl Default for Settings {
             default_zoom: DefaultZoom::default(),
             keeps_zoom: false,
             opens_full_screen: false,
+            shows_burst_number: true,
+            shows_folder_number: false,
             shows_focus: false,
             shows_warnings: false,
             stacks: true,
@@ -371,6 +377,8 @@ mod tests {
             default_zoom: DefaultZoom::Fill,
             keeps_zoom: true,
             opens_full_screen: true,
+            shows_burst_number: false,
+            shows_folder_number: true,
             shows_focus: true,
             shows_warnings: true,
             stacks: false,
@@ -488,6 +496,7 @@ mod tests {
         );
         assert_eq!(settings.default_zoom, DefaultZoom::Actual);
         assert!(!settings.keeps_zoom && !settings.opens_full_screen);
+        assert!(settings.shows_burst_number && !settings.shows_folder_number);
         assert!(!settings.shows_focus && !settings.shows_warnings);
         assert!(settings.stacks);
         assert_eq!(settings.stack_gap, 0.5);

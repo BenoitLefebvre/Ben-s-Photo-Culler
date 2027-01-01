@@ -3,7 +3,7 @@
 use culler_core::PhotoId;
 use eframe::egui::{
     Align2, Button, Color32, Context, CornerRadius, CursorIcon, Id, Painter, PointerButton, Popup,
-    Pos2, Rect, Role, Sense, Slider, Stroke, StrokeKind, Ui, WidgetInfo, vec2,
+    Pos2, Rect, Role, Sense, Slider, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, vec2,
 };
 
 use super::{marks, status};
@@ -247,12 +247,29 @@ fn options(ui: &mut Ui, app: &mut CullerApp) {
 }
 
 fn draw(painter: &Painter, center: Pos2, color: Color32) {
+    draw_scaled(painter, center, 1.0, color);
+}
+
+/// How much of the button's size the icon has beside text, where it is about as
+/// high as the digits.
+const SMALL: f32 = 0.8;
+/// What `small_icon` takes.
+pub const SMALL_ICON: Vec2 = vec2(17.6 * SMALL, 14.6 * SMALL);
+
+/// The same icon beside text, with its middle at `center`.
+pub fn small_icon(painter: &Painter, center: Pos2, color: Color32) {
+    // The sheets behind look out further than the front one.
+    let center = center - vec2(0.8, -0.8) * SMALL;
+    draw_scaled(painter, center, SMALL, color);
+}
+
+fn draw_scaled(painter: &Painter, center: Pos2, scale: f32, color: Color32) {
     let stroke = Stroke::new(1.3, color);
     let radius = CornerRadius::same(1);
-    let front = Rect::from_center_size(center + vec2(-2.0, 2.0), vec2(12.0, 9.0));
+    let front = Rect::from_center_size(center + vec2(-2.0, 2.0) * scale, vec2(12.0, 9.0) * scale);
     painter.rect_stroke(front, radius, stroke, StrokeKind::Middle);
     for step in [1.0, 2.0] {
-        let at = front.translate(vec2(2.8 * step, -2.8 * step));
+        let at = front.translate(vec2(2.8, -2.8) * step * scale);
         painter.hline(at.left()..=at.right(), at.top(), stroke);
         painter.vline(at.right(), at.top()..=at.bottom(), stroke);
     }

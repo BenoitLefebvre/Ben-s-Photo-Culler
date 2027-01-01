@@ -379,7 +379,7 @@ fn every_photo_of_a_closed_stack_is_in_the_strip() {
         assert_large(&window, name);
         assert_eq!(window.selected(), [name]);
     }
-    assert!(has(&window, "3 of 4"));
+    assert!(has(&window, "Photo 3 of 4 in this burst"));
     // Nothing is hidden, so nothing says so, and no number opens anything.
     assert!(!has(&window, "hidden in"));
     assert!(!has(&window, "the stack of 4"));

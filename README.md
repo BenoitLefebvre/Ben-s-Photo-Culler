@@ -75,6 +75,9 @@ favorites included.
   is pure white or pure black, and the last one shows the photos without their
   edits. In a narrow window these two are in the small menu beside the first.
   Only the edits are always back when the app is opened again.
+- **On the large photo:** "5 of 29" with the icon of a stack is its place in its
+  burst. "Counters", above the photo and in its right-click menu, turns this off
+  or on, and also "47 of 253", its place among all photos shown.
 - **Bottom:** the size of the thumbnails; two views, "Gallery" and "Filmstrip",
   which shows the highlighted photo large above one row of thumbnails, with every
   photo of a stack in it; "Thumbnails only", which leaves out the

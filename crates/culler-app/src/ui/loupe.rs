@@ -113,7 +113,7 @@ fn picture(
         let name = format!("Photo {name}{}", inspect::suffix(app, id));
         response.widget_info(|| WidgetInfo::labeled(Role::Image, true, &name));
     }
-    photo_menu::on_right_click(response, app, |app| app.targets_of_click(id));
+    photo_menu::on_large_photo(response, app, |app| app.targets_of_click(id));
     let near = neighbours(app, id);
     app.library.set_priority(Some(id), thumbnails, &near);
     for &neighbour in &near {
