@@ -616,9 +616,10 @@ impl CullerApp {
         self.refresh();
         self.grid.reveal_focus();
         self.say(Said::Text(format!(
-            "Rejected {} of this stack and kept {}. Cmd+Z takes it back.",
+            "Rejected {} of this stack and kept {}. {}+Z takes it back.",
             plural(rest.len(), "photo"),
-            stack.count - rest.len()
+            stack.count - rest.len(),
+            crate::words::cmd()
         )));
     }
 }

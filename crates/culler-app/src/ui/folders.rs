@@ -17,7 +17,7 @@ use crate::app::drag::first_release;
 use crate::app::new_folder::{NewFolders, Place};
 use crate::theme;
 use crate::tree::{Absence, Row, Tab};
-use crate::words::said;
+use crate::words::own;
 
 const ROW: f32 = 22.0;
 const INDENT: f32 = 14.0;
@@ -141,7 +141,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             egui::Frame::new().inner_margin(12.0).show(ui, |ui| {
                 ui.add(
-                    Label::new(RichText::new(said(NO_FAVORITES)).color(theme::WEAK_TEXT)).wrap(),
+                    Label::new(RichText::new(own(NO_FAVORITES)).color(theme::WEAK_TEXT)).wrap(),
                 );
             });
         });

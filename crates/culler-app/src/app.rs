@@ -568,13 +568,13 @@ impl CullerApp {
             Command::TogglePanels => self.toggle_panels(),
             Command::Undo => {
                 let hint = self.library.next_undo();
-                if self.may_change_files(hint, "undo it", "Cmd+Z") {
+                if self.may_change_files(hint, "undo it", crate::words::own("Cmd+Z")) {
                     self.step_history("Undone", Library::undo);
                 }
             }
             Command::Redo => {
                 let hint = self.library.next_redo();
-                if self.may_change_files(hint, "do it again", "Shift+Cmd+Z") {
+                if self.may_change_files(hint, "do it again", crate::words::own("Shift+Cmd+Z")) {
                     self.step_history("Redone", Library::redo);
                 }
             }

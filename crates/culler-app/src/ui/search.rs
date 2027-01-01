@@ -13,7 +13,7 @@ use super::status::{count, plural};
 use crate::app::{CullerApp, Mode, NameSearch};
 use crate::command;
 use crate::theme;
-use crate::words::said;
+use crate::words::own;
 
 /// Between the lines of a pasted list. The field has only one line, but a list
 /// is read line by line.
@@ -26,7 +26,7 @@ const ROWS: usize = 12;
 /// The button in the toolbar.
 pub fn button(ui: &mut Ui, app: &mut CullerApp) {
     let is_shown = app.search.is_open && app.mode == Mode::Grid;
-    let name = &said(match is_shown {
+    let name = own(match is_shown {
         true => "End the search by name",
         false => "Find photos by name (Cmd+F)",
     });

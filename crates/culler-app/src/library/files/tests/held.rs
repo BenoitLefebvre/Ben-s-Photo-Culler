@@ -677,7 +677,10 @@ fn ratings_whose_folder_is_gone_can_be_forgotten() {
         }
         desk.until(|library| (library.missing_ratings().len() == 4).then_some(()));
         let lines = desk.library.missing_ratings();
-        assert!(lines[1].contains("in/c.cr3: 4 stars"), "{lines:?}");
+        assert!(
+            lines[1].replace('\\', "/").contains("in/c.cr3: 4 stars"),
+            "{lines:?}"
+        );
     }
     desk.library.forget_missing_ratings();
     assert_eq!(desk.library.missing_ratings(), [""; 0]);
@@ -740,7 +743,10 @@ impl Desk {
         let note = self.path(NOTE);
         self.until(|_| {
             let text = fs::read_to_string(&note).unwrap_or_default();
-            text.contains(name).then_some(())
+            // The note has the path as the system writes it, and in JSON.
+            let name = name.replace('/', std::path::MAIN_SEPARATOR_STR);
+            let name = serde_json::to_string(&name).unwrap();
+            text.contains(name.trim_matches('"')).then_some(())
         });
     }
 }

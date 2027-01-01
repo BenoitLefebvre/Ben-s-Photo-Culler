@@ -39,6 +39,68 @@ pub(crate) use sys::{
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(in crate::platform) use sys::home_trash;
+
+/// Gives the finished file `new` the name `path`, in place of the file that
+/// may be there. On Windows only the rename of the standard library replaces a
+/// file that someone has open for reading at this moment, as every system else
+/// does.
+pub(crate) fn put_in_place(new: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    let (file, new) = new.into_parts();
+    drop(file);
+    if cfg!(windows) {
+        std::fs::rename(&new, path)?;
+        let _ = new.keep();
+    } else {
+        new.persist(path).map_err(|failed| failed.error)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn a_note_is_replaced_while_someone_reads_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("note.json");
+        std::fs::write(&path, "old").unwrap();
+        let reader = File::open(&path).unwrap();
+        let mut new = tempfile::NamedTempFile::new_in(folder.path()).unwrap();
+        new.write_all(b"new").unwrap();
+        put_in_place(new, &path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        drop(reader);
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drives_without_lasting_numbers_of_files_are_refused() {
+        for system in ["FAT32", "exFAT", "ReFS"] {
+            assert!(sys::refusal_of(system).is_some(), "{system}");
+        }
+        assert_eq!(sys::refusal_of("NTFS"), None);
+        // The drive of the test is none of them.
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(refusal(folder.path()), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drives_that_make_up_the_numbers_of_files_are_refused() {
+        // vfat, exfat, and what a helper program attaches.
+        for kind in [0x4d44, 0x2011_bab0, 0x6573_5546] {
+            assert!(sys::refusal_of(kind).is_some(), "{kind:x}");
+        }
+        // ext4, btrfs, xfs, tmpfs, and the drives of other computers.
+        for kind in [0xef53, 0x9123_683e, 0x5846_5342, 0x0102_1994, 0x6969] {
+            assert_eq!(sys::refusal_of(kind), None, "{kind:x}");
+        }
+    }
+}
 #[cfg(windows)]
 pub(in crate::platform) use sys::wide;
 
@@ -229,13 +291,31 @@ mod sys {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            const FAT: u64 = 0x4d44;
-            const EXFAT: u64 = 0x2011_bab0;
-            let kind = rustix::fs::statfs(folder).ok()?.f_type as u64;
-            [FAT, EXFAT].contains(&kind).then_some(
+            refusal_of(rustix::fs::statfs(folder).ok()?.f_type as u64)
+        }
+    }
+
+    /// The same for a kind of drive, as Linux numbers them.
+    #[cfg(not(target_os = "macos"))]
+    pub(in crate::platform) fn refusal_of(kind: u64) -> Option<&'static str> {
+        const FAT: u64 = 0x4d44;
+        const EXFAT: u64 = 0x2011_bab0;
+        // A program of its own that stands between Linux and the drive, as
+        // some systems have for exFAT and NTFS, or for other computers.
+        const FUSE: u64 = 0x6573_5546;
+        if [FAT, EXFAT].contains(&kind) {
+            Some(
                 "on a FAT or exFAT drive, Linux does not keep the numbers that files are told \
                  apart by, so nothing is moved or renamed there",
             )
+        } else if kind == FUSE {
+            Some(
+                "this drive is attached through a helper program (FUSE), which does not \
+                 promise to keep the numbers that files are told apart by, so nothing is moved \
+                 or renamed there",
+            )
+        } else {
+            None
         }
     }
 }
@@ -450,7 +530,7 @@ mod sys {
     /// What is wrong with the name of a file or folder for Windows, which
     /// keeps some names for devices, and drops dots and spaces at the end.
     pub(crate) fn name_problem(name: &str) -> Option<&'static str> {
-        const DEVICES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+        const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
         let stem = name.split('.').next().unwrap_or_default().trim_end();
         let stem = stem.to_ascii_uppercase();
         let is_numbered = ["COM", "LPT"].iter().any(|port| {
@@ -527,12 +607,26 @@ mod sys {
             .ok()?;
         }
         let length = system.iter().position(|unit| *unit == 0)?;
-        let system = String::from_utf16_lossy(&system[..length]).to_uppercase();
-        ["FAT", "FAT12", "FAT16", "FAT32", "EXFAT"]
-            .contains(&system.as_str())
-            .then_some(
+        refusal_of(&String::from_utf16_lossy(&system[..length]))
+    }
+
+    /// The same for a kind of drive, as Windows names them.
+    pub(in crate::platform) fn refusal_of(system: &str) -> Option<&'static str> {
+        let system = system.to_uppercase();
+        if ["FAT", "FAT12", "FAT16", "FAT32", "EXFAT"].contains(&system.as_str()) {
+            Some(
                 "on a FAT or exFAT drive, Windows does not keep the numbers that files are told \
                  apart by, so nothing is moved or renamed there",
             )
+        } else if system == "REFS" {
+            // Its numbers are twice as long as what is read here, and the
+            // half alone is not promised to tell every file from every other.
+            Some(
+                "on a ReFS drive, the numbers that files are told apart by are longer than \
+                 this app reads them, so nothing is moved or renamed there",
+            )
+        } else {
+            None
+        }
     }
 }

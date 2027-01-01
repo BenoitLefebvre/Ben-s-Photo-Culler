@@ -174,12 +174,12 @@ fn ended(outcome: &Outcome) -> Option<String> {
         Work::Move | Work::CopyThenRemove => "moved",
         Work::Copy => "copied",
         Work::Rename => "renamed",
-        Work::Trash => "moved to the Trash",
+        Work::Trash => crate::words::own("moved to the Trash"),
         Work::NewFolder | Work::RemoveFolder => return None,
     };
-    let has_no_trash = outcome.failed.iter().any(|it| it.reason == HAS_NO_TRASH);
+    let has_no_trash = outcome.failed.iter().any(|it| it.reason == crate::words::own(HAS_NO_TRASH));
     if outcome.done.is_empty() && has_no_trash {
-        return Some(format!("{NO_TRASH} Nothing was deleted."));
+        return Some(format!("{} Nothing was deleted.", crate::words::own(NO_TRASH)));
     }
     let done: usize = outcome.done.iter().map(|done| done.unit.photos.len()).sum();
     let (waiting, failed): (Vec<_>, Vec<_>) =

@@ -49,7 +49,7 @@ fn trash(path: &Path) -> Result<PathBuf, String> {
 
 fn tools(hook: Box<Hook>) -> Tools {
     Tools {
-        trash: Box::new(trash),
+        trash: Box::new(|file| trash(file).map_err(Into::into)),
         hook,
     }
 }
@@ -792,7 +792,7 @@ fn what_could_not_be_repaired_is_told_at_each_start_until_it_is_dismissed() {
     desk.start(&ids[..1], desk.to_out(How::Move), false);
     assert!(desk.until(Library::take_outcome).needs_repair);
     let lines = desk.until(|library| library.leftover().map(<[String]>::to_vec));
-    assert!(lines[0].contains("out/a."), "{lines:?}");
+    assert!(lines[0].replace('\\', "/").contains("out/a."), "{lines:?}");
     let before = (desk.names("in"), desk.names("out"));
 
     // The app starts, and ends before anybody has read it.
@@ -951,7 +951,11 @@ fn a_held_rating_follows_a_photo_that_the_repair_takes_back() {
 /// All places that were told, as names in the folder of the test.
 fn told(desk: &mut Desk) -> Vec<Vec<(String, String)>> {
     let folder = desk.folder.path().to_owned();
-    let name = |path: PathBuf| path.strip_prefix(&folder).unwrap().display().to_string();
+    // As unix writes it, which is how the tests name files.
+    let name = |path: PathBuf| {
+        let name = path.strip_prefix(&folder).unwrap().display().to_string();
+        name.replace('\\', "/")
+    };
     let lots = desk.library.take_places().into_iter();
     lots.map(|lot| {
         let mut lot: Vec<_> = (lot.into_iter())

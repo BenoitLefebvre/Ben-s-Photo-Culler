@@ -8,7 +8,7 @@ use eframe::egui::{
 use crate::app::CullerApp;
 use crate::app::shortcuts::Drawn;
 use crate::theme;
-use crate::words::said;
+use crate::words::{cmd, own};
 
 /// How wide a column gets at most.
 const COLUMN: f32 = 384.0;
@@ -205,14 +205,15 @@ fn show_group(ui: &mut Ui, group: &Group, wraps: bool) {
                     show_cap(ui, &cap);
                 }
             });
-            let text = Label::new(said(text)).selectable(false);
+            let text = Label::new(own(text)).selectable(false);
             ui.add(if wraps { text.wrap() } else { text });
         });
     }
 }
 
 fn show_cap(ui: &mut Ui, cap: &str) {
-    let text = Label::new(RichText::new(said(cap)).color(theme::TEXT)).selectable(false);
+    let shown = if cap == "Cmd" { cmd() } else { cap };
+    let text = Label::new(RichText::new(shown).color(theme::TEXT)).selectable(false);
     if cap == "–" {
         ui.add(text);
         return;

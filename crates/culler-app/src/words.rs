@@ -1,10 +1,13 @@
 //! The names that each system has for the same things.
 //!
-//! The texts of the app are written with those of macOS. On the way to the
-//! screen, the program for another system puts its own in their place. Tests
-//! see the texts as they are written, on every system.
+//! The texts of the app are written with those of macOS. The program for
+//! another system puts its own in where a text is made, see `own`. Tests see
+//! the texts as they are written, on every system, unless they ask for the
+//! names as the program does.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 static IS_ON: AtomicBool = AtomicBool::new(false);
 
@@ -28,12 +31,29 @@ pub fn use_names_of_system() {
     IS_ON.store(true, Ordering::Relaxed);
 }
 
-/// `text` as it is shown.
-pub fn said(text: &str) -> String {
-    match IS_ON.load(Ordering::Relaxed) {
-        true => with(text, NAMES),
-        false => text.to_owned(),
+/// `text` with the names of the system. Only for what the app writes itself,
+/// before the name of a file or folder is put into it: such a name can hold one
+/// of these words, and must stay as it is.
+pub fn own(text: &'static str) -> &'static str {
+    // The few texts that there are, each kept once it was asked for.
+    static KNOWN: Mutex<BTreeMap<&'static str, &'static str>> = Mutex::new(BTreeMap::new());
+    if NAMES.is_empty() || !IS_ON.load(Ordering::Relaxed) {
+        return text;
     }
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    known
+        .entry(text)
+        .or_insert_with(|| Box::leak(with(text, NAMES).into_boxed_str()))
+}
+
+/// Where deleted files go.
+pub fn trash() -> &'static str {
+    own("Trash")
+}
+
+/// The key for commands.
+pub fn cmd() -> &'static str {
+    own("Cmd")
 }
 
 /// Only whole words: a name inside another word stays.
@@ -86,10 +106,90 @@ mod tests {
         }
     }
 
+    /// Texts that need no `own` where they are written.
+    const KNOWN: &[(&str, &str)] = &[
+        // The Mac's own hint.
+        ("tree.rs", "pub const PRIVACY_HINT"),
+        // Shown through `own` and `cmd` when the list of keys is drawn.
+        ("shortcuts.rs", "\"Move the selected photos to the Trash\","),
+        ("shortcuts.rs", "Keys::Mouse(&[\"Cmd\", \"Click\"])"),
+        ("shortcuts.rs", "(modifiers.command, \"Cmd\")"),
+        ("shortcuts.rs", "if cap == \"Cmd\""),
+        ("photo_menu.rs", "Cmd+"),
+        ("search.rs", "(Cmd+F)"),
+    ];
+
+    /// Reads the code of the app, as the tests of every system can: a text
+    /// with a word that only macOS has must be made with `own` or one of its
+    /// kind. A constant can only be given to it where it is used.
+    #[test]
+    fn no_text_is_written_with_a_word_of_macos_alone() {
+        use std::path::Path;
+        let mac = ["Trash", "Finder", "Cmd", "macOS"];
+        let has_word = |text: &str| {
+            mac.iter()
+                .any(|word| with(text, &[(word, "")]).len() != text.len())
+        };
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut open = vec![source];
+        let (mut all, mut constants, mut faults) = (String::new(), Vec::new(), Vec::new());
+        while let Some(folder) = open.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+                // The tests, this file, and the parts of single systems, which
+                // use their own words.
+                let is_left_out = ["tests", "tests.rs", "words.rs", "macos", "macos.rs"]
+                    .contains(&name.as_str())
+                    || ["linux.rs", "windows.rs", "file.rs"].contains(&name.as_str())
+                        && path.parent().unwrap().ends_with("platform");
+                if is_left_out {
+                    continue;
+                }
+                if path.is_dir() {
+                    open.push(path);
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let mut before = "";
+                for line in text.lines() {
+                    if line.trim() == "mod tests {" {
+                        break;
+                    }
+                    let is_comment = line.trim_start().starts_with("//");
+                    let written = line.split_once('"').map_or("", |(_, written)| written);
+                    if !is_comment && has_word(written) {
+                        let is_known = KNOWN
+                            .iter()
+                            .any(|(file, part)| name == *file && line.contains(part));
+                        let is_made = [line, before]
+                            .iter()
+                            .any(|line| line.contains("own(") || line.contains("const "));
+                        if let Some((_, constant)) = line.split_once("const ")
+                            && !is_known
+                        {
+                            constants.push(constant.split(':').next().unwrap().to_owned());
+                        }
+                        if !is_known && !is_made {
+                            faults.push(format!("{name}: {}", line.trim()));
+                        }
+                    }
+                    before = line;
+                }
+                all.push_str(&text);
+            }
+        }
+        assert_eq!(faults, [""; 0]);
+        assert!(constants.len() >= 4, "{constants:?}");
+        for constant in constants {
+            assert!(all.contains(&format!("own({constant})")), "{constant}");
+        }
+    }
+
     #[test]
     fn tests_see_the_texts_as_they_are_written() {
         assert_eq!(
-            said("Move to Trash (Cmd+Backspace)"),
+            own("Move to Trash (Cmd+Backspace)"),
             "Move to Trash (Cmd+Backspace)"
         );
     }

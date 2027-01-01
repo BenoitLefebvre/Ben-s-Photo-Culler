@@ -338,7 +338,7 @@ impl CullerApp {
             return;
         }
         if photos.is_empty() {
-            let text = "Select photos to move them to the Trash.";
+            let text = crate::words::own("Select photos to move them to the Trash.");
             return self.say(Said::Text(text.into()));
         }
         let dialog = FileDialog::new(What::Trash, self.with_hidden(photos));
@@ -604,9 +604,10 @@ impl FileDialog {
         match self.what {
             What::Transfer(_) if self.is_copy() => format!("Copy {photos}"),
             What::Transfer(_) => format!("Move {photos}"),
-            What::Trash => format!("Move {photos} to the Trash?"),
+            What::Trash => format!("Move {photos} to the {}?", crate::words::trash()),
             What::TrashRejects => {
-                format!("Move {} to the Trash?", plural(self.count(), "reject"))
+                let rejects = plural(self.count(), "reject");
+                format!("Move {rejects} to the {}?", crate::words::trash())
             }
         }
     }

@@ -1084,7 +1084,7 @@ pub(super) fn write(file: &Path, held: &[Held]) -> io::Result<()> {
     };
     new.write_all(&serde_json::to_vec_pretty(&content)?)?;
     flush(new.as_file())?;
-    new.persist(file)?;
+    crate::platform::file::put_in_place(new, file)?;
     flush_folder(folder);
     Ok(())
 }
@@ -1423,14 +1423,14 @@ impl Library {
             _ if !is_one => UNCLEAR,
             // An app may not look there without the user's leave.
             Some(Some(Place::Away)) if found.iter().any(|left| is_in_trash(&left.held.photo)) => {
-                "The photo is in the Trash."
+                crate::words::own("The photo is in the Trash.")
             }
             Some(Some(Place::Away))
                 if found
                     .iter()
                     .any(|left| left.held.places.iter().any(|path| is_in_trash(path))) =>
             {
-                "The photo can be in the Trash, where the app cannot look."
+                crate::words::own("The photo can be in the Trash, where the app cannot look.")
             }
             Some(Some(Place::Away)) => {
                 found.iter_mut().for_each(|left| left.is_away = true);
@@ -1511,7 +1511,7 @@ impl Library {
             };
             let is_certain = held.places.is_empty() && held.is_still_at(&held.photo);
             let Some(photo) = known.iter().find(is_it).filter(|_| is_certain) else {
-                self.ratings.refuse(&held.photo, &held.change(), ON_ITS_WAY);
+                self.ratings.refuse(&held.photo, &held.change(), crate::words::own(ON_ITS_WAY));
                 continue;
             };
             let id = self.id_of(&photo.primary);
@@ -1529,7 +1529,7 @@ impl Library {
         };
         let rest: Vec<Left> = note.left.extract_if(.., |left| left.is_new).collect();
         for Left { held, .. } in &rest {
-            self.ratings.refuse(&held.photo, &held.change(), ON_ITS_WAY);
+            self.ratings.refuse(&held.photo, &held.change(), crate::words::own(ON_ITS_WAY));
         }
         self.apply_sidecar_news();
     }

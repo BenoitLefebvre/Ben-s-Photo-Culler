@@ -573,7 +573,7 @@ impl Record {
             Work::Move | Work::CopyThenRemove => "Moving",
             Work::Copy => "Copying",
             Work::Rename => "Renaming",
-            Work::Trash => "Moving to the Trash",
+            Work::Trash => crate::words::own("Moving to the Trash"),
             Work::NewFolder | Work::RemoveFolder => "Work on folders",
         }
     }
@@ -674,7 +674,7 @@ fn whereabouts(started: &Started, done: Option<usize>, known: &Places) -> String
         let now: Vec<String> = file.now.iter().map(|p| p.display().to_string()).collect();
         match (now.len(), file.is_certain) {
             // Where macOS did not say what name it has there.
-            (0, _) if done.is_some() => format!("{name} is in the Trash"),
+            (0, _) if done.is_some() => format!("{name} is in the {}", crate::words::trash()),
             (0, _) => format!("{name} was not found"),
             (1, true) => format!("{name} is at {}", now[0]),
             (_, true) if file.role != Role::Sidecar => {
@@ -1264,7 +1264,8 @@ fn back(step: &Step, tools: &Tools) -> Result<(), Problem> {
             let stamp = disk::stamp(&step.from).map_err(from_failed)?;
             rename(&step.from, to, &stamp, tools)
         }
-        // A needless copy.
+        // A needless copy, whose original is there: nothing is lost if the
+        // system deletes it instead.
         None => match (tools.trash)(&step.from) {
             Err(_) if !is_gone(&step.from) => Err(Problem::Locked),
             _ => Ok(()),

@@ -427,12 +427,12 @@ const NOT_SAVED: &str = "IMG_2101.xmp” was not saved";
 /// What is noted of moving photos that are all missing now. There is a long
 /// message about each.
 fn long_note(mac: &Mac) -> String {
-    let folder = mac.fixture.folder.path().display();
+    let folder = mac.fixture.folder.path();
     let unit = |n: usize| {
         let step = |kind: &str, role: &str| {
-            format!(
-                r#"{{"from":"{folder}/gone{n}.{kind}","to":"{folder}/away{n}.{kind}","role":"{role}","size":9}}"#
-            )
+            let from = in_json(&folder.join(format!("gone{n}.{kind}")));
+            let to = in_json(&folder.join(format!("away{n}.{kind}")));
+            format!(r#"{{"from":{from},"to":{to},"role":"{role}","size":9}}"#)
         };
         let steps = [step("xmp", "sidecar"), step("jpg", "photo")].join(",");
         format!(r#"{{"index":{n},"photos":[{n}],"steps":[{steps}]}}"#)

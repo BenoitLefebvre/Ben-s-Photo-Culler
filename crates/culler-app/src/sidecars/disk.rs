@@ -18,7 +18,7 @@ use tempfile::{NamedTempFile, TempPath};
 
 use super::{Expected, Owner};
 use crate::files::{Seen, remove};
-use crate::platform::file::{copy_attributes, open_folder};
+use crate::platform::file::{copy_attributes, is_in_use, open_folder};
 
 /// How often to start again when another app keeps changing the file.
 const ATTEMPTS: u32 = 5;
@@ -64,6 +64,8 @@ pub(super) enum Problem {
     Readable,
     /// The file changed during every attempt.
     Busy,
+    /// Another app has the file open and does not share it, as Windows allows.
+    InUse,
     /// The file has no content, but had some a moment ago or is about to.
     Emptied,
     /// The file belongs to another photo.
@@ -86,7 +88,10 @@ impl From<XmpError> for Problem {
 
 impl From<io::Error> for Problem {
     fn from(error: io::Error) -> Self {
-        Self::Io(error)
+        match is_in_use(&error) {
+            true => Self::InUse,
+            false => Self::Io(error),
+        }
     }
 }
 
@@ -104,8 +109,9 @@ impl Problem {
             Self::NotAFile => "it is not a regular file",
             Self::TooLarge => "the file is too large for a sidecar",
             Self::Shared(_, problem) => problem.reason(),
-            Self::Readable => "it can be read again; press Cmd + R first",
+            Self::Readable => crate::words::own("it can be read again; press Cmd + R first"),
             Self::Busy => "another app keeps changing the file",
+            Self::InUse => "another app has the file open",
             Self::Emptied => "the file was just emptied, and another app may be saving it",
             Self::Foreign => "it belongs to another photo",
             Self::PhotoGone => "the photo was moved, renamed or deleted",
@@ -140,15 +146,19 @@ pub(super) fn load(
     empty_age: Duration,
     hook: &dyn Fn(Step),
 ) -> Result<Content, Problem> {
+    let mut last = Problem::Emptied;
     for attempt in 0..ATTEMPTS {
         thread::sleep(PAUSE * attempt);
         let result = read(path, empty_age);
         hook(Step::AfterLoad);
-        if !matches!(result, Err(Problem::Emptied)) {
-            return result;
+        // Programs that copy or check files have one open for a moment only.
+        match result {
+            Err(Problem::Emptied) => last = Problem::Emptied,
+            Err(Problem::InUse) => last = Problem::InUse,
+            result => return result,
         }
     }
-    Err(Problem::Emptied)
+    Err(last)
 }
 
 /// Reads a sidecar once. A missing one is empty, unless its folder is missing
@@ -223,7 +233,14 @@ fn try_save(
     let mut was_gone = false;
     for attempt in 0..ATTEMPTS {
         thread::sleep(PAUSE * attempt);
-        let existing = Existing::open(path)?;
+        let existing = match Existing::open(path) {
+            // Programs that copy or check files have one open for a moment only.
+            Err(Problem::InUse) => {
+                problem = Problem::InUse;
+                continue;
+            }
+            existing => existing?,
+        };
         if let (None, Some(shared)) = (&existing, &owner.unreadable) {
             check_shared(shared, empty_age)?;
         }
@@ -291,9 +308,19 @@ fn try_save(
             Some(Existing { file, version }) => {
                 // Windows replaces no file that is open, not even by this app.
                 drop(file);
-                replace(temporary, path, &version)?
+                replace(temporary, path, &version)
             }
-            None => create(temporary, path)?,
+            None => create(temporary, path),
+        };
+        let committed = match committed {
+            Ok(committed) => committed,
+            // The file could be opened to write, so it is not locked: on
+            // Windows, this answer means that someone opened it since.
+            Err(error) if is_in_use(&error) || is_refused_while_open(&error) => {
+                problem = Problem::InUse;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
         };
         if committed {
             // Makes the new name survive a power cut. The file is complete
@@ -308,6 +335,12 @@ fn try_save(
         }
     }
     Err(problem)
+}
+
+/// Whether Windows refused to replace a file, which it does while another
+/// program has it open without allowing that.
+fn is_refused_while_open(error: &io::Error) -> bool {
+    cfg!(windows) && error.kind() == ErrorKind::PermissionDenied
 }
 
 /// Nothing is saved beside a sidecar that can be the photo's own and that nobody
@@ -677,6 +710,53 @@ mod tests {
             );
             assert_eq!(super::load(&path, AGE, &|_| {}).unwrap().1, saved);
         }
+    }
+
+    /// A program that copies files for safety, or looks for viruses, opens a
+    /// file so for a moment.
+    #[cfg(windows)]
+    #[test]
+    fn a_sidecar_that_another_app_has_open_is_tried_again_and_then_told() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let path = sidecar(folder.path());
+        let written = with_two_stars(&labelled("one"));
+        fs::write(&path, &written).unwrap();
+        let hold = |shared: u32| {
+            let mut options = OpenOptions::new();
+            options.read(true).share_mode(shared).open(&path).unwrap()
+        };
+        // The whole time, shared with nobody.
+        let held = hold(0);
+        let (result, _) = save_five(&path, Step::BeforeApply, || {});
+        let problem = result.unwrap_err();
+        assert!(matches!(problem, Problem::InUse), "{}", problem.reason());
+        assert_eq!(problem.reason(), "another app has the file open");
+        assert!(matches!(load(&path, AGE, &|_| {}), Err(Problem::InUse)));
+        drop(held);
+        assert_eq!(fs::read(&path).unwrap(), written);
+        assert_eq!(count(folder.path()), 1);
+
+        // Opened when the new content is ready, for reading by others, but
+        // not to be replaced.
+        let late = Cell::new(None);
+        let (result, commits) = save_five(&path, Step::BeforeCommit, || late.set(Some(hold(1))));
+        assert!(matches!(result, Err(Problem::InUse)));
+        assert_eq!(commits, 1);
+        drop(late);
+        assert_eq!(fs::read(&path).unwrap(), written);
+        assert_eq!(count(folder.path()), 1);
+
+        // For a moment only: the save waits for it.
+        let held = hold(0);
+        let letting_go = thread::spawn(move || {
+            thread::sleep(PAUSE * 2);
+            drop(held);
+        });
+        let (result, _) = save_five(&path, Step::BeforeApply, || {});
+        letting_go.join().unwrap();
+        assert_eq!(result.unwrap().rating, Some(Rating::Stars(5)));
+        assert_eq!(count(folder.path()), 1);
     }
 
     /// Saves five stars to a sidecar that is expected to have no rating, running `act`

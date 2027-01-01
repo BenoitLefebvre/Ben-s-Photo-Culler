@@ -347,7 +347,10 @@ impl CullerApp {
             [(camera, correction)] => self.clock_text(camera, *correction),
             _ => format!("Changed the clocks of {}", plural(changes.len(), "camera")),
         };
-        self.say(Said::Text(format!("{what}. Cmd+Z takes it back.")));
+        self.say(Said::Text(format!(
+            "{what}. {}+Z takes it back.",
+            crate::words::cmd()
+        )));
     }
 
     fn clock_text(&self, camera: &CameraKey, correction: Correction) -> String {

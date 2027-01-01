@@ -84,7 +84,8 @@ impl Unsaved {
             let _ = removal.join();
         }
         if let Some(lost) = lost {
-            write_beside(&self.file, self.known.clone(), lost)?.persist(&self.file)?;
+            let new = write_beside(&self.file, self.known.clone(), lost)?;
+            crate::platform::file::put_in_place(new, &self.file)?;
             // So that its new name survives a power cut, where the drive can do that.
             if let Some(folder) = self.file.parent() {
                 let _ = File::open(folder).and_then(|folder| flush(&folder));

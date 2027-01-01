@@ -468,9 +468,9 @@ fn cut_off_all(fixture: &Fixture, to: &Path, names: &[(&str, &str)]) {
         let size = fs::metadata(from.join(&old)).unwrap().len();
         let (from, to) = (from.join(old), to.join(new));
         format!(
-            r#"{{"from":"{}","to":"{}","role":"{role}","size":{size}}}"#,
-            from.display(),
-            to.display()
+            r#"{{"from":{},"to":{},"role":"{role}","size":{size}}}"#,
+            in_json(&from),
+            in_json(&to)
         )
     };
     let units = names.iter().enumerate().map(|(n, (old, new))| {
@@ -622,9 +622,9 @@ fn a_new_sidecar_stops_the_repair_until_it_is_moved_away() {
     cut_off(&fixture, other.path());
     // The photo is there too, and the last of its files is not.
     let last = format!(
-        r#",{{"from":"{}","to":"{}","role":"companion","size":11}}]}}"#,
-        fixture.path("a.dop").display(),
-        other.path().join("n.dop").display()
+        r#",{{"from":{},"to":{},"role":"companion","size":11}}]}}"#,
+        in_json(&fixture.path("a.dop")),
+        in_json(&other.path().join("n.dop"))
     );
     let note = fs::read_to_string(journal(&fixture)).unwrap();
     fs::write(journal(&fixture), note.replacen("]}", &last, 1)).unwrap();

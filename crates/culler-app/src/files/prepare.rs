@@ -546,7 +546,7 @@ fn check_original(step: Option<&Step>, copy: Option<&Stamp>) -> Result<(), Strin
 fn check_in_trash(file: &Path, stamp: Option<&Stamp>) -> Result<(), String> {
     match disk::stamp(file) {
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            Err("it is no longer in the Trash".to_owned())
+            Err(crate::words::own("it is no longer in the Trash").to_owned())
         }
         Err(error) => Err(Problem::new(error, &[file]).reason().to_owned()),
         // The number of an empty file does not last on every drive.

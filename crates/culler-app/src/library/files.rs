@@ -1189,7 +1189,7 @@ impl Job {
             Work::Move | Work::CopyThenRemove => "moved",
             Work::Copy => "copied",
             Work::Rename => "renamed",
-            Work::Trash => "moved to the Trash",
+            Work::Trash => crate::words::own("moved to the Trash"),
             Work::NewFolder => "made",
             Work::RemoveFolder => "removed",
         }
@@ -1296,7 +1296,10 @@ impl Label {
             }
             Work::Copy => format!("Copying {photos} from “{from}” to “{to}”"),
             Work::Rename => format!("Renaming {photos} in “{from}”"),
-            Work::Trash => format!("Moving {photos} from “{from}” to the Trash"),
+            Work::Trash => {
+                let trash = crate::words::trash();
+                format!("Moving {photos} from “{from}” to the {trash}")
+            }
             Work::NewFolder | Work::RemoveFolder => format!("Making the folder “{from}”"),
         }
     }

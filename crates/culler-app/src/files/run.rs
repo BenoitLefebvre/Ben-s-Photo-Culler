@@ -20,7 +20,8 @@ use super::prepare::{
     sidecar_beside, why_kept,
 };
 use super::{
-    CHANGED, FileEvent, HAS_NO_TRASH, INTERNAL, Lot, Mover, Moves, NO_TRASH, NOT_REJECTED, Order,
+    CHANGED, FileEvent, HAS_NO_TRASH, INTERNAL, Lot, Mover, Moves, NO_TRASH, NOT_REJECTED,
+    NotTrashed, Order,
     Outcome, Rejected, STOPPED, Tools, is_copy, name, repair,
 };
 use crate::platform::file::open_folder;
@@ -545,11 +546,16 @@ impl<'a> Runner<'a> {
         }
         let reason = match (self.tools.trash)(&step.from) {
             Ok(place) => return Ok(Some(place)),
-            Err(reason) => reason,
+            // Not done, and nothing goes on: the file is gone, and not to the
+            // Trash.
+            Err(NotTrashed::Deleted(reason)) => {
+                return Err(Failure::new(reason.trim_end_matches('.'), true));
+            }
+            Err(NotTrashed::Unknown(reason)) => reason,
         };
         // It can have gone there all the same.
         match fs::symlink_metadata(&step.from) {
-            Ok(_) if reason == NO_TRASH => Err(Failure::new(HAS_NO_TRASH, true)),
+            Ok(_) if reason == NO_TRASH => Err(Failure::new(crate::words::own(HAS_NO_TRASH), true)),
             Ok(_) => Err(Failure::new(reason.trim_end_matches('.'), false)),
             Err(error) => match failed(error) {
                 Problem::Io(error) if error.kind() == ErrorKind::NotFound => Ok(None),
@@ -710,7 +716,12 @@ impl<'a> Runner<'a> {
                 Err(problem) => {
                     let mut failure = Failure::at(step, problem);
                     failure.is_other_sidecar &= placed.is_empty();
-                    let stayed = self.trash_copies(&unit.steps[..placed.len()]);
+                    let (stayed, deleted) = self.trash_copies(&unit.steps[..placed.len()]);
+                    for reason in deleted {
+                        // Only a copy, but the user was promised the Trash.
+                        let reason = reason.trim_end_matches('.');
+                        failure.reason = format!("{}. {reason}", failure.reason);
+                    }
                     if let Some(first) = stayed.first() {
                         failure.reason = format!(
                             "{}. Copies of some of its files stayed in “{}”: {}",
@@ -768,11 +779,20 @@ impl<'a> Runner<'a> {
         (self.moves(unit, &places), result)
     }
 
-    /// Puts needless copies in the Trash. Returns those that stayed.
-    fn trash_copies(&self, steps: &[Step]) -> Vec<PathBuf> {
+    /// Puts needless copies in the Trash. Returns those that stayed, and what
+    /// the system said about those that it deleted instead.
+    fn trash_copies(&self, steps: &[Step]) -> (Vec<PathBuf>, Vec<String>) {
         let copies = steps.iter().rev().filter_map(|step| step.to.as_ref());
-        let stays = |copy: &&PathBuf| (self.tools.trash)(copy).is_err() && copy.exists();
-        copies.filter(stays).cloned().collect()
+        let (mut stayed, mut deleted) = (Vec::new(), Vec::new());
+        for copy in copies {
+            match (self.tools.trash)(copy) {
+                Ok(_) => {}
+                Err(NotTrashed::Deleted(reason)) => deleted.push(reason),
+                Err(NotTrashed::Unknown(_)) if copy.exists() => stayed.push(copy.clone()),
+                Err(NotTrashed::Unknown(_)) => {}
+            }
+        }
+        (stayed, deleted)
     }
 
     /// What the library has to know.
@@ -926,7 +946,7 @@ fn places(steps: &[Step], ends: &[Option<PathBuf>]) -> Places {
 fn in_two_places(places: &[(PathBuf, Option<PathBuf>)]) -> String {
     let moved = places.iter().map(|(from, now)| match now {
         Some(now) => format!("{} is now {}", name(from), now.display()),
-        None => format!("{} is in the Trash", name(from)),
+        None => format!("{} is in the {}", name(from), crate::words::trash()),
     });
     let moved: Vec<String> = moved.collect();
     let home = folder(&places[0].0).display();

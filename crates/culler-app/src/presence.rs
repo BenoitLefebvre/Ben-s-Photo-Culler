@@ -188,7 +188,7 @@ fn look(folder: &Path, volume: &Path) -> Answer {
         Ok(_) if folder == volume && is_leftover(volume) => Answer::NoDrive,
         Ok(found) if found.is_dir() => Answer::There,
         Ok(_) => Answer::Missing,
-        Err(error) if is_missing(error.kind()) => {
+        Err(error) if is_missing(error.kind()) || is_not_ready(&error) => {
             // The list of volumes may not say yet that the drive is gone.
             let has_drive = fs::metadata(volume).is_ok() && !is_leftover(volume);
             [Answer::NoDrive, Answer::Missing][usize::from(has_drive)]
@@ -208,6 +208,13 @@ fn is_leftover(volume: &Path) -> bool {
     is_volume && platform::is_plain_folder(volume)
 }
 
+/// Windows keeps the letter of a card reader without a card, and says this of
+/// it.
+fn is_not_ready(error: &std::io::Error) -> bool {
+    const NOT_READY: i32 = 21;
+    cfg!(windows) && error.raw_os_error() == Some(NOT_READY)
+}
+
 fn is_missing(error: ErrorKind) -> bool {
     matches!(error, ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
@@ -220,6 +227,13 @@ mod tests {
     use super::*;
 
     const SHORT: Duration = Duration::from_millis(5);
+
+    #[cfg(windows)]
+    #[test]
+    fn a_reader_without_its_card_is_no_drive_that_refuses() {
+        assert!(is_not_ready(&std::io::Error::from_raw_os_error(21)));
+        assert!(!is_not_ready(&std::io::Error::from_raw_os_error(5)));
+    }
 
     fn presence(ask: impl Fn(&Path, &Path) -> Answer + Send + Sync + 'static) -> Presence {
         Presence::with(Arc::new(ask), [SHORT; 2], Arc::new(|| {}))

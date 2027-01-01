@@ -170,6 +170,8 @@ fn files(folder: &Path) -> BTreeMap<String, String> {
         for entry in fs::read_dir(next).unwrap() {
             let path = entry.unwrap().path();
             let name = path.strip_prefix(folder).unwrap().display().to_string();
+            // As unix writes it, which is how the tests name files.
+            let name = name.replace('\\', "/");
             // What macOS itself puts on a drive.
             if name.starts_with(".fseventsd") || name.contains("._") || name.starts_with("support")
             {
@@ -227,14 +229,14 @@ fn carry_out(plan: &FilePlan, photos: &[Photo], journal: &Path, tools: &Tools) -
 }
 
 /// A Trash of its own in the folder that holds `in` and `out`.
-fn trash(path: &Path) -> Result<PathBuf, String> {
+fn trash(path: &Path) -> Result<PathBuf, NotTrashed> {
     let trash = path.parent().unwrap().parent().unwrap().join(TRASH);
     fs::create_dir_all(&trash).unwrap();
     let mut to = trash.join(path.file_name().unwrap());
     while to.exists() {
         to.as_mut_os_string().push(" 2");
     }
-    fs::rename(path, &to).map_err(|_| "It was refused.".to_owned())?;
+    fs::rename(path, &to).map_err(|_| "It was refused.")?;
     Ok(to)
 }
 
@@ -1000,10 +1002,10 @@ fn an_error_of_the_trash_does_not_hide_that_the_file_is_there() {
         trash: Box::new(|path| {
             if path.ends_with("a.xmp") {
                 trash(path)?;
-                return Err("It did not say where.".to_owned());
+                return Err("It did not say where.".into());
             }
             if path.ends_with("b.cr3.dop") {
-                return Err("It was refused.".to_owned());
+                return Err("It was refused.".into());
             }
             trash(path)
         }),
@@ -1020,6 +1022,38 @@ fn an_error_of_the_trash_does_not_hide_that_the_file_is_there() {
     assert_eq!(reasons(&outcome), [("b.cr3".to_owned(), "It was refused")]);
     let names: Vec<String> = files(&desk.input()).into_keys().collect();
     assert_eq!(names, ["b.cr3", "b.cr3.dop", "b.xmp"]);
+}
+
+/// As Windows can do it, in spite of all that it was told.
+#[test]
+fn a_file_that_the_system_deleted_instead_is_told_and_ends_the_work() {
+    let desk = Desk::new(&["a", "b"]);
+    let plan = desk.plan(&Order::Trash);
+    let said = "The system has deleted “a.cr3” for good.";
+    let tools = Tools {
+        trash: Box::new(move |path| {
+            if path.ends_with("a.cr3") {
+                fs::remove_file(path).unwrap();
+                return Err(NotTrashed::Deleted(said.to_owned()));
+            }
+            trash(path)
+        }),
+        ..plain()
+    };
+    let (outcome, _) = desk.carry_out(&plan, &tools);
+    // Not among those that went to the Trash.
+    assert_eq!(outcome.done.len(), 0);
+    let reasons = reasons(&outcome);
+    assert_eq!(reasons[0].0, "a.cr3");
+    assert!(
+        reasons[0].1.starts_with(said.trim_end_matches('.')),
+        "{reasons:?}"
+    );
+    let names: Vec<String> = files(&desk.input()).into_keys().collect();
+    assert!(!names.contains(&"a.cr3".to_owned()));
+    for name in ["b.cr3", "b.cr3.dop", "b.xmp"] {
+        assert!(names.contains(&name.to_owned()), "{names:?}");
+    }
 }
 
 #[test]

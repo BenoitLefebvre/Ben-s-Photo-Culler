@@ -14,7 +14,7 @@ use crate::app::CullerApp;
 use crate::app::open_in::App;
 use crate::command::Command;
 use crate::theme;
-use crate::words::said;
+use crate::words::own;
 
 /// How many apps are in view at most. The others are reached by scrolling.
 const ROWS: f32 = 10.0;
@@ -90,7 +90,7 @@ fn contents(ui: &mut Ui, app: &mut CullerApp, has_counters: bool) {
         SubMenuButton::new("Open in")
             .config(stays_open())
             .ui(ui, |ui| apps(ui, app));
-        if ui.button(said("Show in Finder")).clicked() {
+        if ui.button(own("Show in Finder")).clicked() {
             app.show_in_finder();
         }
         compare::entry(ui, app, &photos);
@@ -183,7 +183,7 @@ pub fn with_keys<'a>(button: Button<'a>, command: &Command, app: &CullerApp) -> 
         _ => return button,
     };
     match app.acts_on_menu(command) {
-        true => button.shortcut_text(said(keys)),
+        true => button.shortcut_text(own(keys)),
         false => button,
     }
 }

@@ -54,8 +54,8 @@ pub fn try_set_access(path: impl AsRef<Path>, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Gives the file the date of this moment. The Mac stamps a file to the
-/// billionth of a second; the clock that Linux stamps with ticks every few
+/// Gives the file the date of this moment. On its own drive, the Mac stamps a
+/// file to the billionth of a second; the clock that Linux stamps with ticks every few
 /// thousandths, so files written one after the other could have one date, and
 /// a photo is told from another of its size by the date.
 pub fn date_now(path: impl AsRef<Path>) {

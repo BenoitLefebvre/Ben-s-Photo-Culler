@@ -37,7 +37,7 @@ use windows::core::{GUID, HRESULT, PCWSTR, PWSTR, Ref, implement, w};
 use super::desktop::{file_name, is_gone, is_page, problem_of};
 use super::file::wide;
 use super::{App, Folders};
-use crate::files::NO_TRASH;
+use crate::files::{NO_TRASH, NotTrashed};
 use crate::tree::{Chosen, Root};
 use crate::unsaved::{Answer, Question};
 
@@ -105,8 +105,9 @@ pub fn folders() -> Option<Folders> {
 }
 
 /// A message of the system itself, for when the app has no window any more.
-/// It has no time limit: Windows ends an app itself that keeps a logout
-/// waiting.
+/// Only when the window was closed: at a logout Windows ends the app without
+/// telling it, so nobody is asked then, and the list of what could not be
+/// saved is not written.
 pub fn ask_at_end(question: &Question) -> Answer {
     let text = format!("{}\n\nTry again? “No” quits without saving.", question.text);
     let (text, title) = (zero_ended(&text), zero_ended(&question.title));
@@ -517,7 +518,16 @@ impl IFileOperationProgressSink_Impl for Watch_Impl {
 /// Where the file is in the Recycle Bin is not told, so this fails also when
 /// the file has gone there: the caller finds it gone, and the user gets it back
 /// with File Explorer, which puts it where it was.
-pub fn trash(file: &Path) -> Result<PathBuf, String> {
+pub fn trash(file: &Path) -> Result<PathBuf, NotTrashed> {
+    if !is_on_fixed_drive(file) {
+        return Err(NO_TRASH.into());
+    }
+    recycle(file)
+}
+
+/// Asks the shell. It says that there is no Recycle Bin only if the shell was
+/// about to delete the file, and was stopped.
+fn recycle(file: &Path) -> Result<PathBuf, NotTrashed> {
     let name = file_name(file);
     let failed = |error: windows::core::Error| {
         format!(
@@ -525,9 +535,6 @@ pub fn trash(file: &Path) -> Result<PathBuf, String> {
             error.message()
         )
     };
-    if !is_on_fixed_drive(file) {
-        return Err(NO_TRASH.to_owned());
-    }
     // Not with the prefix for long paths, which the shell does not take.
     let path = std::path::absolute(file).map_err(|error| format!("“{name}”: {error}."))?;
     let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -561,13 +568,13 @@ pub fn trash(file: &Path) -> Result<PathBuf, String> {
     let watch: &Watch = unsafe { windows::core::AsImpl::as_impl(&watch) };
     let ended = *watch.ended.borrow();
     match (result, ended) {
-        _ if watch.refused.get() => Err(NO_TRASH.to_owned()),
-        (Ok(()), Some((true, true))) => Err(format!("“{name}” is in the Recycle Bin.")),
-        (Ok(()), Some((true, false))) => Err(format!(
+        _ if watch.refused.get() => Err(NO_TRASH.into()),
+        (Ok(()), Some((true, true))) => Err(format!("“{name}” is in the Recycle Bin.").into()),
+        (Ok(()), Some((true, false))) => Err(NotTrashed::Deleted(format!(
             "Windows has deleted “{name}” for good and did not put it in the Recycle Bin."
-        )),
-        (Err(error), _) => Err(failed(error)),
-        (Ok(()), _) => Err(format!("“{name}” was not moved to the Recycle Bin.")),
+        ))),
+        (Err(error), _) => Err(failed(error).into()),
+        (Ok(()), _) => Err(format!("“{name}” was not moved to the Recycle Bin.").into()),
     }
 }
 
@@ -594,24 +601,45 @@ mod tests {
 
     use super::*;
 
+    /// What the Recycle Bin of the drive of `file` holds with this content.
+    /// Windows keeps there a folder for each user, and gives the files other
+    /// names.
+    fn recycled(file: &Path, content: &str) -> Vec<PathBuf> {
+        let root = root_of(file).unwrap();
+        let end = root.iter().position(|unit| *unit == 0).unwrap();
+        let bin = PathBuf::from(String::from_utf16(&root[..end]).unwrap()).join("$Recycle.Bin");
+        let users = fs::read_dir(bin).unwrap().flatten();
+        let files = users.filter_map(|user| fs::read_dir(user.path()).ok());
+        let files = files.flatten().flatten().map(|file| file.path());
+        files
+            .filter(|file| fs::read_to_string(file).is_ok_and(|found| found == content))
+            .collect()
+    }
+
     /// The runner has a Recycle Bin like a computer of one's own. The file is
     /// made up, and stays in the Recycle Bin of the runner.
     #[test]
     fn a_file_goes_to_the_recycle_bin_and_is_not_said_to_be_somewhere() {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("made up for the test.cr3");
-        fs::write(&file, "photo").unwrap();
+        let content = format!("made up at {:?}", std::time::SystemTime::now());
+        fs::write(&file, &content).unwrap();
         let answer = trash(&file);
-        if answer.as_ref().is_err_and(|reason| reason == NO_TRASH) {
-            // The folder for temporary files is on a drive without one.
+        if answer.as_ref().is_err_and(|kept| kept.reason() == NO_TRASH) {
+            // The folder for temporary files is on a drive without one, which
+            // the runner does not have.
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
             assert!(file.exists());
             return;
         }
         assert_eq!(
             answer,
-            Err("“made up for the test.cr3” is in the Recycle Bin.".to_owned())
+            Err("“made up for the test.cr3” is in the Recycle Bin.".into())
         );
         assert!(!file.exists());
+        // It is there indeed, and not deleted.
+        let there = recycled(&file, &content);
+        assert_eq!(there.len(), 1, "{there:?}");
     }
 
     const BIN_OFF: &str = "CULLER_TEST_BIN_OFF";
@@ -663,14 +691,17 @@ mod tests {
         let Some(file) = std::env::var_os(BIN_OFF) else {
             return;
         };
-        assert_eq!(trash(Path::new(&file)), Err(NO_TRASH.to_owned()));
+        // So the answer comes from the shell that was stopped, not from the
+        // kind of the drive.
+        assert!(is_on_fixed_drive(Path::new(&file)));
+        assert_eq!(recycle(Path::new(&file)), Err(NO_TRASH.into()));
     }
 
     #[test]
     fn a_file_that_is_gone_stays_out_of_the_recycle_bin_with_a_reason() {
         let folder = tempfile::tempdir().unwrap();
         let answer = trash(&folder.path().join("a.cr3")).unwrap_err();
-        assert!(answer.contains("a.cr3"), "{answer}");
+        assert!(answer.reason().contains("a.cr3"), "{answer:?}");
     }
 
     #[test]

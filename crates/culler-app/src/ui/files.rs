@@ -13,7 +13,7 @@ use crate::app::files::{FileDialog, Stage, What, sizes};
 use crate::command::Command;
 use crate::files::How;
 use crate::theme;
-use crate::words::said;
+use crate::words::{own, trash};
 
 const WIDTH: f32 = 460.0;
 /// More lines about photos that cannot go are scrolled.
@@ -38,7 +38,7 @@ pub fn entries(ui: &mut Ui, app: &mut CullerApp, photos: &[PhotoId]) {
                 app.open_transfer(photos.to_vec(), how);
             }
         }
-        let button = Button::new(said("Move to Trash…"));
+        let button = Button::new(own("Move to Trash…"));
         let button = photo_menu::with_keys(button, &Command::Trash, app);
         if ui.add(button).clicked() {
             app.open_trash(photos.to_vec());
@@ -46,8 +46,8 @@ pub fn entries(ui: &mut Ui, app: &mut CullerApp, photos: &[PhotoId]) {
     });
     let rejects = app.rejects().count();
     let text = match rejects {
-        0 => said("Move rejects to Trash…"),
-        some => said(&format!("Move {} to Trash…", plural(some, "reject"))),
+        0 => own("Move rejects to Trash…").to_owned(),
+        some => format!("Move {} to {}…", plural(some, "reject"), trash()),
     };
     let button = ui.add_enabled(rejects > 0, Button::new(text));
     let button = button
@@ -105,7 +105,7 @@ pub fn show(ui: &Ui, app: &mut CullerApp) {
 }
 
 fn weak(ui: &mut Ui, text: impl Into<String>) {
-    let text = RichText::new(said(&text.into())).color(theme::WEAK_TEXT);
+    let text = RichText::new(text.into()).color(theme::WEAK_TEXT);
     ui.add(Label::new(text).wrap());
 }
 
@@ -113,7 +113,7 @@ fn warning(ui: &mut Ui, text: &str) {
     ui.horizontal_top(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
         marks::warning(ui.painter(), rect.center(), 6.0, theme::WARNING);
-        let text = RichText::new(said(text)).color(theme::WARNING);
+        let text = RichText::new(text).color(theme::WARNING);
         ui.add(Label::new(text).wrap());
     });
 }
@@ -121,7 +121,7 @@ fn warning(ui: &mut Ui, text: &str) {
 fn contents(ui: &mut Ui, app: &CullerApp, dialog: &mut FileDialog) -> Option<Decision> {
     ui.set_width(WIDTH);
     ui.spacing_mut().item_spacing.y = 8.0;
-    ui.add(Label::new(RichText::new(said(&dialog.title())).heading()).wrap());
+    ui.add(Label::new(RichText::new(dialog.title()).heading()).wrap());
     which_photos(ui, dialog);
     let mut decision = None;
     if !dialog.what.is_trash() {
@@ -396,7 +396,7 @@ fn buttons(ui: &mut Ui, app: &CullerApp, dialog: &mut FileDialog) -> Option<Deci
     let text = match dialog.what {
         What::Transfer(_) if dialog.is_copy() => format!("Copy {}", plural(photos, "photo")),
         What::Transfer(_) => format!("Move {}", plural(photos, "photo")),
-        What::Trash | What::TrashRejects => said("Move to Trash"),
+        What::Trash | What::TrashRejects => own("Move to Trash").to_owned(),
     };
     if is_clicked(ui.add_enabled(can_start, main(&text))) {
         decision = Some(Decision::Start);

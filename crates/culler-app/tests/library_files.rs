@@ -694,9 +694,9 @@ fn cut_off(fixture: &Fixture, to: &Path) {
     let size = |name: &str| fs::metadata(fixture.path(name)).unwrap().len();
     let step = |from: &str, new: &str, role: &str| {
         format!(
-            r#"{{"from":"{}","to":"{}","role":"{role}","size":{}}}"#,
-            file(from),
-            target(new),
+            r#"{{"from":{},"to":{},"role":"{role}","size":{}}}"#,
+            in_json(Path::new(&file(from))),
+            in_json(Path::new(&target(new))),
             size(from)
         )
     };

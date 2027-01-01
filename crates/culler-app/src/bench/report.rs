@@ -139,7 +139,7 @@ impl Display for Report {
 
 const HOW_TO_COMPARE: &str = "\
 Compare only like with like: a first run reads the photos from the drive, and a
-repeated one is faster because macOS still has them in memory.
+repeated one is faster because the system still has them in memory.
 The memory is without the window and what it keeps on the graphics chip.";
 
 fn plural(number: usize, noun: &str) -> String {
@@ -190,7 +190,7 @@ Most memory            2.34 GB (app 1.30 GB, helpers 1.04 GB)
 Stopped after 60 seconds, with 2102 of 6447 photos loaded.
 2 photos could not be shown.
 Compare only like with like: a first run reads the photos from the drive, and a
-repeated one is faster because macOS still has them in memory.
+repeated one is faster because the system still has them in memory.
 The memory is without the window and what it keeps on the graphics chip.";
         assert_eq!(full().to_string(), expected);
     }

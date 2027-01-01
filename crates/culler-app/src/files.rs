@@ -207,7 +207,38 @@ impl Outcome {
 /// known where it is.
 type Moves = Vec<(PathBuf, Option<Photo>)>;
 
-pub(crate) type Trash = dyn Fn(&Path) -> Result<PathBuf, String> + Send + Sync;
+pub(crate) type Trash = dyn Fn(&Path) -> Result<PathBuf, NotTrashed> + Send + Sync;
+
+/// Why a file is not known to be in the Trash, in words for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotTrashed {
+    /// The file is where it was, or it went to the Trash and the system did not
+    /// say where: whoever asked looks whether it is still there.
+    Unknown(String),
+    /// The system deleted the file instead. Nothing brings it back, so this
+    /// must reach the user.
+    Deleted(String),
+}
+
+impl NotTrashed {
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Unknown(reason) | Self::Deleted(reason) => reason,
+        }
+    }
+}
+
+impl From<String> for NotTrashed {
+    fn from(reason: String) -> Self {
+        Self::Unknown(reason)
+    }
+}
+
+impl From<&str> for NotTrashed {
+    fn from(reason: &str) -> Self {
+        Self::Unknown(reason.to_owned())
+    }
+}
 
 /// What that says if the drive has none. No other file of it can go there either.
 pub const NO_TRASH: &str = "This drive has no Trash.";
@@ -220,13 +251,15 @@ pub struct TrashCan(Arc<Trash>);
 
 impl TrashCan {
     pub fn new(trash: impl Fn(&Path) -> Result<PathBuf, String> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(trash))
+        Self(Arc::new(move |file| trash(file).map_err(Into::into)))
     }
 }
 
 impl Default for TrashCan {
+    // Only Windows answers with the type itself.
+    #[allow(clippy::useless_conversion)]
     fn default() -> Self {
-        Self::new(crate::platform::trash)
+        Self(Arc::new(|file| crate::platform::trash(file).map_err(Into::into)))
     }
 }
 
@@ -255,9 +288,11 @@ impl Tools {
 }
 
 impl Default for Tools {
+    // Only Windows answers with the type itself.
+    #[allow(clippy::useless_conversion)]
     fn default() -> Self {
         Self {
-            trash: Box::new(crate::platform::trash),
+            trash: Box::new(|file| crate::platform::trash(file).map_err(Into::into)),
             hook: Box::new(|_, _| Ok(())),
         }
     }

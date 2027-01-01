@@ -26,6 +26,12 @@ pub const LIMIT: Duration = Duration::from_secs(60);
 pub const DECODER: &str = env!("CARGO_BIN_EXE_culler-decoder");
 pub use access::{date_now, die, has_died, set_access, try_set_access};
 
+/// The path as a text of JSON, with its quotes: Windows writes paths with a
+/// sign that JSON does not take as it is.
+pub fn in_json(path: &Path) -> String {
+    serde_json::to_string(&path.display().to_string()).unwrap()
+}
+
 /// Puts the decoder itself at `path`.
 pub fn put_decoder(path: &Path) {
     #[cfg(unix)]
@@ -185,6 +191,7 @@ impl Recorder {
         let all = fs::read(self.folder.path().join("requests")).unwrap();
         // Windows is told paths in its own wide letters.
         let name: Vec<u8> = if cfg!(windows) {
+            let name = name.replace('/', "\\");
             name.encode_utf16().flat_map(u16::to_le_bytes).collect()
         } else {
             name.into()

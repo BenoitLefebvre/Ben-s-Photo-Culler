@@ -210,6 +210,13 @@ impl Settings {
         ] {
             *value = value.clamp(*range.start(), *range.end());
         }
+        // A file that was written by hand can have `C:/Photos` on Windows. A
+        // path is compared as it is spelled, so it is spelled here as the
+        // system does it, once, where it comes in.
+        let spelled = |path: &mut PathBuf| *path = path.components().collect();
+        settings.last_folder.iter_mut().for_each(spelled);
+        settings.favorites.iter_mut().for_each(spelled);
+        settings.recent_apps.iter_mut().for_each(spelled);
         settings
     }
 
@@ -252,8 +259,7 @@ impl Settings {
         std::fs::create_dir_all(folder)?;
         let mut new = tempfile::NamedTempFile::new_in(folder)?;
         new.write_all(&serde_json::to_vec_pretty(self)?)?;
-        new.persist(file)?;
-        Ok(())
+        crate::platform::file::put_in_place(new, file)
     }
 }
 
@@ -365,6 +371,25 @@ mod tests {
     use culler_core::{CameraKey, Correction};
 
     use super::*;
+
+    #[test]
+    fn paths_written_by_hand_are_spelled_as_the_system_does() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        let text = r#"{"last_folder": "/p//2026/", "favorites": ["/p/./b", "C:/Photos/2027"]}"#;
+        std::fs::write(&path, text).unwrap();
+        let settings = Settings::read(&path);
+        let spelled = |path: &Path| path.to_str().unwrap().to_owned();
+        let favorite = spelled(&settings.favorites[1]);
+        if cfg!(windows) {
+            assert_eq!(favorite, r"C:\Photos\2027");
+            assert_eq!(spelled(&settings.favorites[0]), r"\p\b");
+        } else {
+            assert_eq!(favorite, "C:/Photos/2027");
+            assert_eq!(spelled(&settings.favorites[0]), "/p/b");
+            assert_eq!(spelled(&settings.last_folder.unwrap()), "/p/2026");
+        }
+    }
 
     #[test]
     fn settings_come_back() {

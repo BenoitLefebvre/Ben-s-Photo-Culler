@@ -552,7 +552,7 @@ fn copies_that_nobody_can_look_for_keep_the_journal() {
     let tools = Tools {
         trash: Box::new(move |_| {
             fs::rename(&out, &away).unwrap();
-            Err("It is gone.".to_owned())
+            Err("It is gone.".into())
         }),
         ..failing(Moment::BeforeName, "out/a.cr3", ErrorKind::Other)
     };
@@ -1342,7 +1342,13 @@ fn follow(line: &str) -> Followed {
     let Some((start, advice)) = line.split_once(" was written ") else {
         return Followed::ByHand;
     };
-    let sidecar = PathBuf::from(&start[start.find('/').unwrap()..]);
+    // Where the path begins: on Windows with the letter of the drive.
+    let at = if cfg!(windows) {
+        start.find(":\\").map(|at| at - 1)
+    } else {
+        start.find('/')
+    };
+    let sidecar = PathBuf::from(&start[at.unwrap()..]);
     assert!(sidecar.exists(), "{line}");
     assert!(!advice.contains("Rename"), "{line}");
     let Some(back) = advice.split("put it back when that is done").nth(1) else {
