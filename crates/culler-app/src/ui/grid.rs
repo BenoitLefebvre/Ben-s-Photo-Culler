@@ -1,6 +1,9 @@
 //! The thumbnails. Only the rows on screen are laid out, and one on each side.
 
+mod arrange;
+mod rows;
 pub mod strip;
+mod tight;
 
 use std::ops::Range;
 use std::path::PathBuf;
@@ -19,6 +22,7 @@ use crate::app::{Cell, CullerApp};
 use crate::library::Size;
 use crate::settings::THUMBNAIL_SIZES;
 use crate::theme;
+use arrange::{Arrangement, Form, Shapes};
 
 /// Around all cells and between them.
 const GAP: f32 = 6.0;
@@ -131,7 +135,12 @@ impl Cells<'_> {
 
 #[derive(Default)]
 pub struct GridState {
-    layout: Option<Layout>,
+    layout: Option<Arrangement>,
+    /// For rows of pictures.
+    shapes: Shapes,
+    /// Where up and down began, so that they lead back there: the cell they have led
+    /// to, and the middle of the first one.
+    course: Option<(Cell, f32)>,
     offset: f32,
     /// Where the grid was in the last frame.
     area: Option<Rect>,
@@ -142,8 +151,8 @@ pub struct GridState {
     image_pixels: f32,
     /// How much of the end of a cell has to be on screen for its marks to be seen.
     marks: f32,
-    /// The cells on screen, and how far from the top each is.
-    on_screen: Vec<(Cell, f32)>,
+    /// The cells on screen, how far from the top each is, and how high.
+    on_screen: Vec<(Cell, f32, f32)>,
     hovered: Option<Cell>,
     is_other_list: bool,
     wants_top: bool,
@@ -156,7 +165,10 @@ pub struct GridState {
 
 impl GridState {
     pub fn columns(&self) -> usize {
-        self.layout.map_or(1, |layout| layout.columns)
+        match self.layout {
+            Some(Arrangement::Equal(layout)) => layout.columns,
+            _ => 1,
+        }
     }
 
     /// The long side of a thumbnail in physical pixels.
@@ -166,18 +178,17 @@ impl GridState {
 
     /// Whether a photo is on screen with its marks.
     pub fn shows(&self, id: PhotoId) -> bool {
-        let cell = self.layout.map_or(0.0, |layout| layout.cell.y);
-        self.on_screen.iter().any(|(other, y)| {
-            *other == Cell::Photo(id) && *y + cell > self.marks && *y + cell <= self.height
+        self.on_screen.iter().any(|(other, y, height)| {
+            let end = y + height;
+            *other == Cell::Photo(id) && end > self.marks.min(*height) && end <= self.height
         })
     }
 
     /// Whether any part of `cell` is on screen.
     pub fn shows_part(&self, cell: &Cell) -> bool {
-        let height = self.layout.map_or(0.0, |layout| layout.cell.y);
         self.on_screen
             .iter()
-            .any(|(other, y)| other == cell && *y + height > 0.0 && *y < self.height)
+            .any(|(other, y, height)| other == cell && y + height > 0.0 && *y < self.height)
     }
 
     pub fn is_at(&self, place: Pos2) -> bool {
@@ -190,6 +201,11 @@ impl GridState {
         self.scroll_by = height;
     }
 
+    /// To be called when more is known about the photos than before, or something else.
+    pub fn shapes_changed(&mut self) {
+        self.shapes.may_have_changed();
+    }
+
     /// To be called when the visible list has changed.
     pub fn list_changed(&mut self) {
         self.is_other_list = true;
@@ -199,11 +215,11 @@ impl GridState {
     /// that will be hidden counts as being where that is on screen.
     pub fn stand_in(&mut self, front: impl Fn(PhotoId) -> Option<PhotoId>) {
         // Several may become one. That goes where the pointer is, if on any.
-        let is_hovered = |(cell, _): &(Cell, f32)| Some(cell) == self.hovered.as_ref();
+        let is_hovered = |(cell, ..): &(Cell, f32, f32)| Some(cell) == self.hovered.as_ref();
         if let Some(at) = self.on_screen.iter().position(is_hovered) {
             self.on_screen.swap(0, at);
         }
-        let on_screen = self.on_screen.iter_mut().map(|(cell, _)| cell);
+        let on_screen = self.on_screen.iter_mut().map(|(cell, ..)| cell);
         for cell in on_screen.chain(&mut self.hovered) {
             if let Cell::Photo(id) = cell {
                 *id = front(*id).unwrap_or(*id);
@@ -233,7 +249,7 @@ impl GridState {
     pub fn first_in_view(&self) -> Option<PhotoId> {
         let photos = || {
             let all = self.on_screen.iter();
-            all.filter_map(|(cell, from)| match cell {
+            all.filter_map(|(cell, from, _)| match cell {
                 Cell::Photo(id) => Some((*id, *from)),
                 Cell::Folder(_) => None,
             })
@@ -246,7 +262,7 @@ impl GridState {
     /// was on screen will be the first there too.
     pub fn turn_over(&mut self) {
         let first = self.first_in_view().map(Cell::Photo);
-        self.on_screen = first.map(|cell| (cell, GAP)).into_iter().collect();
+        self.on_screen = first.map(|cell| (cell, GAP, 0.0)).into_iter().collect();
         self.hovered = None;
         self.is_other_list = true;
         self.layout = None;
@@ -258,26 +274,33 @@ impl GridState {
     /// off.
     fn target(
         &mut self,
-        layout: Layout,
+        layout: impl Into<Arrangement>,
         shown: Cells<'_>,
         focused: Option<&Cell>,
         height: f32,
     ) -> Option<f32> {
+        let layout = layout.into();
+        let is_other = self.layout.as_ref().is_some_and(|before| *before != layout);
         let row_top = |cell: &Cell| Some(layout.row_top(shown.position(cell)?));
         let mut offset = self.offset;
-        if self.is_other_list || self.layout.is_some_and(|before| before != layout) {
-            let seen = |cell: &Cell| self.on_screen.iter().find(|(other, _)| other == cell);
+        if self.is_other_list || is_other {
+            let seen = |cell: &Cell| self.on_screen.iter().find(|(other, ..)| other == cell);
             let hovered = self.hovered.as_ref().and_then(seen);
             let looked_at = hovered.or(focused.and_then(seen));
             // At the very top, new photos may push the first ones away.
-            let is_whole = |(_, y): &&(Cell, f32)| *y >= 0.0;
+            let is_whole = |(_, y, _): &&(Cell, f32, f32)| *y >= 0.0;
             let whole = self.on_screen.iter().filter(is_whole);
             let others = whole.chain(&self.on_screen).filter(|_| offset > 0.0);
             let anchor = looked_at
                 .into_iter()
                 .chain(others)
-                .find_map(|(cell, y)| Some(row_top(cell)? - y));
+                .find_map(|(cell, y, _)| Some(row_top(cell)? - y));
             offset = anchor.unwrap_or(offset);
+            // The rows between that one and the focused photo may be other ones now.
+            let was_whole = |(_, y, tall): &&(Cell, f32, f32)| *y >= 0.0 && y + tall <= height;
+            if layout.is_tight() && focused.and_then(seen).filter(was_whole).is_some() {
+                self.wants_focus = true;
+            }
         }
         offset += std::mem::take(&mut self.scroll_by);
         let wants_top = std::mem::take(&mut self.wants_top);
@@ -285,18 +308,22 @@ impl GridState {
             offset = 0.0;
         }
         let wants_focus = std::mem::take(&mut self.wants_focus);
-        let focused = focused.filter(|_| wants_focus).and_then(row_top);
-        let wanted = self.wanted.as_ref().and_then(row_top);
+        let place = |cell: &Cell| {
+            let index = shown.position(cell)?;
+            Some((layout.row_top(index), layout.cell_height(index)))
+        };
+        let focused = focused.filter(|_| wants_focus).and_then(place);
+        let wanted = self.wanted.as_ref().and_then(place);
         if wanted.is_some() {
             self.wanted = None;
         }
-        if let Some(top) = wanted.or(focused) {
-            let lowest = top + layout.row_height() - height;
-            offset = offset.max(lowest).min(top - layout.gap);
+        if let Some((top, tall)) = wanted.or(focused) {
+            let lowest = top + (tall + layout.gap()) - height;
+            offset = offset.max(lowest).min(top - layout.gap());
         }
         self.is_other_list = false;
-        let is_new = self.layout.replace(layout).is_none();
         let greatest = (layout.height(shown.len()) - height).max(0.0);
+        let is_new = self.layout.replace(layout).is_none();
         let offset = offset.clamp(0.0, greatest);
         // At the start, egui may remember an offset from the last folder.
         (offset != self.offset || wants_top || is_new).then_some(offset)
@@ -317,11 +344,14 @@ pub enum Action {
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     let bar = ui.spacing().scroll.allocated_width();
     let is_bare = app.settings.thumbnails_only;
-    let layout = Layout::new(
-        ui.available_width() - bar,
-        app.settings.thumbnail_size,
-        is_bare,
-    );
+    let (width, wanted) = (ui.available_width() - bar, app.settings.thumbnail_size);
+    let layout = match is_bare {
+        true => {
+            let wanted = tight::height_for(wanted);
+            Arrangement::Tight(app.arrange_pictures(Form::Rows { width, wanted }, ui.ctx()))
+        }
+        false => Arrangement::Equal(Layout::new(width, wanted, false)),
+    };
     let area = ui.available_rect_before_wrap();
     let before = app.grid.area.replace(area);
     if before.is_none_or(|before| before.width() != area.width()) {
@@ -330,13 +360,13 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     }
     let height = ui.available_height();
     app.grid.height = height;
-    let image = layout.cell.x - 2.0 * padding(is_bare);
-    app.grid.image_pixels = image * ui.pixels_per_point();
-    // On a picture, how high they stand depends on its shape. They are in the lower
-    // half of the cell.
-    app.grid.marks = match is_bare {
-        true => layout.cell.y / 2.0,
-        false => MARK_ROW,
+    app.grid.marks = match &layout {
+        Arrangement::Equal(layout) => {
+            let image = layout.cell.x - 2.0 * PADDING;
+            app.grid.image_pixels = image * ui.pixels_per_point();
+            MARK_ROW
+        }
+        Arrangement::Tight(_) => tight::MARKS,
     };
     let (folders, photos) = (app.tiles.clone(), app.selection.visible().to_vec());
     let shown = Cells {
@@ -344,9 +374,15 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         photos: &photos,
     };
     let focused = app.focused_cell();
+    if (app.grid.course.as_ref()).is_some_and(|(cell, _)| Some(cell) != focused.as_ref()) {
+        app.grid.course = None;
+    }
 
     let mut area = ScrollArea::vertical().auto_shrink(false);
-    if let Some(offset) = app.grid.target(layout, shown, focused.as_ref(), height) {
+    if let Some(offset) = app
+        .grid
+        .target(layout.clone(), shown, focused.as_ref(), height)
+    {
         // Else egui springs back from below where the last row was before.
         ui.spacing_mut().scroll.kinetic.rubber_band = false;
         area = area.vertical_scroll_offset(offset);
@@ -358,8 +394,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         let (all, _) = ui.allocate_exact_size(size, Sense::hover());
 
         let on_screen = layout.cells(top, bottom, 0, shown.len());
-        let screen = (height / layout.row_height()).ceil() as usize;
-        let around = layout.cells(top, bottom, screen, shown.len());
+        let around = layout.cells_around(top, bottom, shown.len());
         // First what comes next when scrolling down.
         let near = (on_screen.end..around.end).chain(around.start..on_screen.start);
         let near = shown.photos_in(near);
@@ -369,20 +404,33 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
 
         app.grid.on_screen.clear();
         app.grid.hovered = None;
+        let mut largest = 0.0f32;
         for index in layout.cells(top, bottom, 1, shown.len()) {
             let cell = shown.get(index);
-            let rect = layout.rect(index).translate(all.min.to_vec2());
+            let place = match &layout {
+                Arrangement::Equal(layout) => layout.rect(index),
+                Arrangement::Tight(rows) => rows.rect(index),
+            };
+            let rect = place.translate(all.min.to_vec2());
             if on_screen.contains(&index) {
                 if ui.rect_contains_pointer(rect) {
                     app.grid.hovered = Some(cell.clone());
                 }
                 let from_top = layout.row_top(index) - top;
-                app.grid.on_screen.push((cell.clone(), from_top));
+                let seen = (cell.clone(), from_top, layout.cell_height(index));
+                app.grid.on_screen.push(seen);
             }
             match cell {
                 Cell::Folder(folder) => tile::show(ui, app, &folder, rect, &mut action),
-                Cell::Photo(id) => show_cell(ui, app, id, rect, is_bare, &mut action),
+                Cell::Photo(id) if is_bare => {
+                    largest = largest.max(place.size().max_elem());
+                    tight::show(ui, app, id, rect, &mut action);
+                }
+                Cell::Photo(id) => show_cell(ui, app, id, rect, false, &mut action),
             }
+        }
+        if is_bare {
+            tight::note_largest(ui, app, largest);
         }
     });
     app.grid.offset = output.state.clamped_offset().y;
@@ -540,10 +588,24 @@ fn show_cell(
     let has_number = !app.is_strip();
     let is_stack_clicked = has_number && stacks::number(ui, id, &name, image_area, stack);
 
-    if let Some(stack) = stack.filter(|_| is_stack_clicked) {
-        *action = Some(Action::Stack(stack.id));
-    } else if let Some(rating) = clicked {
-        *action = Some(Action::Rate(id, rating));
+    let clicked = match stack.filter(|_| is_stack_clicked) {
+        Some(stack) => Some(Action::Stack(stack.id)),
+        None => clicked.map(|rating| Action::Rate(id, rating)),
+    };
+    respond(ui, app, id, &response, clicked, action);
+}
+
+/// What the cell of a photo does, unless something on it was `clicked`.
+fn respond(
+    ui: &Ui,
+    app: &mut CullerApp,
+    id: PhotoId,
+    response: &Response,
+    clicked: Option<Action>,
+    action: &mut Option<Action>,
+) {
+    if clicked.is_some() {
+        *action = clicked;
     } else if response.double_clicked()
         || (response.triple_clicked() && app.was_clicked_before(&Cell::Photo(id)))
     {
@@ -551,8 +613,8 @@ fn show_cell(
     } else if response.clicked() {
         *action = Some(Action::Select(id, ui.input(|input| input.modifiers)));
     }
-    app.note_press(&response, id);
-    photo_menu::on_right_click(&response, app, |app| app.targets_of_click(id));
+    app.note_press(response, id);
+    photo_menu::on_right_click(response, app, |app| app.targets_of_click(id));
 }
 
 const RADIUS: CornerRadius = CornerRadius::same(4);
@@ -811,10 +873,16 @@ mod tests {
     fn scrolled(offset: f32) -> GridState {
         let screen = LAYOUT.cells(offset, offset + 300.0, 0, 40);
         GridState {
-            layout: Some(LAYOUT),
+            layout: Some(LAYOUT.into()),
             offset,
             on_screen: screen
-                .map(|i| (Cell::Photo(PhotoId(i as u32)), LAYOUT.row_top(i) - offset))
+                .map(|i| {
+                    (
+                        Cell::Photo(PhotoId(i as u32)),
+                        LAYOUT.row_top(i) - offset,
+                        LAYOUT.cell.y,
+                    )
+                })
                 .collect(),
             is_other_list: true,
             ..GridState::default()

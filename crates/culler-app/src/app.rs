@@ -871,6 +871,7 @@ impl CullerApp {
             photo.is_some()
         });
         self.search.follow(self.library.photos());
+        self.grid.shapes_changed();
         self.arrange();
         self.is_stale = false;
         self.sorted_at = Instant::now();

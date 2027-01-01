@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use culler_core::{Selection, step};
+use culler_core::Selection;
 use eframe::egui;
 
 use super::{Cell, CullerApp, Mode};
@@ -146,7 +146,7 @@ impl CullerApp {
         let tile = tile.and_then(|tile| self.tiles.iter().position(|other| other == tile));
         let photo = self.selection.cursor().map(|at| folders + at);
         let to = match tile.or(photo) {
-            Some(from) => step(from, count, dx, dy, self.grid.columns()),
+            Some(from) => self.step_in_grid(from, count, dx, dy),
             None => 0,
         };
         // A range of photos ends at the first one.

@@ -1,0 +1,842 @@
+//! "Thumbnails only": pictures close together, each as wide as its own shape.
+
+mod support;
+#[path = "support/window.rs"]
+mod window;
+
+use culler_app::app::Mode;
+use culler_app::library::{Look, Size};
+use culler_app::settings::View;
+use eframe::egui::accesskit::Role;
+use eframe::egui::{
+    Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Options, PointerButton, Popup, Pos2,
+    Rect, TouchPhase, Vec2, vec2,
+};
+use egui_kittest::kittest::{NodeT, Queryable};
+use support::exif::Exif;
+use support::*;
+use window::{CMD, Window};
+
+const WIDE: (u32, u32) = (60, 40);
+const TALL: (u32, u32) = (40, 60);
+const SQUARE: (u32, u32) = (48, 48);
+const PANORAMA: (u32, u32) = (600, 60);
+const GAP: f32 = 4.0;
+/// Of the corners of a picture, so that it can be seen whether all of it is there.
+const CORNER: [u8; 3] = [250, 230, 0];
+
+const MIXED: [(u32, u32); 6] = [WIDE, TALL, WIDE, SQUARE, TALL, WIDE];
+
+fn picture((width, height): (u32, u32), color: [u8; 3]) -> RgbImage {
+    let side = width.min(height) / 5;
+    RgbImage::from_fn(width, height, |x, y| {
+        let is_end = |at: u32, length: u32| at < side || at >= length - side;
+        match is_end(x, width) && is_end(y, height) {
+            true => Rgb(CORNER),
+            false => Rgb(color),
+        }
+    })
+}
+
+/// Photos of these shapes, called p000 and so on.
+fn shaped(shapes: impl IntoIterator<Item = (u32, u32)>, color: [u8; 3]) -> Fixture {
+    let fixture = Fixture::new();
+    for (n, size) in shapes.into_iter().enumerate() {
+        let path = fixture.path(&format!("p{n:03}.png"));
+        picture(size, color).save(path).unwrap();
+    }
+    fixture
+}
+
+fn mixed(count: usize) -> Fixture {
+    shaped((0..count).map(|n| MIXED[n % MIXED.len()]), BLUE)
+}
+
+/// Until the last sorting is done.
+fn settle(window: &mut Window) {
+    std::thread::sleep(Duration::from_millis(350));
+    window.harness.run_steps(8);
+}
+
+fn opened(fixture: &Fixture, size: Vec2, count: usize) -> Window {
+    let mut config = fixture.window_config();
+    config.library.journal = Some(fixture.config.path().join("file-work.jsonl"));
+    config.settings.thumbnails_only = true;
+    let mut window = Window::new(config, size, 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| {
+        app.library.progress() == (count, count) && app.selection.visible().len() == count
+    });
+    settle(&mut window);
+    window
+}
+
+const SMALL: Vec2 = vec2(900.0, 600.0);
+const LARGE: Vec2 = vec2(1440.0, 900.0);
+
+fn cells(window: &Window) -> Vec<(String, Rect)> {
+    let cells = window.harness.query_all_by_role(Role::ListBoxOption);
+    let named = cells.map(|cell| (cell.accesskit_node().label().unwrap(), cell.rect()));
+    let photos = named.filter(|(name, _)| name.contains(".png") || name.contains(".jpg"));
+    photos
+        .map(|(name, rect)| (name[..4].to_owned(), rect))
+        .collect()
+}
+
+fn find(window: &Window, name: &str) -> Option<Rect> {
+    let cells = cells(window);
+    cells.iter().find(|(it, _)| it == name).map(|(_, at)| *at)
+}
+
+#[track_caller]
+fn cell(window: &Window, name: &str) -> Rect {
+    find(window, name).unwrap_or_else(|| panic!("no {name} in {:?}", cells(window)))
+}
+
+/// The cells from left to right, row by row.
+fn rows(window: &Window) -> Vec<Vec<Rect>> {
+    let mut rows: Vec<Vec<Rect>> = Vec::new();
+    for (_, cell) in cells(window) {
+        match rows.last_mut() {
+            Some(row) if row[0].top() == cell.top() => row.push(cell),
+            _ => rows.push(vec![cell]),
+        }
+    }
+    rows
+}
+
+fn count(window: &mut Window, area: Rect, is_so: impl Fn([u8; 3]) -> bool) -> usize {
+    let image = window.harness.render().unwrap();
+    let across = area.left().round() as u32..area.right().round() as u32;
+    let down = area.top().round() as u32..area.bottom().round() as u32;
+    let all = down.flat_map(|y| across.clone().map(move |x| (x, y)));
+    let colors = all.map(|(x, y)| image.get_pixel(x, y).0);
+    colors.filter(|[r, g, b, _]| is_so([*r, *g, *b])).count()
+}
+
+fn near(one: [u8; 3], other: [u8; 3]) -> bool {
+    one.iter().zip(other).all(|(a, b)| a.abs_diff(b) < 40)
+}
+
+fn button(window: &mut Window, pos: Pos2, pressed: bool) {
+    window.harness.event(Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    });
+    window.harness.step();
+}
+
+#[test]
+fn pictures_stand_close_and_fill_each_row() {
+    let fixture = mixed(60);
+    for (size, wanted) in [(SMALL, 130.0), (LARGE, 130.0), (LARGE, 260.0)] {
+        let mut window = opened(&fixture, size, 60);
+        window.app().settings.thumbnail_size = wanted;
+        window.harness.run_steps(4);
+        let rows = rows(&window);
+        assert!(rows.len() > 2, "{rows:?}");
+        let (left, right) = (rows[0][0].left(), rows[0].last().unwrap().right());
+        for row in &rows[..rows.len() - 1] {
+            assert_eq!((row[0].left(), row.last().unwrap().right()), (left, right));
+            for pair in row.windows(2) {
+                assert!((pair[1].left() - pair[0].right() - GAP).abs() < 0.01);
+            }
+        }
+        for pair in rows.windows(2) {
+            assert!((pair[1][0].top() - pair[0][0].bottom() - GAP).abs() < 0.01);
+        }
+        // Each is as wide as its shape, and none is cut off.
+        for (n, (_, cell)) in cells(&window).into_iter().enumerate().take(6) {
+            let (width, height) = MIXED[n];
+            let expected = cell.height() * width as f32 / height as f32;
+            // With room for the marks.
+            let difference = cell.width() - expected.max(60.0);
+            assert!(difference.abs() < 1.6, "{n}: {cell:?}");
+            if expected < 60.0 {
+                continue;
+            }
+            for corner in [
+                cell.left_top() + vec2(3.0, 3.0),
+                cell.right_top() + vec2(-3.0, 3.0),
+                cell.left_bottom() + vec2(3.0, -3.0),
+                cell.right_bottom() - vec2(3.0, 3.0),
+            ] {
+                let spot = Rect::from_center_size(corner, vec2(2.0, 2.0));
+                let yellow = |[r, g, b]: [u8; 3]| r > 200 && g > 190 && b < 120;
+                assert_eq!(count(&mut window, spot, yellow), 4, "{n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn very_wide_and_very_tall_pictures_are_shown_whole() {
+    let shapes = [WIDE, WIDE, PANORAMA, (20, 400), WIDE, WIDE, WIDE];
+    let fixture = shaped(shapes, BLUE);
+    let mut window = opened(&fixture, SMALL, 7);
+    let wide = cell(&window, "p002");
+    assert!((wide.aspect_ratio() - 10.0).abs() < 0.3, "{wide:?}");
+    assert!(wide.height() < cell(&window, "p000").height() - 20.0);
+    let tall = cell(&window, "p003");
+    assert!(tall.width() >= 60.0 && tall.height() > 100.0);
+    // In the middle, as wide as its shape.
+    let blue = |c| near(c, BLUE);
+    let row = Rect::from_center_size(tall.center(), vec2(tall.width(), 1.0));
+    let across = count(&mut window, row, blue) as f32;
+    assert!((across - tall.height() / 20.0).abs() <= 2.0, "{across}");
+}
+
+#[test]
+fn the_slider_sets_the_height_and_the_checkbox_keeps_the_size() {
+    let fixture = shaped([WIDE; 80], BLUE);
+    let mut window = opened(&fixture, LARGE, 80);
+    let mut before = 0.0;
+    for size in [130.0, 200.0, 300.0] {
+        window.app().settings.thumbnail_size = size;
+        window.harness.run_steps(4);
+        let tight = cell(&window, "p000");
+        assert!(tight.height() > before + 20.0);
+        before = tight.height();
+        window.click("Thumbnails only");
+        assert_eq!(window.app().settings.thumbnail_size, size);
+        // The picture in a cell with a name.
+        let width = cell(&window, "p000").width() - 14.0;
+        let part = tight.width() / width;
+        assert!((0.75..1.35).contains(&part), "{size}: {part}");
+        window.click("Thumbnails only");
+        assert_eq!(cell(&window, "p000"), tight);
+    }
+}
+
+/// With what is on screen not read yet.
+fn unread(fixture: &Fixture, gate: &Gate, count: usize) -> Window {
+    let mut config = fixture.window_config();
+    config.library.decoder = gate.decoder();
+    config.settings.thumbnails_only = true;
+    let mut window = Window::new(config, SMALL, 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the list", |app| app.selection.visible().len() == count);
+    settle(&mut window);
+    window
+}
+
+fn until_read(window: &mut Window, count: usize) {
+    window.until("the photos", |app| app.library.progress() == (count, count));
+    settle(window);
+}
+
+#[test]
+fn shapes_that_become_known_move_nothing_under_a_pressed_pointer() {
+    let gate = Gate::new();
+    let fixture = shaped([TALL; 60], BLUE);
+    let mut window = unread(&fixture, &gate, 60);
+    let usual = cell(&window, "p004");
+    assert!((usual.aspect_ratio() - 1.5).abs() < 0.05, "{usual:?}");
+    let at = usual.center();
+    window.harness.hover_at(at);
+    window.harness.step();
+    // Else it is no click when it ends.
+    let now = window.harness.ctx.input(|input| input.time);
+    window.harness.input_mut().time = Some(now);
+    button(&mut window, at, true);
+    gate.open();
+    until_read(&mut window, 60);
+    assert_eq!(cell(&window, "p004"), usual, "the button is down");
+    button(&mut window, at, false);
+    assert_eq!(window.selected(), ["p004"]);
+    assert_eq!(cell(&window, "p004"), usual, "a double click may follow");
+    window.harness.input_mut().time = None;
+    // Now it can go to its place. The row stays where it was on screen, unless there is
+    // nothing above to scroll to.
+    window.harness.run_steps(12);
+    let now = cell(&window, "p004");
+    assert!((now.aspect_ratio() - 2.0 / 3.0).abs() < 0.05, "{now:?}");
+    window.press(Key::Num3);
+    assert_eq!(window.rating("p004"), Some(Rating::Stars(3)));
+}
+
+#[test]
+fn what_is_looked_at_stays_when_shapes_become_known() {
+    let gate = Gate::new();
+    let fixture = shaped([TALL; 200], BLUE);
+    let mut window = unread(&fixture, &gate, 200);
+    window.click_cell("p000.png", Modifiers::NONE);
+    for _ in 0..12 {
+        window.press(Key::ArrowDown);
+    }
+    // To the middle, where it has room on all sides.
+    for _ in 0..2 {
+        window.press(Key::ArrowUp);
+    }
+    window.harness.event(Event::PointerGone);
+    window.harness.run_steps(12);
+    let name = window.selected().remove(0);
+    let before = cell(&window, &name);
+    gate.open();
+    until_read(&mut window, 200);
+    let after = cell(&window, &name);
+    assert!(after.width() < before.width() - 20.0, "{after:?}");
+    assert!(
+        (after.top() - before.top()).abs() < 1.0,
+        "{before:?} {after:?}"
+    );
+}
+
+#[test]
+fn a_new_crop_gives_the_picture_another_place_without_distorting_it() {
+    let fixture = mixed(12);
+    let mut window = opened(&fixture, SMALL, 12);
+    assert!(cell(&window, "p000").aspect_ratio() > 1.4);
+    fixture.write(
+        "p000.xmp",
+        sidecar(&format!(r#"crs:ProcessVersion="15.4" {CROP}"#)),
+    );
+    window.app().library.refocused();
+    let start = Instant::now();
+    while cell(&window, "p000").aspect_ratio() > 0.8 {
+        assert!(start.elapsed() < LIMIT);
+        window.harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let shape = cell(&window, "p000").aspect_ratio();
+    assert!((shape - 0.75).abs() < 0.03, "{shape}");
+}
+
+/// As with raw files whose preview is of another shape than the photo.
+#[test]
+fn a_picture_of_another_shape_than_its_photo_gets_its_own_place() {
+    let tools = tempfile::tempdir().unwrap();
+    let script = tools.path().join("decoder");
+    // The size of the photo is said to be 800 x 1200, not 1200 x 800.
+    let swap = r#"$| = 1; while (sysread(STDIN, $_, 65536)) {
+        s/\xb0\x04\0\0\x20\x03\0\0/\x20\x03\0\0\xb0\x04\0\0/; print }"#;
+    let text = format!("#!/bin/sh\n'{DECODER}' | perl -e '{swap}'\n");
+    fs::write(&script, text).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let fixture = Fixture::new();
+    for n in 0..3 {
+        let image = picture((1200, 800), BLUE);
+        fixture.write(&format!("p{n:03}.jpg"), jpeg(&image, None));
+    }
+    let mut config = fixture.window_config();
+    config.library.decoder = script;
+    config.settings.thumbnails_only = true;
+    let mut window = Window::new(config, SMALL, 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| app.library.progress() == (3, 3));
+    let id = window.id("p000");
+    assert_eq!(window.app().library.shown_size(id), (800, 1200));
+    settle(&mut window);
+    window.harness.run_steps(12);
+    let shape = cell(&window, "p000").aspect_ratio();
+    assert!((shape - 1.5).abs() < 0.03, "{shape}");
+    let count = window.app().arranged();
+    settle(&mut window);
+    assert_eq!(window.app().arranged(), count);
+}
+
+#[test]
+fn rows_are_laid_out_only_when_something_changes() {
+    let fixture = mixed(60);
+    let mut window = opened(&fixture, SMALL, 60);
+    let before = window.app().arranged();
+    window.press(Key::ArrowRight);
+    window.press(Key::Num4);
+    for _ in 0..5 {
+        window.press(Key::ArrowDown);
+    }
+    settle(&mut window);
+    assert_eq!(window.app().arranged(), before);
+    window.app().settings.thumbnail_size = 300.0;
+    window.harness.run_steps(4);
+    assert_eq!(window.app().arranged(), before + 1);
+}
+
+#[test]
+fn up_and_down_go_to_the_nearest_and_lead_back() {
+    let fixture = mixed(90);
+    let mut window = opened(&fixture, SMALL, 90);
+    for start in ["p001", "p003", "p004"] {
+        window.click_cell(&format!("{start}.png"), Modifiers::NONE);
+        let mut way = vec![start.to_owned()];
+        for _ in 0..6 {
+            let from = cell(&window, way.last().unwrap());
+            window.press(Key::ArrowDown);
+            let name = window.selected().remove(0);
+            let to = cell(&window, &name);
+            assert_ne!(from, to);
+            assert!(!way.contains(&name));
+            way.push(name);
+        }
+        for name in way.iter().rev().skip(1) {
+            window.press(Key::ArrowUp);
+            assert_eq!(window.selected(), [name.as_str()]);
+        }
+    }
+    let mut window = opened(&fixture, SMALL, 90);
+    // The nearest of the row below.
+    window.click_cell("p002.png", Modifiers::NONE);
+    let from = cell(&window, "p002");
+    window.press(Key::ArrowDown);
+    let name = window.selected().remove(0);
+    let to = cell(&window, &name);
+    assert!(
+        to.x_range().contains(from.center().x)
+            || to.x_range().expand(GAP).contains(from.center().x)
+    );
+    // Left and right go through all.
+    window.click_cell("p000.png", Modifiers::NONE);
+    for n in 1..20 {
+        window.press(Key::ArrowRight);
+        assert_eq!(window.selected(), [format!("p{n:03}")]);
+    }
+    window.press_with(Modifiers::SHIFT, Key::ArrowDown);
+    assert!(window.selected().len() > 2);
+    window.press_with(CMD, Key::A);
+    assert_eq!(window.selected().len(), 90);
+}
+
+#[test]
+fn a_click_on_another_photo_begins_anew() {
+    let fixture = mixed(90);
+    let mut window = opened(&fixture, SMALL, 90);
+    let row = rows(&window)[1].clone();
+    let name = |window: &Window, at: Rect| {
+        let cells = cells(window);
+        cells.into_iter().find(|(_, cell)| *cell == at).unwrap().0
+    };
+    let (first, last) = (name(&window, row[0]), name(&window, *row.last().unwrap()));
+    window.click_cell(&format!("{first}.png"), Modifiers::NONE);
+    window.press(Key::ArrowDown);
+    let below = window.selected().remove(0);
+    window.click_cell(&format!("{last}.png"), Modifiers::NONE);
+    window.press(Key::ArrowDown);
+    assert_ne!(window.selected(), [below]);
+    window.press(Key::ArrowUp);
+    assert_eq!(window.selected(), [last]);
+}
+
+#[test]
+fn the_highlight_is_seen_on_light_and_dark_photos() {
+    for color in [[255, 255, 255], [0, 0, 0]] {
+        let fixture = Fixture::new();
+        for name in ["p000", "p001", "p002"] {
+            let image = RgbImage::from_pixel(60, 40, Rgb(color));
+            image.save(fixture.path(&format!("{name}.png"))).unwrap();
+        }
+        let mut window = opened(&fixture, SMALL, 3);
+        window.click_cell("p000.png", Modifiers::NONE);
+        window.click_cell("p001.png", CMD);
+        window.harness.event(Event::PointerGone);
+        window.harness.run_steps(4);
+        let is_line = |[r, g, b]: [u8; 3]| g > 170 && b > 170 && r < 130;
+        let mut wide = |name: &str| {
+            let cell = cell(&window, name);
+            let across = Rect::from_min_size(cell.left_center(), vec2(12.0, 1.0));
+            // Nothing around it, not even a plate.
+            let around = Rect::from_min_size(cell.left_center() - vec2(GAP, 0.0), vec2(GAP, 1.0));
+            let plain = count(&mut window, around, |c| near(c, [0x24; 3]));
+            (count(&mut window, across, is_line), plain)
+        };
+        let (other, focused, none) = (wide("p000"), wide("p001"), wide("p002"));
+        assert_eq!(focused, (4, 4));
+        assert!((1..=2).contains(&other.0) && other.1 == 4, "{other:?}");
+        assert_eq!(none, (0, 4));
+
+        // Under the pointer, a thin one that is not of the color of the photo.
+        let hovered = cell(&window, "p002");
+        window.harness.hover_at(hovered.center());
+        window.harness.run_steps(2);
+        let edge = Rect::from_min_size(hovered.left_center(), vec2(3.0, 1.0));
+        let other = count(&mut window, edge, |c| !near(c, color));
+        assert!((1..=2).contains(&other), "{color:?}: {other}");
+    }
+}
+
+#[test]
+fn a_narrow_picture_keeps_all_its_marks_to_itself() {
+    let fixture = shaped([TALL; 9], [0, 0, 0]);
+    fixture.write("p001.xmp", sidecar(r#"xmp:Rating="5" xmp:Label="Red""#));
+    let mut window = opened(&fixture, SMALL, 9);
+    window.app().settings.thumbnail_size = 130.0;
+    window.harness.run_steps(6);
+    let marked = cell(&window, "p001");
+    assert!(marked.width() < 80.0, "{marked:?}");
+    let middle = marked.shrink2(vec2(0.0, 20.0));
+    let white = |color: [u8; 3]| color.iter().all(|&v| v > 200);
+    for beside in ["p000", "p002"] {
+        let beside = cell(&window, beside);
+        assert_eq!(count(&mut window, beside, white), 0);
+    }
+    assert!(count(&mut window, marked, white) > 60);
+    let red = |[r, g, b]: [u8; 3]| r > 150 && g < 110 && b < 110;
+    assert!(count(&mut window, middle.union(marked), red) > 40);
+}
+
+/// Then p000 is alone, and p001 to p004 are a stack.
+fn stacked() -> Fixture {
+    let fixture = Fixture::new();
+    for (n, millis) in [0, 9000, 9200, 9400, 9600, 30_000].into_iter().enumerate() {
+        let image = RgbImage::from_pixel(60, 40, Rgb(BLUE));
+        let bytes = jpeg(&image, Some(Exif::at(millis).bytes()));
+        fixture.write(&format!("p{n:03}.jpg"), bytes);
+    }
+    fixture
+}
+
+#[test]
+fn a_stack_looks_like_one_and_opens() {
+    let fixture = stacked();
+    let mut config = fixture.window_config();
+    config.settings.thumbnails_only = true;
+    let mut window = Window::new(config, LARGE, 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the stack", |app| {
+        app.library.progress() == (6, 6) && app.selection.visible().len() == 3
+    });
+    settle(&mut window);
+    let closed = cell(&window, "p001");
+    // Two sheets above it, within its own place.
+    let above = Rect::from_min_size(closed.center_top(), vec2(1.0, 5.0));
+    assert_eq!(count(&mut window, above, |c| near(c, BLUE)), 0);
+    let alone = cell(&window, "p000");
+    let above = Rect::from_min_size(alone.center_top(), vec2(1.0, 5.0));
+    assert_eq!(count(&mut window, above, |c| near(c, BLUE)), 5);
+    window.click("Open the stack of 4 at “p001.jpg”");
+    assert_eq!(cells(&window).len(), 6);
+    let (one, next) = (cell(&window, "p001"), cell(&window, "p002"));
+    // Joined in the gap between them.
+    let gap = Rect::from_min_max(one.right_top(), next.left_bottom());
+    let ground = count(&mut window, gap, |c| near(c, [0x2f; 3]) && c != [0x24; 3]);
+    assert!(ground as f32 > one.height() * 3.0, "{ground}");
+    window.click("Close the stack of 4 at “p001.jpg”");
+    assert_eq!(cells(&window).len(), 3);
+}
+
+#[test]
+fn folders_are_small_and_before_the_photos() {
+    let fixture = mixed(12);
+    for name in ["Out", "Picks", "Third"] {
+        fs::create_dir(fixture.path(name)).unwrap();
+    }
+    let mut window = opened(&fixture, LARGE, 12);
+    let folder = |window: &Window, name: &str| window.cell(&format!("{name}, folder")).rect();
+    let (out, picks) = (folder(&window, "Out"), folder(&window, "Picks"));
+    assert!(out.height() < 45.0 && out.top() == picks.top());
+    let first = cell(&window, "p000");
+    assert!((first.top() - out.bottom() - GAP).abs() < 0.01);
+    // The arrows go on from the folders to the photos and back.
+    window.click_cell("Picks, folder", Modifiers::NONE);
+    window.press(Key::ArrowDown);
+    assert_eq!(window.selected().len(), 1);
+    window.press(Key::ArrowUp);
+    assert_eq!(window.focused_tile().as_deref(), Some("Picks"));
+
+    // A photo is dragged there.
+    window.harness.run_steps(30);
+    let from = cell(&window, "p003").center();
+    window.harness.hover_at(from);
+    button(&mut window, from, true);
+    window.harness.hover_at(from - vec2(20.0, 20.0));
+    window.harness.run_steps(2);
+    window.harness.hover_at(out.center());
+    window.harness.run_steps(3);
+    button(&mut window, out.center(), false);
+    window.until("the move", |app| app.library.photos().len() == 11);
+    assert!(fixture.path("Out/p003.png").is_file());
+}
+
+#[test]
+fn a_panorama_gets_a_larger_image() {
+    let fixture = shaped([WIDE, WIDE], BLUE);
+    let wide = picture((2000, 200), BLUE);
+    fixture.write("p002.jpg", jpeg(&wide, None));
+    let mut window = opened(&fixture, vec2(1900.0, 900.0), 3);
+    let cell = cell(&window, "p002");
+    assert!(cell.width() > 1100.0, "{cell:?}");
+    let (wide, usual) = (window.id("p002"), window.id("p000"));
+    window.until("the image", |app| {
+        app.library.has_image(wide, Size::Large, Look::Edited)
+    });
+    let library = &mut window.app().library;
+    assert!(!library.has_image(usual, Size::Large, Look::Edited));
+}
+
+#[test]
+fn a_menu_and_a_drag_keep_the_pictures_where_they_are() {
+    for is_drag in [false, true] {
+        let gate = Gate::new();
+        let fixture = shaped([TALL; 60], BLUE);
+        let mut window = unread(&fixture, &gate, 60);
+        let usual = cell(&window, "p004");
+        if is_drag {
+            window.harness.hover_at(usual.center());
+            button(&mut window, usual.center(), true);
+            window.harness.hover_at(usual.center() + vec2(30.0, 10.0));
+            window.harness.run_steps(2);
+        } else {
+            window.right_click("p004.png");
+            window.harness.run_steps(12);
+        }
+        assert_eq!(Popup::is_any_open(&window.harness.ctx), !is_drag);
+        gate.open();
+        until_read(&mut window, 60);
+        window.harness.run_steps(12);
+        assert_eq!(cell(&window, "p004"), usual, "{is_drag}");
+        window.press(Key::Escape);
+        if is_drag {
+            button(&mut window, usual.center(), false);
+        }
+        window.harness.run_steps(16);
+        assert!(cell(&window, "p004").aspect_ratio() < 0.8, "{is_drag}");
+    }
+}
+
+#[test]
+fn a_photo_far_down_is_opened_with_a_double_click() {
+    let fixture = mixed(90);
+    let mut window = opened(&fixture, SMALL, 90);
+    window.click_cell("p000.png", Modifiers::NONE);
+    for _ in 0..12 {
+        window.press(Key::ArrowDown);
+    }
+    settle(&mut window);
+    let rows = rows(&window);
+    let mut on_screen = rows.iter().filter(|row| row[0].bottom() < SMALL.y - 34.0);
+    let at = on_screen.next_back().unwrap().last().unwrap().center();
+    let cells = cells(&window);
+    let name = &cells.iter().find(|(_, cell)| cell.contains(at)).unwrap().0;
+    window.harness.hover_at(at);
+    window.harness.step();
+    let slowly = |options: &mut Options| options.input_options.max_double_click_delay = 1.0;
+    window.harness.ctx.options_mut(slowly);
+    for pressed in [true, false, true, false] {
+        button(&mut window, at, pressed);
+    }
+    window.harness.run_steps(3);
+    assert_eq!(window.selected(), [name.as_str()]);
+    assert!(window.app().mode == Mode::Loupe, "it is not open");
+}
+
+#[test]
+fn what_is_on_screen_is_read_first() {
+    let tools = tempfile::tempdir().unwrap();
+    let (script, requests) = (tools.path().join("decoder"), tools.path().join("requests"));
+    let open = tools.path().join("open");
+    // Writes down what it is asked, once the test lets it.
+    let wait = format!("while [ ! -e '{}' ]; do sleep 0.02; done", open.display());
+    let write = format!("tee -a '{}' | '{DECODER}'", requests.display());
+    fs::write(&script, format!("#!/bin/sh\n{wait}\n{write}\n")).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fixture = mixed(300);
+    let mut config = fixture.window_config();
+    config.library.decoder = script;
+    config.settings.thumbnails_only = true;
+    let mut window = Window::new(config, SMALL, 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the list", |app| app.selection.visible().len() == 300);
+    settle(&mut window);
+    window.harness.hover_at(Pos2::new(400.0, 400.0));
+    for _ in 0..40 {
+        window.harness.event(Event::MouseWheel {
+            source: MouseWheelSource::Trackpad,
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, -200.0),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        });
+        window.harness.step();
+    }
+    settle(&mut window);
+    let seen = cells(&window);
+    assert!(seen[0].0.as_str() > "p060", "{seen:?}");
+    fs::write(&open, "").unwrap();
+    window.until("the photos", |app| app.library.progress() == (300, 300));
+    let requests = fs::read(&requests).unwrap();
+    let first = |name: &str| {
+        let mut parts = requests.windows(name.len());
+        parts.position(|part| part == name.as_bytes()).unwrap()
+    };
+    // Those at the start may have been on their way already.
+    let far = ["p045.png", "p298.png"]
+        .map(first)
+        .into_iter()
+        .min()
+        .unwrap();
+    for (name, _) in &seen {
+        assert!(first(&format!("{name}.png")) < far, "{name}");
+    }
+}
+
+fn show_strip(window: &mut Window) {
+    window.click("Filmstrip");
+    settle(window);
+}
+
+#[test]
+fn the_strip_is_one_row_of_whole_pictures() {
+    let fixture = mixed(40);
+    let mut window = opened(&fixture, LARGE, 40);
+    window.app().settings.strip_size = 180.0;
+    show_strip(&mut window);
+    let strip = cells(&window);
+    assert!(strip.len() > 5);
+    for (n, (_, cell)) in strip.iter().enumerate().take(6) {
+        let (width, height) = MIXED[n];
+        let expected = cell.height() * width as f32 / height as f32;
+        assert!((cell.width() - expected).abs() < 1.6, "{n}: {cell:?}");
+        assert_eq!(cell.top(), strip[0].1.top());
+    }
+    for pair in strip.windows(2) {
+        assert!((pair[1].1.left() - pair[0].1.right() - GAP).abs() < 0.01);
+    }
+    let low = strip[0].1.height();
+    // The slider is for its height. The highlighted photo stays in view.
+    for _ in 0..15 {
+        window.press(Key::ArrowRight);
+    }
+    assert_eq!(window.selected(), ["p015"]);
+    window.app().settings.strip_size = 260.0;
+    window.harness.run_steps(4);
+    let cell = cell(&window, "p015");
+    assert!(cell.height() > low + 30.0);
+    assert!(cell.left() >= strip[0].1.left() && cell.right() < LARGE.x);
+    assert_eq!(window.app().settings.view, View::Filmstrip);
+}
+
+#[test]
+fn shapes_known_later_keep_the_place_in_the_strip() {
+    let gate = Gate::new();
+    let fixture = shaped([TALL; 60], BLUE);
+    let mut window = unread(&fixture, &gate, 60);
+    show_strip(&mut window);
+    for _ in 0..20 {
+        window.press(Key::ArrowRight);
+    }
+    let before = cell(&window, "p020");
+    gate.open();
+    until_read(&mut window, 60);
+    let after = cell(&window, "p020");
+    assert!(after.width() < before.width() - 20.0);
+    assert!(
+        (after.left() - before.left()).abs() < 1.0,
+        "{before:?} {after:?}"
+    );
+}
+
+/// Made-up pictures of many shapes with a sky and a ground, in many states, among them
+/// two bursts.
+fn scenery(count: u32) -> Fixture {
+    let fixture = Fixture::new();
+    for n in 0..count {
+        let (width, height) = match n % 11 {
+            2 | 7 => (800, 1200),
+            4 => (900, 900),
+            9 => (1600, 900),
+            _ if n == 17 => (2000, 240),
+            _ if n == 21 => (160, 1200),
+            _ => (1200, 800),
+        };
+        let hue = (n * 47 % 200) as u8;
+        let image = RgbImage::from_fn(width, height, |x, y| {
+            let light = (y * 160 / height) as u8;
+            let from_sun = (x as f32 - width as f32 * 0.7).hypot(y as f32 - height as f32 * 0.3);
+            let color = if from_sun < 90.0 {
+                [255, 246, 220]
+            } else if y > height * 2 / 3 {
+                [60 + hue / 3, 110, 50 + light / 4]
+            } else {
+                [
+                    light + hue / 4,
+                    90 + light / 2,
+                    220 - (x * 60 / width) as u8,
+                ]
+            };
+            Rgb(match n % 7 {
+                4 => color.map(|v| v / 6),
+                5 => color.map(|v| 225 + v / 9),
+                _ => color,
+            })
+        });
+        let millis = match n {
+            3..=5 => 6000 + (n - 3) * 200,
+            10..=14 => 20_000 + (n - 10) * 200,
+            _ => n * 2000,
+        };
+        let bytes = jpeg(&image, Some(Exif::at(millis).bytes()));
+        fixture.write(&format!("p{n:03}.jpg"), bytes);
+        let attributes = match n % 9 {
+            0 => r#"xmp:Rating="5""#,
+            1 => r#"xmp:Rating="3" xmp:Label="Green""#,
+            2 => r#"xmp:Rating="5" xmp:Label="Red""#,
+            3 => r#"xmp:Rating="4""#,
+            6 => r#"xmp:Rating="-1""#,
+            7 => r#"xmp:Label="Purple""#,
+            _ => continue,
+        };
+        fixture.write(&format!("p{n:03}.xmp"), sidecar(attributes));
+    }
+    fixture.write("p008.jpg", "no photo");
+    for name in ["Selects", "Panoramas and other wide pictures"] {
+        fs::create_dir(fixture.path(name)).unwrap();
+    }
+    fixture
+}
+
+fn save(window: &mut Window, name: &str) {
+    settle(window);
+    window.harness.run_ok();
+    settle(window);
+    let folder = PathBuf::from(std::env::var_os("CULLER_FRAMES").expect("CULLER_FRAMES"));
+    fs::create_dir_all(&folder).unwrap();
+    let image = window.harness.render().unwrap();
+    image.save(folder.join(format!("{name}.png"))).unwrap();
+}
+
+/// `CULLER_FRAMES=<folder> cargo test -p culler-app --test tight -- --ignored`
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn frames_of_pictures_close_together() {
+    let fixture = scenery(60);
+    for size in [SMALL, LARGE] {
+        for scale in [1.0, 2.0] {
+            let mut config = fixture.window_config();
+            config.settings.thumbnails_only = true;
+            config.settings.view = View::Gallery;
+            config.settings.thumbnail_size = 200.0;
+            let mut window = Window::new(config, size, scale);
+            window.app().open(fixture.folder.path().to_owned());
+            window.until("the photos", |app| app.library.progress() == (60, 60));
+            settle(&mut window);
+            let name = |what: &str| format!("{what}-{}-{scale}x", size.x);
+            let label = |window: &Window, name: &str| {
+                let cells = window.harness.query_all_by_role(Role::ListBoxOption);
+                let labels = cells.filter_map(|cell| cell.accesskit_node().label());
+                labels
+                    .into_iter()
+                    .find(|label| label.starts_with(name))
+                    .unwrap()
+            };
+            for (n, photo) in ["p001", "p002", "p003", "p006", "p000"].iter().enumerate() {
+                let text = label(&window, photo);
+                window.click_cell(&text, if n == 0 { Modifiers::NONE } else { CMD });
+            }
+            window.harness.event(Event::PointerGone);
+            save(&mut window, &name("tight"));
+            let stack = window.harness.get_by_label_contains("Open the stack of 3");
+            stack.click();
+            window.harness.run_steps(3);
+            window.app().settings.thumbnail_size = 130.0;
+            window.harness.event(Event::PointerGone);
+            save(&mut window, &name("tight-small"));
+            window.app().settings.thumbnail_size = 330.0;
+            save(&mut window, &name("tight-large"));
+            window.click("Filmstrip");
+            window.harness.event(Event::PointerGone);
+            save(&mut window, &name("tight-strip"));
+        }
+    }
+}

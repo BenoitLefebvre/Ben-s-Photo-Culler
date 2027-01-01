@@ -86,12 +86,11 @@ fn pixels(window: &mut Window, area: Rect, is_so: impl Fn([u8; 3]) -> bool) -> u
     .count()
 }
 
-/// The part of the cell of `name` where only the picture is.
+/// The picture of `name`, without its edge.
 fn inside(window: &Window, name: &str) -> Rect {
     let cell = cell(window, name);
-    let height = cell.height() - 14.0;
     let shape = if name == "b" { 2.0 / 3.0 } else { 1.5 };
-    let width = (height * shape).min(cell.width() - 14.0);
+    let width = (cell.height() * shape).min(cell.width());
     Rect::from_center_size(cell.center(), vec2(width, width / shape)).shrink(2.0)
 }
 
@@ -346,7 +345,9 @@ fn the_line_around_a_selected_stack_is_whole() {
     window.click_cell("s0.jpg, closed stack of 4 photos", Modifiers::NONE);
     let cell = cell(&window, "s0");
     let middle = cell.center().y - 20.0..=cell.center().y + 20.0;
-    let line = Rect::from_x_y_ranges(cell.right() - 2.5..=cell.right() - 0.5, middle);
+    // The other photos of the stack look out behind it.
+    let edge = cell.right() - 5.0;
+    let line = Rect::from_x_y_ranges(edge - 3.5..=edge - 0.5, middle);
     // Blue and green, and much less red.
     let is_line = |[r, g, b]: [u8; 3]| g > 150 && b > 150 && r < 130;
     let count = pixels(&mut window, line, is_line);
