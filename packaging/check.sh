@@ -220,7 +220,10 @@ my $id = 0;
 # Asks for a whole image. Gives the kind of the reply and its content.
 sub ask {
     my ($code, $path) = @_;
-    my $body = pack("Q<CVC", ++$id, $code, 0, 0) . $path;
+    my $body = pack("Q<CVC", ++$id, $code, 0, 0);
+    # The most bytes that decoding may take.
+    $body .= pack("Q<", 1 << 30) if $code == 1;
+    $body .= $path;
     print $to pack("V", length $body), $body;
     $to->flush;
     my $reply = get(unpack "V", get(4));
