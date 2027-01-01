@@ -79,29 +79,9 @@ for library in "$contents"/Frameworks/*.dylib; do
     grep -q "^$(basename "$library"): " "$licenses/Libraries.txt" 2>/dev/null ||
         fault "Libraries.txt does not name $(basename "$library")"
 done
-# Lines are "name, license, more", in Crates.txt between the heading and the
-# first text; any other line there is a fault as well. With a part that is under
-# the GPL alone, the app could not be had under any other license. "GPL or
-# something else" is fine.
 while IFS= read -r line; do
     fault "$line"
-done < <(/usr/bin/perl -ne '
-    next if $ARGV =~ /Crates\.txt$/ ? $. == 1 || !/\S/ : !/^\S+\.dylib: /;
-    last if /^-{80}$/;
-    unless (/^\S+(?:: \S+)? [^ ,]+, ([^,]*), \S/) {
-        print "cannot read this line about licenses: $_";
-        next;
-    }
-    my $terms = $1;
-    my $free = $terms !~ /^\s*$|NOASSERTION|NONE/;
-    if ($terms =~ /\bA?GPL/) {
-        # Brackets would need more than this.
-        $free &&= $terms !~ /[()]/ && grep { !/\bA?GPL/ } split m{ OR |/}, $terms;
-    }
-    print "under the GPL alone, or under no known license: $_" unless $free;
-} continue {
-    close ARGV if eof;
-' "$licenses"/Libraries.txt "$licenses"/Crates.txt)
+done < <("$here/check-licenses.pl" "$licenses"/Libraries.txt "$licenses"/Crates.txt)
 
 # --- Signature and description ---
 

@@ -24,4 +24,5 @@ not part of it: give a version that you changed another name and another icon.
 ## Libraries
 
 The app contains libraries by others, each under its own license. The texts are
-inside the app, in `Contents/Resources/Licenses`.
+inside the app, in `Contents/Resources/Licenses` on a Mac and in the folder
+`Licenses` on Windows and Linux.

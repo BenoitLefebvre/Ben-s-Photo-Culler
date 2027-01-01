@@ -1,6 +1,6 @@
 # Ben's Photo Culler
 
-A Mac app for choosing the best photos of a shoot. Open a folder, look through
+An app for macOS, Windows and Linux for choosing the best photos of a shoot. Open a folder, look through
 the photos, and give them stars, color labels or a reject mark from the
 keyboard. There is nothing to import first.
 
@@ -13,41 +13,45 @@ keyboard. There is nothing to import first.
 
 The app is still being built. This page describes what works now.
 
-## Build and run
+## Install
 
-There is no ready-made app to download yet, so it has to be built once. You
-need a Mac with Apple silicon and [Homebrew](https://brew.sh).
+Each release has a download for every system. None is signed by a company that
+Windows or macOS knows, so both warn you before the first start.
 
-1. Open Terminal and install what the app is built with. Rust has to be version
-   1.100 or later.
+- **Mac with Apple silicon:** drag the app into Applications. macOS refuses it
+  until you allow it in System Settings > Privacy & Security.
+- **Windows 10 or later, 64-bit:** unpack the whole `.zip` into a folder of its
+  own and open "Ben's Photo Culler" in it. If Windows shows "Windows protected your
+  PC", choose "More info" and "Run anyway".
+- **Linux, 64-bit (x86_64):** unpack the `.tar.gz` and start `culler-app` in it.
+  `add-to-menu.sh` adds the app to the menu. It needs a system at least as new as
+  Ubuntu 22.04, Debian 12 or Fedora 36, a graphics driver with Vulkan or OpenGL,
+  and the desktop portal of GNOME or KDE to choose folders.
 
-   ```
-   xcode-select --install
-   brew install rust libraw libheif pkgconf
-   ```
+The files of a folder belong together: the app needs the others beside it.
 
-2. In the folder of this project, build the app. The first time takes several
-   minutes.
-
-   ```
-   cargo build --release
-   ```
-
-3. Start it:
-
-   ```
-   target/release/culler-app
-   ```
-
-Build with the command above rather than `cargo run`, which leaves out
-`culler-decoder`, the helper program that opens the photos. The two have to stay
-in the same folder.
-
-If a folder cannot be read, macOS may be blocking access. You can allow it in
-System Settings > Privacy & Security > Files and Folders.
+If a folder cannot be read on a Mac, macOS may be blocking access. You can allow it
+in System Settings > Privacy & Security > Files and Folders.
 
 **Run only one copy at a time.** Two copies overwrite each other's settings,
 favorites included.
+
+## What is different on Windows and Linux
+
+The app was made on a Mac and tested there with real shoots. The versions for
+Windows and Linux are new. Try them with copies of photos first.
+
+- Ctrl takes the place of Cmd in this text, and the Recycle Bin that of the Trash
+  on Windows.
+- On FAT and exFAT drives, which most memory cards are, nothing is moved, copied
+  to, renamed or put in the Trash, because files cannot be told apart safely there.
+  Ratings work.
+- Photos cannot be dragged into other apps. Dragging to folders in the window
+  works.
+- Colors are made for an ordinary (sRGB) display. On one that shows more colors,
+  photos may look too strong.
+- On Windows, "Undo" does not bring photos back from the Recycle Bin. File Explorer
+  does.
 
 ## Finding your way
 
@@ -153,7 +157,8 @@ writes only:
   such as Lightroom's edits, stays as it was. While saving, there is a hidden
   temporary file beside it for a moment.
 - **Its settings,** in `Library/Application Support/BenPhotoCuller` in your home
-  folder.
+  folder on a Mac, in `%APPDATA%\BenPhotoCuller` on Windows, and in
+  `~/.config/BenPhotoCuller` on Linux.
 - **A note in the same place,** if some ratings could not be saved when the app
   closed. The next start shows it.
 - **A note about work on files,** also there, while photos are moved, copied,
@@ -215,7 +220,20 @@ folder nor any photo.
 
 ## For developers
 
-`cargo test --workspace` runs the tests. The design is in
+The app needs Rust 1.100 or later. Build it with `cargo build --release` rather
+than `cargo run`, which leaves out `culler-decoder`, the helper program that opens
+the photos. The two have to stay in the same folder. Then start
+`target/release/culler-app`.
+
+- **macOS:** `xcode-select --install`, then
+  `brew install rust libraw libheif pkgconf`.
+- **Windows and Linux:** the C libraries are built first, with
+  `packaging/native.sh native`. The
+  [workflow](.github/workflows/build.yml) shows which tools that takes, and what to
+  set afterwards.
+
+`cargo test --workspace` runs the tests, and [packaging](packaging/README.md) tells
+how the downloads are made. The design is in
 [docs/superpowers/specs](docs/superpowers/specs).
 
 ## License

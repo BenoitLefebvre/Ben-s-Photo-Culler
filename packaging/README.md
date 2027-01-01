@@ -1,4 +1,9 @@
-# Install
+# Packages
+
+`bundle.sh` makes the app for macOS, as told here first. Windows and Linux have a
+part of their own at the end.
+
+## macOS
 
 This makes "Ben's Photo Culler.app" for the Mac it is built on.
 
@@ -107,3 +112,30 @@ code of that version along with it. The sources of the libraries are named in
 
 It is not notarized, so other Macs refuse it until their user allows it in
 System Settings, Privacy & Security.
+
+## Windows and Linux
+
+GitHub builds these: `.github/workflows/build.yml` runs on branches named
+`lane-port-*`, or when started by hand, and keeps the packages for 14 days with the
+run. Nothing is signed.
+
+- `native.sh` builds the C libraries from their official sources, each in a fixed
+  version and with its SHA-256 checked. libheif is as small as in the app for macOS.
+  For a newer version, change the number and the SHA-256 there.
+- `package.sh` builds the programs and puts them into `target/package/` with the
+  libraries and licenses: a `.zip` for Windows, a `.tar.gz` for Linux.
+- `check-package.sh` stops it if a program needs something that is neither in the
+  package nor part of the system, if a license is missing, or if the package would
+  need a newer Linux than the README says.
+
+The workflow then unpacks the result elsewhere, decodes a made-up JPEG, HEIC, AVIF
+and DNG with its helper, and opens the app with them. The picture of the window is
+beside the package.
+
+Linux programs need the glibc of the system they were built on, or a later one, so
+they are built on the oldest one that GitHub has. On Windows, the runtime of
+Microsoft's compiler is inside the programs and libraries: the GPL does not let a
+package bring it as DLLs. For the same reason LibRaw uses LLVM's OpenMP library there,
+`libomp.dll`, and not Microsoft's.
+
+To put in another build of a library, see `Licenses/Sources.txt` in the package.
