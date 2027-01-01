@@ -44,7 +44,14 @@ unpack() {
     shift 5
     fetch "$sum" "$url"
     mkdir "$work/$name"
-    tar -xf "$out/downloads/${url##*/}" -C "$work/$name" --strip-components 1
+    # Not every tar on Windows can read .xz, but Python can.
+    case $url in
+    *.xz) "$python" -c 'import lzma, shutil, sys
+shutil.copyfileobj(lzma.open(sys.argv[1]), sys.stdout.buffer)' "$out/downloads/${url##*/}" ;;
+    *) cat "$out/downloads/${url##*/}" ;;
+    esac >"$work/$name.tar"
+    tar -xf "$work/$name.tar" -C "$work/$name" --strip-components 1
+    rm "$work/$name.tar"
     mkdir -p "$out/licenses/$name"
     for text in "$@"; do
         cp "$work/$name/$text" "$out/licenses/$name/"
@@ -146,8 +153,8 @@ unpack libde265 1.1.3 LGPL-3.0-or-later \
     https://github.com/strukturag/libde265/releases/download/v1.1.3/libde265-1.1.3.tar.gz COPYING
 build libde265 "$work/libde265" -DENABLE_SDL=OFF
 
-unpack dav1d 1.6.0 BSD-2-Clause 5df52713ac44bb3465aa423ff6000974a783ff09d6b0bff4099488ea30bdc061 \
-    https://code.videolan.org/videolan/dav1d/-/archive/1.6.0/dav1d-1.6.0.tar.bz2 COPYING
+unpack dav1d 1.6.0 BSD-2-Clause bf6e056c1260cd0de03bacc41a49c738809750c7c3544ec2629070dc512562b7 \
+    https://downloads.videolan.org/pub/videolan/dav1d/1.6.0/dav1d-1.6.0.tar.xz COPYING
 "$python" "$work/meson-1.13.1/meson.py" setup "$work/dav1d-build" "$work/dav1d" \
     --prefix "$prefix" --libdir lib --buildtype release --default-library shared \
     -Denable_tools=false -Denable_tests=false -Db_vscrt=mt
