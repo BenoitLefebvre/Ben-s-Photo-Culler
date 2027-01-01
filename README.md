@@ -177,7 +177,9 @@ move in any case.
 - **Undo:** Cmd + Z takes back moving, copying, renaming and the Trash, as long as
   the files have not changed since and the app has not been closed.
 - **If work is cut off,** by a crash or a drive that was pulled out, the next start
-  says so and offers to put it right.
+  puts the files right by itself and says so. If it cannot, it says where the
+  files are, and you can try again or leave them as they are. Until then, some
+  photos can have "(renaming)" in their names.
 - **Lightroom Classic** loses track of photos that are moved or renamed outside of
   it. Do that before you import them.
 
@@ -207,14 +209,20 @@ writes only:
 - **A note in the same place,** if some ratings could not be saved when the app
   closed. The next start shows it.
 - **A note about work on files,** also there, while photos are moved, copied,
-  renamed or put in the Trash. If that is cut off, the next start offers to put it
-  right.
+  renamed or put in the Trash. If that is cut off, the next start
+  puts the files right by itself and says so.
+- **A note about ratings** given to photos that are on their way just then, also
+  there, with a `.lock` file beside it.
+- **Copies to another drive** are written under a hidden name that ends in
+  `.culler-tmp`, and get their own name once they are complete.
 
 Thumbnails are kept in memory only, so they are made again after each start.
 
 A RAW file and a JPEG or HEIC with the same name are shown as one photo and
 rated together. If a sidecar is damaged, or larger than 64 MB, the app leaves it
-alone, puts a warning on the photo and does not save ratings for it.
+alone, puts a warning on the photo and does not save ratings for it. If
+several photos have the name of that sidecar, this holds for each of them that has
+none of its own.
 If a rating cannot be saved, for example on a read-only drive, a message says so
 and the old rating comes back.
 
