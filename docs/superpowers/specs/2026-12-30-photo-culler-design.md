@@ -258,6 +258,7 @@ Requested by the user: open photos in other apps, drag them out, create folders,
 - A malformed sidecar is never overwritten: the photo shows a warning and rating it is refused with the reason. A failed save (read-only or full disk) shows a persistent error and restores the previous rating on screen.
 - Originals are never modified. Consequence: Adobe apps normally keep metadata for JPEG, DNG, TIFF and PSD inside the file, so ratings written to a sidecar for those formats may not carry over. The help text says so.
 - Folder watching picks up sidecars changed by other apps.
+- **Refresh button** (requested by the user): a round arrow at the right end of the path bar, also Cmd+R, for what watching misses, as on network drives. It reads the open folder again: new, changed and missing photos, all sidecars, photos that could not be read before, the folders in the tree that are open, and which drives and favorites are there. Calls: what has not changed on the disk keeps its picture, so nothing flickers; the highlighted and selected photos, filters, sorting, stacks and place in the list stay; ratings that wait to be saved are never lost or replaced by older ones from the disk; the arrow turns while it works, and a second click then does nothing; at the end the status bar says "Folder refreshed" with what was found, such as "2 new, 1 changed, 1 gone", or "Folder refreshed. Nothing has changed."; if the folder cannot be read, the usual message for that appears and the photos shown stay.
 
 ## Image pipeline
 
