@@ -111,6 +111,12 @@ impl Problem {
 /// is no file, or the drive has no times.
 pub(super) type Content = (XmpData, Option<Seen>);
 
+/// What a save has written, and what was there before: nothing if there was no file.
+pub(super) struct Written {
+    pub content: Content,
+    pub replaced: XmpData,
+}
+
 /// Reads a sidecar for display. Waits a little if another app seems to be
 /// writing it.
 pub(super) fn load(
@@ -162,8 +168,8 @@ pub(super) fn save(
     change: &Change,
     empty_age: Duration,
     hook: &dyn Fn(Step),
-) -> Result<Content, Problem> {
-    let content =
+) -> Result<Written, Problem> {
+    let written =
         try_save(path, owner, change, empty_age, hook).map_err(|problem| match problem {
             Problem::Io(error) if error.kind() == ErrorKind::NotFound && folder(path).is_dir() => {
                 Problem::TemporaryGone
@@ -171,7 +177,7 @@ pub(super) fn save(
             other => other,
         })?;
     remove_leftovers(path);
-    Ok(content)
+    Ok(written)
 }
 
 fn try_save(
@@ -180,7 +186,7 @@ fn try_save(
     change: &Change,
     empty_age: Duration,
     hook: &dyn Fn(Step),
-) -> Result<Content, Problem> {
+) -> Result<Written, Problem> {
     let mut problem = Problem::Busy;
     let mut was_gone = false;
     for attempt in 0..ATTEMPTS {
@@ -199,9 +205,11 @@ fn try_save(
         problem = Problem::Busy;
         let now = Local::now().to_rfc3339_opts(SecondsFormat::Secs, false);
         // The owner is checked on the bytes that are replaced, and no others.
-        let new = check_owner(bytes, owner)
-            .and_then(|()| Ok(apply(bytes, change, &now, &owner.extension.to_uppercase())?));
-        let new = match new {
+        let new = check_owner(bytes, owner).and_then(|replaced| {
+            let extension = owner.extension.to_uppercase();
+            Ok((apply(bytes, change, &now, &extension)?, replaced))
+        });
+        let (new, replaced) = match new {
             Ok(new) => new,
             // Another app may have been halfway through writing it.
             Err(_)
@@ -234,16 +242,19 @@ fn try_save(
             // Makes the new name survive a power cut. The file is complete
             // either way, and some drives do not offer this.
             let _ = File::open(folder(path)).and_then(|folder| folder.sync_all());
-            return Ok((data, stamp.and_then(|stamp| stamp.seen())));
+            let content = (data, stamp.and_then(|stamp| stamp.seen()));
+            return Ok(Written { content, replaced });
         }
     }
     Err(problem)
 }
 
-fn check_owner(bytes: Option<&[u8]>, owner: &Owner) -> Result<(), Problem> {
-    match bytes {
-        Some(bytes) if !owner.owns(&parse(bytes)?) => Err(Problem::Foreign),
-        _ => Ok(()),
+/// What is in the sidecar, if it is the photo's own.
+fn check_owner(bytes: Option<&[u8]>, owner: &Owner) -> Result<XmpData, Problem> {
+    let data = bytes.map(parse).transpose()?.unwrap_or_default();
+    match owner.owns(&data) {
+        true => Ok(data),
+        false => Err(Problem::Foreign),
     }
 }
 
@@ -569,7 +580,7 @@ mod tests {
         age: Duration,
         hook: &dyn Fn(Step),
     ) -> Result<XmpData, Problem> {
-        super::save(path, owner, change, age, hook).map(|(data, _)| data)
+        super::save(path, owner, change, age, hook).map(|written| written.content.0)
     }
 
     #[test]
@@ -578,7 +589,8 @@ mod tests {
         let path = sidecar(folder.path());
         assert_eq!(super::read(&path, AGE).unwrap().1, None);
         for _ in 0..2 {
-            let (_, saved) = super::save(&path, &owner(), &FIVE, AGE, &|_| {}).unwrap();
+            let written = super::save(&path, &owner(), &FIVE, AGE, &|_| {}).unwrap();
+            let (_, saved) = written.content;
             let now = fs::metadata(&path).unwrap();
             let seen = saved.unwrap();
             assert_eq!(

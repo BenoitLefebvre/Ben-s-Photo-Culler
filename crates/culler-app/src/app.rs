@@ -1074,10 +1074,10 @@ impl CullerApp {
         };
         let text = found_text(&found);
         // There is no status bar there.
-        if self.is_full_screen() {
-            self.say(Said::Text(text.clone()));
+        match self.is_full_screen() {
+            true => self.say(Said::Text(text)),
+            false => self.news = Some(News { text, since: None }),
         }
-        self.news = Some(News { text, since: None });
     }
 
     fn notice_focus(&mut self, ctx: &egui::Context) {

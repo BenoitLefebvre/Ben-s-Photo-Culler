@@ -328,6 +328,32 @@ fn a_rating_given_meanwhile_wins_and_nothing_else_is_written() {
     assert!(app.library.errors().is_empty());
 }
 
+#[test]
+fn a_sidecar_changed_outside_counts_also_while_a_rating_is_saved() {
+    let fixture = Fixture::with(&["a.png"]);
+    let path = fixture.write("a.xmp", sidecar(r#"xmp:Rating="1""#));
+    let mut app = fixture.open_with(unwatched(&fixture));
+    let ids = app.loaded(1);
+    for round in 0..10 {
+        let given = 2 + round % 2;
+        // Once beside the rating, and once the rating itself, which is replaced.
+        let (text, label) = match round % 4 < 2 {
+            true => (format!(r#"xmp:Rating="1" xmp:Label="L{round}""#), true),
+            false => (r#"xmp:Rating="1""#.to_owned(), false),
+        };
+        fixture.write("a.xmp", sidecar(&text));
+        app.library.mark(&ids, rate(given));
+        assert_eq!(refreshed(&mut app), found(0, 1, 0), "{text}");
+        app.until_on_disk(&path, given);
+        assert_eq!(app.rating(ids[0]), Some(Rating::Stars(given)));
+        assert_eq!(app.photo(ids[0]).xmp.label.is_some(), label);
+        // Without that, the rating alone is no change.
+        app.library.mark(&ids, rate(5));
+        assert_eq!(refreshed(&mut app), found(0, 0, 0));
+        app.until_on_disk(&path, 5);
+    }
+}
+
 // When
 
 #[test]
@@ -601,6 +627,26 @@ fn the_key_works_in_every_view() {
     assert!(window.app().is_full_screen());
     check(&mut window, "full screen");
     assert_eq!(window.selected(), ["a"]);
+}
+
+#[test]
+fn what_was_said_in_full_screen_is_not_said_again() {
+    let fixture = Fixture::with(&["a.png"]);
+    let mut window = opened(&fixture, 1);
+    window.press(Key::ArrowRight);
+    window.press(Key::F);
+    assert!(window.app().is_full_screen());
+    window.press_with(CMD, Key::R);
+    window.until_text(NOTHING);
+    let start = Instant::now();
+    while has(&window, NOTHING) {
+        assert!(start.elapsed() < LIMIT);
+        window.harness.step();
+    }
+    window.press(Key::F);
+    assert!(!window.app().is_full_screen());
+    window.harness.run_steps(3);
+    assert!(!has(&window, NOTHING));
 }
 
 #[test]

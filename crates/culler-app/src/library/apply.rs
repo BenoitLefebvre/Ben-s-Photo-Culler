@@ -227,7 +227,9 @@ impl Library {
             }
         }
         if let Some(again) = &mut self.again {
+            // Not one that is gone, and was kept for a change that waits.
             let reread = news.reread.iter().filter_map(id);
+            let reread = reread.filter(|id| self.states.contains_key(id));
             reread.for_each(|id| again.add_changed(id));
         }
         for primary in news.changed {

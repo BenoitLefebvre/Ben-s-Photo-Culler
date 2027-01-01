@@ -72,8 +72,8 @@ pub(super) struct Ratings {
 pub(super) struct News {
     /// Photos to be looked at again.
     pub changed: Vec<PathBuf>,
-    /// Photos whose sidecar was read again and is not as the app left it, or could
-    /// not be read before, or cannot now.
+    /// Photos whose sidecar was found to be not as the app left it, or could not be
+    /// read before, or cannot now.
     pub reread: Vec<PathBuf>,
     /// Photos whose last change was given up.
     pub refused: Vec<PathBuf>,
@@ -441,15 +441,22 @@ impl Ratings {
         let is_newest = change == track.newest;
         let is_moot = change > track.newest;
         match event {
-            SidecarEvent::Loaded { data, seen, .. } => {
+            SidecarEvent::Loaded {
+                data,
+                seen,
+                replaced,
+                ..
+            } => {
                 if !owner.owns(&data) {
                     self.use_own_sidecar(&primary);
                     return;
                 }
                 let before = track.confirmed.take().or(track.earlier.take());
-                let is_other = before.map_or(track.is_unreadable, |before| before != data);
+                // What the app has written itself does not count.
+                let found = replaced.as_deref().unwrap_or(&data);
+                let is_other = before.map_or(track.is_unreadable, |before| before != *found);
                 track.earlier = None;
-                if is_answer && is_other {
+                if is_other {
                     self.news.reread.push(primary.clone());
                 }
                 track.is_answered = true;
@@ -500,8 +507,13 @@ impl Ratings {
                 message,
                 on_disk,
                 seen,
+                replaced,
                 ..
             } if !is_answer => {
+                let before = track.confirmed.as_ref().or(track.earlier.as_ref());
+                if before.zip(replaced.as_deref()).is_some_and(|(a, b)| a != b) {
+                    self.news.reread.push(primary.clone());
+                }
                 if !is_moot {
                     self.news.errors.push(error_line(&primary, &message));
                     let mut change = track.sent.clone();

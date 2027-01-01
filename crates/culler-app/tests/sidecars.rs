@@ -197,6 +197,12 @@ fn the_last_of_many_rapid_saves_wins() {
     assert_eq!(f.names(), ["A.xmp"]);
     // Whatever was merged, the last two events tell the final state.
     let events: Vec<_> = f.events.try_iter().collect();
+    // What was there before depends on how many were merged.
+    let replaced = events.iter().rev().find_map(|event| match event {
+        SidecarEvent::Loaded { replaced, .. } => replaced.clone(),
+        _ => None,
+    });
+    assert!(replaced.is_some());
     let expected = [
         SidecarEvent::Loaded {
             path: path.clone(),
@@ -204,6 +210,7 @@ fn the_last_of_many_rapid_saves_wins() {
             change,
             data: on_disk(&path),
             seen: Some(seen(&path)),
+            replaced,
         },
         SidecarEvent::Saved {
             path,
