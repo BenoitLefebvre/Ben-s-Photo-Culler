@@ -366,7 +366,7 @@ impl Library {
         // will not notice, since it is told of the photo as it is now.
         let is_same = (old.size, old.modified) == (to.size, to.modified);
         for size in [Size::Grid, Size::Large] {
-            for look in [Look::Edited, Look::Original] {
+            for look in [Look::Edited, Look::Original, Look::Developed] {
                 if !is_same {
                     continue;
                 }

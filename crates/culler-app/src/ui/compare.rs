@@ -11,7 +11,8 @@ use super::loupe::{self, Images};
 use super::{inspect, loupe_bar, marks, photo_menu, status};
 use crate::app::{Around, CullerApp, Pane};
 use crate::command::Command;
-use crate::compare::{COUNTS, FRAME, Widths, arrange, fit_line, image_area};
+use crate::compare::{COUNTS, FRAME, Widths, arrange, fit_line, image_area, sharp};
+use crate::jobs::{FULL_RAW, MOST_FOR_FULL};
 use crate::library::Size;
 use crate::theme;
 use crate::zoom::View;
@@ -68,14 +69,11 @@ fn show_panes(ui: &mut Ui, app: &mut CullerApp, area: Rect, panes: &mut [Pane]) 
     // As the histogram knew it, which is drawn before this.
     let was_full = app.loupe.shows_full;
     let before = app.selection.focused();
-    // Of those only visible, the image with every pixel is given up.
-    let others = |has_room| {
-        let others = panes.iter().filter(|pane| before != Some(pane.id));
-        let others = others.filter(|pane| pane.has_room == has_room);
-        others.map(|pane| pane.id).collect::<Vec<_>>()
-    };
-    app.library
-        .set_priority(before, &others(false), &others(true));
+    let others = panes.iter().filter(|pane| before != Some(pane.id));
+    let sharp = others.clone().filter(|pane| pane.has_room);
+    let sharp: Vec<_> = sharp.map(|pane| pane.id).collect();
+    let others: Vec<_> = others.map(|pane| pane.id).collect();
+    app.library.set_compared(before, &others, &sharp);
 
     let known: Vec<_> = panes
         .iter()
@@ -146,6 +144,13 @@ fn show_panes(ui: &mut Ui, app: &mut CullerApp, area: Rect, panes: &mut [Pane]) 
     }
 
     limit_full_images(app, panes, focused, &shown);
+    let awaits = panes.iter().zip(&shown).any(|(pane, shown)| {
+        let view = pane.view.as_ref().filter(|_| pane.has_room);
+        view.is_some_and(|view| loupe::awaits_full(app, pane.id, &shown.images, view))
+    });
+    if app.library.await_full(awaits) {
+        ui.ctx().request_repaint();
+    }
     let responses = shown.iter().map(|shown| shown.response.clone()).collect();
     let mut shows_full = false;
     for (pane, mut shown) in panes.iter_mut().zip(shown) {
@@ -242,13 +247,13 @@ fn limit_full_images(
     let edge = Size::Large.max_edge().map_or(f32::MAX, |edge| edge as f32);
     let large = |size: &Vec2| bytes(*size * (edge / size.max_elem().max(1.0)).min(1.0));
     // Some is left for thumbnails and warnings.
-    let mut room = app.library.memory_limit() as f32 * 0.95;
-    room -= sizes.iter().map(large).sum::<f32>();
-    let mut order: Vec<_> = (0..panes.len()).collect();
-    order.sort_by_key(|&at| Some(panes[at].id) != focused);
-    for at in order {
-        room -= bytes(sizes[at]);
-        panes[at].has_room = room >= 0.0 || Some(panes[at].id) == focused;
+    let larges = sizes.iter().map(large).sum::<f32>();
+    let room = app.library.memory_limit() as f32 * 0.95 - larges;
+    let focused = panes.iter().position(|pane| Some(pane.id) == focused);
+    let work = (MOST_FOR_FULL as f32 - larges, FULL_RAW as f32);
+    let is_sharp = sharp(&sizes, focused, room, work);
+    for (pane, is_sharp) in panes.iter_mut().zip(is_sharp) {
+        pane.has_room = is_sharp;
     }
 }
 

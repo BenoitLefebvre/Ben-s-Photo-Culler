@@ -3,7 +3,8 @@
 use crate::protocol::{
     Reply, Request, SPENT, TOO_LARGE_STATUS, check_request, read_reply, write_request,
 };
-use crate::{Decoded, ImageError, Metadata, Sharpness, Want};
+use crate::sensor::Extent;
+use crate::{Decoded, Frame, ImageError, Metadata, Sensor, Sharpness, Want};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -31,6 +32,23 @@ pub struct DecoderPool {
     idle: Shared<Vec<Option<Helper>>>,
     /// For full-size images, and for others that take much memory.
     large_permits: Shared<usize>,
+}
+
+/// What [`DecoderPool::modest_image`] gives.
+#[derive(Debug, PartialEq)]
+pub enum Modest {
+    Image(Decoded),
+    /// Decoding takes about so many bytes. Beyond `LARGE_IMAGE`, only `image` does
+    /// it.
+    Needs(u64),
+}
+
+/// What [`DecoderPool::modest_sharpness`] gives.
+#[derive(Debug, PartialEq)]
+pub enum Measured {
+    Sharpness(Sharpness),
+    /// As for an image.
+    Needs(u64),
 }
 
 impl DecoderPool {
@@ -61,37 +79,40 @@ impl DecoderPool {
     /// Decodes a photo. Blocks, so call it from worker threads.
     pub fn image(&self, path: &Path, want: Want) -> Result<Decoded, ImageError> {
         if want != Want::Full
-            && let Some(image) = self.modest_image(path, want)?
+            && let Modest::Image(image) = self.modest_image(path, want, u64::MAX)?
         {
             return Ok(image);
         }
         // No worker is held while waiting here, so others can go on.
         let _permit = self.large_permit();
-        let image = self.try_image(path, want, true)?;
-        image.ok_or_else(wrong_reply)
+        match self.try_image(path, want, true, u64::MAX)? {
+            Modest::Image(image) => Ok(image),
+            Modest::Needs(_) => Err(wrong_reply()),
+        }
     }
 
-    /// Like `image`, but gives `None` instead of decoding if that would take
-    /// much memory, and so could have to wait for others.
-    pub fn modest_image(&self, path: &Path, want: Want) -> Result<Option<Decoded>, ImageError> {
-        self.try_image(path, want, false)
+    /// Like `image`, but does not decode if that would take more than `most` bytes,
+    /// or so much that it could have to wait for others.
+    pub fn modest_image(&self, path: &Path, want: Want, most: u64) -> Result<Modest, ImageError> {
+        self.try_image(path, want, false, most)
     }
 
-    /// `None` if it needs the permission for large images.
     fn try_image(
         &self,
         path: &Path,
         want: Want,
         allow_large: bool,
-    ) -> Result<Option<Decoded>, ImageError> {
+        modest: u64,
+    ) -> Result<Modest, ImageError> {
         let request = Request::Image {
             path: path.into(),
             want,
             allow_large,
+            modest,
         };
         match self.ask(&request)? {
-            Reply::Image(image) => Ok(Some(image)),
-            Reply::Large => Ok(None),
+            Reply::Image(image) => Ok(Modest::Image(image)),
+            Reply::Large(bytes) => Ok(Modest::Needs(bytes)),
             Reply::Failed(err) => Err(err),
             _ => Err(wrong_reply()),
         }
@@ -109,30 +130,112 @@ impl DecoderPool {
     /// Measures how sharp the photo is where the camera focused. Blocks, so call
     /// it from worker threads.
     pub fn sharpness(&self, path: &Path) -> Result<Sharpness, ImageError> {
-        if let Some(sharpness) = self.modest_sharpness(path)? {
+        if let Measured::Sharpness(sharpness) = self.modest_sharpness(path, u64::MAX)? {
             return Ok(sharpness);
         }
         let _permit = self.large_permit();
-        self.try_sharpness(path, true)?.ok_or_else(wrong_reply)
+        match self.try_sharpness(path, true, u64::MAX)? {
+            Measured::Sharpness(sharpness) => Ok(sharpness),
+            Measured::Needs(_) => Err(wrong_reply()),
+        }
     }
 
-    /// Like `sharpness`, but gives `None` where `modest_image` does.
-    pub fn modest_sharpness(&self, path: &Path) -> Result<Option<Sharpness>, ImageError> {
-        self.try_sharpness(path, false)
+    /// Like `sharpness`, but within `most` bytes, as `modest_image`.
+    pub fn modest_sharpness(&self, path: &Path, most: u64) -> Result<Measured, ImageError> {
+        self.try_sharpness(path, false, most)
     }
 
     fn try_sharpness(
         &self,
         path: &Path,
         allow_large: bool,
-    ) -> Result<Option<Sharpness>, ImageError> {
+        modest: u64,
+    ) -> Result<Measured, ImageError> {
         let request = Request::Sharpness {
             path: path.into(),
             allow_large,
+            modest,
         };
         match self.ask(&request)? {
-            Reply::Sharpness(sharpness) => Ok(Some(sharpness)),
-            Reply::Large => Ok(None),
+            Reply::Sharpness(sharpness) => Ok(Measured::Sharpness(sharpness)),
+            Reply::Large(bytes) => Ok(Measured::Needs(bytes)),
+            Reply::Failed(err) => Err(err),
+            _ => Err(wrong_reply()),
+        }
+    }
+
+    /// Reads what the sensor of a RAW photo measured. `min_edge` is for the
+    /// long edge of the whole photo, before any crop: the data is reduced by
+    /// the largest even number that keeps it, and at least by 2. Blocks, so
+    /// call it from worker threads.
+    ///
+    /// `Unsupported` for everything that is not a RAW photo with the usual
+    /// mosaic of 2 x 2 colors, or whose colors are not known.
+    ///
+    /// Only the largest photos wait for one of the permits for large images.
+    /// Most RAW files take none, so the caller must see to it that no more
+    /// than two are read at once.
+    pub fn sensor(&self, path: &Path, min_edge: u32) -> Result<Sensor, ImageError> {
+        self.read_sensor(path, Extent::Whole { min_edge })
+    }
+
+    /// The same, but clipped highlights are made neutral for the white balance
+    /// that the photo will get, before they are averaged with what is around
+    /// them. Without that, small dark things on clipped white get its tint.
+    pub fn sensor_for(
+        &self,
+        path: &Path,
+        min_edge: u32,
+        multipliers: [f32; 3],
+    ) -> Result<Sensor, ImageError> {
+        let extent = Extent::WholeFor {
+            min_edge,
+            multipliers,
+        };
+        self.read_sensor(path, extent)
+    }
+
+    /// Everything that `sensor` says except for the pixels, which takes only a
+    /// moment. Whether there is a usual mosaic turns out when they are read.
+    pub fn sensor_colors(&self, path: &Path) -> Result<Sensor, ImageError> {
+        self.read_sensor(path, Extent::Nothing)
+    }
+
+    /// The same as `sensor` for every sensor pixel in a part of the photo, unrotated and
+    /// counted from its corner. The colors that each pixel lacks are
+    /// interpolated.
+    ///
+    /// Fails if the part is not inside the photo, does not start on even
+    /// numbers, or has more than [`crate::MAX_SENSOR_PART`] pixels.
+    pub fn sensor_part(&self, path: &Path, part: Frame) -> Result<Sensor, ImageError> {
+        self.read_sensor(path, Extent::Part(part))
+    }
+
+    fn read_sensor(&self, path: &Path, extent: Extent) -> Result<Sensor, ImageError> {
+        if let Some(sensor) = self.try_sensor(path, extent, false)? {
+            return Ok(sensor);
+        }
+        // No worker is held while waiting here, so others can go on.
+        let _permit = self.large_permit();
+        let sensor = self.try_sensor(path, extent, true)?;
+        sensor.ok_or_else(wrong_reply)
+    }
+
+    /// `None` if it needs the permission for large images.
+    fn try_sensor(
+        &self,
+        path: &Path,
+        extent: Extent,
+        allow_large: bool,
+    ) -> Result<Option<Sensor>, ImageError> {
+        let request = Request::Sensor {
+            path: path.into(),
+            extent,
+            allow_large,
+        };
+        match self.ask(&request)? {
+            Reply::Sensor(sensor) => Ok(Some(*sensor)),
+            Reply::Large(_) => Ok(None),
             Reply::Failed(err) => Err(err),
             _ => Err(wrong_reply()),
         }
@@ -285,6 +388,10 @@ impl Helper {
             command.env(PLUG_INS, "/var/empty");
         }
         let mut child = command
+            // LibRaw takes and frees more than a gigabyte for a large photo.
+            // macOS's allocator would keep that. Nothing depends on this: a
+            // helper that keeps too much is replaced.
+            .env("MallocLargeCache", "0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;

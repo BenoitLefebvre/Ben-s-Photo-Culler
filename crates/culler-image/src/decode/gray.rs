@@ -16,7 +16,7 @@ use zune_jpeg::zune_core::options::JpegScale;
 
 /// More pixels than this tell no more. JPEG files up to half as much again are
 /// decoded as they are.
-const ENOUGH: u32 = 4000;
+pub const ENOUGH: u32 = 4000;
 
 /// As stored in the file, not rotated. `None` for a RAW file without a camera
 /// picture that is large enough: developing it would take too long.
@@ -66,7 +66,7 @@ fn first(
         };
         match jpeg(&bytes, budget) {
             Ok(picture) => return Ok(Some(picture)),
-            Err(Stop::Large) => return Err(Stop::Large),
+            Err(Stop::Large(bytes)) => return Err(Stop::Large(bytes)),
             Err(Stop::Failed(_)) => {}
         }
     }

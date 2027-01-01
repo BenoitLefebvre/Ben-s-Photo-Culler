@@ -42,7 +42,7 @@ impl Sampler {
     }
 }
 
-fn sample() -> Option<Memory> {
+pub(crate) fn sample() -> Option<Memory> {
     let app = platform::memory_of(std::process::id())?;
     // The app starts no other programs than its helpers.
     let helpers = platform::child_processes().into_iter();

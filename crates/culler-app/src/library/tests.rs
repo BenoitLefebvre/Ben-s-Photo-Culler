@@ -2,13 +2,15 @@ mod sharpness;
 
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
 
 use culler_core::Sidecar;
 use culler_xmp::{Change, Rating, XmpData, parse};
 use tempfile::TempDir;
 
 use super::*;
-use crate::jobs::{Job, Made};
+use crate::cache;
+use crate::jobs::{Facts, Job, Made, Origin, Recipe, Source};
 use crate::moved::{Lot, Moved, Mover};
 use crate::sidecars::{SaveStep, SidecarEvent, SidecarStore};
 use crate::watch::Changes;
@@ -333,6 +335,241 @@ fn undo_writes_no_rating_that_nobody_gave() {
     }
 }
 
+const FACTS: Facts = Facts {
+    origin: Origin::File,
+    marks: None,
+};
+
+/// In a view with all three photos zoomed in, and with images of another one.
+#[test]
+fn room_for_developing_is_not_made_on_screen() {
+    let mut by_hand = ByHand::new(4);
+    let ids = by_hand.ids();
+    let library = &mut by_hand.library;
+    // No workers, so that the test says how long something is developed.
+    library.tools.queue.close();
+    library.tools = Arc::new(Tools {
+        queue: Queue::new(8),
+        decoder: Box::new(DecoderPool::new("/does/not/exist".into(), 1)),
+        cache: Cache::new(1),
+        outbox: Arc::clone(&library.tools.outbox),
+        images: Mutex::new(Memory::new(1_500_000_000)),
+    });
+    library.set_priority(Some(ids[0]), &ids[1..2], &ids[2..3]);
+    // Each counts, but the test itself needs the memory only once.
+    let image = |megabytes: usize| {
+        Arc::new(PixelBuf {
+            rgb: vec![0; megabytes * 1_000_000],
+            ..PixelBuf::default()
+        })
+    };
+    let (big, small) = (image(300), image(10));
+    let images = [
+        (ids[0], Size::Full, &big),
+        (ids[0], Size::Large, &small),
+        (ids[1], Size::Grid, &small),
+        (ids[2], Size::Full, &big),
+        (ids[2], Size::Large, &small),
+        // Used last, but not to be seen.
+        (ids[3], Size::Large, &big),
+    ];
+    let kept_while = |developing: Option<Size>| {
+        // As each frame does.
+        for (id, size, _) in &images {
+            let _ = library.tools.images().ask((*id, *size, Look::Original));
+        }
+        for (id, size, image) in &images {
+            let key = (*id, *size, Look::Original);
+            library
+                .tools
+                .change_images(|images| images.insert(key, Arc::clone(image), FACTS, 1));
+        }
+        let place = developing.map(|size| {
+            let source = Source {
+                path: PathBuf::new(),
+                root: Path::new("").into(),
+                is_recursive: false,
+                size: 0,
+                modified: SystemTime::UNIX_EPOCH,
+            };
+            let job = Job {
+                photo: ids[0],
+                task: Task::Image(size, Look::Developed),
+                revision: 1,
+                fill: false,
+                source: Arc::new(source),
+                recipe: Arc::default(),
+                dimensions: None,
+                needs: 0,
+            };
+            library.tools.queue.put(job, true);
+            let (job, place) = library.tools.next().unwrap();
+            library.tools.queue.received(&job);
+            (job, place)
+        });
+        let kept = images.map(|(id, size, _)| {
+            let key = (id, size, Look::Original);
+            library.tools.images().get(key).is_some()
+        });
+        if let Some((job, place)) = place {
+            library.tools.queue.done(&job, place);
+        }
+        kept
+    };
+    // Those next to it are asked for in every frame too.
+    let large = [true, true, true, true, true, false];
+    assert_eq!(kept_while(Some(Size::Large)), large);
+    assert_eq!(kept_while(Some(Size::Grid)), [true; 6]);
+    assert_eq!(kept_while(None), [true; 6]);
+}
+
+/// The decoder of this library does not work, so each try ends at once.
+#[test]
+fn thumbnails_that_gave_way_are_made_again_once() {
+    let mut by_hand = ByHand::new(2);
+    let ids: [PhotoId; 2] = by_hand.ids().try_into().unwrap();
+    for result in by_hand.metadata(&Ok((Arc::default(), None))) {
+        by_hand.library.apply(result);
+    }
+    let image = PixelBuf {
+        width: 1,
+        height: 1,
+        rgb: vec![100; 3],
+    };
+    let library = &mut by_hand.library;
+    for id in &ids {
+        library.states.get_mut(id).unwrap().is_filled = true;
+    }
+    // Only the first one has an image to lose.
+    let source = Arc::clone(&library.states[&ids[0]].source);
+    let key = cache::key(&source, &Recipe::default(), Size::Grid, Look::Original);
+    library
+        .tools
+        .cache
+        .store(key, &image, &FACTS, &source, true);
+    let filled = |library: &Library| ids.map(|id| library.states[&id].is_filled);
+    library.tools.cache.give_way(|| (usize::MAX, true));
+    assert_eq!(library.tools.cache.usage().0, 0);
+    library.tools.cache.give_way(|| (0, false));
+    library.refill();
+    assert_eq!(filled(library), [false, true]);
+    library.states.get_mut(&ids[0]).unwrap().is_filled = true;
+    library.refill();
+    assert_eq!(filled(library), [true, true], "it goes round in circles");
+}
+
+/// What the queue may finish in another order than usual.
+#[test]
+fn a_quick_image_and_a_failure_do_not_count_once_a_photo_is_developed() {
+    let mut by_hand = ByHand::new(1);
+    let id = by_hand.ids()[0];
+    let library = &mut by_hand.library;
+    let recipe = Recipe {
+        params: Some(culler_develop::Params::default()),
+        ..Recipe::default()
+    };
+    library.states.get_mut(&id).unwrap().recipe = Arc::new(recipe);
+    let state = &library.states[&id];
+    let (revision, source) = (state.image_revision, Arc::clone(&state.source));
+    let recipe = Arc::clone(&state.recipe);
+    let finished = |look, result| Finished::Image {
+        job: Job {
+            photo: id,
+            task: Task::Image(Size::Large, look),
+            revision,
+            fill: false,
+            source: Arc::clone(&source),
+            recipe: Arc::clone(&recipe),
+            dimensions: None,
+            needs: 0,
+        },
+        result,
+        decoded: true,
+    };
+    let made = |look| {
+        Ok(Made::Pixels {
+            image: Arc::new(PixelBuf::default()),
+            facts: FACTS,
+            look,
+        })
+    };
+    // The quick one is still to come.
+    let failure = Err(Problem::Photo("damaged".into()));
+    library.apply(finished(Look::Developed, failure));
+    assert_eq!(library.photos[0].problem, None);
+    library.apply(finished(Look::Developed, made(Look::Developed)));
+    library.apply(finished(Look::Edited, made(Look::Edited)));
+    let images = library.tools.images();
+    assert_eq!(images.revision((id, Size::Large, Look::Edited)), None);
+    let developed = images.revision((id, Size::Large, Look::Developed));
+    assert_eq!(developed, Some(revision));
+}
+
+#[test]
+fn compared_photos_keep_every_pixel_if_there_is_room_for_them() {
+    let mut by_hand = ByHand::new(3);
+    let ids = by_hand.ids();
+    let library = &mut by_hand.library;
+    let key = |id| (id, Size::Full, Look::Original);
+    let image = Arc::new(PixelBuf {
+        rgb: vec![0; 300],
+        ..PixelBuf::default()
+    });
+    // They are on screen, so they stay even if there is no room at all.
+    library.set_compared(Some(ids[0]), &ids[1..], &ids[1..2]);
+    library.tools.change_images(|images| {
+        for &id in &ids {
+            images.ask(key(id));
+            images.insert(key(id), Arc::clone(&image), FACTS, 1);
+        }
+        images.set_limits(0, 0);
+    });
+    library.set_compared(Some(ids[0]), &ids[1..], &ids[1..2]);
+    let mut images = library.tools.images();
+    let kept = ids.iter().map(|&id| images.get(key(id)).is_some());
+    assert_eq!(kept.collect::<Vec<_>>(), [true, true, false]);
+}
+
+#[test]
+fn an_image_that_has_arrived_is_no_longer_on_its_way() {
+    let folder = tempfile::tempdir().unwrap();
+    let config = LibraryConfig::new("/does/not/exist".into());
+    let mut library = Library::new(config, Arc::new(|| {}));
+    library.open(folder.path().to_owned(), false);
+    let image = Arc::new(PixelBuf {
+        rgb: vec![0; 300],
+        ..PixelBuf::default()
+    });
+    library.tools.change_images(|images| images.expect(300));
+    assert_eq!(library.tools.images().held(), 300);
+    // Also if the photo is gone.
+    library.apply(Finished::Image {
+        job: Job {
+            photo: PhotoId(7),
+            task: Task::Image(Size::Full, Look::Original),
+            revision: 1,
+            fill: false,
+            source: Arc::new(Source {
+                path: PathBuf::new(),
+                root: Path::new("").into(),
+                is_recursive: false,
+                size: 0,
+                modified: SystemTime::UNIX_EPOCH,
+            }),
+            recipe: Arc::default(),
+            dimensions: None,
+            needs: 0,
+        },
+        result: Ok(Made::Pixels {
+            image,
+            facts: FACTS,
+            look: Look::Original,
+        }),
+        decoded: true,
+    });
+    assert_eq!(library.tools.images().held(), 0);
+}
+
 /// The first two photos swap their names. No file does.
 fn swap(by_hand: &mut ByHand) {
     let [a, b] = [0, 1].map(|n| by_hand.library.photos[n].clone());
@@ -435,6 +672,7 @@ fn results_from_where_a_photo_was_do_not_count() {
                 source: Arc::clone(&state.source),
                 recipe: Arc::clone(&state.recipe),
                 dimensions: None,
+                needs: 0,
             },
             result: Ok(Made::Unseen),
             decoded: true,
@@ -517,6 +755,34 @@ fn a_photo_that_changed_just_before_it_moved_is_read_again() {
     changed.to.as_mut().unwrap().size += 1;
     by_hand.lot(vec![changed]);
     assert!(by_hand.library.states[&id].read.is_none());
+}
+
+#[test]
+fn images_of_every_look_follow_a_photo_that_moves() {
+    let mut by_hand = ByHand::new(1);
+    let id = by_hand.ids()[0];
+    let image = PixelBuf {
+        width: 1,
+        height: 1,
+        rgb: vec![100; 3],
+    };
+    let keys = |library: &Library| {
+        let state = &library.states[&id];
+        let key = |look| cache::key(&state.source, &state.recipe, Size::Large, look);
+        [Look::Edited, Look::Original, Look::Developed].map(key)
+    };
+    let source = Arc::clone(&by_hand.library.states[&id].source);
+    for key in keys(&by_hand.library) {
+        let cache = &by_hand.library.tools.cache;
+        cache.store(key, &image, &FACTS, &source, true);
+    }
+    let moved = by_hand.renamed("b.jpg");
+    by_hand.lot(vec![moved]);
+    let cache = &by_hand.library.tools.cache;
+    assert_eq!(
+        keys(&by_hand.library).map(|key| cache.touch(&key)),
+        [true; 3]
+    );
 }
 
 #[test]

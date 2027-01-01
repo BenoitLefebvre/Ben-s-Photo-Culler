@@ -133,6 +133,9 @@ fn source_of_marks(app: &mut CullerApp, id: PhotoId) -> Option<&'static str> {
         Origin::RawData => {
             Some("Pure white and black in the picture made from the RAW data, before edits.")
         }
+        Origin::Developed => {
+            Some("Pure white and black in the picture developed from RAW, with your edits.")
+        }
         Origin::File => {
             let is_edited = app.library.is_edited(id, app.look);
             is_edited.then_some("Pure white and black in the photo, before edits.")
@@ -171,7 +174,8 @@ pub fn note(ui: &mut Ui, app: &mut CullerApp) {
             colors(ui);
             line(
                 ui,
-                "Before edits. For RAW photos, this is usually the camera’s JPEG, not the RAW data.",
+                "Before edits. For RAW photos, this is usually the camera’s JPEG, not the RAW data. \
+                 Photos developed from RAW are judged with your edits.",
             );
             let button = ui.button("Hide warnings");
             if button.on_hover_text("Stop marking them (W)").clicked() {
@@ -181,17 +185,28 @@ pub fn note(ui: &mut Ui, app: &mut CullerApp) {
     });
 }
 
-/// How bright the pixels of the photo are, as shown. It has its height also as
-/// long as that is not known.
-pub fn histogram(ui: &mut Ui, app: &mut CullerApp, id: PhotoId) {
+/// The images that may be what the user sees of the photo, the best first.
+fn sizes_shown(app: &CullerApp, id: PhotoId) -> &'static [Size] {
     let shows_full = app.loupe.shows_full && app.loupe.photo == Some(id);
-    let sizes: &[Size] = match app.has_large_photo() {
+    match app.has_large_photo() {
         true if shows_full => &[Size::Full, Size::Large, Size::Grid],
         true => IN_LOUPE,
         // The image of the loupe may be in memory or not. It would give slightly
         // other bars.
         false => &[Size::Grid],
-    };
+    }
+}
+
+/// What the picture that the user sees was made from.
+pub fn origin(app: &CullerApp, id: PhotoId) -> Option<Origin> {
+    let mut sizes = sizes_shown(app, id).iter();
+    sizes.find_map(|&size| app.library.origin(id, size, app.look))
+}
+
+/// How bright the pixels of the photo are, as shown. It has its height also as
+/// long as that is not known.
+pub fn histogram(ui: &mut Ui, app: &mut CullerApp, id: PhotoId) {
+    let sizes = sizes_shown(app, id);
     let known = sizes.iter().find_map(|&size| {
         let image = app.library.current_image(id, size, app.look)?;
         let bars = app.inspection.exposures.get(&image)?;
@@ -204,6 +219,7 @@ pub fn histogram(ui: &mut Ui, app: &mut CullerApp, id: PhotoId) {
         (Some(Origin::CameraJpeg), true) => "Camera’s JPEG with edits",
         (Some(Origin::RawData), false) => "From the RAW data",
         (Some(Origin::RawData), true) => "From the RAW data, with edits",
+        (Some(Origin::Developed), _) => "Developed from RAW, with edits",
         (Some(Origin::File), false) => "The photo as it is",
         (Some(Origin::File), true) => "With edits",
     };
@@ -225,12 +241,15 @@ pub fn histogram(ui: &mut Ui, app: &mut CullerApp, id: PhotoId) {
     let shares = marks.map(|(marks, of)| {
         let (white, black) = (share(marks.white), share(marks.black));
         // Zoomed in, the bars can be for the RAW data, but the marks are not.
-        let place = if of == origin {
-            ""
-        } else {
-            " in the camera’s JPEG"
+        let place = match of {
+            _ if of == origin => "",
+            Origin::Developed => " in the picture developed from RAW",
+            _ => " in the camera’s JPEG",
         };
-        let before = if is_edited { " before edits" } else { "" };
+        let before = match is_edited && of != Origin::Developed {
+            true => " before edits",
+            false => "",
+        };
         format!("{white} pure white, {black} pure black{place}{before}")
     });
     let shares = shares.unwrap_or_default();
@@ -246,6 +265,7 @@ pub fn histogram(ui: &mut Ui, app: &mut CullerApp, id: PhotoId) {
              have detail where the JPEG is pure white or black."
         ),
         Origin::RawData => format!("Counted in the picture made from the RAW data{edits}."),
+        Origin::Developed => format!("Counted in the picture developed from RAW{edits}."),
         Origin::File => format!("Counted in the photo{edits}."),
     };
     response.on_hover_text(format!("{shares}\n{of}"));

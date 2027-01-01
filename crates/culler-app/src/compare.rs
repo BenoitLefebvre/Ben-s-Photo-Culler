@@ -25,6 +25,31 @@ pub fn image_area(place: Rect) -> Rect {
     Rect::from_min_max(inside.min, pos2(inside.right(), bottom))
 }
 
+/// Which photos of these `sizes` get all of their pixels: as many as there is
+/// memory for, the focused one first, and that one always. `room` is what may be
+/// held of images, and `most` what they may take together with the work of decoding
+/// one of them, which is `each` byte for each of its pixels.
+pub fn sharp(
+    sizes: &[Vec2],
+    focused: Option<usize>,
+    room: f32,
+    (most, each): (f32, f32),
+) -> Vec<bool> {
+    let pixels = |size: Vec2| size.x * size.y;
+    let mut order: Vec<_> = (0..sizes.len()).collect();
+    order.sort_by_key(|&at| Some(at) != focused);
+    let mut is_sharp = vec![false; sizes.len()];
+    let (mut held, mut largest) = (0.0, 0.0_f32);
+    for at in order {
+        held += pixels(sizes[at]) * 3.0;
+        largest = largest.max(pixels(sizes[at]));
+        // The largest may be the last to be decoded.
+        let with_work = held + largest * (each - 3.0);
+        is_sharp[at] = (held <= room && with_work <= most) || Some(at) == focused;
+    }
+    is_sharp
+}
+
 /// A place in `area` for each photo, in the order of `shapes`, their sizes. Of
 /// all ways to put them in rows or in columns, it is the one that shows the
 /// smallest photo largest. If several do, it is the one with the least difference
@@ -237,6 +262,7 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
+    use crate::jobs::{FULL_RAW, MOST_FOR_FULL};
     use eframe::egui::{Pos2, pos2};
 
     use super::*;
@@ -272,6 +298,24 @@ mod tests {
             }
         }
         places
+    }
+
+    /// The app keeps below 4 GB with this.
+    #[test]
+    fn as_many_photos_are_sharp_as_there_is_memory_to_decode() {
+        let work = (MOST_FOR_FULL as f32, FULL_RAW as f32);
+        let count = |width: f32, height: f32, count| {
+            let sizes = vec![vec2(width, height); count];
+            let is_sharp = sharp(&sizes, Some(count - 1), 1.37e9, work);
+            assert!(is_sharp[count - 1]);
+            is_sharp.iter().filter(|is| **is).count()
+        };
+        assert_eq!(count(8192.0, 5464.0, 4), 4);
+        assert_eq!(count(11_648.0, 8736.0, 4), 4);
+        // 150 megapixels: 0.9 GB for two, and 1.65 GB more to decode the second.
+        assert_eq!(count(14_204.0, 10_652.0, 2), 2);
+        assert_eq!(count(14_204.0, 10_652.0, 3), 2);
+        assert_eq!(count(14_204.0, 10_652.0, 4), 2);
     }
 
     #[test]

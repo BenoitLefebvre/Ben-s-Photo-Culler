@@ -473,14 +473,14 @@ impl CullerApp {
             Command::ToggleZoom => self.loupe.toggle = Some(Around::Pointer),
             Command::ToggleLook => {
                 self.look = match self.look {
-                    Look::Edited => Look::Original,
                     Look::Original => Look::Edited,
+                    _ => Look::Original,
                 };
                 // Elsewhere, a line above the photos says so.
                 if self.is_full_screen() {
                     let text = match self.look {
-                        Look::Edited => "Edited look",
                         Look::Original => "Original look, without edits",
+                        _ => "Edited look",
                     };
                     self.say(Said::Text(text.into()));
                 }
@@ -1113,7 +1113,9 @@ impl eframe::App for CullerApp {
         self.finish_drag(ui.ctx());
         self.update_measuring();
         self.inspection.end_frame();
-        self.textures.end_frame();
+        let tiles = self.loupe.texture_bytes() + self.compare.texture_bytes();
+        self.textures
+            .end_frame(tiles + self.inspection.marks.bytes());
         // One that got the focus meanwhile may not be among the photos drawn.
         let drawn = self.loupe.drawn.take().map(Cell::Photo);
         let focused = || self.focused_cell().filter(|_| self.is_focus_compared());

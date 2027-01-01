@@ -9,7 +9,7 @@ use eframe::egui::{
 
 use super::{file_work, marks, views};
 use crate::app::CullerApp;
-use crate::library::FileProgress;
+use crate::library::{FileProgress, Look};
 pub use crate::numbers::{count, plural};
 use crate::quit::{Left, Quit};
 use crate::theme;
@@ -132,6 +132,13 @@ fn summary(app: &CullerApp, has_selection_first: bool) -> String {
     }
     if done < total {
         parts.push(format!("loading {}", count(total - done)));
+    }
+    let developing = match app.look {
+        Look::Original => 0,
+        _ => app.library.developing(),
+    };
+    if developing > 0 {
+        parts.push(format!("developing {}", count(developing)));
     }
     parts.join("  ·  ")
 }

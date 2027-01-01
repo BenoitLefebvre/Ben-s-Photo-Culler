@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use blake3::{Hash, Hasher};
-use culler_image::PixelBuf;
+use culler_image::{PixelBuf, returnable, returnable_size};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageFormat};
 
@@ -20,7 +20,7 @@ use crate::jobs::{Facts, Look, Origin, Recipe, Size, Source};
 
 /// Part of every key. Raise it when the same photo and edits give other pixels
 /// than before.
-const RENDERER_VERSION: u32 = 1;
+const RENDERER_VERSION: u32 = 2;
 
 const QUALITY: u8 = 92;
 
@@ -49,7 +49,7 @@ pub(crate) fn key(source: &Source, recipe: &Recipe, size: Size, look: Look) -> H
             add(&value.to_le_bytes());
         }
     }
-    if look == Look::Edited
+    if look != Look::Original
         && let Some(develop) = develop
     {
         add(b"fields");
@@ -92,6 +92,14 @@ struct State {
     by_age: BTreeMap<u64, Hash>,
     used: usize,
     clock: u64,
+    /// What it does without for now, see `give_way`.
+    lent: usize,
+    /// What goes for that is to be made again afterwards.
+    is_noting: bool,
+    /// The photos of such images.
+    missing: Vec<Arc<Source>>,
+    /// Images removed, to be freed without holding the lock.
+    dropped: Vec<Stored>,
     /// The open folder for which there was no more room.
     full_for: Option<Arc<Path>>,
 }
@@ -105,14 +113,15 @@ struct Entry {
 /// An image and what is known of it.
 #[derive(Clone)]
 struct Stored {
-    jpeg: Arc<[u8]>,
+    /// Made with `returnable`, so that others can have the memory if it goes.
+    jpeg: Arc<Vec<u8>>,
     origin: Origin,
     marks: Option<Arc<Packed>>,
 }
 
 impl Stored {
     fn bytes(&self) -> usize {
-        self.jpeg.len() + self.marks.as_ref().map_or(0, |marks| marks.bytes())
+        returnable_size(self.jpeg.len()) + self.marks.as_ref().map_or(0, |marks| marks.bytes())
     }
 }
 
@@ -131,6 +140,13 @@ impl State {
         if let Some(entry) = self.images.remove(key) {
             self.used -= entry.stored.bytes();
             self.by_age.remove(&entry.last_used);
+            self.dropped.push(entry.stored);
+        }
+    }
+
+    fn note_missing(&mut self, source: &Arc<Source>) {
+        if self.lent > 0 && self.is_noting {
+            self.missing.push(Arc::clone(source));
         }
     }
 
@@ -167,10 +183,19 @@ impl State {
             return false;
         }
         for key in &removed {
+            let source = Arc::clone(&self.images[key].source);
+            self.note_missing(&source);
             self.remove(key);
         }
         true
     }
+}
+
+/// Frees what was removed, which may take a while, once others can go on.
+fn free_unlocked(mut state: MutexGuard<'_, State>) {
+    let dropped = std::mem::take(&mut state.dropped);
+    drop(state);
+    drop(dropped);
 }
 
 impl Cache {
@@ -219,7 +244,7 @@ impl Cache {
         source: &Arc<Source>,
         is_wanted: bool,
     ) {
-        let mut jpeg = Vec::new();
+        let mut jpeg = returnable();
         let encoded = JpegEncoder::new_with_quality(&mut jpeg, QUALITY).encode(
             &image.rgb,
             image.width,
@@ -231,20 +256,46 @@ impl Cache {
             return;
         }
         let stored = Stored {
-            jpeg: jpeg.into(),
+            jpeg: Arc::new(jpeg),
             origin: facts.origin,
             marks: facts.marks.as_ref().map(|marks| Arc::new(marks.pack())),
         };
-        let Some(room) = self.limit.checked_sub(stored.bytes()) else {
+        let mut state = self.lock();
+        let limit = self.limit.saturating_sub(state.lent);
+        let Some(room) = limit.checked_sub(stored.bytes()) else {
             return;
         };
-        let mut state = self.lock();
         state.remove(&key);
         let kept = (!is_wanted).then_some(&**source);
         if state.shrink(room, kept) {
             state.insert(key, stored, Arc::clone(source));
-        } else {
+        } else if state.lent == 0 {
             state.full_for = Some(Arc::clone(&source.root));
+        } else {
+            state.note_missing(source);
+        }
+        free_unlocked(state);
+    }
+
+    /// Does without so many of its bytes from now on, for work that needs them.
+    /// `lent` is asked under the lock, so that the last answer counts. It also says
+    /// whether `take_missing` is to tell what went. That must not be so for the
+    /// work of making it again, which would never end.
+    pub fn give_way(&self, lent: impl FnOnce() -> (usize, bool)) {
+        let mut state = self.lock();
+        (state.lent, state.is_noting) = lent();
+        let limit = self.limit.saturating_sub(state.lent);
+        state.shrink(limit, None);
+        free_unlocked(state);
+    }
+
+    /// The photos of which images went or were not kept while the room was lent.
+    /// None as long as it is.
+    pub fn take_missing(&self) -> Vec<Arc<Source>> {
+        let mut state = self.lock();
+        match state.lent {
+            0 => std::mem::take(&mut state.missing),
+            _ => Vec::new(),
         }
     }
 
@@ -263,6 +314,7 @@ impl Cache {
             let source = Arc::clone(source);
             state.images.insert(*to, Entry { source, ..entry });
         }
+        free_unlocked(state);
     }
 
     /// Whether there is no more room for images that nobody is waiting for,
@@ -271,6 +323,30 @@ impl Cache {
         let state = self.lock();
         let full_for = state.full_for.as_ref();
         full_for.is_some_and(|full| Arc::ptr_eq(full, root))
+    }
+
+    /// Fills all the room, as if with images of another folder.
+    #[cfg(test)]
+    pub fn fill(&self) {
+        const EACH: usize = 300_000;
+        let source = Arc::new(Source {
+            path: "/elsewhere/a.jpg".into(),
+            root: Path::new("/elsewhere").into(),
+            is_recursive: false,
+            size: 0,
+            modified: SystemTime::UNIX_EPOCH,
+        });
+        for n in 0..self.limit / EACH {
+            let key = blake3::hash(&n.to_le_bytes());
+            let mut jpeg = returnable();
+            jpeg.resize(EACH, 1);
+            let stored = Stored {
+                jpeg: Arc::new(jpeg),
+                origin: Origin::File,
+                marks: None,
+            };
+            self.lock().insert(key, stored, Arc::clone(&source));
+        }
     }
 
     /// How many images there are, and their bytes.
@@ -556,12 +632,106 @@ mod tests {
         for (i, key) in keys.iter().enumerate() {
             assert!(!keys[..i].contains(key), "{i}");
         }
+        // The same goes for what is developed from the RAW, which must not pass
+        // for one of the others either.
+        let looks = [Look::Edited, Look::Original, Look::Developed];
+        let of_edited = looks.map(|look| key(&photo, &edited, grid, look));
+        assert!(of_edited[0] != of_edited[1] && !of_edited[..2].contains(&of_edited[2]));
+        let sharper = recipe(
+            None,
+            develop(Some(0.1), &[("Exposure2012", "+1.00"), ("Sharpness", "80")]),
+        );
+        let developed = [
+            key(&photo, &plain, grid, Look::Developed),
+            key(&photo, &edited, grid, Look::Developed),
+            key(&photo, &sharper, grid, Look::Developed),
+            key(&photo, &edited, Size::Large, Look::Developed),
+            key(&source("/p/b.cr3", 5, 7), &edited, grid, Look::Developed),
+        ];
+        for (i, key) in developed.iter().enumerate() {
+            assert!(!developed[..i].contains(key), "developed {i}");
+        }
         // The original look has the crop, but not the other edits.
         let brighter = recipe(None, develop(Some(0.1), &[("Exposure2012", "+2.00")]));
         assert_eq!(
             key(&photo, &edited, grid, Look::Original),
             key(&photo, &brighter, grid, Look::Original)
         );
+    }
+
+    #[test]
+    fn a_rating_changes_no_key() {
+        let photo = photo_in(&folder("/p"));
+        let recipe = |rating: &str| {
+            let sidecar = format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF
+ xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description
+ xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+ xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+ xmp:Rating="{rating}" crs:ProcessVersion="15.4" crs:Exposure2012="+1.00"/>
+</rdf:RDF></x:xmpmeta>"#
+            );
+            let data = culler_xmp::parse(sidecar.as_bytes()).unwrap();
+            assert!(data.develop.is_some());
+            Recipe::new(data.orientation, data.develop)
+        };
+        let (one, five) = (recipe("1"), recipe("5"));
+        for look in [Look::Edited, Look::Original, Look::Developed] {
+            let key = |recipe| key(&photo, recipe, Size::Grid, look);
+            assert_eq!(key(&one), key(&five));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn images_that_give_way_leave_their_memory_to_others() {
+        let taken = || crate::platform::memory_of(std::process::id()).unwrap();
+        // Tests that run beside this one may take memory just then.
+        let is_returned = (0..10).any(|_| {
+            let cache = Cache::new(600_000_000);
+            cache.fill();
+            let before = taken();
+            cache.give_way(|| (500_000_000, true));
+            taken() + 400_000_000 < before
+        });
+        assert!(is_returned);
+    }
+
+    #[test]
+    fn images_give_way_for_a_time() {
+        let each = one();
+        let cache = Cache::new(4 * each);
+        let source = photo_in(&folder("/p"));
+        let store = |n| cache.store(number(n), &image(0), &FACTS, &source, false);
+        (0..4).for_each(store);
+        cache.give_way(|| (2 * each, true));
+        assert_eq!(cache.usage(), (2, 2 * each));
+        // The oldest went. The folder is not too large, it only seems so.
+        assert!(!cache.touch(&number(1)) && cache.touch(&number(2)));
+        store(4);
+        assert_eq!(cache.usage().0, 2);
+        assert!(!cache.is_full(&source.root));
+        assert_eq!(cache.take_missing(), []);
+        cache.give_way(|| (0, false));
+        // Two that went, and one that was not kept.
+        assert_eq!(cache.take_missing().len(), 3);
+        assert_eq!(cache.take_missing(), []);
+        (4..6).for_each(store);
+        assert_eq!(cache.usage(), (4, 4 * each));
+    }
+
+    #[test]
+    fn what_goes_for_other_work_is_not_made_again() {
+        let each = one();
+        let cache = Cache::new(2 * each);
+        let source = photo_in(&folder("/p"));
+        let store = |n| cache.store(number(n), &image(0), &FACTS, &source, false);
+        (0..2).for_each(store);
+        cache.give_way(|| (each, false));
+        store(2);
+        cache.give_way(|| (0, false));
+        assert_eq!(cache.usage().0, 1);
+        assert_eq!(cache.take_missing(), []);
     }
 
     #[test]
