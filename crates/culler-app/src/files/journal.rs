@@ -7,7 +7,6 @@
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +16,7 @@ use culler_core::files::{Begun, Role, Step, Unit, Work};
 use serde::{Deserialize, Serialize};
 
 use super::disk::{Hook, Moment, flush, flush_with, folder};
+use crate::platform::file::open_folder;
 
 const VERSION: u32 = 1;
 
@@ -126,7 +126,7 @@ impl<'a> Journal<'a> {
     pub fn begin(path: &Path, work: Work, photos: usize, hook: Hook<'a>) -> io::Result<Self> {
         fs::create_dir_all(folder(path))?;
         let file = File::create_new(path)?;
-        if !lock(&file)? || fs::metadata(path)?.ino() != file.metadata()?.ino() {
+        if !lock(&file)? || !is_at(&file, path)? {
             return Err(ErrorKind::AlreadyExists.into());
         }
         let mut journal = Self {
@@ -226,13 +226,20 @@ impl<'a> Journal<'a> {
     fn flush(&self) -> io::Result<()> {
         flush_with(&self.file, &|| (self.hook)(Moment::Flush, &self.path))?;
         // Its name, too. Some drives do not offer this.
-        let _ = File::open(folder(&self.path)).and_then(|folder| flush(&folder));
+        let _ = open_folder(folder(&self.path)).and_then(|folder| flush(&folder));
         (self.hook)(Moment::Noted, &self.path)
     }
 }
 
 /// After this time, a lock is that of another instance at work.
 const LOCK_TIME: Duration = Duration::from_secs(2);
+
+/// Whether `path` leads to the open `file`.
+fn is_at(file: &File, path: &Path) -> io::Result<bool> {
+    use crate::platform::file::{identity_behind, identity_of};
+    let there = identity_behind(path, &fs::metadata(path)?)?;
+    Ok(identity_of(file, &file.metadata()?)?.number == there.number)
+}
 
 /// Whether the lock could be had. Drives without locks count as if it was.
 fn lock(file: &File) -> io::Result<bool> {

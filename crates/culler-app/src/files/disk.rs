@@ -19,7 +19,6 @@ use std::ffi::OsString;
 use std::fs::{self, File, FileTimes, Metadata};
 use std::hash::{BuildHasher, Hasher as _, RandomState};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
@@ -27,9 +26,9 @@ use std::time::{Duration, SystemTime};
 use blake3::{Hash, Hasher};
 use culler_core::files::{self, Entry};
 use culler_core::{composed_path, decomposed_path, file_name_key};
-use rustix::fs::{Access, CWD, RenameFlags, renameat_with};
-use rustix::io::Errno;
 use tempfile::TempPath;
+
+use crate::platform::file::{self, Identity};
 
 /// How much is read and written at once.
 const BLOCK: usize = 1024 * 1024;
@@ -95,7 +94,12 @@ pub(crate) enum Problem {
     /// The folder or the whole drive is away. A single missing file is `Io`.
     Gone,
     Locked,
+    /// Another app has the file open and does not share it.
+    InUse,
     ReadOnly,
+    /// The system does not keep, on this kind of drive, what files are told
+    /// apart by. The reason is in words for the user.
+    Unfit(&'static str),
     Full,
     /// The source changed since the work on it began.
     Changed,
@@ -114,6 +118,7 @@ impl Problem {
             return Self::Gone;
         }
         match error.kind() {
+            _ if file::is_in_use(&error) => Self::InUse,
             ErrorKind::AlreadyExists => Self::Exists,
             ErrorKind::PermissionDenied => Self::Locked,
             ErrorKind::ReadOnlyFilesystem => Self::ReadOnly,
@@ -129,7 +134,9 @@ impl Problem {
             Self::Exists => "there is already a file with this name",
             Self::Gone => "its folder is missing, or the drive was disconnected",
             Self::Locked => "the file or its folder is read-only or locked",
+            Self::InUse => "another app has the file open",
             Self::ReadOnly => "the drive is read-only",
+            Self::Unfit(reason) => reason,
             Self::Full => "the drive is full",
             Self::Changed => "another app changed the file meanwhile",
             Self::Different => "the copy is not the same as the original",
@@ -141,6 +148,7 @@ impl Problem {
                 DATE_LOST => "the drive of the copy did not keep the date of the file",
                 NAME_IN_USE => "the temporary file needed for the copy is already there",
                 ErrorKind::NotFound => "the file is no longer there",
+                ErrorKind::InvalidFilename => "the system does not take this name",
                 _ => "the drive reported an error, or was disconnected",
             },
             Self::Io(error) => match error.kind() {
@@ -156,7 +164,7 @@ impl Problem {
     pub(crate) fn ends_all(&self) -> bool {
         matches!(
             self,
-            Self::Gone | Self::ReadOnly | Self::Full | Self::Stopped
+            Self::Gone | Self::ReadOnly | Self::Unfit(_) | Self::Full | Self::Stopped
         )
     }
 }
@@ -197,13 +205,15 @@ pub(crate) fn rename_with(from: &Path, to: &Path, hook: Hook) -> io::Result<()> 
         return Err(NOT_A_FILE.into());
     }
     hook(Moment::BeforeName, to)?;
-    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+    match file::rename_unless_taken(from, to) {
         Ok(()) => Ok(()),
         // HFS+ stores one form of accents, and takes the other for a clash.
-        Err(Errno::EXIST) if is_other_spelling(from, to)? => fs::rename(from, to),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists && is_other_spelling(from, to)? => {
+            fs::rename(from, to)
+        }
         // Drives such as exFAT cannot do this in one step.
-        Err(Errno::NOTSUP | Errno::OPNOTSUPP | Errno::INVAL) => rename_in_two_steps(from, to, hook),
-        Err(error) => Err(error.into()),
+        Err(error) if file::is_not_offered(&error) => rename_in_two_steps(from, to, hook),
+        Err(error) => Err(error),
     }
 }
 
@@ -217,7 +227,7 @@ fn rename_in_two_steps(from: &Path, to: &Path, hook: Hook) -> io::Result<()> {
     if is_other_spelling(from, to)? {
         return fs::rename(from, to);
     }
-    let claim = Stamp::new(&File::create_new(to)?.metadata()?);
+    let claim = Stamp::of_file(&File::create_new(to)?)?;
     let result = hook(Moment::BeforeName, to).and_then(|()| {
         if Stamp::of(to)? != claim {
             return Err(ErrorKind::AlreadyExists.into());
@@ -245,9 +255,9 @@ fn is_other_spelling(from: &Path, to: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    let own = fs::symlink_metadata(from)?;
-    Ok(is_same(&own, &other)
-        && own.nlink() == 1
+    let own = file::identity(from, &fs::symlink_metadata(from)?)?;
+    Ok(own.is_same(&file::identity(to, &other)?)
+        && own.links == 1
         && file_name_key(from) == file_name_key(to)
         && is_same_folder(folder(from), folder(to))?)
 }
@@ -266,18 +276,28 @@ struct Stamp {
 }
 
 impl Stamp {
-    fn new(metadata: &Metadata) -> Self {
+    fn new(metadata: &Metadata, identity: &Identity) -> Self {
         Self {
             size: metadata.len(),
             modified: metadata.modified().ok(),
-            file: metadata.ino(),
+            file: identity.number,
             is_file: metadata.is_file(),
         }
     }
 
     /// The stamp of the file at `path` itself, not of a link's target.
     fn of(path: &Path) -> io::Result<Self> {
-        fs::symlink_metadata(path).map(|metadata| Self::new(&metadata))
+        let metadata = fs::symlink_metadata(path)?;
+        Ok(Self::new(&metadata, &file::identity(path, &metadata)?))
+    }
+
+    fn at(path: &Path, metadata: &Metadata) -> io::Result<Self> {
+        Ok(Self::new(metadata, &file::identity(path, metadata)?))
+    }
+
+    fn of_file(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self::new(&metadata, &file::identity_of(file, &metadata)?))
     }
 
     /// Whether a file looked up later is still this one, unchanged. For an
@@ -308,16 +328,17 @@ struct Source {
 }
 
 impl Source {
-    fn look(path: &Path, metadata: &Metadata) -> Self {
-        let stamp = Stamp::new(metadata);
+    fn look(path: &Path, metadata: &Metadata) -> io::Result<Self> {
+        let identity = file::identity(path, metadata)?;
+        let stamp = Stamp::new(metadata, &identity);
         let age = stamp.modified.and_then(|time| time.elapsed().ok());
-        Self {
+        Ok(Self {
             path: path.to_owned(),
             // A time in the future says nothing.
             is_settled: age.is_some_and(|age| age > COARSEST_TIME),
             stamp,
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-        }
+            changed: identity.changed,
+        })
     }
 
     /// Fails unless the file is as it was. Reads it again if its times cannot
@@ -328,8 +349,10 @@ impl Source {
             return Err(Problem::Changed);
         }
         let metadata = fs::symlink_metadata(&self.path).map_err(failed)?;
-        let changed = (metadata.ctime(), metadata.ctime_nsec());
-        if !self.stamp.still_fits(&Stamp::new(&metadata)) || changed != self.changed {
+        let identity = file::identity(&self.path, &metadata).map_err(failed)?;
+        if !self.stamp.still_fits(&Stamp::new(&metadata, &identity))
+            || identity.changed != self.changed
+        {
             return Err(Problem::Changed);
         }
         Ok(())
@@ -388,7 +411,7 @@ pub(crate) fn copy<'a>(
     if !metadata.is_file() {
         return Err(from_failed(NOT_A_FILE.into()));
     }
-    let source = Source::look(from, &metadata);
+    let source = Source::look(from, &metadata).map_err(from_failed)?;
     // `place` decides. This only saves the time for a copy in vain.
     match fs::symlink_metadata(to) {
         Ok(_) => return Err(Problem::Exists),
@@ -398,8 +421,8 @@ pub(crate) fn copy<'a>(
 
     let mut reader = File::open(from).map_err(from_failed)?;
     let (mut writer, temporary) = create_temporary(temporary).map_err(to_failed)?;
-    keep_out_of_cache(&reader);
-    keep_out_of_cache(&writer);
+    file::keep_out_of_cache(&reader);
+    file::keep_out_of_cache(&writer);
     let mut hasher = Hasher::new();
     let mut size = 0;
     for_each_block(&mut reader, from, stop, |block| {
@@ -423,16 +446,19 @@ pub(crate) fn copy<'a>(
 
     let metadata = reader.metadata().map_err(from_failed)?;
     // The path may lead to another file by now, or have done so when opened.
-    if !source.stamp.still_fits(&Stamp::new(&metadata)) {
+    if !source
+        .stamp
+        .still_fits(&Stamp::of_file(&reader).map_err(from_failed)?)
+    {
         return Err(Problem::Changed);
     }
-    copy_attributes(&reader, &writer);
+    file::copy_attributes(&reader, &writer);
     let _ = writer.set_permissions(metadata.permissions());
     copy_times(&metadata, &writer);
     #[cfg(test)]
     round_time(&temporary, &writer);
     flush(&writer).map_err(to_failed)?;
-    let written = Stamp::new(&writer.metadata().map_err(to_failed)?);
+    let written = Stamp::of_file(&writer).map_err(to_failed)?;
     drop(writer);
     source.check(hash)?;
     // As the drive gives it back, which may round the times.
@@ -533,18 +559,26 @@ impl Placed<'_> {
         // at all. That is no failure; any other answer is.
         for (path, is_required) in [(self.to.as_path(), true), (folder(&self.to), false)] {
             let ask = || (self.hook)(Moment::Flush, path);
-            let is_flushed = File::open(path)
-                .and_then(|file| flush_with(&file, &ask))
-                .map_err(to_failed)?;
+            let opened = match is_required {
+                true => file::open_to_flush(path),
+                false => file::open_folder(path),
+            };
+            let is_flushed = match opened {
+                // The system has no way to ask this of a folder.
+                Err(error) if !is_required && is_ours(&error, ErrorKind::Unsupported) => false,
+                opened => opened
+                    .and_then(|file| flush_with(&file, &ask))
+                    .map_err(to_failed)?,
+            };
             if is_required && !is_flushed {
                 return Err(to_failed(NOT_FLUSHED.into()));
             }
         }
         self.source.check(self.hash)?;
         check_copy(&self.to, &self.stamp)?;
-        let own = fs::symlink_metadata(from).map_err(from_failed)?;
-        let copy = fs::symlink_metadata(&self.to).map_err(to_failed)?;
-        if is_same(&own, &copy) {
+        let own = identity(from).map_err(from_failed)?;
+        let copy = identity(&self.to).map_err(to_failed)?;
+        if own.is_same(&copy) {
             return Err(Problem::Exists);
         }
         Ok(())
@@ -561,10 +595,10 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
     let (Some(name), ErrorKind::NotFound) = (path.file_name(), error.kind()) else {
         return Err(error);
     };
-    let own = fs::symlink_metadata(path)?;
+    let own = identity(path)?;
     for form in [composed_path, decomposed_path] {
         let other = path.with_file_name(form(Path::new(name)));
-        let is_it = fs::symlink_metadata(&other).is_ok_and(|other| is_same(&own, &other));
+        let is_it = identity(&other).is_ok_and(|other| own.is_same(&other));
         if is_it && fs::remove_file(&other).is_ok() {
             return Ok(());
         }
@@ -581,8 +615,8 @@ pub(crate) fn compare<'a>(from: &Path, to: &Path, hook: Hook<'a>) -> Result<Plac
     if !metadata.is_file() || !copy.is_file() {
         return Err(Problem::Io(NOT_A_FILE.into()));
     }
-    let source = Source::look(from, &metadata);
-    let stamp = Stamp::new(&copy);
+    let source = Source::look(from, &metadata).map_err(|e| Problem::new(e, &[from]))?;
+    let stamp = Stamp::at(to, &copy).map_err(|e| Problem::new(e, &[to]))?;
     let stop = AtomicBool::new(false);
     if stamp.size != source.stamp.size {
         return Err(Problem::Different);
@@ -649,22 +683,13 @@ fn fill(file: &mut impl Read, block: &mut [u8]) -> io::Result<usize> {
 /// The hash of the file's content, read from the drive if possible.
 fn hash_of(path: &Path, stop: &AtomicBool) -> Result<Hash, Problem> {
     let mut file = File::open(path).map_err(|error| Problem::new(error, &[path]))?;
-    keep_out_of_cache(&file);
+    file::keep_out_of_cache(&file);
     let mut hasher = Hasher::new();
     for_each_block(&mut file, path, stop, |block| {
         hasher.update(block);
         Ok(())
     })?;
     Ok(hasher.finalize())
-}
-
-/// Reads and writes `file` without keeping it in memory, so that reading it
-/// back asks the drive. Only makes the check better, so it may fail.
-fn keep_out_of_cache(file: &File) {
-    #[cfg(target_os = "macos")]
-    let _ = rustix::fs::fcntl_nocache(file, true);
-    #[cfg(not(target_os = "macos"))]
-    let _ = file;
 }
 
 /// Has the drive itself write everything down. Where it cannot be told to, as
@@ -677,7 +702,7 @@ pub(crate) fn flush(file: &File) -> io::Result<bool> {
 /// `ask` comes before each of the two ways, and can fail in its place.
 pub(crate) fn flush_with(file: &File, ask: &dyn Fn() -> io::Result<()>) -> io::Result<bool> {
     let ways: [&dyn Fn() -> io::Result<()>; 2] =
-        [&|| file.sync_all(), &|| Ok(rustix::fs::fsync(file)?)];
+        [&|| file.sync_all(), &|| file::second_flush(file)];
     for way in ways {
         match ask().and_then(|()| way()) {
             Ok(()) => return Ok(true),
@@ -689,9 +714,7 @@ pub(crate) fn flush_with(file: &File, ask: &dyn Fn() -> io::Result<()>) -> io::R
 }
 
 fn is_unsupported(error: &io::Error) -> bool {
-    [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::INVAL, Errno::NOTTY]
-        .iter()
-        .any(|unsupported| error.raw_os_error() == Some(unsupported.raw_os_error()))
+    file::is_not_offered(error) || file::is_no_flush(error)
 }
 
 fn create_temporary(path: &Path) -> io::Result<(File, TempPath)> {
@@ -711,17 +734,6 @@ fn temporary_prefix(to: &Path) -> String {
     format!(".{}.", &name[..name.floor_char_boundary(room)])
 }
 
-/// Copies extended attributes, such as Finder tags, as far as possible: the
-/// system keeps some of them to itself, and not every drive takes them all.
-fn copy_attributes(from: &File, to: &File) {
-    use xattr::FileExt;
-    for name in from.list_xattr().into_iter().flatten() {
-        if let Ok(Some(value)) = from.get_xattr(&name) {
-            let _ = to.set_xattr(&name, &value);
-        }
-    }
-}
-
 /// Copies the times of the last change and, on macOS, of the creation.
 fn copy_times(from: &Metadata, to: &File) {
     let Ok(modified) = from.modified() else {
@@ -730,7 +742,7 @@ fn copy_times(from: &Metadata, to: &File) {
     let times = FileTimes::new().set_modified(modified);
     let is_done = from
         .created()
-        .is_ok_and(|created| to.set_times(with_created(times, created)).is_ok());
+        .is_ok_and(|created| to.set_times(file::with_created(times, created)).is_ok());
     if !is_done {
         let _ = to.set_times(times);
     }
@@ -761,14 +773,6 @@ fn is_same_time(source: Option<SystemTime>, copy: Option<SystemTime>) -> bool {
     (0..=MOST_HOURS).any(|hours| apart.abs_diff(HOUR * hours) <= ROUNDING)
 }
 
-fn with_created(times: FileTimes, created: SystemTime) -> FileTimes {
-    #[cfg(target_os = "macos")]
-    let times = std::os::macos::fs::FileTimesExt::set_created(times, created);
-    #[cfg(not(target_os = "macos"))]
-    let _ = created;
-    times
-}
-
 /// The files in a folder, hidden ones too, with their names as the drive
 /// lists them. Leaves out folders, and the `._` companions: they are no files
 /// of their own and never in the way of one. Fails rather than leave out
@@ -790,11 +794,17 @@ pub(crate) fn list(folder: &Path) -> io::Result<Vec<Entry>> {
             Err(error) => return Err(error),
         };
         if !metadata.is_dir() {
+            let path = entry.path();
+            let identity = match file::identity(&path, &metadata) {
+                Ok(identity) => identity,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
             entries.push(Entry {
-                path: entry.path(),
+                path,
                 size: metadata.len(),
                 modified: metadata.modified()?,
-                file: (metadata.dev(), metadata.ino()),
+                file: (identity.drive, identity.number),
                 is_link: metadata.is_symlink(),
             });
         }
@@ -812,7 +822,7 @@ pub(crate) fn stamp(path: &Path) -> io::Result<files::Stamp> {
     Ok(files::Stamp {
         size: metadata.len(),
         modified: metadata.modified()?,
-        number: metadata.ino(),
+        number: file::identity(path, &metadata)?.number,
     })
 }
 
@@ -827,18 +837,10 @@ pub(crate) fn is_same_state(before: &files::Stamp, now: &files::Stamp) -> bool {
 /// neither renamed nor deleted.
 pub(crate) fn check_unlocked(path: &Path) -> Result<(), Problem> {
     let metadata = fs::symlink_metadata(path).map_err(|error| Problem::new(error, &[path]))?;
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::macos::fs::MetadataExt;
-        // UF_IMMUTABLE, UF_APPEND, and the same two set by the system.
-        const LOCKED: u32 = 0x2 | 0x4 | 0x2_0000 | 0x4_0000;
-        if metadata.st_flags() & LOCKED != 0 {
-            return Err(Problem::Locked);
-        }
+    match file::is_locked(&metadata) {
+        true => Err(Problem::Locked),
+        false => Ok(()),
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = metadata;
-    Ok(())
 }
 
 /// Fails if files cannot be added to the folder or taken out of it.
@@ -846,9 +848,13 @@ pub(crate) fn check_unlocked(path: &Path) -> Result<(), Problem> {
 /// What lasts: nothing, but a folder is seldom locked while work goes on.
 pub(crate) fn check_writable(folder: &Path) -> Result<(), Problem> {
     let inside = folder.join("x");
-    let failed = |error: Errno| Problem::new(error.into(), &[&inside]);
-    rustix::fs::access(folder, Access::WRITE_OK | Access::EXEC_OK).map_err(failed)?;
-    check_unlocked(folder)
+    let failed = |error| Problem::new(error, &[&inside]);
+    file::can_change(folder).map_err(failed)?;
+    check_unlocked(folder)?;
+    match file::refusal(folder) {
+        Some(reason) => Err(Problem::Unfit(reason)),
+        None => Ok(()),
+    }
 }
 
 /// Gives a folder another name in the same place. Fails with `AlreadyExists` if
@@ -858,23 +864,25 @@ pub(crate) fn rename_folder(from: &Path, to: &Path, hook: Hook) -> io::Result<()
     if !own.is_dir() {
         return Err(ErrorKind::NotADirectory.into());
     }
+    let own = file::identity(from, &own)?;
     hook(Moment::BeforeName, to)?;
     // The other name can be the same but for case or accents.
-    let is_free = || match fs::symlink_metadata(to) {
-        Ok(other) => is_same(&own, &other),
+    let is_free = || match identity(to) {
+        Ok(other) => own.is_same(&other),
         Err(error) => error.kind() == ErrorKind::NotFound,
     };
-    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+    match file::rename_unless_taken(from, to) {
         Ok(()) => Ok(()),
         // Some drives cannot do it in one step. All that a plain rename could
         // replace, between the look and the rename, is an empty folder.
-        Err(Errno::EXIST | Errno::NOTSUP | Errno::OPNOTSUPP | Errno::INVAL) if is_free() => {
+        Err(error)
+            if (error.kind() == ErrorKind::AlreadyExists || file::is_not_offered(&error))
+                && is_free() =>
+        {
             fs::rename(from, to)
         }
-        Err(Errno::NOTSUP | Errno::OPNOTSUPP | Errno::INVAL) => {
-            Err(ErrorKind::AlreadyExists.into())
-        }
-        Err(error) => Err(error.into()),
+        Err(error) if file::is_not_offered(&error) => Err(ErrorKind::AlreadyExists.into()),
+        Err(error) => Err(error),
     }
 }
 
@@ -884,11 +892,15 @@ pub(crate) fn rename_folder(from: &Path, to: &Path, hook: Hook) -> io::Result<()
 /// What lasts: the answer, until a folder is moved or a drive unplugged. Both
 /// are looked up now, and the numbers they are compared by are not kept.
 pub(crate) fn is_same_folder(a: &Path, b: &Path) -> io::Result<bool> {
-    let (a, b) = (fs::metadata(a)?, fs::metadata(b)?);
-    if !a.is_dir() || !b.is_dir() {
+    let (found_a, found_b) = (fs::metadata(a)?, fs::metadata(b)?);
+    if !found_a.is_dir() || !found_b.is_dir() {
         return Err(ErrorKind::NotADirectory.into());
     }
-    Ok(is_same(&a, &b))
+    let (a, b) = (
+        file::identity_behind(a, &found_a)?,
+        file::identity_behind(b, &found_b)?,
+    );
+    Ok(a.is_same(&b))
 }
 
 /// Whether both paths, which must exist, lead to the same drive, so that a
@@ -903,13 +915,19 @@ pub(crate) fn is_same_drive(a: &Path, b: &Path) -> io::Result<bool> {
     if a.ends_with("other drive") != b.ends_with("other drive") {
         return Ok(false);
     }
-    Ok(fs::metadata(a)?.dev() == fs::metadata(b)?.dev())
+    let drive = |path| Ok::<_, io::Error>(file::identity_behind(path, &fs::metadata(path)?)?.drive);
+    Ok(drive(a)? == drive(b)?)
 }
 
-/// Whether both were the same file or folder when they were looked up. Only
-/// for two looks at the same moment: the number of a drive does not last.
-fn is_same(a: &Metadata, b: &Metadata) -> bool {
-    (a.dev(), a.ino()) == (b.dev(), b.ino())
+/// What the file at `path` itself is told apart by, not what a link leads to.
+fn identity(path: &Path) -> io::Result<Identity> {
+    file::identity(path, &fs::symlink_metadata(path)?)
+}
+
+/// Whether the error is one that these steps or the layer below made
+/// themselves: the system's have a number.
+fn is_ours(error: &io::Error, kind: ErrorKind) -> bool {
+    error.raw_os_error().is_none() && error.kind() == kind
 }
 
 /// Each path with the name in the form in which its drive lists it, which can
@@ -928,11 +946,11 @@ pub(crate) fn listed_names(paths: &[PathBuf]) -> Vec<PathBuf> {
         if alike.iter().any(|name| name == own) {
             return None;
         }
-        let metadata = fs::symlink_metadata(path).ok()?;
+        let own = identity(path).ok()?;
         alike
             .iter()
             .map(|name| path.with_file_name(name))
-            .find(|other| fs::symlink_metadata(other).is_ok_and(|m| is_same(&m, &metadata)))
+            .find(|other| identity(other).is_ok_and(|other| own.is_same(&other)))
     };
     paths
         .iter()

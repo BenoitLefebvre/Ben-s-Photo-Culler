@@ -31,163 +31,37 @@ pub struct DragResult {
     pub keys: Modifiers,
 }
 
+pub(crate) mod file;
+
+#[cfg(not(target_os = "macos"))]
+mod desktop;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+mod windows;
 
-#[cfg(target_os = "macos")]
-pub use macos::{end_drag_input, modifiers, start_drag};
-#[cfg(not(target_os = "macos"))]
-pub use other::{end_drag_input, modifiers, start_drag};
-
-#[cfg(target_os = "macos")]
-#[allow(
-    unused_imports,
-    reason = "for the work on files, which is still to come"
-)]
-pub use macos::{apps_for, choose_app, open_in, show_in_finder, trash};
-#[cfg(not(target_os = "macos"))]
-#[allow(
-    unused_imports,
-    reason = "for the work on files, which is still to come"
-)]
-pub use other::{apps_for, choose_app, open_in, show_in_finder, trash};
+#[cfg(all(unix, not(target_os = "macos")))]
+use linux as system;
+#[cfg(windows)]
+use windows as system;
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    ask_at_end, choose_folder, folders, icon, is_left_out, is_package, is_plain_folder, name_app,
-    pointer, prepare_window, tag_display_p3, title_bar, volumes,
-};
-#[cfg(target_os = "macos")]
-pub use macos::{child_processes, fetch, memory_of, open_page};
-#[cfg(not(target_os = "macos"))]
-pub use other::{child_processes, fetch, memory_of, open_page};
-
-#[cfg(not(target_os = "macos"))]
-pub use other::{
-    ask_at_end, choose_folder, folders, icon, is_left_out, is_package, is_plain_folder, name_app,
-    pointer, prepare_window, tag_display_p3, title_bar, volumes,
+    apps_for, ask_at_end, child_processes, choose_app, choose_folder, end_drag_input, fetch,
+    folders, icon, is_left_out, is_package, is_plain_folder, memory_of, modifiers, name_app,
+    open_in, open_page, pointer, prepare_window, show_in_finder, start_drag, tag_display_p3,
+    title_bar, trash, volumes,
 };
 
 #[cfg(not(target_os = "macos"))]
-mod other {
-    use std::path::{Path, PathBuf};
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-
-    use eframe::egui::{ColorImage, Modifiers, Pos2, RawInput};
-
-    use super::{App, DragResult, Folders};
-    use crate::icons::IconSize;
-    use crate::tree::{Chosen, Root};
-    use crate::unsaved::{Answer, Question};
-    use crate::update::Answered;
-
-    pub fn folders() -> Option<Folders> {
-        let home = std::env::home_dir()?;
-        Some(Folders {
-            pictures: home.join("Pictures"),
-            config: home.join(".config"),
-            home,
-        })
-    }
-
-    pub fn name_app(_: &str) {}
-
-    pub fn ask_at_end(_: &Question) -> Answer {
-        Answer::Nothing
-    }
-
-    pub fn prepare_window(
-        _: &eframe::CreationContext<'_>,
-        _: Arc<AtomicBool>,
-        _: Arc<AtomicBool>,
-        _: Arc<AtomicBool>,
-    ) {
-    }
-
-    pub fn tag_display_p3(_: &eframe::Frame) {}
-
-    pub fn volumes() -> Vec<Root> {
-        Vec::new()
-    }
-
-    pub fn is_left_out(_: &Path) -> bool {
-        false
-    }
-
-    pub fn is_package(_: &Path) -> bool {
-        false
-    }
-
-    pub fn is_plain_folder(_: &Path) -> bool {
-        false
-    }
-
-    pub fn choose_folder(_: &Path, _: &str, chosen: Chosen) {
-        chosen(None);
-    }
-
-    pub fn choose_app(chosen: Chosen) {
-        chosen(None);
-    }
-
-    pub fn trash(_: &Path) -> Result<PathBuf, String> {
-        Err("This system has no Trash that the app can use.".into())
-    }
-
-    pub fn apps_for(_: &[PathBuf]) -> Vec<App> {
-        Vec::new()
-    }
-
-    pub fn open_in(
-        _: &Path,
-        _: &[PathBuf],
-        _: &dyn Fn() -> bool,
-        done: Box<dyn Fn(Option<String>) + Send>,
-    ) {
-        done(Some("The app cannot do this on this system.".into()));
-    }
-
-    pub fn show_in_finder(_: &[PathBuf], _: &dyn Fn() -> bool) {}
-
-    pub fn start_drag(
-        _: &eframe::Frame,
-        _: &[PathBuf],
-        _: &str,
-        _: Box<dyn FnOnce(DragResult)>,
-    ) -> bool {
-        false
-    }
-
-    pub fn modifiers() -> Modifiers {
-        Modifiers::NONE
-    }
-
-    pub fn end_drag_input(_: &mut RawInput) {}
-
-    pub fn title_bar(_: &eframe::Frame) -> Option<crate::title_bar::TitleBar> {
-        None
-    }
-
-    pub fn icon(_: &Path, _: IconSize) -> Option<ColorImage> {
-        None
-    }
-
-    pub fn pointer(_: &eframe::Frame) -> Option<Pos2> {
-        None
-    }
-
-    pub fn fetch(_: &str, _: usize, answered: Answered) {
-        answered(None);
-    }
-
-    pub fn open_page(_: &str) {}
-
-    pub fn child_processes() -> Vec<u32> {
-        Vec::new()
-    }
-
-    pub fn memory_of(_: u32) -> Option<u64> {
-        None
-    }
-}
+pub use desktop::{
+    child_processes, choose_folder, end_drag_input, fetch, icon, is_package, memory_of, modifiers,
+    name_app, pointer, prepare_window, start_drag, tag_display_p3, title_bar,
+};
+#[cfg(not(target_os = "macos"))]
+pub use system::{
+    apps_for, ask_at_end, choose_app, folders, is_left_out, is_plain_folder, open_in, open_page,
+    show_in_finder, trash, volumes,
+};

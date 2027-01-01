@@ -1092,7 +1092,7 @@ pub(super) fn write(file: &Path, held: &[Held]) -> io::Result<()> {
 /// Else a power cut can bring the last content of the note back. Not every drive can
 /// do it, and the note is good without it.
 fn flush_folder(folder: &Path) {
-    let _ = File::open(folder).and_then(|folder| flush(&folder));
+    let _ = crate::platform::file::open_folder(folder).and_then(|folder| flush(&folder));
 }
 
 /// `None` if another instance has the lock.

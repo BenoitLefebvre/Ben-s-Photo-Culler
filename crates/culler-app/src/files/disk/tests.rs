@@ -8,9 +8,12 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use rustix::io::Errno;
+
 use super::*;
 
 use crate::files::tests::drive::Drive;
+use crate::platform::file::with_created;
 
 const NO_HOOK: Hook<'static> = &|_, _| Ok(());
 /// Without a hook.
@@ -709,7 +712,7 @@ mod checks {
         let (a, b) = (shoot.join("a.cr3"), folder.join("link/a.cr3"));
         old_file(&a, "photo");
         let placed = Placed {
-            source: Source::look(&a, &fs::symlink_metadata(&a).unwrap()),
+            source: Source::look(&a, &fs::symlink_metadata(&a).unwrap()).unwrap(),
             to: b.clone(),
             stamp: Stamp::of(&b).unwrap(),
             hash: blake3::hash(b"photo"),

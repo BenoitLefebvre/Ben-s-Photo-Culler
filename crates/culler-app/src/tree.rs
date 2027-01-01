@@ -28,9 +28,40 @@ pub const GONE: &str = "This folder is not available.";
 pub const PRIVACY_HINT: &str = "macOS may be blocking access. You can allow it in \
     System Settings > Privacy & Security > Files and Folders.";
 
-const STARTUP_DISK: &str = "/";
 /// Where macOS puts all other volumes.
+#[cfg(target_os = "macos")]
 pub(crate) const VOLUMES: &str = "/Volumes";
+/// Where Linux puts them, and how many folders further down each one is.
+#[cfg(all(unix, not(target_os = "macos")))]
+const VOLUMES: [(&str, usize); 3] = [("/run/media", 2), ("/media", 2), ("/mnt", 1)];
+
+/// The disk that the system is on.
+fn startup_disk() -> &'static Path {
+    #[cfg(unix)]
+    {
+        Path::new("/")
+    }
+    #[cfg(windows)]
+    {
+        static DISK: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+            let drive = std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into());
+            PathBuf::from(drive).join(r"\")
+        });
+        &DISK
+    }
+}
+
+/// Whether `path` is inside the startup disk by its name, but on another volume.
+fn is_on_other_volume(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        path.starts_with(VOLUMES)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        drive_of(path) != startup_disk()
+    }
+}
 
 /// Which folders are at the top of the tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -69,16 +100,25 @@ pub struct Root {
 impl Root {
     fn holds(&self, path: &Path) -> bool {
         // Other volumes are inside a folder of the startup disk, but not on it.
-        let is_other_volume = self.path == Path::new(STARTUP_DISK) && path.starts_with(VOLUMES);
+        let is_other_volume = self.path == startup_disk() && is_on_other_volume(path);
         path.starts_with(&self.path) && !is_other_volume
     }
 }
 
 /// The volume that `path` is on, judged by the path alone.
 pub fn drive_of(path: &Path) -> &Path {
+    #[cfg(target_os = "macos")]
     let is_drive = |folder: &&Path| folder.parent() == Some(Path::new(VOLUMES));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let is_drive = |folder: &&Path| {
+        let mut places = VOLUMES.iter();
+        places.any(|(place, below)| folder.ancestors().nth(*below) == Some(Path::new(place)))
+    };
+    // The letter of the drive, or the share of a server.
+    #[cfg(windows)]
+    let is_drive = |folder: &&Path| folder.parent().is_none() && folder.has_root();
     let drive = path.ancestors().find(is_drive);
-    drive.unwrap_or(Path::new(STARTUP_DISK))
+    drive.unwrap_or(startup_disk())
 }
 
 /// The folders in `folder` that the Finder shows as folders. Reads the disk.
@@ -338,7 +378,7 @@ impl Tree {
         thread::spawn(move || {
             let mut above = missing.ancestors().skip(1);
             let start = above.find(|folder| folder.is_dir());
-            let start = start.unwrap_or(Path::new(STARTUP_DISK)).to_owned();
+            let start = start.unwrap_or(startup_disk()).to_owned();
             let chosen = move |folder: Option<PathBuf>| {
                 let Some(folder) = folder else { return };
                 // This may be the window's thread.
@@ -481,7 +521,7 @@ impl Tree {
     /// `None` if it is clear, or if they have taken too long: one drive that does
     /// not answer can hold up the list.
     pub fn wait_for_volumes(&self, path: &Path) -> Option<Duration> {
-        if self.volumes.is_some() || drive_of(path) != Path::new(STARTUP_DISK) {
+        if self.volumes.is_some() || drive_of(path) != startup_disk() {
             return None;
         }
         let rest = VOLUMES_WAIT.checked_sub(self.started.elapsed());
@@ -524,7 +564,7 @@ impl Tree {
     fn is_off(&self, path: &Path) -> bool {
         let is_on = |all: &[Root]| all.iter().any(|root| root.holds(path));
         self.volumes.as_ref().is_some_and(|volumes| {
-            let is_external = drive_of(path) != Path::new(STARTUP_DISK);
+            let is_external = drive_of(path) != startup_disk();
             !is_on(volumes) && (is_external || is_on(&self.gone))
         })
     }

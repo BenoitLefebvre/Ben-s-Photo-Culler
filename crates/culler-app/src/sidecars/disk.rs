@@ -18,6 +18,7 @@ use tempfile::{NamedTempFile, TempPath};
 
 use super::{Expected, Owner};
 use crate::files::{Seen, remove};
+use crate::platform::file::{copy_attributes, open_folder};
 
 /// How often to start again when another app keeps changing the file.
 const ATTEMPTS: u32 = 5;
@@ -255,14 +256,18 @@ fn try_save(
             }
             result => result?,
         }
-        let committed = match &existing {
-            Some(existing) => replace(temporary, path, &existing.version)?,
+        let committed = match existing {
+            Some(Existing { file, version }) => {
+                // Windows replaces no file that is open, not even by this app.
+                drop(file);
+                replace(temporary, path, &version)?
+            }
             None => create(temporary, path)?,
         };
         if committed {
             // Makes the new name survive a power cut. The file is complete
             // either way, and some drives do not offer this.
-            let _ = File::open(folder(path)).and_then(|folder| folder.sync_all());
+            let _ = open_folder(folder(path)).and_then(|folder| folder.sync_all());
             let content = (data, stamp.and_then(|stamp| stamp.seen()));
             let written = Written {
                 content,
@@ -461,27 +466,13 @@ fn write_temporary(
         if file.metadata()?.permissions() != permissions {
             file.set_permissions(permissions)?;
         }
+        // As far as possible: none is worth losing a rating.
         copy_attributes(&existing.file, &file);
     }
     file.write_all(content)?;
     file.sync_all()?;
     Ok(temporary)
 }
-
-/// Copies extended attributes, such as Finder tags, as far as possible: the
-/// system keeps some of them to itself, and none is worth losing a rating.
-#[cfg(unix)]
-fn copy_attributes(from: &File, to: &File) {
-    use xattr::FileExt;
-    for name in from.list_xattr().into_iter().flatten() {
-        if let Ok(Some(value)) = from.get_xattr(&name) {
-            let _ = to.set_xattr(&name, &value);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn copy_attributes(_from: &File, _to: &File) {}
 
 /// Renames `temporary` to `path`, unless the file there is no longer in the
 /// state `expected`. Returns whether it did.

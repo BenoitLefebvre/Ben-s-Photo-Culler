@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use culler_core::file_name_key;
@@ -829,6 +828,7 @@ fn look(lot: &[Begun]) -> HashMap<PathBuf, Found> {
 
 fn found(path: &Path) -> Option<Found> {
     let metadata = fs::symlink_metadata(path).ok()?;
+    let identity = crate::platform::file::identity(path, &metadata).ok()?;
     Some(Found {
         name: OsString::new(),
         // A link or folder is nothing that the work has put there.
@@ -837,7 +837,7 @@ fn found(path: &Path) -> Option<Found> {
         } else {
             u64::MAX
         },
-        file: (metadata.dev(), metadata.ino()),
+        file: (identity.drive, identity.number),
     })
 }
 

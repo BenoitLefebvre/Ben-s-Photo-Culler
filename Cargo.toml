@@ -38,11 +38,15 @@ objc2-quartz-core = "0.3"
 pkg-config = "0.3"
 quick-xml = "0.43"
 raw-window-handle = "0.6"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 rayon = "1"
 rustix = { version = "1", features = ["fs"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 unicode-normalization = "0.1"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+windows = "0.62"
 xattr = "1"
 zune-jpeg = "0.5"

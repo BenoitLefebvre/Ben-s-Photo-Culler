@@ -180,6 +180,8 @@ fn problem_of(name: &str) -> Option<&'static str> {
         Some("Type a name.")
     } else if name.contains(['/', ':', '\0']) {
         Some("“/” and “:” cannot be in a name.")
+    } else if let Some(problem) = crate::platform::file::name_problem(name) {
+        Some(problem)
     } else if name.starts_with('.') {
         Some("A folder whose name begins with a dot is hidden.")
     } else if name.len() > LONGEST {

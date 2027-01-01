@@ -14,7 +14,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, bounded, unbounded};
 
 use crate::platform;
-use crate::tree::{VOLUMES, Wake};
+use crate::tree::Wake;
 
 /// How often to ask about a folder that is missing.
 const SHORT_INTERVAL: Duration = Duration::from_secs(2);
@@ -200,7 +200,12 @@ fn look(folder: &Path, volume: &Path) -> Answer {
 /// Whether `volume` is only the empty place of a drive, which can stay behind
 /// when the drive was not ejected.
 fn is_leftover(volume: &Path) -> bool {
-    volume.parent() == Some(Path::new(VOLUMES)) && platform::is_plain_folder(volume)
+    #[cfg(target_os = "macos")]
+    let is_volume = volume.parent() == Some(Path::new(crate::tree::VOLUMES));
+    // The other systems take the place away with the drive.
+    #[cfg(not(target_os = "macos"))]
+    let is_volume = false;
+    is_volume && platform::is_plain_folder(volume)
 }
 
 fn is_missing(error: ErrorKind) -> bool {

@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, ErrorKind};
 use std::ops::Range;
 use std::panic::resume_unwind;
@@ -23,6 +23,7 @@ use super::{
     CHANGED, FileEvent, HAS_NO_TRASH, INTERNAL, Lot, Mover, Moves, NO_TRASH, NOT_REJECTED, Order,
     Outcome, Rejected, STOPPED, Tools, is_copy, name, repair,
 };
+use crate::platform::file::open_folder;
 
 /// How many photos the journal is flushed for at once. A copy is slow enough to
 /// have a lot of its own.
@@ -859,7 +860,7 @@ pub(super) fn flush_folders<'s>(steps: impl Iterator<Item = &'s Step>) {
     let ends = steps.flat_map(|step| [Some(step.from.as_path()), step.to.as_deref()]);
     let folders: HashSet<&Path> = ends.flatten().map(folder).collect();
     for folder in folders {
-        let _ = File::open(folder).and_then(|folder| disk::flush(&folder));
+        let _ = open_folder(folder).and_then(|folder| disk::flush(&folder));
     }
 }
 

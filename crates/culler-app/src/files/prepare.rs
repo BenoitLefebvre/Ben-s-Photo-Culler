@@ -11,7 +11,6 @@ use culler_core::files::{
     clashes, groups, plan_rename, plan_transfer, plan_trash, plan_undo,
 };
 use culler_core::{Photo, PhotoId, composed_path, file_name_key};
-use rustix::fs::statvfs;
 
 use super::disk::{self, Problem, folder};
 use super::{CHANGED, CHANGED_ELSEWHERE, How, Order, Prepared, Rejected, Seen, is_copy, name};
@@ -267,6 +266,7 @@ fn transfer(photos: &[Photo], to: &Path, how: How, on_clash: OnClash) -> Result<
     if let Err(problem) = disk::check_writable(to) {
         return Err(match problem {
             Problem::ReadOnly => format!("The drive of “{}” is read-only.", name(to)),
+            Problem::Unfit(reason) => format!("“{}”: {reason}.", name(to)),
             _ => format!("Nothing can be added to “{}”: it is locked.", name(to)),
         });
     }
@@ -313,8 +313,7 @@ fn transfer(photos: &[Photo], to: &Path, how: How, on_clash: OnClash) -> Result<
 }
 
 fn free(folder: &Path) -> Option<u64> {
-    let drive = statvfs(folder).ok()?;
-    Some(drive.f_bavail.saturating_mul(drive.f_frsize))
+    crate::platform::file::free_space(folder)
 }
 
 pub(super) fn check_space(found: &mut Prepared) {
@@ -521,8 +520,7 @@ fn undo(work: Work, done: &[Done]) -> Result<Prepared, String> {
 }
 
 pub(crate) fn is_in_trash(path: &Path) -> bool {
-    let mut parts = path.components();
-    parts.any(|part| part.as_os_str() == ".Trash" || part.as_os_str() == ".Trashes")
+    crate::platform::file::is_in_trash(path)
 }
 
 /// A copy goes to the Trash only while its original is there: photos of one camera

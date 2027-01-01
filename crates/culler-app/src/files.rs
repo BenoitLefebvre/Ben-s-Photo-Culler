@@ -41,6 +41,10 @@ pub(crate) fn why_not_writable(folder: &Path) -> Option<&'static str> {
     Some(match problem {
         Problem::Locked => "This folder is read-only or locked.",
         Problem::ReadOnly => "This drive is read-only.",
+        Problem::Unfit(_) => {
+            "Nothing is moved, renamed or made on a FAT or exFAT drive: the system does not \
+             keep the numbers that files are told apart by."
+        }
         Problem::Gone => "This folder was not found.",
         _ => "This drive reported an error, or was disconnected.",
     })
