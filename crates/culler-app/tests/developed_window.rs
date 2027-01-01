@@ -8,8 +8,8 @@ mod window;
 
 use culler_app::app::Mode;
 use culler_app::zoom::{DefaultZoom, View};
-use eframe::egui::Key;
-use egui_kittest::kittest::Queryable as _;
+use eframe::egui::{Key, Rect};
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use support::*;
 use window::{CMD, Window};
 
@@ -146,6 +146,108 @@ fn zoomed_in_an_edited_photo_gets_pieces_with_its_edits() {
     assert!(!window.app().has_all_pieces(id));
     // And nothing more is made of it.
     assert!(!window.app().library.is_looked_at_closely(id));
+}
+
+/// The numbers of all loading marks, and where they are.
+fn marks(window: &Window) -> Vec<(u32, Rect)> {
+    let all = window.harness.query_all_by_label_contains("Loading… ");
+    all.map(|mark| {
+        let node = mark.accesskit_node();
+        let text = node.label().or(node.value()).unwrap();
+        let number = text.strip_prefix("Loading… ").unwrap();
+        let number = number.strip_suffix('%').expect("no number");
+        (number.parse().unwrap(), mark.rect())
+    })
+    .collect()
+}
+
+fn gated(fixture: &Fixture, gate: &Gate, count: usize) -> Window {
+    let mut config = fixture.window_config();
+    config.library.decoder = gate.decoder();
+    let mut window = Window::new(config, (1440.0, 900.0).into(), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the list", |app| app.selection.visible().len() == count);
+    window
+}
+
+/// How long until the next frame, if nothing happens.
+fn next_frame(window: &Window) -> Duration {
+    let all = window.harness.output().viewport_output.values();
+    all.map(|viewport| viewport.repaint_delay).min().unwrap()
+}
+
+#[test]
+fn a_file_being_opened_has_a_number_that_rises_and_waits() {
+    let (fixture, gate) = (edited(2), Gate::for_unpacking());
+    let mut window = gated(&fixture, &gate, 2);
+    window.press(Key::ArrowRight);
+    window.press(Key::Space);
+    let zoom_in = |window: &mut Window, name: &str| {
+        let id = window.id(name);
+        window.until("the large image", |app| app.library.is_developed(id, LARGE));
+        window.harness.run_steps(8);
+        assert_eq!(marks(window), []);
+        window.press(Key::Z);
+        window.until_text("Loading… ");
+        id
+    };
+    // It is small, so that it should be open soon, and is not: that takes 5 s at least.
+    let id = zoom_in(&mut window, "a");
+    window.harness.run_steps(20);
+    assert_eq!(marks(&window)[0].0, 90);
+    // Only the usual look at the photo once a second.
+    assert!(next_frame(&window) > Duration::from_millis(500));
+    gate.open();
+    window.until("the pieces", |app| app.has_all_pieces(id));
+    window.harness.run_steps(8);
+    assert_eq!(marks(&window), []);
+    assert!(next_frame(&window) > Duration::from_millis(500));
+
+    // So the next one is expected to take that long as well.
+    gate.close();
+    window.press(Key::ArrowRight);
+    zoom_in(&mut window, "b");
+    let (first, place) = marks(&window)[0];
+    assert!(first < 40, "{first}");
+    let mut numbers = vec![first];
+    // How many frames that took depends on what else the Mac does.
+    let start = Instant::now();
+    while numbers.last() != Some(&90) {
+        assert!(start.elapsed() < LIMIT, "{numbers:?}");
+        window.harness.step();
+        let now = marks(&window)[0];
+        assert_eq!(now.1, place, "nothing moves");
+        numbers.push(now.0);
+    }
+    assert!(numbers.is_sorted());
+    numbers.dedup();
+    assert!(numbers.len() > 8, "{numbers:?}");
+    gate.open();
+}
+
+#[test]
+fn each_compared_photo_has_a_number() {
+    let (fixture, gate) = (edited(2), Gate::for_unpacking());
+    let mut window = gated(&fixture, &gate, 2);
+    window.press_with(CMD, Key::A);
+    window.press(Key::C);
+    let ids: Vec<_> = window.app().compared().iter().map(|pane| pane.0).collect();
+    let both = ids.clone();
+    window.until("both developed", move |app| {
+        both.iter().all(|&id| app.library.is_developed(id, LARGE))
+    });
+    window.press(Key::Z);
+    let start = Instant::now();
+    while marks(&window).len() < 2 {
+        assert!(start.elapsed() < LIMIT, "{:?}", marks(&window));
+        window.harness.step();
+    }
+    gate.open();
+    window.until("all pieces", move |app| {
+        ids.iter().all(|&id| app.has_all_pieces(id))
+    });
+    window.harness.run_steps(8);
+    assert_eq!(marks(&window), []);
 }
 
 #[test]
@@ -355,6 +457,28 @@ fn frames_of(fixture: &Fixture, prefix: &str) {
 #[ignore = "writes images to CULLER_FRAMES"]
 fn frames() {
     frames_of(&drawing(), "");
+}
+
+#[test]
+#[ignore = "writes images to CULLER_FRAMES"]
+fn frames_of_the_loading_mark() {
+    for scale in [1.0, 2.0] {
+        let (fixture, gate) = (drawing(), Gate::for_unpacking());
+        let mut config = fixture.window_config();
+        config.library.decoder = gate.decoder();
+        let mut window = Window::new(config, (1440.0, 900.0).into(), scale);
+        window.app().open(fixture.folder.path().to_owned());
+        window.until("the list", |app| app.selection.visible().len() == 2);
+        let first = window.app().selection.visible()[0];
+        window.press(Key::ArrowRight);
+        window.press(Key::Space);
+        let developed =
+            move |app: &mut culler_app::app::CullerApp| app.library.is_developed(first, LARGE);
+        window.until("the developed image", developed);
+        window.press(Key::Z);
+        window.until_text("Loading… ");
+        save(&mut window, &format!("loading-{scale}x"));
+    }
 }
 
 /// Not to be shown to anybody.

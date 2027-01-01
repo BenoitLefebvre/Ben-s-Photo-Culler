@@ -258,21 +258,34 @@ pub fn in_the_middle(ui: &Ui, rect: Rect, text: &str) {
 
 /// Something about the image, in its lower right corner.
 pub fn in_the_corner(ui: &Ui, app: &mut CullerApp, rect: Rect, text: &str) {
+    in_a_steady_corner(ui, app, rect, text, text);
+}
+
+/// The same for a text that changes, and never takes more room than `widest`.
+pub fn in_a_steady_corner(ui: &Ui, app: &mut CullerApp, rect: Rect, text: &str, widest: &str) {
     let width = (rect.width() - 40.0).clamp(80.0, 420.0);
     let font = theme::small();
     let galley = ui
         .painter()
-        .layout(text.to_owned(), font, theme::TEXT, width);
+        .layout(text.to_owned(), font.clone(), theme::TEXT, width);
+    let size = match text == widest {
+        true => galley.size(),
+        false => {
+            let widest = widest.to_owned();
+            let widest = ui.painter().layout(widest, font, theme::TEXT, width);
+            galley.size().max(widest.size())
+        }
+    };
     let corner = rect.right_bottom() - vec2(18.0, 14.0);
     let margin = vec2(8.0, 4.0);
-    let mut place = Align2::RIGHT_BOTTOM.anchor_size(corner, galley.size());
+    let mut place = Align2::RIGHT_BOTTOM.anchor_size(corner, size);
     // The count stays where it is.
     if let Some(count) = app.loupe.count
         && place.expand2(margin).intersects(count)
     {
         place = place.translate(vec2(0.0, count.top() - 6.0 - margin.y - place.bottom()));
     }
-    announce(ui, place, text);
+    announce_as(ui, place, widest, text);
     let plate = place.expand2(margin);
     make_room(app, rect, plate);
     let fill = theme::PANEL.gamma_multiply(0.9);
@@ -282,9 +295,14 @@ pub fn in_the_corner(ui: &Ui, app: &mut CullerApp, rect: Rect, text: &str) {
 
 /// For assistive technology.
 pub fn announce(ui: &Ui, rect: Rect, text: &str) {
+    announce_as(ui, rect, text, text);
+}
+
+/// The same under a `name` that stays while the text changes.
+fn announce_as(ui: &Ui, rect: Rect, name: &str, text: &str) {
     let response = ui.interact(
         rect,
-        Id::unique(("state of the photo", text, rect.min.round().to_string())),
+        Id::unique(("state of the photo", name, rect.min.round().to_string())),
         Sense::hover(),
     );
     response.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));

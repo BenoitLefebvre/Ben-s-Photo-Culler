@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use culler_core::PhotoId;
+use culler_core::{FileKind, PhotoId};
 use culler_image::PixelBuf;
 use eframe::egui::{
     Color32, CursorIcon, Event, Frame, Margin, Mesh, Panel, PointerButton, Pos2, Rect, Response,
@@ -11,7 +11,9 @@ use eframe::egui::{
 
 use super::{burst, inspect, loupe_bar, message, photo_menu};
 use crate::app::{Around, CullerApp, Said, why_no_focus};
-use crate::library::{Focus, ImageState, Look, Size};
+use crate::jobs::Area;
+use crate::library::{Close, Focus, ImageState, Look, Size};
+use crate::loading::{Need, Step, Target, Wanted, Work};
 use crate::pieces::Pieces;
 use crate::theme;
 use crate::zoom::{View, Zoom, full_size};
@@ -19,8 +21,6 @@ use crate::zoom::{View, Zoom, full_size};
 /// How long a photo is shown before all of its pixels are decoded. While stepping
 /// through photos, that would be work for nothing.
 const REST: f64 = 0.3;
-/// Shorter waits are not worth a mark that flickers.
-const PATIENCE: f64 = 0.15;
 /// From here on, every pixel of an edited RAW is developed, and below half of them.
 const EVERY_PIXEL: f32 = 0.7;
 /// The most bytes of a photo of which the next and the previous are decoded
@@ -361,6 +361,7 @@ pub fn paint(
         painter.add(mesh);
     }
     let mut is_waiting = images.large == ImageState::Loading;
+    let mut wanted = wanted(app, id, images, rest_of(app, now));
     let mut shortcoming = None;
     let mut is_approximate = false;
     match &images.large {
@@ -374,7 +375,7 @@ pub fn paint(
     }
 
     let wants_full = wants_full(view);
-    let rest = REST - (now - app.loupe.since);
+    let rest = rest_of(app, now);
     // Not with another image of an earlier state behind it.
     let full = app.library.current_image(id, Size::Full, app.look);
     let full = full.filter(|_| images.is_current || images.thumbnail.is_none());
@@ -388,12 +389,20 @@ pub fn paint(
     }
     if !wants_full || images.large == ImageState::Loading {
         app.loupe.full.clear();
+        // What comes after it is a part of the same wait.
+        if wants_full && images.has_room {
+            match has_pieces {
+                true => want_pieces(app, &mut wanted, view, &Close::default()),
+                false => want_every_pixel(app, &mut wanted, false),
+            }
+        }
     } else if !images.has_room {
         app.loupe.full.clear();
         shortcoming = Some("not enough memory for all photos at once".into());
     } else if has_pieces {
         app.loupe.full.clear();
         let close = app.library.pieces(id, visible, level(view), rest <= 0.0);
+        want_pieces(app, &mut wanted, view, &close);
         // Those of older edits belong to the older large image.
         if close.is_next || !images.is_current {
             let pieces = &mut app.loupe.pieces;
@@ -413,6 +422,7 @@ pub fn paint(
         }
         shortcoming = shortcoming.or(close.shortcoming);
     } else if let Some(image) = full {
+        want_every_pixel(app, &mut wanted, true);
         let tiles = &mut app.loupe.full;
         is_waiting |= !tiles.update(ui.ctx(), &image, factor(&image), visible, false);
         tiles.paint(&painter, &image, view.rect());
@@ -425,6 +435,7 @@ pub fn paint(
         prepare_neighbours(ui, app, view, near);
     } else {
         app.loupe.full.clear();
+        want_every_pixel(app, &mut wanted, false);
         if rest > 0.0 {
             // Zoomed in, it can be seen that something is still to come.
             is_waiting |= !view.is_fit();
@@ -442,7 +453,7 @@ pub fn paint(
     if is_approximate {
         message::in_the_corner(ui, app, rect, "Edits only approximate at this zoom");
     }
-    mark(ui, app, rect, is_waiting, shortcoming.as_deref());
+    mark(ui, app, rect, &wanted, is_waiting, shortcoming.as_deref());
 }
 
 /// With the zoom kept, the next photo needs all of its pixels too. They would go
@@ -483,23 +494,115 @@ fn level(view: &View) -> u32 {
     if view.factor() > EVERY_PIXEL { 1 } else { 2 }
 }
 
+/// How long this photo is still shown before it is worth more work.
+fn rest_of(app: &CullerApp, now: f64) -> f64 {
+    REST - (now - app.loupe.since)
+}
+
+/// The megapixels of photos that do not say.
+const USUAL_SIZE: f64 = 30.0;
+
+/// The large image alone, and that all else begins only after `rest`.
+fn wanted(app: &CullerApp, id: PhotoId, images: &Images, rest: f64) -> Wanted {
+    let is_there = images.large != ImageState::Loading;
+    Wanted {
+        target: Target {
+            photo: id,
+            look: app.look,
+            is_close: false,
+            pieces: None,
+        },
+        first: vec![need(app, id, Step::Large, is_there)],
+        then: None,
+        rest: rest.max(0.0),
+        is_one_of_many: app.is_comparing(),
+    }
+}
+
+/// One step for the whole photo.
+fn need(app: &CullerApp, id: PhotoId, step: Step, is_done: bool) -> Need {
+    let kind = app.photo(id).map_or(FileKind::Raw, |photo| photo.kind);
+    let metadata = app.library.metadata(id);
+    let (width, height) = metadata.as_ref().map_or((0, 0), |it| it.dimensions);
+    let amount = match f64::from(width) * f64::from(height) / 1e6 {
+        0.0 => USUAL_SIZE,
+        size => size,
+    };
+    let camera = metadata.filter(|_| kind == FileKind::Raw);
+    Need {
+        work: Work {
+            step,
+            kind,
+            camera: camera.map_or(String::new(), |it| it.camera.clone()),
+        },
+        amount,
+        there: if is_done { amount } else { 0.0 },
+    }
+}
+
+fn want_every_pixel(app: &CullerApp, wanted: &mut Wanted, is_there: bool) {
+    let id = wanted.target.photo;
+    wanted.target.is_close = true;
+    wanted.then = Some(need(app, id, Step::Whole, is_there));
+}
+
+fn want_pieces(app: &CullerApp, wanted: &mut Wanted, view: &View, close: &Close) {
+    let (id, by) = (wanted.target.photo, level(view));
+    // As good as the size that is known later, when the photo is unpacked.
+    let size = (view.size() / by as f32).max(vec2(1.0, 1.0));
+    let area = Area::of((size.x as u32, size.y as u32), view.visible(), 0);
+    let count = area.count();
+    let there = match (close.is_complete, close.is_next) {
+        (true, _) => count,
+        (false, true) => close.pieces.len().min(count.saturating_sub(1)),
+        // Those are of older edits.
+        (false, false) => 0,
+    };
+    wanted.target.is_close = true;
+    wanted.target.pieces = Some((app.library.image_revision(id), by, area));
+    wanted.first = vec![need(app, id, Step::Developed, close.is_next)];
+    // If all pieces are there already, it makes no difference, and nobody sees when it ends.
+    if close.is_kept || !close.is_complete {
+        let opened = need(app, id, Step::Opened, close.is_kept);
+        wanted.first.push(opened);
+    }
+    wanted.then = Some(Need {
+        amount: count as f64,
+        there: there as f64,
+        ..need(app, id, Step::Piece, false)
+    });
+}
+
 /// Says in a corner if the photo is not as sharp as it should be.
-fn mark(ui: &Ui, app: &mut CullerApp, rect: Rect, is_waiting: bool, shortcoming: Option<&str>) {
+fn mark(
+    ui: &Ui,
+    app: &mut CullerApp,
+    rect: Rect,
+    wanted: &Wanted,
+    is_waiting: bool,
+    shortcoming: Option<&str>,
+) {
     let now = ui.input(|input| input.time);
-    if !is_waiting {
-        app.loupe.waiting = None;
+    let loupe = &mut app.loupe;
+    let mark = (loupe.loading).update(&mut loupe.times, wanted, is_waiting, now);
+    let Some(mark) = mark else {
         if let Some(reason) = shortcoming {
             message::in_the_corner(ui, app, rect, &format!("Not at full sharpness: {reason}"));
         }
         return;
+    };
+    if let Some(again) = mark.again {
+        let again = Duration::from_secs_f64(again);
+        ui.ctx().request_repaint_after(again);
     }
-    let since = *app.loupe.waiting.get_or_insert(now);
-    let left = PATIENCE - (now - since);
-    if left > 0.0 {
-        let left = Duration::from_secs_f64(left);
-        ui.ctx().request_repaint_after(left);
-    } else {
-        message::in_the_corner(ui, app, rect, "Loading…");
+    match mark.percent {
+        _ if !mark.is_shown => {}
+        // The widest digits.
+        Some(percent) => {
+            let text = format!("Loading… {percent}%");
+            message::in_a_steady_corner(ui, app, rect, &text, "Loading… 88%");
+        }
+        None => message::in_the_corner(ui, app, rect, "Loading…"),
     }
 }
 

@@ -6,6 +6,7 @@ use culler_xmp::{Label, Rating};
 use eframe::egui::{self, MouseWheelSource, Pos2, Rect, TouchPhase, Vec2, ViewportCommand};
 
 use super::{CullerApp, Mode};
+use crate::loading::{Loading, Times};
 use crate::pieces::Pieces;
 use crate::theme;
 use crate::tiles::Tiles;
@@ -60,8 +61,10 @@ pub(crate) struct LoupeState {
     pub pieces: Pieces,
     /// One of these two is drawn.
     pub shows_full: bool,
-    /// Since when a sharper image is awaited.
-    pub waiting: Option<f64>,
+    /// How far a sharper image is that is awaited, and how long such images took
+    /// before.
+    pub loading: Loading,
+    pub times: Times,
     /// The loupe was opened by a click, and the next one may belong to it.
     pub is_opened_by_click: bool,
     /// Where full screen was opened from, while it is on.
@@ -136,7 +139,7 @@ impl LoupeState {
         self.grabbed = None;
         self.zoomed = None;
         self.count = None;
-        self.waiting = None;
+        self.loading = Loading::default();
         self.large.clear();
         self.full.clear();
         self.pieces.clear();

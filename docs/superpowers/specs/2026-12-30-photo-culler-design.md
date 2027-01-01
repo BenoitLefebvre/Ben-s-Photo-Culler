@@ -207,7 +207,7 @@ Requested by the user: open photos in other apps, drag them out, create folders,
 
 Work order: the photo being viewed, then visible cells, then the next and previous photos, then the rest of the folder. Work that is no longer wanted is cancelled or dropped. The number of simultaneous RAW decodes is limited by available memory, since GFX files are very large.
 
-At 100% zoom, an embedded preview smaller than the photo is replaced by a full decode, with a visible loading mark.
+At 100% zoom, an embedded preview smaller than the photo is replaced by a full decode, with a visible loading mark. After a third of a second it says how far the wait is, in percent: from the time the last photos of that camera and kind of file took, kept in memory only, and from the pieces that have arrived where a photo is developed in pieces. It never goes back for the same view, and waits at 90% when it takes longer than usual.
 
 ### Edits applied
 Decided: crop is applied whenever edits are applied to a preview, in the grid, details, loupe and compare, at both stages. The camera-original view (`O`) keeps the crop and orientation (call).

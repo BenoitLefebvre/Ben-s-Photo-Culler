@@ -31,6 +31,8 @@ pub(crate) struct Close {
     pub is_complete: bool,
     /// Only they are missing: the large image is there.
     pub is_next: bool,
+    /// The photo is unpacked.
+    pub is_kept: bool,
     /// Why there are none for now.
     pub shortcoming: Option<String>,
     /// When to ask again, although nothing changes on screen.
@@ -57,6 +59,11 @@ impl Library {
             // They are shown over the large developed image.
             && ![Look::Developed, Look::Edited].iter().any(|&look| state.failed.contains_key(&(Size::Large, look)))
             && can_be_made
+    }
+
+    /// The state of the photo that is to be shown.
+    pub(crate) fn image_revision(&self, id: PhotoId) -> u64 {
+        self.states.get(&id).map_or(0, |state| state.image_revision)
     }
 
     /// Whether its pieces have failed for good, so that the quick picture is shown
@@ -97,7 +104,8 @@ impl Library {
         if let Some(closeup) = &closeup {
             closeup.ask(wish);
             lacks_memory = closeup.lacks_memory_for(&wish);
-            if !closeup.is_kept() {
+            close.is_kept = closeup.is_kept();
+            if !close.is_kept {
                 self.request(id, index, Task::Keep, true);
             }
         }

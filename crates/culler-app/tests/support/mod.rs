@@ -111,6 +111,11 @@ impl Gate {
         Self::for_requests(1)
     }
 
+    /// Only RAWs that are opened for their pieces wait.
+    pub fn for_unpacking() -> Self {
+        Self::for_requests(9)
+    }
+
     /// Only the sharpness waits.
     pub fn for_sharpness() -> Self {
         Self::for_requests(4)
@@ -144,6 +149,10 @@ impl Gate {
 
     pub fn open(&self) {
         fs::write(self.folder.path().join("open"), "").unwrap();
+    }
+
+    pub fn close(&self) {
+        fs::remove_file(self.folder.path().join("open")).unwrap();
     }
 }
 
