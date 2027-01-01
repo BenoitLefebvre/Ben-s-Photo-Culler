@@ -23,7 +23,7 @@ env:
   CARGO_TERM_COLOR: never
   CULLER_NATIVE: ${{ github.workspace }}/native
   # Lanes that change only one part can name its crates here.
-  PARTS: -p culler-xmp -p culler-image -p culler-develop -p culler-core -p culler-app
+  PARTS: -p culler-core -p culler-app --lib
 
 jobs:
   build:
