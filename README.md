@@ -95,6 +95,9 @@ This page describes the Mac version. What is different on Windows and Linux:
 - On Windows, Ctrl + Z does not bring photos back from the Recycle Bin. Restore them
   in File Explorer. If Windows deletes a file for good instead of recycling it, the
   app says so and stops the work.
+- On Windows, while a folder is open in the app, other programs such as File
+  Explorer cannot rename or move the folders above it. Open another folder in the
+  app first, or close the app.
 - On Windows, a photo that is marked as read-only is moved, renamed and sent to the
   Recycle Bin like any other, as File Explorer does it. The question before the
   Recycle Bin says how many such photos there are.

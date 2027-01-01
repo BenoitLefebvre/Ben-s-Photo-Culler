@@ -165,6 +165,8 @@ fn marks(window: &Window) -> Vec<(u32, Rect)> {
 fn gated(fixture: &Fixture, gate: &Gate, count: usize) -> Window {
     let mut config = fixture.window_config();
     config.library.decoder = gate.decoder();
+    // For the one test that works on files.
+    config.library.journal = Some(fixture.config.path().join("file-work.jsonl"));
     let mut window = Window::new(config, (1440.0, 900.0).into(), 1.0);
     window.app().open(fixture.folder.path().to_owned());
     window.until("the list", |app| app.selection.visible().len() == count);
@@ -663,5 +665,53 @@ fn a_turned_and_cropped_photo_has_no_colored_edges() {
         let [with, without, clean] = [0, 1, 2].map(|photo| found[photo][i]);
         assert!(with < without / 2.0, "{what}: {found:?}");
         assert!(with < clean * 1.5, "{what}: {found:?}");
+    }
+}
+
+/// Carries the order out for the photo and waits for the end.
+#[track_caller]
+fn work_on(window: &mut Window, id: PhotoId, order: culler_app::files::Order) {
+    use culler_core::files::OnClash;
+    let library = &mut window.app().library;
+    library.prepare_files(&[id], order, OnClash::Skip).unwrap();
+    let start = Instant::now();
+    let prepared = loop {
+        let library = &mut window.app().library;
+        library.poll();
+        if let Some(prepared) = library.take_prepared() {
+            break prepared;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(prepared.problem, None);
+    assert_eq!(prepared.plan.skipped, []);
+    window.app().library.run_files(prepared.plan);
+    window.until("the end", |app| !app.library.is_working_on_files());
+    window.harness.run_ok();
+}
+
+/// The helper that keeps the sensor data of a photo seen closely has closed
+/// the file by then: on Windows, an open file could be neither renamed nor
+/// recycled.
+#[test]
+fn a_raw_photo_seen_closely_can_be_renamed_and_put_in_the_trash() {
+    use culler_app::files::Order;
+    let (fixture, gate) = (edited(1), Gate::for_unpacking());
+    let (mut window, id) = waiting(&fixture, &gate, 1.0);
+    gate.open();
+    window.until("the pieces", |app| app.has_all_pieces(id));
+    work_on(&mut window, id, Order::Rename(vec![(id, "named".into())]));
+    assert_eq!(window.app().library.errors(), Vec::<String>::new());
+    assert!(fixture.path("named.dng").exists() && fixture.path("named.xmp").exists());
+    assert!(!fixture.path("a.dng").exists() && !fixture.path("a.xmp").exists());
+
+    // The Recycle Bin itself, so only with a made-up photo on a computer of
+    // GitHub. Windows does not say where the file is then, which the app
+    // reports; the photo is gone from its folder.
+    if cfg!(windows) && std::env::var_os("GITHUB_ACTIONS").is_some() {
+        let id = window.app().selection.visible()[0];
+        work_on(&mut window, id, Order::Trash);
+        assert!(!fixture.path("named.dng").exists() && !fixture.path("named.xmp").exists());
     }
 }
