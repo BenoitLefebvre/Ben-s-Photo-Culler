@@ -26,7 +26,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Named tests that were asked for by hand run beside a whole run.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tests }}-${{ inputs.system }}
   cancel-in-progress: true
 
 env:

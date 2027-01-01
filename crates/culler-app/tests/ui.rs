@@ -39,6 +39,13 @@ fn listed_only(fixture: &Fixture) -> culler_app::app::Config {
     config
 }
 
+/// The program is named as its file is called.
+const MISSING: &str = if cfg!(windows) {
+    "“culler-decoder.exe” is missing"
+} else {
+    "“culler-decoder” is missing"
+};
+
 #[test]
 fn a_digit_rates_the_whole_selection() {
     let fixture = five();
@@ -260,9 +267,7 @@ fn a_missing_decoder_is_named() {
     let mut window = fixture.window_with(config);
     window.until("the photos", |app| app.selection.visible().len() == 5);
     window.harness.run();
-    window
-        .harness
-        .get_by_label_contains("“culler-decoder” is missing");
+    window.harness.get_by_label_contains(MISSING);
     // The library finds out as well, but that is the same problem.
     window.until("the fault", |app| app.library.decoder_fault().is_some());
     window.harness.run();
@@ -644,9 +649,7 @@ fn a_missing_decoder_does_not_hide_that_the_folder_is_gone() {
     window.until("the photo", |app| app.selection.visible().len() == 1);
     fs::rename(&folder, fixture.path("elsewhere")).unwrap();
     window.until_text("This folder was not found.");
-    window
-        .harness
-        .get_by_label_contains("“culler-decoder” is missing");
+    window.harness.get_by_label_contains(MISSING);
 }
 
 #[test]
