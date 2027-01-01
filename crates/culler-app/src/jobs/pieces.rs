@@ -180,6 +180,8 @@ struct State {
     no_room_for: Option<Wish>,
     /// For this, the system had no memory at that moment.
     no_memory_for: Option<(Wish, Instant)>,
+    /// Whether some of what is on screen is missing and will come.
+    is_awaited: bool,
     has_ended: bool,
 }
 
@@ -235,6 +237,16 @@ impl Closeup {
     pub fn lacks_memory_for(&self, wish: &Wish) -> bool {
         let lack = self.lock().no_memory_for;
         lack.is_some_and(|(of, since)| of == *wish && since.elapsed() < SHORT_OF_MEMORY)
+    }
+
+    /// Says whether some of what is on screen is missing and will come.
+    pub fn await_pieces(&self, awaits: bool) {
+        self.lock().is_awaited = awaits;
+    }
+
+    fn is_awaited(&self) -> bool {
+        let state = self.lock();
+        state.is_awaited && state.wish.is_some() && !state.has_ended
     }
 
     /// Nobody looks at it closely any more.
@@ -382,6 +394,15 @@ struct Course {
 }
 
 impl Tools {
+    /// Work ahead of the user waits as long as pieces on screen are missing. To be
+    /// called when that may have changed.
+    pub fn hold_work_ahead(&self) {
+        // Held until the queue knows, so that the last one to look is right.
+        let all = self.closeups.lock();
+        let is_awaited = all.values().any(|closeup| closeup.is_awaited());
+        self.queue.hold_ahead(is_awaited);
+    }
+
     /// Begins to look closely at a photo. `bytes` is what it takes unpacked.
     pub fn look_closely(
         self: &Arc<Self>,
@@ -416,6 +437,8 @@ impl Tools {
             {
                 all.remove(&photo);
             }
+            drop(all);
+            tools.hold_work_ahead();
         });
         closeup
     }

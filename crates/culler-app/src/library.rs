@@ -581,6 +581,7 @@ impl Library {
         });
         let closely: Vec<_> = focused.iter().chain(closely).copied().collect();
         self.tools.closeups.leave_all_but(&closely);
+        self.tools.hold_work_ahead();
         if is_same {
             return false;
         }

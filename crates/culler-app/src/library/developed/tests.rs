@@ -44,6 +44,10 @@ pub(in crate::library) struct Held {
     pub parts: Mutex<Vec<(usize, Frame)>>,
     /// While set, these helpers hang, until they are ended.
     pub holds_helpers: AtomicBool,
+    /// The same only for those asked for a part, without the small ones.
+    holds_parts: AtomicBool,
+    /// How many hang now.
+    hanging: AtomicUsize,
     /// How many of them read a part now, and how many did at once at most.
     reading: AtomicUsize,
     pub most_reading: AtomicUsize,
@@ -58,16 +62,24 @@ pub(in crate::library) struct Held {
 struct KeptStandIn {
     held: Arc<Held>,
     number: usize,
+    /// How many bytes its file has: with more, all is a little brighter.
+    size: u32,
 }
 
 impl KeptStandIn {
-    fn note(&self, by: Option<u32>) -> Result<(), KeepError> {
+    fn note(&self, by: Option<u32>, is_part: bool) -> Result<(), KeepError> {
         if self.held.ended.lock().unwrap().contains(&self.number) {
             return Err(KeepError::Ended);
         }
         self.held.closely.lock().unwrap().push((self.number, by));
+        let held = &self.held;
+        let is_held = || {
+            held.holds_helpers.load(Ordering::SeqCst)
+                || is_part && held.holds_parts.load(Ordering::SeqCst)
+        };
         let start = Instant::now();
-        while self.held.holds_helpers.load(Ordering::SeqCst) {
+        let _hanging = is_held().then(|| Counted::new(&held.hanging));
+        while is_held() {
             if self.held.ended.lock().unwrap().contains(&self.number) {
                 return Err(KeepError::Ended);
             }
@@ -79,9 +91,25 @@ impl KeptStandIn {
     }
 }
 
+/// Counts as long as it is there.
+struct Counted<'a>(&'a AtomicUsize);
+
+impl<'a> Counted<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Kept for KeptStandIn {
     fn keep(&self) -> Result<Sensor, KeepError> {
-        self.note(None)?;
+        self.note(None, false)?;
         Ok(Sensor {
             pixels: SensorBuf::default(),
             reduced: 0,
@@ -100,12 +128,13 @@ impl Kept for KeptStandIn {
         if let [frame] = frames {
             self.held.parts.lock().unwrap().push((self.number, *frame));
         }
-        let noted = self.note(Some(by));
+        let noted = self.note(Some(by), frames.len() == 1);
         self.held.reading.fetch_sub(1, Ordering::SeqCst);
         noted?;
         let read = |frame: &Frame| {
             let (width, height) = (frame.width / by, frame.height / by);
-            let level = |at: u32| (4000 + 10 * (frame.left + at % width * by)) as u16;
+            let level =
+                |at: u32| (4000 + 100 * self.size + 10 * (frame.left + at % width * by)) as u16;
             Sensor {
                 pixels: SensorBuf {
                     width,
@@ -129,7 +158,7 @@ impl Kept for KeptStandIn {
 }
 
 impl Held {
-    fn read(&self) -> Vec<String> {
+    pub fn read(&self) -> Vec<String> {
         self.read.lock().unwrap().clone()
     }
 
@@ -137,6 +166,17 @@ impl Held {
         self.is_open.store(true, Ordering::SeqCst);
         self.holds_measuring.store(false, Ordering::SeqCst);
         self.holds_helpers.store(false, Ordering::SeqCst);
+        self.holds_parts.store(false, Ordering::SeqCst);
+    }
+
+    /// Makes helpers hang that are asked for a part, or lets them go on.
+    pub fn hold_parts(&self, holds: bool) {
+        self.holds_parts.store(holds, Ordering::SeqCst);
+    }
+
+    /// How many helpers hang now.
+    pub fn hanging(&self) -> usize {
+        self.hanging.load(Ordering::SeqCst)
     }
 
     /// Makes helpers hang from now on, or lets them go on.
@@ -243,8 +283,9 @@ impl Decoder for Arc<Held> {
         self.sharpness(path).map(Measured::Sharpness)
     }
 
-    fn kept(&self, _: &Path, _: FileStamp) -> Box<dyn Kept> {
+    fn kept(&self, _: &Path, stamp: FileStamp) -> Box<dyn Kept> {
         Box::new(KeptStandIn {
+            size: stamp.size as u32,
             held: Arc::clone(self),
             number: self.helpers.fetch_add(1, Ordering::SeqCst),
         })
@@ -277,11 +318,17 @@ impl Drop for Bench {
 
 impl Bench {
     pub fn new(names: &[&str]) -> Self {
+        let files: Vec<_> = names.iter().map(|&name| (name, name, "+0.50")).collect();
+        Self::with(&files)
+    }
+
+    /// With names, contents and exposures.
+    pub fn with(files: &[(&str, &str, &str)]) -> Self {
         let folder = tempfile::tempdir().unwrap();
-        for name in names {
-            fs::write(folder.path().join(name).with_extension("cr3"), name).unwrap();
+        for (name, content, exposure) in files {
+            fs::write(folder.path().join(name).with_extension("cr3"), content).unwrap();
             let xmp = folder.path().join(name).with_extension("xmp");
-            fs::write(xmp, sidecar("+0.50")).unwrap();
+            fs::write(xmp, sidecar(exposure)).unwrap();
         }
         let journal = tempfile::tempdir().unwrap();
         let held = Arc::new(Held::default());
@@ -299,7 +346,7 @@ impl Bench {
             _journal: journal,
         };
         this.until("the photos", |library| {
-            library.photos().len() == names.len()
+            library.photos().len() == files.len()
         });
         this
     }

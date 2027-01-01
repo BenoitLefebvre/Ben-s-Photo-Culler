@@ -98,6 +98,8 @@ struct State {
     /// How many photos are being unpacked, and whether pieces are being made.
     keeping: usize,
     makes_pieces: bool,
+    /// Whether work ahead of the user waits for pieces on screen.
+    holds_ahead: bool,
     /// What each job being done takes.
     taken: Vec<Taken>,
     /// The bytes of images that must stay in memory.
@@ -198,6 +200,9 @@ impl State {
         let taken = self.held + self.work();
         let is_quick_free = !self.taken.iter().any(|taken| taken.is_quick);
         for (&order, waiting) in &self.waiting {
+            if self.holds_ahead && self.is_ahead(order.0, &waiting.job) {
+                continue;
+            }
             if waiting.job.task == Task::Sharpness
                 && (self.others() > 0 || self.spare >= limits.spare)
             {
@@ -261,6 +266,14 @@ impl State {
             return Some((order, place));
         }
         None
+    }
+
+    /// Whether nobody looks at the result yet. In the filmstrip, the next photo is on
+    /// screen as a thumbnail only.
+    fn is_ahead(&self, rank: Rank, job: &Job) -> bool {
+        let is_large = matches!(job.task, Task::Image(Size::Large | Size::Full, _));
+        matches!(rank, Rank::Near | Rank::Background)
+            || is_large && self.beside.contains_key(&job.photo)
     }
 
     /// How many are being done, except as `Place::Spare`.
@@ -448,6 +461,15 @@ impl Queue {
         drop(state);
         // What could only wait before may be allowed now.
         self.changed.notify_all();
+    }
+
+    /// Whether work ahead of the user is to wait, since pieces on screen are missing.
+    /// What has begun goes on.
+    pub fn hold_ahead(&self, holds: bool) {
+        let was_held = std::mem::replace(&mut self.lock().holds_ahead, holds);
+        if was_held && !holds {
+            self.changed.notify_all();
+        }
     }
 
     /// Waits for the next job. `None` means that there will be no more. Call
@@ -1067,6 +1089,64 @@ mod tests {
         queue.put(job(1, RAW_LARGE), true);
         assert!(queue.is_in_the_way(&job(2, RAW_LARGE)));
         assert!(!queue.is_in_the_way(&job(1, RAW_LARGE)));
+    }
+
+    /// Else the photo that is looked at closely would take much longer.
+    #[test]
+    fn work_ahead_waits_for_pieces_on_screen() {
+        let queue = Queue::new(8);
+        // As in the filmstrip, where 2 is a thumbnail and the next photo.
+        queue.prioritize(Some(PhotoId(1)), &ids(&[2, 3]), &ids(&[2, 4]));
+        queue.hold_ahead(true);
+        for photo in 1..=5 {
+            queue.put(job(photo, RAW_GRID), false);
+        }
+        for photo in [2, 4] {
+            queue.put(job(photo, RAW_LARGE), true);
+            queue.put(job(photo, LARGE), true);
+        }
+        queue.put(job(5, Task::Sharpness), false);
+        queue.put(job(1, Task::Pieces), true);
+        let mut done = Vec::new();
+        loop {
+            let taken = take_all(&queue);
+            if taken.is_empty() {
+                break;
+            }
+            for (job, place) in &taken {
+                done.push((job.photo.0, job.task));
+                queue.done(job, *place);
+            }
+        }
+        done.sort_by_key(|(photo, _)| *photo);
+        let expected = [
+            (1, RAW_GRID),
+            (1, Task::Pieces),
+            (2, RAW_GRID),
+            (3, RAW_GRID),
+        ];
+        assert_eq!(done.len(), 4, "{done:?}");
+        assert!(expected.iter().all(|one| done.contains(one)), "{done:?}");
+
+        // A worker that waits learns that it may go on.
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| queue.next().unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!next.is_finished());
+            queue.hold_ahead(false);
+            let (job, place) = next.join().unwrap();
+            queue.done(&job, place);
+        });
+        loop {
+            let taken = take_all(&queue);
+            if taken.is_empty() {
+                break;
+            }
+            for (job, place) in &taken {
+                queue.done(job, *place);
+            }
+        }
+        assert!(!queue.is_busy());
     }
 
     #[test]

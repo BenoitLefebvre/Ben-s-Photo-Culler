@@ -130,11 +130,17 @@ impl Library {
             let missing = around.len() - images.ask_pieces(around, false).len();
             is_ring_due = close.is_complete && missing > 0;
         });
+        if let Some(closeup) = &closeup {
+            closeup.await_pieces(!close.is_complete && !lacks_memory && !has_failed);
+            self.tools.hold_work_ahead();
+        }
         let Some(closeup) = closeup.filter(|closeup| closeup.is_kept() && close.is_next) else {
             return close;
         };
-        if lacks_memory && !close.is_complete {
-            close.shortcoming = Some("not enough memory".into());
+        if lacks_memory {
+            if !close.is_complete {
+                close.shortcoming = Some("not enough memory".into());
+            }
             return close;
         }
         if !closeup.has_room_around(&wish) || self.tools.queue.others_wait(id) {
@@ -203,6 +209,7 @@ impl Library {
     pub(crate) fn leave_closeup(&self, id: PhotoId) {
         if let Some(closeup) = self.tools.closeups.get(id) {
             closeup.leave();
+            self.tools.hold_work_ahead();
         }
     }
 

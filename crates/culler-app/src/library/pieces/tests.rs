@@ -1,6 +1,7 @@
 //! Looking closely at an edited photo. The stand-in for its helper is that of the
 //! tests for developing.
 
+use std::collections::HashMap;
 use std::fs;
 use std::thread;
 use std::time::Instant;
@@ -10,8 +11,9 @@ use eframe::egui::pos2;
 
 use super::*;
 use crate::files::Order;
+use crate::jobs::PieceKey;
 use crate::library::ImageState;
-use crate::library::developed::tests::{Bench, LARGE, look_at, sidecar};
+use crate::library::developed::tests::{Bench, Held, LARGE, look_at, sidecar};
 
 const ALL: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 /// One of the six pieces.
@@ -385,11 +387,33 @@ fn nothing_more_is_made_of_a_photo_that_was_left_for_its_neighbor() {
     assert!(of_a <= 1, "{parts:?}");
 }
 
+/// The pixels of each piece, by column and row.
+fn pixels(close: &Close) -> HashMap<(u32, u32), Vec<u8>> {
+    let pieces = close.pieces.iter();
+    pieces
+        .map(|piece| ((piece.key.column, piece.key.row), piece.image.rgb.to_vec()))
+        .collect()
+}
+
 /// What is shown is always of one state: the large image and all pieces over it.
 #[test]
 fn what_changes_while_a_helper_works_is_never_mixed_with_what_was() {
+    const NEW_FILE: &str = "another photo";
+    // In a library that never saw another state.
+    let fresh = |content: &str, exposure: &str| {
+        let mut bench = Bench::with(&[("a", content, exposure)]);
+        bench.held.open();
+        let id = bench.id("a");
+        pixels(&complete(&mut bench, id, ALL))
+    };
+    let was = fresh("a", "+0.50");
     for (is_file, while_unpacking) in [(false, true), (false, false), (true, true), (true, false)] {
         let what = format!("file: {is_file}, while unpacking: {while_unpacking}");
+        let is = match is_file {
+            true => fresh(NEW_FILE, "+0.50"),
+            false => fresh("a", "-1.00"),
+        };
+        assert!(was.iter().all(|(place, old)| is[place] != *old), "{what}");
         let mut bench = opened(&["a"]);
         let id = bench.id("a");
         bench.until("large image", |library| {
@@ -397,18 +421,10 @@ fn what_changes_while_a_helper_works_is_never_mixed_with_what_was() {
             library.is_developed(id, LARGE)
         });
         let held = Arc::clone(&bench.held);
-        held.hold_helpers(while_unpacking);
-        bench.until("a helper at work", |library| {
-            look(library, id, ALL);
-            let asked = held.closely.lock().unwrap().len();
-            // Unpacking is the first thing, and then come the parts.
-            let is_there = asked > usize::from(!while_unpacking);
-            held.hold_helpers(while_unpacking || asked > 0 && is_there);
-            is_there
-        });
+        hang(&mut bench, id, while_unpacking);
         let old = bench.library.states[&id].image_revision;
         match is_file {
-            true => fs::write(bench.folder.path().join("a.cr3"), "another photo").unwrap(),
+            true => fs::write(bench.folder.path().join("a.cr3"), NEW_FILE).unwrap(),
             false => fs::write(bench.folder.path().join("a.xmp"), sidecar("-1.00")).unwrap(),
         }
         bench.library.refocused();
@@ -416,26 +432,46 @@ fn what_changes_while_a_helper_works_is_never_mixed_with_what_was() {
         bench.until("the new state", |library| {
             let close = look(library, id, ALL);
             let now = library.states[&id].image_revision;
-            for piece in &close.pieces {
-                assert_eq!(Some(piece.key.revision), close.revision, "{what}");
-            }
             if now != old && !is_let_go {
                 assert!(!close.is_complete, "{what}");
-                held.hold_helpers(false);
+                assert!(is_file || held.hanging() == 1, "{what}");
+                let_go(&held);
                 is_let_go = true;
+            }
+            let expected = match close.revision == Some(old) {
+                true => &was,
+                false => &is,
+            };
+            for (place, shown) in pixels(&close) {
+                assert!(shown == expected[&place], "{what}: {place:?}");
             }
             now != old && close.is_complete && close.revision == Some(now)
         });
         // Another file needs another helper, other edits do not.
         let asked = held.closely.lock().unwrap().clone();
-        let unpacked: Vec<_> = asked.iter().filter(|(_, by)| by.is_none()).collect();
-        assert_eq!(
-            unpacked.len(),
-            1 + usize::from(is_file),
-            "{what}: {asked:?}"
-        );
+        let unpacked = asked.iter().filter(|(_, by)| by.is_none()).count();
+        assert_eq!(unpacked, 1 + usize::from(is_file), "{what}: {asked:?}");
         assert_eq!(held.ended.lock().unwrap().contains(&0), is_file, "{what}");
     }
+}
+
+/// Looks at a photo until its helper hangs: while it unpacks, or reads a part.
+#[track_caller]
+fn hang(bench: &mut Bench, id: PhotoId, while_unpacking: bool) {
+    let held = Arc::clone(&bench.held);
+    held.hold_helpers(while_unpacking);
+    held.hold_parts(!while_unpacking);
+    bench.until("a helper that hangs", |library| {
+        look(library, id, ALL);
+        held.hanging() == 1
+    });
+    let is_part = !held.parts.lock().unwrap().is_empty();
+    assert_eq!(is_part, !while_unpacking);
+}
+
+fn let_go(held: &Held) {
+    held.hold_helpers(false);
+    held.hold_parts(false);
 }
 
 #[test]
@@ -504,6 +540,26 @@ fn panning_asks_for_what_is_missing_and_first_for_what_is_on_screen() {
             library.pieces(id, ALL, 1, true).is_complete
         })
     };
+    let held = Arc::clone(&bench.held);
+    held.hold_parts(true);
+    bench.until("both large images", |library| {
+        see(library);
+        let are_kept = [id, other].map(|id| library.tools.closeups.get(id));
+        let mut are_kept = are_kept.iter().flatten().filter(|one| one.is_kept());
+        are_kept.nth(1).is_some()
+            && [id, other]
+                .iter()
+                .all(|&id| library.is_developed(id, LARGE))
+            && held.hanging() == 1
+    });
+    let start = Instant::now();
+    while start.elapsed() < AT_REST * 2 {
+        assert!(see(&mut bench.library).contains(&false));
+        bench.library.poll();
+        thread::sleep(Duration::from_millis(2));
+        assert_eq!(bench.held.hanging(), 1);
+    }
+    bench.held.hold_parts(false);
     bench.until("both", |library| see(library) == [true; 2]);
     assert_eq!(
         bench
@@ -572,27 +628,35 @@ fn nothing_waits_while_a_helper_hangs() {
             library.is_developed(a, LARGE)
         });
         let held = Arc::clone(&bench.held);
-        held.hold_helpers(while_unpacking);
-        bench.until("a helper at work", |library| {
-            look(library, a, ALL);
-            let is_there = held.closely.lock().unwrap().len() > usize::from(!while_unpacking);
-            held.hold_helpers(while_unpacking || is_there);
-            is_there
-        });
-        let start = Instant::now();
+        hang(&mut bench, a, while_unpacking);
+        let quickly = |what: &str, library: &mut Library, work: &dyn Fn(&mut Library)| {
+            let start = Instant::now();
+            work(library);
+            // Far more than it takes, and far less than the helper hangs.
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(1), "{what}: {took:?}");
+        };
+        let library = &mut bench.library;
         for id in [a, b, a] {
             for visible in [ALL, CORNER] {
-                look(&mut bench.library, id, visible);
-                bench.library.poll();
+                quickly("look", library, &|library| {
+                    look(library, id, visible);
+                });
+                quickly("poll", library, &|library| {
+                    library.poll();
+                });
             }
         }
-        bench.library.end_closeups();
-        look(&mut bench.library, a, ALL);
-        bench.library.open(bench.folder.path().to_owned(), false);
-        // Far more than it takes, and far less than the helper hangs.
-        let took = start.elapsed();
-        assert!(took < Duration::from_secs(10), "{took:?}");
-        assert!(held.holds_helpers.load(std::sync::atomic::Ordering::SeqCst));
+        // The other photo may have begun as well.
+        assert!(held.hanging() >= 1);
+        quickly("end", library, &|library| library.end_closeups());
+        quickly("look again", library, &|library| {
+            look(library, a, ALL);
+        });
+        let folder = bench.folder.path();
+        quickly("open", library, &|library| {
+            library.open(folder.to_owned(), false);
+        });
         bench.until("end", |library| !library.tools.queue.is_busy());
     }
 }
@@ -626,12 +690,34 @@ fn a_photo_renamed_while_it_is_unpacked_keeps_its_pieces() {
 fn without_memory_for_a_piece_less_is_made_and_not_more() {
     let mut bench = opened(&["a"]);
     let id = bench.id("a");
-    complete(&mut bench, id, CORNER);
+    fail_for_memory(&mut bench, id, |_| false);
+    let mut reason = None;
+    bench.until("shortcoming", |library| {
+        reason = look(library, id, CORNER).shortcoming;
+        reason.is_some()
+    });
+    assert_eq!(reason.as_deref(), Some("not enough memory"));
+    assert!(bench.library.has_pieces(id, Look::Edited));
+    let tasks = [Task::Pieces, Task::Image(Size::Full, Look::Edited)];
+    assert!(
+        !tasks
+            .iter()
+            .any(|&task| bench.library.tools.queue.contains(id, task))
+    );
+    // Another view is tried at once.
+    complete(&mut bench, id, ALL);
+}
+
+/// The view in the corner has only these pieces, and then the system has no memory
+/// for more.
+#[track_caller]
+fn fail_for_memory(bench: &mut Bench, id: PhotoId, stays: impl Fn(&PieceKey) -> bool) {
+    complete(bench, id, CORNER);
     bench.library.end_closeups();
     bench.until("end", |library| !library.tools.queue.is_busy());
     bench
         .library
-        .change_images(|images| images.retain_pieces(|_| false));
+        .change_images(|images| images.retain_pieces(stays));
     let held = Arc::clone(&bench.held);
     held.hold_helpers(true);
     bench.until("a helper", |library| {
@@ -650,20 +736,123 @@ fn without_memory_for_a_piece_less_is_made_and_not_more() {
         needs: 0,
     };
     assert!(bench.library.apply_closeup(&job, Err(Trouble::NoMemory)));
+    held.parts.lock().unwrap().clear();
     held.hold_helpers(false);
-    let mut reason = None;
-    bench.until("shortcoming", |library| {
-        reason = look(library, id, CORNER).shortcoming;
-        reason.is_some()
+}
+
+#[test]
+fn what_is_around_waits_as_well_without_memory() {
+    let mut bench = opened(&["a"]);
+    let id = bench.id("a");
+    fail_for_memory(&mut bench, id, |key| (key.column, key.row) == (0, 0));
+    let held = Arc::clone(&bench.held);
+    let start = Instant::now();
+    while start.elapsed() < AT_REST * 4 {
+        let close = look(&mut bench.library, id, CORNER);
+        // Nothing that is on screen is missing.
+        assert!(close.is_complete && close.shortcoming.is_none());
+        bench.library.poll();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(held.parts.lock().unwrap().is_empty());
+    // It is tried again later.
+    bench.until("ring", |library| {
+        look(library, id, CORNER);
+        !held.parts.lock().unwrap().is_empty()
     });
-    assert_eq!(reason.as_deref(), Some("not enough memory"));
-    assert!(bench.library.has_pieces(id, Look::Edited));
-    let tasks = [Task::Pieces, Task::Image(Size::Full, Look::Edited)];
-    assert!(
-        !tasks
-            .iter()
-            .any(|&task| bench.library.tools.queue.contains(id, task))
-    );
-    // Another view is tried at once.
-    complete(&mut bench, id, ALL);
+}
+
+/// Until `a` is there large and its helper hangs. `b` is the next photo, and has
+/// not been looked at.
+fn ahead(ways: impl FnOnce(&mut Bench, PhotoId, PhotoId)) {
+    let mut bench = opened(&["a", "b", "c"]);
+    let (a, b) = (bench.id("a"), bench.id("b"));
+    bench.until("large image", |library| {
+        look_at(library, a);
+        library.is_developed(a, LARGE) && !library.tools.queue.is_busy()
+    });
+    hang(&mut bench, a, true);
+    let start = Instant::now();
+    while start.elapsed() < AT_REST * 2 {
+        look_beside(&mut bench.library, a, &[b], ALL);
+        bench.library.poll();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(bench.held.read(), ["a"]);
+    ways(&mut bench, a, b);
+}
+
+/// With all pieces on screen missing, the next photo is not developed yet.
+#[test]
+fn the_next_photo_waits_until_the_view_is_whole() {
+    ahead(|bench, a, b| {
+        // A thumbnail on screen comes all the same.
+        let c = bench.id("c");
+        fs::write(bench.folder.path().join("c.xmp"), sidecar("-1.00")).unwrap();
+        bench.library.refocused();
+        let before = bench.library.states[&c].image_revision;
+        bench.until("thumbnail", |library| {
+            library.set_priority(Some(a), &[c], &[b]);
+            library.pieces(a, ALL, 1, true);
+            library.image(c, Size::Grid, Look::Edited);
+            library.states[&c].image_revision > before && library.is_developed(c, Size::Grid)
+        });
+        assert_eq!(bench.held.read(), ["a"]);
+        let_go(&bench.held);
+        let held = Arc::clone(&bench.held);
+        bench.until("the view", |library| {
+            // Also not in the moment between unpacking and the first part.
+            assert_eq!(held.read(), ["a"]);
+            look_beside(library, a, &[b], ALL).is_complete
+        });
+        bench.until("the next photo", |library| {
+            look_beside(library, a, &[b], ALL);
+            library.is_developed(b, LARGE)
+        });
+    });
+}
+
+#[test]
+fn the_next_photo_waits_no_longer_once_the_view_is_left() {
+    ahead(|bench, a, b| {
+        // Zoomed out. Nothing else tells the queue.
+        bench.library.leave_closeup(a);
+        bench.until("the next photo", |library| {
+            library.set_priority(Some(a), &[], &[b]);
+            library.image(b, LARGE, Look::Edited);
+            library.is_developed(b, LARGE)
+        });
+        assert_eq!(bench.held.hanging(), 1);
+    });
+    ahead(|bench, _, _| {
+        // No more frames are drawn, as when the window is hidden.
+        assert!(bench.library.tools.queue.is_busy());
+        bench.until("the next photo", |library| !library.tools.queue.is_busy());
+    });
+}
+
+#[test]
+fn the_next_photo_waits_no_longer_after_a_failure() {
+    ahead(|bench, a, b| {
+        let broken = ImageError::Io(std::io::ErrorKind::InvalidData.into());
+        *bench.held.trouble.lock().unwrap() = Some(KeepError::Failed(broken));
+        let_go(&bench.held);
+        bench.until("the failure", |library| {
+            look_beside(library, a, &[b], ALL);
+            library.states[&a].failed.contains_key(&PIECES)
+        });
+        bench.until("the next photo", |library| {
+            look_beside(library, a, &[b], ALL);
+            library.is_developed(b, LARGE)
+        });
+    });
+    ahead(|bench, a, b| {
+        let closeup = bench.library.tools.closeups.get(a).unwrap();
+        closeup.note_lack_of_memory();
+        bench.until("the next photo", |library| {
+            look_beside(library, a, &[b], ALL);
+            library.is_developed(b, LARGE)
+        });
+        assert_eq!(bench.held.hanging(), 1);
+    });
 }
