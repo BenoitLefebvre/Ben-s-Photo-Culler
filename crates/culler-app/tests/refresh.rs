@@ -17,7 +17,7 @@ use culler_app::ui_zoom::LEAST_WINDOW;
 use culler_core::files::OnClash;
 use culler_core::{Section, Value};
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Key, Modifiers, Pos2, Rect, Vec2, vec2};
+use eframe::egui::{Event, Key, Modifiers, Pos2, Rect, Vec2, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
 use window::{CMD, Window};
@@ -879,6 +879,53 @@ fn it_turns_only_while_there_is_work() {
         window.harness.step();
     }
     until_idle(&mut window);
+}
+
+/// All in one frame, and let go in the next.
+fn press_at_once(window: &mut Window, keys: [Key; 2]) {
+    for pressed in [true, false] {
+        let events = keys.map(|key| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        window.harness.input_mut().events.extend(events);
+        window.harness.step();
+    }
+}
+
+#[test]
+fn in_full_screen_a_refused_rating_is_told_before_what_was_found() {
+    let fixture = Fixture::with(&["a.png", "b.png"]);
+    let mut window = opened(&fixture, 2);
+    window.click_cell("a.png", Modifiers::NONE);
+    window.press(Key::F);
+    assert!(window.app().is_full_screen());
+    window.harness.run_steps(8);
+
+    // The next photo is not on screen yet.
+    press_at_once(&mut window, [Key::ArrowRight, Key::Num3]);
+    let refused = "came too early";
+    assert!(has(&window, refused));
+    window.press_with(CMD, Key::R);
+    window.until("the end", |app| !app.library.is_reading_again());
+    window.harness.run_steps(3);
+    assert!(has(&window, refused) && !has(&window, "Folder refreshed"));
+    let start = Instant::now();
+    let mut is_drawn_again = false;
+    while has(&window, refused) {
+        assert!(start.elapsed() < LIMIT);
+        is_drawn_again = draws(&mut window);
+    }
+    assert!(is_drawn_again, "the next text needs no movement");
+    window.until_text(NOTHING);
+    assert_eq!(window.rating("b"), None);
+
+    // One that comes later is not held up by it.
+    press_at_once(&mut window, [Key::ArrowLeft, Key::Num3]);
+    assert!(has(&window, refused) && !has(&window, "Folder refreshed"));
 }
 
 /// `CULLER_FRAMES=<new folder> cargo test -p culler-app --test refresh -- --ignored`

@@ -1069,6 +1069,11 @@ impl CullerApp {
     }
 
     fn take_found(&mut self) {
+        // There is one place for messages there, and another may say that a rating was
+        // refused. What was found waits until it is gone.
+        if self.is_full_screen() && self.message.said.is_some() {
+            return;
+        }
         let Some(found) = self.library.take_found() else {
             return;
         };

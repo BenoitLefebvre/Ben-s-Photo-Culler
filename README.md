@@ -98,33 +98,55 @@ favorites included.
 
 | Key | What it does |
 |---|---|
-| Arrows | Go to another photo or folder |
-| Shift + arrows | Select several photos |
-| Cmd + click | Add a photo to the selection, or take it out |
-| Shift + click | Select everything up to that photo |
-| Cmd + A | Select all photos shown |
 | `1` to `5` | Give that many stars |
 | `0` | Remove the stars or the rejection |
 | `X` | Reject, or take the rejection back |
-| `6` `7` `8` `9` | Red, yellow, green or blue label. Again removes it |
-| Space | Show the photo large, and go back |
-| Esc | Go back to the thumbnails |
-| `A` | Mark where the camera focused, or stop marking it |
-| `P` | Hide both side panels, or bring them back |
-| `W` | Mark what is pure white or pure black, or stop marking it |
-| `O` | Switch between the edited look and the camera's original |
+| `6` to `9` | Red, yellow, green or blue label. Again removes it |
+| Cmd + Z | Undo the last rating, label, rejection or work on files |
+| Shift + Cmd + Z | Redo it |
+| Arrows | Go to another photo or folder |
+| Shift + arrows | Select several photos |
+| Cmd + A | Select all photos shown |
+| Cmd + D | Unselect all photos |
+| `N` | Go to the next photo that is not reviewed |
+| `G` | Open or close a stack |
+| Shift + X | Keep what is selected in a stack, and reject the rest of it |
 | Enter | Open the folder that has the focus |
 | Cmd + Up | Go to the folder above |
 | Cmd + R | Read the open folder again |
-| Cmd + Z | Undo a rating, label or rejection |
-| Shift + Cmd + Z | Redo it |
+| Cmd + F | Find photos by name |
+| Shift + Cmd + R | Rename the selected photos |
+| Shift + Cmd + C | Copy the names of the selected photos |
+| Cmd + Backspace | Move the selected photos to the Trash |
+| Space | Show the photo large, and go back |
+| `F` | Show the photo in full screen |
+| `C` | Compare 2 to 4 selected photos, and go back |
+| `Z` | Zoom in or out |
+| `A` | Mark where the camera focused, or stop marking it |
+| Shift + A | Zoom to where the camera focused |
+| `W` | Mark what is pure white or pure black, or stop marking it |
+| `O` | Switch between the edited look and the camera's original |
+| `P` | Hide both side panels, or bring them back |
+| Cmd + `+` `-` `0` | Make everything in the window larger or smaller, or its normal size again |
+| Esc | Go back |
+| `?` | Show or close the list of shortcuts |
+| Cmd + click | Add a photo to the selection, or take it out |
+| Shift + click | Select everything up to that photo |
+| Double-click | Show a photo large, or open a folder |
+| Right-click | Open the menu of a photo or folder |
+| Click | In the large photo: zoom in there, or out |
+| Wheel | In the large photo: zoom in steps |
+| Drag | Move the zoomed photo |
+| Drag in preview | Move the zoomed area |
 
 Among the thumbnails, a rating applies to all selected photos. In the large view
 it applies to the photo you see.
 
 ## What it writes, and what it never touches
 
-**It never changes, moves or deletes a photo.** It writes only:
+**It never changes what is in a photo.** It moves, copies or renames photos, puts
+them in the Trash or makes a folder only when you ask for it. Other than that, it
+writes only:
 
 - **Sidecars.** `IMG_0001.xmp` belongs to `IMG_0001.CR3`. Only the rating, the
   label and the date of that change are written; everything else in the file,
@@ -134,6 +156,9 @@ it applies to the photo you see.
   folder.
 - **A note in the same place,** if some ratings could not be saved when the app
   closed. The next start shows it.
+- **A note about work on files,** also there, while photos are moved, copied,
+  renamed or put in the Trash. If that is cut off, the next start offers to put it
+  right.
 
 Thumbnails are kept in memory only, so they are made again after each start.
 

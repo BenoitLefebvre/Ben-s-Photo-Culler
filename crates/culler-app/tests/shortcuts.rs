@@ -535,6 +535,7 @@ fn all_of_it_fits_the_smallest_window() {
         "Give 1 to 5 stars",
         "Refresh the folder",
         "Show or close this list",
+        "Larger, smaller or normal size of the app",
     ] {
         let rect = window.harness.get_by_label(text).rect();
         assert!(inside.contains_rect(rect), "{text} {rect:?}");

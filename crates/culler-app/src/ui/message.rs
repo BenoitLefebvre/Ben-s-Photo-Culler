@@ -51,6 +51,8 @@ fn said(ui: &Ui, app: &mut CullerApp, rect: Rect) {
     let left = time - (now - since);
     if left <= 0.0 {
         app.message = Message::default();
+        // Another text may be waiting for the place.
+        ui.ctx().request_repaint();
         return;
     }
     ui.ctx()

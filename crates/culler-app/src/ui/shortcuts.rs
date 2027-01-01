@@ -27,6 +27,8 @@ enum Keys {
     /// From the first digit to the last.
     Digits(&'static [Key]),
     Arrows(Modifiers),
+    /// Each of them alone.
+    Each(Modifiers, &'static [Key]),
     /// A character, wherever it is on the keyboard.
     Typed(&'static str),
     Mouse(&'static [&'static str]),
@@ -105,6 +107,10 @@ const RIGHT: &[Group] = &[
             (
                 Keys::One(NONE, Key::P),
                 "Hide both side panels, or show them",
+            ),
+            (
+                Keys::Each(CMD, &[Key::Plus, Key::Minus, Key::Num0]),
+                "Larger, smaller or normal size of the app",
             ),
             (Keys::One(NONE, Key::Escape), "Back"),
             (Keys::Typed("?"), "Show or close this list"),
@@ -230,6 +236,12 @@ impl Keys {
         match self {
             Self::One(modifiers, key) => with(modifiers, name(*key)),
             Self::Arrows(modifiers) => with(modifiers, "Arrows"),
+            Self::Each(modifiers, keys) => {
+                let names: Vec<_> = keys.iter().map(|key| name(*key)).collect();
+                let mut caps = with(modifiers, names[0]);
+                caps.extend(names[1..].iter().map(|&name| name.to_owned()));
+                caps
+            }
             Self::Digits(keys) => {
                 let ends = [keys.first(), keys.last()].map(|key| key.map_or("", |key| name(*key)));
                 [ends[0], "–", ends[1]].map(str::to_owned).to_vec()
@@ -244,12 +256,17 @@ fn name(key: Key) -> &'static str {
     match key {
         Key::Escape => "Esc",
         Key::ArrowUp => "Up",
+        Key::Plus => "+",
+        Key::Minus => "-",
         key => key.name(),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use eframe::egui::KeyboardShortcut;
+    use eframe::egui::gui_zoom::kb_shortcuts::{ZOOM_IN, ZOOM_OUT, ZOOM_RESET};
+
     use super::*;
     use crate::command::command_for;
 
@@ -259,6 +276,7 @@ mod tests {
             .flat_map(|(keys, _)| match keys {
                 Keys::One(modifiers, key) => vec![(*modifiers, *key)],
                 Keys::Digits(keys) => keys.iter().map(|&key| (NONE, key)).collect(),
+                Keys::Each(modifiers, keys) => keys.iter().map(|&key| (*modifiers, key)).collect(),
                 Keys::Arrows(modifiers) => [
                     Key::ArrowLeft,
                     Key::ArrowRight,
@@ -298,7 +316,10 @@ mod tests {
                     assert_eq!(count, 0, "{key:?}");
                     continue;
                 }
-                let expected = usize::from(command.is_some());
+                // These are no commands, as they work everywhere.
+                let sizes = [ZOOM_IN, ZOOM_OUT, ZOOM_RESET];
+                let is_size = sizes.contains(&KeyboardShortcut::new(modifiers, key));
+                let expected = usize::from(command.is_some() || is_size);
                 assert_eq!(count, expected, "{modifiers:?} {key:?}");
             }
         }
@@ -311,5 +332,28 @@ mod tests {
         assert_eq!(caps(Keys::One(CMD, Key::ArrowUp)), "Cmd Up");
         assert_eq!(caps(Keys::Digits(&[Key::Num6, Key::Num9])), "6 – 9");
         assert_eq!(caps(Keys::Arrows(SHIFT)), "Shift Arrows");
+    }
+
+    #[test]
+    fn the_readme_has_the_same_keys() {
+        let readme = include_str!("../../../../README.md");
+        let (_, section) = readme.split_once("\n## Keys\n").unwrap();
+        let rows = section.split("\n## ").next().unwrap().lines();
+        let rows = rows.filter_map(|line| line.strip_prefix("| ")).skip(1);
+        // There, "+" stands between keys, and is a key only in backticks.
+        let in_readme = rows.map(|row| {
+            let keys = row.split(" | ").next().unwrap().split_whitespace();
+            let keys = keys.filter(|key| *key != "+").map(|key| match key {
+                "to" => "–",
+                key => key.trim_matches('`'),
+            });
+            keys.collect::<Vec<_>>().join(" ").to_lowercase()
+        });
+        let lines = LEFT.iter().chain(RIGHT).flat_map(|group| group.lines);
+        let in_app = lines.map(|(keys, _)| keys.caps().join(" ").to_lowercase());
+        let [mut in_readme, mut in_app]: [Vec<_>; 2] = [in_readme.collect(), in_app.collect()];
+        in_readme.sort();
+        in_app.sort();
+        assert_eq!(in_readme, in_app);
     }
 }
