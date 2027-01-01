@@ -230,7 +230,7 @@ Copy or move the selected or filtered photos to a chosen folder, with sidecars a
 
 How it is done (builder's calls):
 
-- **What goes along with a photo:** its sidecar, the paired file, and the companions named after it: `NAME.acr`, `.thm`, `.wav` and `.aae`, and `NAME.EXT.dop` and `.pp3`. If several photos share the base name, it is not clear whose such a `NAME` file is, so it stays. The `.MOV` of a Live Photo stays behind: moving a video that the user did not pick would be worse.
+- **What goes along with a photo:** its sidecar, the paired file, and the companions named after it: `NAME.acr`, `.thm`, `.wav` and `.aae`, and `NAME.EXT.dop` and `.pp3`. If several photos share the base name, it is not clear whose such a `NAME` file is, so it stays. The `.MOV` of a Live Photo stays behind: moving a video that the user did not pick would be worse. The message after a move says how many such files stayed in the old folder, and names one. After a copy nothing is said, as nothing is lost.
 - **A new name must be free** for all files of a photo, not only for the photo: a name that a sidecar or companion of another photo is made from counts as taken. So no photo gets the sidecar of another. With a number added, all files of a photo get the same one.
 - **One photo at a time, whole or not at all.** A copy is written under a temporary name, read back and compared, and only then gets its name.
 - **The journal:** before anything is touched, the app writes down beside its settings what it is about to do, and removes that note at the end. If it finds one at the start, work was cut off: it says so and offers a repair, which brings the files of each photo together in one place. What it cannot decide, it names, so that the user can look.

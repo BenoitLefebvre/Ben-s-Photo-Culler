@@ -163,6 +163,7 @@ move in any case.
   from Camera Raw, `.thm`, `.wav`, `.aae`, `.dop` and `.pp3`. The video of a Live
   Photo stays behind: move its `.MOV` file yourself. If two photos have the same
   name but for the file type, files such as `.acr` stay behind as well.
+  After a move, the app says how many files it left and names one.
 - **Nothing is overwritten.** If a name is taken, you can skip those photos or
   give them a number. When you rename, the window shows all new names first.
 - **Moving to another drive** copies each photo, reads the copy back and compares
