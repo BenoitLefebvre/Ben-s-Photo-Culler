@@ -2172,7 +2172,7 @@ fn a_part_shows_what_is_at_its_place() {
     for (i, pixel) in whole.pixels.rgb.as_chunks::<3>().0.iter().enumerate() {
         let (x, y) = (i as u32 % 120, i as u32 / 120);
         // Nearer to the edge of the sensor, there is less to go by.
-        if (4..116).contains(&x) && (4..76).contains(&y) {
+        if (3..117).contains(&x) && (3..77).contains(&y) {
             let expected = gray(x, y) as f32 * 5.0;
             for (value, balance) in pixel.iter().zip([2.0, 1.0, 1.5]) {
                 let found = (f32::from(*value) - 2000.0) * balance;
