@@ -65,7 +65,8 @@ pub struct Settings {
     pub auto_advance: bool,
     /// Keep the filter when another folder is opened.
     pub pins_filter: bool,
-    pub shows_filter: bool,
+    /// Show only the title of “More filters”.
+    pub folds_more_filters: bool,
     /// The part of the left panel that “More filters” takes below the folders.
     pub filter_share: f32,
     /// The titles of the sections that are groups there, from the top. Those of a
@@ -123,7 +124,7 @@ impl Default for Settings {
             sort: Sort::default(),
             auto_advance: false,
             pins_filter: false,
-            shows_filter: false,
+            folds_more_filters: false,
             filter_share: 0.5,
             filter_columns: [
                 Section::Edits,
@@ -361,7 +362,7 @@ mod tests {
             },
             auto_advance: true,
             pins_filter: true,
-            shows_filter: true,
+            folds_more_filters: true,
             filter_share: 0.3,
             filter_columns: vec!["Shutter speed".into(), "Something new".into()],
             folded_filters: vec!["Something new".into(), "Lens".into()],
@@ -480,7 +481,7 @@ mod tests {
         assert_eq!(settings.view, View::Gallery);
         assert!(settings.auto_advance && settings.sort.descending);
         assert!(!settings.pins_filter);
-        assert!(!settings.shows_filter);
+        assert!(!settings.folds_more_filters);
         assert_eq!(
             settings.filter_columns,
             ["Edits", "Sharpness", "File type", "Camera", "Lens", "ISO"]
@@ -519,18 +520,17 @@ mod tests {
     }
 
     #[test]
-    fn what_was_set_for_the_filter_above_the_photos_is_kept_without_its_height() {
+    fn what_was_set_for_the_filter_above_the_photos_is_kept_without_its_place() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("settings.json");
-        for height in ["240.0", "null", "\"tall\""] {
+        for (height, was_shown) in [("240.0", true), ("null", false), ("\"tall\"", false)] {
             let text = format!(
                 r#"{{"filter_height": {height}, "knows_fitting_filter": true,
-                "shows_filter": true, "pins_filter": true, "filter_columns": ["Lens", "ISO"],
+                "shows_filter": {was_shown}, "pins_filter": true, "filter_columns": ["Lens", "ISO"],
                 "knows_edits_column": true, "knows_sharpness_column": true}}"#
             );
             std::fs::write(&path, text).unwrap();
             let expected = Settings {
-                shows_filter: true,
                 pins_filter: true,
                 filter_columns: vec!["Lens".into(), "ISO".into()],
                 ..Settings::default()
@@ -538,7 +538,7 @@ mod tests {
             assert_eq!(Settings::read(&path), expected, "{height}");
             expected.write(&path).unwrap();
             let text = std::fs::read_to_string(&path).unwrap();
-            assert!(!text.contains("filter_height"));
+            assert!(!text.contains("filter_height") && !text.contains("shows_filter"));
         }
     }
 

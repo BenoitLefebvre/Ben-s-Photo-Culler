@@ -5,7 +5,7 @@ mod support;
 mod window;
 
 use culler_app::app::Mode;
-use culler_core::{Filter, Section, Value};
+use culler_core::{Section, Value};
 use eframe::egui::accesskit::{Role, Toggled};
 use eframe::egui::{Key, Modifiers, Rect, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -201,10 +201,7 @@ fn nothing_in_the_row_moves_or_overlaps() {
                 }
                 assert!(now.last().unwrap().1.right() <= width);
                 for (name, before) in &plain {
-                    // This one gets wider with its number.
-                    if !name.starts_with("More filters") {
-                        assert_eq!(place(&now, name), *before, "{name}, {what} at {width}");
-                    }
+                    assert_eq!(place(&now, name), *before, "{name}, {what} at {width}");
                 }
             }
         };
@@ -216,15 +213,10 @@ fn nothing_in_the_row_moves_or_overlaps() {
         window.harness.run();
         assert_eq!(toolbar(&window).len(), plain.len() + 1, "to clear it");
         check(&mut window, "with a filter");
-        // Open already if the last window had time to save that.
-        if !window.app().shows_more_filters() {
-            window.click("More filters, 2 checked");
-        }
-        assert!(window.app().shows_more_filters());
-        check(&mut window, "with the section");
-        window.app().filter = Filter::default();
+        window.app().settings.folds_more_filters = true;
         window.harness.run();
-        check(&mut window, "with the section only");
+        check(&mut window, "with the names of the checks");
+        window.app().settings.folds_more_filters = false;
     }
 }
 

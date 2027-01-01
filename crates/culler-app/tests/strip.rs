@@ -175,7 +175,7 @@ fn the_highlighted_photo_is_large_above_one_row_of_thumbnails() {
     }
     assert!(photo.height() > 2.0 * all[0].1.height());
     // It is a place to be: the filters are still there.
-    assert!(has(&window, "More filters"));
+    assert!(has(&window, "Add a group"));
 
     window.press(Key::ArrowRight);
     assert_large(&window, "p001");

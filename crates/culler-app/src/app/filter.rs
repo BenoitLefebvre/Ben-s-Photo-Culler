@@ -76,28 +76,23 @@ impl CullerApp {
         const SHARPNESS: Section = Section::Sharpness;
         let settings = &self.settings;
         let mut groups = settings.filter_columns.iter();
-        let is_listed = settings.shows_filter
-            && settings.shows_folders
+        let is_listed = settings.shows_folders
+            && !settings.folds_more_filters
             && groups.any(|title| title == SHARPNESS.title())
             && !self.is_folded(SHARPNESS);
         let is_checked = !self.filter.checked(SHARPNESS).is_empty();
         self.library.measure_sharpness(is_listed || is_checked);
     }
 
-    /// Whether the section below the folders is on screen. It is for the grid only.
-    pub fn shows_more_filters(&self) -> bool {
-        self.settings.shows_filter && self.settings.shows_folders && self.mode == Mode::Grid
+    /// Whether the section below the folders is there, if only with its title. It
+    /// is for the grid only.
+    pub(crate) fn has_more_filters(&self) -> bool {
+        self.settings.shows_folders && self.mode == Mode::Grid
     }
 
-    /// Shows the section, with the left panel around it, or hides it. The filter
-    /// stays as it is.
-    pub(crate) fn toggle_more_filters(&mut self) {
-        let is_shown = !self.shows_more_filters();
-        self.settings.shows_filter = is_shown;
-        match is_shown {
-            true => self.settings.shows_folders = true,
-            false => self.filter_bar = SectionState::default(),
-        }
+    /// Whether what is checked there can be seen.
+    pub fn shows_more_filters(&self) -> bool {
+        self.has_more_filters() && !self.settings.folds_more_filters
     }
 
     /// Whether the group for `section` shows only its title.
@@ -159,7 +154,9 @@ impl CullerApp {
         self.unfold(section);
     }
 
+    /// It can be seen at once.
     pub(crate) fn add_group(&mut self, section: Section) {
+        self.settings.folds_more_filters = false;
         self.settings
             .filter_columns
             .push(section.title().to_owned());

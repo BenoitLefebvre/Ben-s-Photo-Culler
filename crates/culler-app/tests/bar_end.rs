@@ -22,7 +22,6 @@ fn small(fixture: &Fixture, config: culler_app::app::Config) -> Window {
     let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
     window.app().open(fixture.folder.path().to_owned());
     window.until("the list", |app| app.selection.visible().len() == 5);
-    window.app().settings.shows_filter = true;
     window.harness.run();
     window
 }

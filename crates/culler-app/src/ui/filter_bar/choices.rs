@@ -25,7 +25,7 @@ const NUMBER_AT: f32 = 26.0;
 pub struct Choices {
     /// Only for the labels of other apps.
     labels: List,
-    /// Where they were in the last frame, with the button after them.
+    /// Where they were in the last frame, with the button to clear them.
     pub(super) area: Option<Rect>,
     /// How much room the right end of the toolbar needs.
     pub(super) right: Option<f32>,

@@ -10,14 +10,14 @@ use culler_app::app::Mode;
 use culler_app::settings::View;
 use culler_app::tree::Tab;
 use culler_core::{Name, Section, Value};
-use eframe::egui::accesskit::{Role, Toggled};
+use eframe::egui::accesskit::Role;
 use eframe::egui::{
     DroppedFile, Event, HoveredFile, Key, Modifiers, MouseWheelSource, MouseWheelUnit,
     PointerButton, Pos2, Rect, TouchPhase, pos2, vec2,
 };
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
-use window::Window;
+use window::{CMD, Window};
 
 const MORE: &str = "More filters";
 const PLUS: &str = "Add a group";
@@ -61,17 +61,6 @@ fn has(window: &Window, text: &str) -> bool {
 #[track_caller]
 fn place(window: &Window, name: &str) -> Rect {
     window.harness.get_by_label(name).rect()
-}
-
-/// The button in the toolbar, whatever number it shows.
-fn is_on(window: &Window) -> bool {
-    let nodes = window.harness.query_all_by_role(Role::Button);
-    let mut found = nodes.filter(|node| {
-        let label = node.accesskit_node().label().unwrap_or_default();
-        label.starts_with(MORE)
-    });
-    let node = found.next().expect(MORE);
-    node.accesskit_node().toggled() == Some(Toggled::True)
 }
 
 /// The names of all that has this role, and where each is.
@@ -196,75 +185,241 @@ fn until_row(window: &mut Window, name: &str) {
     }
 }
 
+/// The button to clear the filter says how many checks are in the section.
+fn count(window: &Window) -> Option<String> {
+    let clear = window.harness.query_by_label("Clear all filters")?;
+    clear.accesskit_node().description()
+}
+
+/// Drags the line down until only the title is left.
+fn lower(window: &mut Window) {
+    let from = line(window);
+    drag(window, from, pos2(from.x, 890.0));
+    window.harness.run_steps(12);
+}
+
 #[test]
-fn it_opens_below_the_folders_and_moves_no_photo() {
+fn it_is_always_below_the_folders_also_for_who_had_it_hidden() {
     let fixture = keywords(30);
+    let file = fixture.settings_file();
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
     for size in [SMALL, LARGE] {
+        let old = r#"{"shows_filter": false, "filter_height": 240.0, "pins_filter": true}"#;
+        fs::write(&file, old).unwrap();
         let mut window = opened(&fixture, size, 30);
-        for view in [View::Gallery, View::Filmstrip] {
-            window.app().settings.view = view;
-            window.harness.run_steps(40);
-            let before = picture(&window);
-            assert!(before.len() > 3);
-            assert!(!is_on(&window));
-            window.click(MORE);
+        assert!(window.app().settings.pins_filter);
+        window.app().settings.pins_filter = false;
+        window.harness.run();
+        assert!(window.harness.query_by_label(MORE).is_none(), "no button");
+        for tab in ["Favorites", "Volumes", "Places"] {
+            window.click(tab);
             window.harness.run_steps(12);
-            assert!(is_on(&window));
-            assert_eq!(picture(&window), before, "{size:?} {view:?}");
-            let folder = rows(&window)[0].1;
-            assert!(top(&window) > folder.bottom());
             for name in [PLUS, PIN, "Edits", "Not edited (30)"] {
                 let place = place(&window, name);
                 assert!(place.right() <= 220.0, "{name} {place:?}");
                 assert!(place.top() > top(&window), "{name}");
             }
-            window.click(MORE);
-            window.harness.run_steps(12);
-            assert!(!is_on(&window) && !has(&window, PLUS));
-            assert_eq!(picture(&window), before, "{size:?} {view:?}");
         }
+        assert!(top(&window) > rows(&window)[0].1.bottom());
     }
 }
 
 #[test]
-fn it_opens_the_left_panel_if_that_is_hidden() {
+fn dragged_down_only_its_title_is_left_and_no_photo_moves() {
+    let fixture = keywords(30);
+    for size in [SMALL, LARGE] {
+        for view in [View::Gallery, View::Filmstrip] {
+            let _ = fs::remove_file(fixture.settings_file());
+            let mut window = opened(&fixture, size, 30);
+            window.app().settings.view = view;
+            window.harness.run_steps(40);
+            let (_, end) = panel(&window, size.1);
+            let from = line(&window);
+            drag(&mut window, from, from - vec2(0.0, 30.0));
+            let (at, before) = (top(&window), picture(&window));
+            window.click("JPEG (30)");
+            let photos = picture(&window);
+            assert_eq!(photos.len(), before.len());
+            lower(&mut window);
+            assert!(end - top(&window) < 32.0, "{} {end}", top(&window));
+            assert!(!has(&window, "Edits") && !has(&window, "JPEG (30)"));
+            assert_eq!(picture(&window), photos, "{size:?} {view:?}");
+            // The title says that something is checked, and so does the toolbar.
+            let title = place(&window, "More filters, 1 checked");
+            assert!(title.right() <= place(&window, PLUS).left());
+            assert!(title.bottom() <= end + 1.0);
+            assert!(has(&window, "JPEG"));
+            assert_eq!(count(&window).unwrap(), "1 checked in “More filters”");
+
+            // A click opens it as high as it was, and the next key is for the photos.
+            window.click("More filters, 1 checked");
+            window.harness.run_steps(12);
+            assert!((top(&window) - at).abs() < 1.0);
+            assert!(has(&window, "JPEG (30)") && !has(&window, "JPEG"));
+            assert_eq!(picture(&window), photos, "{size:?} {view:?}");
+            window.press(Key::ArrowRight);
+            assert_eq!(window.selected(), ["p00"]);
+            window.click("Clear all filters");
+            lower(&mut window);
+            assert!(has(&window, MORE));
+        }
+        // It is remembered, with its height.
+        let share = 0.3;
+        let mut window = opened(&fixture, size, 30);
+        assert!(has(&window, MORE) && !has(&window, "Edits"));
+        window.app().settings.filter_share = share;
+        window.harness.get_by_label(MORE).focus();
+        window.harness.run();
+        window.press(Key::Enter);
+        window.harness.run_steps(12);
+        assert!(has(&window, "Edits"));
+        assert_eq!(window.app().settings.filter_share, share);
+    }
+}
+
+#[test]
+fn dragging_the_line_up_opens_it_at_its_last_height() {
+    let fixture = keywords(3);
+    let mut window = opened(&fixture, LARGE, 3);
+    let half = top(&window);
+    let from = line(&window);
+    drag(&mut window, from, from - vec2(0.0, 60.0));
+    let high = top(&window);
+    assert!(high < half - 50.0);
+    lower(&mut window);
+    // A little is not enough.
+    let from = line(&window);
+    drag(&mut window, from, from - vec2(0.0, 12.0));
+    assert!(has(&window, MORE));
+    drag(&mut window, from, from - vec2(0.0, 120.0));
+    assert!((top(&window) - high).abs() < 1.5, "{} {high}", top(&window));
+    // Beyond that it follows the pointer.
+    lower(&mut window);
+    let from = line(&window);
+    drag(&mut window, from, pos2(from.x, high - 40.0));
+    assert!((top(&window) - high + 43.0).abs() < 4.0, "{}", top(&window));
+    // A double click is half and half, whatever it was.
+    for _ in 0..2 {
+        let at = line(&window);
+        double_click(&mut window, at);
+        assert!((top(&window) - half).abs() < 1.0);
+        assert!(has(&window, "Edits"));
+        lower(&mut window);
+    }
+}
+
+#[test]
+fn a_double_click_on_the_title_opens_it_and_checks_nothing() {
+    let fixture = keywords(3);
+    let sections = [
+        Section::Edits,
+        Section::FileType,
+        Section::Camera,
+        Section::Lens,
+        Section::Iso,
+        Section::Aperture,
+        Section::Shutter,
+        Section::Focal,
+        Section::Orientation,
+        Section::AspectRatio,
+        Section::ColorMode,
+        Section::DateModified,
+        Section::Keywords,
+    ];
+    for from_left in [20.0, 80.0] {
+        let mut window = opened(&fixture, LARGE, 3);
+        window.app().settings.filter_share = 0.9;
+        groups(&mut window, &sections);
+        window.app().settings.folds_more_filters = true;
+        window.harness.run_steps(12);
+        let at = place(&window, MORE).center();
+        let folded = window.app().settings.folded_filters.clone();
+        slow_double_click(&mut window, pos2(from_left, at.y));
+        assert!(has(&window, "Edits"));
+        assert!(!window.app().filter.is_on());
+        assert_eq!(window.app().settings.folded_filters, folded);
+    }
+}
+
+#[test]
+fn the_buttons_in_the_title_work_while_only_that_is_shown() {
     let fixture = keywords(3);
     let mut window = opened(&fixture, SMALL, 3);
-    let is_open = |window: &mut Window| {
+    lower(&mut window);
+    window.click(PIN);
+    assert!(window.app().settings.pins_filter);
+    assert!(has(&window, MORE), "it stays as it is");
+    window.click(PLUS);
+    window.click("Keywords");
+    window.harness.run_steps(20);
+    assert!(!has(&window, MORE));
+    let (_, end) = panel(&window, 600.0);
+    let last = place(&window, "Word 00 (1)");
+    assert!(
+        last.top() > top(&window) && last.bottom() <= end,
+        "{last:?}"
+    );
+}
+
+/// No folder, one without anything, and one with only folders.
+#[test]
+fn without_photos_it_is_still_in_order() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.path("none")).unwrap();
+    let mut window = Window::new(fixture.window_config(), SMALL.into(), 1.0);
+    for folder in [None, Some("none"), Some("")] {
+        if let Some(folder) = folder {
+            window.app().open(fixture.path(folder));
+            window.until("the folder", |app| app.library.is_listed());
+        }
         window.harness.run_steps(12);
-        let is_there = has(window, PLUS);
-        assert_eq!(is_there, is_on(window));
-        assert!(!is_there || has(window, "Include subfolders"));
-        (
-            window.app().settings.shows_folders,
-            window.app().settings.shows_details,
-            is_there,
-        )
-    };
-    window.click("Hide the folders");
-    window.click(MORE);
-    assert_eq!(is_open(&mut window), (true, true, true));
-    // Hidden in both ways, the section is only out of sight.
-    for _ in 0..2 {
-        window.press(Key::P);
-        assert_eq!(is_open(&mut window), (false, false, false));
-        window.press(Key::P);
-        assert_eq!(is_open(&mut window), (true, true, true));
+        let title = place(&window, PLUS);
+        assert!(title.bottom() < 567.0);
+        // Its groups can be chosen all the same.
+        let (_, end) = panel(&window, 600.0);
+        let first = place(&window, "Edits");
+        assert!(
+            first.top() > title.top() && first.bottom() < end,
+            "{first:?}"
+        );
+        assert!(!has(&window, "Clear all filters"));
     }
-    window.click("Hide the folders");
-    assert_eq!(is_open(&mut window), (false, true, false));
-    window.click(MORE);
-    assert_eq!(is_open(&mut window), (true, true, true));
-    window.press(Key::P);
-    window.click(MORE);
-    assert_eq!(is_open(&mut window), (true, false, true));
-    window.press(Key::P);
-    assert_eq!(is_open(&mut window), (false, false, false));
-    window.press(Key::P);
-    assert_eq!(is_open(&mut window), (true, false, true));
-    // Only the section goes.
-    window.click(MORE);
-    assert_eq!(is_open(&mut window), (true, false, false));
+}
+
+#[test]
+fn it_goes_and_comes_back_with_the_folders() {
+    let fixture = keywords(3);
+    let mut window = opened(&fixture, SMALL, 3);
+    window.click("Not edited (3)");
+    for is_low in [false, true] {
+        window.app().settings.folds_more_filters = is_low;
+        window.harness.run_steps(12);
+        let at = top(&window);
+        let is_there = |window: &mut Window| {
+            window.harness.run_steps(12);
+            assert_eq!(count(window).unwrap(), "1 checked in “More filters”");
+            assert_eq!(window.app().settings.folds_more_filters, is_low);
+            let is_there = has(window, PLUS);
+            assert_eq!(has(window, "Include subfolders"), is_there);
+            assert_eq!(has(window, "Not edited (3)"), is_there && !is_low);
+            assert_eq!(
+                has(window, "Not edited"),
+                !is_there || is_low,
+                "named above"
+            );
+            assert!(!is_there || top(window) == at);
+            is_there
+        };
+        assert!(is_there(&mut window));
+        for expected in [false, true, false, true] {
+            window.press(Key::P);
+            assert_eq!(is_there(&mut window), expected);
+        }
+        window.click("Hide the folders");
+        assert!(!is_there(&mut window));
+        window.click("Show the folders");
+        assert!(is_there(&mut window));
+    }
 }
 
 #[test]
@@ -281,7 +436,6 @@ fn it_is_the_same_in_every_tab_and_fits_into_the_narrowest_panel() {
         let mut window = opened(&fixture, size, 12);
         window.app().settings.favorites = favorites.clone();
         window.app().settings.folders_width = 160.0;
-        window.app().settings.shows_filter = true;
         window.app().settings.filter_share = 0.9;
         let sections = Section::ALL.into_iter().skip(2).collect::<Vec<_>>();
         groups(&mut window, &sections);
@@ -316,7 +470,6 @@ fn it_is_the_same_in_every_tab_and_fits_into_the_narrowest_panel() {
 fn the_groups_stand_in_order_below_a_title_that_does_not_scroll() {
     let fixture = keywords(3);
     let mut window = opened(&fixture, SMALL, 3);
-    window.click(MORE);
     let sections = [
         Section::Lens,
         Section::Edits,
@@ -346,7 +499,6 @@ fn the_groups_stand_in_order_below_a_title_that_does_not_scroll() {
 fn a_folded_group_counts_its_checks_and_stays_folded() {
     let fixture = keywords(3);
     let mut window = opened(&fixture, LARGE, 3);
-    window.click(MORE);
     window.click("JPEG (3)");
     let next = place(&window, "Camera").top();
     window.click("File type");
@@ -390,7 +542,6 @@ fn a_folded_group_counts_its_checks_and_stays_folded() {
 fn a_menu_of_its_own_changes_moves_and_removes_a_group() {
     let fixture = keywords(3);
     let mut window = opened(&fixture, LARGE, 3);
-    window.click(MORE);
     groups(&mut window, &[Section::Edits, Section::Camera]);
     let titles = |window: &mut Window| window.app().settings.filter_columns.clone();
     window.click("Change the group Camera");
@@ -423,7 +574,6 @@ fn a_long_group_shows_eight_options_until_all_are_wanted() {
     let fixture = keywords(43);
     let mut window = opened(&fixture, LARGE, 43);
     window.app().settings.filter_share = 0.9;
-    window.click(MORE);
     groups(&mut window, &[Section::Keywords, Section::Camera]);
     let word = |number: usize| format!("Word {number:02} (1)");
     let first: Vec<_> = (0..8).map(word).collect();
@@ -462,7 +612,6 @@ fn a_long_group_shows_eight_options_until_all_are_wanted() {
     let fixture = keywords(8);
     let mut window = opened(&fixture, LARGE, 8);
     groups(&mut window, &[Section::Keywords]);
-    window.app().settings.shows_filter = true;
     window.harness.run();
     assert!(window.harness.query_by_label_contains("Show all").is_none());
     assert_eq!(options(&window).len(), 8);
@@ -474,7 +623,6 @@ fn the_line_can_be_dragged_and_its_place_is_a_share_of_the_height() {
     for size in [SMALL, LARGE] {
         let _ = fs::remove_file(fixture.settings_file());
         let mut window = opened(&fixture, size, 3);
-        window.click(MORE);
         let (start, end) = panel(&window, size.1);
         let half = top(&window);
         assert!(
@@ -499,8 +647,9 @@ fn the_line_can_be_dragged_and_its_place_is_a_share_of_the_height() {
         let row = rows(&window).last().unwrap().1;
         assert_eq!(rows(&window).len(), 3);
         assert!(row.bottom() <= top(&window) && row.bottom() > top(&window) - 12.0);
+        // A little further down only the title would be left.
         let from = line(&window);
-        drag(&mut window, from, pos2(from.x, 890.0));
+        drag(&mut window, from, pos2(from.x, end - 110.0));
         for name in ["Edits", "Not edited (3)", "Change the group Edits"] {
             let place = place(&window, name);
             assert!(place.bottom() <= end, "{name} {place:?} {end}");
@@ -528,7 +677,6 @@ fn a_click_on_the_line_changes_nothing() {
     let fixture = keywords(3);
     let mut window = opened(&fixture, LARGE, 3);
     window.app().settings.filter_share = 0.9;
-    window.click(MORE);
     let at = line(&window);
     window.harness.run_steps(40);
     point(&mut window, at);
@@ -543,7 +691,6 @@ fn a_click_on_the_line_changes_nothing() {
 fn the_wheel_scrolls_only_what_is_under_the_pointer() {
     let fixture = with_folders(40);
     let mut window = opened(&fixture, SMALL, 30);
-    window.click(MORE);
     window.click("Open the folder Photos");
     until_row(&mut window, "F00");
     window.harness.run_steps(20);
@@ -580,10 +727,11 @@ fn the_wheel_scrolls_only_what_is_under_the_pointer() {
 fn the_open_folder_stays_in_view_when_the_section_opens() {
     let fixture = with_folders(40);
     let mut window = opened(&fixture, SMALL, 30);
+    window.app().settings.folds_more_filters = true;
     window.click("Open the folder Photos");
     until_row(&mut window, "F00");
     window.harness.run_steps(20);
-    let (_, end) = panel(&window, 600.0);
+    let end = top(&window);
     let mut whole = rows(&window);
     whole.retain(|(_, rect)| rect.bottom() <= end);
     let row = whole.pop().unwrap();
@@ -622,7 +770,6 @@ fn nothing_can_be_dropped_on_the_section() {
     let mut window = opened(&fixture, LARGE, 30);
     let favorites: Vec<_> = (0..3).map(|n| fixture.path(&format!("F0{n}"))).collect();
     window.app().settings.favorites = favorites.clone();
-    window.click(MORE);
     window.click("Favorites");
     window.harness.run_steps(20);
     let below = top(&window);
@@ -652,6 +799,16 @@ fn nothing_can_be_dropped_on_the_section() {
         drag(&mut window, photo, at);
         assert_eq!(window.app().library.progress(), (30, 30));
     }
+    // Nor on its title, when no more of it is shown.
+    lower(&mut window);
+    let at = place(&window, MORE).center();
+    let photo = window.cell("p01.jpg").rect().center();
+    drag(&mut window, photo, at);
+    drag(&mut window, first, at);
+    assert_eq!(window.app().settings.favorites, favorites);
+    assert!(has(&window, MORE), "that is no click");
+    window.click(MORE);
+    window.harness.run_steps(12);
     assert!(fixture.path("p01.jpg").exists());
     assert!(!window.app().filter.is_on());
     // The favorites still can be moved above it.
@@ -665,7 +822,6 @@ fn nothing_can_be_dropped_on_the_section() {
 fn no_row_moves_under_the_pointer_when_a_group_above_it_grows() {
     let fixture = keywords(2);
     let mut window = opened(&fixture, LARGE, 2);
-    window.click(MORE);
     let sections = [Section::Keywords, Section::Copyright, Section::Edits];
     groups(&mut window, &sections);
     let row = place(&window, "No copyright (2)");
@@ -712,7 +868,6 @@ fn a_double_click_on_the_button_for_all_checks_nothing() {
     let fixture = keywords(43);
     let mut window = opened(&fixture, LARGE, 43);
     window.app().settings.filter_share = 0.9;
-    window.click(MORE);
     groups(&mut window, &[Section::Keywords, Section::Edits]);
     let at = place(&window, "Show all 43").center();
     slow_double_click(&mut window, at);
@@ -766,7 +921,6 @@ fn an_option_unchecked_with_the_keyboard_keeps_its_place_and_the_focus() {
     let fixture = keywords(43);
     let mut window = opened(&fixture, LARGE, 43);
     window.app().settings.filter_share = 0.9;
-    window.click(MORE);
     groups(&mut window, &[Section::Keywords]);
     let name = "Word 40 (1)";
     window.filter_by(&[(Section::Keywords, Value::Name(Name::new("Word 40")))]);
@@ -813,7 +967,6 @@ fn an_option_unchecked_with_the_keyboard_keeps_its_place_and_the_focus() {
 fn an_option_without_photos_keeps_the_focus_when_it_is_unchecked() {
     let fixture = keywords(3);
     let mut window = opened(&fixture, LARGE, 3);
-    window.click(MORE);
     groups(&mut window, &[Section::Keywords]);
     let gone = Value::Name(Name::new("Gone"));
     window.filter_by(&[(Section::Keywords, gone)]);
@@ -834,14 +987,11 @@ fn an_option_without_photos_keeps_the_focus_when_it_is_unchecked() {
 fn it_is_for_the_thumbnails_only() {
     let fixture = keywords(3);
     let mut window = opened(&fixture, LARGE, 3);
-    window.click(MORE);
     window.press(Key::ArrowRight);
     let below = top(&window);
     window.press(Key::Space);
     assert_eq!(window.app().mode, Mode::Loupe);
-    assert!(!has(&window, PLUS) && !has(&window, "Edits") && !is_on(&window));
-    let more = window.harness.get_by_label(MORE);
-    assert!(more.accesskit_node().is_disabled());
+    assert!(!has(&window, PLUS) && !has(&window, "Edits"));
     window.press(Key::Space);
     window.harness.run_steps(12);
     assert_eq!(top(&window), below);
@@ -852,7 +1002,6 @@ fn letters_are_for_the_field_and_tab_goes_down() {
     let fixture = keywords(20);
     let mut window = opened(&fixture, LARGE, 20);
     window.app().settings.filter_share = 0.9;
-    window.click(MORE);
     groups(&mut window, &[Section::Edits, Section::Keywords]);
     window.press(Key::ArrowRight);
     window.harness.get_by_role(Role::TextInput).focus();
@@ -864,12 +1013,12 @@ fn letters_are_for_the_field_and_tab_goes_down() {
     assert_eq!(window.rating("p00"), None);
     assert!(window.app().settings.shows_folders);
     assert!(has(&window, "Nothing contains this text"));
+    window.press_with(CMD, Key::A);
+    window.press(Key::Backspace);
     window.press(Key::Escape);
     window.press(Key::Num2);
     assert_eq!(window.rating("p00"), Some(Rating::Stars(2)));
 
-    window.click(MORE);
-    window.click(MORE);
     window.harness.get_by_label(PLUS).focus();
     window.harness.run();
     let mut seen = Vec::new();
@@ -886,24 +1035,6 @@ fn letters_are_for_the_field_and_tab_goes_down() {
     assert!(seen.is_sorted_by(|a, b| a.0 < b.0 + 1.0), "{seen:?}");
     let end = place(&window, "Show all 20").center().y;
     assert_eq!(seen.last().unwrap().0, end);
-}
-
-#[test]
-fn checks_in_the_section_name_themselves_only_while_it_is_hidden() {
-    let fixture = keywords(3);
-    let mut window = opened(&fixture, LARGE, 3);
-    window.filter_by(&[(Section::FileType, Value::Type("JPEG".into()))]);
-    window.harness.run();
-    let named = |window: &Window| window.harness.query_all_by_label("JPEG").count() > 0;
-    assert!(named(&window));
-    window.click("More filters, 1 checked");
-    assert!(!named(&window));
-    window.press(Key::P);
-    window.harness.run_steps(12);
-    assert!(
-        named(&window),
-        "the panel is hidden, and the section with it"
-    );
 }
 
 /// Made-up photos of some cameras and lenses, with keywords and folders.
@@ -969,7 +1100,6 @@ fn frames_of_more_filters() {
             image.save(folder.join(file)).unwrap();
         };
         window.click("Open the folder Photos");
-        window.click(MORE);
         // Beyond the folders, to a photo.
         for _ in 0..8 {
             window.press(Key::ArrowRight);
@@ -1013,5 +1143,22 @@ fn frames_of_more_filters() {
         save(&mut window, "5-filmstrip");
         window.click("Change the group Lens");
         save(&mut window, "6-menu");
+        window.press(Key::Escape);
+        window.app().settings.view = View::Gallery;
+        window.app().settings.tab = Tab::Places;
+        window.app().settings.folds_more_filters = true;
+        window.harness.hover_at(pos2(size.0 / 2.0, size.1 - 60.0));
+        save(&mut window, "7-title-only");
+        window.app().settings.folds_more_filters = false;
+        window.click("Hide the folders");
+        window.harness.hover_at(pos2(size.0 / 2.0, size.1 - 60.0));
+        save(&mut window, "8-panel-hidden");
+        window.press(Key::Space);
+        save(&mut window, "9-loupe");
+        drop(window);
+
+        let _ = fs::remove_file(fixture.settings_file());
+        let mut window = Window::new(fixture.window_config(), size.into(), scale);
+        save(&mut window, "0-no-folder");
     }
 }

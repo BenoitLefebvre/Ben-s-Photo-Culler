@@ -160,6 +160,8 @@ fn assert_near(a: Pos2, b: Pos2) {
 fn a_photo_without_exif_has_facts_about_its_file_and_no_empty_rows() {
     let fixture = five();
     let mut window = fixture.loaded_window(5);
+    // Its groups have the same names.
+    window.app().settings.folds_more_filters = true;
     window.press(Key::ArrowRight);
     let folder = fixture.folder.path().display().to_string();
     for text in [
@@ -251,6 +253,8 @@ fn the_camera_display_fits_any_panel_and_its_tooltip_has_the_whole_names() {
         let fixture = Fixture::new();
         fixture.write("a.jpg", with_camera(200));
         let mut config = fixture.window_config();
+        // Its lenses have the same name.
+        config.settings.folds_more_filters = true;
         config.settings.details_width = width;
         let mut window = fixture.window_with(config);
         window.until("the photo", |app| app.selection.visible().len() == 1);
