@@ -1225,11 +1225,13 @@ fn only_names_of_selected_photos_are_copied() {
     window.until_text("1 file name copied, without extensions, not the 1 hidden in their stacks.");
 }
 
+#[cfg(unix)]
 /// A decoder that can be stopped at any time.
 struct Tap {
     folder: tempfile::TempDir,
 }
 
+#[cfg(unix)]
 impl Tap {
     fn new() -> Self {
         let folder = tempfile::tempdir().unwrap();
@@ -1262,6 +1264,7 @@ impl Tap {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Tap {
     /// A stopped decoder would never notice that the window is gone.
     fn drop(&mut self) {
@@ -1269,6 +1272,7 @@ impl Drop for Tap {
     }
 }
 
+#[cfg(unix)]
 /// Another program has put five stars into the closed stack's `c`, but that is
 /// not read yet. All others are rated, except for those in `unrated`.
 fn with_one_unread(tap: &Tap, unrated: &[&str]) -> (Fixture, Window) {
@@ -1294,6 +1298,7 @@ fn with_one_unread(tap: &Tap, unrated: &[&str]) -> (Fixture, Window) {
     (fixture, window)
 }
 
+#[cfg(unix)] // the decoder that can be held back is a shell script, stopped by a signal
 #[test]
 fn n_opens_no_stack_for_a_photo_whose_rating_is_not_read_yet() {
     let tap = Tap::new();
@@ -1309,6 +1314,7 @@ fn n_opens_no_stack_for_a_photo_whose_rating_is_not_read_yet() {
     assert_eq!(window.rating("c"), STARS(5));
 }
 
+#[cfg(unix)] // the decoder that can be held back is a shell script, stopped by a signal
 #[test]
 fn n_does_not_call_a_photo_the_last_one_while_others_are_read() {
     let tap = Tap::new();
@@ -1322,6 +1328,7 @@ fn n_does_not_call_a_photo_the_last_one_while_others_are_read() {
     tap.open();
 }
 
+#[cfg(unix)] // the decoder that can be held back is a shell script, stopped by a signal
 #[test]
 fn keep_the_selected_waits_for_ratings_that_are_not_read_yet() {
     let tap = Tap::new();
@@ -1341,6 +1348,7 @@ fn keep_the_selected_waits_for_ratings_that_are_not_read_yet() {
     assert_eq!(ratings(&mut window, names), [three, REJECTED, REJECTED]);
 }
 
+#[cfg(unix)] // the decoder that can be held back is a shell script, stopped by a signal
 #[test]
 fn an_unread_photo_that_is_kept_does_not_stop_the_rejection_of_the_rest() {
     let tap = Tap::new();

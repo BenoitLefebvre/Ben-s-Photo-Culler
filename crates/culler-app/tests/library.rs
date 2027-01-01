@@ -221,6 +221,12 @@ fn full_images_are_kept_only_near_the_focus() {
         &full
     ));
     app.library.set_priority(Some(ids[2]), &ids, &[ids[1]]);
+    // The library hands what it drops to another thread, which frees it, so
+    // that no frame waits for that.
+    let start = std::time::Instant::now();
+    while Arc::strong_count(&full) > 1 && start.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::yield_now();
+    }
     assert_eq!(Arc::strong_count(&full), 1, "only the test still has it");
 }
 

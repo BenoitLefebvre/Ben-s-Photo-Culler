@@ -754,7 +754,8 @@ mod tests {
         let late = Cell::new(None);
         let (result, commits) = save_five(&path, Step::BeforeCommit, || late.set(Some(hold(3))));
         assert!(matches!(result, Err(Problem::InUse)));
-        assert_eq!(commits, 1);
+        // It was tried more than once.
+        assert!(commits > 1, "{commits}");
         drop(late);
         assert_eq!(fs::read(&path).unwrap(), written);
         assert_eq!(count(folder.path()), 1);

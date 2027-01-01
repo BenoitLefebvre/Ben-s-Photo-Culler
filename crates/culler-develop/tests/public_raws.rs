@@ -24,13 +24,14 @@ const PART: f64 = 16.0;
 const EDGE: u32 = 2560;
 
 /// How far a picture of 8 bits may be from that of the Mac: a single pixel in levels, and
-/// the mean of a field in `PART`s of one, so a quarter of a level.
+/// the mean of a field in `PART`s of one, so a sixteenth of a level. On the computers
+/// of GitHub, Linux and Windows, no compared pixel and no mean differed at all.
 ///
 /// Processors and their math libraries round differently. With a LibRaw that rounds as
 /// on Intel, without fused multiplication, 0.002 % of the numbers of a full picture
 /// changed, nearly all by 1, and nothing that is developed here. What is seen as another
 /// color, a wrong black level for example, moves the means by whole levels.
-const LIMIT: (u32, u32) = (2, 4);
+const LIMIT: (u32, u32) = (1, 1);
 
 /// The same for what the sensor measured, where a level is 1/65535. Those are averages
 /// in double precision, so only one that lies between two levels can be rounded
@@ -207,11 +208,19 @@ fn public_files_look_as_on_a_mac() {
             let point = most(&values.points, &expected.points);
             let mean = most(&values.means, &expected.means);
             let is_same = values.hash == expected.hash;
+            // The Mac's whole picture is not known here, only its hash: how many
+            // of its numbers differ cannot be counted, only those written down.
+            let other = |a: &[u32], b: &[u32]| a.iter().zip(b).filter(|(a, b)| a != b).count();
             let found = format!(
-                "{name}, {picture}, {}: {}, a pixel by {point}, a mean by {:.2}",
+                "{name}, {picture}, {}: {}, a pixel by {point}, a mean by {:.2}, other in {} \
+                 of {} pixel values and {} of {} means",
                 values.size,
                 if is_same { "the same" } else { "different" },
-                f64::from(mean) / PART
+                f64::from(mean) / PART,
+                other(&values.points, &expected.points),
+                values.points.len(),
+                other(&values.means, &expected.means),
+                values.means.len()
             );
             println!("{found}");
             let limit = if picture == "sensor" {

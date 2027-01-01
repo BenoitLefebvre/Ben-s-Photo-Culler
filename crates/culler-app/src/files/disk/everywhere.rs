@@ -37,7 +37,10 @@ fn copy_now<'a>(from: &Path, to: &Path, hook: Hook<'a>) -> Result<Copied<'a>, Pr
 
 /// Copies `from` to `to` in full, the source still there.
 fn placed<'a>(from: &Path, to: &Path) -> Placed<'a> {
-    copy_now(from, to, NO_HOOK).unwrap().place().unwrap()
+    let copied = copy_now(from, to, NO_HOOK).unwrap_or_else(|problem| panic!("copy: {problem:?}"));
+    copied
+        .place()
+        .unwrap_or_else(|problem| panic!("place: {problem:?}"))
 }
 
 fn names(folder: &Path) -> Vec<String> {

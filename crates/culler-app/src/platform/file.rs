@@ -444,6 +444,11 @@ mod sys {
         if name.is_none_or(|name| name_problem(name).is_some()) {
             return Err(io::ErrorKind::InvalidFilename.into());
         }
+        // A second name of the file itself is taken too, but Windows would
+        // answer that all went well, and leave both names.
+        if std::fs::symlink_metadata(to).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         let (from, to) = (wide(from)?, wide(to)?);
         // SAFETY: both are strings that end with a zero and live to the end of
         // the call.
@@ -649,5 +654,74 @@ mod sys {
         } else {
             None
         }
+    }
+}
+
+/// What the tests that close a folder rely on, for the stand-in of Windows.
+#[cfg(all(test, windows))]
+mod access_tests {
+    use std::fs;
+
+    use crate::access::set_access;
+
+    #[test]
+    fn a_closed_folder_holds_back_what_the_tests_count_on() {
+        let folder = tempfile::tempdir().unwrap();
+        let shoot = folder.path().join("shoot");
+        fs::create_dir_all(shoot.join("inner")).unwrap();
+        fs::write(shoot.join("a.jpg"), "photo").unwrap();
+        fs::write(shoot.join("b.jpg"), "photo").unwrap();
+        let mut wrong = Vec::new();
+        let mut expect = |what: &str, is_refused: bool, must_be: bool| {
+            if is_refused != must_be {
+                wrong.push(format!("{what}: refused {is_refused}"));
+            }
+        };
+
+        set_access(&shoot, 0o500);
+        expect("read a file", fs::read(shoot.join("a.jpg")).is_err(), false);
+        expect("list", fs::read_dir(&shoot).is_err(), false);
+        expect(
+            "new file",
+            fs::write(shoot.join("new.jpg"), "x").is_err(),
+            true,
+        );
+        expect(
+            "new folder",
+            fs::create_dir(shoot.join("new")).is_err(),
+            true,
+        );
+        let renamed = fs::rename(shoot.join("a.jpg"), shoot.join("c.jpg"));
+        expect("rename a file", renamed.is_err(), true);
+        expect(
+            "remove a file",
+            fs::remove_file(shoot.join("b.jpg")).is_err(),
+            true,
+        );
+        let renamed = fs::rename(shoot.join("inner"), shoot.join("other"));
+        expect("rename a folder", renamed.is_err(), true);
+        let out = fs::rename(shoot.join("a.jpg"), folder.path().join("a.jpg"));
+        expect("move a file out", out.is_err(), true);
+        let written = fs::OpenOptions::new().write(true).open(shoot.join("a.jpg"));
+        expect("write into a file", written.is_err(), false);
+
+        set_access(&shoot, 0o700);
+        expect("read after", fs::read(shoot.join("a.jpg")).is_err(), false);
+        expect(
+            "new file after",
+            fs::write(shoot.join("new.jpg"), "x").is_err(),
+            false,
+        );
+        let renamed = fs::rename(shoot.join("a.jpg"), shoot.join("c.jpg"));
+        expect("rename after", renamed.is_err(), false);
+
+        set_access(&shoot, 0o000);
+        expect("list a closed one", fs::read_dir(&shoot).is_err(), true);
+        set_access(&shoot, 0o700);
+        expect("list after", fs::read_dir(&shoot).is_err(), false);
+
+        let privileges = std::process::Command::new("whoami").arg("/priv").output();
+        let privileges = privileges.map(|it| String::from_utf8_lossy(&it.stdout).into_owned());
+        assert!(wrong.is_empty(), "{wrong:#?}\n{privileges:?}");
     }
 }

@@ -1505,6 +1505,31 @@ fn a_rating_in_a_folder_that_gets_its_name_is_kept_or_told() {
         if let Some(saving) = saving {
             saving.open();
         }
+        // Windows gives a folder no other name while a file in it is open,
+        // as the one of the save that waits. The app says so, the photo and
+        // its rating stay, and the name is given once the save is done.
+        let refused = "“New folder” was not named: the file or its folder is read-only or locked.";
+        if cfg!(windows) && desk.library.errors().iter().any(|error| error == refused) {
+            assert!(step.is_some());
+            desk.library.refocused();
+            desk.is_listed(&["in/New folder/a.cr3"]);
+            desk.quiet();
+            assert_eq!(fs::read(folder.join("a.cr3")).unwrap(), b"photo");
+            assert_eq!(desk.rating_of("in/New folder/a.cr3"), rate(4).rating);
+            desk.library.dismiss_errors();
+            let named = Order::NameFolder {
+                folder: folder.clone(),
+                name: "Web".into(),
+            };
+            desk.library.prepare_folder(named).unwrap();
+            let prepared = desk.until(Library::take_prepared_folder);
+            desk.library.run_files(prepared.plan);
+            desk.until(Library::take_outcome);
+            for change in desk.library.take_folder_changes() {
+                desk.library.follow_folder(&change);
+            }
+            assert_eq!(desk.library.errors(), Vec::<String>::new());
+        }
         desk.library.refocused();
         desk.is_listed(&["in/Web/a.cr3"]);
         desk.quiet();
