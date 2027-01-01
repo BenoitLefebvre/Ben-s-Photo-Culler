@@ -122,6 +122,44 @@ pub(super) fn has_new_sidecar(unit: &Unit) -> bool {
     })
 }
 
+/// The sidecars for a photo file named `photo` that are not at one of the `known`
+/// places: those where the work has put a file, or has still one to take. Another
+/// app wrote them after the last look.
+///
+/// Asked for a name that a photo has just left: the next photo with this name
+/// would get them, or nobody. And for one that a photo is about to take.
+pub(super) fn new_sidecars_at<'p>(
+    photo: &Path,
+    known: impl Iterator<Item = &'p PathBuf>,
+) -> Vec<PathBuf> {
+    if is_in_trash(photo) {
+        return Vec::new();
+    }
+    let names = sidecar_names(photo).into_iter();
+    let mut there: Vec<PathBuf> = names
+        .filter(|path| fs::symlink_metadata(path).is_ok())
+        .collect();
+    // Mostly there is none, and that is all it costs.
+    if !there.is_empty() {
+        let known: HashSet<_> = known.map(|path| place_key(path)).collect();
+        there.retain(|path| !known.contains(&place_key(path)));
+    }
+    there
+}
+
+/// The name that the sidecar `new` of the photo file at `photo` has to get to be
+/// that of the same file at `other`.
+pub(super) fn sidecar_beside(new: &Path, photo: &Path, other: &Path) -> Option<PathBuf> {
+    let mut names = sidecar_names(photo).into_iter().zip(sidecar_names(other));
+    let fitting = names.find(|(name, _)| place_key(name) == place_key(new));
+    fitting.map(|(_, name)| name)
+}
+
+/// The same for all spellings of a name.
+pub(super) fn place_key(path: &Path) -> (PathBuf, String) {
+    (folder(path).to_owned(), file_name_key(path))
+}
+
 /// Why a photo of the unit is not to go to the Trash as a reject, if it is not
 /// certain that it still is one.
 pub(super) fn why_kept(unit: &Unit, rejected: &HashMap<PhotoId, Rejected>) -> Option<&'static str> {

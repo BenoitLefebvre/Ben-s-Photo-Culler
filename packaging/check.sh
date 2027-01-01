@@ -68,10 +68,52 @@ for library in "$contents"/Frameworks/*; do
     check_code "$library"
 done
 
+# --- Licenses ---
+
+licenses=$contents/Resources/Licenses
+for text in LICENSE LICENSING.md Sources.txt Libraries.txt Crates.txt rust/COPYRIGHT-library.html \
+    rust/MIT.txt rust/Apache-2.0.txt; do
+    [ -s "$licenses/$text" ] || fault "the licenses have no $text"
+done
+for library in "$contents"/Frameworks/*.dylib; do
+    grep -q "^$(basename "$library"): " "$licenses/Libraries.txt" 2>/dev/null ||
+        fault "Libraries.txt does not name $(basename "$library")"
+done
+# Lines are "name, license, more", in Crates.txt between the heading and the
+# first text; any other line there is a fault as well. With a part that is under
+# the GPL alone, the app could not be had under any other license. "GPL or
+# something else" is fine.
+while IFS= read -r line; do
+    fault "$line"
+done < <(/usr/bin/perl -ne '
+    next if $ARGV =~ /Crates\.txt$/ ? $. == 1 || !/\S/ : !/^\S+\.dylib: /;
+    last if /^-{80}$/;
+    unless (/^\S+(?:: \S+)? [^ ,]+, ([^,]*), \S/) {
+        print "cannot read this line about licenses: $_";
+        next;
+    }
+    my $terms = $1;
+    my $free = $terms !~ /^\s*$|NOASSERTION|NONE/;
+    if ($terms =~ /\bA?GPL/) {
+        # Brackets would need more than this.
+        $free &&= $terms !~ /[()]/ && grep { !/\bA?GPL/ } split m{ OR |/}, $terms;
+    }
+    print "under the GPL alone, or under no known license: $_" unless $free;
+} continue {
+    close ARGV if eof;
+' "$licenses"/Libraries.txt "$licenses"/Crates.txt)
+
 # --- Signature and description ---
 
 codesign --verify --deep --strict "$app" 2>"$work/codesign" ||
     fault "the signature is not valid: $(tr '\n' ' ' <"$work/codesign")"
+# Users may put in another build of a library, which these would refuse.
+for file in "$contents"/MacOS/*; do
+    ! codesign -dv "$file" 2>&1 | grep -qE '^CodeDirectory .*flags=[^ ]*(runtime|library-validation)' ||
+        codesign -d --entitlements - --xml "$file" 2>/dev/null |
+        grep -q 'com.apple.security.cs.disable-library-validation</key><true/>' ||
+        fault "the signature of $(basename "$file") allows no other libraries"
+done
 plutil -lint -s "$plist" >&2 || fault "Info.plist is not valid"
 value() {
     plutil -extract "$1" raw -o - "$plist" 2>/dev/null
@@ -130,7 +172,7 @@ fi
     binmode STDOUT;
     print "BM", pack("VVVVVVvvVVVVVV", 54 + $w * $h * 3, 0, 54, 40, $w, $h, 1, 24, (0) x 6), $row x $h;
 ' >"$work/photo.bmp"
-for format in jpeg heic; do
+for format in jpeg heic avif; do
     sips -s format $format "$work/photo.bmp" --out "$work/photo.$format" >/dev/null 2>&1 &&
         [ -s "$work/photo.$format" ] || fault "macOS made no $format file to test with"
 done
@@ -178,7 +220,10 @@ my $id = 0;
 # Asks for a whole image. Gives the kind of the reply and its content.
 sub ask {
     my ($code, $path) = @_;
-    my $body = pack("Q<CVC", ++$id, $code, 0, 0) . $path;
+    my $body = pack("Q<CVC", ++$id, $code, 0, 0);
+    # The most bytes that decoding may take.
+    $body .= pack("Q<", 1 << 30) if $code == 1;
+    $body .= $path;
     print $to pack("V", length $body), $body;
     $to->flush;
     my $reply = get(unpack "V", get(4));
@@ -187,7 +232,7 @@ sub ask {
     return ($kind, substr $reply, 9);
 }
 
-for my $format ("jpeg", "heic") {
+for my $format ("jpeg", "heic", "avif") {
     my ($kind, $reply) = ask(1, "$work/photo.$format");
     if ($kind != 0) {
         fault("the decoder cannot read a $format file: " . ($reply =~ s/[^ -~]//gr));

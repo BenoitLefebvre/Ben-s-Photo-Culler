@@ -5,6 +5,7 @@ use culler_core::{PhotoId, Selection};
 
 use super::{CullerApp, Mode, Said};
 use crate::compare::{COUNTS, Shared};
+use crate::loading::Loading;
 use crate::pieces::Pieces;
 use crate::tiles::Tiles;
 use crate::zoom::View;
@@ -13,12 +14,12 @@ use crate::zoom::View;
 pub(crate) struct Pane {
     pub id: PhotoId,
     pub view: Option<View>,
-    /// As in the loupe: the large image, the one with every pixel, and since when
-    /// a sharper one is awaited.
+    /// As in the loupe: the large image, the one with every pixel, and how far
+    /// a sharper one is that is awaited.
     pub large: Tiles,
     pub full: Tiles,
     pub pieces: Pieces,
-    pub waiting: Option<f64>,
+    pub loading: Loading,
     /// There is memory for the one with every pixel.
     pub has_room: bool,
 }
@@ -81,7 +82,7 @@ impl CullerApp {
             large: Tiles::default(),
             full: Tiles::default(),
             pieces: Pieces::default(),
-            waiting: None,
+            loading: Loading::default(),
             has_room: true,
         };
         self.compare = CompareState {

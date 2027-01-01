@@ -19,7 +19,8 @@ use crate::zoom::DefaultZoom;
 pub const THUMBNAIL_SIZES: std::ops::RangeInclusive<f32> = 130.0..=420.0;
 pub const FOLDERS_WIDTHS: std::ops::RangeInclusive<f32> = 160.0..=420.0;
 pub const DETAILS_WIDTHS: std::ops::RangeInclusive<f32> = 200.0..=520.0;
-pub const FILTER_HEIGHTS: std::ops::RangeInclusive<f32> = 170.0..=900.0;
+/// Of the height of the left panel.
+pub const FILTER_SHARES: std::ops::RangeInclusive<f32> = 0.1..=0.9;
 /// Of the filmstrip.
 pub const STRIP_SIZES: std::ops::RangeInclusive<f32> = 130.0..=300.0;
 /// In seconds.
@@ -64,26 +65,32 @@ pub struct Settings {
     pub auto_advance: bool,
     /// Keep the filter when another folder is opened.
     pub pins_filter: bool,
-    pub shows_filter: bool,
-    /// `None` until the user has dragged the edge of the filter bar. It is as tall
-    /// as its columns need then.
-    pub filter_height: Option<f32>,
-    /// Missing in the files of versions in which it always had a height.
-    pub knows_fitting_filter: bool,
-    /// The titles of the sections that are columns of the filter bar, from the
-    /// left. Those of a later version are kept, but not shown.
+    /// Show only the title of “More filters”.
+    pub folds_more_filters: bool,
+    /// The part of the left panel that “More filters” takes below the folders.
+    pub filter_share: f32,
+    /// The titles of the sections that are groups there, from the top. Those of a
+    /// later version are kept, but not shown.
     pub filter_columns: Vec<String>,
-    /// Missing in the files of versions that had no column for the edits, which
+    /// The titles of the groups that show only their title.
+    pub folded_filters: Vec<String>,
+    /// Missing in the files of versions that had no group for the edits, which
     /// get it once. After that the user can remove it.
     pub knows_edits_column: bool,
     /// The same for the sharpness.
     pub knows_sharpness_column: bool,
+    /// False in a file from before that group began folded.
+    pub knows_folded_sharpness: bool,
     /// How far a click on a photo zooms in.
     pub default_zoom: DefaultZoom,
     /// Keep the zoom and the position when going to another photo.
     pub keeps_zoom: bool,
     /// Space opens a photo in full screen at once.
     pub opens_full_screen: bool,
+    /// On the large photo: which one of its burst it is.
+    pub shows_burst_number: bool,
+    /// And which one of all that are shown.
+    pub shows_folder_number: bool,
     /// Mark where the camera focused.
     pub shows_focus: bool,
     /// Mark what is pure white or pure black.
@@ -103,6 +110,8 @@ pub struct Settings {
     pub last_pattern: String,
     /// The apps that photos were opened in last, the newest first.
     pub recent_apps: Vec<PathBuf>,
+    /// Ask for a newer version when the app opens.
+    pub check_for_updates: bool,
 }
 
 impl Default for Settings {
@@ -123,9 +132,8 @@ impl Default for Settings {
             sort: Sort::default(),
             auto_advance: false,
             pins_filter: false,
-            shows_filter: false,
-            filter_height: None,
-            knows_fitting_filter: true,
+            folds_more_filters: false,
+            filter_share: 0.5,
             filter_columns: [
                 Section::Edits,
                 Section::Sharpness,
@@ -136,11 +144,17 @@ impl Default for Settings {
             ]
             .map(|section| section.title().to_owned())
             .into(),
+            // The section is always there, and measuring every folder that is opened
+            // would take minutes.
+            folded_filters: vec![Section::Sharpness.title().to_owned()],
             knows_edits_column: true,
             knows_sharpness_column: true,
+            knows_folded_sharpness: true,
             default_zoom: DefaultZoom::default(),
             keeps_zoom: false,
             opens_full_screen: false,
+            shows_burst_number: true,
+            shows_folder_number: false,
             shows_focus: false,
             shows_warnings: false,
             stacks: true,
@@ -150,6 +164,7 @@ impl Default for Settings {
             rename_patterns: vec![PATTERN.to_owned()],
             last_pattern: PATTERN.to_owned(),
             recent_apps: Vec::new(),
+            check_for_updates: true,
         }
     }
 }
@@ -191,12 +206,10 @@ impl Settings {
             (&mut settings.thumbnail_size, THUMBNAIL_SIZES),
             (&mut settings.strip_size, STRIP_SIZES),
             (&mut settings.stack_gap, STACK_GAPS),
+            (&mut settings.filter_share, FILTER_SHARES),
         ] {
             *value = value.clamp(*range.start(), *range.end());
         }
-        let (least, greatest) = FILTER_HEIGHTS.into_inner();
-        let height = &mut settings.filter_height;
-        *height = height.map(|height| height.clamp(least, greatest));
         settings
     }
 
@@ -207,7 +220,7 @@ impl Settings {
             (Section::Edits, has_no("knows_edits_column")),
             (Section::Sharpness, has_no("knows_sharpness_column")),
         ];
-        let had_height = has_no("knows_fitting_filter");
+        let folds_sharpness = has_no("knows_folded_sharpness");
         let mut good = Map::new();
         for (name, value) in fields {
             good.insert(name.clone(), value);
@@ -218,10 +231,6 @@ impl Settings {
                 }
             }
         }
-        // It was that high unless the user had dragged it.
-        if had_height && settings.filter_height == Some(240.0) {
-            settings.filter_height = None;
-        }
         let columns = &mut settings.filter_columns;
         for (section, is_new) in new {
             let place = |of: Section| columns.iter().position(|title| title == of.title());
@@ -229,6 +238,11 @@ impl Settings {
                 let next = place(Section::Edits).map_or(0, |edits| edits + 1);
                 columns.insert(next, section.title().to_owned());
             }
+        }
+        let folded = &mut settings.folded_filters;
+        let sharpness = Section::Sharpness.title();
+        if folds_sharpness && !folded.iter().any(|title| title == sharpness) {
+            folded.push(sharpness.to_owned());
         }
         settings
     }
@@ -368,15 +382,18 @@ mod tests {
             },
             auto_advance: true,
             pins_filter: true,
-            shows_filter: true,
-            filter_height: Some(300.0),
-            knows_fitting_filter: true,
+            folds_more_filters: true,
+            filter_share: 0.3,
             filter_columns: vec!["Shutter speed".into(), "Something new".into()],
+            folded_filters: vec!["Something new".into(), "Lens".into()],
             knows_edits_column: true,
             knows_sharpness_column: true,
+            knows_folded_sharpness: true,
             default_zoom: DefaultZoom::Fill,
             keeps_zoom: true,
             opens_full_screen: true,
+            shows_burst_number: false,
+            shows_folder_number: true,
             shows_focus: true,
             shows_warnings: true,
             stacks: false,
@@ -398,6 +415,7 @@ mod tests {
             rename_patterns: vec!["{name}".into(), "{counter:01}".into()],
             last_pattern: "{counter:01}".into(),
             recent_apps: vec!["/Applications/B.app".into(), "/Applications/A.app".into()],
+            check_for_updates: false,
         };
         file.save(&Settings::default());
         file.save(&changed);
@@ -487,15 +505,17 @@ mod tests {
         assert_eq!(settings.view, View::Gallery);
         assert!(settings.auto_advance && settings.sort.descending);
         assert!(!settings.pins_filter);
-        assert!(!settings.shows_filter);
+        assert!(!settings.folds_more_filters);
         assert_eq!(
             settings.filter_columns,
             ["Edits", "Sharpness", "File type", "Camera", "Lens", "ISO"]
         );
         assert_eq!(settings.default_zoom, DefaultZoom::Actual);
         assert!(!settings.keeps_zoom && !settings.opens_full_screen);
+        assert!(settings.shows_burst_number && !settings.shows_folder_number);
         assert!(!settings.shows_focus && !settings.shows_warnings);
         assert!(settings.stacks);
+        assert!(settings.check_for_updates);
         assert_eq!(settings.stack_gap, 0.5);
         assert_eq!(settings.clocks, Clocks::default());
         assert_eq!(settings.last_pattern, "{date}_{time}_{name}");
@@ -519,32 +539,57 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(Settings::read(&path), expected);
-        std::fs::write(&path, r#"{"filter_height": 5, "filter_columns": []}"#).unwrap();
+        std::fs::write(&path, r#"{"filter_share": 5, "filter_columns": []}"#).unwrap();
         let settings = Settings::read(&path);
-        assert_eq!(settings.filter_height, Some(*FILTER_HEIGHTS.start()));
+        assert_eq!(settings.filter_share, *FILTER_SHARES.end());
         assert_eq!(settings.filter_columns, ["Edits", "Sharpness"]);
     }
 
     #[test]
-    fn a_filter_height_from_before_counts_as_dragged_unless_it_was_the_usual_one() {
+    fn what_was_set_for_the_filter_above_the_photos_is_kept_without_its_place() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("settings.json");
-        for (text, expected) in [
-            (r#"{"auto_advance": true}"#, None),
-            (r#"{"filter_height": 240.0}"#, None),
-            (r#"{"filter_height": 241.0}"#, Some(241.0)),
-        ] {
+        for (height, was_shown) in [("240.0", true), ("null", false), ("\"tall\"", false)] {
+            let text = format!(
+                r#"{{"filter_height": {height}, "knows_fitting_filter": true,
+                "shows_filter": {was_shown}, "pins_filter": true, "filter_columns": ["Lens", "ISO"],
+                "knows_edits_column": true, "knows_sharpness_column": true}}"#
+            );
             std::fs::write(&path, text).unwrap();
-            assert_eq!(Settings::read(&path).filter_height, expected, "{text}");
-        }
-        for height in [None, Some(240.0)] {
-            let settings = Settings {
-                filter_height: height,
+            let expected = Settings {
+                pins_filter: true,
+                filter_columns: vec!["Lens".into(), "ISO".into()],
                 ..Settings::default()
             };
-            settings.write(&path).unwrap();
-            assert_eq!(Settings::read(&path).filter_height, height);
+            assert_eq!(Settings::read(&path), expected, "{height}");
+            expected.write(&path).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("filter_height") && !text.contains("shows_filter"));
         }
+    }
+
+    #[test]
+    fn sharpness_is_folded_once_and_then_as_the_user_leaves_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("settings.json");
+        let read = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            Settings::read(&file)
+        };
+        assert_eq!(Settings::default().folded_filters, ["Sharpness"]);
+        assert_eq!(
+            read(r#"{"shows_filter": false}"#).folded_filters,
+            ["Sharpness"]
+        );
+        let old = r#"{"folded_filters": ["Lens"], "knows_sharpness_column": true}"#;
+        let mut settings = read(old);
+        assert_eq!(settings.folded_filters, ["Lens", "Sharpness"]);
+        let old = r#"{"folded_filters": ["Sharpness", "Lens"]}"#;
+        assert_eq!(read(old).folded_filters, ["Sharpness", "Lens"]);
+        // Unfolded by the user.
+        settings.folded_filters.pop();
+        settings.write(&file).unwrap();
+        assert_eq!(Settings::read(&file).folded_filters, ["Lens"]);
     }
 
     #[test]
@@ -567,7 +612,7 @@ mod tests {
             let settings = Settings::read(&path);
             assert_eq!(settings.view, view, "{text}");
             assert_eq!(settings.shows_focus, shows_focus, "{text}");
-            assert_eq!(settings.filter_height, None, "{text}");
+            assert_eq!(settings.filter_share, 0.5, "{text}");
         }
     }
 

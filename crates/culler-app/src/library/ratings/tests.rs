@@ -4,13 +4,15 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, unbounded};
 use culler_core::scan;
-use culler_xmp::Rating;
+use culler_xmp::{Label, Rating};
 use tempfile::TempDir;
 
 use super::*;
 use crate::moved::Moved;
 
 const LIMIT: Duration = Duration::from_secs(60);
+/// The size and date of a photo.
+const FILE: (u64, SystemTime) = (7, SystemTime::UNIX_EPOCH);
 
 struct Fixture {
     folder: TempDir,
@@ -56,7 +58,7 @@ impl Fixture {
             rating: Some(Rating::Stars(stars)),
             label: None,
         };
-        self.ratings.change(&self.photos[0], &change);
+        self.ratings.change(&self.photos[0], &change, FILE);
     }
 
     fn shown(&self) -> Option<Rating> {
@@ -112,6 +114,8 @@ fn an_outdated_failure_still_shows_its_message() {
         message: "Why.".into(),
         on_disk: None,
         seen: None,
+        before_save: None,
+        overtaken: Change::default(),
     });
     assert_eq!(fixture.shown(), Some(Rating::Stars(4)));
     let news = fixture.ratings.take_news();
@@ -256,6 +260,130 @@ fn a_saved_change_is_not_taken_for_the_rating_before_when_a_pair_file_arrives() 
     assert_eq!(keeps, (true, false), "it was saved");
 }
 
+/// A rating of a run that was cut off waits to be saved for a JPEG. Then its RAW arrives,
+/// and another app has rated the photo since.
+#[test]
+fn a_change_of_an_earlier_run_stays_bound_when_its_photo_joins_a_raw() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::write(folder.path().join("A.jpg"), "").unwrap();
+    let mut fixture = open(folder);
+    fixture.settle();
+    let jpeg = fixture.photos[0].clone();
+    fixture.ratings.await_embedded(&jpeg);
+    let photo = scan(fixture.folder.path(), false).unwrap().remove(0);
+    let four = Change {
+        rating: Some(Rating::Stars(4)),
+        label: None,
+    };
+    let file = (photo.size, photo.modified);
+    let left = Held::new(&jpeg, file, Some(Marks::default()), &four);
+    fixture.ratings.take_back(photo.id, &photo, left);
+    assert!(fixture.ratings.get(&jpeg).unwrap().is_held());
+    let two = Change {
+        rating: Some(Rating::Stars(2)),
+        label: None,
+    };
+    let by_another_app = culler_xmp::apply(None, &two, "2026", "JPG").unwrap();
+    fs::write(fixture.folder.path().join("A.xmp"), by_another_app).unwrap();
+    let raw = fixture.folder.path().join("A.CR3");
+    fs::write(&raw, "").unwrap();
+    fixture.list_again();
+    fixture.ratings.set_embedded(&raw, None);
+    fixture.ratings.absorb(&jpeg, &raw, &jpeg);
+    fixture.settle();
+    assert_eq!(fixture.on_disk("A.xmp"), Some(Rating::Stars(2)));
+    let unsaved = fixture.ratings.unsaved();
+    let unsaved: Vec<_> = unsaved.into_iter().map(|u| (u.photo, u.change)).collect();
+    assert_eq!(unsaved, [(raw, four)]);
+}
+
+fn stars(stars: u8) -> Change {
+    Change {
+        rating: Some(Rating::Stars(stars)),
+        label: None,
+    }
+}
+
+impl Fixture {
+    /// 4 stars of a run that was cut off, for a photo that had none then. Returns
+    /// the photo.
+    fn take_back_four(&mut self) -> Photo {
+        let photo = scan(self.folder.path(), false).unwrap().remove(0);
+        let file = (photo.size, photo.modified);
+        let left = Held::new(&photo.primary, file, Some(Marks::default()), &stars(4));
+        self.ratings.take_back(photo.id, &photo, left);
+        photo
+    }
+}
+
+/// The rating of a run that was cut off waits for the photo to be read, while a label
+/// that the user gives is saved. Another app rates the photo after that.
+#[test]
+fn a_change_of_an_earlier_run_stays_bound_while_another_part_is_saved() {
+    let mut fixture = listed(1);
+    fixture.settle();
+    let primary = fixture.photos[0].clone();
+    let red = Change {
+        rating: None,
+        label: Some(Some(culler_xmp::Label::Red)),
+    };
+    fixture.ratings.change(&primary, &red, FILE);
+    assert!(fixture.ratings.get(&primary).unwrap().is_sent());
+    fixture.ratings.await_embedded(&primary);
+    fixture.take_back_four();
+    assert!(fixture.ratings.get(&primary).unwrap().is_held());
+    for _ in 0..2 {
+        let event = fixture.next();
+        fixture.ratings.handle(event);
+    }
+    assert!(!fixture.ratings.get(&primary).unwrap().is_sent());
+    let sidecar = fixture.folder.path().join("000.xmp");
+    let labelled = fs::read(&sidecar).unwrap();
+    let by_another_app = culler_xmp::apply(Some(&labelled), &stars(2), "2026", "JPG").unwrap();
+    fs::write(&sidecar, by_another_app).unwrap();
+    fixture.ratings.set_embedded(&primary, None);
+    fixture.settle();
+    assert_eq!(fixture.on_disk("000.xmp"), Some(Rating::Stars(2)));
+    let unsaved = fixture.ratings.unsaved();
+    let unsaved: Vec<_> = unsaved.into_iter().map(|u| (u.photo, u.change)).collect();
+    assert_eq!(unsaved, [(primary, stars(4))]);
+}
+
+/// The user rates the photo again before the app hears that the rating of the earlier
+/// run was left out. The line is about that one.
+#[test]
+fn what_is_told_as_overtaken_is_what_was_left_out() {
+    let mut fixture = listed(1);
+    fixture.settle();
+    let primary = fixture.photos[0].clone();
+    fixture.take_back_four();
+    let track = fixture.ratings.get(&primary).unwrap();
+    let (path, change) = (track.path.clone(), track.newest);
+    fixture.rate(5);
+    let on_disk = XmpData {
+        rating: Some(Rating::Stars(2)),
+        ..XmpData::default()
+    };
+    fixture.ratings.handle(SidecarEvent::Failed {
+        path,
+        id: PhotoId(0),
+        change,
+        message: "Why.".into(),
+        on_disk: Some(on_disk),
+        seen: None,
+        before_save: None,
+        overtaken: stars(4),
+    });
+    let errors = fixture.ratings.take_news().errors;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains("4 stars. This was given before"),
+        "{errors:?}"
+    );
+    assert_eq!(fixture.shown(), Some(Rating::Stars(5)));
+    assert_eq!(fixture.ratings.pending(), 1);
+}
+
 #[test]
 fn a_held_change_moves_along_when_a_pair_file_leaves() {
     let mut fixture = pair(true);
@@ -292,6 +420,8 @@ fn a_result_for_a_sidecar_no_longer_used_changes_nothing() {
         message: "Why.".into(),
         on_disk: None,
         seen: None,
+        before_save: None,
+        overtaken: Change::default(),
     });
     assert_eq!(fixture.shown(), Some(Rating::Stars(2)));
     assert_eq!(fixture.ratings.pending(), 1);
@@ -478,13 +608,13 @@ fn photos_that_swap_their_names_keep_their_ratings() {
         label: None,
     };
     for (photo, rating) in [(&a, 1), (&b, 2)] {
-        fixture.ratings.change(photo, &stars(rating));
+        fixture.ratings.change(photo, &stars(rating), FILE);
     }
     fixture.settle();
     for photo in [&a, &b] {
         fixture.ratings.freeze(photo);
     }
-    fixture.ratings.change(&a, &stars(5));
+    fixture.ratings.change(&a, &stars(5), FILE);
     let aside = fixture.folder.path().join("aside");
     for extension in ["jpg", "xmp"] {
         let [a, b] = [&a, &b].map(|path| path.with_extension(extension));
@@ -575,4 +705,61 @@ fn a_retry_waits_until_the_photo_has_moved() {
     fixture.settle();
     let track = fixture.ratings.get(&photo).unwrap();
     assert_eq!(track.problem, None);
+}
+
+/// Else it would take the place of something newer, or be given to the wrong photo.
+#[test]
+fn what_was_refused_is_not_tried_again() {
+    let mut fixture = listed(2);
+    let change = Change {
+        rating: Some(Rating::Stars(3)),
+        label: None,
+    };
+    let [failed, refused] = [0, 1].map(|n| fixture.photos[n].clone());
+    lose(
+        &mut fixture.ratings.lost,
+        &failed,
+        &change,
+        "Why.",
+        Some(Given::File(FILE.0, FILE.1)),
+    );
+    let lost = [Held::new(&failed, FILE, None, &change)];
+    assert_eq!(fixture.ratings.lost(), lost);
+    fixture.ratings.refuse(&refused, &change, "Why.");
+    assert_eq!(fixture.ratings.lost(), lost);
+    // Of both, nobody can tell what to save.
+    fixture.ratings.refuse(&failed, &change, "Why.");
+    assert_eq!(fixture.ratings.lost(), []);
+    assert_eq!(fixture.ratings.unsaved().len(), 2);
+}
+
+/// The second change was given to another photo that has the name now.
+#[test]
+fn what_was_given_for_two_files_is_not_tried_again() {
+    let label = Change {
+        rating: None,
+        label: Some(Some(Label::Red)),
+    };
+    let other = (8, FILE.1);
+    for (file, is_certain) in [(FILE, true), (other, false)] {
+        // Both still to be saved, and then one given up before the other.
+        for is_settled in [false, true] {
+            let mut fixture = listed(1);
+            fixture.settle();
+            let folder = fixture.folder.path().to_owned();
+            let allow =
+                |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+            allow(0o555);
+            fixture.rate(4);
+            if is_settled {
+                fixture.until_settled();
+            }
+            let photo = fixture.photos[0].clone();
+            fixture.ratings.change(&photo, &label, file);
+            fixture.until_settled();
+            allow(0o755);
+            assert_eq!(fixture.ratings.unsaved().len(), 1);
+            assert_eq!(fixture.ratings.lost().len(), usize::from(is_certain));
+        }
+    }
 }

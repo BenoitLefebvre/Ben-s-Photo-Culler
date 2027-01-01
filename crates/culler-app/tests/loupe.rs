@@ -160,6 +160,8 @@ fn assert_near(a: Pos2, b: Pos2) {
 fn a_photo_without_exif_has_facts_about_its_file_and_no_empty_rows() {
     let fixture = five();
     let mut window = fixture.loaded_window(5);
+    // Its groups have the same names.
+    window.app().settings.folds_more_filters = true;
     window.press(Key::ArrowRight);
     let folder = fixture.folder.path().display().to_string();
     for text in [
@@ -203,6 +205,8 @@ fn the_camera_display_is_there_while_the_photo_is_read_and_after() {
     let gate = Gate::new();
     let mut config = fixture.window_config();
     config.library.decoder = gate.decoder();
+    // Its groups have the same names.
+    config.settings.folds_more_filters = true;
     let mut window = fixture.window_with(config);
     window.until("the list", |app| app.selection.visible().len() == 2);
     window.press(Key::ArrowRight);
@@ -251,6 +255,8 @@ fn the_camera_display_fits_any_panel_and_its_tooltip_has_the_whole_names() {
         let fixture = Fixture::new();
         fixture.write("a.jpg", with_camera(200));
         let mut config = fixture.window_config();
+        // Its lenses have the same name.
+        config.settings.folds_more_filters = true;
         config.settings.details_width = width;
         let mut window = fixture.window_with(config);
         window.until("the photo", |app| app.selection.visible().len() == 1);
@@ -1489,7 +1495,7 @@ fn a_message_does_not_cover_that_the_photo_is_loading() {
     window.harness.run_steps(2);
     window.harness.key_press(Key::Z);
     window.harness.run_steps(2);
-    let loading = window.harness.get_by_label("Loading…").rect();
+    let loading = window.harness.get_by_label_contains("Loading… ").rect();
     let undone = window.harness.get_by_label_contains("Undone").rect();
     let zoom = window.harness.get_by_label("100%").rect();
     assert!(zoom.bottom() < undone.top(), "{zoom:?} {undone:?}");

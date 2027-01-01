@@ -20,6 +20,8 @@ pub(crate) struct StackState {
     /// What the stacks were made of: the photos that pass the filter, in order,
     /// and the gap, if there are stacks.
     photos: Vec<(PhotoId, Time)>,
+    /// Where each of them is in that order.
+    places: HashMap<PhotoId, usize>,
     gap: Option<Duration>,
     piles: Vec<Pile>,
     /// For each photo that is in a stack: its pile, and which one of it it is.
@@ -81,6 +83,11 @@ impl StackState {
     /// How many photos there are, also those that no cell shows.
     pub fn photo_count(&self) -> usize {
         self.photos.len()
+    }
+
+    /// Which one of them `id` is, from 1.
+    pub fn number_of(&self, id: PhotoId) -> Option<usize> {
+        self.places.get(&id).map(|place| place + 1)
     }
 
     /// All of them, in order, also those that no cell shows.
@@ -408,6 +415,8 @@ impl CullerApp {
         });
         self.stacks.replace(stacks, &self.selection);
         self.stacks.gap = gap;
+        let places = photos.iter().zip(0..).map(|(&(id, _), place)| (id, place));
+        self.stacks.places = places.collect();
         self.stacks.photos = photos;
         self.stacks.count += 1;
         self.stacks.is_unseen = true;

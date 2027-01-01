@@ -1,0 +1,32 @@
+SOURCE CODE
+
+Ben's Photo Culler: REPOSITORY
+The libraries in Contents/Frameworks: the addresses are in Libraries.txt.
+The Rust packages in Crates.txt: https://crates.io, by name and version.
+
+
+USING ANOTHER BUILD OF A LIBRARY
+
+libheif, libde265 and LibRaw (libraw_r) are under the GNU Lesser General Public
+License. You may change them and use your own build in this app. It needs the
+same file name and has to fit the old one. For libde265, in Terminal, in the
+folder with a copy of the app:
+
+    app="Ben's Photo Culler.app"
+    library="$app/Contents/Frameworks/libde265.0.dylib"
+    cp path/to/your/libde265.0.dylib "$library"
+    install_name_tool -id @rpath/libde265.0.dylib "$library"
+    codesign --force --sign - "$library"
+    codesign --force --sign - "$app"
+
+"otool -L" shows which other libraries yours needs. Put those that are not part
+of macOS into Contents/Frameworks too, and before signing, point to each with
+
+    install_name_tool -change <old path> @rpath/<file name> "$library"
+
+"otool -l" shows under LC_RPATH whether yours has a search path of its own. Take
+each out, also before signing, with
+
+    install_name_tool -delete_rpath <path> "$library"
+
+macOS then asks again for access to drives and folders.

@@ -20,6 +20,8 @@ const TIME_LIMIT: Duration = Duration::from_secs(60);
 const START_LIMIT: Duration = Duration::from_secs(5);
 /// Names the folder that libheif loads plug-ins from.
 const PLUG_INS: &str = "LIBHEIF_PLUGIN_PATH";
+/// How the threads of LLVM's OpenMP library wait for each other.
+const LOCK_KIND: &str = "KMP_LOCK_KIND";
 
 /// Decodes photos in helper processes, which are started when first needed and
 /// replaced when they crash or take too long.
@@ -466,6 +468,15 @@ impl Helper {
             && std::env::var_os(PLUG_INS).is_none()
         {
             command.env(PLUG_INS, "/var/empty");
+        }
+        // LibRaw unpacks Fujifilm's compressed files with OpenMP, and its threads read
+        // the file in turn. By default they queue up for that. With more threads than
+        // processors, as for two files at once, the next in the queue is often not
+        // running, and the others burn time until it is. With this, whoever comes
+        // first goes on. It changes speed only, so a library that does not know it
+        // does no harm.
+        if std::env::var_os(LOCK_KIND).is_none() {
+            command.env(LOCK_KIND, "tas");
         }
         let mut child = command
             // LibRaw takes and frees more than a gigabyte for a large photo.

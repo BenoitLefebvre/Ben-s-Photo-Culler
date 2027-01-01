@@ -82,6 +82,11 @@ struct State {
     started: HashMap<(JobKey, u64), bool>,
     /// Photos of which something was read when their file was not the one listed.
     doubtful: HashSet<PhotoId>,
+    /// Photos of which a job was started since the last `note_begun`, if any.
+    begun: HashSet<PhotoId>,
+    /// From which revision on the images of a photo can be kept, if not all.
+    /// Stays when the photo is forgotten, as a job can still be at it.
+    good_from: HashMap<PhotoId, u64>,
     arrivals: u64,
     /// Jobs being done that nobody was waiting for, and whether one of them
     /// takes much memory.
@@ -291,6 +296,13 @@ impl State {
         }
     }
 
+    /// Nobody waits any more for these jobs that have begun, if they develop a RAW.
+    fn give_up_developing(&mut self, is_it: impl Fn(&JobKey, u64) -> bool) {
+        for ((key, revision), is_wanted) in &mut self.started {
+            *is_wanted &= !key.1.is_developing() || !is_it(key, *revision);
+        }
+    }
+
     /// The bytes that all work takes.
     fn work(&self) -> usize {
         self.taken.iter().map(|taken| taken.bytes).sum()
@@ -400,6 +412,8 @@ impl Queue {
         {
             return;
         }
+        // What is developed of the photo as it was is of no use any more.
+        state.give_up_developing(|other, revision| *other == key && revision < job.revision);
         let old = state.remove(&key);
         let same = old.as_ref().filter(|old| old.job.revision == job.revision);
         job.needs = same.map_or(job.needs, |old| old.job.needs);
@@ -504,6 +518,7 @@ impl Queue {
                 let key = (job.photo, job.task);
                 state.orders.remove(&key);
                 state.started.insert((key, job.revision), wanted);
+                state.begun.insert(job.photo);
                 state.enter(place);
                 let taken = Taken {
                     key,
@@ -699,13 +714,45 @@ impl Queue {
         self.lock().doubtful.remove(&photo)
     }
 
-    /// Drops the waiting jobs of one photo.
+    /// Notes from now on which of these photos are being read.
+    pub fn note_begun(&self, photos: &HashSet<PhotoId>) {
+        let mut state = self.lock();
+        let being_read = state.started.keys().map(|((photo, _), _)| *photo);
+        let being_read: HashSet<_> = being_read.collect();
+        let is_noted = |photo: &PhotoId| being_read.contains(photo) || !photos.contains(photo);
+        state.begun.retain(is_noted);
+    }
+
+    /// Doubts what was read of a photo since `note_begun`: the file of another one
+    /// had its name for a moment, which a look before and after can miss.
+    pub fn doubt_begun(&self, photo: PhotoId) {
+        let mut state = self.lock();
+        if state.begun.contains(&photo) {
+            state.doubtful.insert(photo);
+        }
+    }
+
+    /// What jobs before this revision make of the photo is not to be kept.
+    pub fn keep_from(&self, photo: PhotoId, revision: u64) {
+        self.lock().good_from.insert(photo, revision);
+    }
+
+    /// Whether what the job made can be kept, see `keep_from`.
+    pub fn can_keep(&self, job: &Job) -> bool {
+        let state = self.lock();
+        let from = state.good_from.get(&job.photo);
+        from.is_none_or(|from| job.revision >= *from)
+    }
+
+    /// Drops the waiting jobs of one photo. Developing it ends once the RAW is read.
     pub fn forget(&self, photo: PhotoId) {
         let mut state = self.lock();
+        state.give_up_developing(|(other, _), _| *other == photo);
         for task in TASKS {
             state.remove(&(photo, task));
         }
         state.doubtful.remove(&photo);
+        state.begun.remove(&photo);
         drop(state);
         // Others may have waited for these to go first.
         self.changed.notify_all();
@@ -1695,6 +1742,38 @@ mod tests {
             }),
             dimensions: Some((megapixels * 1000, 1000)),
             ..plain
+        }
+    }
+
+    #[test]
+    fn nobody_waits_for_what_is_developed_of_a_photo_that_is_gone_or_changed() {
+        for task in [
+            Task::Image(Size::Large, Look::Developed),
+            Task::Image(Size::Grid, Look::Developed),
+        ] {
+            let queue = Queue::new(8);
+            let started = |photo| {
+                queue.put(job(photo, task), true);
+                let all = take_all(&queue);
+                assert_eq!(photos(&all), [photo]);
+                all.into_iter().next().unwrap()
+            };
+            let (gone, place) = started(1);
+            queue.forget(PhotoId(2));
+            assert!(queue.is_waited_for(&gone));
+            queue.forget(gone.photo);
+            assert!(!queue.is_waited_for(&gone));
+            queue.done(&gone, place);
+
+            let (before, place) = started(2);
+            let mut now = job(2, task);
+            now.revision = before.revision + 1;
+            queue.put(now.clone(), true);
+            assert!(!queue.is_waited_for(&before));
+            queue.done(&before, place);
+            let all = take_all(&queue);
+            assert!(queue.is_waited_for(&all[0].0));
+            assert_eq!(all[0].0.revision, now.revision);
         }
     }
 

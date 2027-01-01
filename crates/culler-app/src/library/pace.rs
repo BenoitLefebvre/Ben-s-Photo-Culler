@@ -165,6 +165,29 @@ fn developing_the_largest() {
     develop("largest edited RAW", is_raf);
 }
 
+/// From opening a folder until all its thumbnails are there, and until all that can
+/// be are developed.
+#[test]
+#[ignore = "measures with the photos in CULLER_SAMPLES and the program CULLER_DECODER"]
+fn a_whole_folder() {
+    let (mut viewer, _folder, page) = open();
+    let start = Instant::now();
+    let ids = viewer.ids(|_| true);
+    let all: Vec<_> = ids.iter().map(|&id| (id, Size::Grid)).collect();
+    let quick = viewer.wait(&all);
+    let awaits = |viewer: &Viewer| {
+        let mut ids = ids.iter();
+        ids.any(|&id| viewer.library.awaits_developed(id, Size::Grid))
+    };
+    while awaits(&viewer) {
+        viewer.wait(&all);
+        assert!(start.elapsed() < Duration::from_secs(300), "too slow");
+        thread::sleep(Duration::from_millis(1));
+    }
+    report("whole folder, thumbnails", vec![page + quick]);
+    report("whole folder, developed", vec![page + start.elapsed()]);
+}
+
 /// Goes to photos that nothing was prepared for, and from there to the next.
 #[test]
 #[ignore = "measures with the photos in CULLER_SAMPLES and the program CULLER_DECODER"]

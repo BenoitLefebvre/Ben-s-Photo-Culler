@@ -32,13 +32,17 @@ use culler_xmp::{Change, XmpData};
 
 use super::held::{Held, Marks, Waiting};
 use super::track::{
-    Before, Embedded, Load, Noted, Retry, Source, Track, add, label_in, remove_settled,
+    Before, Embedded, Given, Load, Noted, Retry, Source, Track, add, label_in, remove_settled,
+    replaces,
 };
-use crate::sidecars::{SidecarEvent, SidecarStore};
+use crate::sidecars::{Expected, SidecarEvent, SidecarStore};
 
 /// How many loads the store has at a time. Few enough that a photo the user is
 /// waiting for soon has its turn, enough to keep the store busy between polls.
 const LOADS: usize = 128;
+
+/// Why a change is not tried again.
+pub(super) const UNCLEAR: &str = "It is not certain any more which photo this was given for.";
 
 /// A photo whose sidecar should be tried again, the number of this retry, and
 /// the time from which to wait.
@@ -70,7 +74,7 @@ pub(super) struct Ratings {
     /// The app is about to end, so failed loads are tried again at once.
     is_closing: bool,
     /// By photo, what was given up and why, until the user has read it.
-    lost: BTreeMap<PathBuf, (Change, String)>,
+    lost: BTreeMap<PathBuf, Lost>,
     /// What photos that are not listed yet were a part of.
     inherited: HashMap<PathBuf, Vec<Before>>,
     /// Photos with other marks than before, and what to say about them.
@@ -80,11 +84,22 @@ pub(super) struct Ratings {
     news: News,
 }
 
+/// A change that was given up.
+struct Lost {
+    change: Change,
+    reason: String,
+    /// `None` if the app has refused it on purpose.
+    given: Option<Given>,
+}
+
 /// What is different since the last time it was taken.
 #[derive(Default)]
 pub(super) struct News {
     /// Photos to be looked at again.
     pub changed: Vec<PathBuf>,
+    /// Photos whose sidecar was found to be not as the app left it, or could not be
+    /// read before, or cannot now.
+    pub reread: Vec<PathBuf>,
     /// Photos whose last change was given up.
     pub refused: Vec<PathBuf>,
     /// What undo has to go back to, for photos changed before it was known.
@@ -275,7 +290,7 @@ impl Ratings {
         track.is_urgent = false;
         track.exists = false;
         track.is_unreadable = false;
-        track.confirmed = None;
+        track.earlier = track.confirmed.take().or(track.earlier.take());
         track.seen = None;
         if self.by_sidecar.get(&old).is_some_and(|p| p == primary) {
             self.by_sidecar.remove(&old);
@@ -332,17 +347,36 @@ impl Ratings {
     }
 
     /// Shows a change by the user, and saves it as soon as that is allowed.
-    pub fn change(&mut self, primary: &Path, change: &Change) {
+    /// `file` is the size and date of its main file.
+    pub fn change(&mut self, primary: &Path, change: &Change, file: (u64, SystemTime)) {
         if let Some(track) = self.by_photo.get_mut(primary) {
             track.note_change(change);
         }
-        self.add_change(primary, change);
+        self.add_change(primary, change, Given::File(file.0, file.1));
     }
 
-    fn add_change(&mut self, primary: &Path, change: &Change) {
+    fn add_change(&mut self, primary: &Path, change: &Change, given: Given) {
+        self.add_bound(primary, change, Expected::default(), given);
+    }
+
+    /// Adds a change that is made only if the sidecar says what is `expected` when it
+    /// is saved. A newer change is not bound by that.
+    fn add_bound(&mut self, primary: &Path, change: &Change, expected: Expected, given: Given) {
         let Some(track) = self.by_photo.get_mut(primary) else {
             return;
         };
+        if *change != Change::default() {
+            track.given = match track.is_pending() {
+                true => track.given.with(given),
+                false => given,
+            };
+        }
+        if change.rating.is_some() {
+            track.expected.rating = expected.rating;
+        }
+        if change.label.is_some() {
+            track.expected.label = expected.label;
+        }
         let before = track.current();
         if change.rating.is_some() && before.rating.is_none() {
             track.rating_before = Source::Sidecar;
@@ -432,7 +466,8 @@ impl Ratings {
             let change = std::mem::take(&mut track.held);
             add(&mut track.sent, &change);
             let owner = track.owner(primary);
-            track.newest = self.store.save(track.id, track.path.clone(), owner, change);
+            let (path, expected) = (track.path.clone(), track.expected.clone());
+            track.newest = self.store.save_if(track.id, path, owner, change, expected);
         }
     }
 
@@ -482,11 +517,24 @@ impl Ratings {
         let is_newest = change == track.newest;
         let is_moot = change > track.newest;
         match event {
-            SidecarEvent::Loaded { data, seen, .. } => {
+            SidecarEvent::Loaded {
+                data,
+                seen,
+                before_save,
+                ..
+            } => {
                 if !owner.owns(&data) {
                     self.use_own_sidecar(&primary);
                     self.note_foreign(&primary, &path, Some(&data));
                     return;
+                }
+                let before = track.confirmed.take().or(track.earlier.take());
+                // What the app has written itself does not count.
+                let found = before_save.as_deref().unwrap_or(&data);
+                let is_other = before.map_or(track.is_unreadable, |before| before != *found);
+                track.earlier = None;
+                if is_other {
+                    self.news.reread.push(primary.clone());
                 }
                 track.is_answered = true;
                 track.is_unreadable = false;
@@ -508,9 +556,10 @@ impl Ratings {
             SidecarEvent::Saved { .. } => {
                 track.exists = true;
                 if is_newest {
+                    track.forget_expected();
                     let asked = std::mem::take(&mut track.sent);
                     track.update_shown();
-                    if let Some((lost, _)) = self.lost.get_mut(&primary) {
+                    if let Some(Lost { change: lost, .. }) = self.lost.get_mut(&primary) {
                         // Of `asked`, an earlier part may have failed.
                         let mut missing = asked.clone();
                         if let Some(on_disk) = &track.confirmed {
@@ -539,18 +588,49 @@ impl Ratings {
                 message,
                 on_disk,
                 seen,
+                before_save,
+                overtaken,
                 ..
             } if !is_answer => {
+                let before = track.confirmed.as_ref().or(track.earlier.as_ref());
+                if before
+                    .zip(before_save.as_deref())
+                    .is_some_and(|(a, b)| a != b)
+                {
+                    self.news.reread.push(primary.clone());
+                }
                 if !is_moot {
-                    self.news.errors.push(error_line(&primary, &message));
                     let mut change = track.sent.clone();
                     if let Some(on_disk) = &on_disk {
                         remove_settled(&mut change, on_disk);
                     }
-                    lose(&mut self.lost, &primary, &change, &message);
-                    track.problem = Some(message);
+                    // Another app was faster. That is no fault of the file. What was
+                    // left out is told, not what the user may have given since.
+                    let mut old = overtaken.clone();
+                    if let Some(on_disk) = &on_disk {
+                        remove_settled(&mut old, on_disk);
+                    }
+                    if overtaken.rating.is_some() {
+                        change.rating = None;
+                    }
+                    if overtaken.label.is_some() {
+                        change.label = None;
+                    }
+                    tell(&mut self.news, &mut self.lost, &primary, &old, OVERTAKEN);
+                    if change != Change::default() || overtaken == Change::default() {
+                        self.news.errors.push(error_line(&primary, &message));
+                        lose(
+                            &mut self.lost,
+                            &primary,
+                            &change,
+                            &message,
+                            Some(track.given),
+                        );
+                        track.problem = Some(message);
+                    }
                 }
                 if is_newest {
+                    track.forget_expected();
                     track.sent = Change::default();
                     self.news.refused.push(primary.clone());
                 }
@@ -566,6 +646,9 @@ impl Ratings {
                 track.update_shown();
             }
             SidecarEvent::Failed { message, .. } => {
+                if track.is_answered && track.problem.is_none() {
+                    self.news.reread.push(primary.clone());
+                }
                 track.is_answered = true;
                 track.is_unreadable = track.confirmed.is_none();
                 if track.load != Load::Queued {
@@ -590,7 +673,7 @@ impl Ratings {
                         track.update_shown();
                         self.news.refused.push(primary.clone());
                         let error = format!("The change was not saved. {message}");
-                        lose(&mut self.lost, &primary, &change, &error);
+                        lose(&mut self.lost, &primary, &change, &error, Some(track.given));
                         self.news.errors.push(error_line(&primary, &error));
                     }
                     Retry::Scheduled(_) | Retry::Used => {}
@@ -611,11 +694,13 @@ impl Ratings {
             && track.later != Change::default()
         {
             let before = track.settled_marks();
-            track.noted.get_or_insert(Noted {
+            let noted = track.noted.get_or_insert(Noted {
                 since: Some(Instant::now()),
                 file,
                 before,
+                run: None,
             });
+            noted.run = None;
             self.has_waiting = true;
         }
     }
@@ -633,7 +718,8 @@ impl Ratings {
             // It is saved, or the user was told.
             track.noted.take_if(|_| change == Change::default());
             if let Some(noted) = &track.noted {
-                let held = Held::new(primary, noted.file, noted.before.clone(), &change);
+                let mut held = Held::new(primary, noted.file, noted.before.clone(), &change);
+                held.run = noted.run.unwrap_or(0);
                 waiting.push((held, noted.since));
             }
         }
@@ -653,19 +739,25 @@ impl Ratings {
     pub fn take_back(&mut self, id: PhotoId, photo: &Photo, mut left: Held) {
         let primary = &photo.primary;
         left.follow(photo);
-        if !self.by_photo.contains_key(primary) {
-            self.list(id, photo);
-            if let Some(track) = self.by_photo.get_mut(primary) {
-                track.is_listed = false;
-            }
-        }
+        self.list_unlisted(id, photo);
         let Some(track) = self.by_photo.get_mut(primary) else {
             return;
         };
-        track.left = Some(match track.left.take() {
-            Some(older) => older.with(left),
-            None => left,
-        });
+        let both = match track.left.take() {
+            Some(known) => known.with(left),
+            None => Ok(left),
+        };
+        match both {
+            Ok(left) => track.left = Some(left),
+            Err(both) => {
+                let reason = "This was given before the app was cut off, and it is not known \
+                              which one came later.";
+                for held in *both {
+                    self.refuse(primary, &held.change(), reason);
+                }
+                return;
+            }
+        }
         self.has_waiting = true;
         if track.load == Load::Failed {
             self.load_again(primary);
@@ -681,6 +773,53 @@ impl Ratings {
         let all = self.by_photo.iter_mut();
         let all = all.filter(|(primary, _)| primary.starts_with(folder));
         all.filter_map(|(_, track)| track.left.take()).collect()
+    }
+
+    /// What the user has given to a photo on its way, if it is not to be saved there.
+    pub fn take_waiting(&mut self, primary: &Path, file: (u64, SystemTime)) -> Option<Held> {
+        let track = self.by_photo.get_mut(primary)?;
+        if !track.is_frozen || track.is_sent() {
+            return None;
+        }
+        let change = track.pending();
+        if change == Change::default() {
+            return None;
+        }
+        // Before that is taken away.
+        let before = track.noted.take().and_then(|noted| noted.before);
+        let before = before.or_else(|| track.confirmed_marks());
+        (track.held, track.later) = (Change::default(), Change::default());
+        track.update_shown();
+        Some(Held::new(primary, file, before, &change))
+    }
+
+    /// What `take_waiting` has taken is for this photo again, which is where the app has
+    /// put it. What was given since then is newer.
+    pub fn give_back(&mut self, id: PhotoId, photo: &Photo, held: &Held) {
+        let primary = &photo.primary;
+        self.list_unlisted(id, photo);
+        let Some(track) = self.by_photo.get_mut(primary) else {
+            return;
+        };
+        let (mut change, newer) = (held.change(), track.pending());
+        change.rating = change.rating.filter(|_| newer.rating.is_none());
+        change.label = change.label.filter(|_| newer.label.is_none());
+        let (size, modified) = held.file();
+        self.add_change(primary, &change, Given::File(size, modified));
+        self.note_waiting(primary, held.file());
+    }
+
+    /// The user has changed this photo. Returns what was left for it and is outdated now.
+    pub fn take_outdated(&mut self, primary: &Path, change: &Change) -> Vec<(PathBuf, Change)> {
+        let Some(track) = self.by_photo.get_mut(primary) else {
+            return Vec::new();
+        };
+        let outdated = track.left.as_mut().map(|left| left.take_outdated(change));
+        track.left.take_if(|left| left.is_empty());
+        let outdated = outdated.into_iter();
+        outdated
+            .map(|change| (primary.to_owned(), change))
+            .collect()
     }
 
     pub fn take_left(&mut self, primary: &Path) -> Option<Held> {
@@ -724,12 +863,17 @@ impl Ratings {
                 since: None,
                 file: left.file(),
                 before: left.before.clone(),
+                run: Some(left.run),
             });
-            self.add_change(primary, &change);
+            // The sidecar was read some time ago. The save looks once more, at the
+            // very content that it replaces.
+            let expected = Expected {
+                rating: change.rating.map(|_| now.rating),
+                label: change.label.as_ref().map(|_| now.label.clone()),
+            };
+            self.add_bound(primary, &change, expected, Given::Earlier);
         }
-        let reason = "This was given before the app was cut off. The sidecar has something else \
-                      since then, which stays.";
-        self.refuse(primary, &refused, reason);
+        self.refuse(primary, &refused, OVERTAKEN);
     }
 
     /// The sidecar cannot be read, also not later.
@@ -749,12 +893,7 @@ impl Ratings {
 
     /// Tells the user that a change is not saved, and why.
     pub fn refuse(&mut self, primary: &Path, change: &Change, reason: &str) {
-        if *change != Change::default() {
-            let marks = crate::unsaved::marks_of(change);
-            let line = error_line(primary, &format!("{marks}. {reason}"));
-            self.news.errors.push(line);
-            lose(&mut self.lost, primary, change, reason);
-        }
+        tell(&mut self.news, &mut self.lost, primary, change, reason);
     }
 
     /// The sidecar at `path` is not that of this photo, and says `data`, if that is
@@ -820,6 +959,13 @@ impl Ratings {
         Some(text.join(" "))
     }
 
+    /// Whether a sidecar in the open folder is still to be read, for the first time
+    /// or again.
+    pub fn is_loading(&self) -> bool {
+        let mut listed = self.by_photo.values().filter(|track| track.is_listed);
+        listed.any(|track| track.is_stale || matches!(track.load, Load::Queued | Load::Asked))
+    }
+
     /// The number of photos with changes that are neither saved nor given up.
     pub fn pending(&self) -> usize {
         self.by_photo.values().filter(|t| t.is_pending()).count()
@@ -834,9 +980,9 @@ impl Ratings {
     /// What is not on disk: changes given up, until `forget_lost`, and those
     /// still to be saved. Sorted by photo, each of which is in it once.
     pub fn unsaved(&self) -> Vec<UnsavedChange> {
-        let lost = self.lost.iter().map(|(photo, (change, reason))| {
-            let reason = Some(reason.clone());
-            (photo, (change.clone(), reason))
+        let lost = self.lost.iter().map(|(photo, lost)| {
+            let reason = Some(lost.reason.clone());
+            (photo, (lost.change.clone(), reason))
         });
         let mut all: BTreeMap<_, _> = lost.collect();
         for (photo, track) in self.by_photo.iter().filter(|(_, t)| t.is_pending()) {
@@ -857,6 +1003,76 @@ impl Ratings {
     /// The user has read what was lost.
     pub fn forget_lost(&mut self) {
         self.lost.clear();
+    }
+
+    /// What was given up and can be tried again, if its photo is still the same. The
+    /// user is told why the rest is not, unless the app has said so when it refused it.
+    pub fn lost(&mut self) -> Vec<Held> {
+        let mut again = Vec::new();
+        for (primary, lost) in &mut self.lost {
+            let why = match lost.given {
+                Some(Given::File(size, modified)) => {
+                    again.push(Held::new(primary, (size, modified), None, &lost.change));
+                    continue;
+                }
+                Some(Given::Earlier) => {
+                    "This was given before the app was cut off. The sidecar can have something \
+                     newer since then, so it is not tried again."
+                }
+                Some(Given::PartlyEarlier) => {
+                    "Some of this was given before the app was cut off. The sidecar can have \
+                     something newer since then, so it is not tried again."
+                }
+                Some(Given::Unclear) => UNCLEAR,
+                None => continue,
+            };
+            // What was wrong stays. This can be asked for more than once.
+            if !lost.reason.ends_with(why) {
+                lost.reason = format!("{} {why}", lost.reason);
+            }
+        }
+        again
+    }
+
+    /// Why what was given up is still not saved.
+    pub fn keep_lost(&mut self, primary: &Path, reason: &str) {
+        if let Some(lost) = self.lost.get_mut(primary) {
+            reason.clone_into(&mut lost.reason);
+        }
+    }
+
+    /// Adds a photo only for what is to be saved for it.
+    fn list_unlisted(&mut self, id: PhotoId, photo: &Photo) {
+        if !self.by_photo.contains_key(&photo.primary) {
+            self.list(id, photo);
+            if let Some(track) = self.by_photo.get_mut(&photo.primary) {
+                track.is_listed = false;
+            }
+        }
+    }
+
+    /// Saves again what was given up for the photo that was found to be still the one it
+    /// was given for. What was given since then stays.
+    pub fn save_lost(&mut self, primary: &Path, id: PhotoId, photo: &Photo) {
+        let Some(Lost {
+            mut change, given, ..
+        }) = self.lost.remove(primary)
+        else {
+            return;
+        };
+        // A drive can list accents in another form.
+        let now = match self.by_photo.contains_key(primary) {
+            true => primary,
+            false => {
+                self.list_unlisted(id, photo);
+                &photo.primary
+            }
+        };
+        let newer = self.by_photo.get(now).map(Track::pending);
+        let newer = newer.unwrap_or_default();
+        change.rating = change.rating.filter(|_| newer.rating.is_none());
+        change.label = change.label.filter(|_| newer.label.is_none());
+        self.add_change(now, &change, given.unwrap_or(Given::Unclear));
     }
 
     /// Makes the last attempts now, for changes that wait for something.
@@ -894,16 +1110,45 @@ fn error_line(primary: &Path, message: &str) -> String {
     format!("{}: {message}", primary.display())
 }
 
-fn lose(
-    lost: &mut BTreeMap<PathBuf, (Change, String)>,
-    photo: &Path,
+/// Why a rating or label of a run before this one is not saved over what the sidecar
+/// says by now.
+const OVERTAKEN: &str = "This was given before the app was cut off. The sidecar has something \
+                         else since then, which stays.";
+
+fn tell(
+    news: &mut News,
+    lost: &mut BTreeMap<PathBuf, Lost>,
+    primary: &Path,
     change: &Change,
     reason: &str,
 ) {
     if *change != Change::default() {
-        let (before, why) = lost.entry(photo.to_owned()).or_default();
-        add(before, change);
-        reason.clone_into(why);
+        let marks = crate::unsaved::marks_of(change);
+        let line = error_line(primary, &format!("{marks}. {reason}"));
+        news.errors.push(line);
+        lose(lost, primary, change, reason, None);
+    }
+}
+
+fn lose(
+    lost: &mut BTreeMap<PathBuf, Lost>,
+    photo: &Path,
+    change: &Change,
+    reason: &str,
+    given: Option<Given>,
+) {
+    if *change != Change::default() {
+        let lost = lost.entry(photo.to_owned()).or_insert_with(|| Lost {
+            change: Change::default(),
+            reason: String::new(),
+            given,
+        });
+        lost.given = match replaces(change, &lost.change) {
+            true => given,
+            false => lost.given.zip(given).map(|(old, new)| old.with(new)),
+        };
+        add(&mut lost.change, change);
+        reason.clone_into(&mut lost.reason);
     }
 }
 

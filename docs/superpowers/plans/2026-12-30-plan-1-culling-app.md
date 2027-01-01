@@ -268,6 +268,15 @@ Requirements: the red X in the spec's "Folders".
 - [ ] **Step 1:** Write failing tests: the X for a favorite on a drive that is not connected and for a deleted folder, each with its own text; no X while the answer is not known yet, for a slow drive, or for a folder that is there but may not be read; it comes and goes without a click when the drive leaves or returns; a click on such a favorite leaves the open folder and the selection as they are; it can still be removed and moved.
 - [ ] **Step 2:** Implement; nothing asks the disk on the window's thread. **Step 3:** Render frames at 1x and 2x, at the narrowest panel too, and look at them. Tests pass. Commit.
 
+### Task 10f: Gray for unplugged drives, locate a folder, clearer dragging
+
+**Files:** `crates/culler-app/src/{tree,app/folders}.rs`, `src/ui/{folders,icon,marks}.rs`, `src/platform/`; tests in `crates/culler-app/tests/folders.rs`.
+
+Requirements: the spec's "Folders", which replaces the red X of Task 10e for drives that are not connected.
+
+- [ ] **Step 1:** Write failing tests: a drive that is not connected gives the gray look with its text and no X, a missing folder the X; the narrow panel shows the symbol; "Locate folder…" only with the X, keeps the place in the list, does nothing when canceled, and refuses a folder that is a favorite already; an unavailable favorite can be dragged, also the first to the end and back; Esc cancels; the order survives a restart.
+- [ ] **Step 2:** Implement; the folder dialog never blocks the window's thread. **Step 3:** Render frames at 1x and 2x, the narrowest panel and a drag in progress too, and look at them. Tests pass. Commit.
+
 ### Task 10c: Filter menu
 
 **Files:** `crates/culler-core/src/view.rs`, `crates/culler-app/src/app.rs`, `src/settings.rs`, `src/ui/toolbar.rs`, a new `src/ui/filter.rs`; tests in `view.rs` and `crates/culler-app/tests/ui.rs`.
@@ -287,6 +296,34 @@ Interfaces: `XmpData` gains `keywords: Vec<String>` (`dc:subject`) and `copyrigh
 - [ ] **Step 1:** Write failing tests: keywords and copyright from a sidecar, from embedded XMP and from EXIF; the sidecar wins; no keywords; any and all of the checked keywords; duplicate and differently cased keywords; very long or very many values stay within the reading limits; color mode of RGB, grayscale and CMYK files and of a RAW file; writing a rating leaves keywords and copyright byte-identical.
 - [ ] **Step 2:** Implement. **Step 3:** Render frames with many keywords and look at them. Tests pass. Commit.
 
+### Task 10g: Filter bar instead of the filter menu
+
+**Files:** create `crates/culler-app/src/ui/filter_bar.rs` (more files beside it as needed), replacing `src/ui/filter.rs`; modify `src/ui/{mod,toolbar}.rs`, `src/app/filter.rs`, `src/settings.rs`; test `crates/culler-app/tests/filter_bar.rs`, and move the tests of `tests/filter.rs` that still apply.
+
+Requirements: "Filter bar" in the spec. Matching, counting, the pin and the keyword search stay as they are.
+
+- [ ] **Step 1:** Write failing tests: the button shows and hides the bar and the filter stays on; 3 and 5 stars together from the top row; a check in a column and one in the top row narrow each other; choosing, adding, removing and moving columns, remembered after a restart, with an older settings file and with unknown section names in it; removing a column clears its checks; the height is remembered and kept within limits at 900x600; keys typed in the search field rate nothing; Space, arrows and rating keys after a click in the bar act on the photos, not on the bar; Tab reaches the checkboxes; the scroll position of the grid and the focused photo stay when the bar opens or closes; rows do not move under the pointer while a folder is read.
+- [ ] **Step 2:** Implement. Only rows in view are laid out, so hundreds of options stay fast. Remove the menu and what only it used.
+- [ ] **Step 3:** Render frames at 1x and 2x, 900x600, 1440x900 and wider, with no filter, several checks, 400 keywords and while reading, and look at them. Tests pass. Commit.
+
+### Task 10h: Aperture, shutter speed and focal length in the filter bar
+
+**Files:** modify `crates/culler-core/src/filter.rs`, `crates/culler-app/src/{app/filter,library/shown}.rs`, `crates/culler-app/src/ui/filter_bar/{columns,names}.rs` as needed; tests beside them and in `crates/culler-app/tests/filter_bar.rs`.
+
+Requirements: the three rows in the spec's table under "Filter bar", and the point below it.
+
+- [ ] **Step 1:** Write failing tests: order and names of the options (F0.95, F2.8, F11; 1/8000, 1/200, 0.8 s, 2.5 s, 30 s, bulb; 23.5 mm counts as 24 mm); nearly equal values are one option; each range's limits, only ranges that occur, and a range together with a single length; zero, missing and not a number are unknown; combined with camera and ISO; the choice of columns is saved and loaded, and older settings load.
+- [ ] **Step 2:** Implement. Tests pass. Look at frames with the three columns at 1440 and 900 points. Commit.
+
+### Task 10i: Stars and labels in the toolbar
+
+**Files:** modify `crates/culler-app/src/ui/{toolbar,filter_bar}.rs`, `crates/culler-app/src/ui/filter_bar/{button,choices,columns}.rs`, `crates/culler-app/src/settings.rs` as needed; tests in `crates/culler-app/tests/{filter_bar,targets}.rs`.
+
+Requirements: "Filtering" in the spec.
+
+- [ ] **Step 1:** Write failing tests: stars, rejected and labels are in the toolbar with the bar hidden and shown, and gone from the bar; each works with one click, several together; "More filters" shows and hides the bar and counts only its own checks; the X clears both; Edits is a column, also for settings saved before; at 900 points every button is there and none overlaps the sort menu or the panel buttons; none of them in the loupe; rating keys, arrows and Space reach the photos after a click; no button moves while a folder is read.
+- [ ] **Step 2:** Implement. Tests pass. Look at frames at 900, 1440 and 2560 points, bar hidden and shown. Commit.
+
 ### Task 11: Details and loupe
 
 **Files:** `crates/culler-app/src/ui/{details,loupe}.rs`, `src/{app,command,settings}.rs`, a zoom module without egui drawing in it; extend `tests/ui.rs`.
@@ -296,6 +333,25 @@ Interfaces: `XmpData` gains `keywords: Vec<String>` (`dc:subject`) and `copyrigh
 - [ ] **Step 1:** Write failing tests: details for a photo with no EXIF shows file facts and no empty rows; shutter `0.004` prints `1/250 s` and `2.0` prints `2 s`; a multi-selection shows its count and total size; Space enters the loupe and Esc returns to the same photo; next stops at the last photo; `Z` toggles fit and the default zoom; a click zooms with the clicked point staying under the pointer, and a second click returns to fit; a drag pans and does not toggle; scrolling zooms around the pointer between fit and 800 percent; each default zoom choice works and is remembered; `F` enters full screen, hides panels and bars, and rating keys still work there; Esc returns to where full screen was opened from; with "Open in full screen" on, Space goes there directly; `O` switches look and shows which one is active; zoom resets on photo change, and with "Keep zoom" on, zoom and relative position stay, also between portrait and landscape photos.
 - [ ] **Step 2:** Implement. Details follows the spec's Details section, with clickable stars and labels and selectable text. The loupe shows the best image already available, then `Large`, then `Full` when the zoom needs more pixels than `Large` has, with a loading mark and without a jump when it arrives; it prefetches one photo each way. Zoom, full screen and their options follow the spec's "Full-screen and compare". `Full` images wider than the GPU texture limit are drawn in tiles.
 - [ ] **Step 3:** Tests pass. Commit.
+
+### Task 11f: Zoom in steps, with the percentage shown
+
+**Files:** modify `crates/culler-app/src/{zoom,app/loupe,ui/loupe,ui/message}.rs`; tests in `zoom.rs` and `crates/culler-app/tests/loupe.rs`.
+
+Requirements: "Scroll to zoom" and "Zoom shown" in the spec's "Full-screen and compare".
+
+- [ ] **Step 1:** Write failing tests: the next and previous step from fit, between steps (after a pinch or Fill) and at both ends; fit just below, at and above a step, and above 100% for a small photo; one notch is one step; many small trackpad movements add up to a step, a change of direction starts again, and coasting after a flick adds none; the point under the pointer stays; pinching is smooth; the percentage appears in full screen and in the loupe, goes away by itself, and does not cover the message about unsaved ratings.
+- [ ] **Step 2:** Implement. Tests pass. Look at frames of both views. Commit.
+
+### Task 11e: Camera display in the details panel
+
+**Files:** create `crates/culler-app/src/ui/display.rs` (the look, drawn with egui's painter, no font or image file); modify `src/ui/{details,facts}.rs`; tests beside them and in `crates/culler-app/tests/loupe.rs`.
+
+Requirements: "Camera display" in the spec's "Details".
+
+- [ ] **Step 1:** Write failing tests for the texts: 1/200, 1/8000, 0.8 s as 0"8, 2.5 s as 2"5, 30 s as 30", bulb and 125 s; F1.2, F4.0, F11; ISO 50 to 409600; 50 mm, 70 mm, 23.5 mm; each value missing, zero or not a number; then for the panel: the display is there while reading, with several photos and for a photo without EXIF; the six values are not repeated below; the accessible sentence.
+- [ ] **Step 2:** Implement. The segments must give every digit and the letters and signs used, without ambiguity between 5 and S or 8 and B.
+- [ ] **Step 3:** Render frames at 1x and 2x, at the narrowest, usual and widest panel, with the longest lens name, no values, and while reading, and look at them. Tests pass. Commit.
 
 ### Task 11b: Burst stacks
 
@@ -314,6 +370,87 @@ Requirements: the spec's "Focus point" and "Highlight and shadow warnings". Cano
 
 - [ ] **Step 1:** Write failing tests: both formats; a point through rotation and crop; a point outside the crop; damaged maker notes; warnings only for 0 and 255 in all channels; histogram totals.
 - [ ] **Step 2:** Implement; work on pixels happens on workers. **Step 3:** Render frames and compare the point with the sharp area on sample photos. Tests pass. Commit.
+
+### Task 11g: Zoomed area in the preview, and the focus point as an option
+
+**Files:** modify `crates/culler-app/src/{zoom,command,app/inspect,app/loupe,ui/details,ui/inspect,ui/loupe}.rs`; tests in `zoom.rs`, `crates/culler-app/tests/{loupe,inspect}.rs`. Comes after Task 11c.
+
+Requirements: "Zoomed area in the preview" in the spec's "Full-screen and compare", and "Focus point".
+
+- [ ] **Step 1:** Write failing tests for the rectangle: none at fit, in the grid and with several photos selected; its place and size at 100%, 400% and Fill, with crop, crop angle and rotation, and when only one side is larger than the window; it follows scrolling, panning, the window's size and the next photo with "Keep zoom".
+- [ ] **Step 2:** Write failing tests for dragging: the photo moves with the pointer so that the grabbed point stays under it; it stops at the edges and starts again only when the pointer is back; a press elsewhere brings the rectangle there; leaving the preview while dragging keeps the drag; a photo change ends it; no rating, selection or zoom change comes from it; the drag does not scroll the panel.
+- [ ] **Step 3:** Write failing tests for the focus point: `A` changes no zoom; it stays on for the next photo; `Shift+A` zooms to the point and back; the mark is in the preview too, with the rectangle around it.
+- [ ] **Step 4:** Implement. Tests pass. Look at frames with rectangle, focus point and warnings together. Commit.
+
+### Task 11i: Camera clocks
+
+**Files:** create `crates/culler-core/src/clocks.rs`, `crates/culler-app/src/{app,ui}/clocks.rs`; modify `library/apply.rs`, `settings.rs`, `ui/{toolbar,facts}.rs`; tests in `clocks.rs` and `crates/culler-app/tests/clocks.rs`. Comes after Task 11b, whose `CameraKey` tells the cameras apart.
+
+Requirements: "Camera clocks" in the spec. **Produces**, for the batch rename window: the camera's own time and the corrected time of a photo, and the correction in words.
+
+Approach: `Photo::captured` holds the corrected time, so that sorting, bursts, filters and renaming need no change; the camera's own time is kept beside it. It is set in one place, when a photo has been read and when a correction changes.
+
+- [ ] **Step 1:** Write failing core tests: a correction forward and back, over midnight, a month's end and by days; photos without a time or camera stay as they are; the fraction of a second is kept; two bodies of one model with serial numbers are told apart; the correction from two photos, either camera being right; two photos of one camera or without a time are refused with the reason; the nearest folder's correction counts.
+- [ ] **Step 2:** Write failing window tests: two cameras 80 seconds apart interleave after "Taken at the same moment…"; focus and selection stay; the capture date filter and bursts follow; photos read after the change are corrected too; details shows both times; the correction is there after a restart and in a subfolder, and not in another folder; undo; no key rates while the window is open; no file or sidecar changes.
+- [ ] **Step 3:** Implement. Tests pass. Look at frames of the menu, the window and the question. Measure a change with 6,000 photos. Commit.
+
+### Task 11j: Name bar
+
+**Files:** create `crates/culler-app/src/ui/name_bar.rs`, `crates/culler-app/assets/icon-128.png`; modify `ui/mod.rs`, `theme.rs` if a color is missing, `packaging/README.md`; test `crates/culler-app/tests/name_bar.rs`.
+
+**Interfaces:** `pub fn show(ui: &mut Ui)` in `ui/name_bar.rs`, called first in `ui::show` after the full screen case. Uses `app::TITLE`.
+
+Requirements: "Name bar" in the spec. Values: panel id "name", exactly 44 points high, fill black, inner margin 16 left and right; icon 28 by 28 points; 10 points between icon and name; name in the app's bold style, size 17, white. The PNG is 128 by 128 pixels with transparency, made from the same SVG files and in the same way as the small sizes in `packaging/bundle.sh`; `packaging/README.md` says how to make it again. The texture is loaded once, not in every frame, and drawn smoothly at 1x and 2x.
+
+- [ ] **Step 1:** Write failing tests: the bar shows `TITLE` in the grid and in the loupe, above the toolbar and 44 points high; in full screen it is not there; at 900 by 600 every toolbar button is still inside the window; the embedded PNG decodes to 128 by 128 with transparent corners.
+- [ ] **Step 2:** Implement. Tests pass. Look at frames at 1x and 2x, 900 by 600 and 1440 by 900. Commit.
+
+### Task 11h: Shortcut sheet
+
+**Files:** create `crates/culler-app/src/ui/shortcuts.rs`; modify `command.rs`, `app.rs`, `ui/toolbar.rs`; test `crates/culler-app/tests/shortcuts.rs`. Comes after Tasks 11b, 11c, 11d and 11g are merged, since each adds keys.
+
+Requirements: "Shortcut sheet" in the spec. `?` is a typed character, not a key: on French keyboards it is elsewhere.
+
+- [ ] **Step 1:** Write failing tests: `?` opens and closes it, also on a French keyboard, in the grid, loupe and full screen, and not in a text field; no rating key works while it is open; every key that has a command is listed and every listed key has one; it fits a window of 900 by 600 or scrolls.
+- [ ] **Step 2:** Implement. Tests pass. Look at frames. Commit.
+
+### Task 11k: Go through a burst in the loupe
+
+**Files:** modify `crates/culler-app/src/app/{stacks,loupe}.rs`, `app.rs`, `ui/loupe.rs`; test `crates/culler-app/tests/burst_loupe.rs`.
+
+Requirements: "Bursts in the loupe and in full screen" in the spec. The grid's own list and its arrows stay as they are; the loupe steps through `photos()` of the stacks, which holds all photos that pass the filter, in order. The text is "3 of 8", at the bottom center of the photo area, on a dark, half-transparent ground, readable on any photo.
+
+- [ ] **Step 1:** Write failing tests, in the loupe and in full screen, with closed and with open stacks: right from the photo before a burst shows its first photo, then each one, then the photo after it; left the same way back, entering a burst at its last photo; the count at each step, and none for a single photo; a star, label or `X` changes only the photo shown, also for one hidden in the grid; auto-advance and `N` reach hidden photos; a photo that a rating takes out of the filter, or that is deleted, while shown; Esc leads back to the grid with the stack still closed, in view and focused, and the next rating key there changes only the photo the cell shows; Space on a closed stack starts at the photo it shows; in full screen from compare the arrows still stay among the compared photos; with stacks turned off nothing changes.
+- [ ] **Step 2:** Implement. The neighbors loaded ahead are those the arrows lead to. The count does not cover the zoom percentage, the rating shown briefly, or a message.
+- [ ] **Step 3:** Look at frames at 900 by 600 and 1440 by 900, in the loupe and in full screen, fit and zoomed. Tests pass. Commit.
+
+### Task 11l: Filter by sharpness
+
+**Files:** create `crates/culler-image/src/sharpness.rs`, `crates/culler-app/src/library/sharpness.rs`; modify `culler-image/src/{lib,protocol,client}.rs`, `culler-app/src/{jobs,library}.rs`, `app/filter.rs`, `ui/filter_bar.rs`; tests beside them and `crates/culler-app/tests/sharpness.rs`.
+
+**Interfaces — Produces:**
+```rust
+pub enum Sharpness { Sharp, Blurred, NotSure }
+/// `points`: the focus areas, in parts of the picture as stored. None of them: NotSure.
+pub fn sharpness(gray: &GrayPicture, points: &[FocusArea]) -> Sharpness;
+```
+
+The measure, for a picture `w` wide, with `px = 4096 / w`:
+1. Brightness only; 13 by 13 tiles of 64/px pixels around the focus point (the focus area nearest to the median of all; between two groups there is only background).
+2. Gradients `m1` and `m2` (central differences) after a blur with sigma 1 and sigma 2. An edge pixel is a local maximum of `m1` across the edge, with `m1` above 5 gray levels (6 in a picture over 2,048 wide).
+3. `r = (m1/m2)^2`, kept within 1.0005 to 4.8; width = `sqrt(max(0, (4 - r) / (r - 1))) * px`.
+4. Per tile the median width, if it has at least 24/px edge pixels in a picture up to 2,048 wide, else 24; the same for each of 4 edge directions with half as many.
+5. Over the tiles within 5 tiles of the focus point, at least 5 of them: A = 30th percentile of the widths, D = the largest of the four directions' 30th percentiles. Score = (A + D) / 2. If no direction has 5 tiles: sharp if A alone is within the sharp limit, blurred if A / 2 is above the blurred limit, else not sure.
+6. Over 2,048 wide with fewer than 5 usable tiles: halve the picture and try again, at most twice. Still too few: not sure.
+7. Up to 2,048 wide: sharp up to 1.9, blurred above 2.65. Wider: sharp up to 1.3, blurred above 1.9. Between: not sure.
+
+The picture: the smallest one in the file that is at least 1,600 wide (1,620 by 1,080 in a CR3), else the largest, decoded to about 4,000 wide.
+
+- [ ] **Step 1:** Write failing tests for the measure on made-up pictures: a sharp edge pattern; the same blurred by a known width, by defocus and by motion; a sharp subject on a soft ground and the reverse, with the focus point on each; low contrast; noise alone; a plain surface; no focus point; a focus point at the border.
+- [ ] **Step 2:** Implement it. The results equal those of the trial program on the sample RAWs.
+- [ ] **Step 3:** Write failing tests for the app: only Blurred, and Sharp with Not sure, show the right photos; the number of photos still to measure is shown, and they stay hidden while a check is on; nothing is measured while the column is absent or the bar closed without a check; thumbnails, the loupe and metadata go first; another folder stops the work; a changed or replaced file is measured again, a rating does not cause it, and a renamed or moved photo keeps its result; a photo that cannot be read is not sure; in a RAW+JPEG pair the RAW decides. The column is added once for users who have saved columns.
+- [ ] **Step 4:** Implement. Every option has its count; the note in the column reads "Measured at the focus point. Slight blur can be missed."
+- [ ] **Step 5:** Measure 6,000 photos made of copies of the samples: time in all, and that opening a photo and scrolling are not slower meanwhile. Look at frames of the bar at 900 by 600 and 1440 by 900. Tests pass. Commit.
 
 ### Task 11d: Search, copy names and progress
 

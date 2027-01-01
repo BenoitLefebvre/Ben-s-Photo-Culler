@@ -46,6 +46,7 @@ pub fn entry(ui: &mut Ui, app: &mut CullerApp, photos: &[PhotoId]) {
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     loupe::bar(ui, app);
     let (area, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    app.note_room(ui.ctx(), area);
     let mut panes = std::mem::take(&mut app.compare.panes);
     let shown = show_panes(ui, app, area, &mut panes);
     app.compare.panes = panes;
@@ -290,7 +291,7 @@ fn photo(ui: &mut Ui, app: &mut CullerApp, pane: &mut Pane, shown: &Shown) {
         std::mem::swap(&mut app.loupe.large, &mut pane.large);
         std::mem::swap(&mut app.loupe.full, &mut pane.full);
         std::mem::swap(&mut app.loupe.pieces, &mut pane.pieces);
-        std::mem::swap(&mut app.loupe.waiting, &mut pane.waiting);
+        std::mem::swap(&mut app.loupe.loading, &mut pane.loading);
     };
     swap(app);
     loupe::paint(ui, app, pane.id, &shown.images, &view, area, &[]);

@@ -205,9 +205,9 @@ fn the_number_of_selected_photos_is_never_cut_off() {
         let (_folder, decoder) = stuck_at(&last);
         let mut config = working(&fixture);
         config.library.decoder = decoder;
-        // One is stuck, one stays free for what is on screen, and one has to read a
-        // photo again if it was renamed while it was read.
-        config.library.workers = 3;
+        // The last photo takes up two of them for good: one is not enough to read
+        // the others, since one worker is always kept free for what is on screen.
+        config.library.workers = 4;
         let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
         window.app().open(fixture.folder.path().to_owned());
         window.until("the list", |app| app.selection.visible().len() == count);
@@ -585,6 +585,44 @@ fn what_the_repair_could_not_solve_is_told_until_it_is_dismissed() {
     assert!(!has(&window, "must be looked at by hand"));
     assert_eq!(fs::read(fixture.path("a.jpg")).unwrap(), before);
     assert!(other.path().join("n.xmp").exists());
+    rename_again(&mut window, &fixture);
+}
+
+#[test]
+fn a_new_sidecar_stops_the_repair_until_it_is_moved_away() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let other = tempfile::tempdir().unwrap();
+    fixture.write("a.xmp", sidecar(r#"xmp:Rating="4""#));
+    fixture.write("a.dop", "other edits");
+    cut_off(&fixture, other.path());
+    // The photo is there too, and the last of its files is not.
+    let last = format!(
+        r#",{{"from":"{}","to":"{}","role":"companion","size":11}}]}}"#,
+        fixture.path("a.dop").display(),
+        other.path().join("n.dop").display()
+    );
+    let note = fs::read_to_string(journal(&fixture)).unwrap();
+    fs::write(journal(&fixture), note.replacen("]}", &last, 1)).unwrap();
+    fs::rename(fixture.path("a.jpg"), other.path().join("n.jpg")).unwrap();
+    let new = other.path().join("n.jpg.xmp");
+    fs::write(&new, sidecar(r#"xmp:Rating="2""#)).unwrap();
+    let mut window = Window::new(working(&fixture), vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until_text("n.jpg.xmp was written after the work was cut off");
+    window.click("Repair");
+    window.until_text("It could not be repaired yet.");
+    assert!(has(&window, "n.jpg.xmp was written after"));
+    assert!(other.path().join("n.jpg").exists());
+    fs::rename(&new, other.path().join("aside")).unwrap();
+    window.click("Repair");
+    window.until("the repair", |app| app.library.leftover().is_none());
+    window.until_text("put right");
+    assert!(!has(&window, "n.jpg.xmp was written after"));
+    assert!(window.harness.query_by_label("Repair").is_none());
+    let now = fs::read_to_string(fixture.path("a.xmp")).unwrap();
+    assert!(now.contains(r#"xmp:Rating="4""#), "{now}");
+    assert!(fixture.path("a.jpg").exists() && fixture.path("a.dop").exists());
+    assert!(!other.path().join("n.xmp").exists());
     rename_again(&mut window, &fixture);
 }
 

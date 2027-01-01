@@ -3,7 +3,7 @@
 use culler_core::PhotoId;
 use eframe::egui::{
     Align2, Button, Color32, Context, CornerRadius, CursorIcon, Id, Painter, PointerButton, Popup,
-    Pos2, Rect, Role, Sense, Slider, Stroke, StrokeKind, Ui, WidgetInfo, vec2,
+    Pos2, Rect, Role, Sense, Slider, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, vec2,
 };
 
 use super::{marks, status};
@@ -15,6 +15,8 @@ use crate::theme;
 const BAND: Color32 = Color32::from_gray(0x2f);
 const EDGE: Color32 = Color32::from_gray(0x5a);
 const NUMBER: f32 = 18.0;
+/// Between the icon and the number.
+const AFTER_ICON: f32 = 4.0;
 /// How far each photo behind a closed stack looks out.
 const STEP: f32 = 2.5;
 
@@ -60,9 +62,9 @@ pub fn paint_behind(painter: &Painter, image: Rect, stack: Option<InStack>) {
         return;
     };
     let stroke = Stroke::new(1.0, EDGE);
-    for step in (1..=(stack.count - 1).min(2)).rev() {
-        let offset = STEP * step as f32;
-        let sheet = image.translate(vec2(offset, -offset));
+    for number in (1..=(stack.count - 1).min(2)).rev() {
+        let offset = Vec2::splat(STEP) * number as f32;
+        let sheet = image.translate(vec2(offset.x, -offset.y));
         painter.rect(
             sheet,
             CornerRadius::ZERO,
@@ -73,9 +75,16 @@ pub fn paint_behind(painter: &Painter, image: Rect, stack: Option<InStack>) {
     }
 }
 
-/// The number of photos, over the upper right corner of `area`. Returns whether
-/// it was clicked.
-pub fn number(ui: &Ui, id: PhotoId, name: &str, area: Rect, stack: Option<InStack>) -> bool {
+/// The number of photos, over the upper right corner of `area`. The icon of a stack is
+/// before it if both fit into `room`, if any. Returns whether it was clicked.
+pub fn number(
+    ui: &Ui,
+    id: PhotoId,
+    name: &str,
+    area: Rect,
+    stack: Option<InStack>,
+    room: Option<f32>,
+) -> bool {
     let Some(stack) = stack else {
         return false;
     };
@@ -99,7 +108,12 @@ pub fn number(ui: &Ui, id: PhotoId, name: &str, area: Rect, stack: Option<InStac
     let painter = ui.painter();
     let color = Color32::WHITE;
     let text = painter.layout_no_wrap(text, theme::small(), color);
-    let size = vec2((text.size().x + 12.0).max(24.0), NUMBER);
+    let mut size = vec2((text.size().x + 12.0).max(24.0), NUMBER);
+    let with_icon = size.x + SMALL_ICON.x + AFTER_ICON;
+    let has_icon = room.is_some_and(|room| with_icon <= room);
+    if has_icon {
+        size.x = with_icon;
+    }
     let place = Rect::from_min_size(area.right_top() + vec2(-size.x - 2.0, 2.0), size);
     // The number itself is part of it, so that a press is for nothing else once
     // the stack has changed.
@@ -117,7 +131,13 @@ pub fn number(ui: &Ui, id: PhotoId, name: &str, area: Rect, stack: Option<InStac
     let radius = CornerRadius::same(4);
     let stroke = Stroke::new(1.0, line);
     painter.rect(place, radius, fill, stroke, StrokeKind::Inside);
-    let at = Align2::CENTER_CENTER.anchor_size(place.center(), text.size());
+    let mut rest = place;
+    if has_icon {
+        let center = place.left_center() + vec2(6.0 + SMALL_ICON.x / 2.0, 0.0);
+        small_icon(painter, center, color);
+        rest.min.x += SMALL_ICON.x + AFTER_ICON;
+    }
+    let at = Align2::CENTER_CENTER.anchor_size(rest.center(), text.size());
     painter.galley(at.min, text, color);
     let is_clicked = response.clicked() && !response.double_clicked() && !response.triple_clicked();
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
@@ -247,12 +267,29 @@ fn options(ui: &mut Ui, app: &mut CullerApp) {
 }
 
 fn draw(painter: &Painter, center: Pos2, color: Color32) {
+    draw_scaled(painter, center, 1.0, color);
+}
+
+/// How much of the button's size the icon has beside text, where it is about as
+/// high as the digits.
+const SMALL: f32 = 0.8;
+/// What `small_icon` takes.
+pub const SMALL_ICON: Vec2 = vec2(17.6 * SMALL, 14.6 * SMALL);
+
+/// The same icon beside text, with its middle at `center`.
+pub fn small_icon(painter: &Painter, center: Pos2, color: Color32) {
+    // The sheets behind look out further than the front one.
+    let center = center - vec2(0.8, -0.8) * SMALL;
+    draw_scaled(painter, center, SMALL, color);
+}
+
+fn draw_scaled(painter: &Painter, center: Pos2, scale: f32, color: Color32) {
     let stroke = Stroke::new(1.3, color);
     let radius = CornerRadius::same(1);
-    let front = Rect::from_center_size(center + vec2(-2.0, 2.0), vec2(12.0, 9.0));
+    let front = Rect::from_center_size(center + vec2(-2.0, 2.0) * scale, vec2(12.0, 9.0) * scale);
     painter.rect_stroke(front, radius, stroke, StrokeKind::Middle);
     for step in [1.0, 2.0] {
-        let at = front.translate(vec2(2.8 * step, -2.8 * step));
+        let at = front.translate(vec2(2.8, -2.8) * step * scale);
         painter.hline(at.left()..=at.right(), at.top(), stroke);
         painter.vline(at.right(), at.top()..=at.bottom(), stroke);
     }

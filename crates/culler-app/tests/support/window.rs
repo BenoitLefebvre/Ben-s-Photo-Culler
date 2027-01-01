@@ -6,7 +6,7 @@ use culler_app::app::open_in::{OtherApps, is_gone};
 use culler_app::app::{Config, CullerApp};
 use culler_app::settings::SettingsFile;
 use culler_app::tree::Root;
-use culler_app::unsaved::Unsaved;
+use culler_app::unsaved::{Ask, Unsaved};
 use culler_core::{Filter, Section, Value};
 use eframe::egui::accesskit::Role;
 use eframe::egui::{self, Event, Key, Modifiers, Vec2, vec2};
@@ -65,6 +65,11 @@ pub struct Window {
     pub harness: Harness<'static, WithText>,
 }
 
+/// For a test in which nothing is lost at the end.
+pub fn no_question() -> Ask {
+    Arc::new(|question| panic!("the end asked: {question:?}"))
+}
+
 impl Fixture {
     pub fn settings_file(&self) -> PathBuf {
         self.config.path().join("config/settings.json")
@@ -88,6 +93,9 @@ impl Fixture {
             drag: no_drag(),
             problem: None,
             unsaved: Unsaved::open(self.config.path().join("unsaved.txt")),
+            fetch_release: Arc::new(|_| panic!("nobody asked for updates")),
+            open_page: Arc::new(|_| panic!("nobody asked for a page")),
+            ask_at_end: no_question(),
         }
     }
 
@@ -133,13 +141,24 @@ impl Window {
     /// Draws frames until `is_done`.
     #[track_caller]
     pub fn until(&mut self, what: &str, is_done: impl Fn(&mut CullerApp) -> bool) {
+        self.until_within(LIMIT, what, is_done);
+    }
+
+    /// The same for what takes long by itself.
+    #[track_caller]
+    pub fn until_within(
+        &mut self,
+        limit: Duration,
+        what: &str,
+        is_done: impl Fn(&mut CullerApp) -> bool,
+    ) {
         let start = Instant::now();
         loop {
             self.harness.step();
             if is_done(self.app()) {
                 return;
             }
-            assert!(start.elapsed() < LIMIT, "waited too long for {what}");
+            assert!(start.elapsed() < limit, "waited too long for {what}");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -187,7 +206,7 @@ impl Window {
     }
 
     /// Shows only photos with one of these values, as if they were checked in
-    /// the filter bar.
+    /// the filter.
     pub fn filter_by(&mut self, checks: &[(Section, Value)]) {
         let mut filter = Filter::default();
         for (section, value) in checks {

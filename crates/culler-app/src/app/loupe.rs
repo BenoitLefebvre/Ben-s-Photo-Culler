@@ -6,9 +6,11 @@ use culler_xmp::{Label, Rating};
 use eframe::egui::{self, MouseWheelSource, Pos2, Rect, TouchPhase, Vec2, ViewportCommand};
 
 use super::{CullerApp, Mode};
+use crate::loading::{Loading, Times};
 use crate::pieces::Pieces;
 use crate::theme;
 use crate::tiles::Tiles;
+use crate::ui_zoom::has_room;
 use crate::wheel::Wheel;
 use crate::zoom::{View, Zoom};
 
@@ -60,8 +62,10 @@ pub(crate) struct LoupeState {
     pub pieces: Pieces,
     /// One of these two is drawn.
     pub shows_full: bool,
-    /// Since when a sharper image is awaited.
-    pub waiting: Option<f64>,
+    /// How far a sharper image is that is awaited, and how long such images took
+    /// before.
+    pub loading: Loading,
+    pub times: Times,
     /// The loupe was opened by a click, and the next one may belong to it.
     pub is_opened_by_click: bool,
     /// Where full screen was opened from, while it is on.
@@ -84,6 +88,20 @@ struct WindowState {
     is_seen: bool,
     /// The end was asked for and is not there yet.
     is_ending: bool,
+}
+
+impl CullerApp {
+    /// For tests: the first photos are expected to take this much longer than usual.
+    #[doc(hidden)]
+    pub fn expect_slow_loading(&mut self, slowness: f64) {
+        self.loupe.times.expect_slow(slowness);
+    }
+
+    /// Of how many kinds of work it is known how long they take, for tests.
+    #[doc(hidden)]
+    pub fn known_loading_times(&self) -> usize {
+        self.loupe.times.count()
+    }
 }
 
 impl LoupeState {
@@ -136,7 +154,7 @@ impl LoupeState {
         self.grabbed = None;
         self.zoomed = None;
         self.count = None;
-        self.waiting = None;
+        self.loading = Loading::default();
         self.large.clear();
         self.full.clear();
         self.pieces.clear();
@@ -322,6 +340,27 @@ impl CullerApp {
         self.say(Said::Text(format!(
             "{what} came too early for this photo and was not used. {again} again."
         )));
+    }
+
+    /// Says that a key was not used because the photo cannot be seen.
+    pub(crate) fn say_no_room(&mut self) {
+        let has_panels = self.settings.shows_folders || self.settings.shows_details;
+        let way = match has_panels && self.lacks_width && !self.is_full_screen() {
+            true => " or hide the panels (P)",
+            false => "",
+        };
+        self.say(Said::Text(format!(
+            "The key was not used, as there is no room to show the photo. \
+             Make the window larger{way}."
+        )));
+    }
+
+    /// To be called with where the focused photo is shown, if anywhere.
+    pub(crate) fn note_room(&mut self, ctx: &egui::Context, area: Rect) {
+        let window = ctx.content_rect();
+        self.lacks_room = !has_room(area, window);
+        let as_wide = Rect::from_x_y_ranges(window.x_range(), area.y_range());
+        self.lacks_width = self.lacks_room && has_room(as_wide, window);
     }
 
     fn marks_of(&self, id: PhotoId, name: bool) -> Option<Said> {

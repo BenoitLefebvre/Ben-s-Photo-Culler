@@ -230,8 +230,9 @@ fn frames_of_the_interface() {
                 let name = format!("interface-{}-{scale}x-{what}.png", size.0);
                 image.save(folder.join(name)).unwrap();
             };
+            window.app().settings.folds_more_filters = true;
             save(&mut window, "1-closed");
-            window.click("More filters");
+            window.app().settings.folds_more_filters = false;
             save(&mut window, "2-open");
             window.app().settings.filter_columns =
                 vec!["Keywords".into(), "Camera".into(), "File type".into()];

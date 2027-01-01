@@ -16,7 +16,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         ui.spacing_mut().item_spacing.x = space(ui.ctx());
         panel_button(ui, "folders", true, &mut app.settings.shows_folders);
         gap(ui);
-        filter_bar::button(ui, app);
+        filter_bar::toolbar(ui, app);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             panel_button(ui, "details", false, &mut app.settings.shows_details);
             gap(ui);

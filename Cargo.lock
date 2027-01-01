@@ -768,7 +768,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "culler-app"
-version = "0.1.0"
+version = "0.22.0"
 dependencies = [
  "blake3",
  "block2 0.6.2",
@@ -781,12 +781,14 @@ dependencies = [
  "dispatch2",
  "eframe",
  "egui_kittest",
+ "fast_image_resize",
  "image",
  "libc",
  "memmap2",
  "notify",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
@@ -801,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "culler-core"
-version = "0.1.0"
+version = "0.22.0"
 dependencies = [
  "culler-xmp",
  "tempfile",
@@ -810,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "culler-develop"
-version = "0.1.0"
+version = "0.22.0"
 dependencies = [
  "bytemuck",
  "culler-image",
@@ -824,7 +826,7 @@ dependencies = [
 
 [[package]]
 name = "culler-image"
-version = "0.1.0"
+version = "0.22.0"
 dependencies = [
  "cc",
  "culler-xmp",
@@ -841,7 +843,7 @@ dependencies = [
 
 [[package]]
 name = "culler-xmp"
-version = "0.1.0"
+version = "0.22.0"
 dependencies = [
  "quick-xml 0.43.0",
 ]
@@ -2274,7 +2276,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
 dependencies = [
  "bitflags 2.13.3",
+ "block2 0.6.2",
  "dispatch2",
+ "libc",
  "objc2 0.6.5",
 ]
 

@@ -16,14 +16,16 @@ use culler_image::{
     Metadata, Modest, PixelBuf, Sensor, SensorBuf, Sharpness, Want,
 };
 use culler_xmp::{Change, Rating};
+use eframe::egui;
 use tempfile::TempDir;
 
 use std::collections::HashSet;
 
 use super::*;
-use crate::files::{How, Moment, Order, Tools};
-use crate::jobs::{Decoder, Kept};
+use crate::files::{How, Moment, Order, Tools, TrashCan};
+use crate::jobs::{Decoder, Kept, Problem};
 use crate::library::{Arc, ImageState, LibraryConfig};
+use crate::textures::{Fine, Textures};
 
 pub(in crate::library) const SIZE: (u32, u32) = (1200, 800);
 pub(in crate::library) const LARGE: Size = Size::Large;
@@ -35,6 +37,10 @@ pub(in crate::library) struct Held {
     is_open: AtomicBool,
     /// The names of the photos that were read for a large image.
     read: Mutex<Vec<String>>,
+    /// What was in the files of these photos.
+    contents: Mutex<Vec<String>>,
+    /// While set, such a file is not opened yet.
+    holds_opening: AtomicBool,
     /// While set, measuring the sharpness waits.
     holds_measuring: AtomicBool,
     /// The names of the photos that were measured.
@@ -177,6 +183,7 @@ impl Held {
 
     pub fn open(&self) {
         self.is_open.store(true, Ordering::SeqCst);
+        self.holds_opening.store(false, Ordering::SeqCst);
         self.holds_measuring.store(false, Ordering::SeqCst);
         self.holds_helpers.store(false, Ordering::SeqCst);
         self.holds_parts.store(false, Ordering::SeqCst);
@@ -294,6 +301,11 @@ impl Decoder for Arc<Held> {
         if edge > THUMBNAIL {
             let name = path.file_stem().unwrap().to_string_lossy().into_owned();
             self.read.lock().unwrap().push(name);
+            while self.holds_opening.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let content = fs::read_to_string(path).unwrap_or_default();
+            self.contents.lock().unwrap().push(content);
             while !self.is_open.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(1));
             }
@@ -377,8 +389,14 @@ impl Bench {
         }
         let journal = tempfile::tempdir().unwrap();
         let held = Arc::new(Held::default());
+        let trashed = journal.path().to_owned();
         let config = LibraryConfig {
             journal: Some(journal.path().join("moves.jsonl")),
+            trash: TrashCan::new(move |file| {
+                let place = trashed.join(file.file_name().unwrap());
+                fs::rename(file, &place).unwrap();
+                Ok(place)
+            }),
             ..LibraryConfig::new("/does/not/exist".into())
         };
         let decoder = Box::new(Arc::clone(&held));
@@ -888,4 +906,363 @@ fn a_photo_is_developed_while_another_is_measured() {
     });
     bench.finish();
     assert_eq!(held.measured(), 3);
+}
+
+impl Bench {
+    pub(in crate::library) fn path(&self, name: &str) -> std::path::PathBuf {
+        self.folder.path().join(name)
+    }
+
+    fn until_developed(&mut self, id: PhotoId) {
+        self.until("developed image", |library| {
+            look_at(library, id);
+            library.is_developed(id, LARGE)
+        });
+    }
+
+    /// Refreshes the folder and says how many photos were new, changed and gone.
+    fn refreshed(&mut self) -> (usize, usize, usize) {
+        // What is done because of the folder watch is over.
+        self.library.refocused();
+        assert!(self.library.read_again());
+        let mut found = None;
+        self.until("the end of the refresh", |library| {
+            found = library.take_found();
+            found.is_some()
+        });
+        let found = found.unwrap();
+        (found.new, found.changed, found.gone)
+    }
+
+    #[track_caller]
+    pub(in crate::library) fn holds_nothing_of(&self, id: PhotoId) {
+        let images = self.library.tools.images();
+        for size in [Size::Grid, LARGE] {
+            for look in [Look::Edited, Look::Developed] {
+                assert_eq!(images.revision((id, size, look)), None, "{size:?} {look:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_photo_trashed_while_it_is_developed_leaves_nothing() {
+    let mut bench = Bench::new(&["a", "b"]);
+    let id = bench.id("a");
+    bench.until_reading(id);
+    bench.start(id, Order::Trash);
+    bench.until("one photo less", |library| {
+        library.photos().len() == 1 && library.take_outcome().is_some()
+    });
+    bench.finish();
+    bench.holds_nothing_of(id);
+    let other = bench.id("b");
+    bench.until_developed(other);
+    assert_eq!(bench.library.photos()[0].problem, None);
+}
+
+/// Another app may have changed the edits without the folder watch telling.
+#[test]
+fn a_refresh_develops_again_what_has_other_edits_and_nothing_else() {
+    let mut bench = Bench::new(&["a"]);
+    let id = bench.id("a");
+    bench.held.open();
+    bench.until_developed(id);
+    bench.finish();
+    let before = look_at(&mut bench.library, id).unwrap();
+
+    let revision = bench.library.states[&id].image_revision;
+    assert_eq!(bench.refreshed(), (0, 0, 0));
+    assert_eq!(bench.library.states[&id].image_revision, revision);
+    bench.until_developed(id);
+    bench.finish();
+    let same = look_at(&mut bench.library, id).unwrap();
+    assert!(Arc::ptr_eq(&before, &same));
+    assert_eq!(bench.held.read(), ["a"]);
+
+    fs::write(bench.path("a.xmp"), sidecar("-1.00")).unwrap();
+    bench.library.read_again();
+    bench.until("the darker image", |library| {
+        let image = look_at(library, id);
+        let is_darker = image.is_some_and(|image| image.rgb[1] + 10 < before.rgb[1]);
+        is_darker && library.is_developed(id, LARGE)
+    });
+    bench.finish();
+    assert_eq!(bench.held.read(), ["a", "a"]);
+
+    // And a RAW that is another one now.
+    let before = bench.library.states[&id].image_revision;
+    fs::write(bench.path("a.cr3"), "another photo").unwrap();
+    bench.library.read_again();
+    bench.until("another photo", |library| {
+        library.states[&id].image_revision > before
+    });
+    bench.until_developed(id);
+    bench.finish();
+    assert_eq!(bench.held.read(), ["a", "a", "a"]);
+}
+
+/// The JPEG was not developed, the two together are, and the JPEG alone is not again.
+#[test]
+fn a_raw_that_joins_its_jpeg_is_developed_until_it_goes() {
+    let mut bench = Bench::new(&["b"]);
+    bench.held.open();
+    fs::write(bench.path("a.jpg"), "a").unwrap();
+    fs::write(bench.path("a.xmp"), sidecar("+0.50")).unwrap();
+    assert_eq!(bench.refreshed().2, 0);
+    bench.until("two photos", |library| library.photos().len() == 2);
+    let jpeg = bench.id("a");
+    bench.until("the JPEG", |library| look_at(library, jpeg).is_some());
+    assert!(!bench.library.awaits_developed(jpeg, LARGE));
+
+    fs::write(bench.path("a.cr3"), "a").unwrap();
+    bench.refreshed();
+    bench.until("one photo of both", |library| {
+        library.photos().len() == 2 && library.photos()[0].paired.len() == 1
+    });
+    // It is still the same photo, but not the same picture.
+    let raw = bench.id("a");
+    assert_eq!(raw, jpeg);
+    assert!(!bench.library.is_developed(raw, LARGE));
+    bench.until_developed(raw);
+    bench.finish();
+
+    fs::remove_file(bench.path("a.cr3")).unwrap();
+    bench.refreshed();
+    bench.until("the JPEG alone", |library| {
+        library.photos().len() == 2 && library.photos()[0].paired.is_empty()
+    });
+    let alone = bench.id("a");
+    bench.holds_nothing_of(raw);
+    bench.until("the JPEG", |library| look_at(library, alone).is_some());
+    bench.finish();
+    assert!(!bench.library.is_developed(alone, LARGE));
+}
+
+/// Nobody was told of it, so a refresh has nothing to say of it either.
+#[test]
+fn a_failed_development_is_no_problem_of_the_photo() {
+    let mut bench = Bench::new(&["a"]);
+    let id = bench.id("a");
+    bench.held.open();
+    bench.until_developed(id);
+    bench.finish();
+    let failed = |look| {
+        let problem = Problem::Passing("no".into());
+        ((Size::Grid, look), problem)
+    };
+    let state = bench.library.states.get_mut(&id).unwrap();
+    state.failed.extend([failed(Look::Developed)]);
+    assert!(!state.has_own_problem());
+    assert_eq!(bench.refreshed(), (0, 0, 0));
+    let state = bench.library.states.get_mut(&id).unwrap();
+    assert!(state.failed.is_empty(), "it is tried again");
+    state.failed.extend([failed(Look::Edited)]);
+    assert!(state.has_own_problem());
+}
+
+/// While every pixel of the photo in the filmstrip is awaited, no large image is
+/// developed. The quick one has other colors than the thumbnail that is there.
+#[test]
+fn a_developed_thumbnail_waits_for_its_sharp_picture() {
+    let mut bench = Bench::new(&["a", "b"]);
+    let (id, viewed) = (bench.id("a"), bench.id("b"));
+    bench.held.open();
+    bench.until("the thumbnail", |library| {
+        library.image(id, Size::Grid, Look::Edited);
+        library.is_developed(id, Size::Grid)
+    });
+    bench.finish();
+    bench.library.await_full(true);
+    bench.library.set_priority(Some(viewed), &[id], &[]);
+    bench.until("the quick image", |library| {
+        library.image(id, LARGE, Look::Edited);
+        library.current_image(id, LARGE, Look::Edited).is_some()
+    });
+    assert!(!bench.library.is_developed(id, LARGE));
+
+    let ctx = egui::Context::default();
+    let mut textures = Textures::default();
+    let mut frame = |library: &mut Library| {
+        textures.begin_frame(1000.0);
+        textures.refine(&ctx, library, id, Look::Edited, Fine::Middle);
+        textures.refined(library, id, Look::Edited, Fine::Middle)
+    };
+    for _ in 0..3 {
+        assert!(frame(&mut bench.library).is_none(), "the camera's colors");
+    }
+    bench.library.await_full(false);
+    bench.until("the sharp picture", |library| frame(library).is_some());
+    assert!(bench.held.read().contains(&"a".to_owned()));
+}
+
+/// The names of two photos are exchanged, and that is taken back. One is read when the
+/// other has its name, and that ends only when all is as before.
+#[test]
+fn an_exchange_that_is_taken_back_leaves_no_picture_of_the_other_photo() {
+    let mut bench = Bench::with(&[("a", "a", "+0.50"), ("b", "other", "+0.50")]);
+    let id = bench.id("a");
+    bench.until("all thumbnails", |library| {
+        let mut states = library.states.values();
+        states.all(|state| state.read.is_some() && state.is_filled && state.is_developed_filled)
+            && !library.tools.queue.is_busy()
+    });
+    // It is developed once the quick image is there.
+    bench.library.await_full(true);
+    bench.until("the quick image", |library| look_at(library, id).is_some());
+    let (is_exchanged, goes_on) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+    let (reached, waits_for) = (Arc::clone(&is_exchanged), Arc::clone(&goes_on));
+    let file = bench.path("a.cr3");
+    let hook = move |moment, _: &Path| {
+        let has_other = || fs::read(&file).is_ok_and(|content| content == b"other");
+        if moment != Moment::Step || reached.load(Ordering::SeqCst) || !has_other() {
+            return Ok(());
+        }
+        reached.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        while !waits_for.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(60) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        Err(io::Error::other("failed"))
+    };
+    let tools = Tools {
+        trash: Box::new(|_| Err("not in a test".into())),
+        hook: Box::new(hook),
+    };
+    let journal = bench._journal.path().join("moves.jsonl");
+    bench.library.work_with(journal, tools);
+    let ids = [id, bench.id("b")];
+    let names = vec![(ids[0], "b".to_owned()), (ids[1], "a".to_owned())];
+    bench
+        .library
+        .prepare_files(&ids, Order::Rename(names), OnClash::Skip)
+        .unwrap();
+    bench.until("the exchange", |library| {
+        if let Some(prepared) = library.take_prepared() {
+            library.run_files(prepared.plan);
+        }
+        is_exchanged.load(Ordering::SeqCst)
+    });
+    bench.library.await_full(false);
+    bench.until_reading(id);
+    goes_on.store(true, Ordering::SeqCst);
+    let mut outcome = None;
+    bench.until("the end of the work", |library| {
+        outcome = outcome.take().or_else(|| library.take_outcome());
+        outcome.is_some() && !library.is_working_on_files() && library.frozen.is_empty()
+    });
+    let outcome = outcome.unwrap();
+    assert_eq!((outcome.failed.len(), outcome.needs_repair), (2, false));
+    assert_eq!(fs::read(bench.path("a.cr3")).unwrap(), b"a");
+    bench.held.open();
+    bench.until_developed(id);
+    bench.finish();
+    // That of the other photo is not used, and not kept either.
+    assert_eq!(bench.held.read(), ["a", "a"]);
+    assert_eq!(bench.library.photos()[0].problem, None);
+}
+
+/// The same, but the exchange begins and is taken back while the photo is being read, so
+/// that its file is the right one before and after.
+#[test]
+fn an_exchange_during_the_reading_leaves_no_picture_of_the_other_photo() {
+    let mut bench = Bench::with(&[("a", "a", "+0.50"), ("b", "other", "+0.50")]);
+    let id = bench.id("a");
+    bench.until("all thumbnails", |library| {
+        let mut states = library.states.values();
+        states.all(|state| state.read.is_some() && state.is_filled && state.is_developed_filled)
+            && !library.tools.queue.is_busy()
+    });
+    // It is developed once the quick image is there.
+    bench.library.await_full(true);
+    bench.until("the quick image", |library| look_at(library, id).is_some());
+    bench.held.holds_opening.store(true, Ordering::SeqCst);
+    bench.library.await_full(false);
+    bench.until_reading(id);
+    let (is_exchanged, goes_on) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+    let (reached, waits_for) = (Arc::clone(&is_exchanged), Arc::clone(&goes_on));
+    let file = bench.path("a.cr3");
+    let hook = move |moment, _: &Path| {
+        let has_other = || fs::read(&file).is_ok_and(|content| content == b"other");
+        if moment != Moment::Step || reached.load(Ordering::SeqCst) || !has_other() {
+            return Ok(());
+        }
+        reached.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        while !waits_for.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(60) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        Err(io::Error::other("failed"))
+    };
+    let tools = Tools {
+        trash: Box::new(|_| Err("not in a test".into())),
+        hook: Box::new(hook),
+    };
+    let journal = bench._journal.path().join("moves.jsonl");
+    bench.library.work_with(journal, tools);
+    let ids = [id, bench.id("b")];
+    let names = vec![(ids[0], "b".to_owned()), (ids[1], "a".to_owned())];
+    bench
+        .library
+        .prepare_files(&ids, Order::Rename(names), OnClash::Skip)
+        .unwrap();
+    bench.until("the exchange", |library| {
+        if let Some(prepared) = library.take_prepared() {
+            library.run_files(prepared.plan);
+        }
+        is_exchanged.load(Ordering::SeqCst)
+    });
+    let held = Arc::clone(&bench.held);
+    held.holds_opening.store(false, Ordering::SeqCst);
+    bench.until("the other file", |_| {
+        !held.contents.lock().unwrap().is_empty()
+    });
+    goes_on.store(true, Ordering::SeqCst);
+    let mut outcome = None;
+    bench.until("the end of the work", |library| {
+        outcome = outcome.take().or_else(|| library.take_outcome());
+        outcome.is_some() && !library.is_working_on_files() && library.frozen.is_empty()
+    });
+    let outcome = outcome.unwrap();
+    assert_eq!((outcome.failed.len(), outcome.needs_repair), (2, false));
+    assert_eq!(fs::read(bench.path("a.cr3")).unwrap(), b"a");
+    bench.held.open();
+    bench.until_developed(id);
+    bench.finish();
+    assert_eq!(*held.contents.lock().unwrap(), ["other", "a"]);
+    assert_eq!(bench.library.photos()[0].problem, None);
+}
+
+/// As while it is still being copied here. It is read again when the folder is looked
+/// at again, which has its pauses, and not each time it was another file after reading.
+#[test]
+fn a_file_that_is_being_written_is_not_read_again_and_again() {
+    let mut bench = Bench::new(&["a"]);
+    let id = bench.id("a");
+    bench.held.open();
+    let (path, is_over) = (bench.path("a.cr3"), Arc::<AtomicBool>::default());
+    let ends = Arc::clone(&is_over);
+    let writer = thread::spawn(move || {
+        let mut file = fs::File::options().append(true).open(path).unwrap();
+        while !ends.load(Ordering::SeqCst) {
+            io::Write::write_all(&mut file, b"more").unwrap();
+            thread::sleep(Duration::from_millis(2));
+        }
+    });
+    let start = Instant::now();
+    bench.until("some time", |library| {
+        look_at(library, id);
+        assert_eq!(library.photos()[0].problem, None);
+        start.elapsed() > Duration::from_secs(3)
+    });
+    let count = bench.held.read().len() as u64;
+    let most = 2 + 4 * start.elapsed().as_secs();
+    is_over.store(true, Ordering::SeqCst);
+    writer.join().unwrap();
+    assert!((1..=most).contains(&count), "{count} times");
+    // The last look at the folder is at the whole file.
+    let size = fs::metadata(bench.path("a.cr3")).unwrap().len();
+    bench.until("all of it", |library| library.photos()[0].size == size);
+    bench.until_developed(id);
+    assert_eq!(bench.library.photos()[0].problem, None);
 }

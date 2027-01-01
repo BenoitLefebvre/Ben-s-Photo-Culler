@@ -230,7 +230,7 @@ fn show_filter(window: &mut Window, columns: &[Section]) {
     let settings = &mut window.app().settings;
     let titles = columns.iter().map(|section| section.title().to_owned());
     settings.filter_columns = titles.collect();
-    settings.shows_filter = true;
+    settings.folds_more_filters = false;
 }
 
 #[test]
@@ -272,13 +272,13 @@ fn filter_bar() {
         window.filter_by(&checks);
         window.harness.get_by_label("Camera").hover();
         save(&mut window, &format!("53-many-checks-{name}"));
-        window.click("Camera");
-        save(&mut window, &format!("54-column-menu-{name}"));
+        window.click("Change the group Camera");
+        save(&mut window, &format!("54-group-menu-{name}"));
         window.press(Key::Escape);
         show_filter(&mut window, &Section::ALL[2..]);
-        window.app().settings.shows_filter = true;
-        save(&mut window, &format!("55-all-columns-{name}"));
-        window.app().settings.shows_filter = false;
+        window.app().settings.folds_more_filters = false;
+        save(&mut window, &format!("55-all-groups-{name}"));
+        window.app().settings.folds_more_filters = true;
         save(&mut window, &format!("56-hidden-with-checks-{name}"));
     }
 
@@ -450,7 +450,7 @@ fn exposure_columns() {
         window.filter_by(&checks);
         window.press(Key::ArrowRight);
         save(&mut window, &format!("71-exposure-checked-{name}"));
-        window.app().settings.shows_filter = false;
+        window.app().settings.folds_more_filters = true;
         save(&mut window, &format!("72-exposure-hidden-{name}"));
     }
 }
@@ -509,7 +509,7 @@ fn toolbar_filters() {
             .concat(),
         );
         save(&mut window, &format!("82-toolbar-shown-{name}"));
-        window.app().settings.shows_filter = false;
+        window.app().settings.folds_more_filters = true;
         save(&mut window, &format!("83-toolbar-hidden-with-more-{name}"));
         window.press(Key::Space);
         save(&mut window, &format!("84-loupe-{name}"));
@@ -1042,7 +1042,7 @@ fn the_search_by_name() {
         save(&mut window, &format!("search-{name}-3-missing"));
         window.press(Key::Escape);
         window.filter_by(&[(Section::Ratings, Value::Stars(5))]);
-        window.app().settings.shows_filter = true;
+        window.app().settings.folds_more_filters = false;
         save(&mut window, &format!("search-{name}-4-filter"));
         paste(&mut window, "IMG_1004");
         save(&mut window, &format!("search-{name}-5-hidden"));

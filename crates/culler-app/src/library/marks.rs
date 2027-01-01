@@ -23,6 +23,8 @@ impl Library {
                 continue;
             };
             let before = track.current();
+            let photo = self.photos[index].clone();
+            self.note_given(&photo, &change);
             let item = Item {
                 photo: id,
                 rating: step(before.rating, change.rating),
@@ -152,13 +154,14 @@ impl Library {
     }
 
     fn write(&mut self, id: PhotoId, index: usize, change: &Change) {
-        let primary = &self.photos[index].primary;
         if *change != Change::default() {
-            self.ratings.change(primary, change);
-            let photo = &self.photos[index];
+            let photo = self.photos[index].clone();
+            self.note_given(&photo, change);
             let file = (photo.size, photo.modified);
-            self.ratings.note_waiting(primary, file);
+            self.ratings.change(&photo.primary, change, file);
+            self.ratings.note_waiting(&photo.primary, file);
         }
+        let primary = &self.photos[index].primary;
         // It may be waiting for the XMP in the photo.
         let is_held = self.ratings.get(primary).is_some_and(Track::is_held);
         if is_held && self.states[&id].read.is_none() {

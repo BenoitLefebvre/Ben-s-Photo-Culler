@@ -38,6 +38,11 @@ impl Library {
         self.current_look(id, size, Look::Edited) == Some(Look::Developed)
     }
 
+    /// The same for an image asked for under this `look`.
+    pub(crate) fn is_shown_developed(&self, id: PhotoId, size: Size, look: Look) -> bool {
+        self.current_look(id, size, look) == Some(Look::Developed)
+    }
+
     /// Whether a better image is still to be developed, or may be.
     pub(crate) fn awaits_developed(&self, id: PhotoId, size: Size) -> bool {
         let (Some(state), Some(&index)) = (self.states.get(&id), self.index.get(&id)) else {
@@ -60,6 +65,32 @@ impl Library {
         if self.states[&id].is_developable(kind) && self.awaits_developed(id, size) {
             self.request(id, index, Task::Image(size, Look::Developed), true);
         }
+    }
+
+    /// Asks for the large developed image, also if the quick one is not in memory.
+    /// False if none will come now.
+    pub(crate) fn develop_large(&mut self, id: PhotoId) -> bool {
+        let (Some(state), Some(&index)) = (self.states.get(&id), self.index.get(&id)) else {
+            return false;
+        };
+        let is_coming = !self.awaits_full
+            && state.is_developable(self.photos[index].kind)
+            && self.awaits_developed(id, Size::Large);
+        if is_coming {
+            // So that it stays until it has been looked at.
+            self.shown_image((id, Size::Large, Look::Developed));
+            self.request_developed(id, index, Size::Large);
+        }
+        is_coming
+    }
+
+    /// Whether the large developed image will come, but only once the user does not wait
+    /// for every pixel of a photo any more.
+    pub(crate) fn is_put_off(&self, id: PhotoId) -> bool {
+        let state = self.states.get(&id).zip(self.index.get(&id));
+        self.awaits_full
+            && state.is_some_and(|(state, &index)| state.is_developable(self.photos[index].kind))
+            && self.awaits_developed(id, Size::Large)
     }
 
     /// Says whether the user waits for every pixel of a photo, or may do so soon.

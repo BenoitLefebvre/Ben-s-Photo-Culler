@@ -51,6 +51,7 @@
 //! An edited RAW is made twice: quickly, and once more by developing it. See
 //! `developed`.
 
+mod again;
 mod apply;
 mod clocks;
 mod developed;
@@ -89,13 +90,17 @@ pub use crate::jobs::{Look, Origin, Size};
 use crate::moved::{Shared, lock};
 use crate::sidecars::SidecarStore;
 use crate::watch::Watch;
-use apply::State;
+use again::Again;
+pub use again::Found;
+use apply::{State, Tries};
 pub use clocks::{CameraPhotos, Forecast};
 use files::FileWork;
 pub use files::{FileProgress, PUT_RIGHT_FIRST, STILL_MOVING, UndoHint};
 pub use folders::FolderChange;
 pub use framing::Focus;
 pub(crate) use held::HeldEvent;
+pub(crate) use held::reason as io_reason;
+use held::{Place, find_all};
 use memory::{Dropped, ImageKey, Memory};
 pub(crate) use moved::Places;
 pub(crate) use pieces::Close;
@@ -111,6 +116,8 @@ const SAVE_TIME: Duration = Duration::from_millis(50);
 
 /// How often `shutdown` looks whether the work on files has ended.
 const END_LOOK: Duration = Duration::from_millis(5);
+/// How long to look for the photos of ratings that are tried again at the end.
+const FIND_TIME: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct LibraryConfig {
@@ -134,6 +141,9 @@ pub struct LibraryConfig {
     /// ever moved.
     pub journal: Option<PathBuf>,
     pub trash: TrashCan,
+    /// Whether the system reports changes to the open folder. It does not on many
+    /// network drives, and tests can do without as well. True by default.
+    pub has_folder_events: bool,
 }
 
 impl LibraryConfig {
@@ -148,6 +158,7 @@ impl LibraryConfig {
             shutdown_limits: (Duration::from_secs(5), Duration::from_secs(60)),
             journal: None,
             trash: TrashCan::default(),
+            has_folder_events: true,
         }
     }
 }
@@ -169,6 +180,7 @@ pub struct Library {
     /// Images to be freed.
     trash: Sender<Vec<Dropped>>,
     watch: Option<Watch>,
+    has_folder_events: bool,
     /// With the thread that moves photos.
     shared: Shared,
     /// The main files of photos that wait for being moved, and the numbers of the
@@ -225,6 +237,9 @@ pub struct Library {
     notice: Option<String>,
     is_listed: bool,
     folder_fault: Option<String>,
+    /// While `read_again` has not ended, and what it found.
+    again: Option<Again>,
+    found: Option<Found>,
     decoder_fault: Option<String>,
     shutdown_limits: (Duration, Duration),
     is_closed: bool,
@@ -302,6 +317,7 @@ impl Library {
             finished,
             trash,
             watch: None,
+            has_folder_events: cfg.has_folder_events,
             shared: Shared::default(),
             frozen: HashMap::new(),
             respelled: HashMap::new(),
@@ -336,6 +352,8 @@ impl Library {
             notice: None,
             is_listed: false,
             folder_fault: None,
+            again: None,
+            found: None,
             no_room_ahead: None,
             decoder_fault: None,
             shutdown_limits: cfg.shutdown_limits,
@@ -374,6 +392,8 @@ impl Library {
         self.near.clear();
         self.awaits_full = false;
         self.folder_fault = None;
+        self.again = None;
+        self.found = None;
         self.decoder_fault = None;
         self.opened += 1;
         self.root = folder.as_path().into();
@@ -393,7 +413,9 @@ impl Library {
         let (opened, outbox) = (self.opened, Arc::clone(&self.tools.outbox));
         let report = move |found| outbox.send(Finished::Folder { opened, found });
         let gate = lock(&self.shared).open(|mover| self.moves_in(mover, &folder));
-        self.watch = Some(Watch::start(folder, recursive, gate, Box::new(report)));
+        let events = self.has_folder_events;
+        let watch = Watch::start(folder, recursive, events, gate, Box::new(report));
+        self.watch = Some(watch);
     }
 
     /// Applies finished work, for a few milliseconds at most. If more is left,
@@ -424,6 +446,7 @@ impl Library {
             self.errors.push(text);
             has_changed = true;
         }
+        self.step_again();
         has_changed
     }
 
@@ -682,12 +705,17 @@ impl Library {
         if let Some(watch) = &self.watch {
             watch.rescan();
         }
+        self.catch_up(Tries::Once);
+    }
+
+    /// Tries again what failed.
+    fn catch_up(&mut self, tries: Tries) {
         if self.leftover().is_some() {
             self.repair_files();
         }
         self.ratings.reload_failed();
         self.ratings.load_more();
-        self.retry_failed(true);
+        self.retry_failed(tries);
         self.look_for_held();
     }
 
@@ -732,6 +760,29 @@ impl Library {
         let all_saved = self.save_all();
         self.ratings.store().stop_waiting();
         all_saved
+    }
+
+    /// Tries once more what `shutdown` could not save, for as long, and returns the
+    /// same. Only for photos that are still exactly those the ratings were given for, and
+    /// not what the user has to decide, such as where a sidecar has something newer.
+    pub fn save_again(&mut self) -> bool {
+        for (primary, place) in find_all(self.ratings.lost(), FIND_TIME) {
+            let reason = match place {
+                Place::At(photo) => {
+                    let id = self.id_of(&photo.primary);
+                    self.ratings.save_lost(&primary, id, &photo);
+                    continue;
+                }
+                Place::Away => "Its folder or drive could not be reached in time.",
+                Place::Gone => {
+                    "The photo was moved, renamed or deleted, or it was changed or is another one \
+                     by now."
+                }
+                Place::Unclear => ratings::UNCLEAR,
+            };
+            self.ratings.keep_lost(&primary, reason);
+        }
+        self.shutdown()
     }
 
     /// The user can read of what is in `unsaved` at the next start. Only then, and
@@ -789,8 +840,13 @@ impl Library {
             }
         }
         self.leave_files();
-        all_saved &= self.ratings.pending() == 0;
+        // Also one whose photo is still on its way.
+        self.give_back_held();
+        self.tell_held_of_this_run();
         self.note_held();
+        // Asked only now, so that it does not matter who has given one up, or when: also
+        // what was told before and not dismissed is not saved.
+        all_saved &= self.ratings.unsaved().is_empty();
         if let Some(text) = self.ratings.take_differences_so_far() {
             self.errors.push(text.clone());
             self.told_at_end.push(text);

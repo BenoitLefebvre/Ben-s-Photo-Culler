@@ -1283,7 +1283,7 @@ fn from_the_large_view_exactly_the_photo_on_screen_goes_also_a_hidden_one() {
             window.press(way);
             window.press(Key::ArrowRight);
             window.press(Key::ArrowRight);
-            assert_on_screen(&mut window, "d", "3 of 7");
+            assert_on_screen(&mut window, "d", "Photo 3 of 7 in this burst");
             let (place, button) = match what {
                 "Trash" => {
                     trash(&mut window);
@@ -1307,21 +1307,21 @@ fn from_the_large_view_exactly_the_photo_on_screen_goes_also_a_hidden_one() {
             assert_eq!(names(place), ["d.jpg"]);
             if what == "Copy" {
                 assert_eq!(desk.names(), before);
-                assert_on_screen(&mut window, "d", "3 of 7");
+                assert_on_screen(&mut window, "d", "Photo 3 of 7 in this burst");
                 continue;
             }
             window.until("the next one", |app| app.library.photos().len() == 7);
             window.harness.run_steps(6);
-            assert_on_screen(&mut window, "e", "3 of 6");
+            assert_on_screen(&mut window, "e", "Photo 3 of 6 in this burst");
             window.press_with(CMD, Key::Z);
             until_done(&mut window);
             assert_eq!(desk.names(), before);
             window.until("it to be back", |app| all_read(app, 8));
             // Its time is read again first.
-            window.until_text("4 of 7");
-            assert_on_screen(&mut window, "e", "4 of 7");
+            window.until_text("Photo 4 of 7 in this burst");
+            assert_on_screen(&mut window, "e", "Photo 4 of 7 in this burst");
             window.press(Key::ArrowLeft);
-            assert_on_screen(&mut window, "d", "3 of 7");
+            assert_on_screen(&mut window, "d", "Photo 3 of 7 in this burst");
             window.press(Key::Escape);
             assert_eq!(window.shown().len(), 2, "still closed");
         }
@@ -1349,9 +1349,9 @@ fn a_reject_on_screen_counts_as_shown_also_when_a_stack_or_the_filter_hides_it()
         window.press(Key::ArrowRight);
         if is_filtered {
             window.press(Key::X);
-            assert_on_screen(&mut window, "d", "3 of 6");
+            assert_on_screen(&mut window, "d", "Photo 3 of 6 in this burst");
         } else {
-            assert_on_screen(&mut window, "d", "3 of 7");
+            assert_on_screen(&mut window, "d", "Photo 3 of 7 in this burst");
         }
         choose_in_view(&mut window, "Move 2 rejects to Trash…");
         until_button(&mut window, "Move to Trash");
@@ -1376,7 +1376,7 @@ fn keys_for_the_trash_that_come_too_early_trash_nothing() {
             &[(Modifiers::NONE, Key::ArrowRight), (CMD, Key::Backspace)],
         );
         window.harness.run_steps(3);
-        assert_on_screen(&mut window, "c", "2 of 7");
+        assert_on_screen(&mut window, "c", "Photo 2 of 7 in this burst");
         assert!(!window.app().is_file_dialog_open());
         assert_has(
             &window,
@@ -1605,8 +1605,9 @@ fn the_grid_has_the_menu_in_the_path_bar() {
     let desk = four();
     let mut window = desk.window(4);
     let button = window.harness.get_by_label(MENU).rect();
-    let screen = window.harness.ctx.content_rect();
-    assert!(button.right() > screen.right() - 16.0, "{button:?}");
+    let refresh = window.harness.get_by_label("Refresh (Cmd+R)").rect();
+    let gap = refresh.left() - button.right();
+    assert!((0.0..8.0).contains(&gap), "{button:?} {refresh:?}");
     select(&mut window, &["b", "c"]);
     window.click(MENU);
     window.harness.run_steps(3);

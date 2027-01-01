@@ -31,9 +31,11 @@ fn files_below(folder: &Path) -> Vec<PathBuf> {
 
 /// Looks at all photos, also large, rates the first one and quits.
 fn use_the_app(folder: PathBuf) {
-    let mut config = Config::from_environment();
+    let mut config = Config::from_environment(window::no_question());
     config.library.decoder = DECODER.into();
     config.volumes = Arc::new(Vec::new);
+    config.fetch_release = Arc::new(|_| panic!("nobody asked for updates"));
+    config.open_page = Arc::new(|_| panic!("nobody asked for a page"));
     let mut window = Window::new(config, vec2(1200.0, 800.0), 1.0);
     window.app().open(folder);
     window.until("the photos", |app| {

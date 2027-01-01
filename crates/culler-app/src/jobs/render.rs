@@ -119,12 +119,14 @@ pub(crate) fn work(tools: &Tools) {
     while let Some((mut job, place)) = tools.next() {
         let finished = match job.task {
             Task::Metadata => {
+                tools.check(&job);
                 let result = guarded(|| tools.metadata(&job.source));
                 tools.check(&job);
                 Finished::Metadata { result, job }
             }
             Task::Sharpness => {
                 let mut needs = job.needs;
+                tools.check(&job);
                 let sharpness = guarded(|| tools.sharpness(&job, place, &mut needs));
                 let Some(result) = sharpness.transpose() else {
                     job.needs = needs;
@@ -257,10 +259,16 @@ impl Tools {
     /// Notes it if the file just read was perhaps not the photo. That matters if
     /// it turns out that the app has moved the photo. In all other cases, the
     /// folder watch reports what happened.
-    fn check(&self, job: &Job) {
-        if !is_current(&job.source) {
+    ///
+    /// To be called before and after reading: in an exchange of names that is taken
+    /// back, the file of another photo is there only for a moment. Whether it is the
+    /// photo.
+    fn check(&self, job: &Job) -> bool {
+        let is_current = is_current(&job.source);
+        if !is_current {
             self.queue.doubt(job.photo);
         }
+        is_current
     }
 
     fn metadata(&self, source: &Source) -> Result<(Arc<Metadata>, Option<XmpData>), Problem> {
@@ -335,8 +343,9 @@ impl Tools {
                 }
             }
         }
+        let was_current = self.check(job);
         if look == Look::Developed {
-            return self.develop(job, size, used_decoder);
+            return self.develop(job, size, was_current, used_decoder);
         }
         let decoded = self.decode(job, size, place);
         let mut decoded = match decoded.map_err(|error| problem(source, &error))? {
@@ -365,10 +374,12 @@ impl Tools {
         // A file that changed meanwhile is not the one the key names. The
         // folder watch reports it, and then it is decoded again.
         if let Some(key) = key
+            && was_current
             && is_current(source)
         {
             let is_wanted = self.queue.is_waited_for(job);
             self.cache.store(key, &image, &facts, source, is_wanted);
+            self.drop_if_outdated(job);
         }
         let image = Arc::new(image);
         Ok(Some(Made::Pixels { image, facts, look }))
@@ -379,6 +390,7 @@ impl Tools {
         &self,
         job: &Job,
         size: Size,
+        was_current: bool,
         used_decoder: &mut bool,
     ) -> Result<Option<Made>, Problem> {
         let (source, recipe) = (&job.source, &*job.recipe);
@@ -420,14 +432,23 @@ impl Tools {
             shift,
             ..developed_facts(&image)
         };
-        if is_current(source) {
+        if was_current && is_current(source) {
             self.keep_developed(job, size, &image, &facts);
+            self.drop_if_outdated(job);
         }
         Ok(Some(Made::Pixels {
             image: Arc::new(image),
             facts,
             look: Look::Developed,
         }))
+    }
+
+    /// Keeps nothing that the library has come to doubt meanwhile. To be called after
+    /// storing, as it can do so at any time.
+    fn drop_if_outdated(&self, job: &Job) {
+        if !self.queue.can_keep(job) {
+            self.cache.remove_photos(&[job.source.path.clone()].into());
+        }
     }
 
     /// Stores a developed image, and the thumbnail that comes with a large one.

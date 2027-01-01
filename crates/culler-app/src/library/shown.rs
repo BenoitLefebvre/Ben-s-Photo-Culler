@@ -1,7 +1,6 @@
 //! What the filter asks about photos that have been read.
 
 use culler_core::{PhotoId, Sidecar};
-use culler_develop::{Geometry, output_size};
 use culler_image::Metadata;
 
 use super::Library;
@@ -38,16 +37,6 @@ impl Library {
 
     /// The size of the whole photo after rotation and crop. (0, 0) if unknown.
     pub fn shown_size(&self, id: PhotoId) -> (u32, u32) {
-        let Some(state) = self.states.get(&id) else {
-            return (0, 0);
-        };
-        let Some(metadata) = &state.metadata else {
-            return (0, 0);
-        };
-        let geometry = Geometry {
-            orientation: state.recipe.orientation.unwrap_or(metadata.orientation),
-            crop: state.recipe.develop.as_ref().and_then(|all| all.crop),
-        };
-        output_size(metadata.dimensions, &geometry)
+        (self.states.get(&id)).map_or((0, 0), |state| state.shown_size)
     }
 }

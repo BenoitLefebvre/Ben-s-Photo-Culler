@@ -1,0 +1,34 @@
+# Rust packages that come without the text of their license, or without naming
+# it. bundle.sh stops at any other such package: look for the text in the
+# package's repository, at the commit that .cargo_vcs_info.json names, and add it
+# here with its SHA-256. A * in a name stands for anything.
+
+crates: accesskit accesskit_consumer accesskit_macos accesskit_winit
+reason: The texts are only in the repository.
+text: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3 https://raw.githubusercontent.com/AccessKit/accesskit/6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8/LICENSE-MIT
+text: 62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a https://raw.githubusercontent.com/AccessKit/accesskit/6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8/LICENSE-APACHE
+text: 845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308 https://raw.githubusercontent.com/AccessKit/accesskit/6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8/LICENSE.chromium
+text: 3bab8c36f6a85657504aaefb37c7ff34e29b8c917290f3d28a1f0920c992e502 https://raw.githubusercontent.com/AccessKit/accesskit/6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8/AUTHORS
+
+crates: ecolor eframe egui egui-wgpu egui-winit egui_system_font_provider emath epaint epaint_default_fonts
+reason: The texts are only in the repository. The package with the fonts has those of the fonts.
+text: 95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c https://raw.githubusercontent.com/emilk/egui/4c9460b644b27168d16fdadf646f4390aab2250f/LICENSE-MIT
+text: 8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90 https://raw.githubusercontent.com/emilk/egui/4c9460b644b27168d16fdadf646f4390aab2250f/LICENSE-APACHE
+
+crates: block2 dispatch2 objc-sys objc2 objc2-*
+reason: The text is only in the repository, and for newer versions it only links the MIT license, so the older text is here too.
+text: 7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54 https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md
+text: e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5 https://raw.githubusercontent.com/madsmtm/objc2/4fc083f1c6d6784577e38b0ee8dbd344481e2fd2/LICENSE.txt
+
+crates: dispatch
+reason: It names the MIT license and has no text anywhere. This one is of another package that the same author began, with the same terms and holder.
+text: e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5 https://raw.githubusercontent.com/madsmtm/objc2/4fc083f1c6d6784577e38b0ee8dbd344481e2fd2/LICENSE.txt
+
+crates: profiling
+reason: The texts are only in the repository.
+text: c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333 https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT
+text: 10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551 https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE
+
+crates: nom-exif
+reason: It names no license, but its file has the text of the MIT license.
+terms: MIT

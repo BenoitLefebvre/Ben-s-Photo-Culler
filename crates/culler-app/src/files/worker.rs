@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use culler_core::files::{FilePlan, OnClash, Skipped, Step, Work};
 use culler_core::{Photo, PhotoId, composed_path, kind_of, scan};
 
-use super::disk::{Moment, folder};
+use super::disk::{Moment, folder, stamp};
 use super::prepare::{photos_in, prepare};
 use super::repair::{
     Leftover, contents, forget_leftover, is_away, is_readable, leftover, repair_noting,
@@ -322,12 +322,19 @@ impl Thread {
             let _ = (self.tools.hook)(Moment::Look, &self.journal);
             contents(&self.journal)
         };
-        let (folders, photos) = caught(look).unwrap_or_default();
+        let (folders, photos, steps) = caught(look).unwrap_or_default();
+        let stamps = photos.iter().filter_map(|photo| {
+            let stamp = stamp(photo).ok()?;
+            Some((photo.clone(), (stamp.size, stamp.modified)))
+        });
+        let files = stamps.collect();
         let (go_on, is_quiet) = channel();
         let has_photos = !photos.is_empty();
         (self.events)(FileEvent::Repairing {
             folders,
             photos,
+            files,
+            steps,
             go_on,
         });
         let given = is_quiet.recv().ok();

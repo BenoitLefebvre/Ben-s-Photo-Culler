@@ -351,10 +351,10 @@ fn a_search_and_the_filter_work_together_and_say_what_hides_photos() {
     window.click("Clear filter");
     assert_eq!(window.shown(), ["IMG_0413"]);
     assert!(has(&window, "1 photo found"));
-    window.app().settings.shows_filter = true;
+    window.app().settings.folds_more_filters = false;
     window.harness.run();
     window.harness.get_by_label_contains("1 of 6 photos");
-    window.app().settings.shows_filter = false;
+    window.app().settings.folds_more_filters = true;
 
     window.filter_by(&[(Section::Ratings, Value::Stars(5))]);
     window.press_with(CMD, Key::F);
@@ -658,8 +658,7 @@ fn letters_in_other_fields_change_no_photo_either() {
     window.click_cell("IMG_0411.jpg", Modifiers::NONE);
     let settings = &mut window.app().settings;
     settings.filter_columns = vec!["Keywords".into()];
-    settings.shows_filter = true;
-    settings.filter_height = Some(300.0);
+    settings.folds_more_filters = false;
     window.harness.run();
     window.harness.get_by_role(Role::TextInput).focus();
     window.harness.run();

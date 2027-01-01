@@ -914,7 +914,10 @@ fn with_the_zoom_kept_the_neighbors_have_their_view_and_no_helper() {
 fn a_neighbor_that_is_unpacked_when_the_user_gets_there_goes_on() {
     let mut bench = opened(&["a", "b", "c"]);
     let [a, b, c] = ["a", "b", "c"].map(|name| bench.id(name));
-    complete(&mut bench, a, CORNER);
+    // With all around it. Else that would be held too, and the neighbor comes after it.
+    bench.until("its pieces", |library| {
+        step(library, a, &[], CORNER) == (true, true)
+    });
     let held = Arc::clone(&bench.held);
     held.hold_helpers(true);
     bench.until("its neighbor", |library| {
@@ -1276,6 +1279,147 @@ fn a_photo_renamed_while_a_part_is_read_keeps_its_pieces() {
     let_go(&bench.held);
     assert_eq!(complete(&mut bench, id, ALL).pieces.len(), 6);
     assert_eq!(bench.library.photos()[0].problem, None);
+}
+
+impl Bench {
+    /// No helper keeps it, none of it is held, and nothing is counted for it.
+    #[track_caller]
+    fn is_rid_of(&mut self, id: PhotoId) {
+        assert!(self.library.tools.closeups.get(id).is_none());
+        self.holds_nothing_of(id);
+        // What was asked for counts for two frames.
+        for _ in 0..3 {
+            self.library.set_priority(None, &[], &[]);
+        }
+        self.until("the end of the helper", |library| {
+            library.set_priority(None, &[], &[]);
+            library.tools.images().held() == 0
+        });
+        let images = self.library.tools.images();
+        for by in [1, 2] {
+            for revision in 0..=self.library.last_revision {
+                let wish = Wish {
+                    revision,
+                    by,
+                    visible: ALL,
+                };
+                assert_eq!(images.size_of_pieces(id, &wish), None);
+            }
+        }
+    }
+
+    /// How often a photo was unpacked.
+    fn unpacked(&self) -> usize {
+        let asked = self.held.closely.lock().unwrap();
+        asked.iter().filter(|(_, by)| by.is_none()).count()
+    }
+
+    /// Refreshes the folder while this photo is zoomed in.
+    #[track_caller]
+    fn refresh_zoomed(&mut self, id: PhotoId) -> usize {
+        assert!(self.library.read_again());
+        let mut found = None;
+        self.until("the end of the refresh", |library| {
+            look(library, id, ALL);
+            found = library.take_found();
+            found.is_some()
+        });
+        found.unwrap().changed
+    }
+}
+
+#[test]
+fn a_refresh_makes_the_view_anew_only_for_what_has_changed() {
+    let mut bench = opened(&["a"]);
+    let id = bench.id("a");
+    complete(&mut bench, id, ALL);
+    bench.refresh_zoomed(id);
+    let first = complete(&mut bench, id, ALL).pieces[0].key.revision;
+    assert_eq!(bench.refresh_zoomed(id), 0);
+    let same = complete(&mut bench, id, ALL).pieces[0].key.revision;
+    assert_eq!((same, bench.unpacked()), (first, 1));
+
+    // Other edits are other pieces of the same unpacked photo.
+    fs::write(bench.path("a.xmp"), sidecar("+1.50")).unwrap();
+    bench.refresh_zoomed(id);
+    bench.until("new edits", |library| {
+        look(library, id, ALL);
+        library.states[&id].image_revision > first
+    });
+    let edited = complete(&mut bench, id, ALL).pieces[0].key.revision;
+    assert!(edited > first);
+    assert_eq!(bench.unpacked(), 1);
+
+    // Another file is unpacked itself.
+    fs::write(bench.path("a.cr3"), "another photo").unwrap();
+    bench.refresh_zoomed(id);
+    bench.until("another photo", |library| {
+        look(library, id, ALL);
+        library.states[&id].image_revision > edited
+    });
+    assert!(complete(&mut bench, id, ALL).pieces[0].key.revision > edited);
+    assert_eq!(bench.unpacked(), 2);
+    assert!(bench.held.ended.lock().unwrap().contains(&0));
+}
+
+#[test]
+fn a_photo_trashed_while_it_is_zoomed_in_leaves_nothing() {
+    let mut bench = opened(&["a", "b"]);
+    let id = bench.id("a");
+    complete(&mut bench, id, ALL);
+    bench.start(id, Order::Trash);
+    bench.until("one photo less", |library| {
+        library.photos().len() == 1 && library.take_outcome().is_some()
+    });
+    bench.is_rid_of(id);
+}
+
+/// The JPEG has no pieces. With its RAW it has, until that goes.
+#[test]
+fn a_raw_that_joins_its_jpeg_has_pieces_until_it_goes() {
+    let mut bench = opened(&["b"]);
+    fs::write(bench.path("a.jpg"), "a").unwrap();
+    fs::write(bench.path("a.xmp"), sidecar("+0.50")).unwrap();
+    bench.library.refocused();
+    bench.until("two photos", |library| library.photos().len() == 2);
+    let id = bench.id("a");
+    bench.until("the JPEG", |library| look_at(library, id).is_some());
+    assert!(!bench.library.has_pieces(id, Look::Edited));
+
+    fs::write(bench.path("a.cr3"), "a").unwrap();
+    assert!(bench.library.read_again());
+    bench.until("one photo of both", |library| {
+        library.photos().len() == 2 && library.photos()[0].paired.len() == 1
+    });
+    assert_eq!(bench.id("a"), id);
+    complete(&mut bench, id, ALL);
+
+    fs::remove_file(bench.path("a.cr3")).unwrap();
+    assert!(bench.library.read_again());
+    bench.until("the JPEG alone", |library| {
+        library.photos().len() == 2 && library.photos()[0].paired.is_empty()
+    });
+    assert_ne!(bench.id("a"), id);
+    bench.is_rid_of(id);
+}
+
+/// Nobody may look at it again, so its helper would keep the old file for a while.
+#[test]
+fn the_helper_of_a_photo_that_was_left_ends_when_its_file_changes() {
+    let mut bench = opened(&["a", "b"]);
+    let (id, other) = (bench.id("a"), bench.id("b"));
+    complete(&mut bench, id, ALL);
+    look_at(&mut bench.library, other);
+    let before = bench.library.states[&id].file_revision;
+    fs::write(bench.path("a.cr3"), "another photo").unwrap();
+    assert!(bench.library.tools.closeups.get(id).is_some());
+    assert!(bench.library.read_again());
+    let mut is_kept = true;
+    bench.until("another file", |library| {
+        is_kept = library.tools.closeups.get(id).is_some();
+        library.states[&id].file_revision > before
+    });
+    assert!(!is_kept);
 }
 
 /// The sidecar that asks for it, or not.

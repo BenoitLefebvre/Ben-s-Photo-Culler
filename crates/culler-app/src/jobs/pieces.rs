@@ -156,6 +156,10 @@ impl Area {
         }
     }
 
+    pub fn count(&self) -> usize {
+        self.columns.len() * self.rows.len()
+    }
+
     pub fn keys(&self, photo: PhotoId, wish: &Wish) -> impl Iterator<Item = PieceKey> + use<> {
         let (columns, Wish { revision, by, .. }) = (self.columns.clone(), *wish);
         self.rows.clone().flat_map(move |row| {
