@@ -161,8 +161,9 @@ impl Ratings {
             if known.load == Load::Loaded {
                 known.note_replaced(raw);
             }
-            // That was given for the JPEG.
-            self.add_change(raw, &change, Given::Unclear);
+            // That was given for the JPEG. With what the sidecar has to say for it: as a
+            // rule it is the same file.
+            self.add_bound(raw, &change, track.expected, Given::Unclear);
         }
         // Its sidecar is read again, to compare them, and since it can have changed.
         self.reload(raw);

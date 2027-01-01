@@ -556,7 +556,7 @@ impl Ratings {
             SidecarEvent::Saved { .. } => {
                 track.exists = true;
                 if is_newest {
-                    track.expected = Expected::default();
+                    track.forget_expected();
                     let asked = std::mem::take(&mut track.sent);
                     track.update_shown();
                     if let Some(Lost { change: lost, .. }) = self.lost.get_mut(&primary) {
@@ -604,15 +604,19 @@ impl Ratings {
                     if let Some(on_disk) = &on_disk {
                         remove_settled(&mut change, on_disk);
                     }
-                    // Another app was faster. That is no fault of the file.
-                    let mut newer = Change::default();
+                    // Another app was faster. That is no fault of the file. What was
+                    // left out is told, not what the user may have given since.
+                    let mut old = overtaken.clone();
+                    if let Some(on_disk) = &on_disk {
+                        remove_settled(&mut old, on_disk);
+                    }
                     if overtaken.rating.is_some() {
-                        newer.rating = change.rating.take();
+                        change.rating = None;
                     }
                     if overtaken.label.is_some() {
-                        newer.label = change.label.take();
+                        change.label = None;
                     }
-                    tell(&mut self.news, &mut self.lost, &primary, &newer, OVERTAKEN);
+                    tell(&mut self.news, &mut self.lost, &primary, &old, OVERTAKEN);
                     if change != Change::default() || overtaken == Change::default() {
                         self.news.errors.push(error_line(&primary, &message));
                         lose(
@@ -626,7 +630,7 @@ impl Ratings {
                     }
                 }
                 if is_newest {
-                    track.expected = Expected::default();
+                    track.forget_expected();
                     track.sent = Change::default();
                     self.news.refused.push(primary.clone());
                 }

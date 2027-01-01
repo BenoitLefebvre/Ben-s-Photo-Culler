@@ -545,13 +545,20 @@ impl Shared {
                     (Some(written), failed)
                 }
                 Err(problem) => {
-                    let failed = Failed {
-                        change: match save.failed {
-                            Some(earlier) => merged(&earlier.change, &save.change),
-                            None => save.change,
-                        },
-                        message: message("The change to", &path, "was not saved", &problem),
+                    // What another app was faster than keeps that reason, unless a
+                    // newer change of the same part has failed now.
+                    let earlier = save.failed.unwrap_or_else(|| Failed {
+                        change: Change::default(),
+                        message: String::new(),
                         overtaken: Change::default(),
+                    });
+                    let mut overtaken = earlier.overtaken;
+                    overtaken.rating = overtaken.rating.filter(|_| save.change.rating.is_none());
+                    overtaken.label = overtaken.label.filter(|_| save.change.label.is_none());
+                    let failed = Failed {
+                        change: merged(&earlier.change, &save.change),
+                        message: message("The change to", &path, "was not saved", &problem),
+                        overtaken,
                     };
                     let content = guarded(|| disk::read(&path, self.empty_age)).ok();
                     // This save has changed nothing of it.
@@ -938,6 +945,38 @@ mod tests {
         let on_disk = on_disk.unwrap();
         assert_eq!(on_disk.rating, Some(Rating::Stars(2)));
         assert_eq!(on_disk.label, Some(Label::Red));
+    }
+
+    /// The label that came with the overtaken rating is changed again, and that fails.
+    #[test]
+    fn what_was_overtaken_is_still_named_when_a_later_save_fails() {
+        let folder = tempfile::tempdir().unwrap();
+        let p = Paused::at_commit(&folder);
+        fs::write(
+            p.path(),
+            culler_xmp::apply(None, &rate(2), "2026", "CR3").unwrap(),
+        )
+        .unwrap();
+        let unrated = Expected {
+            rating: Some(None),
+            label: None,
+        };
+        let both = merged(&rate(5), &set_label(Label::Red));
+        p.store.save_if(ID, p.path(), owner(), both, unrated);
+        p.await_step();
+        let newest = p.save(set_label(Label::Blue));
+        p.go_on();
+        p.await_step();
+        p.break_save();
+        p.go_on();
+        let event = p.next();
+        let SidecarEvent::Failed {
+            change, overtaken, ..
+        } = event
+        else {
+            panic!("expected a failure, got {event:?}")
+        };
+        assert_eq!((change, overtaken), (newest, rate(5)));
     }
 
     /// The user rates the photo again while the bound change waits.
