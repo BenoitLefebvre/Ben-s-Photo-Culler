@@ -128,6 +128,8 @@ if [ -n "$windows" ]; then
         -DCMAKE_CXX_FLAGS_RELEASE="-O2 -clang:-O2 -DNDEBUG")
     mkdir -p "$out/bin"
     cp "$llvm/bin/libomp.dll" "$out/bin/"
+    omp=$out/bin/libomp.dll
+    origin="as built by the LLVM project, from the LLVM that the build computer has installed"
     version=$("$llvm/bin/clang-cl" --version)
 else
     zlib=libz.a jpeg=libjpeg.a
@@ -135,14 +137,22 @@ else
     version=$(clang --version)
     library=$(clang -print-file-name=libomp.so.5)
     [ ! -f "$library" ] || cp -L "$library" "$out/lib/"
+    omp=$out/lib/libomp.so.5
+    package=$(dpkg -S "$(readlink -f "$library")" 2>/dev/null | cut -d: -f1) || package=
+    origin="as built by Ubuntu, from its package ${package:-libomp5} $(dpkg-query -W -f '${Version}' "${package:-libomp5}" 2>/dev/null)"
 fi
 version=$(sed -n 's/.*clang version \([0-9.]*\).*/\1/p' <<<"$version")
+# The one library that is not built here: it comes ready with the compiler of
+# the build computer. So the log and the package say exactly which one it is.
+[ -f "$omp" ] || fail "the OpenMP library was not found"
+omp_sum=$(sha256sum "$omp" | cut -d' ' -f1)
+echo "OpenMP library: $(basename "$omp") $version, $origin, SHA-256 $omp_sum"
 llvm_text=openmp/LICENSE.TXT
 fetch fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4 \
     "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-20.1.8/$llvm_text"
 mkdir -p "$out/licenses/libomp"
 cp "$out/downloads/LICENSE.TXT" "$out/licenses/libomp/"
-about[${#about[@]}]="libomp $version, Apache-2.0 WITH LLVM-exception AND NCSA, https://github.com/llvm/llvm-project/releases/tag/llvmorg-$version"
+about[${#about[@]}]="libomp $version, Apache-2.0 WITH LLVM-exception AND NCSA, https://github.com/llvm/llvm-project/releases/tag/llvmorg-$version ($origin; SHA-256 as it came: $omp_sum)"
 build libraw "$here/native" ${options[@]+"${options[@]}"} -DSOURCE="$prefix/work/libraw" \
     -DZLIB_LIBRARY="$prefix/lib/$zlib" -DJPEG_LIBRARY="$prefix/lib/$jpeg"
 

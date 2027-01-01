@@ -116,6 +116,9 @@ about() {
     [ $system != windows ] ||
         printf '\n%s\n' "The programs and libraries contain the C and C++ runtime of Microsoft's compiler."
 } >"$licenses/Libraries.txt"
+# The one library that native.sh does not build: the log says which it is, also
+# when the libraries were kept from an earlier run.
+echo "OpenMP library: $(about libomp)"
 
 repository=$(sed -n 's/^const REPOSITORY: &str = "\(.*\)";$/\1/p' crates/culler-app/src/update.rs)
 [ -n "$repository" ] || fail "update.rs does not name the repository"

@@ -133,8 +133,9 @@ System Settings, Privacy & Security.
 ## Windows and Linux
 
 GitHub builds these: `.github/workflows/build.yml` runs on branches named
-`lane-port-*`, or when started by hand, and keeps the packages for 14 days with the
-run. Nothing is signed.
+`lane-port-*`, or when started by hand, and keeps the package for Linux for 3 days
+with the run. The one for Windows is built, checked and started there, but not kept
+until the file work is proven on Windows. Nothing is signed.
 
 - `native.sh` builds the C libraries from their official sources, each in a fixed
   version and with its SHA-256 checked. libheif is as small as in the app for macOS.
@@ -154,5 +155,12 @@ they are built on the oldest one that GitHub has. On Windows, the runtime of
 Microsoft's compiler is inside the programs and libraries: the GPL does not let a
 package bring it as DLLs. For the same reason LibRaw uses LLVM's OpenMP library there,
 `libomp.dll`, and not Microsoft's.
+
+The OpenMP library is the one part that is not built here from a fixed source. It
+comes ready with the compiler of the build computer: on Windows from the LLVM that
+GitHub has installed there, on Linux from Ubuntu's package, which Ubuntu builds with
+its own changes. The build log prints its version and SHA-256, and `Libraries.txt`
+in the package says the same and where it is from. The text of its license is that
+of LLVM 20.1.8, whatever the version.
 
 To put in another build of a library, see `Licenses/Sources.txt` in the package.
