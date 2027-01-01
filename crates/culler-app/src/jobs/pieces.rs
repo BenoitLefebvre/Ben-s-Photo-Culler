@@ -6,6 +6,7 @@
 //! part. So nothing has to be dropped when the user moves on.
 
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +29,8 @@ pub(crate) const SIDE: u32 = 512;
 /// How long a photo stays unpacked after it was last asked for, so that zooming out
 /// and in again takes no time.
 const IDLE: Duration = Duration::from_secs(2);
+/// How long nothing is tried for a view for which the system had no memory.
+const SHORT_OF_MEMORY: Duration = Duration::from_secs(5);
 /// How long the view rests before anything is made around it.
 pub(crate) const AT_REST: Duration = Duration::from_millis(150);
 
@@ -91,11 +94,11 @@ pub(crate) struct Pixels {
 }
 
 impl Pixels {
-    /// Copies them. Panics if the system has no memory left.
-    pub fn new(width: u32, height: u32, from: &[u8]) -> Self {
-        let mut rgb = MmapMut::map_anon(from.len()).expect("no memory for a piece");
+    /// Copies them. Fails if the system has no memory left.
+    pub fn new(width: u32, height: u32, from: &[u8]) -> io::Result<Self> {
+        let mut rgb = MmapMut::map_anon(from.len())?;
         rgb.copy_from_slice(from);
-        Self { width, height, rgb }
+        Ok(Self { width, height, rgb })
     }
 }
 
@@ -175,6 +178,8 @@ struct State {
     wish: Option<Wish>,
     /// For this, there was no room in memory to make what is around it.
     no_room_for: Option<Wish>,
+    /// For this, the system had no memory at that moment.
+    no_memory_for: Option<(Wish, Instant)>,
     has_ended: bool,
 }
 
@@ -217,6 +222,24 @@ impl Closeup {
     /// Whether what is around this can be made. Else it would be tried in each frame.
     pub fn has_room_around(&self, wish: &Wish) -> bool {
         self.lock().no_room_for.as_ref() != Some(wish)
+    }
+
+    /// Notes that the system has no memory for what is on screen now.
+    pub fn note_lack_of_memory(&self) {
+        let mut state = self.lock();
+        state.no_memory_for = state.wish.map(|wish| (wish, Instant::now()));
+    }
+
+    /// Whether that was so a moment ago. It is tried again later, or once something
+    /// else is on screen.
+    pub fn lacks_memory_for(&self, wish: &Wish) -> bool {
+        let lack = self.lock().no_memory_for;
+        lack.is_some_and(|(of, since)| of == *wish && since.elapsed() < SHORT_OF_MEMORY)
+    }
+
+    /// Nobody looks at it closely any more.
+    pub fn leave(&self) {
+        self.lock().wish = None;
     }
 
     pub fn is_kept(&self) -> bool {
@@ -305,7 +328,7 @@ impl Closeups {
     pub fn leave_all_but(&self, photos: &[PhotoId]) {
         for (photo, closeup) in &*self.lock() {
             if !photos.contains(photo) {
-                closeup.lock().wish = None;
+                closeup.leave();
             }
         }
     }
@@ -402,7 +425,8 @@ impl Tools {
         let Some(closeup) = self.closeups.get(job.photo) else {
             return Ok(());
         };
-        if !closeup.is_kept() {
+        // It may have been left while this waited.
+        if !closeup.is_kept() && closeup.is_asked_for() {
             let about = closeup.kept.keep();
             let about = about.map_err(|error| trouble(job, error))?;
             closeup.lock().about = Some(Arc::new(about));
@@ -638,7 +662,10 @@ impl Tools {
             visible: Rect::NOTHING,
         };
         let keys = pieces_of(&read.job, job.photo, &wish);
-        Ok(keys.map(|key| cut(&image, part, key, size)).collect())
+        let pieces = keys.map(|key| cut(&image, part, key, size));
+        pieces
+            .collect::<io::Result<_>>()
+            .map_err(|_| Trouble::NoMemory)
     }
 
     fn show_pieces(&self, mut pieces: Vec<Piece>, claimed: &Mutex<HashSet<PieceKey>>) {
@@ -669,6 +696,9 @@ pub(crate) enum Trouble {
     Ended,
     /// The file is not the one that the folder scan found.
     Changed,
+    /// The system has none for more pieces now. An image with every pixel would take
+    /// far more.
+    NoMemory,
     Problem(Problem),
 }
 
@@ -735,7 +765,7 @@ fn rectangles(pieces: &[PieceKey], (width, height): (u32, u32)) -> Vec<Frame> {
 }
 
 /// Cuts one piece out of a `part` of a photo of this `size`.
-fn cut(image: &PixelBuf, part: Frame, key: PieceKey, size: (u32, u32)) -> Piece {
+fn cut(image: &PixelBuf, part: Frame, key: PieceKey, size: (u32, u32)) -> io::Result<Piece> {
     let span = |at: u32, length: u32, start: u32, limit: u32| {
         let (low, high) = (at * SIDE, ((at + 1) * SIDE).min(length));
         let around = low.saturating_sub(1).max(start)..(high + 1).min(limit);
@@ -749,7 +779,7 @@ fn cut(image: &PixelBuf, part: Frame, key: PieceKey, size: (u32, u32)) -> Piece 
         let at = |column: u32| (line + (column - part.left) as usize) * 3;
         rgb.extend_from_slice(&image.rgb[at(columns.start)..at(columns.end)]);
     }
-    Piece {
+    Ok(Piece {
         key,
         size,
         place: Frame {
@@ -758,9 +788,9 @@ fn cut(image: &PixelBuf, part: Frame, key: PieceKey, size: (u32, u32)) -> Piece 
             width,
             height,
         },
-        image: Arc::new(Pixels::new(columns.len() as u32, rows.len() as u32, &rgb)),
+        image: Arc::new(Pixels::new(columns.len() as u32, rows.len() as u32, &rgb)?),
         group: 0,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -835,7 +865,7 @@ mod tests {
             height: part.height,
             rgb: (0..part.width * part.height).flat_map(pixel).collect(),
         };
-        let cut = |place| cut(&image, part, keys(&[place])[0], size);
+        let cut = |place| cut(&image, part, keys(&[place])[0], size).unwrap();
         let inner = cut((1, 0));
         assert_eq!((inner.place.left, inner.place.width), (512, 512));
         // At the top there is none.

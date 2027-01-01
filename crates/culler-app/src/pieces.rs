@@ -222,11 +222,9 @@ mod tests {
                 width: 4.min(width - left),
                 height: 4,
             },
-            image: Arc::new(Pixels::new(
-                to - from,
-                4,
-                &colors.flatten().collect::<Vec<_>>(),
-            )),
+            image: Arc::new(
+                Pixels::new(to - from, 4, &colors.flatten().collect::<Vec<_>>()).unwrap(),
+            ),
             group,
         })
     }

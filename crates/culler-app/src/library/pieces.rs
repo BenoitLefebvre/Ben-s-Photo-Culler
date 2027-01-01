@@ -87,6 +87,7 @@ impl Library {
             visible,
         };
         let has_failed = state.failed.contains_key(&PIECES);
+        let mut lacks_memory = false;
         if has_failed {
             let fault = self.folder_fault.clone();
             let fault = fault.unwrap_or_else(|| "the photo cannot be read now".into());
@@ -95,6 +96,7 @@ impl Library {
         let closeup = self.closeup(id, index, may_ask && !has_failed);
         if let Some(closeup) = &closeup {
             closeup.ask(wish);
+            lacks_memory = closeup.lacks_memory_for(&wish);
             if !closeup.is_kept() {
                 self.request(id, index, Task::Keep, true);
             }
@@ -131,6 +133,10 @@ impl Library {
         let Some(closeup) = closeup.filter(|closeup| closeup.is_kept() && close.is_next) else {
             return close;
         };
+        if lacks_memory && !close.is_complete {
+            close.shortcoming = Some("not enough memory".into());
+            return close;
+        }
         if !closeup.has_room_around(&wish) || self.tools.queue.others_wait(id) {
             is_ring_due = false;
         }
@@ -162,11 +168,8 @@ impl Library {
             size: source.size,
             modified: source.modified,
         };
-        let dimensions = state.metadata.as_ref().map(|metadata| metadata.dimensions);
-        let pixels = dimensions.map_or(0.0, |(width, height)| width as f32 * height as f32);
-        let pixels = if pixels > 0.0 { pixels } else { MOST_PIXELS };
         let kept = self.tools.decoder.kept(&source.path, stamp);
-        let bytes = (pixels * MOSAIC) as usize;
+        let bytes = self.bytes_unpacked(id) as usize;
         let tools = &self.tools;
         Some(tools.look_closely(id, state.file_revision, kept, bytes))
     }
@@ -184,6 +187,32 @@ impl Library {
             }
     }
 
+    /// What its helper keeps in memory, whatever is cropped: all of the sensor.
+    pub(crate) fn bytes_unpacked(&self, id: PhotoId) -> f32 {
+        let metadata = self
+            .states
+            .get(&id)
+            .and_then(|state| state.metadata.as_ref());
+        let (width, height) = metadata.map_or((0, 0), |metadata| metadata.dimensions);
+        let pixels = width as f32 * height as f32;
+        MOSAIC * if pixels > 0.0 { pixels } else { MOST_PIXELS }
+    }
+
+    /// The photo is shown, but not closely any more. It stays unpacked for a moment,
+    /// and nothing more is made of it.
+    pub(crate) fn leave_closeup(&self, id: PhotoId) {
+        if let Some(closeup) = self.tools.closeups.get(id) {
+            closeup.leave();
+        }
+    }
+
+    /// Whether pieces of it are still made, for tests.
+    #[doc(hidden)]
+    pub fn is_looked_at_closely(&self, id: PhotoId) -> bool {
+        let closeup = self.tools.closeups.get(id);
+        closeup.is_some_and(|closeup| closeup.is_asked_for())
+    }
+
     /// Nobody looks at any photo closely from now on.
     pub(crate) fn end_closeups(&mut self) {
         self.tools.closeups.end_all();
@@ -191,6 +220,7 @@ impl Library {
 
     pub(super) fn apply_closeup(&mut self, job: &Job, result: Result<(), Trouble>) -> bool {
         self.tools.queue.received(job);
+        let is_doubtful = self.is_doubtful(job.photo, result.is_err());
         let Some(state) = self.states.get_mut(&job.photo) else {
             return false;
         };
@@ -204,6 +234,17 @@ impl Library {
         let problem = match result {
             Ok(()) => return true,
             Err(Trouble::Ended) => return true,
+            // Not the photo's fault, but of where it was before the app moved it. The
+            // helper knows the new place, and the window asks for what it shows.
+            Err(_) if job.source.path != state.source.path => return true,
+            // Once it has been moved, it is asked for again.
+            Err(_) if is_doubtful => return false,
+            Err(Trouble::NoMemory) => {
+                if let Some(closeup) = self.tools.closeups.get(job.photo) {
+                    closeup.note_lack_of_memory();
+                }
+                return true;
+            }
             Err(Trouble::Changed) => {
                 // It is looked at again once the folder watch has told of that.
                 if let Some(watch) = &self.watch {

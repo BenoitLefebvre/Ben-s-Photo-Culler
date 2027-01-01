@@ -144,6 +144,8 @@ fn zoomed_in_an_edited_photo_gets_pieces_with_its_edits() {
     window.press(Key::Z);
     window.harness.run_steps(2);
     assert!(!window.app().has_all_pieces(id));
+    // And nothing more is made of it.
+    assert!(!window.app().library.is_looked_at_closely(id));
 }
 
 #[test]

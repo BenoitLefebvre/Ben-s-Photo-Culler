@@ -593,10 +593,11 @@ impl Queue {
     }
 
     /// Whether the photo that the user looks at waits, and is another one than
-    /// that of `job`.
+    /// that of `job`. Unpacking it does not count, which runs beside all others.
     pub fn is_in_the_way(&self, job: &Job) -> bool {
         let state = self.lock();
-        let first = state.waiting.first_key_value();
+        let mut waiting = state.waiting.iter();
+        let first = waiting.find(|(_, waiting)| waiting.job.task != Task::Keep);
         first.is_some_and(|(order, first)| order.0 == Rank::Focused && first.job.photo != job.photo)
     }
 
@@ -1054,6 +1055,18 @@ mod tests {
             assert_eq!(done, expected, "{workers}");
             assert_all_ended(&queue);
         }
+    }
+
+    /// That runs beside a large image, which would begin again for nothing.
+    #[test]
+    fn a_photo_to_be_unpacked_is_in_nobodys_way() {
+        let queue = Queue::new(8);
+        queue.prioritize(Some(PhotoId(1)), &ids(&[2]), &[]);
+        queue.put(job(1, Task::Keep), true);
+        assert!(!queue.is_in_the_way(&job(2, RAW_LARGE)));
+        queue.put(job(1, RAW_LARGE), true);
+        assert!(queue.is_in_the_way(&job(2, RAW_LARGE)));
+        assert!(!queue.is_in_the_way(&job(1, RAW_LARGE)));
     }
 
     #[test]

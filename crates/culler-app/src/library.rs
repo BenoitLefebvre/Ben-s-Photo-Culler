@@ -539,7 +539,7 @@ impl Library {
     ) {
         // Among thumbnails, only the details of the focused photo may need it, and
         // in the filmstrip its neighbors.
-        if self.show(focused, visible, near, near) && !visible.is_empty() {
+        if self.show(focused, visible, near, near, &[]) && !visible.is_empty() {
             let beside = near.iter().filter(|id| visible.contains(id));
             let kept: Vec<_> = beside.chain(&focused).copied().collect();
             self.tools.queue.drop_large_developing(&kept);
@@ -554,16 +554,18 @@ impl Library {
         others: &[PhotoId],
         sharp: &[PhotoId],
     ) {
-        self.show(focused, others, &[], sharp);
+        self.show(focused, others, &[], sharp, sharp);
     }
 
-    /// Whether this is news.
+    /// Pieces are made only of `focused` and the photos `closely` looked at. Returns
+    /// whether this is news.
     fn show(
         &mut self,
         focused: Option<PhotoId>,
         visible: &[PhotoId],
         near: &[PhotoId],
         with_full: &[PhotoId],
+        closely: &[PhotoId],
     ) -> bool {
         let is_same = (focused, visible, near) == (self.focused, &self.visible[..], &self.near[..]);
         // Before the queue learns of it, so that it knows how much room there is.
@@ -577,7 +579,7 @@ impl Library {
                 images.set_shown(on_screen, near.iter().copied());
             }
         });
-        let closely: Vec<_> = focused.iter().chain(with_full).copied().collect();
+        let closely: Vec<_> = focused.iter().chain(closely).copied().collect();
         self.tools.closeups.leave_all_but(&closely);
         if is_same {
             return false;

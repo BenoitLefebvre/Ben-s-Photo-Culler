@@ -381,6 +381,7 @@ pub fn paint(
     let has_pieces = app.library.has_pieces(id, app.look);
     if !has_pieces || !wants_full || !images.has_room {
         app.loupe.pieces.clear();
+        app.library.leave_closeup(id);
     }
     if !wants_full || images.large == ImageState::Loading {
         app.loupe.full.clear();

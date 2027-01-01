@@ -414,7 +414,7 @@ mod tests {
                 width: 1,
                 height: 1,
             },
-            image: Arc::new(Pixels::new(1, 1, &vec![0; bytes])),
+            image: Arc::new(Pixels::new(1, 1, &vec![0; bytes]).unwrap()),
             group: 0,
         })
     }

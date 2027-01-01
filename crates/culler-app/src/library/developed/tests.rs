@@ -40,6 +40,13 @@ pub(in crate::library) struct Held {
     /// What the helpers of photos that are looked at closely were asked for: to
     /// unpack one, or for parts in averages of so many. Each has its own number.
     pub closely: Mutex<Vec<(usize, Option<u32>)>>,
+    /// Which parts, without the small ones for the noise.
+    pub parts: Mutex<Vec<(usize, Frame)>>,
+    /// While set, these helpers hang, until they are ended.
+    pub holds_helpers: AtomicBool,
+    /// How many of them read a part now, and how many did at once at most.
+    reading: AtomicUsize,
+    pub most_reading: AtomicUsize,
     /// Those of them that were ended.
     pub ended: Mutex<Vec<usize>>,
     /// What the next one asked says.
@@ -59,6 +66,15 @@ impl KeptStandIn {
             return Err(KeepError::Ended);
         }
         self.held.closely.lock().unwrap().push((self.number, by));
+        let start = Instant::now();
+        while self.held.holds_helpers.load(Ordering::SeqCst) {
+            if self.held.ended.lock().unwrap().contains(&self.number) {
+                return Err(KeepError::Ended);
+            }
+            // So that a test in which the window waits for this fails, and ends.
+            assert!(start.elapsed() < Duration::from_secs(30), "nobody let go");
+            thread::sleep(Duration::from_millis(1));
+        }
         self.held.trouble.lock().unwrap().take().map_or(Ok(()), Err)
     }
 }
@@ -79,7 +95,14 @@ impl Kept for KeptStandIn {
         by: u32,
         multipliers: [f32; 3],
     ) -> Result<Vec<Sensor>, KeepError> {
-        self.note(Some(by))?;
+        let now = self.held.reading.fetch_add(1, Ordering::SeqCst) + 1;
+        self.held.most_reading.fetch_max(now, Ordering::SeqCst);
+        if let [frame] = frames {
+            self.held.parts.lock().unwrap().push((self.number, *frame));
+        }
+        let noted = self.note(Some(by));
+        self.held.reading.fetch_sub(1, Ordering::SeqCst);
+        noted?;
         let read = |frame: &Frame| {
             let (width, height) = (frame.width / by, frame.height / by);
             let level = |at: u32| (4000 + 10 * (frame.left + at % width * by)) as u16;
@@ -113,6 +136,12 @@ impl Held {
     pub fn open(&self) {
         self.is_open.store(true, Ordering::SeqCst);
         self.holds_measuring.store(false, Ordering::SeqCst);
+        self.holds_helpers.store(false, Ordering::SeqCst);
+    }
+
+    /// Makes helpers hang from now on, or lets them go on.
+    pub fn hold_helpers(&self, holds: bool) {
+        self.holds_helpers.store(holds, Ordering::SeqCst);
     }
 
     fn measured(&self) -> usize {
@@ -296,7 +325,7 @@ impl Bench {
 
     /// Orders work on the files of a photo.
     #[track_caller]
-    fn start(&mut self, id: PhotoId, order: Order) {
+    pub fn start(&mut self, id: PhotoId, order: Order) {
         self.library
             .prepare_files(&[id], order, OnClash::Skip)
             .unwrap();

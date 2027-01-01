@@ -12,7 +12,7 @@ use super::{inspect, loupe_bar, marks, photo_menu, status};
 use crate::app::{Around, CullerApp, Pane};
 use crate::command::Command;
 use crate::compare::{COUNTS, FRAME, Widths, arrange, fit_line, image_area, sharp};
-use crate::jobs::{FOR_PIECES, FULL_RAW, MOSAIC, MOST_FOR_FULL};
+use crate::jobs::{FOR_PIECES, FULL_RAW, MOST_FOR_FULL};
 use crate::library::Size;
 use crate::theme;
 use crate::zoom::View;
@@ -256,7 +256,8 @@ fn limit_full_images(
                 return (pixels * 3.0, pixels * (FULL_RAW as f32 - 3.0));
             }
             let seen = pane.view.map_or(0.0, |view| view.visible().area());
-            (pixels * (MOSAIC + 3.0 * seen), FOR_PIECES as f32)
+            let unpacked = app.library.bytes_unpacked(pane.id);
+            (unpacked + pixels * 3.0 * seen, FOR_PIECES as f32)
         })
         .collect();
     let sizes: Vec<_> = (shown.iter())
