@@ -58,12 +58,15 @@ impl World {
             ..TitleBar::default()
         }
         .at_zoom(SMALL.0 / size.0);
-        window.harness.set_size(vec2(size.0, size.1));
         window.harness.set_pixels_per_point(scale);
+        window.harness.step();
+        window.harness.set_size(vec2(size.0, size.1));
         window.app().check_at_launch();
         window.app().open(fixture.folder.path().to_owned());
         window.until("the photos", |app| app.library.progress() == (2, 2));
         window.harness.run();
+        let shown = window.harness.ctx.content_rect().size();
+        assert_eq!(shown, vec2(size.0, size.1));
         window
     }
 
@@ -385,6 +388,24 @@ fn keys_do_nothing_to_photos_while_the_menu_is_open() {
     window.press(Key::Escape);
     window.press(Key::Num3);
     assert_eq!(window.rating("a"), Some(Rating::Stars(3)));
+}
+
+#[test]
+fn tab_goes_past_both_buttons() {
+    let fixture = photos();
+    let (_, mut window) = with_update(&fixture);
+    let mut reached = 0;
+    for _ in 0..80 {
+        window.press(Key::Tab);
+        let ctx = &window.harness.ctx;
+        let Some(id) = ctx.memory(|memory| memory.focused()) else {
+            continue;
+        };
+        reached += 1;
+        let place = ctx.read_response(id).map(|response| response.rect);
+        assert!(place.is_none_or(|place| place.top() >= 52.0), "{place:?}");
+    }
+    assert!(reached > 10, "{reached}");
 }
 
 /// As on the Mac, where the bar does not grow with the rest. Zoomed in further, there
