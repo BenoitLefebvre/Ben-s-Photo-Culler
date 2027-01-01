@@ -21,6 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use culler_core::FileKind;
+use eframe::egui::{Rect, pos2, vec2};
 use tempfile::TempDir;
 
 use super::*;
@@ -148,6 +149,29 @@ fn is_there(library: &mut Library, id: PhotoId, size: Size, look: Look) -> bool 
     }
 }
 
+/// The part of one of the largest photos on a screen of 5120 x 2880 pixels, with
+/// every pixel.
+const SEEN: Rect = Rect {
+    min: pos2(0.28, 0.33),
+    max: pos2(0.72, 0.66),
+};
+
+/// Whether all pixels that are seen of a photo are there: as pieces of an edited RAW,
+/// else in an image with all of them.
+fn is_sharp(library: &mut Library, id: PhotoId, look: Look, seen: Rect) -> bool {
+    if !library.has_pieces(id, look) {
+        return is_there(library, id, Size::Full, look);
+    }
+    let close = library.pieces(id, seen, 1, true);
+    assert_eq!(close.shortcoming, None);
+    close.is_complete
+}
+
+/// Whether the window would hold back the large images of others for this one.
+fn awaits_full(library: &Library, id: PhotoId, look: Look) -> bool {
+    !library.has_pieces(id, look) && library.is_full_missing(id, look)
+}
+
 /// The most that everything took during `work`.
 fn most(name: &str, work: impl FnOnce(&mut Full)) -> u64 {
     let mut full = Full::new();
@@ -238,7 +262,7 @@ fn look_closely(full: &mut Full, at: usize, look: Look, waits: bool) {
     let id = full.largest[at];
     let near = [full.largest[at + 1], full.largest[at - 1]];
     until(&mut full.library, |library| {
-        let is_missing = library.is_full_missing(id, look);
+        let is_missing = awaits_full(library, id, look);
         library.await_full(is_missing);
         library.set_priority(Some(id), &full.strip, &near);
         let fitted = match look {
@@ -252,10 +276,11 @@ fn look_closely(full: &mut Full, at: usize, look: Look, waits: bool) {
         for &id in &full.strip {
             is_ready &= is_there(library, id, Size::Grid, fitted);
         }
-        let is_sharp = is_there(library, id, Size::Full, look);
+        let is_sharp = is_sharp(library, id, look, SEEN);
         if is_ready && is_sharp {
             for id in near {
-                is_ready &= is_there(library, id, Size::Full, look);
+                // For these, no pieces are made ahead.
+                is_ready &= library.has_pieces(id, look) || is_there(library, id, Size::Full, look);
             }
         }
         is_sharp && (is_ready || !waits)
@@ -265,6 +290,20 @@ fn look_closely(full: &mut Full, at: usize, look: Look, waits: bool) {
 fn zoomed(full: &mut Full, waits: bool) {
     for at in 1..4 {
         look_closely(full, at, Look::Edited, waits);
+    }
+}
+
+/// Moves over an edited photo, at each place until that and what is around is there.
+fn panning(full: &mut Full) {
+    look_closely(full, 1, Look::Edited, true);
+    let id = full.largest[1];
+    for step in 0..12_u8 {
+        let by = vec2(f32::from(step) * 0.05 - 0.28, 0.0);
+        let end = Instant::now() + Duration::from_millis(500);
+        until(&mut full.library, |library| {
+            library.set_priority(Some(id), &[], &[]);
+            is_sharp(library, id, Look::Edited, SEEN.translate(by)) && Instant::now() > end
+        });
     }
 }
 
@@ -289,7 +328,7 @@ fn stepping_zoomed_in_the_strip(full: &mut Full) {
         let near = [ids[at + 1], ids[at - 1]];
         let end = Instant::now() + Duration::from_millis(300);
         until(&mut full.library, |library| {
-            let is_missing = library.is_full_missing(ids[at], Look::Edited);
+            let is_missing = awaits_full(library, ids[at], Look::Edited);
             library.await_full(is_missing);
             library.set_priority(Some(ids[at]), &full.strip, &near);
             for id in [near[0], near[1], ids[at]] {
@@ -298,7 +337,7 @@ fn stepping_zoomed_in_the_strip(full: &mut Full) {
             for &id in &full.strip {
                 is_there(library, id, Size::Grid, Look::Edited);
             }
-            is_there(library, ids[at], Size::Full, Look::Edited);
+            is_sharp(library, ids[at], Look::Edited, SEEN);
             Instant::now() > end
         });
     }
@@ -312,7 +351,7 @@ fn comparing(full: &mut Full, looks: &[Look]) {
     let ids = full.largest[..4].to_vec();
     for &look in looks {
         until(&mut full.library, |library| {
-            let awaits = ids.iter().any(|&id| library.is_full_missing(id, look));
+            let awaits = ids.iter().any(|&id| awaits_full(library, id, look));
             library.await_full(awaits);
             library.set_compared(
                 Some(ids[1]),
@@ -325,7 +364,7 @@ fn comparing(full: &mut Full, looks: &[Look]) {
                     _ => Look::Developed,
                 };
                 let is_large = is_there(library, id, Size::Large, fitted);
-                !(is_large & is_there(library, id, Size::Full, look))
+                !(is_large & is_sharp(library, id, look, SEEN))
             });
             missing.count() == 0
         });
@@ -432,6 +471,7 @@ limits! {
     stepping_through_the_filmstrip_with_the_zoom_kept: stepping_zoomed_in_the_strip;
     back_to_the_grid: back;
     a_hidden_window: hidden;
+    moving_over_an_edited_photo: panning;
     comparing_four: |full| comparing(full, &[Look::Edited]);
     comparing_four_while_the_sharpness_is_measured: comparing_and_measuring;
     switching_the_look_of_four: |full| {

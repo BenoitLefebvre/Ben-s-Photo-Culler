@@ -12,6 +12,7 @@ use culler_image::{
     Decoded, DecoderPool, FileStamp, Frame, ImageError, Measured, Metadata, Modest, Sensor,
     Sharpness, Want,
 };
+use eframe::egui::{Rect, pos2, vec2};
 
 use super::*;
 use crate::jobs::{Decoder, Kept};
@@ -285,6 +286,70 @@ fn zooming_into_the_largest_with_full_caches() {
 
 /// What the workers asked the decoder for, from when to when.
 type Calls = Arc<Mutex<Vec<(String, Instant, Option<Instant>)>>>;
+
+/// From zooming into an edited photo until the first pieces are there, and until all
+/// are. The large image is there before, as if it was looked at for a moment.
+fn zoom_into_pieces(name: &str, is_wanted: impl Fn(&Photo) -> bool) {
+    /// In physical pixels.
+    const VIEW: (f32, f32) = (2560.0, 1440.0);
+    let (mut viewer, _folder, _) = open();
+    let ids = viewer.ids(is_wanted);
+    for factor in [0.51_f32, 0.71, 1.0] {
+        let (mut first, mut all) = (Vec::new(), Vec::new());
+        for &id in ids.iter().step_by(COPIES) {
+            if !viewer.library.has_pieces(id, Look::Edited) {
+                continue;
+            }
+            viewer.library.set_priority(Some(id), &[], &[]);
+            viewer.wait(&[(id, Size::Large)]);
+            let start = Instant::now();
+            while !viewer.library.is_developed(id, Size::Large) {
+                viewer.library.image(id, Size::Large, Look::Edited);
+                viewer.library.poll();
+                assert!(start.elapsed() < Duration::from_secs(60), "not developed");
+                thread::sleep(Duration::from_millis(1));
+            }
+            let framing = viewer.library.framing(id).expect("no size");
+            let (width, height) = framing.shown_size();
+            let seen = vec2(
+                VIEW.0 / factor / width as f32,
+                VIEW.1 / factor / height as f32,
+            );
+            let seen = Rect::from_center_size(pos2(0.5, 0.5), seen.min(vec2(1.0, 1.0)));
+            let by = if factor > 0.7 { 1 } else { 2 };
+            let (start, mut is_first) = (Instant::now(), true);
+            loop {
+                viewer.library.poll();
+                let close = viewer.library.pieces(id, seen, by, true);
+                assert_eq!(close.shortcoming, None);
+                if is_first && !close.pieces.is_empty() {
+                    first.push(start.elapsed());
+                    is_first = false;
+                }
+                if close.is_complete {
+                    all.push(start.elapsed());
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(60), "too slow");
+                thread::sleep(Duration::from_millis(1));
+            }
+            viewer.library.end_closeups();
+            viewer
+                .library
+                .change_images(|images| images.retain_pieces(|_| false));
+        }
+        let percent = factor * 100.0;
+        report(&format!("{name} at {percent:.0}%, first"), first);
+        report(&format!("{name} at {percent:.0}%, all"), all);
+    }
+}
+
+#[test]
+#[ignore = "measures with the photos in CULLER_SAMPLES and the program CULLER_DECODER"]
+fn zooming_into_edited_photos() {
+    zoom_into_pieces("pieces of CR3", |photo| !is_raf(photo));
+    zoom_into_pieces("pieces of RAF", is_raf);
+}
 
 /// The usual decoder, which notes what it is asked for.
 struct Noting {
