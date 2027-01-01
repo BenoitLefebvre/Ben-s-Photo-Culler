@@ -22,7 +22,8 @@ const GAP: f32 = 12.0;
 const MORE: f32 = 24.0;
 /// For the button with the menu of the selected photos, at the right end.
 const MENU: f32 = 32.0;
-const REFRESH: f32 = 26.0;
+/// The width of each button before the path.
+const BUTTON: f32 = 26.0;
 /// How long a turn of its arrow takes, in seconds, and how long each step.
 const TURN: f64 = 1.0;
 const STEP: Duration = Duration::from_millis(33);
@@ -37,36 +38,36 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         let parent = app.parent();
         let clicked = ui.add_enabled_ui(parent.is_some(), |ui| {
             let name = "Go to the parent folder (Cmd+Up)";
-            let size = vec2(26.0, HEIGHT);
+            let size = vec2(BUTTON, HEIGHT);
             marks::button(ui, size, name, false, marks::up).clicked()
         });
         if let Some(parent) = parent.filter(|_| clicked.inner && !app.is_dismissing) {
             app.go_to(parent);
         }
+        let is_open = app.settings.last_folder.is_some();
+        ui.add_enabled_ui(is_open, |ui| refresh(ui, app));
         ui.add_space(6.0);
         // The bar above a large photo has it too.
         let has_menu = app.mode == Mode::Grid;
-        let ends = REFRESH + if has_menu { MENU } else { 0.0 };
-        let room = (ui.available_width() - ends).max(0.0);
+        let end = if has_menu { MENU } else { 0.0 };
+        let room = (ui.available_width() - end).max(0.0);
         if let Some(folder) = app.settings.last_folder.clone() {
             path(ui, app, app.tree.parts(&folder), room);
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let is_open = app.settings.last_folder.is_some();
-            ui.add_enabled_ui(is_open, |ui| refresh(ui, app));
-            if has_menu {
+        if has_menu {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // Without a selection, it still has what is about all of them.
                 let has_photos = !app.library.photos().is_empty();
                 ui.add_enabled_ui(has_photos, |ui| photo_menu::button(ui, app));
-            }
-        });
+            });
+        }
     });
 }
 
 /// Tab goes past it: there is a key for it.
 fn refresh(ui: &mut Ui, app: &mut CullerApp) {
     let name = "Refresh (Cmd+R)";
-    let (rect, response) = ui.allocate_exact_size(vec2(REFRESH, HEIGHT), Sense::CLICK);
+    let (rect, response) = ui.allocate_exact_size(vec2(BUTTON, HEIGHT), Sense::CLICK);
     let turn = match app.library.is_reading_again() {
         true => {
             ui.ctx().request_repaint_after(STEP);

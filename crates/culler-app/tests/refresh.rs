@@ -13,6 +13,7 @@ use culler_app::files::Order;
 use culler_app::library::Found;
 use culler_app::settings::View;
 use culler_app::title_bar::TitleBar;
+use culler_app::tree::Root;
 use culler_app::ui_zoom::LEAST_WINDOW;
 use culler_core::files::OnClash;
 use culler_core::{Section, Value};
@@ -23,6 +24,8 @@ use support::*;
 use window::{CMD, Window};
 
 const BUTTON: &str = "Refresh (Cmd+R)";
+const UP: &str = "Go to the parent folder (Cmd+Up)";
+const MENU: &str = "Open in another app, and more";
 const NOTHING: &str = "Folder refreshed. Nothing has changed.";
 
 fn unwatched(fixture: &Fixture) -> LibraryConfig {
@@ -818,32 +821,63 @@ fn the_button_is_gray_without_a_folder_and_not_reached_with_tab() {
     assert!(reached > 10, "{reached}");
 }
 
+/// Right of the button to the parent folder, like that one, and left of the path.
+/// Where it is.
+#[track_caller]
+fn beside_the_way_up(window: &Window) -> Rect {
+    let button = place(window, BUTTON);
+    let up = place(window, UP);
+    assert_eq!(button.left_top(), up.right_top());
+    assert_eq!(button.size(), up.size());
+    button
+}
+
 #[test]
-fn the_button_fits_at_the_right_end_of_small_windows() {
+fn the_button_stays_between_the_way_up_and_the_path() {
     let fixture = Fixture::with(&["a.png"]);
     let long = fixture.path(&"long name ".repeat(12));
     fs::create_dir(&long).unwrap();
-    fs::copy(fixture.path("a.png"), long.join("a.png")).unwrap();
-    for size in [vec2(900.0, 600.0), vec2(760.0, 520.0)] {
+    for name in ["a.png", "b.png"] {
+        fs::copy(fixture.path("a.png"), long.join(name)).unwrap();
+    }
+    for size in [vec2(900.0, 600.0), LEAST_WINDOW] {
         let mut window = Window::new(config(&fixture), size, 1.0);
+        window.harness.run_steps(4);
+        // Without a folder, there is nothing above it.
+        let button = beside_the_way_up(&window);
         window.app().open(long.clone());
-        window.until("the photo", |app| app.library.progress() == (1, 1));
-        window.press(Key::ArrowRight);
-        for is_large in [false, true] {
-            if is_large {
-                window.press(Key::Space);
+        window.until("the photos", |app| app.library.progress() == (2, 2));
+        for view in ["Grid", "Filmstrip", "Loupe", "Compare"] {
+            match view {
+                "Grid" => window.press(Key::ArrowRight),
+                "Filmstrip" => window.click("Filmstrip"),
+                "Loupe" => {
+                    window.click("Gallery");
+                    window.press(Key::Space);
+                    assert_eq!(window.app().mode, Mode::Loupe);
+                }
+                _ => {
+                    window.press(Key::Escape);
+                    window.press_with(CMD, Key::A);
+                    window.press(Key::C);
+                    assert_eq!(window.app().mode, Mode::Compare);
+                }
             }
-            let button = place(&window, BUTTON);
-            assert!((24.0..=28.0).contains(&button.width()), "{button:?}");
-            assert!(button.right() <= size.x - 4.0, "{button:?}");
-            assert!(button.right() >= size.x - 12.0, "{button:?}");
-            let up = place(&window, "Go to the parent folder (Cmd+Up)");
-            assert!((up.center().y - button.center().y).abs() < 1.0);
+            window.harness.run_steps(8);
+            assert_eq!(beside_the_way_up(&window), button, "{view}");
             let folders = window.harness.get_all_by_label_contains("long name");
-            for folder in folders {
-                let folder = folder.rect();
-                let is_in_bar = button.y_range().contains(folder.center().y);
-                assert!(!is_in_bar || folder.right() <= button.left(), "{folder:?}");
+            let in_bar = folders.map(|folder| folder.rect());
+            let in_bar = in_bar.filter(|it| button.y_range().contains(it.center().y));
+            let in_bar: Vec<_> = in_bar.collect();
+            assert!(!in_bar.is_empty(), "{view}");
+            let menu = window.harness.query_by_label(MENU).map(|menu| menu.rect());
+            let menu = menu.filter(|menu| button.y_range().contains(menu.center().y));
+            assert_eq!(menu.is_some(), window.app().mode == Mode::Grid);
+            let end = menu.map_or(size.x, |menu| menu.left());
+            assert!(end >= size.x - 44.0, "{view}: {end}");
+            for folder in in_bar {
+                assert!(folder.left() > button.right(), "{view}: {folder:?}");
+                assert!(folder.right() <= end, "{view}: {folder:?}");
             }
             window.press_with(CMD, Key::R);
             window.until_text(NOTHING);
@@ -852,6 +886,32 @@ fn the_button_fits_at_the_right_end_of_small_windows() {
             assert!(text.left() >= 0.0 && text.bottom() <= size.y, "{text:?}");
         }
     }
+}
+
+#[test]
+fn the_button_does_not_move_at_the_top_of_a_drive() {
+    let fixture = Fixture::with(&["a.png"]);
+    let below = fixture.path("below");
+    fs::create_dir(&below).unwrap();
+    let mut config = config(&fixture);
+    let drive = Root {
+        path: fixture.folder.path().to_owned(),
+        name: "Drive".into(),
+    };
+    config.volumes = Arc::new(move || vec![drive.clone()]);
+    let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+    let mut places = Vec::new();
+    for (folder, has_parent) in [(below, true), (fixture.folder.path().to_owned(), false)] {
+        window.app().open(folder);
+        window.until("the folder", |app| app.library.is_listed());
+        window.harness.run_steps(8);
+        let up = window.harness.get_by_label(UP);
+        assert_eq!(up.accesskit_node().is_disabled(), !has_parent);
+        places.push(beside_the_way_up(&window));
+    }
+    assert_eq!(places[0], places[1]);
+    window.click(BUTTON);
+    window.until_text(NOTHING);
 }
 
 #[test]
@@ -1043,7 +1103,7 @@ fn frames() {
     fs::create_dir_all(&folder).unwrap();
     let fixture = Fixture::with(&["a.png", "b.png", "c.png"]);
     for (size, name) in [(vec2(900.0, 600.0), "900"), (vec2(760.0, 520.0), "760")] {
-        let mut window = Window::new(config(&fixture), size, 2.0);
+        let mut window = Window::new(config(&fixture), size, 1.0);
         let save = |window: &mut Window, state: &str| {
             let image = window.harness.render().unwrap();
             image
@@ -1061,5 +1121,10 @@ fn frames() {
         window.harness.get_by_label(BUTTON).hover();
         window.harness.run_steps(40);
         save(&mut window, "pointed-at");
+        window.press(Key::Escape);
+        window.press(Key::ArrowRight);
+        window.press(Key::Space);
+        window.harness.run_steps(20);
+        save(&mut window, "loupe");
     }
 }
