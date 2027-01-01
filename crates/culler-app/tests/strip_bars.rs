@@ -226,6 +226,54 @@ fn the_strip_stays_when_the_filter_bar_opens_closes_or_is_dragged() {
     }
 }
 
+/// With more of them than are shown at once.
+#[test]
+fn ratings_of_a_missing_folder_leave_the_filmstrip_its_photo_and_its_keys() {
+    let fixture = Fixture::new();
+    add(&fixture, "", 20);
+    let gone = tempfile::tempdir().unwrap();
+    let ratings = (0..12).map(|number| {
+        serde_json::json!({
+            "photo": gone.path().join("Gone").join(format!("x{number:02}.jpg")),
+            "places": [], "is_copied": false, "size": 9, "modified": 0,
+            "before": null, "marks": { "rating": { "stars": 4 }, "label": null },
+        })
+    });
+    let content = serde_json::json!({ "version": 1, "ratings": ratings.collect::<Vec<_>>() });
+    let note = fixture.config.path().join("held-ratings.json");
+    fs::write(&note, content.to_string()).unwrap();
+    let mut config = fixture.window_config();
+    config.library.journal = Some(fixture.config.path().join("file-work.jsonl"));
+    config.settings.view = View::Filmstrip;
+    let mut window = Window::new(config, vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until_text("These ratings were given before the app was cut off.");
+    read(&mut window, 20);
+    let name = go_on(&mut window);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
+    let buttons = ["Forget ratings", "Copy list"];
+    let buttons = buttons.map(|name| window.harness.get_by_label(name).rect());
+    for button in buttons {
+        assert!(screen.contains_rect(button), "{button:?}");
+        assert!(button.top() >= cell(&window, &name).bottom());
+    }
+    assert!(!buttons[0].intersects(buttons[1]));
+    let (photo, thumbnail) = (large(&window), cell(&window, &name));
+    assert!(photo.height() > 100.0, "{photo:?}");
+    assert!(photo.bottom() <= thumbnail.top());
+    window.press(Key::Num3);
+    assert_eq!(window.rating(&name), Some(Rating::Stars(3)));
+    assert_eq!(window.app().library.missing_ratings().len(), 12);
+    window.click("Forget ratings");
+    window.until("the end", |app| {
+        app.library.missing_ratings().is_empty() && !note.exists()
+    });
+    window.harness.run_steps(12);
+    assert_eq!(window.selected(), std::slice::from_ref(&name));
+    assert_in_view(&window, &name);
+    assert!(large(&window).height() > photo.height());
+}
+
 fn pixels(window: &mut Window, area: Rect, is_so: impl Fn([u8; 3]) -> bool) -> usize {
     window.harness.run_ok();
     let image = window.harness.render().unwrap();

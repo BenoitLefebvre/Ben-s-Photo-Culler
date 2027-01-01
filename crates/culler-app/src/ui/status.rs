@@ -180,8 +180,9 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
         None => errors,
     };
     let note = app.unsaved.lines();
+    let missing = app.library.missing_ratings();
     let is_quiet = lines.is_empty() && notice.is_none() && leftover.is_none();
-    if is_quiet && errors.is_empty() && note.is_none() {
+    if is_quiet && errors.is_empty() && note.is_none() && missing.is_empty() {
         return;
     }
     // The note keeps its height, so that it stays in place when the errors go.
@@ -191,6 +192,7 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
     let mut closes_notice = false;
     let mut closes_errors = false;
     let mut closes_note = false;
+    let mut closes_missing = false;
     let mut decision = None;
     let panel = Panel::bottom("problems").frame(frame).show(ui, |ui| {
         ui.horizontal_top(|ui| {
@@ -212,6 +214,21 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
                     let text = |ui: &mut Ui| file_work::leftover(ui, app, leftover);
                     beside(ui, "leftover", text, |ui| {
                         decision = file_work::leftover_buttons(ui, app, leftover);
+                    });
+                }
+                if !missing.is_empty() {
+                    let text = |ui: &mut Ui| {
+                        let heading = "These ratings were given before the app was cut off. They \
+                                       are saved once the missing folder or drive is there:";
+                        ui.add(Label::new(heading).wrap());
+                        list(ui, "missing", missing, note_rows);
+                    };
+                    beside(ui, "missing", text, |ui| {
+                        let button = ui
+                            .button("Forget ratings")
+                            .on_hover_text("There is no other record of these ratings");
+                        closes_missing = is_clicked(&button);
+                        copy_button(ui, missing);
                     });
                 }
                 if !errors.is_empty() {
@@ -264,6 +281,9 @@ pub fn problems(ui: &mut Ui, app: &mut CullerApp, frame: Frame) {
         Some(file_work::Leftover::Show) => app.show_leftover(),
         Some(file_work::Leftover::Dismiss) => app.library.forget_leftover(),
         None => {}
+    }
+    if closes_missing {
+        app.library.forget_missing_ratings();
     }
     if closes_note {
         app.unsaved.dismiss();

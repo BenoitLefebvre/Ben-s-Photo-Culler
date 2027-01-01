@@ -45,9 +45,16 @@ impl Selection {
         self.visible = visible;
     }
 
-    /// `other` takes the place of `id`, which is part of it now. To be called right
+    /// `other` takes the place of `id`, which is part of it now, if that is the only
+    /// photo selected, or the last focused one while none is. To be called right
     /// before `set_visible` with a list that has only `other`.
+    ///
+    /// With more photos selected, `id` just goes: what is done to all of them would
+    /// be done to `other` too, which nobody has chosen.
     pub fn replace(&mut self, id: PhotoId, other: PhotoId) {
+        if self.selected.iter().any(|&selected| selected != id) {
+            return;
+        }
         if self.selected.remove(&id) {
             self.selected.insert(other);
         }
@@ -240,6 +247,31 @@ mod tests {
         s.replace(PhotoId(2), PhotoId(3));
         s.set_visible(list(&[0, 1, 3, 5, 6, 12]));
         assert_is(&s, 6, &[6, 12]);
+    }
+
+    /// `other` was not chosen, and the rest of the selection goes on being.
+    #[test]
+    fn a_photo_that_is_part_of_another_is_dropped_from_a_selection_of_several() {
+        for (last, focused) in [(4, 7), (7, 7)] {
+            let mut s = ten();
+            s.click(PhotoId(if last == 4 { 7 } else { 4 }));
+            s.toggle(PhotoId(last));
+            s.replace(PhotoId(4), PhotoId(2));
+            s.set_visible(list(&[0, 1, 2, 3, 5, 6, 7, 8, 9]));
+            assert_is(&s, focused, &[7]);
+        }
+    }
+
+    #[test]
+    fn with_nothing_selected_the_arrows_go_on_from_what_a_photo_is_part_of() {
+        let mut s = ten();
+        s.click(PhotoId(4));
+        s.unselect_all();
+        s.replace(PhotoId(4), PhotoId(8));
+        s.set_visible(list(&[0, 1, 2, 3, 5, 6, 7, 8, 9]));
+        assert_eq!((s.focused(), s.ids()), (None, vec![]));
+        s.move_by(1, 0, 1, false);
+        assert_is(&s, 9, &[9]);
     }
 
     #[test]

@@ -64,6 +64,7 @@ impl Library {
     /// photo and sidecar from `photos` only then.
     #[doc(hidden)]
     pub fn freeze(&mut self, photos: &[PathBuf]) -> Mover {
+        self.stop_looking_for_held();
         self.last_mover += 1;
         let number = self.last_mover;
         for primary in photos {
@@ -215,6 +216,12 @@ impl Library {
             self.heirs.push((part, raw));
         }
         self.ratings.absorb(part, raw, now);
+        // What waits is for the note now, as if the user had given it to the RAW.
+        let listed = self.ids.get(raw).and_then(|id| self.index.get(id));
+        if let Some(&index) = listed {
+            let photo = &self.photos[index];
+            self.ratings.note_waiting(raw, (photo.size, photo.modified));
+        }
         self.apply_sidecar_news();
     }
 
@@ -246,6 +253,7 @@ impl Library {
                 *from = now;
             }
         }
+        self.follow_held(&found);
         let mut lot = Lot {
             library: self,
             renewed: Vec::new(),

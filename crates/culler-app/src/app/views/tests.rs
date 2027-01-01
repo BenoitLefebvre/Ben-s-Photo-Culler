@@ -11,8 +11,10 @@ use std::time::{Duration, Instant};
 use culler_core::PhotoId;
 use culler_core::files::OnClash;
 use culler_xmp::Rating;
-use eframe::egui::{Event, Key, Modifiers};
+use eframe::egui::accesskit::Role;
+use eframe::egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::{AccessKitNode, Queryable};
 use tempfile::TempDir;
 
 use crate::app::CullerApp;
@@ -230,13 +232,28 @@ impl Desk {
     }
 
     fn press(&mut self, key: Key) {
+        self.press_with(key, Modifiers::NONE);
+    }
+
+    /// Its stars are there from then on.
+    #[track_caller]
+    fn hover_cell(&mut self, name: &str) {
+        let is_it = |node: &AccessKitNode<'_>| {
+            node.role() == Role::ListBoxOption
+                && node.label().is_some_and(|label| label.starts_with(name))
+        };
+        self.harness.get_by(is_it).hover();
+        self.harness.run_steps(3);
+    }
+
+    fn press_with(&mut self, key: Key, modifiers: Modifiers) {
         for pressed in [true, false] {
             self.harness.input_mut().events.push(Event::Key {
                 key,
                 physical_key: None,
                 pressed,
                 repeat: false,
-                modifiers: Modifiers::NONE,
+                modifiers,
             });
         }
         self.harness.step();
@@ -255,9 +272,7 @@ impl Desk {
 
     #[track_caller]
     fn assert_on_disk(&self, folder: &str, expected: &[(&str, Option<u8>)]) {
-        let expected = expected.iter();
-        let expected = expected.map(|&(name, stars)| (name.to_owned(), stars.map(Rating::Stars)));
-        assert_eq!(self.on_disk(folder), expected.collect(), "{folder}");
+        assert_eq!(self.on_disk(folder), expected_ratings(expected), "{folder}");
     }
 
     /// None since the last repair began.
@@ -267,6 +282,12 @@ impl Desk {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(self.app().library.unsaved(), []);
     }
+}
+
+fn expected_ratings(expected: &[(&str, Option<u8>)]) -> HashMap<String, Option<Rating>> {
+    let expected = expected.iter();
+    let expected = expected.map(|&(name, stars)| (name.to_owned(), stars.map(Rating::Stars)));
+    expected.collect()
 }
 
 #[test]
@@ -359,33 +380,41 @@ fn highlight_and_keys_stay_with_the_photo_that_a_repair_renames() {
 }
 
 /// A pair was to get another name, and only one of its files has it. Both halves are
-/// in the list then, and one of them is on screen.
+/// in the list then, and `c.cr3`. `None` if it does not end like that when the work
+/// fails from the `count`th name on.
+fn halves(count: usize) -> Option<(Desk, Broken)> {
+    let (broken, hook) = broken(count);
+    let names = ["a.cr3", "a.jpg", "c.cr3"];
+    let mut desk = Desk::new(&names, 2, hook, &broken.repairing);
+    let ids = desk.ids();
+    desk.start(&ids[..1], Order::Rename([(ids[0], "b".to_owned())].into()));
+    // Whatever fails is tried again at once.
+    let is_over = |app: &mut CullerApp| {
+        !app.library.is_working_on_files() && !app.library.is_repairing_files()
+    };
+    desk.until("the end", is_over);
+    desk.app().library.refocused();
+    desk.until("the second try", is_over);
+    desk.harness.run_steps(6);
+    let is_half = desk.path("in/a.cr3").exists() != desk.path("in/a.jpg").exists();
+    if desk.app().library.leftover().is_none() || !is_half {
+        return None;
+    }
+    desk.listed(3);
+    Some((desk, broken))
+}
+
 #[test]
 fn the_highlight_goes_to_the_pair_that_a_repair_brings_together() {
-    let mut halves = Vec::new();
+    let mut found = Vec::new();
     for count in 0..4 {
         for at in 0..2 {
-            let (broken, hook) = broken(count);
-            let names = ["a.cr3", "a.jpg", "c.cr3"];
-            let mut desk = Desk::new(&names, 2, hook, &broken.repairing);
-            let ids = desk.ids();
-            desk.start(&ids[..1], Order::Rename([(ids[0], "b".to_owned())].into()));
-            // Whatever fails is tried again at once.
-            let is_over = |app: &mut CullerApp| {
-                !app.library.is_working_on_files() && !app.library.is_repairing_files()
-            };
-            desk.until("the end", is_over);
-            desk.app().library.refocused();
-            desk.until("the second try", is_over);
-            desk.harness.run_steps(6);
-            let is_half = desk.path("in/a.cr3").exists() != desk.path("in/a.jpg").exists();
-            if desk.app().library.leftover().is_none() || !is_half {
+            let Some((mut desk, broken)) = halves(count) else {
                 continue;
-            }
-            desk.listed(3);
+            };
             let half = desk.ids()[at];
             desk.highlight(half);
-            halves.push(desk.highlighted());
+            found.push(desk.highlighted());
             desk.repair(&broken);
             broken.repairing.open();
             desk.settled();
@@ -396,9 +425,122 @@ fn the_highlight_goes_to_the_pair_that_a_repair_brings_together() {
             desk.assert_on_disk("in", &[("a.cr3", Some(4)), ("c.cr3", None)]);
         }
     }
-    halves.sort();
-    halves.dedup();
-    assert_eq!(halves, ["a.cr3", "a.jpg"]);
+    found.sort();
+    found.dedup();
+    assert_eq!(found, ["a.cr3", "a.jpg"]);
+}
+
+/// The rating and the highlight go the same way. Until it is saved, the note for a
+/// crash has it.
+#[test]
+fn a_rating_that_waits_while_a_repair_brings_a_pair_together_is_for_the_pair() {
+    let mut waited = Vec::new();
+    for (count, at) in (0..4).flat_map(|count| [(count, 0), (count, 1)]) {
+        let Some((mut desk, broken)) = halves(count) else {
+            continue;
+        };
+        let half = desk.ids()[at];
+        desk.highlight(half);
+        let name = desk.highlighted();
+        desk.repair(&broken);
+        desk.press(Key::Num4);
+        let note = desk.path("held-ratings.json");
+        let read = || fs::read_to_string(&note).unwrap_or_default();
+        if desk.app().library.pending_saves() > 0 {
+            desk.until("the note", |_| read().contains("\"stars\": 4"));
+            waited.push(name.clone());
+        }
+        broken.repairing.open();
+        desk.settled();
+        desk.listed(2);
+        assert_eq!(desk.highlighted(), "a.cr3", "{count}, {name}");
+        desk.assert_on_disk("in", &[("a.cr3", Some(4)), ("c.cr3", None)]);
+        desk.until("the end of the note", |_| !note.exists());
+        desk.assert_no_errors();
+        assert_eq!(desk.app().library.missing_ratings(), [""; 0]);
+    }
+    assert!(waited.iter().any(|name| name == "a.jpg"), "{waited:?}");
+}
+
+/// The JPEG and `c.cr3` are selected, but not the RAW, when a repair brings the pair
+/// together. In that very frame, no more may change than what was drawn as chosen.
+#[test]
+fn a_pair_brought_together_is_not_chosen_for_its_jpeg_beside_others() {
+    let mut tried = 0;
+    for (count, is_on_jpeg, act) in (0..4).flat_map(|count| {
+        [false, true]
+            .into_iter()
+            .flat_map(move |is| ["key", "Trash", "star"].map(|act| (count, is, act)))
+    }) {
+        let Some((mut desk, broken)) = halves(count) else {
+            continue;
+        };
+        tried += 1;
+        let what = format!("{count}, {act}, on the JPEG: {is_on_jpeg}");
+        // All fit in, so nothing scrolls away from the pointer.
+        desk.harness.set_size(vec2(1400.0, 1000.0));
+        let app = desk.app();
+        app.settings.view = View::Gallery;
+        app.settings.thumbnail_size = 130.0;
+        app.settings.auto_advance = false;
+        app.refresh();
+        let [raw, jpeg, other] = ["a.cr3", "a.jpg", "c.cr3"].map(|name| {
+            let photos = desk.app().library.photos().iter();
+            let mut found = photos.filter(|p| fs::read_to_string(&p.primary).unwrap() == name);
+            found.next().unwrap().id
+        });
+        let (first, last) = if is_on_jpeg {
+            (other, jpeg)
+        } else {
+            (jpeg, other)
+        };
+        desk.highlight(first);
+        desk.app().selection.toggle(last);
+        desk.harness.run_steps(3);
+        desk.repair(&broken);
+        let name = |app: &CullerApp| {
+            let path = &app.photo(raw).unwrap().primary;
+            path.file_stem().unwrap().to_str().unwrap().to_owned()
+        };
+        let cell = format!("{}.cr3", name(desk.app()));
+        desk.hover_cell(&cell);
+        let app = desk.app();
+        assert_eq!(app.seen_focus, app.focused_cell(), "{what}");
+        broken.repairing.open();
+        let start = Instant::now();
+        while desk.app().library.photos().len() == 3 {
+            assert!(start.elapsed() < LIMIT);
+            if desk.app().library.poll() {
+                desk.app().refresh();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        match act {
+            "key" => desk.press(Key::Num5),
+            "Trash" => {
+                desk.press_with(Key::Backspace, Modifiers::COMMAND);
+                let dialog = desk.app().files.dialog.take();
+                let asked = dialog.map(|dialog| dialog.scope().photos.clone());
+                assert_eq!(asked, (!is_on_jpeg).then(|| vec![other]), "{what}");
+            }
+            _ => {
+                desk.harness.get_by_label("5 stars (5)").click();
+                desk.harness.step();
+            }
+        }
+        if act != "star" {
+            assert_eq!(desk.highlighted(), "c.cr3", "{what}");
+        }
+        desk.settled();
+        let five = |is_so: bool| is_so.then_some(5);
+        let expected = [
+            ("a.cr3", five(act == "star")),
+            ("c.cr3", five(act == "key" && !is_on_jpeg)),
+        ];
+        assert_eq!(desk.on_disk("in"), expected_ratings(&expected), "{what}");
+        desk.assert_no_errors();
+    }
+    assert!(tried >= 6, "{tried}");
 }
 
 /// The photo on screen goes back to the folder it came from. The one that takes its

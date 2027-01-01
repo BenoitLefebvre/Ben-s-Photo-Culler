@@ -955,3 +955,31 @@ fn frames() {
         save(&mut window, "16-unreadable");
     }
 }
+
+#[test]
+fn ratings_for_a_folder_that_is_gone_stay_until_the_user_forgets_them() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let gone = tempfile::tempdir().unwrap();
+    let photo = gone.path().join("Gone").join("b.jpg");
+    let rating = serde_json::json!({
+        "photo": photo, "places": [], "is_copied": false, "size": 9, "modified": 0,
+        "before": null, "marks": { "rating": { "stars": 4 }, "label": "red" },
+    });
+    let note = fixture.config.path().join("held-ratings.json");
+    let text = serde_json::json!({ "version": 1, "ratings": [rating] });
+    fs::write(&note, text.to_string()).unwrap();
+    let mut window = Window::new(working(&fixture), vec2(900.0, 600.0), 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until_text("These ratings were given before the app was cut off.");
+    window.harness.run_ok();
+    assert!(has(&window, photo.to_str().unwrap()));
+    assert!(has(&window, "4 stars"));
+    window.app().library.dismiss_errors();
+    window.harness.run_ok();
+    window.click("Forget ratings");
+    window.until("the end", |app| {
+        app.library.missing_ratings().is_empty() && !note.exists()
+    });
+    window.harness.run_ok();
+    assert!(!has(&window, "These ratings were given"));
+}

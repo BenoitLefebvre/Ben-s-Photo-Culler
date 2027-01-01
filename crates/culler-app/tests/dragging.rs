@@ -1454,10 +1454,12 @@ fn strip(desk: &Desk, config: Config) -> Window {
 }
 
 /// Rates what is highlighted, and drags `photo` to `to` in the very next frames.
-fn rate_and_drag(window: &mut Window, photo: &str, to: Pos2) {
+/// Gives when the key was pressed.
+fn rate_and_drag(window: &mut Window, photo: &str, to: Pos2) -> Instant {
     window.harness.run_steps(30);
     let from = cell(window, photo);
     move_to(window, from);
+    let start = Instant::now();
     for pressed in [true, false] {
         window.harness.input_mut().events.push(Event::Key {
             key: Key::Num5,
@@ -1474,6 +1476,7 @@ fn rate_and_drag(window: &mut Window, photo: &str, to: Pos2) {
     window.harness.step();
     window.harness.hover_at(to);
     window.harness.step();
+    start
 }
 
 fn is_five(folder: &Path, names: &[&str]) -> bool {
@@ -1526,8 +1529,7 @@ fn a_rating_is_saved_before_a_photo_leaves_the_filmstrip_for_another_app() {
     });
     let mut window = strip(&desk, config);
     select(&mut window, &["a", "b"]);
-    let start = Instant::now();
-    rate_and_drag(&mut window, "b", OUTSIDE);
+    let start = rate_and_drag(&mut window, "b", OUTSIDE);
     while desk.system.started().is_empty() {
         assert!(start.elapsed() < LIMIT);
         window.harness.step();

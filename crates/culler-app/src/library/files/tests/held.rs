@@ -26,18 +26,66 @@ fn waits_at(at: Moment) -> (Box<Hook>, Stop) {
 impl Desk {
     /// The app is started again, and opens a folder.
     fn start_again(&mut self, folder: &str) {
+        self.start_again_with(folder, None);
+    }
+
+    /// The search for the photos of the note finds each, but nobody hears of it until
+    /// that is opened.
+    fn start_again_held(&mut self, folder: &str) -> Stop {
+        let stop = Stop::default();
+        self.stops.push(stop.clone());
+        self.start_again_with(folder, Some(stop.clone()));
+        self.until(|_| stop.is_reached().then_some(()));
+        self.until(|library| library.leftover().is_none().then_some(()));
+        stop
+    }
+
+    fn start_again_with(&mut self, folder: &str, stop: Option<Stop>) {
         self.library.shutdown();
+        self.library.unsaved_are_noted();
         let config = LibraryConfig::new("/does/not/exist".into());
         self.library = Library::new(config, Arc::new(|| {}));
         let hook = Box::new(|_, _: &Path| Ok(()));
         self.library.work_with(self.path("journal"), tools(hook));
+        if let Some(stop) = stop {
+            let note = self.library.files.held_note.as_mut().unwrap();
+            note.hold = Some(Arc::new(move || stop.wait()));
+        }
         self.library.open(self.path(folder), false);
+    }
+
+    /// Those whose photos were made with these names have 4 stars, and the others none.
+    #[track_caller]
+    fn only_rated(&self, names: &[&str]) {
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            let stars = names.contains(&name).then_some(Rating::Stars(4));
+            assert_eq!(self.stars_of(name), stars, "{name}");
+        }
+        assert_eq!(self.library.errors(), [""; 0]);
+        assert_eq!(self.library.unsaved(), []);
+    }
+
+    /// Gives photos in "in" other names, without their extension.
+    #[track_caller]
+    fn rename(&mut self, names: &[(&str, &str)]) {
+        let new = names.iter();
+        let new = new.map(|(old, new)| (self.id_in_list(&format!("in/{old}.cr3")), (*new).into()));
+        let new: HashMap<PhotoId, String> = new.collect();
+        let ids: Vec<PhotoId> = new.keys().copied().collect();
+        let outcome = self.run(&ids, Order::Rename(new.into_iter().collect()));
+        assert_eq!(outcome.failed, []);
+    }
+
+    fn id_in_list(&self, name: &str) -> PhotoId {
+        let path = self.path(name);
+        let mut photos = self.library.photos().iter();
+        photos.find(|photo| photo.primary == path).unwrap().id
     }
 
     /// The rating of the photo that was made with this name, wherever it is. It must be
     /// there once.
     fn stars_of(&self, name: &str) -> Option<Rating> {
-        let folders = ["in", "other drive"].map(|folder| self.path(folder));
+        let folders = ["in", "other drive", "Web"].map(|folder| self.path(folder));
         let folders = folders.iter().filter(|folder| folder.is_dir());
         let photos = folders.flat_map(|folder| culler_core::scan(folder, false).unwrap());
         let is_it = |photo: &Photo| {
@@ -161,6 +209,7 @@ fn killed(work: &str) -> Desk {
     // Its note must not be locked.
     let mut desk = desk;
     desk.library.shutdown();
+    desk.library.unsaved_are_noted();
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -327,15 +376,73 @@ fn a_rating_during_a_copy_is_saved_and_goes_along() {
         let outcome = desk.until(Library::take_outcome);
         assert_eq!(outcome.failed, []);
         assert_eq!(outcome.done.len(), 3);
-        assert_eq!(rating_in(&desk.path("out/c.xmp")), rate(4).rating);
-        // Its photo was copied before that.
-        println!("{has_sidecar}: {:?}", desk.names("out"));
+        for name in ["a", "b", "c"] {
+            let sidecar = desk.path(&format!("out/{name}.xmp"));
+            assert_eq!(rating_in(&sidecar), rate(4).rating, "{name}, {has_sidecar}");
+        }
         assert_eq!(desk.library.errors(), [""; 0]);
         // The copies are complete, and can be taken back, after the rating.
         desk.undo();
         desk.until(|library| (library.pending_saves() == 0).then_some(()));
         desk.undo();
         assert_eq!(desk.names("out"), [""; 0]);
+    }
+}
+
+/// The photo has no sidecar before, and all of it is copied when it gets one.
+#[test]
+fn a_rating_of_an_unrated_photo_after_its_file_was_copied_goes_along() {
+    let (hook, stop) = waits_at(Moment::Copied);
+    let mut desk = Desk::with(&["a.cr3", "b.cr3"], hook);
+    desk.stops.push(stop.clone());
+    let ids = desk.listed(2);
+    desk.start(&ids, desk.to_out(How::Copy), false);
+    desk.until(|_| stop.is_reached().then_some(()));
+    desk.library.mark(&ids[1..], rate(4));
+    desk.until(|library| (library.pending_saves() == 0).then_some(()));
+    stop.open();
+    let outcome = desk.until(Library::take_outcome);
+    assert_eq!((outcome.failed, outcome.done.len()), (vec![], 2));
+    assert_eq!(desk.names("out"), ["a.cr3", "b.cr3", "b.xmp"]);
+    assert_eq!(rating_in(&desk.path("out/b.xmp")), rate(4).rating);
+    assert_eq!(rating_in(&desk.path("in/b.xmp")), rate(4).rating);
+    assert_eq!(desk.names(".Trash"), [""; 0]);
+}
+
+/// Two photos have one sidecar, so they are copied together.
+#[test]
+fn a_rating_during_a_copy_of_photos_with_one_sidecar_goes_along() {
+    for at in [Moment::Step, Moment::Copied] {
+        let (hook, stop) = waits_at(at);
+        let mut desk = Desk::with(&[], hook);
+        desk.stops.push(stop.clone());
+        for name in ["a.cr3", "a.nef"] {
+            fs::write(desk.path("in").join(name), format!("photo {name}")).unwrap();
+        }
+        // It names neither of them.
+        let shared = culler_xmp::apply(None, &rate(1), "2026", "ARW").unwrap();
+        fs::write(desk.path("in/a.xmp"), shared).unwrap();
+        desk.library.refocused();
+        let ids = desk.listed(2);
+        let order = desk.to_out(How::Copy);
+        desk.library
+            .prepare_files(&ids, order, OnClash::Skip)
+            .unwrap();
+        let prepared = desk.until(Library::take_prepared);
+        assert_eq!(prepared.plan.units.len(), 1, "{prepared:?}");
+        assert_eq!(prepared.plan.units[0].photos.len(), 2);
+        desk.library.run_files(prepared.plan);
+        desk.until(|_| stop.is_reached().then_some(()));
+        desk.library.mark(&ids, rate(4));
+        desk.until(|library| (library.pending_saves() == 0).then_some(()));
+        stop.open();
+        let outcome = desk.until(Library::take_outcome);
+        assert_eq!((outcome.failed, outcome.done.len()), (vec![], 1));
+        assert_eq!(desk.names("out"), desk.names("in"));
+        for name in desk.names("in") {
+            let [from, to] = ["in", "out"].map(|folder| desk.path(folder).join(&name));
+            assert_eq!(fs::read(from).unwrap(), fs::read(to).unwrap(), "{name}");
+        }
     }
 }
 
@@ -376,4 +483,273 @@ fn a_second_app_leaves_the_note_of_the_first_alone() {
     for name in ["b", "c"] {
         assert_eq!(desk.stars_of(name), rate(4).rating, "{name}");
     }
+}
+
+/// While the photos of the note are looked for, the user gives them other names.
+#[test]
+fn a_rating_of_a_crash_follows_its_photo_to_another_name() {
+    for names in [
+        &[("e", "f"), ("f", "e")][..],
+        &[("d", "e"), ("e", "f"), ("f", "g")][..],
+    ] {
+        let mut desk = killed("move");
+        let stop = desk.start_again_held("in");
+        desk.listed(5);
+        desk.rename(names);
+        stop.open();
+        desk.note_is_gone();
+        desk.quiet_now();
+        println!("{names:?}: {:?}", desk.names("in"));
+        desk.only_rated(&["b", "c", "d", "e"]);
+    }
+}
+
+/// The user does the same again right after the start.
+#[test]
+fn a_rating_of_a_crash_follows_when_the_move_is_repeated_at_once() {
+    let mut desk = killed("move");
+    let stop = desk.start_again_held("in");
+    let ids = desk.listed(5);
+    let outcome = desk.run(&ids, desk.to_other_drive());
+    assert_eq!((outcome.done.len(), outcome.failed), (5, vec![]));
+    stop.open();
+    desk.note_is_gone();
+    desk.quiet_now();
+    desk.only_rated(&["b", "c", "d", "e"]);
+    assert_eq!(desk.names("in"), [""; 0]);
+}
+
+/// The answer is there, but the photo is on its way when it is heard of.
+#[test]
+fn an_answer_about_a_photo_on_its_way_waits_for_the_end() {
+    let mut desk = killed("move");
+    let search = desk.start_again_held("in");
+    let ids = desk.listed(5);
+    let mover = desk.library.freeze(&[desk.path("in/e.cr3")]);
+    search.open();
+    desk.quiet_now();
+    assert!(desk.note().contains("e.cr3"));
+    assert!(!desk.path("in/e.xmp").exists());
+    drop(mover);
+    desk.note_is_gone();
+    desk.only_rated(&["b", "c", "d", "e"]);
+    assert_eq!(desk.listed(5), ids);
+}
+
+#[test]
+fn a_rating_of_a_crash_follows_its_folder_to_another_name() {
+    let mut desk = killed("move");
+    let stop = desk.start_again_held("out");
+    let named = Order::NameFolder {
+        folder: desk.path("in"),
+        name: "Web".into(),
+    };
+    desk.library.prepare_folder(named).unwrap();
+    let prepared = desk.until(Library::take_prepared_folder);
+    assert_eq!(prepared.problem, None);
+    desk.library.run_files(prepared.plan);
+    desk.idle();
+    assert!(desk.path("Web").exists());
+    stop.open();
+    desk.note_is_gone();
+    desk.quiet_now();
+    desk.only_rated(&["b", "c", "d", "e"]);
+}
+
+#[test]
+fn a_rating_of_a_crash_follows_its_photo_to_the_trash_and_back() {
+    for is_early in [false, true] {
+        let mut desk = killed("move");
+        let stop = desk.start_again_held("in");
+        desk.listed(5);
+        let ids = ["c", "e"].map(|name| desk.id_in_list(&format!("in/{name}.cr3")));
+        assert_eq!(desk.run(&ids, Order::Trash).failed, []);
+        if is_early {
+            stop.open();
+            desk.quiet_now();
+            // It would stay there.
+            assert!(!desk.path(".Trash/c.xmp").exists());
+            assert!(desk.note().contains(".Trash/c.cr3"));
+        }
+        desk.undo();
+        stop.open();
+        desk.note_is_gone();
+        desk.quiet_now();
+        println!(
+            "{is_early}: {:?}, {:?}",
+            desk.names("in"),
+            desk.library.notice()
+        );
+        desk.only_rated(&["b", "c", "d", "e"]);
+    }
+}
+
+/// Another app puts a photo with the same name, size and nearly the same date there.
+#[test]
+fn an_answer_is_not_used_if_the_photo_was_replaced_since() {
+    let mut desk = killed("move");
+    let stop = desk.start_again_held("in");
+    fs::rename(desk.path("in/f.cr3"), desk.path("in/e.cr3")).unwrap();
+    stop.open();
+    desk.note_is_gone();
+    desk.quiet_now();
+    assert_eq!(desk.stars_of("f"), None);
+    assert_eq!(desk.errors_with("e.cr3"), 1, "{:?}", desk.library.errors());
+}
+
+/// The last rating cannot be noted, and the one before it is not taken for it.
+#[test]
+fn an_older_rating_does_not_stay_in_the_note_when_the_disk_is_full() {
+    let (hook, stop) = waits_at(Moment::Copied);
+    let mut desk = Desk::with(&["a.cr3", "b.cr3", "c.cr3"], hook);
+    desk.stops.push(stop.clone());
+    let ids = desk.listed(3);
+    desk.start(&ids, desk.to_other_drive(), false);
+    desk.until(|_| stop.is_reached().then_some(()));
+    desk.library.mark(&ids[1..], rate(4));
+    let note = desk.path(NOTE);
+    desk.until(|_| note.exists().then_some(()));
+    fs::write(desk.path("disk is full"), "").unwrap();
+    desk.library.mark(&ids[2..], rate(5));
+    desk.until(|library| (!library.errors().is_empty()).then_some(()));
+    assert!(!note.exists());
+    // Told once.
+    desk.library.mark(&ids[2..], rate(3));
+    desk.wait_a_little();
+    let errors = desk.library.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("the disk is full"), "{errors:?}");
+    // What a crash would leave now is told, but not used.
+    let folder = tempfile::tempdir().unwrap();
+    let doubtful = "held-ratings.doubtful.json";
+    fs::copy(desk.path(doubtful), folder.path().join(doubtful)).unwrap();
+    let config = LibraryConfig::new("/does/not/exist".into());
+    let mut next = Library::new(config, Arc::new(|| {}));
+    let journal = folder.path().join("journal");
+    next.work_with(journal, tools(Box::new(|_, _: &Path| Ok(()))));
+    let start = Instant::now();
+    while next.errors().is_empty() || folder.path().join(doubtful).exists() {
+        assert!(start.elapsed() < LIMIT);
+        next.poll();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let unsaved: Vec<_> = next.unsaved().into_iter().map(|u| u.change).collect();
+    assert_eq!(unsaved, [rate(4), rate(4)]);
+    // With room again, all goes on as before.
+    fs::remove_file(desk.path("disk is full")).unwrap();
+    desk.until(|_| note.exists().then_some(()));
+    let doubtful = desk.path(doubtful);
+    desk.until(|_| (!doubtful.exists()).then_some(()));
+    stop.open();
+    desk.idle();
+    desk.note_is_gone();
+    assert_eq!(desk.stars_of("b"), rate(4).rating);
+    assert_eq!(desk.stars_of("c"), rate(3).rating);
+}
+
+#[test]
+fn ratings_whose_folder_is_gone_can_be_forgotten() {
+    let mut desk = killed("move");
+    fs::rename(desk.path("in"), desk.path("elsewhere")).unwrap();
+    fs::remove_dir_all(desk.path("other drive")).unwrap();
+    desk.start_again("out");
+    desk.until(|library| library.leftover().map(|_| ()));
+    desk.library.forget_leftover();
+    for is_first in [true, false] {
+        if !is_first {
+            desk.start_again("out");
+        }
+        desk.until(|library| (library.missing_ratings().len() == 4).then_some(()));
+        let lines = desk.library.missing_ratings();
+        assert!(lines[1].contains("in/c.cr3: 4 stars"), "{lines:?}");
+    }
+    desk.library.forget_missing_ratings();
+    assert_eq!(desk.library.missing_ratings(), [""; 0]);
+    desk.note_is_gone();
+    desk.start_again("out");
+    desk.quiet_now();
+    assert_eq!(desk.library.missing_ratings(), [""; 0]);
+}
+
+#[test]
+fn a_lock_that_cannot_be_opened_is_told_and_the_note_stays() {
+    let mut desk = killed("move");
+    let lock = desk.path("held-ratings.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    let before = desk.note();
+    desk.start_again("in");
+    desk.quiet_now();
+    assert_eq!(desk.errors_with(NOTE), 1, "{:?}", desk.library.errors());
+    assert_eq!(desk.note(), before);
+    fs::remove_dir(&lock).unwrap();
+    desk.start_again("in");
+    desk.note_is_gone();
+    desk.only_rated(&["b", "c", "d", "e"]);
+}
+
+/// A RAW comes beside a JPEG that is about to be moved, and then the JPEG stays.
+#[test]
+fn a_rating_handed_to_a_raw_on_its_way_is_noted() {
+    let mut desk = Desk::new(&[]);
+    fs::write(desk.path("in/a.jpg"), "photo a.jpg").unwrap();
+    desk.library.refocused();
+    let ids = desk.listed(1);
+    let of_jpeg = desk.library.freeze(&[desk.path("in/a.jpg")]);
+    desk.library.mark(&ids, rate(4));
+    fs::write(desk.path("in/a.cr3"), "photo a.cr3").unwrap();
+    let of_raw = desk.library.freeze(&[desk.path("in/a.cr3")]);
+    desk.library.refocused();
+    let raw = desk.path("in/a.cr3");
+    desk.until(|library| {
+        library
+            .photos()
+            .iter()
+            .any(|p| p.primary == raw)
+            .then_some(())
+    });
+    drop(of_jpeg);
+    desk.until_noted("a.cr3");
+    drop(of_raw);
+    desk.note_is_gone();
+    assert_eq!(
+        rating_in(&desk.library.photos()[0].sidecar.path),
+        rate(4).rating
+    );
+}
+
+impl Desk {
+    #[track_caller]
+    fn until_noted(&mut self, name: &str) {
+        let note = self.path(NOTE);
+        self.until(|_| {
+            let text = fs::read_to_string(&note).unwrap_or_default();
+            text.contains(name).then_some(())
+        });
+    }
+}
+
+/// The app ends before the rating can be saved. It is in the note of this run until it
+/// is in the one that the user reads.
+#[test]
+fn a_rating_that_cannot_be_saved_at_the_end_is_always_in_one_of_the_notes() {
+    let (hook, stop) = waits_at(Moment::Copied);
+    let mut desk = Desk::with(&["a.cr3", "b.cr3"], hook);
+    desk.stops.push(stop.clone());
+    let ids = desk.listed(2);
+    desk.library.shutdown_limits = (Duration::from_millis(100), Duration::from_millis(100));
+    desk.start(&ids, desk.to_other_drive(), false);
+    desk.until(|_| stop.is_reached().then_some(()));
+    desk.library.mark(&ids[1..], rate(4));
+    assert!(!desk.library.shutdown());
+    let start = Instant::now();
+    let noted = || fs::read_to_string(desk.path(NOTE)).unwrap_or_default();
+    while !noted().contains("b.cr3") {
+        assert!(start.elapsed() < LIMIT, "it is not noted");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(desk.library.unsaved().len(), 1);
+    desk.library.unsaved_are_noted();
+    assert!(!desk.path(NOTE).exists());
+    stop.open();
 }
