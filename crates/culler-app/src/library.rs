@@ -98,6 +98,8 @@ pub use files::{FileProgress, PUT_RIGHT_FIRST, STILL_MOVING, UndoHint};
 pub use folders::FolderChange;
 pub use framing::Focus;
 pub(crate) use held::HeldEvent;
+pub(crate) use held::reason as io_reason;
+use held::{Place, find_all};
 use memory::{ImageKey, Memory};
 pub(crate) use moved::Places;
 pub use ratings::UnsavedChange;
@@ -112,6 +114,8 @@ const SAVE_TIME: Duration = Duration::from_millis(50);
 
 /// How often `shutdown` looks whether the work on files has ended.
 const END_LOOK: Duration = Duration::from_millis(5);
+/// How long to look for the photos of ratings that are tried again at the end.
+const FIND_TIME: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct LibraryConfig {
@@ -731,6 +735,29 @@ impl Library {
         let all_saved = self.save_all();
         self.ratings.store().stop_waiting();
         all_saved
+    }
+
+    /// Tries once more what `shutdown` could not save, for as long, and returns the
+    /// same. Only for photos that are still exactly those the ratings were given for, and
+    /// not what the user has to decide, such as where a sidecar has something newer.
+    pub fn save_again(&mut self) -> bool {
+        for (primary, place) in find_all(self.ratings.lost(), FIND_TIME) {
+            let reason = match place {
+                Place::At(photo) => {
+                    let id = self.id_of(&photo.primary);
+                    self.ratings.save_lost(&primary, id, &photo);
+                    continue;
+                }
+                Place::Away => "Its folder or drive could not be reached in time.",
+                Place::Gone => {
+                    "The photo was moved, renamed or deleted, or it was changed or is another one \
+                     by now."
+                }
+                Place::Unclear => ratings::UNCLEAR,
+            };
+            self.ratings.keep_lost(&primary, reason);
+        }
+        self.shutdown()
     }
 
     /// The user can read of what is in `unsaved` at the next start. Only then, and

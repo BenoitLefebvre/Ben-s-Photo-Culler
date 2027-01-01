@@ -5,6 +5,9 @@
 //! From seed 1000 on, things also go wrong around the note about waiting ratings: the
 //! disk is full, another instance of the app has the lock, the one before has not quite
 //! ended, or nobody may look into the Trash.
+//!
+//! From seed 100000 on, another app gives a photo a label while one of an earlier run
+//! waits for it, and nothing tells the app of that.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -22,6 +25,8 @@ const LOCK: &str = "held-ratings.lock";
 const FULL: &str = "disk is full";
 /// Below this, a seed does what it did before there were faults.
 const FAULTS_FROM: u64 = 1000;
+/// Below this, no other app changes a sidecar.
+const OTHER_APP_FROM: u64 = 100_000;
 const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
 
 /// Random numbers, the same for each seed.
@@ -117,6 +122,8 @@ struct Burst {
     /// As another instance of the app has it. With a time if that is the one before,
     /// which ends then.
     lock: Option<(fs::File, Option<Instant>)>,
+    /// When another app changes a sidecar, if one does. With numbers of its own too.
+    other_app: Option<Dice>,
 }
 
 /// Also when a test fails, for the one who clears up.
@@ -208,6 +215,7 @@ impl Burst {
             is_rarely_rated,
             faults,
             lock: None,
+            other_app: (seed >= OTHER_APP_FROM).then(|| Dice::new(seed ^ 0xA99)),
         };
         burst.desk.library.shutdown();
         burst.start();
@@ -223,6 +231,65 @@ impl Burst {
         self.faults
             .as_mut()
             .is_some_and(|dice| dice.is_one_in(count))
+    }
+
+    /// Another app gives a photo a label, once in so many times, while a label of an
+    /// earlier run waits: for a search that is held, or for a drive. Nothing tells the
+    /// app. It is newer than what waits, so that must not replace it without a word.
+    /// Not while the app saves something of this run: then nobody knows which was first.
+    /// Nor while files are left in the middle of a move: then a sidecar can be beside
+    /// another photo than the one that it is for.
+    fn write_as_other_app(&mut self, count: usize) {
+        let library = &self.desk.library;
+        let is_waiting = self.held.is_some() || !library.missing_ratings().is_empty();
+        let is_busy = library.pending_saves() > 0
+            || library.is_working_on_files()
+            || library.leftover().is_some()
+            || !library.files.is_repair_over();
+        let Some(dice) = self.other_app.as_mut().filter(|_| is_waiting && !is_busy) else {
+            return;
+        };
+        if !dice.is_one_in(count) {
+            return;
+        }
+        let folders = [self.home, "out", OTHER].map(|name| self.desk.path(name));
+        let folders = folders.iter().filter(|folder| folder.exists());
+        let mut photos: Vec<Photo> = folders
+            .flat_map(|folder| culler_core::scan(folder, false).unwrap())
+            .collect();
+        // Rather one that something waits for.
+        let note = fs::read_to_string(self.desk.path(NOTE)).unwrap_or_default();
+        let is_noted = |photo: &Photo| {
+            let name = photo.primary.file_name().unwrap().to_str().unwrap();
+            note.contains(&format!("/{name}\""))
+        };
+        if photos.iter().any(is_noted) {
+            photos.retain(is_noted);
+        }
+        if photos.is_empty() {
+            return;
+        }
+        let photo = &photos[dice.below(photos.len())];
+        let Some(name) = made_as(&photo.primary) else {
+            return;
+        };
+        self.last_label += 1;
+        let label = format!("L{}x", self.last_label);
+        let change = Change {
+            rating: None,
+            label: Some(Some(Label::Other(label.clone()))),
+        };
+        let sidecar = &photo.sidecar.path;
+        let before = fs::read(sidecar).ok();
+        let Ok(content) = culler_xmp::apply(before.as_deref(), &change, "2026", "CR3") else {
+            return;
+        };
+        fs::write(sidecar, content).unwrap();
+        self.log(&format!("another app\n  {name}: {label:?}"));
+        let given = self.given.get_mut(&name).unwrap();
+        given.labels.push(Some(label));
+        given.floor = given.labels.len() - 1;
+        (given.is_vague, given.can_be_cleared) = (false, false);
     }
 
     fn open_trash(&self) {
@@ -731,6 +798,7 @@ impl Burst {
                 false => self.plug(false),
             }
         }
+        self.write_as_other_app(2);
         if self.dice.is_one_in(2) {
             self.find();
         }
@@ -746,6 +814,7 @@ impl Burst {
 
     fn step(&mut self) {
         self.change_faults();
+        self.write_as_other_app(3);
         match self.dice.below(16) {
             0..=3 if self.is_rarely_rated => self.work_of(0, false),
             0..=3 => self.rate(),
@@ -892,9 +961,10 @@ fn whatever_happens_to_a_burst_each_photo_keeps_its_own_ratings() {
     // From 1000 on: a rating given on the way to the Trash was lost when the note could not
     // be written (1006, 1247) or was read late (1104, 1247). With 1837, one waited for good,
     // as a place in the Trash was noted that its photo never had. With 3250, a note that
-    // was outdated when it was read stayed for the next start.
+    // was outdated when it was read stayed for the next start. With 100245, a label of a
+    // run that was cut off replaced one that another app had given since.
     for seed in [
-        0, 1, 2, 23, 104, 137, 152, 207, 744, 1006, 1104, 1247, 1837, 3250,
+        0, 1, 2, 23, 104, 137, 152, 207, 744, 1006, 1104, 1247, 1837, 3250, 100_245,
     ] {
         run(seed);
     }

@@ -12,7 +12,7 @@ use culler_core::{FileKind, Photo, kind_of};
 use culler_xmp::Change;
 
 use super::super::held::Held;
-use super::super::track::Reason;
+use super::super::track::{Given, Reason};
 use super::{Before, Load, Ratings, Retry, Track, add, error_line, extensions, lose};
 use crate::moved::Moved;
 
@@ -101,8 +101,8 @@ impl Ratings {
             .collect();
         for (Moved { from, to }, (track, lost)) in moved.iter().zip(taken) {
             let now = to.as_ref().map_or(from, |to| &to.primary);
-            if let Some((change, reason)) = lost {
-                lose(&mut self.lost, now, &change, &reason);
+            if let Some(lost) = lost {
+                lose(&mut self.lost, now, &lost.change, &lost.reason, lost.given);
             }
             match (track, to) {
                 (Some(mut track), Some(to)) => {
@@ -161,7 +161,8 @@ impl Ratings {
             if known.load == Load::Loaded {
                 known.note_replaced(raw);
             }
-            self.add_change(raw, &change);
+            // That was given for the JPEG.
+            self.add_change(raw, &change, Given::Unclear);
         }
         // Its sidecar is read again, to compare them, and since it can have changed.
         self.reload(raw);
@@ -181,11 +182,23 @@ impl Ratings {
         if let Some(known) = self.by_photo.get_mut(primary) {
             // The folder scan was faster. What was changed there is newer.
             known.is_frozen |= track.is_frozen;
+            known.given = match (known.is_pending(), track.is_pending()) {
+                (true, true) => known.given.with(track.given),
+                (true, false) => known.given,
+                (false, _) => track.given,
+            };
             let mut older = track.held;
             add(&mut older, &track.later);
             for newer in [&known.sent, &known.held, &known.later] {
                 older.rating = older.rating.filter(|_| newer.rating.is_none());
                 older.label = older.label.filter(|_| newer.label.is_none());
+            }
+            // With what the sidecar has to say for it.
+            if older.rating.is_some() {
+                known.expected.rating = track.expected.rating;
+            }
+            if older.label.is_some() {
+                known.expected.label = track.expected.label;
             }
             add(&mut known.held, &older);
             known.add_before(track.before);
@@ -248,7 +261,7 @@ impl Ratings {
         add(&mut change, &track.pending());
         if change != Change::default() {
             let reason = "The change was not saved, because the photo is not where it was.";
-            lose(&mut self.lost, primary, &change, reason);
+            lose(&mut self.lost, primary, &change, reason, None);
             self.news.errors.push(error_line(primary, reason));
             self.news.refused.push(primary.to_owned());
         }
@@ -359,6 +372,7 @@ pub(crate) fn places_of_marks(
                 rating: None,
                 label,
             },
+            (photo.size, photo.modified),
         );
     }
     let moved = moved.into_iter().map(|(from, to)| Moved { from, to });
@@ -380,10 +394,7 @@ pub(crate) fn places_of_marks(
     for number in (0..listed.len()).filter(|number| is_marked(*number)) {
         let label = Some(Some(Label::Other(number.to_string())));
         let is_saved = marked.iter().any(|(saved, ..)| *saved == number);
-        let is_refused = ratings
-            .lost
-            .values()
-            .any(|(change, _)| change.label == label);
+        let is_refused = ratings.lost.values().any(|lost| lost.change.label == label);
         assert!(is_saved != is_refused, "{number}: {is_saved}, {is_refused}");
     }
     assert!(ratings.news.errors.len() >= ratings.lost.len());

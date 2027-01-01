@@ -8,7 +8,7 @@ use culler_xmp::{Change, Label, Rating, XmpData, merge};
 
 use super::held::{Held, Marks};
 use crate::files::Seen;
-use crate::sidecars::Owner;
+use crate::sidecars::{Expected, Owner};
 use crate::theme::label_name;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -62,6 +62,31 @@ impl Source {
             *self = Self::Nobody;
         }
         answer
+    }
+}
+
+/// What a change that is not saved was given for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Given {
+    /// A main file of this size and date, in this run.
+    File(u64, SystemTime),
+    /// It was given in a run before this one, so a sidecar can have something newer.
+    Earlier,
+    /// Only some of it was.
+    PartlyEarlier,
+    /// Two files, or it is not certain which.
+    Unclear,
+}
+
+impl Given {
+    pub fn with(self, other: Self) -> Self {
+        match (self, other) {
+            _ if self == other => self,
+            (Self::Earlier | Self::PartlyEarlier, _) | (_, Self::Earlier | Self::PartlyEarlier) => {
+                Self::PartlyEarlier
+            }
+            _ => Self::Unclear,
+        }
     }
 }
 
@@ -120,6 +145,8 @@ pub(super) struct Track {
     pub later: Change,
     /// Changes the store has, but has neither saved nor given up.
     pub sent: Change,
+    /// What all these changes were given for.
+    pub given: Given,
     /// The number of the last change handed to the store for `path`.
     pub newest: u64,
     pub rating_before: Source,
@@ -141,6 +168,9 @@ pub(super) struct Track {
     pub noted: Option<Noted>,
     /// What a run before this one has left. Used once the sidecar is read.
     pub left: Option<Held>,
+    /// What the sidecar has to say when a rating or label of a run before this one is
+    /// saved to it, until the user gives another one. The save itself looks.
+    pub expected: Expected,
 }
 
 /// About a photo whose ratings wait for file work, as it was at the first of them.
@@ -212,6 +242,7 @@ impl Track {
             is_doubtful: false,
             later: Change::default(),
             sent: Change::default(),
+            given: Given::Unclear,
             newest: 0,
             rating_before: Source::Nobody,
             label_before: Source::Nobody,
@@ -222,6 +253,7 @@ impl Track {
             heirs: Vec::new(),
             noted: None,
             left: None,
+            expected: Expected::default(),
         }
     }
 
@@ -543,6 +575,12 @@ pub(super) fn add(earlier: &mut Change, change: &Change) {
     if change.label.is_some() {
         earlier.label.clone_from(&change.label);
     }
+}
+
+/// Whether nothing of `earlier` is left once `change` is added.
+pub(super) fn replaces(change: &Change, earlier: &Change) -> bool {
+    (change.rating.is_some() || earlier.rating.is_none())
+        && (change.label.is_some() || earlier.label.is_none())
 }
 
 /// Removes from `change` what `data`, the content of a sidecar, says already.

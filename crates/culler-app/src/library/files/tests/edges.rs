@@ -43,7 +43,7 @@ impl Desk {
     }
 
     /// The same, but only for sidecars that `is_it` is true for.
-    fn stop_store_at(
+    pub(super) fn stop_store_at(
         &mut self,
         step: SaveStep,
         is_it: impl Fn(&Path) -> bool + Send + Sync + 'static,

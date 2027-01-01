@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use culler_core::PhotoId;
-use culler_xmp::{Change, XmpData};
+use culler_xmp::{Change, Label, Rating, XmpData};
 
 #[cfg(test)]
 pub(crate) use disk::Step as SaveStep;
@@ -137,7 +137,58 @@ pub enum SidecarEvent {
         seen: Option<Seen>,
         /// The same, if there is `on_disk`.
         before_save: Option<Box<XmpData>>,
+        /// What of the change was left out because the file did not say what was
+        /// expected: see `save_if`. Nothing else has failed if `message` says so.
+        overtaken: Change,
     },
+}
+
+/// What a sidecar has to say for a change to be made, for the rating, the label or
+/// both, as a `Change` would say it. `None` is for whatever it says.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Expected {
+    pub rating: Option<Option<Rating>>,
+    pub label: Option<Option<Option<Label>>>,
+}
+
+impl Expected {
+    /// `change` in two parts: what may be written over `found`, and what may not.
+    fn split(&self, change: &Change, found: &XmpData) -> (Change, Change) {
+        let (mut change, mut left_out) = (change.clone(), Change::default());
+        if self.rating.is_some_and(|rating| rating != found.rating) {
+            left_out.rating = change.rating.take();
+        }
+        let label = (found.label.is_some() || found.label_cleared).then(|| found.label.clone());
+        if self
+            .label
+            .as_ref()
+            .is_some_and(|expected| *expected != label)
+        {
+            left_out.label = change.label.take();
+        }
+        (change, left_out)
+    }
+
+    /// Only for what `change` changes.
+    fn of(mut self, change: &Change) -> Self {
+        self.rating = self.rating.filter(|_| change.rating.is_some());
+        self.label = self.label.filter(|_| change.label.is_some());
+        self
+    }
+
+    /// Both in one, where `newer` comes with the change `change`.
+    fn merged(&self, newer: &Self, change: &Change) -> Self {
+        Self {
+            rating: match change.rating {
+                Some(_) => newer.rating,
+                None => self.rating,
+            },
+            label: match change.label {
+                Some(_) => newer.label.clone(),
+                None => self.label.clone(),
+            },
+        }
+    }
 }
 
 /// The photo that a sidecar is to be saved for.
@@ -234,6 +285,22 @@ impl SidecarStore {
     /// An empty change is ignored: nothing is written, no event is sent, and
     /// the number is that of the newest earlier change to the path, or 0.
     pub fn save(&self, id: PhotoId, path: PathBuf, owner: Owner, change: Change) -> u64 {
+        self.save_if(id, path, owner, change, Expected::default())
+    }
+
+    /// The same, but each part of `change` is written only if the sidecar says what is
+    /// `expected` for it at the moment it is replaced. If not, another app has changed
+    /// it since, and the result is a `Failed` that names the part as `overtaken`. A
+    /// newer change of the same part to this path is bound by its own `expected` alone.
+    pub fn save_if(
+        &self,
+        id: PhotoId,
+        path: PathBuf,
+        owner: Owner,
+        change: Change,
+        expected: Expected,
+    ) -> u64 {
+        let expected = expected.of(&change);
         let mut state = self.shared.lock();
         if change == Change::default() {
             return state.newest_change(&path);
@@ -247,6 +314,7 @@ impl SidecarStore {
             waiting.id = id;
             waiting.number = number;
             waiting.owner = owner;
+            waiting.expected = waiting.expected.merged(&expected, &change);
             waiting.change = merged(&waiting.change, &change);
         } else {
             state.queue.push_back(path.clone());
@@ -257,6 +325,7 @@ impl SidecarStore {
                     number,
                     owner,
                     change,
+                    expected,
                     failed: None,
                     unreported: None,
                 },
@@ -384,6 +453,8 @@ struct Save {
     number: u64,
     owner: Owner,
     change: Change,
+    /// What the file has to say for it.
+    expected: Expected,
     failed: Option<Failed>,
     /// The content of the file after the previous save, not yet reported.
     unreported: Option<Written>,
@@ -403,6 +474,8 @@ impl Written {
 struct Failed {
     change: Change,
     message: String,
+    /// The part of `change` that was left out because of what the file said.
+    overtaken: Change,
 }
 
 impl Shared {
@@ -439,16 +512,36 @@ impl Shared {
             drop(state);
 
             let hook = |step| (self.hook)(step, &path);
-            let result =
-                guarded(|| disk::save(&path, &save.owner, &save.change, self.empty_age, &hook));
+            let result = guarded(|| {
+                let change = (&save.change, &save.expected);
+                disk::save(&path, &save.owner, change, self.empty_age, &hook)
+            });
             if matches!(result, Err(Problem::Foreign)) {
                 state = self.lock();
                 self.leave_alone(&mut state, path, save);
                 continue;
             }
             let (on_disk, failed) = match result {
-                Ok(written) => {
+                Ok((written, left_out)) => {
                     let failed = save.failed.and_then(|f| f.without(&save.change));
+                    let failed = match (failed, left_out == Change::default()) {
+                        (failed, true) => failed,
+                        (Some(earlier), false) => Some(Failed {
+                            change: merged(&earlier.change, &left_out),
+                            message: earlier.message,
+                            overtaken: merged(&earlier.overtaken, &left_out),
+                        }),
+                        (None, false) => Some(Failed {
+                            change: left_out.clone(),
+                            message: message(
+                                "The change to",
+                                &path,
+                                "was not saved",
+                                &Problem::Overtaken,
+                            ),
+                            overtaken: left_out,
+                        }),
+                    };
                     (Some(written), failed)
                 }
                 Err(problem) => {
@@ -458,6 +551,7 @@ impl Shared {
                             None => save.change,
                         },
                         message: message("The change to", &path, "was not saved", &problem),
+                        overtaken: Change::default(),
                     };
                     let content = guarded(|| disk::read(&path, self.empty_age)).ok();
                     // This save has changed nothing of it.
@@ -497,6 +591,7 @@ impl Shared {
         state.writing = None;
         state.finished += 1;
         if let Some(newer) = state.saves.get_mut(&path) {
+            newer.expected = save.expected.merged(&newer.expected, &newer.change);
             newer.change = merged(&save.change, &newer.change);
             newer.failed = save.failed;
             newer.unreported = save.unreported;
@@ -531,7 +626,10 @@ impl Shared {
             seen: written.content.1,
             before_save: Some(Box::new(written.before_save)),
         };
-        if let Some(Failed { message, .. }) = failed {
+        if let Some(Failed {
+            message, overtaken, ..
+        }) = failed
+        {
             if on_disk.is_none()
                 && let Some(data) = unreported
             {
@@ -549,6 +647,7 @@ impl Shared {
                 on_disk,
                 seen: seen.flatten(),
                 before_save,
+                overtaken,
             });
         } else {
             if let Some(data) = on_disk {
@@ -602,6 +701,7 @@ impl Shared {
                     on_disk: None,
                     seen: None,
                     before_save: None,
+                    overtaken: Change::default(),
                 },
             });
         }
@@ -617,6 +717,11 @@ impl Failed {
         if saved.label.is_some() {
             self.change.label = None;
         }
+        self.overtaken.rating = self
+            .overtaken
+            .rating
+            .filter(|_| self.change.rating.is_some());
+        self.overtaken.label = self.overtaken.label.filter(|_| self.change.label.is_some());
         (self.change != Change::default()).then_some(self)
     }
 }
@@ -801,6 +906,62 @@ mod tests {
                 other => panic!("expected a failure, got {other:?}"),
             }
         }
+    }
+
+    /// Another app has rated the photo, and the change is for a sidecar without a
+    /// rating. A label that comes with it is not held up.
+    #[test]
+    fn a_change_that_another_app_was_faster_than_is_reported_as_overtaken() {
+        let folder = tempfile::tempdir().unwrap();
+        let (sender, events) = unbounded();
+        let store = SidecarStore::new(sender);
+        let path = folder.path().join("A.xmp");
+        fs::write(
+            &path,
+            culler_xmp::apply(None, &rate(2), "2026", "CR3").unwrap(),
+        )
+        .unwrap();
+        let unrated = Expected {
+            rating: Some(None),
+            label: None,
+        };
+        let both = merged(&rate(5), &set_label(Label::Red));
+        store.save_if(ID, path.clone(), owner(), both, unrated);
+        let event = events.recv_timeout(LIMIT).unwrap();
+        let SidecarEvent::Failed {
+            on_disk, overtaken, ..
+        } = event
+        else {
+            panic!("expected a failure, got {event:?}")
+        };
+        assert_eq!(overtaken, rate(5));
+        let on_disk = on_disk.unwrap();
+        assert_eq!(on_disk.rating, Some(Rating::Stars(2)));
+        assert_eq!(on_disk.label, Some(Label::Red));
+    }
+
+    /// The user rates the photo again while the bound change waits.
+    #[test]
+    fn a_newer_change_is_not_bound_by_what_an_older_one_expected() {
+        let folder = tempfile::tempdir().unwrap();
+        let p = Paused::at_commit(&folder);
+        fs::write(
+            p.path(),
+            culler_xmp::apply(None, &rate(2), "2026", "CR3").unwrap(),
+        )
+        .unwrap();
+        p.save(set_label(Label::Red));
+        p.await_step();
+        let unrated = Expected {
+            rating: Some(None),
+            label: None,
+        };
+        p.store.save_if(ID, p.path(), owner(), rate(5), unrated);
+        let newest = p.save(rate(4));
+        p.go_on();
+        p.await_step();
+        p.go_on();
+        assert_eq!(p.saved(newest).rating, Some(Rating::Stars(4)));
     }
 
     #[test]

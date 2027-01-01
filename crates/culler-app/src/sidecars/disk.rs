@@ -16,7 +16,7 @@ use culler_core::composed_path;
 use culler_xmp::{Change, XmpData, XmpError, apply, parse};
 use tempfile::{NamedTempFile, TempPath};
 
-use super::Owner;
+use super::{Expected, Owner};
 use crate::files::{Seen, remove};
 
 /// How often to start again when another app keeps changing the file.
@@ -60,6 +60,8 @@ pub(super) enum Problem {
     Foreign,
     /// The photo is no longer there, although its folder is.
     PhotoGone,
+    /// The file does not say what the change expects.
+    Overtaken,
     /// Something was not found, although the folder is there.
     TemporaryGone,
     /// A panic: a mistake in this app.
@@ -94,6 +96,7 @@ impl Problem {
             Self::Emptied => "the file was just emptied, and another app may be saving it",
             Self::Foreign => "it belongs to another photo",
             Self::PhotoGone => "the photo was moved, renamed or deleted",
+            Self::Overtaken => "another app has changed it meanwhile",
             Self::TemporaryGone => "another app removed the temporary file needed for it",
             Self::Internal => "this app made an internal error",
             Self::Io(error) => match error.kind() {
@@ -160,22 +163,25 @@ fn read_version(path: &Path) -> Result<Version, Problem> {
     Ok(Version::read(&File::open(path)?)?)
 }
 
-/// Applies `change` to the sidecar at `path`, and returns its new content.
+/// Applies `change` to the sidecar at `path`, and returns its new content. Also what
+/// of `change` was left out, because the very content that would be replaced does not
+/// say what is `expected`: then somebody else has changed it, which counts for more.
 /// On an error the sidecar is as it was. For `empty_age`, see `read`.
 pub(super) fn save(
     path: &Path,
     owner: &Owner,
-    change: &Change,
+    (change, expected): (&Change, &Expected),
     empty_age: Duration,
     hook: &dyn Fn(Step),
-) -> Result<Written, Problem> {
-    let written =
-        try_save(path, owner, change, empty_age, hook).map_err(|problem| match problem {
+) -> Result<(Written, Change), Problem> {
+    let written = try_save(path, owner, (change, expected), empty_age, hook).map_err(
+        |problem| match problem {
             Problem::Io(error) if error.kind() == ErrorKind::NotFound && folder(path).is_dir() => {
                 Problem::TemporaryGone
             }
             other => other,
-        })?;
+        },
+    )?;
     remove_leftovers(path);
     Ok(written)
 }
@@ -183,10 +189,10 @@ pub(super) fn save(
 fn try_save(
     path: &Path,
     owner: &Owner,
-    change: &Change,
+    (change, expected): (&Change, &Expected),
     empty_age: Duration,
     hook: &dyn Fn(Step),
-) -> Result<Written, Problem> {
+) -> Result<(Written, Change), Problem> {
     let mut problem = Problem::Busy;
     let mut was_gone = false;
     for attempt in 0..ATTEMPTS {
@@ -204,13 +210,28 @@ fn try_save(
         };
         problem = Problem::Busy;
         let now = Local::now().to_rfc3339_opts(SecondsFormat::Secs, false);
-        // The owner is checked on the bytes that are replaced, and no others.
+        // The owner is checked on the bytes that are replaced, and no others. So is
+        // what they are expected to say.
         let new = check_owner(bytes, owner).and_then(|before_save| {
-            let extension = owner.extension.to_uppercase();
-            Ok((apply(bytes, change, &now, &extension)?, before_save))
+            let (change, left_out) = expected.split(change, &before_save);
+            if change == Change::default() {
+                return Ok((None, before_save, left_out));
+            }
+            let new = apply(bytes, &change, &now, &owner.extension.to_uppercase())?;
+            Ok((Some(new), before_save, left_out))
         });
-        let (new, before_save) = match new {
-            Ok(new) => new,
+        let (new, before_save, left_out) = match new {
+            // Nothing is to be written. The file stays as it is.
+            Ok((None, before_save, left_out)) => {
+                let seen = existing.as_ref().and_then(|e| e.version.stamp.seen());
+                let content = (before_save.clone(), seen);
+                let written = Written {
+                    content,
+                    before_save,
+                };
+                return Ok((written, left_out));
+            }
+            Ok((Some(new), before_save, left_out)) => (new, before_save, left_out),
             // Another app may have been halfway through writing it.
             Err(_)
                 if let Some(existing) = &existing
@@ -243,10 +264,11 @@ fn try_save(
             // either way, and some drives do not offer this.
             let _ = File::open(folder(path)).and_then(|folder| folder.sync_all());
             let content = (data, stamp.and_then(|stamp| stamp.seen()));
-            return Ok(Written {
+            let written = Written {
                 content,
                 before_save,
-            });
+            };
+            return Ok((written, left_out));
         }
     }
     Err(problem)
@@ -583,7 +605,8 @@ mod tests {
         age: Duration,
         hook: &dyn Fn(Step),
     ) -> Result<XmpData, Problem> {
-        super::save(path, owner, change, age, hook).map(|written| written.content.0)
+        let unbound = (change, &Expected::default());
+        super::save(path, owner, unbound, age, hook).map(|(written, _)| written.content.0)
     }
 
     #[test]
@@ -592,7 +615,8 @@ mod tests {
         let path = sidecar(folder.path());
         assert_eq!(super::read(&path, AGE).unwrap().1, None);
         for _ in 0..2 {
-            let written = super::save(&path, &owner(), &FIVE, AGE, &|_| {}).unwrap();
+            let five = (&FIVE, &Expected::default());
+            let (written, _) = super::save(&path, &owner(), five, AGE, &|_| {}).unwrap();
             let (_, saved) = written.content;
             let now = fs::metadata(&path).unwrap();
             let seen = saved.unwrap();
@@ -602,6 +626,81 @@ mod tests {
             );
             assert_eq!(super::load(&path, AGE, &|_| {}).unwrap().1, saved);
         }
+    }
+
+    /// Saves five stars to a sidecar that is expected to have no rating, running `act`
+    /// when the new file is ready. Returns what the file says then, and what was left out.
+    fn save_five_to_unrated(path: &Path, act: impl Fn()) -> (XmpData, Change) {
+        let acted = Cell::new(false);
+        let unrated = Expected {
+            rating: Some(None),
+            label: None,
+        };
+        let result = super::save(path, &owner(), (&FIVE, &unrated), AGE, &|at| {
+            if at == Step::BeforeCommit && !acted.replace(true) {
+                act();
+            }
+        });
+        let (written, left_out) = result.unwrap();
+        let data = written.content.0;
+        assert_eq!(read(path, AGE).unwrap(), data);
+        (data, left_out)
+    }
+
+    fn with_two_stars(bytes: &[u8]) -> Vec<u8> {
+        let two = Change {
+            rating: Some(Rating::Stars(2)),
+            label: None,
+        };
+        apply(Some(bytes), &two, "2026", "CR3").unwrap()
+    }
+
+    /// Another app has given the photo a rating since the sidecar was read.
+    #[test]
+    fn leaves_out_a_change_if_the_file_says_something_else_than_expected() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = sidecar(folder.path());
+        let by_another_app = with_two_stars(&labelled("one"));
+        fs::write(&path, &by_another_app).unwrap();
+        let (data, left_out) = save_five_to_unrated(&path, || {});
+        assert_eq!(left_out, FIVE);
+        assert_eq!(data.rating, Some(Rating::Stars(2)));
+        assert_eq!(fs::read(&path).unwrap(), by_another_app);
+        assert_eq!(count(folder.path()), 1);
+    }
+
+    /// The same, but the other app writes between the read and the write of the save.
+    #[test]
+    fn leaves_out_a_change_if_the_file_changes_before_the_rename() {
+        for existed in [true, false] {
+            let folder = tempfile::tempdir().unwrap();
+            let path = sidecar(folder.path());
+            if existed {
+                fs::write(&path, labelled("one")).unwrap();
+            }
+            let by_another_app = with_two_stars(&labelled("one"));
+            let (data, left_out) = save_five_to_unrated(&path, || {
+                fs::write(&path, &by_another_app).unwrap();
+            });
+            assert_eq!(left_out, FIVE, "{existed}");
+            assert_eq!(data.rating, Some(Rating::Stars(2)));
+            assert_eq!(fs::read(&path).unwrap(), by_another_app);
+            assert_eq!(count(folder.path()), 1);
+        }
+    }
+
+    /// What another app changes elsewhere in the file does not stand in the way.
+    #[test]
+    fn makes_a_change_although_another_field_has_changed() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = sidecar(folder.path());
+        fs::write(&path, labelled("one")).unwrap();
+        let (data, left_out) = save_five_to_unrated(&path, || {
+            fs::write(&path, labelled("two")).unwrap();
+        });
+        assert_eq!(left_out, Change::default());
+        assert_eq!(data.rating, Some(Rating::Stars(5)));
+        assert_eq!(data.label, Some(Label::Other("two".to_owned())));
     }
 
     fn set_modified(path: &Path, time: SystemTime) {

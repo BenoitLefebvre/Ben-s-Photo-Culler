@@ -455,7 +455,8 @@ pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {
                     "Not everything is saved yet",
                     &format!(
                         "Ratings or labels of {left} are still being saved. \
-                         If you quit now, they may be lost."
+                         If you quit now, they may be lost.{}",
+                        no_note(app)
                     ),
                 );
                 ui.horizontal(|ui| {
@@ -481,13 +482,27 @@ pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {
             Quit::AskFailed => {
                 text(
                     "Some ratings could not be saved",
-                    "They are listed at the bottom of the window. If you quit, they are lost.",
+                    &format!(
+                        "They are listed at the bottom of the window. If you quit, they are lost.{}",
+                        no_note(app)
+                    ),
                 );
                 ui.horizontal(|ui| quit_buttons(ui, app));
             }
             Quit::No | Quit::Now => {}
         }
     });
+}
+
+/// What there is to say if the next start cannot list the ratings.
+fn no_note(app: &CullerApp) -> String {
+    let fault = app
+        .note_fault
+        .as_ref()
+        .and_then(|fault| fault.get()?.as_ref());
+    fault.map_or_else(String::new, |fault| {
+        format!(" The app cannot list them at the next start either: {fault}.")
+    })
 }
 
 /// Said when stopping takes too long.

@@ -7,6 +7,7 @@ use culler_xmp::Label;
 
 use super::*;
 use crate::library::held::{self as note, Held};
+use crate::sidecars::SaveStep;
 
 const FOLDER: &str = "CULLER_TEST_HELD_FOLDER";
 const WORK: &str = "CULLER_TEST_HELD_WORK";
@@ -1438,6 +1439,76 @@ fn a_note_that_is_outdated_when_it_is_read_does_not_stay() {
     assert_eq!(desk.errors_with("b.cr3"), 1, "{:?}", desk.library.errors());
 }
 
+/// The rating could not be saved after the crash. By the end of the app it could be, but
+/// another app has given a newer one meanwhile. What is given in this run is then not
+/// tried again either, as both are told together.
+#[test]
+fn a_rating_of_a_crash_is_not_tried_again_at_the_end() {
+    use std::os::unix::fs::PermissionsExt;
+    for has_label in [false, true] {
+        let rated = ("in/a.cr3", &[][..], 1, rate(4), 1);
+        let mut desk = left_behind(&[("in/a.cr3", "a", 1)], &[rated]);
+        let folder = desk.path("in");
+        let allow = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o555);
+        desk.start_again("in");
+        desk.until(|library| (!library.errors().is_empty()).then_some(()));
+        if has_label {
+            let ids = desk.listed(1);
+            let label = Some(Some(Label::Red));
+            desk.library.mark(
+                &ids,
+                Change {
+                    rating: None,
+                    label,
+                },
+            );
+            desk.until(|library| (library.errors().len() == 2).then_some(()));
+        }
+        desk.library.shutdown();
+        allow(0o755);
+        fs::write(desk.path("in/a.xmp"), super::edges::sidecar(2, "CR3")).unwrap();
+        for _ in 0..2 {
+            desk.library.save_again();
+            assert_eq!(rating_in(&desk.path("in/a.xmp")), Some(Rating::Stars(2)));
+            let unsaved = desk.library.unsaved();
+            assert_eq!(unsaved.len(), 1);
+            assert_eq!(unsaved[0].change.rating, rate(4).rating);
+            assert_eq!(unsaved[0].change.label.is_some(), has_label);
+            let reason = unsaved[0].reason.as_deref().unwrap();
+            let why = match has_label {
+                true => "Some of this was given before the app was cut off.",
+                false => "This was given before the app was cut off.",
+            };
+            // And what was wrong, each once.
+            for part in [why, "was not saved: "] {
+                assert_eq!(reason.matches(part).count(), 1, "{reason}");
+            }
+        }
+    }
+}
+
+/// Then nothing of the earlier run is left.
+#[test]
+fn a_rating_given_instead_of_that_of_a_crash_is_tried_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let rated = ("in/a.cr3", &[][..], 1, rate(4), 1);
+    let mut desk = left_behind(&[("in/a.cr3", "a", 1)], &[rated]);
+    let folder = desk.path("in");
+    let allow = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o555);
+    desk.start_again("in");
+    desk.until(|library| (!library.errors().is_empty()).then_some(()));
+    let ids = desk.listed(1);
+    desk.library.mark(&ids, rate(3));
+    desk.until(|library| (library.errors().len() == 2).then_some(()));
+    desk.library.shutdown();
+    allow(0o755);
+    desk.library.save_again();
+    assert_eq!(desk.library.unsaved(), []);
+    assert_eq!(rating_in(&desk.path("in/a.xmp")), rate(3).rating);
+}
+
 /// The app is started before the last one has quite ended. A repair moves the photo of
 /// its note before the note is read: it was called b and is now c.
 #[test]
@@ -1527,4 +1598,123 @@ fn a_note_that_cannot_be_put_aside_is_not_removed() {
     desk.until(|library| (!library.errors().is_empty()).then_some(()));
     desk.wait_a_little();
     assert!(desk.note().contains("b.cr3"), "{}", desk.note());
+}
+
+/// The rating of a run that was cut off waits for a drive. Meanwhile another app changes
+/// the sidecar of the photo, and nothing tells the app of it. If that is another rating,
+/// it stays and the user is told. Another label does not stand in the way.
+#[test]
+fn a_rating_of_a_crash_does_not_replace_what_another_app_gave_meanwhile() {
+    for is_rating in [true, false] {
+        let rated = ("in/b.cr3", &["unplugged/b.cr3"][..], 1, rate(4), 1);
+        let mut desk = left_behind(&[("in/b.cr3", "b", 1)], &[rated]);
+        desk.start_again("in");
+        desk.listed(1);
+        desk.until(|library| (!library.missing_ratings().is_empty()).then_some(()));
+        desk.quiet_now();
+        let by_another_app = match is_rating {
+            true => rate(2),
+            false => Change {
+                rating: None,
+                label: Some(Some(Label::Green)),
+            },
+        };
+        let sidecar = desk.path("in/b.xmp");
+        let content = culler_xmp::apply(None, &by_another_app, "2026", "CR3").unwrap();
+        fs::write(&sidecar, content).unwrap();
+        // The app goes by what it has read before.
+        let track = desk.library.ratings.get(&desk.path("in/b.cr3")).unwrap();
+        assert_eq!(track.confirmed, Some(culler_xmp::XmpData::default()));
+        fs::create_dir(desk.path("unplugged")).unwrap();
+        desk.library.look_for_held();
+        desk.until(|library| {
+            let is_saved = rating_in(&sidecar) == rate(4).rating;
+            (is_saved || !library.unsaved().is_empty()).then_some(())
+        });
+        desk.quiet_now();
+        let unsaved = desk.library.unsaved();
+        let unsaved: Vec<_> = unsaved.into_iter().map(|u| (u.photo, u.change)).collect();
+        let now = parse(&fs::read(&sidecar).unwrap()).unwrap();
+        if is_rating {
+            assert_eq!(now.rating, rate(2).rating);
+            assert_eq!(unsaved, [(desk.path("in/b.cr3"), rate(4))]);
+            let errors = desk.library.errors();
+            assert!(
+                errors[0].contains("4 stars. This was given before"),
+                "{errors:?}"
+            );
+        } else {
+            assert_eq!(
+                (now.rating, now.label),
+                (rate(4).rating, Some(Label::Green))
+            );
+            assert_eq!(unsaved, []);
+        }
+        desk.note_is_gone();
+    }
+}
+
+/// The rating of a run that was cut off is still being saved when the time at the end is
+/// over. While the user reads that, another app can give the photo another one.
+#[test]
+fn a_rating_of_a_crash_goes_over_nothing_newer_when_it_is_tried_again_at_the_end() {
+    for is_overtaken in [true, false] {
+        let rated = ("in/a.cr3", &[][..], 1, rate(4), 1);
+        let mut desk = left_behind(&[("in/a.cr3", "a", 1)], &[rated]);
+        let search = desk.start_again_held("in");
+        desk.listed(1);
+        let saving = desk.stop_store_at(SaveStep::BeforeApply, |_| true);
+        search.open();
+        desk.until(|_| saving.is_reached().then_some(()));
+        let short = Duration::from_millis(100);
+        desk.library.shutdown_limits = (short, short);
+        assert!(!desk.library.shutdown());
+        assert_eq!(desk.library.unsaved().len(), 1);
+        let sidecar = desk.path("in/a.xmp");
+        assert!(!sidecar.exists());
+        if is_overtaken {
+            fs::write(&sidecar, super::edges::sidecar(2, "CR3")).unwrap();
+        }
+        saving.open();
+        desk.library.shutdown_limits = (LIMIT, LIMIT);
+        assert_eq!(desk.library.save_again(), !is_overtaken);
+        let unsaved = desk.library.unsaved();
+        if is_overtaken {
+            assert_eq!(rating_in(&sidecar), rate(2).rating);
+            assert_eq!(unsaved.len(), 1);
+            assert_eq!(unsaved[0].change, rate(4));
+            let reason = unsaved[0].reason.as_deref().unwrap();
+            assert!(reason.contains("has something else since then"), "{reason}");
+        } else {
+            assert_eq!(rating_in(&sidecar), rate(4).rating);
+            assert_eq!(unsaved, []);
+        }
+    }
+}
+
+/// A refresh comes while the rating of a run that was cut off is being saved. What another
+/// app has changed just before is known only from the save that it was too fast for.
+#[test]
+fn a_refresh_counts_the_change_that_was_faster_than_a_rating_of_a_crash() {
+    for is_faster in [true, false] {
+        let rated = ("in/a.cr3", &[][..], 1, rate(4), 1);
+        let mut desk = left_behind(&[("in/a.cr3", "a", 1)], &[rated]);
+        let search = desk.start_again_held("in");
+        desk.listed(1);
+        let saving = desk.stop_store_at(SaveStep::BeforeApply, |_| true);
+        search.open();
+        desk.until(|_| saving.is_reached().then_some(()));
+        let sidecar = desk.path("in/a.xmp");
+        if is_faster {
+            fs::write(&sidecar, super::edges::sidecar(2, "CR3")).unwrap();
+        }
+        assert!(desk.library.read_again());
+        saving.open();
+        let found = desk.until(|library| library.take_found());
+        desk.quiet_now();
+        let expected = if is_faster { rate(2) } else { rate(4) };
+        assert_eq!(rating_in(&sidecar), expected.rating);
+        assert_eq!(desk.library.unsaved().len(), usize::from(is_faster));
+        assert_eq!(found.changed, usize::from(is_faster));
+    }
 }
