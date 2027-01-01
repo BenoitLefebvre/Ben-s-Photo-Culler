@@ -48,7 +48,7 @@ use crate::ui::filter_bar::{Choices, SectionState};
 use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
 use crate::unsaved::{self, Unsaved};
-use crate::update::{self, Fetch, Updates};
+use crate::update::{self, Fetch, OpenPage, Updates};
 pub(crate) use clocks::{AROUND, Cameras, ClockWindow, Draft, Moment};
 use compare::CompareState;
 pub(crate) use compare::Pane;
@@ -94,6 +94,8 @@ pub struct Config {
     pub unsaved: Unsaved,
     /// Asks for the latest release. Only `run` does so without the user.
     pub fetch_release: Fetch,
+    /// For the page of a release.
+    pub open_page: OpenPage,
 }
 
 impl Config {
@@ -145,6 +147,7 @@ impl Config {
             other_apps: open_in::system(),
             drag: drag::system(),
             fetch_release: update::system(),
+            open_page: Arc::new(platform::open_page),
         }
     }
 }
@@ -199,6 +202,7 @@ pub struct CullerApp {
     pub look: Look,
     pub quit: Quit,
     pub updates: Updates,
+    pub(crate) open_page: OpenPage,
     /// The title bar of the window, which the black bar takes the place of.
     pub title_bar: TitleBar,
     /// The system has taken over the press that moves the window.
@@ -329,6 +333,7 @@ impl CullerApp {
             look: Look::Edited,
             quit: Quit::No,
             updates,
+            open_page: config.open_page,
             grid: GridState::default(),
             panel: PanelState::default(),
             filter_bar: SectionState::default(),
@@ -1258,6 +1263,7 @@ pub(crate) mod tests {
             problem: None,
             unsaved: Unsaved::open(path("unsaved.txt")),
             fetch_release: Arc::new(|_| panic!("nobody asked for updates")),
+            open_page: Arc::new(|_| panic!("nobody asked for a page")),
         }
     }
 

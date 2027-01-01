@@ -53,14 +53,14 @@ pub use macos::{apps_for, choose_app, open_in, show_in_finder, trash};
 pub use other::{apps_for, choose_app, open_in, show_in_finder, trash};
 
 #[cfg(target_os = "macos")]
-pub use macos::{child_processes, fetch, memory_of};
+pub use macos::{child_processes, fetch, memory_of, open_page};
 #[cfg(target_os = "macos")]
 pub use macos::{
     choose_folder, folders, icon, is_left_out, is_package, is_plain_folder, name_app, pointer,
     prepare_window, tag_display_p3, title_bar, volumes,
 };
 #[cfg(not(target_os = "macos"))]
-pub use other::{child_processes, fetch, memory_of};
+pub use other::{child_processes, fetch, memory_of, open_page};
 
 #[cfg(not(target_os = "macos"))]
 pub use other::{
@@ -170,6 +170,8 @@ mod other {
     pub fn fetch(_: &str, _: usize, answered: Answered) {
         answered(None);
     }
+
+    pub fn open_page(_: &str) {}
 
     pub fn child_processes() -> Vec<u32> {
         Vec::new()

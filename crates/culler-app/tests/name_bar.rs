@@ -249,13 +249,11 @@ fn has_sheet(window: &Window) -> bool {
 }
 
 /// Places that all belong to the empty part of the bar.
-fn empty_places(window: &Window) -> [Pos2; 4] {
-    let version = window.harness.get_by_role_and_label(Role::Label, VERSION);
+fn empty_places(window: &Window) -> [Pos2; 3] {
     [
         icon(window).0.center(),
         name(window).unwrap().0.center(),
         pos2(500.0, 1.0),
-        version.rect().center(),
     ]
 }
 
@@ -315,7 +313,8 @@ fn the_empty_part_of_the_bar_moves_the_window_and_nothing_else_does() {
         assert_eq!(pull(&mut window, at), [ViewportCommand::StartDrag], "{at}");
     }
     let button = window.harness.get_by_label(SHORTCUTS).rect().center();
-    for at in [button, pos2(500.0, 56.0), pos2(500.0, 300.0)] {
+    let version = window.harness.get_by_label(VERSION).rect().center();
+    for at in [button, version, pos2(500.0, 56.0), pos2(500.0, 300.0)] {
         assert_eq!(pull(&mut window, at), [], "{at}");
     }
     assert!(!has_sheet(&window));
@@ -424,22 +423,20 @@ fn the_version_of_the_package_is_at_the_right_end() {
     let short = VERSION.strip_prefix("Version ").unwrap();
     assert!(number == short || number == format!("{short}.0"));
     assert!(!short.ends_with(".0") && short.contains('.'));
-    let version = window.harness.get_by_role_and_label(Role::Label, VERSION);
-    let version = version.rect();
-    let painted = painted(&window).into_iter().any(|shape| match shape {
-        Shape::Text(text) => {
+    let painted = painted(&window).into_iter().find_map(|shape| match shape {
+        Shape::Text(text) if text.galley.text() == format!("v{short}") => {
             let format = &text.galley.job.sections[0].format;
-            let white = Color32::WHITE.gamma_multiply(0.8);
-            assert!(text.galley.text() != format!("v{short}") || format.color == white);
-            text.galley.text() == format!("v{short}")
-                && format.font_id.size == 14.0
-                && version.contains(text.pos)
+            assert_eq!(format.color, Color32::WHITE.gamma_multiply(0.8));
+            assert_eq!(format.font_id.size, 14.0);
+            Some(Rect::from_min_size(text.pos, text.galley.size()))
         }
-        _ => false,
+        _ => None,
     });
-    assert!(painted);
+    let version = painted.expect("the version is painted");
+    let pressed = window.harness.get_by_role_and_label(Role::Button, VERSION);
+    assert!(pressed.rect().contains_rect(version));
     let button = window.harness.get_by_label(SHORTCUTS).rect();
-    assert!(button.right() < version.left() && version.right() == 880.0);
+    assert!(button.right() < pressed.rect().left() && version.right() == 880.0);
     assert!(version.left() - button.right() < 14.0 && button.height() == 30.0);
     assert!((version.center().y - HEIGHT / 2.0).abs() <= 1.0);
 }

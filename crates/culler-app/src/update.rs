@@ -20,6 +20,8 @@ const MAX_NUMBERS: usize = 4;
 pub type Fetch = Arc<dyn Fn(Answered) + Send + Sync>;
 /// Called on any thread.
 pub type Answered = Box<dyn FnOnce(Option<Vec<u8>>) + Send>;
+/// Opens a page in the browser. Returns at once.
+pub type OpenPage = Arc<dyn Fn(&str) + Send + Sync>;
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// Asks GitHub.
@@ -55,6 +57,8 @@ pub struct Updates {
     wake: Wake,
     state: State,
     newer: Option<Release>,
+    /// `newer` is an answer to the user.
+    is_newer_asked: bool,
     /// The user wants to know the answer, whatever it is.
     is_asked: bool,
     answer: Option<Receiver<State>>,
@@ -68,6 +72,7 @@ impl Updates {
             wake,
             state: State::Nothing,
             newer: None,
+            is_newer_asked: false,
             is_asked: false,
             answer: None,
         }
@@ -93,6 +98,29 @@ impl Updates {
         self.ask(true);
     }
 
+    /// The user wants no more checks by the app itself. What only those have found,
+    /// or are about to, is dropped.
+    pub fn turn_off(&mut self) {
+        if self.answer.is_some() && !self.is_asked {
+            self.answer = None;
+            self.state = State::Nothing;
+        }
+        if !self.is_newer_asked {
+            self.newer = None;
+            if matches!(self.state, State::Available(_)) {
+                self.state = State::Nothing;
+            }
+        }
+    }
+
+    /// The user has seen the answer, and the next time it may no longer be true. A
+    /// newer version stays.
+    pub fn forget_answer(&mut self) {
+        if matches!(self.state, State::Latest | State::Failed) {
+            self.state = State::Nothing;
+        }
+    }
+
     /// Takes in the answer, if it is there.
     pub fn poll(&mut self) {
         let Some(answer) = &self.answer else {
@@ -105,7 +133,10 @@ impl Updates {
         };
         self.answer = None;
         match &state {
-            State::Available(release) => self.newer = Some(release.clone()),
+            State::Available(release) => {
+                self.newer = Some(release.clone());
+                self.is_newer_asked = self.is_asked;
+            }
             State::Latest => self.newer = None,
             _ => {}
         }
@@ -182,19 +213,20 @@ fn without_zeros(mut numbers: &[u32]) -> &[u32] {
     numbers
 }
 
-/// `address` if it is a page of the releases, else the one of the latest.
+/// `address` if it is the page of one release, else the page of the latest.
 fn page(address: Option<String>) -> String {
-    let releases = format!("https://github.com/{REPOSITORY}/releases/");
-    let is_plain = |part: &str| {
+    let releases = format!("https://github.com/{REPOSITORY}/releases");
+    let is_plain = |tag: &str| {
         let is_known = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
-        !matches!(part, "" | "." | "..") && part.bytes().all(is_known)
+        !matches!(tag, "" | "." | "..") && tag.bytes().all(is_known)
     };
     address
         .filter(|address| {
             let rest = address.strip_prefix(&releases);
-            rest.is_some_and(|rest| rest.split('/').all(is_plain))
+            let tag = rest.and_then(|rest| rest.strip_prefix("/tag/"));
+            tag.is_some_and(is_plain)
         })
-        .unwrap_or_else(|| format!("{releases}latest"))
+        .unwrap_or_else(|| format!("{releases}/latest"))
 }
 
 #[cfg(test)]
@@ -325,6 +357,13 @@ mod tests {
             &format!("{releases}/tag/v1\nother"),
             &format!("{releases}/tag/v1 --args"),
             &format!("{releases}//example.com"),
+            &format!("{releases}/download/v0.21/app.dmg"),
+            &format!("{releases}/tag"),
+            &format!("{releases}/tag/"),
+            &format!("{releases}/tag/.."),
+            &format!("{releases}/tag/v0.21/"),
+            &format!("{releases}/tag/v0.21/app.dmg"),
+            &format!("{releases}/v0.21"),
         ] {
             assert_eq!(page(Some(other.into())), ANY_PAGE, "{other:?}");
         }
@@ -433,6 +472,68 @@ mod tests {
         site.updates.check();
         site.answer(Some(answer("v0.0.1")));
         assert_eq!(site.updates.newer(), None);
+    }
+
+    #[test]
+    fn turned_off_what_the_start_found_goes_and_what_the_user_asked_for_stays() {
+        let newer = || Some(answer("v900"));
+        // Found already.
+        let mut site = Site::new();
+        site.updates.check_quietly();
+        site.answer(newer());
+        site.updates.turn_off();
+        assert_eq!(site.updates.newer(), None);
+        assert_eq!(*site.updates.state(), State::Nothing);
+        // Asked for after that.
+        site.updates.check();
+        site.answer(newer());
+        assert_eq!(site.updates.newer().unwrap().version, "v900");
+        site.updates.turn_off();
+        assert_eq!(site.updates.newer().unwrap().version, "v900");
+        assert_eq!(*site.updates.state(), available("v900"));
+
+        // Still on its way.
+        let mut site = Site::new();
+        site.updates.check_quietly();
+        site.updates.turn_off();
+        assert_eq!(*site.updates.state(), State::Nothing);
+        site.answer(newer());
+        assert_eq!(site.updates.newer(), None);
+        assert_eq!(*site.updates.state(), State::Nothing);
+
+        // And the user has asked as well meanwhile, or asks then.
+        let mut site = Site::new();
+        site.updates.check_quietly();
+        site.updates.check();
+        site.updates.turn_off();
+        assert_eq!(*site.updates.state(), State::Checking);
+        site.answer(newer());
+        assert!(site.updates.newer().is_some());
+        let mut site = Site::new();
+        site.updates.check_quietly();
+        site.updates.turn_off();
+        site.updates.check();
+        site.answer(newer());
+        assert_eq!(site.updates.newer(), None, "that was the first request");
+        site.answer(newer());
+        assert!(site.updates.newer().is_some());
+    }
+
+    #[test]
+    fn an_old_answer_is_forgotten_but_not_a_newer_version() {
+        let mut site = Site::new();
+        for (answer, after) in [
+            (None, State::Nothing),
+            (Some(answer("v0.0.1")), State::Nothing),
+            (Some(answer("v900")), available("v900")),
+        ] {
+            site.updates.check();
+            site.updates.forget_answer();
+            assert_eq!(*site.updates.state(), State::Checking);
+            site.answer(answer);
+            site.updates.forget_answer();
+            assert_eq!(*site.updates.state(), after);
+        }
     }
 
     #[test]

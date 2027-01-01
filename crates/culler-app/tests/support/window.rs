@@ -89,6 +89,7 @@ impl Fixture {
             problem: None,
             unsaved: Unsaved::open(self.config.path().join("unsaved.txt")),
             fetch_release: Arc::new(|_| panic!("nobody asked for updates")),
+            open_page: Arc::new(|_| panic!("nobody asked for a page")),
         }
     }
 

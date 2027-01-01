@@ -1,13 +1,14 @@
 //! The black bar across the top of the window, which is also its title bar: the
-//! icon and the name of the app, a button for the shortcuts, and the version.
+//! icon and the name of the app, a button for a newer version, one for the
+//! shortcuts, and the version.
 
 use eframe::egui::{
     self, Align, Align2, Color32, ColorImage, FontId, Frame, Id, Image, Layout, Margin, Panel,
-    Role, Sense, Stroke, TextureHandle, TextureOptions, Ui, WidgetInfo, vec2,
+    Sense, Stroke, TextureHandle, TextureOptions, Ui, vec2,
 };
 use image::imageops::{FilterType, resize};
 
-use super::marks;
+use super::{marks, updates};
 use crate::app::{CullerApp, TITLE};
 use crate::title_bar::HEIGHT;
 
@@ -17,7 +18,6 @@ const ICON_SIDE: f32 = 32.0;
 /// has none.
 const DISC: f32 = 26.0;
 const NAME_SIZE: f32 = 18.0;
-const VERSION_SIZE: f32 = 14.0;
 /// Left and right of everything in the bar.
 const MARGIN: f32 = 20.0;
 const GAP: f32 = 12.0;
@@ -60,9 +60,11 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             name(ui, scale);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(MARGIN * scale);
-                version(ui, scale);
+                updates::version(ui, app, short_version(), scale);
                 ui.add_space(GAP * scale);
                 shortcuts_button(ui, app, scale);
+                ui.add_space(GAP * scale);
+                updates::button(ui, app, scale);
             });
         });
     });
@@ -75,19 +77,6 @@ fn short_version() -> &'static str {
         Some(short) if short.contains('.') => short,
         _ => version,
     }
-}
-
-fn version(ui: &mut Ui, scale: f32) {
-    let font = FontId::proportional(VERSION_SIZE * scale);
-    let color = Color32::WHITE.gamma_multiply(0.8);
-    let text = ui
-        .painter()
-        .layout_no_wrap(format!("v{}", short_version()), font, color);
-    let (place, label) = ui.allocate_exact_size(text.size(), Sense::hover());
-    ui.painter().galley(place.min, text, color);
-    label.widget_info(|| {
-        WidgetInfo::labeled(Role::Label, true, format!("Version {}", short_version()))
-    });
 }
 
 fn shortcuts_button(ui: &mut Ui, app: &mut CullerApp, scale: f32) {
