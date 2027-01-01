@@ -913,7 +913,10 @@ fn with_the_zoom_kept_the_neighbors_have_their_view_and_no_helper() {
 fn a_neighbor_that_is_unpacked_when_the_user_gets_there_goes_on() {
     let mut bench = opened(&["a", "b", "c"]);
     let [a, b, c] = ["a", "b", "c"].map(|name| bench.id(name));
-    complete(&mut bench, a, CORNER);
+    // With all around it. Else that would be held too, and the neighbor comes after it.
+    bench.until("its pieces", |library| {
+        step(library, a, &[], CORNER) == (true, true)
+    });
     let held = Arc::clone(&bench.held);
     held.hold_helpers(true);
     bench.until("its neighbor", |library| {
