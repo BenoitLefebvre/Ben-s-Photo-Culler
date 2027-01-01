@@ -68,8 +68,10 @@ impl Pieces {
                 is_sent = false;
                 break;
             }
+            let mut pixels = pixels(piece);
+            crate::platform::for_display(&mut pixels);
             let options = TextureOptions::LINEAR;
-            let texture = ctx.load_texture("a piece of a photo", pixels(piece), options);
+            let texture = ctx.load_texture("a piece of a photo", pixels, options);
             let sent = Sent {
                 piece: Arc::clone(piece),
                 texture,
@@ -307,5 +309,72 @@ mod tests {
         assert_eq!(shown.count(), 0);
         shown.clear();
         assert!(!shown.is_shown() && !shown.is_done());
+    }
+
+    /// Some systems are given other numbers than the photo has, so all ways to the
+    /// screen have to do the same with them.
+    #[test]
+    fn a_spot_has_the_same_color_however_closely_it_is_seen() {
+        use crate::library::{Look, Size};
+        use crate::textures::{Fine, Textures, tests::without_decoder};
+        use culler_image::PixelBuf;
+
+        for color in [[200, 100, 50], [255, 0, 0], [20, 180, 90], [128; 3]] {
+            let ctx = Context::default();
+            // The empty one that is there for letters.
+            ctx.tex_manager().write().take_delta().clear();
+            let sent = || -> Vec<Color32> {
+                let mut changes = ctx.tex_manager().write().take_delta();
+                let eframe::egui::ImageData::Color(image) =
+                    &changes.set.values().flatten().next().unwrap().image;
+                let pixels = image.pixels().to_vec();
+                changes.clear();
+                pixels
+            };
+            let image = PixelBuf {
+                width: 30,
+                height: 20,
+                rgb: color.repeat(600),
+            };
+            let folder = tempfile::tempdir().unwrap();
+            let mut library = without_decoder(folder.path(), 1);
+            let id = library.photos()[0].id;
+            for size in [Size::Grid, Size::Large] {
+                library.pretend_image(id, size, image.clone(), true);
+            }
+            let mut ways = Vec::new();
+            let mut textures = Textures::default();
+            for (pixels, size) in [(100.0, Size::Grid), (900.0, Size::Grid), (0.0, Size::Large)] {
+                textures.begin_frame(pixels);
+                let texture = textures.get(&ctx, &mut library, id, size, Look::Edited);
+                assert!(texture.is_some());
+                ways.push(("fitted", sent()));
+            }
+            for fine in [Fine::Middle, Fine::Whole] {
+                let mut textures = Textures::default();
+                textures.begin_frame(0.0);
+                textures.refine(&ctx, &mut library, id, Look::Edited, fine);
+                ways.push(("fine", sent()));
+            }
+            let all = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            crate::tiles::Tiles::default().update(&ctx, &Arc::new(image), 1.0, all, true);
+            ways.push(("a tile", sent()));
+            let piece = Piece {
+                image: Arc::new(Pixels::new(5, 4, &color.repeat(20)).unwrap()),
+                ..Arc::into_inner(piece(0, 1, 1, 40)).unwrap()
+            };
+            Pieces::default().update(&ctx, &close(&[Arc::new(piece)], true), 0.0);
+            ways.push(("a piece", sent()));
+
+            let expected = ways[0].1[0];
+            for (way, pixels) in &ways {
+                let is_same = pixels.iter().all(|&pixel| pixel == expected);
+                assert!(
+                    is_same,
+                    "{way} of {color:?}: {:?}, not {expected:?}",
+                    pixels[0]
+                );
+            }
+        }
     }
 }
