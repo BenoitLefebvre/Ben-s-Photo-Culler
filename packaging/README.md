@@ -4,7 +4,8 @@ This makes "Ben's Photo Culler.app" for Macs with the same processor as the one 
 is built on, and macOS 14 or later. So far it was tried on macOS 27 only.
 
 1. Install what the build needs: Rust, Apple's command line tools, and
-   `brew install cmake librsvg pkgconf python`.
+   `brew install cmake librsvg pkgconf python`. On a
+   Mac with an Intel processor also `nasm`.
 2. Choose a certificate to sign with, if you have one.
    `security find-identity -v -p codesigning` lists them. Take the long number
    in front of the name:

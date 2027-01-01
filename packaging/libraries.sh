@@ -105,8 +105,8 @@ PC
     build "$source" -DENABLE_SDL=OFF
 
     start dav1d 1.6.0 BSD-2-Clause \
-        5df52713ac44bb3465aa423ff6000974a783ff09d6b0bff4099488ea30bdc061 \
-        https://code.videolan.org/videolan/dav1d/-/archive/1.6.0/dav1d-1.6.0.tar.bz2 COPYING
+        bf6e056c1260cd0de03bacc41a49c738809750c7c3544ec2629070dc512562b7 \
+        https://downloads.videolan.org/pub/videolan/dav1d/1.6.0/dav1d-1.6.0.tar.xz COPYING
     # Its build needs two tools of its own.
     fetch 5d9174368bcbd90902a8283311ac28f8d8a4aca7e0a01a8da4d547917add3cf2 \
         https://github.com/mesonbuild/meson/releases/download/1.13.1/meson-1.13.1.tar.gz

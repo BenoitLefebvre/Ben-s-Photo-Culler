@@ -124,6 +124,11 @@ collect() {
         source=$(resolve "$reference" "$from")
         [ -f "$source" ] || fail "$from needs $reference, which is not there"
         source=$(realpath "$source")
+        # One of a package manager could be made for this macOS only.
+        case $source in
+        "$(realpath "$libraries")"/*) ;;
+        *) fail "$from needs $source, which libraries.sh did not build" ;;
+        esac
         leaf=$(basename "$reference")
         if [ -f "$frameworks/$leaf" ]; then
             [ "$(cat "$work/sources/$leaf")" = "$source" ] || fail "there are two different $leaf"
