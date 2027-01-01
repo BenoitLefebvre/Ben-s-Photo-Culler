@@ -29,7 +29,7 @@ const NOW: &str = "Check now";
 const LATEST: &str = "You have the latest version.";
 const AVAILABLE: &str = "v900 is available.";
 const FAILED: &str = "Could not check for updates.";
-const PAGE: &str = "https://github.com/BenoitLefebvre/BenPhotoCuller/releases/tag/v900";
+const PAGE: &str = "https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/tag/v900";
 
 /// Without a third number that is zero.
 const fn short(version: &str) -> &str {

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use crate::platform;
 
 /// Where the releases are on GitHub. All addresses are made from this.
-const REPOSITORY: &str = "BenoitLefebvre/BenPhotoCuller";
+const REPOSITORY: &str = "BenoitLefebvre/Ben-s-Photo-Culler";
 const OWN_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// In bytes. The notes of a release can be long, but not this long.
 const MAX_ANSWER: usize = 1_000_000;
@@ -236,8 +236,8 @@ mod tests {
 
     use super::*;
 
-    const PAGE: &str = "https://github.com/BenoitLefebvre/BenPhotoCuller/releases/tag/v0.21";
-    const ANY_PAGE: &str = "https://github.com/BenoitLefebvre/BenPhotoCuller/releases/latest";
+    const PAGE: &str = "https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/tag/v0.21";
+    const ANY_PAGE: &str = "https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/latest";
 
     fn answer(tag: &str) -> Vec<u8> {
         format!(
@@ -335,15 +335,17 @@ mod tests {
     fn only_pages_of_the_releases_are_opened() {
         assert_eq!(page(Some(PAGE.into())), PAGE);
         assert_eq!(page(None), ANY_PAGE);
-        let releases = "https://github.com/BenoitLefebvre/BenPhotoCuller/releases";
+        let releases = "https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases";
         for other in [
             "",
             "https://example.com/",
-            "http://github.com/BenoitLefebvre/BenPhotoCuller/releases/tag/v0.21",
+            "http://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/tag/v0.21",
             "https://github.com/BenoitLefebvre/Other/releases/tag/v0.21",
-            "https://github.com/BenoitLefebvre/BenPhotoCuller/issues/1",
-            "https://github.com.example.com/BenoitLefebvre/BenPhotoCuller/releases/tag/v1",
-            "https://github.com@example.com/BenoitLefebvre/BenPhotoCuller/releases/tag/v1",
+            // Where the app was before.
+            "https://github.com/BenoitLefebvre/BenPhotoCuller/releases/tag/v0.21",
+            "https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/issues/1",
+            "https://github.com.example.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/tag/v1",
+            "https://github.com@example.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/tag/v1",
             "file:///Applications/Calculator.app",
             releases,
             &format!("{releases}/"),

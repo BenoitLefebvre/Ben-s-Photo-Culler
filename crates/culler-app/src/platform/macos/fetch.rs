@@ -3,6 +3,7 @@
 use std::sync::Mutex;
 use std::thread;
 
+use block2::DynBlock;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
@@ -18,7 +19,7 @@ use crate::update::Answered;
 const TIME_LIMIT: f64 = 10.0;
 
 /// Gets what is at `address`. `answered` is called on another thread, with `None` if
-/// that fails, takes too long or is longer than `limit` bytes.
+/// that fails, takes too long, is longer than `limit` bytes or is somewhere else.
 pub fn fetch(address: &str, limit: usize, answered: Answered) {
     let address = address.to_owned();
     // The first use of the network in a process takes a moment.
@@ -100,6 +101,19 @@ define_class!(
 
     // SAFETY: the signature is that of the protocol.
     unsafe impl NSURLSessionTaskDelegate for Collector {
+        /// Without this, macOS would go wherever the site sends it.
+        #[unsafe(method(URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:))]
+        fn sent_on(
+            &self,
+            _: &NSURLSession,
+            _: &NSURLSessionTask,
+            _: &NSHTTPURLResponse,
+            _: &NSURLRequest,
+            go_on: &DynBlock<dyn Fn(*mut NSURLRequest)>,
+        ) {
+            go_on.call((std::ptr::null_mut(),));
+        }
+
         #[unsafe(method(URLSession:task:didCompleteWithError:))]
         fn completed(&self, _: &NSURLSession, task: &NSURLSessionTask, error: Option<&NSError>) {
             let answered = self.ivars().answered.lock().unwrap().take();
@@ -191,6 +205,7 @@ mod tests {
             let host = url.host().unwrap().to_string();
             let (status, bytes) = match host.as_str() {
                 "silent" => return,
+                "moved" => (301, b"{}".to_vec()),
                 "missing" => (404, b"{}".to_vec()),
                 "long" => (200, vec![b'x'; LIMIT + 1]),
                 "fits" => (200, vec![b'x'; LIMIT]),
@@ -214,6 +229,10 @@ mod tests {
             .unwrap();
             let response: &NSURLResponse = &response;
             let client = self.client().unwrap();
+            if status == 301 {
+                let other = super::request("stub://fits/").unwrap();
+                client.URLProtocol_wasRedirectedToRequest_redirectResponse(self, &other, response);
+            }
             client.URLProtocol_didReceiveResponse_cacheStoragePolicy(
                 self,
                 response,
@@ -245,6 +264,13 @@ mod tests {
         assert_eq!(get("fits", 10.0), Some(vec![b'x'; LIMIT]));
         assert_eq!(get("long", 10.0), None);
         assert_eq!(get("missing", 10.0), None);
+    }
+
+    #[test]
+    fn no_other_address_is_asked_than_the_one_given() {
+        let start = Instant::now();
+        assert_eq!(get("moved", 10.0), None);
+        assert!(start.elapsed() < Duration::from_secs(9), "it was answered");
     }
 
     #[test]
