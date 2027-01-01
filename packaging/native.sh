@@ -1,0 +1,148 @@
+#!/bin/bash
+# Builds the C libraries of the app for Windows and Linux: native.sh <folder>
+#
+# They are made from the official source archives, each checked by its SHA-256. The
+# folder then has include/, lib/, on Windows also bin/, and licenses/. libheif can
+# only read, as in bundle.sh, and nothing in here is under the GPL alone.
+#
+# On Linux it needs clang, its OpenMP library, cmake, ninja, nasm and python3. On
+# Windows it runs in Git's bash, started where Microsoft's compiler is set up.
+set -euo pipefail
+
+out=${1:?usage: native.sh <folder>}
+here=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$out/downloads"
+out=$(cd "$out" && pwd)
+work=$out/work
+rm -rf "$work"
+mkdir -p "$work" "$out/licenses"
+
+fail() {
+    echo "native.sh: $*" >&2
+    exit 1
+}
+
+has_sum() {
+    [ "$(sha256sum "$1" | cut -d ' ' -f 1)" = "$2" ]
+}
+
+# fetch <SHA-256> <address>: puts the file into downloads/ under its own name.
+fetch() {
+    local sum=$1 url=$2 file=$out/downloads/${2##*/}
+    [ ! -f "$file" ] || ! has_sum "$file" "$sum" || return 0
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o "$file" "$url" ||
+        fail "cannot fetch $url"
+    has_sum "$file" "$sum" || fail "$url is not the file that was expected"
+}
+
+# unpack <name> <version> <terms> <SHA-256> <address> <license file>...
+# Puts the source into work/<name>, and its texts into licenses/<name>.
+unpack() {
+    local name=$1 version=$2 terms=$3 sum=$4 url=$5 text
+    shift 5
+    fetch "$sum" "$url"
+    mkdir "$work/$name"
+    tar -xf "$out/downloads/${url##*/}" -C "$work/$name" --strip-components 1
+    mkdir -p "$out/licenses/$name"
+    for text in "$@"; do
+        cp "$work/$name/$text" "$out/licenses/$name/"
+    done
+    about[${#about[@]}]="$name $version, $terms, $url"
+}
+about=()
+
+windows=
+case $(uname -s) in
+MINGW* | MSYS*)
+    windows=yes
+    # Git has a link.exe of its own, which is something else.
+    compiler=$(command -v cl) || fail "Microsoft's compiler is not set up"
+    PATH=$(dirname "$compiler"):$PATH
+    export CC=cl CXX=cl
+    fetch 3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6 \
+        https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip
+    (cd "$work" && unzip -q "$out/downloads/nasm-2.16.03-win64.zip")
+    PATH=$work/nasm-2.16.03:$PATH
+    prefix=$(cygpath -m "$out")
+    ;;
+*)
+    # Its OpenMP library is the one that macOS has, and not under the GPL.
+    export CC=clang CXX=clang++
+    prefix=$out
+    ;;
+esac
+export PKG_CONFIG_PATH=$out/lib/pkgconfig
+fetch 5d9174368bcbd90902a8283311ac28f8d8a4aca7e0a01a8da4d547917add3cf2 \
+    https://github.com/mesonbuild/meson/releases/download/1.13.1/meson-1.13.1.tar.gz
+tar -xf "$out/downloads/meson-1.13.1.tar.gz" -C "$work"
+
+build() {
+    local name=$1 from=$2
+    shift 2
+    cmake -S "$from" -B "$work/$name-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_PREFIX_PATH="$prefix" \
+        -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL \
+        -DCMAKE_POLICY_DEFAULT_CMP0091=NEW "$@"
+    cmake --build "$work/$name-build"
+    cmake --install "$work/$name-build"
+}
+
+# --- Parts of LibRaw ---
+
+unpack zlib 1.4 Zlib 02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584 \
+    https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz LICENSE
+build zlib "$work/zlib" -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF
+
+unpack libjpeg-turbo 3.2.2 "IJG AND Zlib AND BSD-3-Clause" \
+    6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a \
+    https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.2/libjpeg-turbo-3.2.2.tar.gz \
+    LICENSE.md README.ijg
+build libjpeg-turbo "$work/libjpeg-turbo" -DENABLE_SHARED=OFF -DWITH_JPEG8=ON \
+    -DWITH_TURBOJPEG=OFF -DWITH_TOOLS=OFF -DWITH_TESTS=OFF -DWITH_CRT_DLL=ON
+
+# --- LibRaw ---
+
+unpack libraw 0.22.3 "LGPL-2.1-only OR CDDL-1.0" \
+    789f3c33466210a1a0907f747a97c715d21bbf4af712f257fcbbd90111b227e4 \
+    https://www.libraw.org/data/LibRaw-0.22.3.tar.gz COPYRIGHT LICENSE.LGPL LICENSE.CDDL
+# By name, so that it cannot be the system's.
+if [ -n "$windows" ]; then
+    zlib=$(cd "$out/lib" && ls libz*.lib) jpeg=jpeg-static.lib
+else
+    zlib=libz.a jpeg=libjpeg.a
+fi
+build libraw "$here/native" -DSOURCE="$prefix/work/libraw" \
+    -DZLIB_LIBRARY="$prefix/lib/$zlib" -DJPEG_LIBRARY="$prefix/lib/$jpeg"
+
+# --- libheif ---
+
+unpack libde265 1.1.3 LGPL-3.0-or-later \
+    554228bd17788c99a7e63b37ab5634722190e6e2bf60c1dcb01cef328e133905 \
+    https://github.com/strukturag/libde265/releases/download/v1.1.3/libde265-1.1.3.tar.gz COPYING
+build libde265 "$work/libde265" -DENABLE_SDL=OFF
+
+unpack dav1d 1.6.0 BSD-2-Clause 5df52713ac44bb3465aa423ff6000974a783ff09d6b0bff4099488ea30bdc061 \
+    https://code.videolan.org/videolan/dav1d/-/archive/1.6.0/dav1d-1.6.0.tar.bz2 COPYING
+python=$(command -v python3 || command -v python)
+"$python" "$work/meson-1.13.1/meson.py" setup "$work/dav1d-build" "$work/dav1d" \
+    --prefix "$prefix" --libdir lib --buildtype release --default-library shared \
+    -Denable_tools=false -Denable_tests=false -Db_vscrt=md
+"$python" "$work/meson-1.13.1/meson.py" install -C "$work/dav1d-build"
+
+unpack libheif 1.23.7 LGPL-3.0-or-later \
+    f7483e818503ea6224c8863e4a56ac02c7089021a98472c811c12aa19faf2475 \
+    https://github.com/strukturag/libheif/releases/download/v1.23.7/libheif-1.23.7.tar.gz COPYING
+heif_options=(-DENABLE_PLUGIN_LOADING=OFF -DWITH_LIBDE265=ON -DWITH_DAV1D=ON
+    -DWITH_DAV1D_PLUGIN=OFF -DBUILD_TESTING=OFF -DBUILD_DOCUMENTATION=OFF)
+for part in X265 X264 KVAZAAR UVG266 VVDEC VVENC OpenH264_DECODER AOM_DECODER AOM_ENCODER SvtEnc \
+    RAV1E JPEG_DECODER JPEG_ENCODER OpenJPEG_DECODER OpenJPEG_ENCODER OPENJPH_ENCODER \
+    FFMPEG_DECODER UNCOMPRESSED_CODEC HEADER_COMPRESSION LIBSHARPYUV EXAMPLES GDK_PIXBUF; do
+    heif_options+=("-DWITH_$part=OFF")
+done
+build libheif "$work/libheif" "${heif_options[@]}"
+
+# --- What they are ---
+
+printf '%s\n' "${about[@]}" >"$out/licenses/About.txt"
+rm -rf "$work"

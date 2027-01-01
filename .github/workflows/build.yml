@@ -1,0 +1,101 @@
+# Builds and tests the app for Windows and Linux. macOS is built with
+# packaging/bundle.sh on a Mac.
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["lane-port-*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_TERM_COLOR: never
+  CULLER_NATIVE: ${{ github.workspace }}/native
+  # Lanes that change only one part can name its crates here.
+  PARTS: -p culler-xmp -p culler-image -p culler-develop
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest ones there are, since programs need the system they were
+        # built on, or a later one.
+        os: [ubuntu-22.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          rustup default 1.100.1
+
+      - name: Tools of Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends clang libomp-dev ninja-build nasm \
+            time patchelf xvfb mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libxcursor1 \
+            libxi6 libxrandr2
+
+      - name: Kept libraries
+        id: kept
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native
+          key: native-${{ matrix.os }}-${{ hashFiles('packaging/native.sh', 'packaging/native/**') }}
+
+      - name: Libraries for Linux
+        if: runner.os == 'Linux' && steps.kept.outputs.cache-hit != 'true'
+        run: packaging/native.sh native
+
+      - name: Libraries for Windows
+        if: runner.os == 'Windows' && steps.kept.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          "%ProgramFiles%\Git\bin\bash.exe" packaging/native.sh native
+
+      - name: Where the libraries are
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            native=$(cygpath -m "$CULLER_NATIVE")
+            # The package's own script would ask for vcpkg.
+            printf '%s\n' '[target.x86_64-pc-windows-msvc.heif]' 'rustc-link-lib = ["heif"]' \
+              "rustc-link-search = [\"$native/lib\"]" >>"${CARGO_HOME:-$HOME/.cargo}/config.toml"
+            cygpath -w "$CULLER_NATIVE/bin" >>"$GITHUB_PATH"
+          else
+            echo "PKG_CONFIG_PATH=$CULLER_NATIVE/lib/pkgconfig" >>"$GITHUB_ENV"
+            echo "LD_LIBRARY_PATH=$CULLER_NATIVE/lib" >>"$GITHUB_ENV"
+          fi
+
+      - name: Kept packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: cargo-${{ matrix.os }}-
+
+      - name: Clippy
+        run: cargo clippy --locked $PARTS --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked --no-fail-fast $PARTS
