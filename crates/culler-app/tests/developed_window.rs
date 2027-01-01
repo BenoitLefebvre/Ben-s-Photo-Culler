@@ -14,7 +14,7 @@ use support::*;
 use window::{CMD, Window};
 
 /// Wider than the large image, also after the crop, but quick to develop.
-const SIZE: (u32, u32) = (3000, 400);
+const SIZE: (u32, u32) = (3000, 200);
 const EDITS: &str = r#"crs:ProcessVersion="15.4" crs:HasSettings="True" crs:Exposure2012="+0.50" crs:Sharpness="60" crs:HasCrop="True" crs:CropLeft="0.05" crs:CropTop="0.05" crs:CropRight="0.95" crs:CropBottom="0.95" crs:CropAngle="2""#;
 const LARGE: Size = Size::Large;
 const EDITED: Look = Look::Edited;
@@ -22,10 +22,11 @@ const EDITED: Look = Look::Edited;
 /// `count` edited RAW photos.
 fn edited(count: usize) -> Fixture {
     let light = |x: u32| x * 200 / SIZE.0 + 20;
-    let preview = RgbImage::from_fn(1500, 200, |x, _| Rgb([light(2 * x) as u8; 3]));
+    let small = (SIZE.0 / 2, SIZE.1 / 2);
+    let preview = RgbImage::from_fn(small.0, small.1, |x, _| Rgb([light(2 * x) as u8; 3]));
     let level = |x, _| (light(x) * 100) as u16;
     let camera = ["Canon", "Canon EOS R5 Mark II"];
-    let bytes = raw::dng_from(camera, SIZE, level, &jpeg(&preview, None), (1500, 200));
+    let bytes = raw::dng_from(camera, SIZE, level, &jpeg(&preview, None), small);
     let fixture = Fixture::new();
     for name in &["a", "b", "c", "d"][..count] {
         fixture.write(&format!("{name}.dng"), &bytes);
