@@ -73,10 +73,12 @@ pub fn leftover(path: &Path) -> Option<Leftover> {
     })
 }
 
+type Contents = (Vec<PathBuf>, Vec<PathBuf>, Vec<(PathBuf, PathBuf)>);
+
 /// The folders that earlier work is about, and the files of its photos without the
 /// sidecars, before and after: until it is put right, each can be listed as a photo
-/// of its own.
-pub(super) fn contents(path: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+/// of its own. Then their steps, as far as it is known where they lead.
+pub(super) fn contents(path: &Path) -> Contents {
     let Ok(Some(Left {
         record: Some(record),
         ..
@@ -97,7 +99,14 @@ pub(super) fn contents(path: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
             photos.insert(end.clone());
         }
     }
-    (folders.into_iter().collect(), photos.into_iter().collect())
+    let steps = record.lot.iter().flat_map(|s| &s.begun.unit.steps);
+    let steps = steps.filter(|step| step.role != Role::Sidecar);
+    let steps = steps.filter_map(|step| Some((step.from.clone(), step.to.clone()?)));
+    (
+        folders.into_iter().collect(),
+        photos.into_iter().collect(),
+        steps.collect(),
+    )
 }
 
 /// Whether a folder that the repair needs is missing.

@@ -25,6 +25,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
+use std::time::SystemTime;
 
 use culler_core::files::{Done, FilePlan, OnClash, Role, Skipped, Step, Work};
 use culler_core::{Entry, Photo, PhotoId, composed_path};
@@ -112,13 +113,17 @@ pub(super) struct FileWork {
     /// What could not be repaired yet.
     leftover: Option<Vec<String>>,
     /// The photos that this is about, before and after.
-    leftover_photos: Vec<PathBuf>,
+    pub(super) leftover_photos: Vec<PathBuf>,
     /// Trying again can put it right.
     is_repairable: bool,
     /// The user has asked for that, and there is no answer yet.
     is_repair_asked: bool,
     /// Where the note about work going on is kept.
     note: Option<PathBuf>,
+    /// The size and date of the photos of the last lot, by their main files before it.
+    pub(super) before_move: HashMap<PathBuf, (u64, SystemTime)>,
+    /// The same for a repair that is going on.
+    pub(super) before_repair: HashMap<PathBuf, (u64, SystemTime)>,
     /// About ratings that wait for all this. None without `worker`.
     pub(super) held_note: Option<HeldNote>,
     /// The open folder is scanned once the repair is over.
@@ -250,6 +255,8 @@ impl FileWork {
             is_repairable: false,
             is_repair_asked: false,
             note,
+            before_move: HashMap::new(),
+            before_repair: HashMap::new(),
             held_note: held_file.map(|file| HeldNote::open(file, Arc::clone(outbox))),
             is_scan_due: false,
         }
@@ -541,8 +548,11 @@ impl Library {
     /// Leaves the files of `leftover` as they are. Only for a user who has read
     /// it and says so.
     pub fn forget_leftover(&mut self) {
-        if let (Some(_), Some(worker)) = (&self.files.leftover, &self.files.worker) {
-            worker.forget_leftover();
+        if self.files.leftover.is_some() {
+            self.give_up_held();
+            if let Some(worker) = &self.files.worker {
+                worker.forget_leftover();
+            }
         }
     }
 
@@ -706,10 +716,16 @@ impl Library {
             FileEvent::Repairing {
                 folders,
                 photos,
+                files,
+                steps,
                 go_on,
             } => {
+                let files = files.into_iter();
+                let files = files.map(|(path, file)| (composed_path(&path), file));
+                self.files.before_repair = files.collect();
                 self.files.repair = Repair::In(folders);
                 self.files.leftover_photos.clone_from(&photos);
+                self.repair_held(&steps);
                 let photos = self.as_listed(photos);
                 let mover = (!photos.is_empty()).then(|| self.freeze(&photos));
                 self.files.saving = Some(Saving {
@@ -728,6 +744,7 @@ impl Library {
             } => {
                 self.files.repair = Repair::Over;
                 self.files.is_repair_asked = false;
+                self.files.before_repair.clear();
                 self.files.is_repairable = can_repair;
                 self.take_repair(found, left, is_over);
                 self.start_due_scan();
@@ -846,11 +863,21 @@ impl Library {
 
     /// Remembers where the photos of the work going on are now.
     pub(super) fn note_moved(&mut self, mover: u64, moved: &[Moved]) {
+        self.files.before_move.clear();
         let Some(job) = &mut self.files.job else {
             return;
         };
         if job.mover != Some(mover) {
             return;
+        }
+        for Moved { from, .. } in moved {
+            let mut known = job.moved.values();
+            let known = known.find(|photo| photo.primary == *from);
+            let known = known.or_else(|| job.photos.get(job.ids.get(from)?));
+            if let Some(photo) = known {
+                let file = (photo.size, photo.modified);
+                self.files.before_move.insert(composed_path(from), file);
+            }
         }
         for Moved { from, to } in moved {
             if let (Some(&id), Some(to)) = (job.ids.get(from), to) {

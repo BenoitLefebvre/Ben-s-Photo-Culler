@@ -611,11 +611,13 @@ impl Ratings {
             && track.later != Change::default()
         {
             let before = track.settled_marks();
-            track.noted.get_or_insert(Noted {
+            let noted = track.noted.get_or_insert(Noted {
                 since: Some(Instant::now()),
                 file,
                 before,
+                run: None,
             });
+            noted.run = None;
             self.has_waiting = true;
         }
     }
@@ -633,7 +635,8 @@ impl Ratings {
             // It is saved, or the user was told.
             track.noted.take_if(|_| change == Change::default());
             if let Some(noted) = &track.noted {
-                let held = Held::new(primary, noted.file, noted.before.clone(), &change);
+                let mut held = Held::new(primary, noted.file, noted.before.clone(), &change);
+                held.run = noted.run.unwrap_or(0);
                 waiting.push((held, noted.since));
             }
         }
@@ -662,10 +665,21 @@ impl Ratings {
         let Some(track) = self.by_photo.get_mut(primary) else {
             return;
         };
-        track.left = Some(match track.left.take() {
-            Some(older) => older.with(left),
-            None => left,
-        });
+        let both = match track.left.take() {
+            Some(known) => known.with(left),
+            None => Ok(left),
+        };
+        match both {
+            Ok(left) => track.left = Some(left),
+            Err(both) => {
+                let reason = "This was given before the app was cut off, and it is not known \
+                              which one came later.";
+                for held in *both {
+                    self.refuse(primary, &held.change(), reason);
+                }
+                return;
+            }
+        }
         self.has_waiting = true;
         if track.load == Load::Failed {
             self.load_again(primary);
@@ -681,6 +695,37 @@ impl Ratings {
         let all = self.by_photo.iter_mut();
         let all = all.filter(|(primary, _)| primary.starts_with(folder));
         all.filter_map(|(_, track)| track.left.take()).collect()
+    }
+
+    /// What the user has given to a photo on its way, if it is not to be saved there.
+    pub fn take_waiting(&mut self, primary: &Path, file: (u64, SystemTime)) -> Option<Held> {
+        let track = self.by_photo.get_mut(primary)?;
+        if !track.is_frozen || track.is_sent() {
+            return None;
+        }
+        let change = track.pending();
+        if change == Change::default() {
+            return None;
+        }
+        // Before that is taken away.
+        let before = track.noted.take().and_then(|noted| noted.before);
+        let before = before.or_else(|| track.confirmed_marks());
+        (track.held, track.later) = (Change::default(), Change::default());
+        track.update_shown();
+        Some(Held::new(primary, file, before, &change))
+    }
+
+    /// The user has changed this photo. Returns what was left for it and is outdated now.
+    pub fn take_outdated(&mut self, primary: &Path, change: &Change) -> Vec<(PathBuf, Change)> {
+        let Some(track) = self.by_photo.get_mut(primary) else {
+            return Vec::new();
+        };
+        let outdated = track.left.as_mut().map(|left| left.take_outdated(change));
+        track.left.take_if(|left| left.is_empty());
+        let outdated = outdated.into_iter();
+        outdated
+            .map(|change| (primary.to_owned(), change))
+            .collect()
     }
 
     pub fn take_left(&mut self, primary: &Path) -> Option<Held> {
@@ -724,6 +769,7 @@ impl Ratings {
                 since: None,
                 file: left.file(),
                 before: left.before.clone(),
+                run: Some(left.run),
             });
             self.add_change(primary, &change);
         }

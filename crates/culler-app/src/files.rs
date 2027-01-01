@@ -16,6 +16,7 @@ mod run;
 pub(crate) mod tests;
 mod worker;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -30,7 +31,7 @@ pub(crate) use prepare::is_in_trash;
 pub use repair::{Leftover, Repaired, forget_leftover, leftover, repair_leftover};
 pub use worker::FileWorker;
 
-pub(crate) use disk::{Moment, flush, is_same_time, remove, stamp};
+pub(crate) use disk::{Moment, flush, remove, stamp};
 pub(crate) use run::follow_steps;
 
 /// Why no folder can be made in `folder`, as a sentence. Reads the disk.
@@ -141,6 +142,10 @@ pub enum FileEvent {
         folders: Vec<PathBuf>,
         /// The main files, before and after.
         photos: Vec<PathBuf>,
+        /// The sizes and dates of those that are there.
+        files: HashMap<PathBuf, (u64, SystemTime)>,
+        /// From where to where each was to be moved, in this order.
+        steps: Vec<(PathBuf, PathBuf)>,
         /// Nothing is moved before this gets what freezing the photos returned,
         /// once no rating of theirs is still to be saved. If it is dropped although
         /// there are photos, the repair waits for the next start.

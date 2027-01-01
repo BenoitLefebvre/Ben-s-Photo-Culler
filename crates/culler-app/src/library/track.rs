@@ -148,6 +148,8 @@ pub(super) struct Noted {
     pub file: (u64, SystemTime),
     /// What its sidecar says as long as they wait, if that is known.
     pub before: Option<Marks>,
+    /// The run in which it was given, if that was an earlier one.
+    pub run: Option<u64>,
 }
 
 /// Marks saved in a sidecar that a photo does not use any more.
@@ -366,6 +368,12 @@ impl Track {
             add(&mut change, part);
         }
         change
+    }
+
+    /// What the sidecar says, if that is known.
+    pub fn confirmed_marks(&self) -> Option<Marks> {
+        let is_known = self.load == Load::Loaded && !self.is_doubtful;
+        is_known.then(|| Marks::of(&self.confirmed.clone().unwrap_or_default()))
     }
 
     /// What the sidecar will say while `later` waits, if that is known.

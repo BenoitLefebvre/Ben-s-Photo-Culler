@@ -8,8 +8,10 @@
 //! What the file still has at the next start is saved then, after the repair of the
 //! file work. In doubt it is not, and the user is told:
 //!
-//! - The photo must be at its old place or where the work was to put it, with the
-//!   same size and date.
+//! - The photo must be at its old place or where the work was to put it, with exactly
+//!   the same size and date. Photos of a burst have names beside each other, often the
+//!   same size, and dates less than a second apart. So a date that another drive has
+//!   rounded does not count as the same, unless the app knows it from before the move.
 //! - Its sidecar must still say what it said when the photo was rated. If it says
 //!   what is noted, that has been saved already; anything else is newer.
 //!
@@ -38,8 +40,7 @@ use tempfile::NamedTempFile;
 use super::Library;
 use super::ratings::file_in;
 use super::track::{add, label_in};
-use crate::files::is_in_trash;
-use crate::files::{flush, is_same_time, stamp};
+use crate::files::{flush, is_in_trash, stamp};
 use crate::jobs::{Finished, Outbox};
 use crate::moved::Moved;
 use crate::unsaved::marks_of;
@@ -51,6 +52,11 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const TOGETHER: Duration = Duration::from_millis(200);
 
 const VERSION: u32 = 1;
+
+const LOST: &str = "Its photo was moved, and it is not certain which one that is.";
+
+const GIVEN: &str = "This was given before the app was cut off. The photo was given another one \
+                     since then, which stays.";
 
 const UNCLEAR: &str = "When the app was started again, it was not clear which photo this was for.";
 
@@ -67,8 +73,8 @@ pub(crate) struct Held {
     pub photo: PathBuf,
     /// Where else it can be by now.
     pub places: Vec<PathBuf>,
-    /// It is copied to another drive, which can round its date. Then the original can
-    /// be there as well, and is the one that was rated.
+    /// It is copied. Then the original can be there as well, and is the one that was
+    /// rated. Only if it was certain that `photo` is the original.
     pub is_copied: bool,
     pub size: u64,
     /// In billionths of a second since 1970.
@@ -76,6 +82,14 @@ pub(crate) struct Held {
     /// What its sidecar said before. `None` if that was not known.
     pub before: Option<Marks>,
     marks: Marks,
+    /// The number of the run in which it was given. Within one, there is only one for
+    /// each photo. 0 if that is not known.
+    #[serde(default)]
+    pub run: u64,
+    /// The user has left unfinished work on its files as it was. So it can also be where
+    /// nobody knows, and what is found at one of several places can be its twin.
+    #[serde(default)]
+    is_given_up: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -168,6 +182,8 @@ impl Held {
             modified: nanoseconds(modified),
             before,
             marks: Marks::from(change),
+            run: 0,
+            is_given_up: false,
         }
     }
 
@@ -175,15 +191,66 @@ impl Held {
         self.marks.change()
     }
 
-    /// This, and what was noted later for the same photo.
-    pub fn with(self, newer: Self) -> Self {
-        let mut change = self.change();
-        add(&mut change, &newer.change());
-        Self {
-            before: self.before,
-            marks: Marks::from(&change),
-            ..newer
+    /// This and another one for the same photo. What was given later counts. Fails if
+    /// it is not known which that is.
+    pub fn with(self, other: Self) -> Result<Self, Box<[Self; 2]>> {
+        let differs = |a: &Marks, b: &Marks| {
+            a.rating.is_some() && b.rating.is_some() && a.rating != b.rating
+                || a.label.is_some() && b.label.is_some() && a.label != b.label
+        };
+        if self.run == other.run && differs(&self.marks, &other.marks) {
+            return Err(Box::new([self, other]));
         }
+        let (older, newer) = match self.run <= other.run {
+            true => (self, other),
+            false => (other, self),
+        };
+        let mut change = older.change();
+        add(&mut change, &newer.change());
+        // For each of the two, what was there when it was given.
+        let before = match (older.before, newer.before.clone()) {
+            (Some(older), Some(mut before)) => {
+                if newer.marks.rating.is_none() {
+                    before.rating = older.rating;
+                }
+                if newer.marks.label.is_none() {
+                    before.label = older.label;
+                }
+                Some(before)
+            }
+            (older, newer) => older.or(newer),
+        };
+        Ok(Self {
+            before,
+            marks: Marks::from(&change),
+            is_given_up: older.is_given_up || newer.is_given_up,
+            ..newer
+        })
+    }
+
+    /// Takes out what the user has changed since. Returns what of that the user has to
+    /// hear of: not the same once more, unless it can have been for another photo.
+    pub fn take_outdated(&mut self, given: &Change) -> Change {
+        let given = Marks::from(given);
+        let is_certain = self.places.is_empty();
+        let mut outdated = Marks::default();
+        if given.rating.is_some() {
+            outdated.rating = self.marks.rating.take();
+            outdated
+                .rating
+                .take_if(|old| is_certain && given.rating == Some(*old));
+        }
+        if given.label.is_some() {
+            outdated.label = self.marks.label.take();
+            outdated
+                .label
+                .take_if(|old| is_certain && given.label.as_ref() == Some(old));
+        }
+        outdated.change()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.marks == Marks::default()
     }
 
     /// The size and date of its main file.
@@ -197,17 +264,26 @@ impl Held {
         (self.size, self.modified) = (photo.size, nanoseconds(photo.modified));
         self.places.clear();
         self.is_copied = false;
+        self.is_given_up = false;
     }
 
     /// Whether the file at `path` has its size and date.
     fn is_at(&self, path: &Path) -> io::Result<Option<u64>> {
         let found = stamp(path)?;
-        let is_same = if self.is_copied && path != self.photo {
-            is_same_time(Some(time(self.modified)), Some(found.modified))
-        } else {
-            nanoseconds(found.modified) == self.modified
-        };
-        Ok((found.size == self.size && is_same).then_some(found.number))
+        let is_it = self.is_exactly(found.size, found.modified);
+        Ok(is_it.then_some(found.number))
+    }
+
+    /// The only way to tell this photo from others. There is no tolerance: it would be
+    /// the neighbor in a burst that fits.
+    fn is_exactly(&self, size: u64, modified: SystemTime) -> bool {
+        size == self.size && nanoseconds(modified) == self.modified
+    }
+
+    /// Whether both can be for the same file.
+    fn can_be(&self, other: &Self) -> bool {
+        let has = |path| other.all_places().any(|place| place == path);
+        (self.size, self.modified) == (other.size, other.modified) && self.all_places().any(has)
     }
 
     /// Whether the photo is still at `path`.
@@ -220,10 +296,10 @@ impl Held {
         std::iter::once(&self.photo).chain(&self.places)
     }
 
-    /// Changes every place where it can be. Returns whether there is one left.
-    fn change_places(&mut self, change: impl Fn(&Path) -> Option<PathBuf>) -> bool {
+    /// Returns whether there is one.
+    fn set_places(&mut self, places: impl IntoIterator<Item = PathBuf>) -> bool {
         let mut now: Vec<PathBuf> = Vec::new();
-        for path in self.all_places().filter_map(|path| change(path)) {
+        for path in places {
             if !now.contains(&path) {
                 now.push(path);
             }
@@ -261,7 +337,12 @@ impl Held {
             [(path, _), ..] if self.is_copied && *path == self.photo => path,
             _ => return Place::Unclear,
         };
-        if let Some(photo) = known.iter().find(|photo| photo.primary == *path) {
+        if self.is_given_up && !self.places.is_empty() {
+            return Place::Unclear;
+        }
+        let is_it = |photo: &Photo| self.is_exactly(photo.size, photo.modified);
+        let mut known = known.iter();
+        if let Some(photo) = known.find(|photo| photo.primary == *path && is_it(photo)) {
             return Place::At(Box::new(photo.clone()));
         }
         let folder = path.parent().unwrap_or(path);
@@ -273,12 +354,33 @@ impl Held {
         match photos {
             None => Place::Away,
             Some(photos) => match photos.get(&composed_path(path)) {
-                Some(photo) => Place::At(Box::new(photo.clone())),
-                // It belongs to a RAW that was not there before.
-                None => Place::Unclear,
+                Some(photo) if is_it(photo) => Place::At(Box::new(photo.clone())),
+                // It belongs to a RAW that was not there before, or was just replaced.
+                _ => Place::Unclear,
             },
         }
     }
+}
+
+/// Where the file at `path` comes to if these steps are taken in this order, and where it
+/// was if they have been.
+fn ways(path: &Path, steps: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
+    let mut ways = Vec::new();
+    let mut now = composed_path(path);
+    for (from, to) in steps {
+        if composed_path(from) == now {
+            now = composed_path(to);
+            ways.push(to.clone());
+        }
+    }
+    now = composed_path(path);
+    for (from, to) in steps.iter().rev() {
+        if composed_path(to) == now {
+            now = composed_path(from);
+            ways.push(from.clone());
+        }
+    }
+    ways
 }
 
 /// The photos in each folder, or `None` if it cannot be read.
@@ -330,6 +432,9 @@ struct Left {
     known: Vec<Photo>,
     /// The number of the search for it that is going on.
     search: Option<u64>,
+    /// What the last search has found, until all others that can be for the same photo
+    /// are found too.
+    answer: Option<Place>,
     /// Its folder or drive was missing at the last search.
     is_away: bool,
     /// This run has put it into the Trash, and undo can bring it back. That leaves a
@@ -343,6 +448,7 @@ impl Left {
             held,
             known: Vec::new(),
             search: None,
+            answer: None,
             is_away: false,
             is_in_trash: false,
         }
@@ -363,6 +469,10 @@ pub(super) struct HeldNote {
     #[cfg(test)]
     pub(super) hold: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(super) is_read: bool,
+    /// The number of this run, once the note is read: higher than all in it.
+    run: u64,
+    /// What the user has changed before the note was read.
+    given: Vec<(Photo, Change)>,
     /// What was set last.
     last: Vec<Waiting>,
 }
@@ -386,6 +496,8 @@ impl HeldNote {
             #[cfg(test)]
             hold: None,
             is_read: false,
+            run: 0,
+            given: Vec::new(),
             last: Vec::new(),
         }
     }
@@ -404,8 +516,12 @@ impl HeldNote {
         self.is_due = false;
         // One drive that does not answer must not keep the others waiting.
         let mut searches: HashMap<PathBuf, Vec<(u64, Held, Vec<Photo>)>> = HashMap::new();
-        let is_next =
-            |left: &&mut Left| left.search.is_none() && !left.is_in_trash && (all || !left.is_away);
+        let is_next = |left: &&mut Left| {
+            left.search.is_none()
+                && left.answer.is_none()
+                && !left.is_in_trash
+                && (all || !left.is_away)
+        };
         for left in self.left.iter_mut().filter(is_next) {
             if left.held.all_places().any(|path| is_busy(path)) {
                 self.is_due = true;
@@ -445,7 +561,8 @@ impl HeldNote {
     /// the time it is heard of.
     fn stop_looking(&mut self) {
         for left in &mut self.left {
-            if left.search.take().is_some() {
+            let (search, answer) = (left.search.take(), left.answer.take());
+            if search.is_some() || answer.is_some() {
                 left.is_away = false;
                 self.is_due = true;
             }
@@ -453,64 +570,181 @@ impl HeldNote {
     }
 
     /// Follows the photos that the app has moved, all at once, as they can have swapped
-    /// their names. Returns those of which nobody knows where they are.
-    fn follow(&mut self, moved: &[Moved]) -> Vec<Held> {
-        if self.left.is_empty() || moved.is_empty() {
+    /// their names. `before` tells the size and date of a photo before that. Returns
+    /// those that are lost.
+    fn follow(
+        &mut self,
+        moved: &[Moved],
+        before: impl Fn(&Path) -> Option<(u64, SystemTime)>,
+    ) -> Vec<Held> {
+        if moved.is_empty() {
             return Vec::new();
         }
-        self.stop_looking();
-        let places: HashMap<PathBuf, _> = moved
+        let moves: HashMap<PathBuf, _> = moved
             .iter()
             .map(|Moved { from, to }| {
                 let to = to.as_ref();
                 let now = to.map(|to| (file_in(to, from).unwrap_or(&to.primary), to));
-                (composed_path(from), now)
+                (composed_path(from), (from, now))
             })
+            .collect();
+        if self.left.is_empty() {
+            return Vec::new();
+        }
+        self.stop_looking();
+        let arrived: HashMap<PathBuf, _> = moves
+            .values()
+            .filter_map(|way| Some((composed_path(way.1.as_ref()?.0), way)))
             .collect();
         let mut lost = Vec::new();
         self.left.retain_mut(|left| {
-            let held = &mut left.held;
-            let ways = held
-                .all_places()
-                .map(|path| places.get(&composed_path(path)));
-            let ways: Vec<_> = ways.flatten().flatten().collect();
-            left.is_away &= ways.is_empty();
-            for (now, photo) in ways {
-                if photo.primary != *now {
+            let is_changed = |path: &PathBuf| {
+                let path = composed_path(path);
+                moves.contains_key(&path) || arrived.contains_key(&path)
+            };
+            if !left.held.all_places().any(is_changed) {
+                return true;
+            }
+            left.is_away = false;
+            left.known.retain(|photo| !is_changed(&photo.primary));
+            let held = &left.held;
+            // Whether it was this photo that has moved, by what it was before. In the same
+            // folder, that is what it is now.
+            let is_it = |from: &Path, now: &Path, photo: &Photo| match before(from) {
+                Some((size, modified)) => held.is_exactly(size, modified),
+                None => {
+                    from.parent() == now.parent() && held.is_exactly(photo.size, photo.modified)
+                }
+            };
+            // Where it can be now, and its date there if that is another one.
+            let (mut places, mut dates) = (Vec::new(), Vec::new());
+            for path in held.all_places() {
+                let composed = composed_path(path);
+                // What has come to a place where nothing was can be it, too.
+                let way = moves.get(&composed);
+                let Some((from, now)) = way.or_else(|| arrived.get(&composed).copied()) else {
+                    places.push(path.clone());
+                    continue;
+                };
+                // What was not this photo before cannot be it now, even if it has its date.
+                let Some((now, photo)) = now.filter(|(now, photo)| is_it(from, now, photo)) else {
+                    continue;
+                };
+                if places.iter().any(|place| place == now) {
                     continue;
                 }
-                let is_it = photo.size == held.size
-                    && is_same_time(Some(time(held.modified)), Some(photo.modified));
-                if is_it {
-                    // Another drive can have rounded it.
-                    held.modified = nanoseconds(photo.modified);
+                places.push(now.to_path_buf());
+                if photo.primary == *now {
+                    left.known.push(photo.clone());
+                    if !held.is_exactly(photo.size, photo.modified) {
+                        dates.push((photo.size, nanoseconds(photo.modified)));
+                    }
                 }
-                left.known.push((*photo).clone());
             }
-            let is_somewhere = held.change_places(|path| match places.get(&composed_path(path)) {
-                Some(now) => now.map(|(now, _)| now.to_owned()),
-                None => Some(path.to_owned()),
-            });
-            left.is_in_trash = held.all_places().any(|path| is_in_trash(path));
-            if !is_somewhere {
-                lost.push(held.clone());
+            let is_found = match (&places[..], &dates[..]) {
+                (_, []) => true,
+                // With another date, it must be certain that it is this one.
+                ([_], [date]) => {
+                    (left.held.size, left.held.modified) = *date;
+                    true
+                }
+                _ => false,
+            };
+            let is_found = is_found && left.held.set_places(places);
+            // Another one can have got its place.
+            left.held.is_copied = false;
+            left.is_in_trash = left.held.all_places().any(|path| is_in_trash(path));
+            if !is_found {
+                lost.push(left.held.clone());
             }
-            is_somewhere
+            is_found
         });
         self.is_due = true;
         self.tell_missing();
         lost
     }
 
+    /// A repair is about to take these steps back, or to go on with them. It does not say
+    /// which, so each photo can be wherever they lead it. Not where they lead another
+    /// one: that can be its twin.
+    fn widen(&mut self, steps: &[(PathBuf, PathBuf)]) {
+        self.stop_looking();
+        for left in &mut self.left {
+            let places: Vec<_> = left.held.all_places().cloned().collect();
+            let others: Vec<_> = places.iter().flat_map(|path| ways(path, steps)).collect();
+            if !others.is_empty() {
+                left.held.set_places(places.into_iter().chain(others));
+                left.known.clear();
+            }
+        }
+    }
+
+    /// The user leaves unfinished work on the files of these photos as it is.
+    fn give_up(&mut self, photos: &[PathBuf]) {
+        for Left { held, .. } in &mut self.left {
+            let is_one = held.all_places().any(|path| photos.contains(path));
+            held.is_given_up |= is_one;
+        }
+    }
+
+    /// The user has changed this photo, so what is left for it is outdated. Returns what
+    /// that was. It can also be for another photo of which nothing else is known than that
+    /// it may be this one.
+    fn take_outdated(&mut self, photo: &Photo, change: &Change) -> Vec<(PathBuf, Change)> {
+        if !self.is_read {
+            self.given.push((photo.clone(), change.clone()));
+            return Vec::new();
+        }
+        let mut outdated = Vec::new();
+        self.left.retain_mut(|Left { held, .. }| {
+            let is_it = held.is_exactly(photo.size, photo.modified)
+                && held.all_places().any(|path| *path == photo.primary);
+            if is_it {
+                outdated.push((held.photo.clone(), held.take_outdated(change)));
+            }
+            !held.is_empty()
+        });
+        self.tell_missing();
+        outdated
+    }
+
+    /// Of those that are found, all that can be for the photo of one of them. Waits for
+    /// the others that can be.
+    fn take_found(&mut self) -> Vec<Left> {
+        let is_waiting = |left: &Left| {
+            let mut all = self.left.iter();
+            let is_due = |left: &Left| left.answer.is_none() && !left.is_away && !left.is_in_trash;
+            all.any(|other| is_due(other) && other.held.can_be(&left.held))
+        };
+        let mut found = self.left.iter().filter(|left| left.answer.is_some());
+        let Some(first) = found.find(|left| !is_waiting(left)) else {
+            return Vec::new();
+        };
+        let first = (first.held.clone(), first.answer.clone());
+        let Some(Place::At(photo)) = &first.1 else {
+            let is_it = |left: &mut Left| left.held == first.0;
+            return self.left.extract_if(.., is_it).take(1).collect();
+        };
+        let (path, run) = (&photo.primary, first.0.run);
+        let is_of = |left: &mut Left| {
+            let is_there = matches!(&left.answer, Some(Place::At(p)) if p.primary == *path);
+            // Two of one run are for two photos.
+            is_there || left.held.run != run && left.held.can_be(&first.0)
+        };
+        self.left.extract_if(.., is_of).collect()
+    }
+
     fn rename_folder(&mut self, from: &Path, to: &Path) {
+        let renamed = |path: &Path| match path.strip_prefix(from) {
+            Ok(below) => to.join(below),
+            Err(_) => path.to_owned(),
+        };
         self.stop_looking();
         for left in &mut self.left {
             left.known.clear();
             left.is_away &= !left.held.all_places().any(|path| path.starts_with(from));
-            left.held.change_places(|path| {
-                let below = path.strip_prefix(from);
-                Some(below.map_or(path.to_owned(), |below| to.join(below)))
-            });
+            let places: Vec<_> = left.held.all_places().map(|path| renamed(path)).collect();
+            left.held.set_places(places);
         }
         self.is_due = true;
         self.tell_missing();
@@ -548,6 +782,7 @@ struct Note {
     /// The user knows that nothing can be noted.
     is_told: bool,
     outbox: Arc<Outbox>,
+    patience: Duration,
 }
 
 impl Note {
@@ -559,7 +794,12 @@ impl Note {
             has_doubtful: false,
             is_told: false,
             outbox,
+            patience: PATIENCE,
         };
+        #[cfg(test)]
+        if note.file.with_file_name("no patience").exists() {
+            note.patience = Duration::ZERO;
+        }
         note.has_doubtful = note.doubtful().exists();
         let start = Instant::now();
         while note.file.exists() || note.has_doubtful {
@@ -666,7 +906,7 @@ impl Note {
         };
         let rest = |since: &Option<Instant>| {
             since.map_or(Duration::ZERO, |since| {
-                PATIENCE.saturating_sub(since.elapsed())
+                self.patience.saturating_sub(since.elapsed())
             })
         };
         let is_any_due = waiting.iter().any(|(_, since)| rest(since).is_zero());
@@ -687,6 +927,10 @@ impl Note {
                 return Some(next.unwrap_or(PATIENCE).min(PATIENCE));
             }
             self.written = due;
+            self.forget_doubtful();
+        }
+        if waiting.is_empty() && self.lock.is_some() {
+            // All is saved that could not be noted.
             self.forget_doubtful();
         }
         next
@@ -724,7 +968,7 @@ fn reason(error: &io::Error) -> String {
 }
 
 /// Replaces the file as a whole, or removes it if there is nothing to note.
-fn write(file: &Path, held: &[Held]) -> io::Result<()> {
+pub(super) fn write(file: &Path, held: &[Held]) -> io::Result<()> {
     let folder = file.parent().unwrap_or(file);
     if held.is_empty() {
         return match fs::remove_file(file) {
@@ -811,11 +1055,15 @@ impl Library {
             for path in left.held.all_places() {
                 let (places, is_copied) = self.files.places_of(path);
                 held.places.extend(places);
-                held.is_copied |= is_copied;
+                held.is_copied |= is_copied && left.held.places.is_empty();
             }
             waiting.push((held, None));
         }
+        let run = note.run;
         for (mut held, since) in self.ratings.waiting() {
+            if held.run == 0 {
+                held.run = run;
+            }
             (held.places, held.is_copied) = self.files.places_of(&held.photo);
             waiting.push((held, since));
         }
@@ -877,9 +1125,59 @@ impl Library {
             .iter()
             .filter_map(|it| self.ratings.take_left(&it.from));
         note.left.extend(left.map(Left::new));
-        for held in note.follow(moved) {
-            let reason = "Nobody knows where the photo is.";
-            self.ratings.refuse(&held.photo, &held.change(), reason);
+        // As long as the list has the photos where they were.
+        let before = |path: &Path| {
+            let index = self.ids.get(path).and_then(|id| self.index.get(id));
+            if let Some(photo) = index.and_then(|index| self.photos.get(*index)) {
+                return Some((photo.size, photo.modified));
+            }
+            let path = composed_path(path);
+            let known = self.files.before_move.get(&path);
+            known
+                .or_else(|| self.files.before_repair.get(&path))
+                .copied()
+        };
+        // If undo brings a photo back from the Trash, a sidecar that it has got only there
+        // would stay there.
+        for Moved { from, to } in moved {
+            let file = before(from);
+            if let Some(file) =
+                file.filter(|_| to.as_ref().is_some_and(|to| is_in_trash(&to.primary)))
+                && let Some(mut held) = self.ratings.take_waiting(from, file)
+            {
+                held.run = note.run;
+                note.left.push(Left::new(held));
+            }
+        }
+        for held in note.follow(moved, before) {
+            self.ratings.refuse(&held.photo, &held.change(), LOST);
+        }
+    }
+
+    /// The user leaves the unfinished work as it is.
+    pub(super) fn give_up_held(&mut self) {
+        if let Some(note) = &mut self.files.held_note {
+            note.give_up(self.files.leftover_photos.as_slice());
+        }
+        self.note_held();
+    }
+
+    /// A repair is about to move the files of these photos.
+    pub(super) fn repair_held(&mut self, steps: &[(PathBuf, PathBuf)]) {
+        if let Some(note) = &mut self.files.held_note {
+            note.widen(steps);
+        }
+    }
+
+    /// The user has changed a photo, so what an earlier run has left for it is outdated.
+    /// Also if it looks the same as before: that is without what was left.
+    pub(super) fn note_given(&mut self, photo: &Photo, change: &Change) {
+        let mut outdated = self.ratings.take_outdated(&photo.primary, change);
+        if let Some(note) = &mut self.files.held_note {
+            outdated.extend(note.take_outdated(photo, change));
+        }
+        for (path, change) in outdated {
+            self.ratings.refuse(&path, &change, GIVEN);
         }
     }
 
@@ -916,6 +1214,8 @@ impl Library {
         match event {
             HeldEvent::Read { left, doubtful } => {
                 note.is_read = true;
+                let runs = left.iter().chain(&doubtful).map(|held| held.run);
+                note.run = runs.max().unwrap_or(0) + 1;
                 note.left = left.into_iter().map(Left::new).collect();
                 for held in &doubtful {
                     let reason = "This was given before the app was cut off. It may not be the \
@@ -924,6 +1224,10 @@ impl Library {
                 }
                 if !doubtful.is_empty() {
                     let _ = note.orders.send(Order::Told);
+                }
+                let given = std::mem::take(&mut note.given);
+                for (photo, change) in given {
+                    self.note_given(&photo, &change);
                 }
                 self.apply_sidecar_news();
                 self.look_for_held();
@@ -945,60 +1249,108 @@ impl Library {
                  {reason}."
             )),
             HeldEvent::Found(number, place) => {
-                let mut all = note.left.iter();
+                let mut all = note.left.iter_mut();
                 // Else files were moved since then.
-                if let Some(index) = all.position(|left| left.search == Some(number)) {
-                    let left = note.left.remove(index);
-                    self.take_back_held(left, place);
-                    self.apply_sidecar_news();
-                    self.ratings.load_more();
+                if let Some(left) = all.find(|left| left.search == Some(number)) {
+                    left.search = None;
+                    left.answer = Some(place);
+                    self.use_found();
                 }
             }
         }
         self.note_held();
     }
 
-    fn take_back_held(&mut self, mut left: Left, place: Place) {
-        left.search = None;
-        let held = &left.held;
-        let reason = match place {
-            Place::At(photo) => {
-                let primary = &photo.primary;
-                let is_listed = self
-                    .ids
-                    .get(primary)
-                    .is_some_and(|id| self.index.contains_key(id));
-                let is_part =
-                    !is_listed && (self.photos.iter()).any(|photo| photo.paired.contains(primary));
-                if is_part {
-                    UNCLEAR
-                } else if self.frozen.contains_key(primary) || !held.is_still_at(primary) {
-                    // It is on its way, or has just left.
-                    return self.look_again(left);
-                } else {
-                    let next_id = &mut self.next_id;
-                    let id = *self.ids.entry(primary.clone()).or_insert_with(|| {
-                        *next_id += 1;
-                        PhotoId(*next_id - 1)
-                    });
-                    self.ratings.take_back(id, &photo, left.held);
-                    return self.tell_missing();
-                }
+    fn use_found(&mut self) {
+        loop {
+            let note = self.files.held_note.as_mut();
+            let found = note.map(HeldNote::take_found).unwrap_or_default();
+            if found.is_empty() {
+                break;
             }
-            // An app may not look there without the user's leave.
-            Place::Away if is_in_trash(&held.photo) => "The photo is in the Trash.",
-            Place::Away => {
-                left.is_away = true;
-                if let Some(note) = &mut self.files.held_note {
-                    note.left.push(left);
-                }
-                return self.tell_missing();
-            }
-            Place::Gone => "The photo was not found when the app was started again.",
-            Place::Unclear => UNCLEAR,
-        };
-        self.ratings.refuse(&held.photo, &held.change(), reason);
+            self.take_back_held(found);
+        }
         self.tell_missing();
+        self.apply_sidecar_news();
+        self.ratings.load_more();
+    }
+
+    /// Takes back what is for one photo.
+    fn take_back_held(&mut self, mut found: Vec<Left>) {
+        let is_one = found.len() == 1;
+        let mut places = Vec::new();
+        for left in &mut found {
+            places.push(left.answer.take());
+        }
+        let reason = match places.first() {
+            Some(Some(Place::At(photo))) => {
+                let path = &photo.primary;
+                let is_same = |place: &Option<Place>| matches!(place, Some(Place::At(p)) if p.primary == *path);
+                if places.iter().all(is_same) {
+                    return self.take_back_at(photo, found);
+                }
+                UNCLEAR
+            }
+            _ if !is_one => UNCLEAR,
+            // An app may not look there without the user's leave.
+            Some(Some(Place::Away)) if found.iter().any(|left| is_in_trash(&left.held.photo)) => {
+                "The photo is in the Trash."
+            }
+            Some(Some(Place::Away)) => {
+                found.iter_mut().for_each(|left| left.is_away = true);
+                if let Some(note) = &mut self.files.held_note {
+                    note.left.extend(found);
+                }
+                return;
+            }
+            Some(Some(Place::Gone)) => "The photo was not found when the app was started again.",
+            _ => UNCLEAR,
+        };
+        self.refuse_held(found.into_iter().map(|left| left.held), reason);
+    }
+
+    fn refuse_held(&mut self, all: impl IntoIterator<Item = Held>, reason: &str) {
+        for held in all {
+            self.ratings.refuse(&held.photo, &held.change(), reason);
+        }
+    }
+
+    fn take_back_at(&mut self, photo: &Photo, found: Vec<Left>) {
+        let primary = &photo.primary;
+        let listed = self.ids.get(primary);
+        let is_listed = listed.is_some_and(|id| self.index.contains_key(id));
+        let is_part =
+            !is_listed && (self.photos.iter()).any(|photo| photo.paired.contains(primary));
+        if is_part {
+            return self.refuse_held(found.into_iter().map(|left| left.held), UNCLEAR);
+        }
+        let is_there = |left: &Left| left.held.is_still_at(primary);
+        if self.frozen.contains_key(primary) || !found.iter().all(is_there) {
+            // It is on its way, or has just left.
+            return found.into_iter().for_each(|left| self.look_again(left));
+        }
+        let mut runs: Vec<u64> = found.iter().map(|left| left.held.run).collect();
+        runs.sort_unstable();
+        if runs.windows(2).any(|runs| runs[0] == runs[1]) {
+            // They are for two photos, or nobody knows which was first.
+            return self.refuse_held(found.into_iter().map(|left| left.held), UNCLEAR);
+        }
+        let mut all = found.into_iter().map(|left| left.held);
+        let Some(mut held) = all.next() else {
+            return;
+        };
+        for other in all {
+            held = match held.with(other) {
+                Ok(both) => both,
+                Err(both) => return self.refuse_held(*both, UNCLEAR),
+            };
+        }
+        let next_id = &mut self.next_id;
+        let id = *self.ids.entry(primary.clone()).or_insert_with(|| {
+            *next_id += 1;
+            PhotoId(*next_id - 1)
+        });
+        self.ratings.take_back(id, photo, held);
     }
 
     fn look_again(&mut self, left: Left) {

@@ -17,6 +17,7 @@ use crate::jobs::Finished;
 use crate::library::LibraryConfig;
 use crate::watch::Changes;
 
+mod burst;
 mod edges;
 mod held;
 

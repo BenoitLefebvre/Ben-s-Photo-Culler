@@ -323,7 +323,11 @@ impl CullerApp {
         // Else a rating that is just being saved in it would miss its photo.
         // There is hardly ever a photo in it yet, so this takes no time.
         let reason = if self.library.is_saving_in(&naming.folder) {
-            "the ratings in it are saved"
+            // Those of an unfinished move wait for its repair.
+            match self.library.leftover() {
+                Some(_) => "the unfinished move is repaired",
+                None => "the ratings in it are saved",
+            }
         } else if progress.is_some_and(|progress| !is_for_folder(progress.work)) {
             "the other files are done"
         } else {
@@ -343,11 +347,13 @@ impl CullerApp {
         };
         let now = ctx.input(|input| input.time);
         let (since, told) = naming.waits.get_or_insert((now, None));
-        if told.is_none() && now - *since >= PATIENCE {
+        if now - *since >= PATIENCE {
             let (old, new) = (tree::name(&naming.folder), naming.name.trim());
             let text = format!("“{old}” gets the name “{new}” once {reason}.");
-            self.library.notify(text.clone());
-            *told = Some(text);
+            if told.as_ref() != Some(&text) {
+                self.library.notify(text.clone());
+                *told = Some(text);
+            }
         }
         ctx.request_repaint_after(LOOK_AGAIN);
     }
