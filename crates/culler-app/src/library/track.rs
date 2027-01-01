@@ -89,6 +89,9 @@ pub(super) struct Track {
     pub is_unreadable: bool,
     /// What the sidecar holds, as far as the store has reported.
     pub confirmed: Option<XmpData>,
+    /// What the sidecar held that was in use before, until this one is read: it can
+    /// turn out to be the same again.
+    pub earlier: Option<XmpData>,
     /// The state of the file that holds `confirmed`, if there is one.
     pub seen: Option<Seen>,
     /// The XMP in the photo itself, of the current or the previous file.
@@ -136,6 +139,7 @@ impl Track {
             is_answered: false,
             is_unreadable: false,
             confirmed: None,
+            earlier: None,
             seen: None,
             embedded: None,
             reading: Embedded::Awaited,

@@ -35,7 +35,8 @@ use eframe::egui::{self, ViewportCommand};
 use crate::command::{self, Command};
 use crate::exposure::Exposures;
 use crate::icons::{IconSource, Icons, system};
-use crate::library::{Library, LibraryConfig, Look, UndoHint};
+use crate::library::{Found, Library, LibraryConfig, Look, UndoHint};
+use crate::numbers::count;
 use crate::platform;
 use crate::quit::{self, Quit};
 use crate::settings::{Settings, SettingsFile};
@@ -192,6 +193,31 @@ pub(crate) struct Summary {
     pub options: BTreeMap<Section, Options>,
 }
 
+/// What the status bar says for a moment.
+pub(crate) struct News {
+    pub text: String,
+    /// When it was first drawn.
+    pub since: Option<f64>,
+}
+
+fn found_text(found: &Found) -> String {
+    let counts = [
+        (found.new, "new"),
+        (found.changed, "changed"),
+        (found.gone, "gone"),
+    ];
+    let counts = counts.iter().filter(|(number, _)| *number > 0);
+    let counts: Vec<_> = counts
+        .map(|(number, what)| format!("{} {what}", count(*number)))
+        .collect();
+    let what = match (counts.is_empty(), found.has_other_folders) {
+        (false, _) => format!("{}.", counts.join(", ")),
+        (true, true) => "The folders in it have changed.".to_owned(),
+        (true, false) => "Nothing has changed.".to_owned(),
+    };
+    format!("Folder refreshed. {what}")
+}
+
 pub struct CullerApp {
     pub library: Library,
     pub selection: Selection,
@@ -228,6 +254,7 @@ pub struct CullerApp {
     pub(crate) drag: PhotoDrag,
     pub(crate) inspection: Inspection,
     pub(crate) message: Message,
+    pub(crate) news: Option<News>,
     pub(crate) icons: Icons,
     pub(crate) choose_folder: ChooseFolder,
     /// The folders in the open one that the grid shows, before the photos.
@@ -392,6 +419,7 @@ impl CullerApp {
             was_typing: false,
             shortcuts: Shortcuts::default(),
             copied: None,
+            news: None,
             index: HashMap::new(),
             is_stale: false,
             had_fault: false,
@@ -426,6 +454,7 @@ impl CullerApp {
         self.mode = Mode::Grid;
         self.follows_first = self.is_strip();
         self.message = Message::default();
+        self.news = None;
         self.grid = GridState::default();
         self.grid.start_over(false);
         self.textures.clear();
@@ -501,6 +530,7 @@ impl CullerApp {
             Command::NextUnreviewed => self.go_to_unreviewed(),
             Command::CopyNames => self.copy_names_by_key(),
             Command::Rename => self.open_rename(self.compared_or_targets()),
+            Command::ReadAgain => self.read_again(),
             Command::Trash => self.open_trash(self.compared_or_targets()),
             Command::ToggleZoom => self.loupe.toggle = Some(Around::Pointer),
             Command::ToggleLook => {
@@ -949,6 +979,7 @@ impl CullerApp {
         self.tree.poll();
         self.take_tree_news();
         self.is_stale |= self.library.poll();
+        self.take_found();
         self.update_file_work();
         self.update_new_folder(ctx);
         // Its drive may have been away for so short a time that nobody noticed.
@@ -1026,6 +1057,26 @@ impl CullerApp {
         }
     }
 
+    /// Reads the open folder again, and looks at the folders in the panel.
+    pub(crate) fn read_again(&mut self) {
+        if self.library.read_again() {
+            self.news = None;
+            self.tree.refresh();
+        }
+    }
+
+    fn take_found(&mut self) {
+        let Some(found) = self.library.take_found() else {
+            return;
+        };
+        let text = found_text(&found);
+        // There is no status bar there.
+        if self.is_full_screen() {
+            self.say(Said::Text(text.clone()));
+        }
+        self.news = Some(News { text, since: None });
+    }
+
     fn notice_focus(&mut self, ctx: &egui::Context) {
         let is_focused = ctx.input(|input| input.viewport().focused.unwrap_or(true));
         if is_focused && !self.was_focused {
@@ -1097,7 +1148,8 @@ impl eframe::App for CullerApp {
                 // Without that, it would be keys for the photos.
                 let opens_field = matches!(command, Command::Search | Command::Rename);
                 // With nothing selected, the keys after it can only do less.
-                let is_always_used = opens_field || command == Command::UnselectAll;
+                let is_always_used =
+                    opens_field || matches!(command, Command::UnselectAll | Command::ReadAgain);
                 let is_for_photo = command.is_mark() || command == Command::Trash;
                 is_too_early |= (is_unseen || is_replaced) && is_for_photo;
                 // Nothing after it is used either: its photo stays on screen, so that

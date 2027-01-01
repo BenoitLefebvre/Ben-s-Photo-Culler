@@ -56,6 +56,8 @@ pub enum Command {
     /// Goes to the next photo that is not rated, labeled or rejected.
     NextUnreviewed,
     CopyNames,
+    /// Reads the open folder again.
+    ReadAgain,
     /// Opens the window to rename the selected photos.
     Rename,
     /// Asks whether to put the selected photos in the Trash.
@@ -88,6 +90,7 @@ pub fn command_for(key: Key, mods: Modifiers) -> Option<Command> {
             Key::F if !mods.shift => Some(Command::Search),
             Key::C if mods.shift => Some(Command::CopyNames),
             Key::R if mods.shift => Some(Command::Rename),
+            Key::R => Some(Command::ReadAgain),
             Key::Backspace if !mods.shift => Some(Command::Trash),
             _ => None,
         };
@@ -298,6 +301,7 @@ mod tests {
             (Key::Backspace, CMD, Command::Trash),
             (Key::N, none, Command::NextUnreviewed),
             (Key::R, CMD | shift, Command::Rename),
+            (Key::R, CMD, Command::ReadAgain),
         ] {
             assert_eq!(command_for(key, mods), Some(command));
         }
@@ -313,7 +317,7 @@ mod tests {
             (Key::P, Modifiers::SHIFT),
             (Key::F, CMD | Modifiers::SHIFT),
             (Key::C, CMD),
-            (Key::R, CMD),
+            (Key::R, CMD | Modifiers::ALT),
             (Key::R, Modifiers::SHIFT),
             (Key::N, CMD),
             (Key::N, Modifiers::SHIFT),

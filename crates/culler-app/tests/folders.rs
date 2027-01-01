@@ -136,8 +136,10 @@ fn path(window: &Window) -> Vec<String> {
     let buttons = window.harness.get_all_by_role(Role::Button);
     let parts = buttons.filter(|button| {
         let rect = button.rect();
-        let is_menu = part_name(button) == "Open in another app, and more";
-        !is_menu && rect.left() >= bar.right() && (rect.center().y - bar.center().y).abs() < 2.0
+        let others = ["Open in another app, and more", "Refresh (Cmd+R)"];
+        !others.contains(&part_name(button).as_str())
+            && rect.left() >= bar.right()
+            && (rect.center().y - bar.center().y).abs() < 2.0
     });
     let mut parts: Vec<_> = parts
         .map(|part| {

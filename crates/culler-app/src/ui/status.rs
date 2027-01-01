@@ -1,6 +1,6 @@
 //! The bar at the bottom, the problems above it, and the question on quitting.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Frame, Id, Label, Layout, Modal, Panel, RichText, ScrollArea, Stroke, TextStyle,
@@ -24,10 +24,18 @@ const FILES_LEAVE: f32 = 0.18;
 /// The part of that for the controls.
 const CONTROLS: f32 = 300.0;
 const CONTROLS_AND_WORDS: f32 = 460.0;
+const SEPARATOR: &str = "  ·  ";
+/// How long news stay, in seconds.
+const NEWS_TIME: f64 = 6.0;
 
 pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     ui.horizontal(|ui| {
+        let news = news(ui, app);
         let mut text = summary(app, false);
+        if let Some(news) = &news {
+            let rest = if text.is_empty() { "" } else { SEPARATOR };
+            text = format!("{news}{rest}{text}");
+        }
         let has_files = file_work::has_status(app);
         let mut tip = "Reviewed: rated, labeled or rejected. N goes to the next one that is not. \
                    It starts after the highlighted photo, also if Auto-advance has moved there."
@@ -47,7 +55,13 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             // The end is cut off. What the next key is for must not be there.
             if all.size().x > ui.available_width() {
                 tip = format!("{text}\n{tip}");
-                text = short_summary(ui, app);
+                text = match (news, app.selection.ids().len()) {
+                    (None, _) => short_summary(ui, app),
+                    (Some(news), 0) => news,
+                    (Some(news), selected) => {
+                        format!("{} selected{SEPARATOR}{news}", count(selected))
+                    }
+                };
             }
             let text = RichText::new(text).color(theme::WEAK_TEXT);
             ui.add(Label::new(text).truncate()).on_hover_text(tip);
@@ -68,6 +82,19 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             }
         });
     });
+}
+
+fn news(ui: &Ui, app: &mut CullerApp) -> Option<String> {
+    let news = app.news.as_mut()?;
+    let now = ui.input(|input| input.time);
+    let left = NEWS_TIME - (now - *news.since.get_or_insert(now));
+    if left <= 0.0 {
+        app.news = None;
+        return None;
+    }
+    ui.ctx()
+        .request_repaint_after(Duration::from_secs_f64(left));
+    Some(news.text.clone())
 }
 
 /// For little room: how many photos there are, are left and are selected, in few
@@ -133,7 +160,7 @@ fn summary(app: &CullerApp, has_selection_first: bool) -> String {
     if done < total {
         parts.push(format!("loading {}", count(total - done)));
     }
-    parts.join("  ·  ")
+    parts.join(SEPARATOR)
 }
 
 /// Adds what the user can do if macOS has refused access.

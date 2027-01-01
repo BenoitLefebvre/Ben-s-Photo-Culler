@@ -47,6 +47,7 @@
 //! also be embedded in the photo, except in RAW files other than DNG. So the
 //! others wait for the metadata too, unless the sidecar has edits.
 
+mod again;
 mod apply;
 mod clocks;
 mod files;
@@ -79,7 +80,9 @@ pub use crate::jobs::{Look, Origin, Size};
 use crate::moved::{Shared, lock};
 use crate::sidecars::SidecarStore;
 use crate::watch::Watch;
-use apply::State;
+use again::Again;
+pub use again::Found;
+use apply::{State, Tries};
 pub use clocks::{CameraPhotos, Forecast};
 use files::FileWork;
 pub use files::{FileProgress, PUT_RIGHT_FIRST, STILL_MOVING, UndoHint};
@@ -122,6 +125,9 @@ pub struct LibraryConfig {
     /// ever moved.
     pub journal: Option<PathBuf>,
     pub trash: TrashCan,
+    /// Whether the system reports changes to the open folder. It does not on many
+    /// network drives, and tests can do without as well. True by default.
+    pub has_folder_events: bool,
 }
 
 impl LibraryConfig {
@@ -136,6 +142,7 @@ impl LibraryConfig {
             shutdown_limits: (Duration::from_secs(5), Duration::from_secs(60)),
             journal: None,
             trash: TrashCan::default(),
+            has_folder_events: true,
         }
     }
 }
@@ -155,6 +162,7 @@ pub struct Library {
     tools: Arc<Tools>,
     finished: Receiver<Finished>,
     watch: Option<Watch>,
+    has_folder_events: bool,
     /// With the thread that moves photos.
     shared: Shared,
     /// The main files of photos that wait for being moved, and the numbers of the
@@ -205,6 +213,9 @@ pub struct Library {
     notice: Option<String>,
     is_listed: bool,
     folder_fault: Option<String>,
+    /// While `read_again` has not ended, and what it found.
+    again: Option<Again>,
+    found: Option<Found>,
     decoder_fault: Option<String>,
     shutdown_limits: (Duration, Duration),
     is_closed: bool,
@@ -263,6 +274,7 @@ impl Library {
             tools,
             finished,
             watch: None,
+            has_folder_events: cfg.has_folder_events,
             shared: Shared::default(),
             frozen: HashMap::new(),
             respelled: HashMap::new(),
@@ -295,6 +307,8 @@ impl Library {
             notice: None,
             is_listed: false,
             folder_fault: None,
+            again: None,
+            found: None,
             decoder_fault: None,
             shutdown_limits: cfg.shutdown_limits,
             is_closed: false,
@@ -326,6 +340,8 @@ impl Library {
         self.visible.clear();
         self.near.clear();
         self.folder_fault = None;
+        self.again = None;
+        self.found = None;
         self.decoder_fault = None;
         self.opened += 1;
         self.root = folder.as_path().into();
@@ -343,7 +359,9 @@ impl Library {
         let (opened, outbox) = (self.opened, Arc::clone(&self.tools.outbox));
         let report = move |found| outbox.send(Finished::Folder { opened, found });
         let gate = lock(&self.shared).open(|mover| self.moves_in(mover, &folder));
-        self.watch = Some(Watch::start(folder, recursive, gate, Box::new(report)));
+        let events = self.has_folder_events;
+        let watch = Watch::start(folder, recursive, events, gate, Box::new(report));
+        self.watch = Some(watch);
     }
 
     /// Applies finished work, for a few milliseconds at most. If more is left,
@@ -368,6 +386,7 @@ impl Library {
             self.tools.outbox.wake();
         }
         self.ratings.load_more();
+        self.step_again();
         has_changed
     }
 
@@ -534,12 +553,17 @@ impl Library {
         if let Some(watch) = &self.watch {
             watch.rescan();
         }
+        self.catch_up(Tries::Once);
+    }
+
+    /// Tries again what failed.
+    fn catch_up(&mut self, tries: Tries) {
         if self.leftover().is_some() {
             self.repair_files();
         }
         self.ratings.reload_failed();
         self.ratings.load_more();
-        self.retry_failed(true);
+        self.retry_failed(tries);
     }
 
     /// On how many photos the last changes are not on disk yet, including those

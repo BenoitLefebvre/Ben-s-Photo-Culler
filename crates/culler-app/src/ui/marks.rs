@@ -184,6 +184,21 @@ pub fn hand_over(painter: &Painter, center: Pos2, stroke: Stroke) {
     painter.line(vec![at(2.0, -5.5), at(6.0, -5.5), at(6.0, -1.5)], stroke);
 }
 
+/// Most of a circle with a point at its end, after this part of a turn.
+pub fn round_arrow(painter: &Painter, center: Pos2, turn: f32, color: Color32) {
+    const RADIUS: f32 = 5.0;
+    const POINTS: u8 = 24;
+    let start = (turn - 0.1) * TAU;
+    let sweep = 0.78 * TAU;
+    let at = |angle: f32, radius: f32| center + radius * Vec2::angled(angle);
+    let points = (0..=POINTS).map(|n| at(start + sweep * f32::from(n) / f32::from(POINTS), RADIUS));
+    painter.add(Shape::line(points.collect(), Stroke::new(1.5, color)));
+    let end = start + sweep;
+    let tip = at(end, RADIUS) + 3.6 * Vec2::angled(end + TAU / 4.0);
+    let head = vec![at(end, RADIUS - 3.0), tip, at(end, RADIUS + 3.0)];
+    painter.add(Shape::convex_polygon(head, color, Stroke::NONE));
+}
+
 /// Points to the right, or down if open.
 pub fn chevron(painter: &Painter, center: Pos2, is_open: bool, color: Color32) {
     let (a, b, c) = if is_open {

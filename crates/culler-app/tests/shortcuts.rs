@@ -415,7 +415,12 @@ fn all_of_it_fits_the_smallest_window() {
     let mut window = opened(&fixture);
     type_question_mark(&mut window, Key::Slash);
     let inside = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0)).shrink(12.0);
-    for text in [TITLE, "Give 1 to 5 stars", "Show or close this list"] {
+    for text in [
+        TITLE,
+        "Give 1 to 5 stars",
+        "Refresh the folder",
+        "Show or close this list",
+    ] {
         let rect = window.harness.get_by_label(text).rect();
         assert!(inside.contains_rect(rect), "{text} {rect:?}");
     }

@@ -10,6 +10,7 @@ use culler_image::{Metadata, Sharpness};
 use culler_xmp::{XmpData, merge};
 
 use super::Library;
+use super::again::Again;
 use super::clocks::set_time;
 use crate::files::FileEvent;
 use crate::jobs::{Finished, Job, Look, Made, Problem, Recipe, Size, Source, Task};
@@ -46,6 +47,16 @@ pub(super) struct State {
     is_shown: bool,
     /// The warning of the folder scan.
     pub scan_warning: Option<String>,
+}
+
+/// Which failures are tried again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Tries {
+    /// Those that were not the photo's fault.
+    Faultless,
+    /// Also those that may have been, but only once for each task.
+    Once,
+    All,
 }
 
 impl State {
@@ -89,13 +100,25 @@ impl State {
         self.is_shown = false;
     }
 
-    /// Forgets failures that were not the photo's fault. With `passing`, also
-    /// those that may have been, but only once for each task.
-    fn retry(&mut self, passing: bool) {
+    /// Whether the file or its thumbnail could not be read for a reason that may be
+    /// the photo's.
+    pub(super) fn has_own_problem(&self) -> bool {
+        let is_own = |it: &Problem| matches!(it, Problem::Photo(_) | Problem::Passing(_));
+        let mut failed = self.failed.iter();
+        matches!(&self.read, Some(Err(problem)) if is_own(problem))
+            || failed.any(|((size, _), problem)| *size == Size::Grid && is_own(problem))
+    }
+
+    /// Forgets failures, so that the work is done again.
+    fn retry(&mut self, tries: Tries) {
         let retried = &mut self.retried;
         let mut is_final = |task, problem: &Problem| match problem {
-            Problem::Photo(_) => true,
-            Problem::Passing(_) => !passing || !retried.insert(task),
+            Problem::Photo(_) => tries != Tries::All,
+            Problem::Passing(_) => match tries {
+                Tries::Faultless => true,
+                Tries::Once => !retried.insert(task),
+                Tries::All => false,
+            },
             Problem::Decoder(_) | Problem::Away => false,
         };
         self.read
@@ -151,6 +174,9 @@ impl Library {
                 match found {
                     Ok(mut changes) => {
                         if let Some(folders) = changes.folders.take() {
+                            if self.is_listed && *folders != *self.folders {
+                                self.note_again(Again::note_folders);
+                            }
                             self.folders = folders.into();
                         }
                         self.apply_changes(changes);
@@ -160,6 +186,7 @@ impl Library {
                 }
                 true
             }
+            Finished::Scanned { opened } => self.end_scan(opened),
             Finished::Moved {
                 mover,
                 gate,
@@ -198,6 +225,10 @@ impl Library {
                 known.rating = values.rating.or(known.rating);
                 known.label = values.label.or(known.label.take());
             }
+        }
+        if let Some(again) = &mut self.again {
+            let reread = news.reread.iter().filter_map(id);
+            reread.for_each(|id| again.add_changed(id));
         }
         for primary in news.changed {
             if let Some(&id) = self.ids.get(&primary) {
@@ -253,6 +284,7 @@ impl Library {
             // does not count, so it is asked for again.
             Err(Problem::Away) if self.folder_fault.is_none() => {
                 self.apply_sidecar_news();
+                self.note_again(|again| again.give_up(job.photo));
                 return false;
             }
             Ok((metadata, _)) => {
@@ -299,6 +331,9 @@ impl Library {
         }
         if (result == Err(Problem::Away) && self.folder_fault.is_none()) || is_doubtful {
             // As for metadata.
+            if !is_doubtful {
+                self.note_again(|again| again.give_up(job.photo));
+            }
             return false;
         }
         let photo = &mut self.photos[self.index[&job.photo]];
@@ -353,17 +388,29 @@ impl Library {
 
     pub(super) fn decoder_works(&mut self) {
         if self.decoder_fault.take().is_some() {
-            self.retry_failed(false);
+            self.retry_failed(Tries::Faultless);
         }
     }
 
-    /// Tries again what failed for a reason that was not the photo's. See
-    /// `State::retry` about `passing`.
-    pub(super) fn retry_failed(&mut self, passing: bool) {
+    /// To be told what `read_again` counts, if it is at work.
+    fn note_again(&mut self, note: impl FnOnce(&mut Again)) {
+        if let Some(again) = &mut self.again {
+            note(again);
+        }
+    }
+
+    /// Tries again what failed.
+    pub(super) fn retry_failed(&mut self, tries: Tries) {
         let ids: Vec<_> = self.photos.iter().map(|photo| photo.id).collect();
         for (index, id) in ids.into_iter().enumerate() {
             if let Some(state) = self.states.get_mut(&id) {
-                state.retry(passing);
+                if tries == Tries::All
+                    && state.has_own_problem()
+                    && let Some(again) = &mut self.again
+                {
+                    again.add_retried(id);
+                }
+                state.retry(tries);
                 if state.read.is_none() {
                     self.ratings.await_embedded(&self.photos[index].primary);
                 }
@@ -392,7 +439,13 @@ impl Library {
         if !changes.removed.is_empty() {
             let removed: HashSet<_> = changes.removed.iter().collect();
             let ids = removed.iter().filter_map(|p| self.ids.get(*p).copied());
-            self.drop_photos(&ids.collect());
+            let ids: HashSet<PhotoId> = ids.collect();
+            for &id in ids.iter().filter(|id| self.states.contains_key(id)) {
+                if let Some(again) = &mut self.again {
+                    again.add_gone(id);
+                }
+            }
+            self.drop_photos(&ids);
             for primary in &changes.removed {
                 self.ratings.unlist(primary);
             }
@@ -427,6 +480,12 @@ impl Library {
                 scan_warning: photo.sidecar_problem.take(),
             };
             self.states.insert(photo.id, state);
+            // The first listing is no news.
+            if self.is_listed
+                && let Some(again) = &mut self.again
+            {
+                again.add_new(photo.id);
+            }
             self.ratings.list(photo.id, &photo);
             if self.frozen.contains_key(&photo.primary) {
                 self.ratings.freeze(&photo.primary);
@@ -452,7 +511,7 @@ impl Library {
         }
         if changes.returned {
             self.ratings.reload_failed();
-            self.retry_failed(false);
+            self.retry_failed(Tries::Faultless);
         }
     }
 
@@ -494,6 +553,12 @@ impl Library {
         self.ratings.list(id, &found);
         state.scan_warning = found.sidecar_problem;
         let photo = &mut self.photos[index];
+        // That it has a sidecar now can be the app's own work. What is in that counts.
+        let is_other = source != state.source
+            || (&photo.paired, photo.paired_size) != (&found.paired, found.paired_size);
+        if let Some(again) = self.again.as_mut().filter(|_| is_other) {
+            again.add_changed(id);
+        }
         photo.paired = found.paired;
         photo.shared_sidecar = found.shared_sidecar;
         photo.paired_size = found.paired_size;

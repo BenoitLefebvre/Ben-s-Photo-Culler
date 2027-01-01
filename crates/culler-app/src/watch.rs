@@ -48,7 +48,8 @@ type Report = Box<dyn Fn(Result<Changes, String>) + Send>;
 
 enum Message {
     Event(notify::Result<Event>),
-    Rescan,
+    /// With what to do after the report.
+    Rescan(Box<dyn FnOnce() + Send>),
     Stop,
 }
 
@@ -62,18 +63,9 @@ impl Watch {
     /// change. An error says that the folder cannot be read, which is reported
     /// once, until it can be read again.
     ///
-    /// What the app itself moves in the folder is found in `gate`.
-    pub fn start(folder: PathBuf, recursive: bool, gate: Arc<Gate>, report: Report) -> Self {
-        Self::with_gate(folder, recursive, true, gate, report)
-    }
-
-    #[cfg(test)]
-    fn with_events(folder: PathBuf, recursive: bool, events: bool, report: Report) -> Self {
-        Self::with_gate(folder, recursive, events, Arc::default(), report)
-    }
-
-    /// Without `events`, changes are found only when asked to `rescan`.
-    fn with_gate(
+    /// What the app itself moves in the folder is found in `gate`. Without
+    /// `events`, changes are found only when asked to `rescan`.
+    pub fn start(
         folder: PathBuf,
         recursive: bool,
         events: bool,
@@ -101,9 +93,10 @@ impl Watch {
                 let wait = watcher.news.wait().unwrap_or(CHECK);
                 match received.recv_timeout(wait) {
                     Ok(Message::Event(event)) => watcher.news.add(event, &watcher.real_folder),
-                    Ok(Message::Rescan) => {
+                    Ok(Message::Rescan(done)) => {
                         watcher.news.anything = true;
                         watcher.scan();
+                        done();
                     }
                     Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                     Err(RecvTimeoutError::Timeout) => {
@@ -121,7 +114,13 @@ impl Watch {
 
     /// Looks for changes, also those the system does not report.
     pub fn rescan(&self) {
-        let _ = self.messages.send(Message::Rescan);
+        self.rescan_then(|| {});
+    }
+
+    /// The same, and calls `done` after the report, or without one if nothing is
+    /// different.
+    pub fn rescan_then(&self, done: impl FnOnce() + Send + 'static) {
+        let _ = self.messages.send(Message::Rescan(Box::new(done)));
     }
 }
 
@@ -431,7 +430,13 @@ mod tests {
         let report = Box::new(move |found| {
             let _ = sender.send(found);
         });
-        let watch = Watch::with_events(folder.path().to_owned(), false, events, report);
+        let watch = Watch::start(
+            folder.path().to_owned(),
+            false,
+            events,
+            Arc::default(),
+            report,
+        );
         Fixture {
             folder,
             watch,
@@ -480,6 +485,28 @@ mod tests {
     }
 
     #[test]
+    fn who_asks_is_told_when_it_is_done_even_if_nothing_is_different() {
+        let fixture = watched(&["a.jpg"], false);
+        fixture.changes();
+        let (sender, done) = unbounded();
+        let ask = || {
+            let (sender, reports) = (sender.clone(), fixture.reports.clone());
+            fixture.watch.rescan_then(move || {
+                let _ = sender.send(reports.len());
+            });
+            done.recv_timeout(LIMIT).expect("no answer")
+        };
+        assert_eq!(ask(), 0);
+        fixture.write("b.jpg", "1");
+        assert_eq!(ask(), 1, "after the report");
+        assert_eq!(photo_names(&fixture.changes().added), ["b.jpg"]);
+        fs::remove_dir_all(fixture.folder.path()).unwrap();
+        assert_eq!(ask(), 1);
+        assert!(fixture.next().is_err());
+        assert_eq!(ask(), 0, "the same problem is reported once");
+    }
+
+    #[test]
     fn photos_come_with_their_local_day() {
         let fixture = watched(&["a.jpg"], false);
         let photo = fixture.changes().added.remove(0);
@@ -521,7 +548,13 @@ mod tests {
         let report = Box::new(move |found| {
             let _ = sender.send(found);
         });
-        let _watch = Watch::with_events(fixture.folder.path().to_owned(), true, false, report);
+        let _watch = Watch::start(
+            fixture.folder.path().to_owned(),
+            true,
+            false,
+            Arc::default(),
+            report,
+        );
         let changes: Changes = reports.recv_timeout(LIMIT).unwrap().unwrap();
         assert_eq!(
             (changes.added.len(), changes.folders),
@@ -628,7 +661,7 @@ mod tests {
             let _ = sender.send(found);
         });
         let path = folder.path().to_owned();
-        let watch = Watch::with_gate(path, false, false, Arc::clone(&gate), report);
+        let watch = Watch::start(path, false, false, Arc::clone(&gate), report);
         let fixture = Fixture {
             folder,
             watch,

@@ -69,7 +69,9 @@ favorites included.
   on the line makes both parts equal. "Sharpness" is folded at first, because the
   app measures every photo in the folder while it is open.
 - **Above the photos:** the path of the open folder. Click a part of it to go
-  there.
+  there. The round arrow at the right end reads the folder again. That finds what
+  other apps or computers have changed if the app has not noticed, as on network
+  drives.
 - **Middle:** the folders inside the open one, then its photos. "Include
   subfolders", on the left, shows the photos of all folders inside as well.
 - **Top:** which photos to show, by stars, label or rejects, and in what order. Below each star and label is how many photos have it. In a
@@ -113,6 +115,7 @@ favorites included.
 | `O` | Switch between the edited look and the camera's original |
 | Enter | Open the folder that has the focus |
 | Cmd + Up | Go to the folder above |
+| Cmd + R | Read the open folder again |
 | Cmd + Z | Undo a rating, label or rejection |
 | Shift + Cmd + Z | Redo it |
 

@@ -72,6 +72,9 @@ pub(super) struct Ratings {
 pub(super) struct News {
     /// Photos to be looked at again.
     pub changed: Vec<PathBuf>,
+    /// Photos whose sidecar was read again and is not as the app left it, or could
+    /// not be read before, or cannot now.
+    pub reread: Vec<PathBuf>,
     /// Photos whose last change was given up.
     pub refused: Vec<PathBuf>,
     /// What undo has to go back to, for photos changed before it was known.
@@ -237,7 +240,7 @@ impl Ratings {
         track.is_urgent = false;
         track.exists = false;
         track.is_unreadable = false;
-        track.confirmed = None;
+        track.earlier = track.confirmed.take().or(track.earlier.take());
         track.seen = None;
         track.hold_all();
         if self.by_sidecar.get(&old).is_some_and(|p| p == primary) {
@@ -443,6 +446,12 @@ impl Ratings {
                     self.use_own_sidecar(&primary);
                     return;
                 }
+                let before = track.confirmed.take().or(track.earlier.take());
+                let is_other = before.map_or(track.is_unreadable, |before| before != data);
+                track.earlier = None;
+                if is_answer && is_other {
+                    self.news.reread.push(primary.clone());
+                }
                 track.is_answered = true;
                 track.is_unreadable = false;
                 track.problem = None;
@@ -518,6 +527,9 @@ impl Ratings {
                 track.update_shown();
             }
             SidecarEvent::Failed { message, .. } => {
+                if track.is_answered && track.problem.is_none() {
+                    self.news.reread.push(primary.clone());
+                }
                 track.is_answered = true;
                 track.is_unreadable = track.confirmed.is_none();
                 if track.load != Load::Queued {
@@ -550,6 +562,13 @@ impl Ratings {
             }
         }
         self.tidy(&primary);
+    }
+
+    /// Whether a sidecar in the open folder is still to be read, for the first time
+    /// or again.
+    pub fn is_loading(&self) -> bool {
+        let mut listed = self.by_photo.values().filter(|track| track.is_listed);
+        listed.any(|track| track.is_stale || matches!(track.load, Load::Queued | Load::Asked))
     }
 
     /// The number of photos with changes that are neither saved nor given up.

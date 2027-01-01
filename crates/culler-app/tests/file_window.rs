@@ -1505,8 +1505,9 @@ fn the_grid_has_the_menu_in_the_path_bar() {
     let desk = four();
     let mut window = desk.window(4);
     let button = window.harness.get_by_label(MENU).rect();
-    let screen = window.harness.ctx.content_rect();
-    assert!(button.right() > screen.right() - 16.0, "{button:?}");
+    let refresh = window.harness.get_by_label("Refresh (Cmd+R)").rect();
+    let gap = refresh.left() - button.right();
+    assert!((0.0..8.0).contains(&gap), "{button:?} {refresh:?}");
     select(&mut window, &["b", "c"]);
     window.click(MENU);
     window.harness.run_steps(3);

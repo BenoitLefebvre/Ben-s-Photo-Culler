@@ -74,6 +74,7 @@ const LEFT: &[Group] = &[
         lines: &[
             (Keys::One(NONE, Key::Enter), "Open the folder"),
             (Keys::One(CMD, Key::ArrowUp), "Go to the parent folder"),
+            (Keys::One(CMD, Key::R), "Refresh the folder"),
             (Keys::One(CMD, Key::F), "Find photos by name"),
             (Keys::One(SHIFT_CMD, Key::R), "Rename the selected photos"),
             (Keys::One(SHIFT_CMD, Key::C), "Copy the names"),
@@ -134,7 +135,7 @@ pub fn show(ui: &Ui, app: &CullerApp) {
     let modal = Modal::new(Id::unique("shortcuts"))
         .frame(frame)
         .backdrop_color(Color32::from_black_alpha(150));
-    let most = ui.ctx().content_rect().height() - 2.0 * f32::from(MARGIN) - 24.0;
+    let most = ui.ctx().content_rect().height() - 2.0 * f32::from(MARGIN) - 16.0;
     modal.show(ui.ctx(), |ui| {
         ui.set_max_height(most);
         ScrollArea::vertical().max_height(most).show(ui, |ui| {
@@ -157,7 +158,7 @@ pub fn show(ui: &Ui, app: &CullerApp) {
 }
 
 fn show_group(ui: &mut Ui, group: &Group) {
-    ui.add_space(7.0);
+    ui.add_space(5.0);
     let name = RichText::new(group.name).small().color(theme::WEAK_TEXT);
     ui.add(Label::new(name).selectable(false));
     for (keys, text) in group.lines {
