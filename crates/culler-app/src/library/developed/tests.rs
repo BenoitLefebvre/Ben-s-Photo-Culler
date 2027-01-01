@@ -1196,33 +1196,46 @@ fn an_exchange_during_the_reading_leaves_no_picture_of_the_other_photo() {
     assert_eq!(bench.library.photos()[0].problem, None);
 }
 
-/// As while it is still being copied here. It is read again when the folder is looked
-/// at again, which has its pauses, and not each time it was another file after reading.
+/// As while it is still being copied here. It is read again when the folder watch finds
+/// it changed, and not each time it was another file after reading.
 #[test]
 fn a_file_that_is_being_written_is_not_read_again_and_again() {
     let mut bench = Bench::new(&["a"]);
     let id = bench.id("a");
     bench.held.open();
     let (path, is_over) = (bench.path("a.cr3"), Arc::<AtomicBool>::default());
-    let ends = Arc::clone(&is_over);
+    let writes = Arc::<AtomicUsize>::default();
+    let (ends, written) = (Arc::clone(&is_over), Arc::clone(&writes));
     let writer = thread::spawn(move || {
         let mut file = fs::File::options().append(true).open(path).unwrap();
         while !ends.load(Ordering::SeqCst) {
             io::Write::write_all(&mut file, b"more").unwrap();
+            written.fetch_add(1, Ordering::SeqCst);
             thread::sleep(Duration::from_millis(2));
         }
     });
-    let start = Instant::now();
-    bench.until("some time", |library| {
+    let held = Arc::clone(&bench.held);
+    // The app has a new one each time the watch finds the file changed.
+    let mut revisions = HashSet::new();
+    let mut look = |library: &mut Library| {
         look_at(library, id);
         assert_eq!(library.photos()[0].problem, None);
-        start.elapsed() > Duration::from_secs(3)
+        revisions.insert(library.states[&id].file_revision);
+        let count = held.read().len();
+        assert!(count <= revisions.len(), "{count} times");
+    };
+    bench.until("developed image", |library| {
+        look(library);
+        library.is_developed(id, LARGE)
     });
-    let count = bench.held.read().len() as u64;
-    let most = 2 + 4 * start.elapsed().as_secs();
+    // That stays so while the file goes on growing.
+    let before = writes.load(Ordering::SeqCst);
+    bench.until("more of the file", |library| {
+        look(library);
+        writes.load(Ordering::SeqCst) > before + 200
+    });
     is_over.store(true, Ordering::SeqCst);
     writer.join().unwrap();
-    assert!((1..=most).contains(&count), "{count} times");
     // The last look at the folder is at the whole file.
     let size = fs::metadata(bench.path("a.cr3")).unwrap().len();
     bench.until("all of it", |library| library.photos()[0].size == size);
