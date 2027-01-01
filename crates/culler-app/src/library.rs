@@ -92,6 +92,7 @@ pub use folders::FolderChange;
 pub use framing::Focus;
 pub(crate) use held::HeldEvent;
 pub(crate) use held::reason as io_reason;
+use held::{Place, find_all};
 use memory::Memory;
 pub(crate) use moved::Places;
 pub use ratings::UnsavedChange;
@@ -106,7 +107,7 @@ const SAVE_TIME: Duration = Duration::from_millis(50);
 
 /// How often `shutdown` looks whether the work on files has ended.
 const END_LOOK: Duration = Duration::from_millis(5);
-/// How long to look for photos of other folders at the end.
+/// How long to look for the photos of ratings that are tried again at the end.
 const FIND_TIME: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
@@ -614,19 +615,24 @@ impl Library {
     }
 
     /// Tries once more what `shutdown` could not save, for as long, and returns the
-    /// same. Not what the user has to decide, such as where a sidecar has something
-    /// newer.
+    /// same. Only for photos that are still exactly those the ratings were given for, and
+    /// not what the user has to decide, such as where a sidecar has something newer.
     pub fn save_again(&mut self) -> bool {
-        let lost = self.ratings.lost();
-        // Photos of a folder that was open before.
-        let unknown = lost.iter().filter(|(_, is_known)| !is_known);
-        let photos = find_photos(unknown.map(|(primary, _)| primary.clone()).collect());
-        for photo in photos {
-            let id = self.id_of(&photo.primary);
-            self.ratings.list_unlisted(id, &photo);
-        }
-        for (primary, _) in lost {
-            self.ratings.save_lost(&primary);
+        for (primary, place) in find_all(self.ratings.lost(), FIND_TIME) {
+            let reason = match place {
+                Place::At(photo) => {
+                    let id = self.id_of(&photo.primary);
+                    self.ratings.save_lost(&primary, id, &photo);
+                    continue;
+                }
+                Place::Away => "The folder is missing, or the drive was disconnected.",
+                Place::Gone => {
+                    "The photo was moved, renamed or deleted, or it was changed or is another one \
+                     by now."
+                }
+                Place::Unclear => "It is not certain any more which photo this was given for.",
+            };
+            self.ratings.keep_lost(&primary, reason);
         }
         self.shutdown()
     }
@@ -698,25 +704,6 @@ impl Library {
         let left = deadline.saturating_duration_since(Instant::now());
         self.ratings.store().flush(left) && all_saved
     }
-}
-
-/// The photos with these main files that are there. A drive that does not answer is not
-/// waited for.
-fn find_photos(mains: HashSet<PathBuf>) -> Vec<Photo> {
-    let folders: HashSet<_> = mains.iter().filter_map(|main| main.parent()).collect();
-    let (sender, found) = unbounded();
-    for folder in folders {
-        let (sender, folder) = (sender.clone(), folder.to_owned());
-        thread::spawn(move || {
-            let _ = sender.send(culler_core::scan(&folder, false).unwrap_or_default());
-        });
-    }
-    drop(sender);
-    let deadline = Instant::now() + FIND_TIME;
-    let photos = std::iter::from_fn(|| found.recv_deadline(deadline).ok()).flatten();
-    photos
-        .filter(|photo| mains.contains(&photo.primary))
-        .collect()
 }
 
 impl Drop for Library {

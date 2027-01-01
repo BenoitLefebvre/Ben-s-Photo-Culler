@@ -4,13 +4,15 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, unbounded};
 use culler_core::scan;
-use culler_xmp::Rating;
+use culler_xmp::{Label, Rating};
 use tempfile::TempDir;
 
 use super::*;
 use crate::moved::Moved;
 
 const LIMIT: Duration = Duration::from_secs(60);
+/// The size and date of a photo.
+const FILE: (u64, SystemTime) = (7, SystemTime::UNIX_EPOCH);
 
 struct Fixture {
     folder: TempDir,
@@ -56,7 +58,7 @@ impl Fixture {
             rating: Some(Rating::Stars(stars)),
             label: None,
         };
-        self.ratings.change(&self.photos[0], &change);
+        self.ratings.change(&self.photos[0], &change, FILE);
     }
 
     fn shown(&self) -> Option<Rating> {
@@ -478,13 +480,13 @@ fn photos_that_swap_their_names_keep_their_ratings() {
         label: None,
     };
     for (photo, rating) in [(&a, 1), (&b, 2)] {
-        fixture.ratings.change(photo, &stars(rating));
+        fixture.ratings.change(photo, &stars(rating), FILE);
     }
     fixture.settle();
     for photo in [&a, &b] {
         fixture.ratings.freeze(photo);
     }
-    fixture.ratings.change(&a, &stars(5));
+    fixture.ratings.change(&a, &stars(5), FILE);
     let aside = fixture.folder.path().join("aside");
     for extension in ["jpg", "xmp"] {
         let [a, b] = [&a, &b].map(|path| path.with_extension(extension));
@@ -586,12 +588,50 @@ fn what_was_refused_is_not_tried_again() {
         label: None,
     };
     let [failed, refused] = [0, 1].map(|n| fixture.photos[n].clone());
-    lose(&mut fixture.ratings.lost, &failed, &change, "Why.", false);
-    assert_eq!(fixture.ratings.lost(), [(failed.clone(), true)]);
+    lose(
+        &mut fixture.ratings.lost,
+        &failed,
+        &change,
+        "Why.",
+        Some(FILE),
+    );
+    let lost = [Held::new(&failed, FILE, None, &change)];
+    assert_eq!(fixture.ratings.lost(), lost);
     fixture.ratings.refuse(&refused, &change, "Why.");
-    assert_eq!(fixture.ratings.lost(), [(failed.clone(), true)]);
+    assert_eq!(fixture.ratings.lost(), lost);
     // Of both, nobody can tell what to save.
     fixture.ratings.refuse(&failed, &change, "Why.");
     assert_eq!(fixture.ratings.lost(), []);
     assert_eq!(fixture.ratings.unsaved().len(), 2);
+}
+
+/// The second change was given to another photo that has the name now.
+#[test]
+fn what_was_given_for_two_files_is_not_tried_again() {
+    let label = Change {
+        rating: None,
+        label: Some(Some(Label::Red)),
+    };
+    let other = (8, FILE.1);
+    for (file, is_certain) in [(FILE, true), (other, false)] {
+        // Both still to be saved, and then one given up before the other.
+        for is_settled in [false, true] {
+            let mut fixture = listed(1);
+            fixture.settle();
+            let folder = fixture.folder.path().to_owned();
+            let allow =
+                |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+            allow(0o555);
+            fixture.rate(4);
+            if is_settled {
+                fixture.until_settled();
+            }
+            let photo = fixture.photos[0].clone();
+            fixture.ratings.change(&photo, &label, file);
+            fixture.until_settled();
+            allow(0o755);
+            assert_eq!(fixture.ratings.unsaved().len(), 1);
+            assert_eq!(fixture.ratings.lost().len(), usize::from(is_certain));
+        }
+    }
 }

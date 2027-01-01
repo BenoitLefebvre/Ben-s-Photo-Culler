@@ -375,6 +375,36 @@ impl Held {
     }
 }
 
+/// Where the photo of each is, by its main file. Those on a drive that does not answer
+/// within `limit` are away.
+pub(super) fn find_all(all: Vec<Held>, limit: Duration) -> HashMap<PathBuf, Place> {
+    let mut places = HashMap::new();
+    let mut by_folder: HashMap<_, Vec<Held>> = HashMap::new();
+    for held in all {
+        places.insert(held.photo.clone(), Place::Away);
+        let folder = held.photo.parent().map(Path::to_owned);
+        by_folder.entry(folder).or_default().push(held);
+    }
+    let (sender, found) = channel();
+    for lot in by_folder.into_values() {
+        let sender = sender.clone();
+        thread::spawn(move || {
+            let mut folders = Folders::new();
+            for held in lot {
+                let place = held.find(&[], &mut folders);
+                let _ = sender.send((held.photo, place));
+            }
+        });
+    }
+    drop(sender);
+    let deadline = Instant::now() + limit;
+    places.extend(std::iter::from_fn(|| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        found.recv_timeout(left).ok()
+    }));
+    places
+}
+
 /// Where the file at `path` comes to if these steps are taken in this order, and where it
 /// was if they have been.
 fn ways(path: &Path, steps: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {

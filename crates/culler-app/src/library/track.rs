@@ -117,6 +117,9 @@ pub(super) struct Track {
     pub later: Change,
     /// Changes the store has, but has neither saved nor given up.
     pub sent: Change,
+    /// The size and date of the main file that all these changes were given for, if that
+    /// is certain.
+    pub given: Option<(u64, SystemTime)>,
     /// The number of the last change handed to the store for `path`.
     pub newest: u64,
     pub rating_before: Source,
@@ -208,6 +211,7 @@ impl Track {
             is_doubtful: false,
             later: Change::default(),
             sent: Change::default(),
+            given: None,
             newest: 0,
             rating_before: Source::Nobody,
             label_before: Source::Nobody,

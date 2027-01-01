@@ -157,8 +157,8 @@ impl Library {
         if *change != Change::default() {
             let photo = self.photos[index].clone();
             self.note_given(&photo, change);
-            self.ratings.change(&photo.primary, change);
             let file = (photo.size, photo.modified);
+            self.ratings.change(&photo.primary, change, file);
             self.ratings.note_waiting(&photo.primary, file);
         }
         let primary = &self.photos[index].primary;

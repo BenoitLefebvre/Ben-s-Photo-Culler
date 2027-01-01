@@ -466,10 +466,7 @@ fn trying_again_finds_a_photo_of_a_folder_that_was_open_before() {
         allow(photos, true);
         Answer::TryAgain
     });
-    window.app().open(other.path().to_owned());
-    window.until("the other folder", |app| {
-        app.library.is_listed() && app.library.photos().is_empty()
-    });
+    open_other(&mut window, other.path());
     assert_eq!(end(&fixture, window, &asked).len(), 1);
     assert_eq!(rating_in(&fixture.path("a.xmp")), Some(Rating::Stars(3)));
     assert_eq!(note(&fixture), None);
@@ -542,5 +539,109 @@ fn the_question_before_says_if_the_ratings_cannot_be_noted() {
             .get_by_label_contains("If you quit, they are lost.");
         allow(fixture.folder.path(), true);
         allow(fixture.config.path(), true);
+    }
+}
+
+/// Opens another folder, so that the app does not know the photos any more.
+fn open_other(window: &mut Window, other: &Path) {
+    window.app().open(other.to_owned());
+    window.until("the other folder", |app| {
+        app.library.is_listed() && app.library.photos().is_empty()
+    });
+}
+
+/// Another photo with the name of the first.
+fn replace(photos: &Path, has_same_size: bool) {
+    let path = photos.join("a.jpg");
+    let mut bytes = fs::read(&path).unwrap();
+    if !has_same_size {
+        bytes.extend(b"more");
+    }
+    let date = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, bytes).unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(date + Duration::from_secs(u64::from(has_same_size)))
+        .unwrap();
+}
+
+#[test]
+fn trying_again_gives_no_rating_to_another_photo_of_the_same_name() {
+    for (is_open, has_same_size) in [(true, true), (true, false), (false, true), (false, false)] {
+        let fixture = Fixture::with(&["a.jpg"]);
+        let other = tempfile::tempdir().unwrap();
+        let (mut window, asked) = with_lost(&fixture, move |number, photos, notes| {
+            if number == 1 {
+                allow(photos, true);
+                replace(photos, has_same_size);
+            } else {
+                allow(notes, true);
+            }
+            Answer::TryAgain
+        });
+        if !is_open {
+            open_other(&mut window, other.path());
+        }
+        let questions = end(&fixture, window, &asked);
+        assert!(!fixture.path("a.xmp").exists());
+        assert_eq!(questions.len(), 2);
+        let text = &questions[1].text;
+        assert!(text.contains("a.jpg: 3 stars"), "{text}");
+        assert!(text.contains("is another one by now"), "{text}");
+        let note = note(&fixture).unwrap();
+        assert!(note.contains("a.jpg: 3 stars"), "{note}");
+    }
+}
+
+#[test]
+fn trying_again_gives_no_rating_to_a_photo_that_the_app_saw_being_replaced() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let (mut window, asked) = with_lost(&fixture, |number, photos, _| {
+        allow(photos, true);
+        match number {
+            1 => Answer::TryAgain,
+            _ => Answer::Quit,
+        }
+    });
+    let size = window.app().library.photos()[0].size;
+    replace(fixture.folder.path(), false);
+    window.app().library.refocused();
+    window.until("the other photo", |app| {
+        let (done, all) = app.library.progress();
+        app.library.photos()[0].size != size && done == all
+    });
+    assert_eq!(end(&fixture, window, &asked).len(), 2);
+    assert!(!fixture.path("a.xmp").exists());
+}
+
+#[test]
+fn a_drive_that_is_away_when_tried_again_loses_nothing() {
+    for is_open in [true, false] {
+        let fixture = Fixture::with(&["a.jpg"]);
+        let other = tempfile::tempdir().unwrap();
+        let away = tempfile::tempdir().unwrap();
+        let place = away.path().join("photos");
+        let to = place.clone();
+        let (mut window, asked) = with_lost(&fixture, move |number, photos, notes| {
+            if number == 1 {
+                allow(photos, true);
+                fs::rename(photos, &to).unwrap();
+            } else {
+                allow(notes, true);
+            }
+            Answer::TryAgain
+        });
+        if !is_open {
+            open_other(&mut window, other.path());
+        }
+        window.app().on_exit();
+        drop(window);
+        allow(fixture.config.path(), true);
+        assert!(!fixture.folder.path().exists());
+        fs::rename(&place, fixture.folder.path()).unwrap();
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        assert!(!fixture.path("a.xmp").exists());
+        let note = note(&fixture).unwrap();
+        assert!(note.contains("a.jpg: 3 stars"), "{note}");
+        assert!(note.contains("drive was disconnected"), "{note}");
     }
 }
