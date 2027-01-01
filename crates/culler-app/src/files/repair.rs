@@ -428,6 +428,15 @@ fn check_sidecars(
 
 const AWAY: &str = "Move it away, choose Repair, and put it back when that is done";
 
+/// The advice to put a sidecar back under this name. An older one of the same
+/// photo can have come there with it.
+fn put_back_as(to: Option<&str>) -> String {
+    match to {
+        Some(to) => format!("{AWAY}, as {to}. If {to} is there by then, keep the one you want."),
+        None => format!("{AWAY}. If one is there by then, keep the one you want."),
+    }
+}
+
 /// Whose the sidecar `new` is that was written beside the photo file at `photo`,
 /// and what the user has to do before the repair can go on. `back` are the steps
 /// that the repair has still to take: only they say which photo it is. `None` if
@@ -446,7 +455,7 @@ fn way_out_of(new: &Path, photo: &Path, back: &[Step]) -> Option<String> {
         }
     }
     if before == photo {
-        return Some(format!("It is for {}. {AWAY}.", name(photo)));
+        return Some(format!("It is for {}. {}", name(photo), put_back_as(None)));
     }
     let to = sidecar_beside(new, photo, before)?;
     // With the folders, if it is not the same one.
@@ -461,10 +470,8 @@ fn way_out_of(new: &Path, photo: &Path, back: &[Step]) -> Option<String> {
         told(before)
     );
     // If only the case differs, that is one name on most drives.
-    Some(match key(&to) == key(new) {
-        true => format!("{whose} {AWAY}."),
-        false => format!("{whose} {AWAY}, as {}.", told(&to)),
-    })
+    let to = (key(&to) != key(new)).then(|| told(&to));
+    Some(format!("{whose} {}", put_back_as(to.as_deref())))
 }
 
 /// What is there of the last lot.
@@ -653,6 +660,15 @@ fn whereabouts(started: &Started, done: Option<usize>, known: &Places) -> String
     }
     add_new_sidecars(&mut told, known);
     let is_copy = !started.temporary.is_empty();
+    // The one changed last can be that, and it is named as such below.
+    let is_at_two = |file: &Place| file.role == Role::Sidecar && file.now.len() > 1;
+    let hint = match told.iter().any(is_at_two) {
+        true => {
+            " If another app has just written one of these sidecars, it is enough to move \
+                 that one away and choose Repair."
+        }
+        false => "",
+    };
     let told = told.iter().map(|file| {
         let name = &file.name;
         let now: Vec<String> = file.now.iter().map(|p| p.display().to_string()).collect();
@@ -681,7 +697,7 @@ fn whereabouts(started: &Started, done: Option<usize>, known: &Places) -> String
             }
         }
     });
-    format!("Its files: {}.", told.collect::<Vec<_>>().join("; "))
+    format!("Its files: {}.{hint}", told.collect::<Vec<_>>().join("; "))
 }
 
 /// Which of `places` can have the file of `step`, those of them that another file
@@ -1098,7 +1114,22 @@ fn taken_since(
     let there = to_come.map(|step| &step.from);
     let there = there.chain(brought.filter_map(|step| step.to.as_ref()));
     let there = there.chain(stayed).chain(&begun.unit.beside);
-    let new = new_sidecars_at(to, there).into_iter().next()?;
+    // Nor is it new to the photo if a file of it that stays has that name for its
+    // sidecar, as the RAW of a JPEG: then it was written for this photo.
+    let photos = begun.unit.steps.iter().filter(|s| s.role == Role::Photo);
+    let places = photos
+        .flat_map(|s| [Some(&s.from), s.to.as_ref()])
+        .flatten();
+    let stays: Vec<&PathBuf> = places
+        .filter(|place| !later.iter().any(|s| s.from == **place))
+        .filter(|place| fs::symlink_metadata(place).is_ok())
+        .collect();
+    let is_own = |new: &PathBuf| {
+        let mut names = stays.iter().flat_map(|place| sidecar_names(place));
+        names.any(|name| key(&name) == key(new))
+    };
+    let mut new = new_sidecars_at(to, there).into_iter();
+    let new = new.find(|new| !is_own(new))?;
     // The photo that has left this name in this repair, and where it is now.
     let mut owner: Option<&Path> = None;
     for step in done.iter().filter(|step| step.role == Role::Photo) {
@@ -1109,11 +1140,13 @@ fn taken_since(
     let fitting = owner.and_then(|now| Some((now, sidecar_beside(&new, to, now)?)));
     let what = match fitting {
         Some((now, fitting)) => format!(
-            "It is for the photo that is now {}. {AWAY}, as {}.",
+            "It is for the photo that is now {}. {}",
             name(now),
-            name(&fitting)
+            put_back_as(Some(&name(&fitting)))
         ),
-        None => "Whose it is, is not certain. Move it away, then choose Repair.".to_owned(),
+        None => "Whose it is, is not certain. Move it away, choose Repair, and put it back \
+                 beside its photo when that is done."
+            .to_owned(),
     };
     Some(format!(
         "{} was written while the files were put back, so {} did not get its name again. {what}",
