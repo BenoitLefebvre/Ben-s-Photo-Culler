@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use culler_core::{FileKind, kind_of};
 use culler_develop::{
-    Geometry, Params, WhitePoint, apply_geometry, develop_preview, develop_raw_and_brightness,
-    into_geometry, match_tones, output_size, sensor_edge, sensor_part, uses_lens_profile,
-    white_balance,
+    Geometry, Params, WhitePoint, aligns_colors, apply_geometry, develop_preview,
+    develop_raw_and_brightness, into_geometry, match_tones, output_size, sensor_edge, sensor_part,
+    uses_lens_profile, white_balance,
 };
 use culler_image::{
     Decoded, DecoderPool, FileStamp, Frame, ImageError, KeptRaw, Measured, Metadata, Modest,
@@ -37,12 +37,14 @@ pub(crate) trait Decoder: Send + Sync {
         path: &Path,
         min_edge: u32,
         multipliers: [f32; 3],
+        aligns: bool,
     ) -> Result<Sensor, ImageError>;
     fn sensor_part(
         &self,
         path: &Path,
         part: Frame,
         multipliers: [f32; 3],
+        aligns: bool,
     ) -> Result<Sensor, ImageError>;
     fn sharpness(&self, path: &Path) -> Result<Sharpness, ImageError>;
     fn modest_sharpness(&self, path: &Path, most: u64) -> Result<Measured, ImageError>;
@@ -72,8 +74,9 @@ impl Decoder for DecoderPool {
         path: &Path,
         min_edge: u32,
         multipliers: [f32; 3],
+        aligns: bool,
     ) -> Result<Sensor, ImageError> {
-        self.sensor_for(path, min_edge, multipliers)
+        self.sensor_for(path, min_edge, multipliers, aligns)
     }
 
     fn sensor_part(
@@ -81,8 +84,9 @@ impl Decoder for DecoderPool {
         path: &Path,
         part: Frame,
         multipliers: [f32; 3],
+        aligns: bool,
     ) -> Result<Sensor, ImageError> {
-        self.sensor_part(path, part, multipliers)
+        self.sensor_part(path, part, multipliers, aligns)
     }
 
     fn sharpness(&self, path: &Path) -> Result<Sharpness, ImageError> {
@@ -365,6 +369,7 @@ impl Tools {
             origin,
             marks,
             brightness: None,
+            shift: None,
         };
         // A file that changed meanwhile is not the one the key names. The
         // folder watch reports it, and then it is decoded again.
@@ -400,7 +405,9 @@ impl Tools {
         // Not those of the recipe: without any other edit, it has none, but the
         // sharpening of the sidecar counts here.
         let params = edits.map(Params::from_develop).unwrap_or_default();
-        let sensor = self.read_sensor(job, edge, &params);
+        // At the size of a thumbnail, it is less than a fifth of a pixel.
+        let aligns = size != Size::Grid && edits.is_some_and(aligns_colors);
+        let sensor = self.read_sensor(job, edge, &params, aligns);
         let Some(sensor) = sensor.map_err(|error| problem(source, &error))? else {
             return Ok(Some(Made::NotDevelopable));
         };
@@ -414,6 +421,7 @@ impl Tools {
         let geometry = geometry(recipe, sensor.orientation);
         let with_lens = edits.is_some_and(uses_lens_profile);
         let made = develop_raw_and_brightness(&sensor, &geometry, &params, Some(edge), with_lens);
+        let shift = aligns.then_some(sensor.shift);
         drop(sensor);
         let Some((image, brightness)) = made else {
             return Ok(Some(Made::NotDevelopable));
@@ -421,6 +429,7 @@ impl Tools {
         let facts = Facts {
             // Nothing is shown over a thumbnail.
             brightness: (size == Size::Large).then(|| Arc::new(brightness)),
+            shift,
             ..developed_facts(&image)
         };
         if was_current && is_current(source) {
@@ -468,6 +477,7 @@ impl Tools {
         job: &Job,
         edge: u32,
         params: &Params,
+        aligns: bool,
     ) -> Result<Option<Sensor>, ImageError> {
         let path = &job.source.path;
         let colors = self.decoder.sensor_colors(path)?;
@@ -476,10 +486,10 @@ impl Tools {
         };
         let geometry = geometry(&job.recipe, colors.orientation);
         let sensor = match sensor_part(colors.full_size, &geometry, edge) {
-            Some(part) => self.decoder.sensor_part(path, part, multipliers),
+            Some(part) => self.decoder.sensor_part(path, part, multipliers, aligns),
             None => {
                 let edge = sensor_edge(colors.full_size, &geometry, edge);
-                self.decoder.sensor_for(path, edge, multipliers)
+                self.decoder.sensor_for(path, edge, multipliers, aligns)
             }
         };
         sensor.map(Some)
@@ -562,6 +572,7 @@ fn developed_facts(image: &PixelBuf) -> Facts {
         origin: Origin::Developed,
         marks: Some(Arc::new(Marks::of(image))),
         brightness: None,
+        shift: None,
     }
 }
 
@@ -618,7 +629,7 @@ mod tests {
 
     use crossbeam_channel::{Receiver, unbounded};
     use culler_core::PhotoId;
-    use culler_image::{PixelBuf, SensorBuf};
+    use culler_image::{ColorShift, Curve, PixelBuf, SensorBuf};
     use culler_xmp::{Crop, Develop};
     use tempfile::NamedTempFile;
 
@@ -628,6 +639,19 @@ mod tests {
         origin: Origin::CameraJpeg,
         marks: None,
         brightness: None,
+        shift: None,
+    };
+
+    /// What it says about the lens, if it is asked.
+    const SHIFT: ColorShift = ColorShift {
+        red: Curve {
+            factors: [2.0, 0.0, 0.0],
+            end: 1.0,
+        },
+        blue: Curve {
+            factors: [0.0; 3],
+            end: 0.0,
+        },
     };
 
     /// Of the photo that `StandIn` reads.
@@ -703,6 +727,7 @@ mod tests {
                 origin,
                 reduced,
                 neutral_for: None,
+                shift: ColorShift::default(),
                 full_size: SIZE,
                 orientation: 1,
                 multipliers: [1.89, 1.0, 1.535],
@@ -764,9 +789,11 @@ mod tests {
             _: &Path,
             min_edge: u32,
             multipliers: [f32; 3],
+            aligns: bool,
         ) -> Result<Sensor, ImageError> {
             self.note(Asked::Sensor(min_edge));
             Ok(Sensor {
+                shift: if aligns { SHIFT } else { ColorShift::default() },
                 neutral_for: Some(multipliers),
                 ..self.read(WHOLE, 2)?
             })
@@ -777,10 +804,12 @@ mod tests {
             _: &Path,
             part: Frame,
             multipliers: [f32; 3],
+            aligns: bool,
         ) -> Result<Sensor, ImageError> {
             self.note(Asked::Part(part));
             *self.neutral_for.lock().unwrap() = Some(multipliers);
             Ok(Sensor {
+                shift: if aligns { SHIFT } else { ColorShift::default() },
                 neutral_for: Some(multipliers),
                 ..self.read(part, 1)?
             })
@@ -1069,6 +1098,45 @@ mod tests {
         assert_eq!(*bench.decoder.neutral_for.lock().unwrap(), white);
     }
 
+    /// The pieces over it need the same. At the size of a thumbnail, nobody sees it, and
+    /// without the setting nothing is done.
+    #[test]
+    fn colors_are_aligned_if_the_edits_ask_for_it() {
+        let bench = Bench::new(StandIn::default());
+        let with = |value: Option<&str>| {
+            let mut develop = bright();
+            if let Some(value) = value {
+                let field = ("AutoLateralCA".to_owned(), value.to_owned());
+                develop.fields.extend([field]);
+            }
+            develop
+        };
+        let shift = |size, value| match bench.make(size, Look::Developed, &with(value)) {
+            Ok(Made::Pixels { facts, .. }) => facts.shift,
+            other => panic!("{other:?}"),
+        };
+        for off in [None, Some("0")] {
+            assert_eq!(shift(Size::Large, off), None);
+        }
+        // A new image, and not one of those without it.
+        bench.asked();
+        assert_eq!(shift(Size::Large, Some("1")), Some(SHIFT));
+        assert_eq!(bench.asked(), [Asked::Colors, Asked::Part(WHOLE)]);
+        // Also when it comes back from the compressed images.
+        assert_eq!(shift(Size::Large, Some("1")), Some(SHIFT));
+        assert_eq!(bench.asked(), []);
+        // The thumbnail that it has brought goes with it.
+        assert_eq!(shift(Size::Grid, Some("1")), None);
+        // Nor is it measured for one alone.
+        let bench = Bench::new(StandIn::default());
+        let small = bench.make(Size::Grid, Look::Developed, &with(Some("1")));
+        let Ok(Made::Pixels { facts, .. }) = small else {
+            panic!("{small:?}");
+        };
+        assert_eq!(facts.shift, None);
+        assert!(bench.asked().contains(&Asked::Sensor(512)));
+    }
+
     /// The pieces shown over it have to be as bright.
     #[test]
     fn a_large_developed_image_brings_its_brightness() {
@@ -1081,6 +1149,7 @@ mod tests {
         let brightness = large.brightness.clone().expect("none");
         let without = Facts {
             brightness: None,
+            shift: None,
             ..large
         };
         let image = PixelBuf::default();

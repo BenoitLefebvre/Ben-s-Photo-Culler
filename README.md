@@ -69,7 +69,7 @@ favorites included.
   on the line makes both parts equal. "Sharpness" is folded at first, because the
   app measures every photo in the folder while it is open.
 - **Above the photos:** the path of the open folder. Click a part of it to go
-  there. The round arrow at the right end reads the folder again. That finds what
+  there. The round arrow before the path reads the folder again. That finds what
   other apps or computers have changed if the app has not noticed, as on network
   drives.
 - **Middle:** the folders inside the open one, then its photos. "Include

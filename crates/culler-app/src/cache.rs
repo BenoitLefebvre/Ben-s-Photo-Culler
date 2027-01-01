@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use blake3::{Hash, Hasher};
-use culler_image::{PixelBuf, returnable, returnable_size};
+use culler_image::{ColorShift, PixelBuf, returnable, returnable_size};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageFormat};
 
@@ -20,7 +20,7 @@ use crate::jobs::{Facts, Look, Origin, Recipe, Size, Source};
 
 /// Part of every key. Raise it when the same photo and edits give other pixels
 /// than before.
-const RENDERER_VERSION: u32 = 3;
+const RENDERER_VERSION: u32 = 4;
 
 const QUALITY: u8 = 92;
 
@@ -117,6 +117,7 @@ struct Stored {
     jpeg: Arc<Vec<u8>>,
     origin: Origin,
     marks: Option<Arc<Packed>>,
+    shift: Option<ColorShift>,
 }
 
 impl Stored {
@@ -224,6 +225,7 @@ impl Cache {
             origin: stored.origin,
             marks: stored.marks.map(|marks| Arc::new(marks.unpack())),
             brightness: None,
+            shift: stored.shift,
         };
         Some((image, facts))
     }
@@ -260,6 +262,7 @@ impl Cache {
             jpeg: Arc::new(jpeg),
             origin: facts.origin,
             marks: facts.marks.as_ref().map(|marks| Arc::new(marks.pack())),
+            shift: facts.shift,
         };
         let mut state = self.lock();
         let limit = self.limit.saturating_sub(state.lent);
@@ -357,6 +360,7 @@ impl Cache {
                 jpeg: Arc::new(jpeg),
                 origin: Origin::File,
                 marks: None,
+                shift: None,
             };
             self.lock().insert(key, stored, Arc::clone(&source));
         }
@@ -385,6 +389,7 @@ mod tests {
         origin: Origin::CameraJpeg,
         marks: None,
         brightness: None,
+        shift: None,
     };
 
     fn image(level: u8) -> PixelBuf {
@@ -759,6 +764,7 @@ mod tests {
             origin: Origin::RawData,
             marks: Some(Arc::new(Marks::of(&picture))),
             brightness: None,
+            shift: None,
         };
         let cache = Cache::new(PLENTY);
         let source = photo_in(&folder("a"));

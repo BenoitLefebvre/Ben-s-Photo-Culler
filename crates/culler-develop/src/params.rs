@@ -1,3 +1,4 @@
+use crate::aligns_colors;
 use culler_xmp::Develop;
 
 /// Develop settings in Lightroom's own units: exposure in stops, temperature
@@ -288,7 +289,9 @@ const HEALING: &str = "Healing";
 const POINT_COLOR: &str = "Point color";
 const LENS_BLUR: &str = "Lens blur";
 const CREATIVE_LOOK: &str = "Creative look";
-const LENS_CORRECTIONS: &str = "Lens corrections";
+/// Its name in `not_shown`. Pictures developed from the RAW do show one of them, see
+/// `only_aligns_colors`.
+pub const LENS_CORRECTIONS: &str = "Lens corrections";
 const BLACK_AND_WHITE: &str = "Black and white";
 const PARTIAL: [&str; 7] = [
     OLDER_PROCESS,
@@ -367,13 +370,27 @@ const NOT_SHOWN: &[(&str, &[(&str, f32)])] = &[
     ),
 ];
 
+fn differs(d: &Develop, &(name, neutral): &(&str, f32)) -> bool {
+    d.number(name).is_some_and(|value| value != neutral)
+}
+
+/// Whether the only active lens correction is that of colored edges, which pictures
+/// developed from the RAW show.
+pub fn only_aligns_colors(d: &Develop) -> bool {
+    let mut others = NOT_SHOWN
+        .iter()
+        .filter(|(name, _)| *name == LENS_CORRECTIONS)
+        .flat_map(|(_, settings)| *settings)
+        .filter(|(name, _)| *name != "AutoLateralCA");
+    aligns_colors(d) && !others.any(|setting| differs(d, setting))
+}
+
 /// The active edits that the picture does not show, by name.
 pub fn not_shown(d: &Develop) -> Vec<&'static str> {
     let creative_look = d
         .look_name
         .as_ref()
         .is_some_and(|name| name != DEFAULT_LOOK);
-    let differs = |&(name, neutral): &(&str, f32)| d.number(name).is_some_and(|v| v != neutral);
     let mut names: Vec<_> = [
         (MASKS, d.has_masks),
         (HEALING, d.has_healing),
@@ -387,7 +404,7 @@ pub fn not_shown(d: &Develop) -> Vec<&'static str> {
     .chain(
         NOT_SHOWN
             .iter()
-            .map(|(name, settings)| (*name, settings.iter().any(differs))),
+            .map(|(name, settings)| (*name, settings.iter().any(|setting| differs(d, setting)))),
     )
     .filter_map(|(name, active)| active.then_some(name))
     .collect();

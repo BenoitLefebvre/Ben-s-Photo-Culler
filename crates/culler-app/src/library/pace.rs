@@ -374,6 +374,69 @@ fn zooming_into_edited_photos() {
     zoom_into_pieces("pieces of RAF", is_raf);
 }
 
+/// With "Keep zoom", as the window does it: the view of the next photo is made once
+/// that on screen rests. How long a pan takes that begins just before that, and how
+/// long the next photo, if the user goes there as soon as it is being unpacked.
+#[test]
+#[ignore = "measures with the photos in CULLER_SAMPLES and the program CULLER_DECODER"]
+fn going_on_with_the_zoom_kept() {
+    /// In physical pixels, at 100%.
+    const VIEW: (f32, f32) = (5120.0, 2880.0);
+    let (mut viewer, _folder, _) = open();
+    let ids = viewer.ids(is_raf);
+    let (mut whole, mut pan, mut early) = (Vec::new(), Vec::new(), Vec::new());
+    // None is next to one seen before.
+    for at in (1..ids.len() - 1).step_by(3) {
+        let (id, next) = (ids[at], ids[at + 1]);
+        let mut look = |id: PhotoId,
+                        next: PhotoId,
+                        (left, top): (f32, f32),
+                        until: &dyn Fn(&Library) -> bool| {
+            let start = Instant::now();
+            loop {
+                let library = &mut viewer.library;
+                library.poll();
+                library.set_priority(Some(id), &[], &[next]);
+                for id in [id, next] {
+                    library.image(id, Size::Large, Look::Edited);
+                }
+                let mut is_whole = false;
+                let are_large = [id, next]
+                    .iter()
+                    .all(|&id| library.is_developed(id, Size::Large));
+                if are_large {
+                    let (width, height) = library.framing(id).expect("no size").shown_size();
+                    let size = vec2(VIEW.0 / width as f32, VIEW.1 / height as f32);
+                    let size = size.min(vec2(1.0, 1.0));
+                    let seen = Rect::from_min_size(pos2(left, top), size);
+                    let close = library.pieces(id, seen, 1, true);
+                    is_whole = close.is_complete;
+                    if close.is_settled {
+                        library.pieces_ahead(next, seen, 1);
+                    }
+                }
+                if is_whole && until(library) {
+                    return start.elapsed();
+                }
+                assert!(start.elapsed() < Duration::from_secs(60), "too slow");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // With the large images and unpacking, which is measured elsewhere.
+        look(id, next, (0.1, 0.2), &|_| true);
+        whole.push(look(id, next, (0.5, 0.2), &|_| true));
+        pan.push(look(id, next, (0.5, 0.35), &|_| true));
+        look(id, next, (0.5, 0.35), &|library| {
+            library.tools.closeups.get(next).is_some()
+        });
+        early.push(look(next, id, (0.5, 0.35), &|_| true));
+        viewer.library.end_closeups();
+    }
+    report("zoom kept, most of a view further", whole);
+    report("zoom kept, a pan right after that", pan);
+    report("zoom kept, next photo while it is unpacked", early);
+}
+
 /// The usual decoder, which notes what it is asked for.
 struct Noting {
     pool: DecoderPool,
@@ -417,9 +480,10 @@ impl Decoder for Noting {
         path: &Path,
         min_edge: u32,
         multipliers: [f32; 3],
+        aligns: bool,
     ) -> Result<Sensor, ImageError> {
         self.note(format!("sensor for {min_edge}"), |pool| {
-            pool.sensor_for(path, min_edge, multipliers)
+            pool.sensor_for(path, min_edge, multipliers, aligns)
         })
     }
 
@@ -428,9 +492,10 @@ impl Decoder for Noting {
         path: &Path,
         part: Frame,
         multipliers: [f32; 3],
+        aligns: bool,
     ) -> Result<Sensor, ImageError> {
         self.note("sensor, a part".into(), |pool| {
-            pool.sensor_part(path, part, multipliers)
+            pool.sensor_part(path, part, multipliers, aligns)
         })
     }
 

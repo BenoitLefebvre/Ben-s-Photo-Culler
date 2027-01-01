@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use culler_core::PhotoId;
 use culler_core::files::OnClash;
 use culler_image::{
-    Decoded, FileStamp, FocusArea, Frame, ImageError, KeepError, Measured, Metadata, Modest,
-    PixelBuf, Sensor, SensorBuf, Sharpness, Want,
+    ColorShift, Curve, Decoded, FileStamp, FocusArea, Frame, ImageError, KeepError, Measured,
+    Metadata, Modest, PixelBuf, Sensor, SensorBuf, Sharpness, Want,
 };
 use culler_xmp::{Change, Rating};
 use eframe::egui;
@@ -64,6 +64,9 @@ pub(in crate::library) struct Held {
     /// What the next one asked says.
     pub trouble: Mutex<Option<KeepError>>,
     helpers: AtomicUsize,
+    /// What was taken away from pieces that were read, and how often that was measured.
+    pub shifts: Mutex<Vec<ColorShift>>,
+    pub shifts_measured: AtomicUsize,
 }
 
 /// Gets brighter to the right, so that pieces in wrong places are found.
@@ -130,7 +133,9 @@ impl Kept for KeptStandIn {
         frames: &[Frame],
         by: u32,
         multipliers: [f32; 3],
+        shift: &ColorShift,
     ) -> Result<Vec<Sensor>, KeepError> {
+        self.held.shifts.lock().unwrap().push(*shift);
         let now = self.held.reading.fetch_add(1, Ordering::SeqCst) + 1;
         self.held.most_reading.fetch_max(now, Ordering::SeqCst);
         if let [frame] = frames {
@@ -152,10 +157,16 @@ impl Kept for KeptStandIn {
                 origin: (frame.left, frame.top),
                 reduced: by,
                 neutral_for: Some(multipliers),
+                shift: *shift,
                 ..sensor(0)
             }
         };
         Ok(frames.iter().map(read).collect())
+    }
+
+    fn color_shift(&self) -> Result<ColorShift, KeepError> {
+        self.held.shifts_measured.fetch_add(1, Ordering::SeqCst);
+        Ok(SHIFT)
     }
 
     fn end(&self) {
@@ -204,6 +215,18 @@ impl Held {
     }
 }
 
+/// What the lens of all photos shifts.
+pub(in crate::library) const SHIFT: ColorShift = ColorShift {
+    red: Curve {
+        factors: [2.0, 0.0, 0.0],
+        end: 1.0,
+    },
+    blue: Curve {
+        factors: [-1.0, 0.0, 0.0],
+        end: 1.0,
+    },
+};
+
 fn sensor(level: u16) -> Sensor {
     let (width, height) = (SIZE.0 / 2, SIZE.1 / 2);
     Sensor {
@@ -215,6 +238,7 @@ fn sensor(level: u16) -> Sensor {
         origin: (0, 0),
         reduced: 2,
         neutral_for: None,
+        shift: ColorShift::default(),
         full_size: SIZE,
         orientation: 1,
         multipliers: [1.89, 1.0, 1.535],
@@ -267,7 +291,13 @@ impl Decoder for Arc<Held> {
         Ok(sensor(0))
     }
 
-    fn sensor_for(&self, path: &Path, edge: u32, neutral: [f32; 3]) -> Result<Sensor, ImageError> {
+    fn sensor_for(
+        &self,
+        path: &Path,
+        edge: u32,
+        neutral: [f32; 3],
+        aligns: bool,
+    ) -> Result<Sensor, ImageError> {
         if edge > THUMBNAIL {
             let name = path.file_stem().unwrap().to_string_lossy().into_owned();
             self.read.lock().unwrap().push(name);
@@ -282,12 +312,19 @@ impl Decoder for Arc<Held> {
         }
         Ok(Sensor {
             neutral_for: Some(neutral),
+            shift: if aligns { SHIFT } else { ColorShift::default() },
             ..sensor(9000)
         })
     }
 
-    fn sensor_part(&self, path: &Path, _: Frame, neutral: [f32; 3]) -> Result<Sensor, ImageError> {
-        self.sensor_for(path, SIZE.0, neutral)
+    fn sensor_part(
+        &self,
+        path: &Path,
+        _: Frame,
+        neutral: [f32; 3],
+        aligns: bool,
+    ) -> Result<Sensor, ImageError> {
+        self.sensor_for(path, SIZE.0, neutral, aligns)
     }
 
     fn sharpness(&self, path: &Path) -> Result<Sharpness, ImageError> {
@@ -1196,33 +1233,46 @@ fn an_exchange_during_the_reading_leaves_no_picture_of_the_other_photo() {
     assert_eq!(bench.library.photos()[0].problem, None);
 }
 
-/// As while it is still being copied here. It is read again when the folder is looked
-/// at again, which has its pauses, and not each time it was another file after reading.
+/// As while it is still being copied here. It is read again when the folder watch finds
+/// it changed, and not each time it was another file after reading.
 #[test]
 fn a_file_that_is_being_written_is_not_read_again_and_again() {
     let mut bench = Bench::new(&["a"]);
     let id = bench.id("a");
     bench.held.open();
     let (path, is_over) = (bench.path("a.cr3"), Arc::<AtomicBool>::default());
-    let ends = Arc::clone(&is_over);
+    let writes = Arc::<AtomicUsize>::default();
+    let (ends, written) = (Arc::clone(&is_over), Arc::clone(&writes));
     let writer = thread::spawn(move || {
         let mut file = fs::File::options().append(true).open(path).unwrap();
         while !ends.load(Ordering::SeqCst) {
             io::Write::write_all(&mut file, b"more").unwrap();
+            written.fetch_add(1, Ordering::SeqCst);
             thread::sleep(Duration::from_millis(2));
         }
     });
-    let start = Instant::now();
-    bench.until("some time", |library| {
+    let held = Arc::clone(&bench.held);
+    // The app has a new one each time the watch finds the file changed.
+    let mut revisions = HashSet::new();
+    let mut look = |library: &mut Library| {
         look_at(library, id);
         assert_eq!(library.photos()[0].problem, None);
-        start.elapsed() > Duration::from_secs(3)
+        revisions.insert(library.states[&id].file_revision);
+        let count = held.read().len();
+        assert!(count <= revisions.len(), "{count} times");
+    };
+    bench.until("developed image", |library| {
+        look(library);
+        library.is_developed(id, LARGE)
     });
-    let count = bench.held.read().len() as u64;
-    let most = 2 + 4 * start.elapsed().as_secs();
+    // That stays so while the file goes on growing.
+    let before = writes.load(Ordering::SeqCst);
+    bench.until("more of the file", |library| {
+        look(library);
+        writes.load(Ordering::SeqCst) > before + 200
+    });
     is_over.store(true, Ordering::SeqCst);
     writer.join().unwrap();
-    assert!((1..=most).contains(&count), "{count} times");
     // The last look at the folder is at the whole file.
     let size = fs::metadata(bench.path("a.cr3")).unwrap().len();
     bench.until("all of it", |library| library.photos()[0].size == size);

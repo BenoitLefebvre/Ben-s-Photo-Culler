@@ -1,8 +1,8 @@
 //! Photos with their exports from Lightroom, and today's quick version.
 
 use culler_develop::{
-    Geometry, Params, WhitePoint, apply_geometry, develop_preview, develop_raw, sensor_edge,
-    sensor_part, uses_lens_profile, white_balance,
+    Geometry, Params, WhitePoint, aligns_colors, apply_geometry, develop_preview, develop_raw,
+    sensor_edge, sensor_part, uses_lens_profile, white_balance,
 };
 use culler_image::{DecoderPool, PixelBuf, Sensor, Want};
 use culler_xmp::Develop;
@@ -106,9 +106,13 @@ impl Shot {
         let geometry = self.geometry(1);
         let colors = pool.sensor_colors(&self.raw).unwrap();
         let balance = white_balance(&colors, &self.params()).unwrap();
+        let aligns = aligns_colors(&self.settings);
         match sensor_part(full_size, &geometry, edge) {
-            Some(part) => pool.sensor_part(&self.raw, part, balance),
-            None => pool.sensor_for(&self.raw, sensor_edge(full_size, &geometry, edge), balance),
+            Some(part) => pool.sensor_part(&self.raw, part, balance, aligns),
+            None => {
+                let edge = sensor_edge(full_size, &geometry, edge);
+                pool.sensor_for(&self.raw, edge, balance, aligns)
+            }
         }
         .unwrap()
     }

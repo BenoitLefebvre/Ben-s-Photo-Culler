@@ -174,6 +174,7 @@ impl Library {
         let key = (id, size, state.look(Look::Edited));
         let revision = state.image_revision - u64::from(!is_now);
         let facts = crate::jobs::Facts {
+            shift: None,
             origin: Origin::File,
             marks: None,
             brightness: None,

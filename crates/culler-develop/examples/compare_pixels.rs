@@ -201,6 +201,7 @@ fn whole_photo(photo: &Photo, about: &Sensor) {
             origin,
             reduced,
             neutral_for: Some(white),
+            shift: Default::default(),
             ..about.clone()
         };
         let large = match sensor_part(full, &g, EDGE) {
@@ -329,6 +330,7 @@ fn crops(photo: &Photo, about: &Sensor, out: &Path, edges: &[String]) {
             origin: (part.left, part.top),
             reduced: 1,
             neutral_for: Some(white),
+            shift: Default::default(),
             ..about.clone()
         };
         reading.push(start.elapsed().as_secs_f64());
@@ -379,6 +381,7 @@ fn levels(photo: &Photo, about: &Sensor, out: &Path) {
         origin: (place.left, place.top),
         reduced: by,
         neutral_for: Some(white),
+        shift: Default::default(),
         ..about.clone()
     };
     let (width, height) = about.full_size;

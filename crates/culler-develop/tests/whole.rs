@@ -41,6 +41,7 @@ fn photo(full: (u32, u32), grain: f32, color: impl Fn(u32, u32) -> [f32; 3]) -> 
         origin: (0, 0),
         reduced: 1,
         neutral_for: None,
+        shift: Default::default(),
         full_size: full,
         orientation: 1,
         multipliers,
@@ -436,14 +437,13 @@ fn hair_and_grain_stay_when_pieces_appear() {
     let p = Params::default();
     let white = white_balance(&s, &p).unwrap();
     let mut read = |part: Frame, by: u32| Sensor {
-        pixels: match by {
-            1 => raw.piece(part, white, 2),
-            _ => raw.sensor_for_part(by, part, white),
-        }
-        .unwrap(),
+        pixels: raw
+            .aligned(by, part, white, &Default::default(), 2)
+            .unwrap(),
         origin: (part.left, part.top),
         reduced: by,
         neutral_for: Some(white),
+        shift: Default::default(),
         ..s.clone()
     };
     // How far green usually is from what is around it.
@@ -492,8 +492,9 @@ fn hair_and_grain_stay_when_pieces_appear() {
         assert!((0.95..1.15).contains(&(pieces / large)), "{long}");
         large
     });
+    // In averages, red and blue are read between pixels, which makes them 2% softer.
     let step = found[0] / found[1];
-    assert!((0.94..1.06).contains(&step), "{step}");
+    assert!((0.94..1.08).contains(&step), "{step}");
 }
 
 /// The one case where they are not: noise below black is cut off in each pixel,
