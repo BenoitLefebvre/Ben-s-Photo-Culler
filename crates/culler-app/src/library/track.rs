@@ -8,7 +8,7 @@ use culler_xmp::{Change, Label, Rating, XmpData, merge};
 
 use super::held::{Held, Marks};
 use crate::files::Seen;
-use crate::sidecars::Owner;
+use crate::sidecars::{Expected, Owner};
 use crate::theme::label_name;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -138,6 +138,9 @@ pub(super) struct Track {
     pub noted: Option<Noted>,
     /// What a run before this one has left. Used once the sidecar is read.
     pub left: Option<Held>,
+    /// What the sidecar has to say when a rating or label of a run before this one is
+    /// saved to it, until the user gives another one. The save itself looks.
+    pub expected: Expected,
 }
 
 /// About a photo whose ratings wait for file work, as it was at the first of them.
@@ -218,6 +221,7 @@ impl Track {
             heirs: Vec::new(),
             noted: None,
             left: None,
+            expected: Expected::default(),
         }
     }
 

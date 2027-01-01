@@ -1528,3 +1528,57 @@ fn a_note_that_cannot_be_put_aside_is_not_removed() {
     desk.wait_a_little();
     assert!(desk.note().contains("b.cr3"), "{}", desk.note());
 }
+
+/// The rating of a run that was cut off waits for a drive. Meanwhile another app changes
+/// the sidecar of the photo, and nothing tells the app of it. If that is another rating,
+/// it stays and the user is told. Another label does not stand in the way.
+#[test]
+fn a_rating_of_a_crash_does_not_replace_what_another_app_gave_meanwhile() {
+    for is_rating in [true, false] {
+        let rated = ("in/b.cr3", &["unplugged/b.cr3"][..], 1, rate(4), 1);
+        let mut desk = left_behind(&[("in/b.cr3", "b", 1)], &[rated]);
+        desk.start_again("in");
+        desk.listed(1);
+        desk.until(|library| (!library.missing_ratings().is_empty()).then_some(()));
+        desk.quiet_now();
+        let by_another_app = match is_rating {
+            true => rate(2),
+            false => Change {
+                rating: None,
+                label: Some(Some(Label::Green)),
+            },
+        };
+        let sidecar = desk.path("in/b.xmp");
+        let content = culler_xmp::apply(None, &by_another_app, "2026", "CR3").unwrap();
+        fs::write(&sidecar, content).unwrap();
+        // The app goes by what it has read before.
+        let track = desk.library.ratings.get(&desk.path("in/b.cr3")).unwrap();
+        assert_eq!(track.confirmed, Some(culler_xmp::XmpData::default()));
+        fs::create_dir(desk.path("unplugged")).unwrap();
+        desk.library.look_for_held();
+        desk.until(|library| {
+            let is_saved = rating_in(&sidecar) == rate(4).rating;
+            (is_saved || !library.unsaved().is_empty()).then_some(())
+        });
+        desk.quiet_now();
+        let unsaved = desk.library.unsaved();
+        let unsaved: Vec<_> = unsaved.into_iter().map(|u| (u.photo, u.change)).collect();
+        let now = parse(&fs::read(&sidecar).unwrap()).unwrap();
+        if is_rating {
+            assert_eq!(now.rating, rate(2).rating);
+            assert_eq!(unsaved, [(desk.path("in/b.cr3"), rate(4))]);
+            let errors = desk.library.errors();
+            assert!(
+                errors[0].contains("4 stars. This was given before"),
+                "{errors:?}"
+            );
+        } else {
+            assert_eq!(
+                (now.rating, now.label),
+                (rate(4).rating, Some(Label::Green))
+            );
+            assert_eq!(unsaved, []);
+        }
+        desk.note_is_gone();
+    }
+}
