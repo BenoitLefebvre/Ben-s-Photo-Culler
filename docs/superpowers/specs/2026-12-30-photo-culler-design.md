@@ -266,7 +266,7 @@ Requested by the user: open photos in other apps, drag them out, create folders,
 2. **Stage 1:** embedded preview, oriented and cropped, with edits approximated on it. For photos without edits this is the final result, unless there is no usable preview, in which case the RAW is decoded.
 3. **Stage 2:** for edited RAWs, LibRaw decodes to linear sensor color at the resolution needed, then a develop pass on the graphics chip through `wgpu` applies the edits. The result replaces stage 1.
 
-Work order: the photo being viewed, with its full-size image for zooming before its development from RAW, then visible cells, then the next and previous photos, then the rest of the folder. Work that is no longer wanted is cancelled or dropped. The number of simultaneous RAW decodes is limited by available memory, since GFX files are very large.
+Work order: the photo being viewed (for an edited RAW first its large developed image, then, when zoomed in, the pieces on screen with every pixel; the full-size image only for photos without pieces), then visible cells, then the next and previous photos and what lies around the zoomed view, then the rest of the folder. Work that is no longer wanted is cancelled or dropped. The number of simultaneous RAW decodes is limited by available memory, since GFX files are very large.
 
 At 100% zoom, an embedded preview smaller than the photo is replaced by a full decode, with a visible loading mark.
 
