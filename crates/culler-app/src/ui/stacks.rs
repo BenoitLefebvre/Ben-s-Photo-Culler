@@ -3,7 +3,7 @@
 use culler_core::PhotoId;
 use eframe::egui::{
     Align2, Button, Color32, Context, CornerRadius, CursorIcon, Id, Painter, PointerButton, Popup,
-    Pos2, Rect, Role, Sense, Slider, Stroke, StrokeKind, Ui, WidgetInfo, vec2,
+    Pos2, Rect, Role, Sense, Slider, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, vec2,
 };
 
 use super::{marks, status};
@@ -56,20 +56,27 @@ pub fn paint_band(painter: &Painter, rect: Rect, gap: f32, stack: Option<InStack
 
 /// The photos behind the one that a closed stack shows, which is at `image`.
 pub fn paint_behind(painter: &Painter, image: Rect, stack: Option<InStack>) {
+    let step = vec2(STEP, STEP);
+    paint_sheets(painter, image, stack, step, (theme::HOVERED, EDGE));
+}
+
+/// The same, with each photo looking out by `step`, in these colors: of the sheets and
+/// of their edges.
+pub fn paint_sheets(
+    painter: &Painter,
+    image: Rect,
+    stack: Option<InStack>,
+    step: Vec2,
+    (fill, edge): (Color32, Color32),
+) {
     let Some(stack) = stack.filter(|stack| !stack.is_open) else {
         return;
     };
-    let stroke = Stroke::new(1.0, EDGE);
-    for step in (1..=(stack.count - 1).min(2)).rev() {
-        let offset = STEP * step as f32;
-        let sheet = image.translate(vec2(offset, -offset));
-        painter.rect(
-            sheet,
-            CornerRadius::ZERO,
-            theme::HOVERED,
-            stroke,
-            StrokeKind::Inside,
-        );
+    let stroke = Stroke::new(1.0, edge);
+    for number in (1..=(stack.count - 1).min(2)).rev() {
+        let offset = step * number as f32;
+        let sheet = image.translate(vec2(offset.x, -offset.y));
+        painter.rect(sheet, CornerRadius::ZERO, fill, stroke, StrokeKind::Inside);
     }
 }
 

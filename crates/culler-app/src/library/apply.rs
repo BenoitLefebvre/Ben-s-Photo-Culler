@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use culler_core::{CameraKey, Correction, FileKind, Photo, PhotoId, Reading, Sidecar};
+use culler_develop::{Geometry, output_size};
 use culler_image::{Metadata, Sharpness};
 use culler_xmp::{XmpData, merge};
 
@@ -27,6 +28,8 @@ pub(super) struct State {
     pub sidecar: Sidecar,
     /// Of the current or, until it is read again, the previous file.
     pub metadata: Option<Arc<Metadata>>,
+    /// See `Library::shown_size`. Kept, as the grid asks for that of every photo.
+    pub shown_size: (u32, u32),
     /// The camera and its own time, as last read.
     pub reading: Reading,
     /// Whether the metadata of the current file has been read, or why not.
@@ -46,6 +49,17 @@ pub(super) struct State {
 }
 
 impl State {
+    /// To be called after each change of `metadata` or `recipe`.
+    pub(super) fn update_size(&mut self) {
+        self.shown_size = self.metadata.as_ref().map_or((0, 0), |metadata| {
+            let geometry = Geometry {
+                orientation: self.recipe.orientation.unwrap_or(metadata.orientation),
+                crop: self.recipe.develop.as_ref().and_then(|all| all.crop),
+            };
+            output_size(metadata.dimensions, &geometry)
+        });
+    }
+
     /// Whether it is known how the image has to look.
     fn is_ready(&self, kind: FileKind, has_edits: bool) -> bool {
         let extension = self.source.path.extension();
@@ -250,6 +264,7 @@ impl Library {
                     correction: Correction::NONE,
                 };
                 state.metadata = Some(metadata);
+                state.update_size();
                 state.read = Some(Ok(()));
                 self.decoder_works();
             }
@@ -258,6 +273,7 @@ impl Library {
                     self.decoder_fault = Some(reason.clone());
                 } else if problem != Problem::Away {
                     state.metadata = None;
+                    state.update_size();
                 }
                 state.read = Some(Err(problem));
             }
@@ -400,6 +416,7 @@ impl Library {
                 is_answered: false,
                 sidecar: Sidecar::Awaited,
                 metadata: None,
+                shown_size: (0, 0),
                 reading: Reading::default(),
                 read: None,
                 sharpness: None,
@@ -533,6 +550,7 @@ impl Library {
         let orientation = track.shown.orientation;
         if orientation != state.recipe.orientation || photo.xmp.develop != state.recipe.develop {
             state.recipe = Arc::new(Recipe::new(orientation, photo.xmp.develop.clone()));
+            state.update_size();
             state.image_revision = revision;
             state.failed.clear();
             state.is_filled = false;

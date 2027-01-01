@@ -2,6 +2,7 @@
 //! need. A shape may become known, or change with a crop, while the photo is on screen.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 use culler_core::{PhotoId, step};
@@ -105,10 +106,33 @@ pub enum Form {
     Strip { height: f32, most: f32 },
 }
 
+/// For the numbers of photos. The usual one takes most of the time with thousands.
+#[derive(Default)]
+struct Quick(u64);
+
+impl Hasher for Quick {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u32(byte.into());
+        }
+    }
+
+    fn write_u32(&mut self, number: u32) {
+        let mixed = (self.0 ^ u64::from(number)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = mixed ^ (mixed >> 32);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type ByPhoto<T> = HashMap<PhotoId, T, BuildHasherDefault<Quick>>;
+
 #[derive(Default)]
 pub struct Shapes {
     /// Those that the rows of now were laid out with.
-    used: HashMap<PhotoId, f32>,
+    used: ByPhoto<f32>,
     /// Where a picture is not of the shape that its photo should have: that shape, and
     /// the one of the picture.
     drawn: HashMap<PhotoId, ((u32, u32), f32)>,
@@ -133,6 +157,12 @@ impl CullerApp {
     #[doc(hidden)]
     pub fn arranged(&self) -> usize {
         self.grid.shapes.count
+    }
+
+    /// See `Textures::held`. For tests.
+    #[doc(hidden)]
+    pub fn held_textures(&self) -> (usize, usize) {
+        self.textures.held()
     }
 
     fn shape_now(&self, id: PhotoId) -> Option<f32> {
@@ -178,13 +208,13 @@ impl CullerApp {
     /// Takes over the shapes that have become known. Returns whether any is another one.
     fn update_shapes(&mut self) -> bool {
         self.grid.shapes.is_stale = false;
-        let mut has_changed = false;
-        for &id in self.selection.visible() {
-            let shape = self.shape_now(id).unwrap_or(USUAL);
-            if self.grid.shapes.used.insert(id, shape) != Some(shape) {
-                has_changed = true;
-            }
-        }
+        let photos = self.selection.visible().iter();
+        let now = photos.map(|&id| (id, self.shape_now(id).unwrap_or(USUAL)));
+        // Without those of hidden photos, which may become known without this.
+        let now: ByPhoto<_> = now.collect();
+        let used = &self.grid.shapes.used;
+        let has_changed = now.iter().any(|(id, shape)| used.get(id) != Some(shape));
+        self.grid.shapes.used = now;
         has_changed
     }
 
@@ -257,5 +287,65 @@ impl CullerApp {
         };
         self.grid.course = Some((cell, x));
         to.saturating_add_signed(dx).min(count - 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use culler_xmp::Crop;
+
+    use super::*;
+    use crate::app::tests::config_in;
+
+    #[test]
+    #[ignore = "measures, for a release build"]
+    fn ten_thousand_cropped_photos_get_their_places_quickly() {
+        let folder = tempfile::tempdir().unwrap();
+        for n in 0..10_000 {
+            std::fs::write(folder.path().join(format!("p{n:05}.jpg")), "").unwrap();
+        }
+        let config = config_in(folder.path());
+        let mut app = CullerApp::new(&Context::default(), config);
+        app.library.open(folder.path().to_owned(), false);
+        let start = Instant::now();
+        while app.library.photos().len() < 10_000 {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            app.library.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let ids: Vec<_> = (app.library.photos().iter())
+            .map(|photo| photo.id)
+            .collect();
+        app.selection.set_visible(ids.clone());
+        let form = Form::Rows {
+            width: 1000.0,
+            wanted: 91.0,
+        };
+        let mut all = Vec::new();
+        for round in 0..20 {
+            // Each has another crop than before.
+            for (n, &id) in ids.iter().enumerate() {
+                let crop = Crop {
+                    left: 0.1,
+                    top: 0.1,
+                    right: 0.5 + ((n + round) % 7) as f32 / 20.0,
+                    bottom: 0.9,
+                    angle: 3.0,
+                };
+                let orientation = [1, 6, 8][n % 3];
+                app.library
+                    .pretend(id, (6000, 4000), orientation, Some(crop));
+            }
+            let start = Instant::now();
+            assert!(app.update_shapes());
+            app.grid.shapes.form = None;
+            app.lay_out(form);
+            all.push(start.elapsed());
+        }
+        all.sort();
+        println!("{:?}, {:?}, {:?}", all[0], all[10], all[19]);
+        assert!(all[10] < Duration::from_millis(2));
     }
 }

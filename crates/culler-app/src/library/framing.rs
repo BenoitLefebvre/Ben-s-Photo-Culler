@@ -117,6 +117,45 @@ impl Library {
         (revision == state.image_revision).then_some(image)
     }
 
+    /// Another number for each state of the photo that changes how it looks.
+    pub(crate) fn image_revision(&self, id: PhotoId) -> Option<u64> {
+        self.states.get(&id).map(|state| state.image_revision)
+    }
+
+    /// Forgets an image that is of no more use, unless the photo is the focused one
+    /// or beside it.
+    pub(crate) fn let_go(&mut self, id: PhotoId, size: Size, look: Look) {
+        if self.focused == Some(id) || self.near.contains(&id) {
+            return;
+        }
+        if let Some(state) = self.states.get(&id) {
+            self.memory.remove((id, size, state.look(look)));
+        }
+    }
+
+    /// As if the file and its sidecar said so.
+    #[cfg(test)]
+    pub(crate) fn pretend(
+        &mut self,
+        id: PhotoId,
+        dimensions: (u32, u32),
+        orientation: u8,
+        crop: Option<culler_xmp::Crop>,
+    ) {
+        let state = self.states.get_mut(&id).unwrap();
+        state.metadata = Some(Arc::new(culler_image::Metadata {
+            dimensions,
+            orientation,
+            ..Default::default()
+        }));
+        let develop = culler_xmp::Develop {
+            crop,
+            ..Default::default()
+        };
+        state.recipe = Arc::new(crate::jobs::Recipe::new(None, Some(develop)));
+        state.update_size();
+    }
+
     /// Whether an image is in memory, without asking for it. For tests.
     #[doc(hidden)]
     pub fn has_image(&mut self, id: PhotoId, size: Size, look: Look) -> bool {

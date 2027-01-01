@@ -86,7 +86,7 @@ impl Memory {
         self.images.insert(key, entry);
     }
 
-    fn remove(&mut self, key: ImageKey) {
+    pub fn remove(&mut self, key: ImageKey) {
         if let Some(entry) = self.images.remove(&key) {
             self.used -= entry.bytes();
             self.by_age.remove(&entry.last_used);

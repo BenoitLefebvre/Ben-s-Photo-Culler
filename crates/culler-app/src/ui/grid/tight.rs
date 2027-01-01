@@ -1,6 +1,8 @@
 //! A picture among others that stand close together: nothing around it, and everything
 //! there is to say about the photo is on it.
 
+use std::time::Duration;
+
 use culler_core::PhotoId;
 use culler_xmp::Rating;
 use eframe::egui::{
@@ -12,6 +14,7 @@ use super::rows::GAP;
 use super::{Action, describe, fit, paint_image, respond};
 use crate::app::CullerApp;
 use crate::library::Size;
+use crate::textures::Fine;
 use crate::theme;
 use crate::ui::{inspect, marks, plate, stacks};
 
@@ -20,7 +23,18 @@ pub const MARKS: f32 = 40.0;
 /// Between the edge of the picture and what stands on it, clear of the thickest line.
 const AWAY: f32 = 6.0;
 /// The photos behind a closed stack look out this far, above and on the right.
-const BEHIND: f32 = 5.0;
+const BEHIND: f32 = 8.0;
+/// Those photos and their edges. Lighter than in cells with names, where the stack has
+/// more room around it.
+const SHEETS: (Color32, Color32) = (Color32::from_gray(0x58), Color32::from_gray(0xa8));
+/// Up to this many pixels on screen, a thumbnail of 512 is sharp enough.
+const SHARP: f32 = 640.0;
+/// From here on, a panorama is made from all there is. Other pictures never get as
+/// large at the usual sizes of pixels.
+const MORE: f32 = 1600.0;
+const PANORAMA: f32 = 2.0;
+/// How long the pictures have to stand still, in seconds, before they are made sharp.
+const REST: f64 = 0.3;
 /// Narrower pictures have no room for words.
 const ROOM_FOR_WORDS: f32 = 110.0;
 
@@ -30,14 +44,40 @@ pub fn height_for(width: f32) -> f32 {
     (width * 0.7).round()
 }
 
-/// To be called when all pictures of this frame are drawn: the long side of the largest.
-/// Its texture decides for all of them how fine they have to be.
-pub fn note_largest(ui: &Ui, app: &mut CullerApp, points: f32) {
-    let pixels = points * ui.pixels_per_point();
-    if app.grid.image_pixels != pixels {
-        app.grid.image_pixels = pixels;
-        // It is asked for at the start of a frame.
-        ui.ctx().request_repaint();
+/// The finer texture that a picture of this `shape` needs to be sharp if its long side
+/// is `pixels` long on screen. Else its thumbnail does.
+fn fine(pixels: f32, shape: f32) -> Option<Fine> {
+    let is_panorama = shape.max(1.0 / shape) >= PANORAMA;
+    match pixels {
+        ..=SHARP => None,
+        MORE.. if is_panorama => Some(Fine::Whole),
+        _ => Some(Fine::Middle),
+    }
+}
+
+/// To be called when all pictures of a frame are drawn, with how far they are scrolled.
+/// Makes those on screen sharp once they have stood still for a moment.
+pub fn refine(ui: &Ui, app: &mut CullerApp, offset: f32) {
+    let soft = std::mem::take(&mut app.grid.soft);
+    let (now, place) = (ui.input(|input| input.time), (offset, app.arranged()));
+    let since = match app.grid.still {
+        Some((before, since)) if before == place => since,
+        _ => now,
+    };
+    app.grid.still = Some((place, since));
+    // Thumbnails are more urgent.
+    if soft.is_empty() || app.grid.lacks_thumbnail {
+        return;
+    }
+    let rest = REST - (now - since);
+    if rest > 0.0 {
+        let rest = Duration::from_secs_f64(rest) + Duration::from_millis(1);
+        ui.ctx().request_repaint_after(rest);
+        return;
+    }
+    let look = app.look;
+    for (id, fine) in soft {
+        (app.textures).refine(ui.ctx(), &mut app.library, id, look, fine);
     }
 }
 
@@ -60,18 +100,21 @@ pub fn show(
     place: Rect,
     action: &mut Option<Action>,
 ) {
-    // Even off screen, so that it is there when scrolled to.
     let pixels = place.size().max_elem() * ui.pixels_per_point();
-    // A panorama can be as wide as the window.
-    let is_large = pixels > 2.0 * Size::Grid.max_edge().unwrap_or(0) as f32;
     let look = app.look;
-    let mut get = |size| (app.textures).get(ui.ctx(), &mut app.library, id, size, look);
-    let grid = get(Size::Grid);
-    let large = if is_large { get(Size::Large) } else { None };
-    if let Some(grid) = &grid {
-        app.note_shape(ui.ctx(), id, grid.resolution());
+    // Even off screen, so that it is there when scrolled to.
+    let grid = (app.textures).thumbnail(ui.ctx(), &mut app.library, id, look, pixels);
+    match &grid {
+        Some(grid) => app.note_shape(ui.ctx(), id, grid.resolution()),
+        None => {
+            let has_failed = app.photo(id).is_some_and(|photo| photo.problem.is_some());
+            app.grid.lacks_thumbnail |= !has_failed;
+        }
     }
     let shape = app.shape_of_place(id);
+    let fine = fine(pixels, shape).filter(|_| ui.is_rect_visible(place));
+    app.grid.soft.extend(fine.map(|fine| (id, fine)));
+    let fine = fine.and_then(|fine| (app.textures).refined(&app.library, id, look, fine));
     let Some(photo) = app.photo(id) else {
         return;
     };
@@ -98,13 +141,16 @@ pub fn show(
         room.min.y += BEHIND;
         room.max.x -= BEHIND;
     }
-    let texture = large.or(grid);
+    let texture = fine.or(grid);
     let size = texture.as_ref().map(|texture| texture.resolution_vec2());
     let mut picture = picture_in(room, size.unwrap_or(vec2(shape, 1.0)));
     if stack.is_some_and(|stack| !stack.is_open) {
         picture = picture.translate(room.left_bottom() - picture.left_bottom());
     }
-    stacks::paint_behind(painter, picture, stack);
+    // They take all that is left of the place, also where the picture is narrower than
+    // the room for it.
+    let behind = (place.size() - picture.size()).min(Vec2::splat(1.6 * BEHIND));
+    stacks::paint_sheets(painter, picture, stack, behind / 2.0, SHEETS);
     match &texture {
         Some(texture) => {
             let light = if is_rejected { 80 } else { 255 };
@@ -175,6 +221,17 @@ fn paint_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_gets_the_pixels_that_it_needs() {
+        assert_eq!(fine(640.0, 1.5), None);
+        assert_eq!(fine(641.0, 1.5), Some(Fine::Middle));
+        assert_eq!(fine(5000.0, 1.78), Some(Fine::Middle));
+        assert_eq!(fine(1500.0, 5.0), Some(Fine::Middle));
+        for shape in [5.0, 0.2] {
+            assert_eq!(fine(1700.0, shape), Some(Fine::Whole));
+        }
+    }
 
     #[test]
     fn a_picture_is_never_cut_off_or_distorted() {

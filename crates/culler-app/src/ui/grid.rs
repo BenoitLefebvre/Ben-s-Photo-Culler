@@ -21,6 +21,7 @@ use super::{inspect, marks, photo_menu, plate, stacks, tile};
 use crate::app::{Cell, CullerApp};
 use crate::library::Size;
 use crate::settings::THUMBNAIL_SIZES;
+use crate::textures::Fine;
 use crate::theme;
 use arrange::{Arrangement, Form, Shapes};
 
@@ -147,6 +148,12 @@ pub struct GridState {
     /// Of the part of the grid on screen.
     height: f32,
     image_pixels: f32,
+    /// Of this frame: the pictures on screen for which a thumbnail is too small, and
+    /// whether any thumbnail was not there yet.
+    soft: Vec<(PhotoId, Fine)>,
+    lacks_thumbnail: bool,
+    /// How far rows of pictures were scrolled, which rows these were, and since when.
+    still: Option<((f32, usize), f64)>,
     /// How much of the end of a cell has to be on screen for its marks to be seen.
     marks: f32,
     /// The cells on screen, how far from the top each is, and how high.
@@ -353,7 +360,10 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             app.grid.image_pixels = image * ui.pixels_per_point();
             MARK_ROW
         }
-        Arrangement::Tight(_) => tight::MARKS,
+        Arrangement::Tight(_) => {
+            app.grid.image_pixels = f32::INFINITY;
+            tight::MARKS
+        }
     };
     let (folders, photos) = (app.tiles.clone(), app.selection.visible().to_vec());
     let shown = Cells {
@@ -391,7 +401,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
 
         app.grid.on_screen.clear();
         app.grid.hovered = None;
-        let mut largest = 0.0f32;
+        app.grid.lacks_thumbnail = false;
         for index in layout.cells(top, bottom, 1, shown.len()) {
             let cell = shown.get(index);
             let place = match &layout {
@@ -409,15 +419,12 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
             }
             match cell {
                 Cell::Folder(folder) => tile::show(ui, app, &folder, rect, &mut action),
-                Cell::Photo(id) if is_bare => {
-                    largest = largest.max(place.size().max_elem());
-                    tight::show(ui, app, id, rect, &mut action);
-                }
+                Cell::Photo(id) if is_bare => tight::show(ui, app, id, rect, &mut action),
                 Cell::Photo(id) => show_cell(ui, app, id, rect, false, &mut action),
             }
         }
         if is_bare {
-            tight::note_largest(ui, app, largest);
+            tight::refine(ui, app, top);
         }
     });
     app.grid.offset = output.state.clamped_offset().y;

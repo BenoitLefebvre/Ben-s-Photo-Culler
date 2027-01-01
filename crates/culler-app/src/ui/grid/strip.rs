@@ -102,10 +102,10 @@ fn thumbnails(
     app.grid.height = width;
     // All of a cell.
     app.grid.marks = f32::INFINITY;
-    if !is_tight {
-        let image = cell.x - 2.0 * padding;
-        app.grid.image_pixels = image * ui.pixels_per_point();
-    }
+    app.grid.image_pixels = match is_tight {
+        true => f32::INFINITY,
+        false => (cell.x - 2.0 * padding) * ui.pixels_per_point(),
+    };
     let photos = app.selection.visible().to_vec();
     let shown = Cells {
         folders: &[],
@@ -140,7 +140,7 @@ fn thumbnails(
 
         app.grid.on_screen.clear();
         app.grid.hovered = None;
-        let mut largest = 0.0f32;
+        app.grid.lacks_thumbnail = false;
         for index in layout.cells(left, right, 1, shown.len()) {
             let from_left = layout.row_top(index);
             let wide = layout.cell_height(index);
@@ -155,14 +155,13 @@ fn thumbnails(
                 app.grid.on_screen.push(seen);
             }
             if is_tight {
-                largest = largest.max(size.max_elem());
                 tight::show(ui, app, photos[index], rect, action);
             } else {
                 show_cell(ui, app, photos[index], rect, is_bare, action);
             }
         }
         if is_tight {
-            tight::note_largest(ui, app, largest);
+            tight::refine(ui, app, left);
         }
         near
     });

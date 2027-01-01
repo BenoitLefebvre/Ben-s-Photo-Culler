@@ -6,7 +6,7 @@ mod window;
 
 use culler_app::app::Mode;
 use culler_app::library::{Look, Size};
-use culler_app::settings::View;
+use culler_app::settings::{THUMBNAIL_SIZES, View};
 use culler_core::Section;
 use eframe::egui::accesskit::Role;
 use eframe::egui::{
@@ -502,6 +502,11 @@ fn a_stack_looks_like_one_and_opens() {
     // Two sheets above it, within its own place.
     let above = Rect::from_min_size(closed.center_top(), vec2(1.0, 5.0));
     assert_eq!(count(&mut window, above, |c| near(c, BLUE)), 0);
+    // Light enough to be seen on the dark ground without looking for them.
+    let sheets = Rect::from_min_size(closed.center_top(), vec2(1.0, 8.0));
+    let light = |[r, ..]: [u8; 3]| (0x50..0xc0).contains(&r);
+    assert!(count(&mut window, sheets, light) >= 6);
+    assert!(count(&mut window, sheets, |c| near(c, [0xa8; 3])) >= 2);
     let alone = cell(&window, "p000");
     let above = Rect::from_min_size(alone.center_top(), vec2(1.0, 5.0));
     assert_eq!(count(&mut window, above, |c| near(c, BLUE)), 5);
@@ -554,15 +559,14 @@ fn a_panorama_gets_a_larger_image() {
     let fixture = shaped([WIDE, WIDE], BLUE);
     let wide = picture((2000, 200), BLUE);
     fixture.write("p002.jpg", jpeg(&wide, None));
-    let mut window = opened(&fixture, vec2(1900.0, 900.0), 3);
-    let cell = cell(&window, "p002");
-    assert!(cell.width() > 1100.0, "{cell:?}");
-    let (wide, usual) = (window.id("p002"), window.id("p000"));
-    window.until("the image", |app| {
-        app.library.has_image(wide, Size::Large, Look::Edited)
-    });
-    let library = &mut window.app().library;
-    assert!(!library.has_image(usual, Size::Large, Look::Edited));
+    let size = vec2(1900.0, 900.0);
+    let mut window = opened(&fixture, size, 3);
+    let place = cell(&window, "p002");
+    assert!(place.width() > 1100.0, "{place:?}");
+    window.until("the image", |app| app.held_textures().1 == 1);
+    // On a screen with twice the pixels it needs all there is.
+    let mut window = at_twice_the_pixels(&fixture, size, 3);
+    window.until("the image", |app| app.held_textures().0 > 2000 * 200 * 4);
 }
 
 #[test]
@@ -642,14 +646,7 @@ fn what_is_on_screen_is_read_first() {
     settle(&mut window);
     window.harness.hover_at(Pos2::new(400.0, 400.0));
     for _ in 0..40 {
-        window.harness.event(Event::MouseWheel {
-            source: MouseWheelSource::Trackpad,
-            unit: MouseWheelUnit::Point,
-            delta: vec2(0.0, -200.0),
-            phase: TouchPhase::Move,
-            modifiers: Modifiers::NONE,
-        });
-        window.harness.step();
+        wheel(&mut window, -200.0);
     }
     settle(&mut window);
     let seen = cells(&window);
@@ -725,6 +722,207 @@ fn shapes_known_later_keep_the_place_in_the_strip() {
     assert!(
         (after.left() - before.left()).abs() < 1.0,
         "{before:?} {after:?}"
+    );
+}
+
+/// Upright photos in two bursts, which are closed once the times are known.
+fn upright_bursts() -> Fixture {
+    let fixture = Fixture::new();
+    for n in 0..8 {
+        let bytes = jpeg(
+            &picture(TALL, BLUE),
+            Some(Exif::at(n * 200 + n / 4 * 20_000).bytes()),
+        );
+        fixture.write(&format!("p{n:03}.jpg"), bytes);
+    }
+    fixture
+}
+
+#[test]
+fn upright_photos_that_come_out_of_a_stack_have_their_own_shape_at_once() {
+    for in_strip in [false, true] {
+        let gate = Gate::new();
+        let fixture = upright_bursts();
+        let mut window = unread(&fixture, &gate, 8);
+        assert!(cell(&window, "p002").aspect_ratio() > 1.4);
+        gate.open();
+        window.until("the stacks", |app| {
+            app.library.progress() == (8, 8) && app.selection.visible().len() == 2
+        });
+        settle(&mut window);
+        let count = window.app().arranged();
+        match in_strip {
+            true => show_strip(&mut window),
+            false => window.click("Open the stack of 4 at “p000.jpg”"),
+        }
+        window.harness.run_steps(12);
+        let cells = cells(&window);
+        assert!(cells.len() >= 5, "{cells:?}");
+        for (name, cell) in &cells {
+            let shape = cell.aspect_ratio();
+            assert!(
+                (shape - 2.0 / 3.0).abs() < 0.03,
+                "{in_strip} {name} {shape}"
+            );
+        }
+        if !in_strip {
+            assert_eq!(window.app().arranged(), count + 1);
+        }
+    }
+}
+
+/// As files from a camera, as far as the size of the picture goes.
+fn large_photos(count: usize, size: (u32, u32), color: impl Fn(u32) -> [u8; 3]) -> Fixture {
+    let fixture = Fixture::new();
+    let image = RgbImage::from_fn(size.0, size.1, |x, _| Rgb(color(x)));
+    let bytes = jpeg(&image, None);
+    for n in 0..count {
+        fixture.write(&format!("p{n:03}.jpg"), &bytes);
+    }
+    fixture
+}
+
+fn at_twice_the_pixels(fixture: &Fixture, size: Vec2, count: usize) -> Window {
+    let mut config = fixture.window_config();
+    config.settings.thumbnails_only = true;
+    config.settings.thumbnail_size = *THUMBNAIL_SIZES.end();
+    let mut window = Window::new(config, size, 2.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| {
+        app.library.progress() == (count, count) && app.selection.visible().len() == count
+    });
+    settle(&mut window);
+    window
+}
+
+#[test]
+fn textures_stay_within_the_limit_in_a_large_window() {
+    const LIMIT: usize = 400_000_000;
+    let fixture = large_photos(36, (2560, 1707), |_| BLUE);
+    let size = vec2(2560.0, 1440.0);
+    let mut window = at_twice_the_pixels(&fixture, size, 36);
+    let cells = cells(&window);
+    let seen = cells.iter().filter(|(_, cell)| cell.top() < size.y - 34.0);
+    let seen = seen.filter(|(_, cell)| cell.bottom() > 120.0).count();
+    assert!(seen > 15, "{seen}");
+    window.until("sharp pictures", |app| app.held_textures().1 >= seen);
+    let (bytes, middle) = window.app().held_textures();
+    assert!(bytes < LIMIT, "{bytes} for {seen}");
+    assert!(middle <= seen + 1, "{middle} for {seen}");
+    // And so after scrolling.
+    window.harness.hover_at(Pos2::new(1200.0, 700.0));
+    wheel(&mut window, -900.0);
+    settle(&mut window);
+    window.until("sharp pictures", |app| app.held_textures().1 > seen + 5);
+    let (bytes, _) = window.app().held_textures();
+    assert!(bytes < LIMIT, "{bytes}");
+    // What they were made from is not kept besides.
+    let photos = window.app().library.photos().to_vec();
+    let library = &mut window.app().library;
+    let mut is_kept = |id| library.has_image(id, Size::Large, Look::Edited);
+    let kept = photos.iter().filter(|photo| is_kept(photo.id)).count();
+    assert!(kept < 6, "{kept}");
+}
+
+fn wheel(window: &mut Window, by: f32) {
+    window.harness.event(Event::MouseWheel {
+        source: MouseWheelSource::Trackpad,
+        unit: MouseWheelUnit::Point,
+        delta: vec2(0.0, by),
+        phase: TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    });
+    window.harness.step();
+}
+
+#[test]
+fn a_usual_photo_is_sharp_on_a_screen_with_twice_the_pixels() {
+    // So fine that a thumbnail of 512 pixels has only gray.
+    let stripes = |x: u32| [if (x / 3).is_multiple_of(2) { 255 } else { 0 }; 3];
+    let fixture = large_photos(6, (2400, 1600), stripes);
+    let mut window = at_twice_the_pixels(&fixture, LARGE, 6);
+    let place = cell(&window, "p001");
+    assert!((320.0..640.0).contains(&place.width()), "{place:?}");
+    let seen = cells(&window).len();
+    window.until("sharp pictures", |app| app.held_textures().1 >= seen);
+    window.harness.event(Event::PointerGone);
+    window.harness.run_steps(4);
+    assert_eq!(cell(&window, "p001"), place);
+    let image = window.harness.render().unwrap();
+    let y = (place.center().y * 2.0) as u32;
+    let from = (place.center().x * 2.0) as u32;
+    let row: Vec<_> = (from..from + 60)
+        .map(|x| image.get_pixel(x, y)[0])
+        .collect();
+    let (least, most) = (row.iter().min().unwrap(), row.iter().max().unwrap());
+    assert!(most - least > 100, "{row:?}");
+
+    // A file that has changed is not hidden by the picture from before.
+    let red = jpeg(&RgbImage::from_pixel(2400, 1600, Rgb(RED)), None);
+    fixture.write("p001.jpg", red);
+    window.app().library.refocused();
+    let start = Instant::now();
+    let spot = Rect::from_center_size(place.center(), vec2(4.0, 4.0));
+    let spot = Rect::from_min_max(spot.min * 2.0, spot.max * 2.0);
+    while count(&mut window, spot, |c| near(c, RED)) < 64 {
+        assert!(start.elapsed() < LIMIT, "the old picture is still there");
+        window.harness.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn nothing_large_is_asked_for_while_scrolling() {
+    let fixture = large_photos(90, (2560, 1440), |_| BLUE);
+    let mut window = at_twice_the_pixels(&fixture, LARGE, 90);
+    let first = cells(&window).len();
+    window.until("sharp pictures", |app| app.held_textures().1 > first / 2);
+    window.harness.hover_at(Pos2::new(700.0, 500.0));
+    wheel(&mut window, -150.0);
+    std::thread::sleep(Duration::from_millis(300));
+    window.harness.step();
+    wheel(&mut window, -150.0);
+    let before = window.app().held_textures().1;
+    for _ in 0..40 {
+        wheel(&mut window, -150.0);
+        std::thread::sleep(Duration::from_millis(10));
+        let ids: Vec<_> = cells(&window)
+            .iter()
+            .map(|(name, _)| window.id(name))
+            .collect();
+        let library = &window.app().library;
+        let mut asked = ids.iter();
+        assert!(!asked.any(|id| library.is_on_its_way(*id, Size::Large, Look::Edited)));
+    }
+    assert_eq!(window.app().held_textures().1, before);
+    // Then it is.
+    settle(&mut window);
+    window.until("sharp pictures", |app| app.held_textures().1 > before);
+}
+
+/// One wide picture does not make all others finer than they need to be.
+#[test]
+fn each_picture_has_the_pixels_that_it_needs() {
+    let fixture = large_photos(60, (1200, 800), |_| BLUE);
+    let wide = jpeg(&picture((1500, 150), BLUE), None);
+    fixture.write("p010.jpg", wide);
+    let mut config = fixture.window_config();
+    config.settings.thumbnails_only = true;
+    config.settings.thumbnail_size = 130.0;
+    let mut window = Window::new(config, SMALL, 1.0);
+    window.app().open(fixture.folder.path().to_owned());
+    window.until("the photos", |app| {
+        app.library.progress() == (60, 60) && app.selection.visible().len() == 60
+    });
+    settle(&mut window);
+    assert!(cell(&window, "p010").width() > 256.0);
+    let shown = cells(&window).len();
+    let (bytes, _) = window.app().held_textures();
+    // 256 x 170 pixels for each. Whole, they would have four times as many.
+    let expected = shown * 256 * 171 * 4;
+    assert!(
+        shown > 15 && bytes < expected * 3 / 2,
+        "{bytes}, not {expected}"
     );
 }
 
@@ -821,9 +1019,12 @@ fn a_filter_that_is_checked_while_shapes_arrive_leaves_each_its_shape() {
             );
         };
         cells(&window).iter().for_each(is_tall);
+        let count = window.app().arranged();
         window.click("PNG (30)");
         assert_eq!(window.app().selection.visible().len(), 60);
         settle(&mut window);
+        // At once as they are, not first in the usual shape.
+        assert_eq!(window.app().arranged(), count + 1, "{is_slow}");
         assert!(find(&window, "p001").is_some());
         cells(&window).iter().for_each(is_tall);
     }

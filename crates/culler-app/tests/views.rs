@@ -130,7 +130,9 @@ fn marks_stand_on_a_dark_ground_only_where_there_are_any() {
         let mut window = fixture.loaded_window(8);
         window.app().settings.thumbnail_size = size;
         window.app().settings.thumbnails_only = true;
-        window.harness.run_steps(6);
+        // The last sorting may still move them.
+        std::thread::sleep(Duration::from_millis(350));
+        window.harness.run_steps(8);
         let empty = inside(&window, "e");
         assert_eq!(dark(&mut window, empty), 0);
         for name in ["a", "b", "d"] {
@@ -346,8 +348,8 @@ fn the_line_around_a_selected_stack_is_whole() {
     let cell = cell(&window, "s0");
     let middle = cell.center().y - 20.0..=cell.center().y + 20.0;
     // The other photos of the stack look out behind it.
-    let edge = cell.right() - 5.0;
-    let line = Rect::from_x_y_ranges(edge - 3.5..=edge - 0.5, middle);
+    let edge = cell.left() + (cell.height() - 8.0) * 1.5;
+    let line = Rect::from_x_y_ranges(edge - 4.0..=edge + 0.5, middle);
     // Blue and green, and much less red.
     let is_line = |[r, g, b]: [u8; 3]| g > 150 && b > 150 && r < 130;
     let count = pixels(&mut window, line, is_line);

@@ -781,6 +781,7 @@ dependencies = [
  "dispatch2",
  "eframe",
  "egui_kittest",
+ "fast_image_resize",
  "image",
  "libc",
  "notify",
