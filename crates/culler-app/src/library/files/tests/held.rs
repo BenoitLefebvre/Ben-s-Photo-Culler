@@ -1300,6 +1300,44 @@ fn a_rating_given_on_the_way_to_the_trash_is_told_if_its_photo_is_gone_at_the_en
     assert!(!desk.path(NOTE).exists());
 }
 
+/// The same, but the thread of the file work ends at another moment, so that the rating
+/// is given up by the note itself and not where the end of the app asks for it.
+#[test]
+fn a_rating_given_up_at_the_end_counts_whoever_gives_it_up() {
+    let (mut desk, stop, _) = started_after(|_| ());
+    desk.rate_on_the_way_to_the_trash(&stop);
+    fs::remove_file(desk.path(".Trash/b.cr3")).unwrap();
+    desk.library.is_closed = true;
+    desk.library.close_files();
+    while desk.library.is_ending_files() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    desk.library.note_held();
+    assert_eq!(desk.library.unsaved().len(), 1);
+    assert!(!desk.library.shutdown());
+}
+
+/// What was not saved earlier and is still told is not saved at the end either. Once
+/// the user has dismissed it, the end is not held against it.
+#[test]
+fn what_the_user_has_dismissed_does_not_count_at_the_end() {
+    for is_dismissed in [false, true] {
+        let (mut desk, stop, _) = started_after(|_| ());
+        desk.rate_on_the_way_to_the_trash(&stop);
+        let change = rate(4);
+        let reason = "It was not saved.";
+        desk.library
+            .ratings
+            .refuse(&desk.path("in/c.cr3"), &change, reason);
+        if is_dismissed {
+            desk.library.dismiss_errors();
+        }
+        assert_eq!(desk.library.shutdown(), is_dismissed);
+        assert_eq!(desk.library.unsaved().len(), usize::from(!is_dismissed));
+        assert_eq!(rating_in(&desk.path(".Trash/b.xmp")), rate(4).rating);
+    }
+}
+
 /// a was rated and can be at two places by now. One of them cannot be looked at, and at
 /// the other is its twin b, which was never rated.
 #[test]
