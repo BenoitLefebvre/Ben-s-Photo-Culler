@@ -357,7 +357,7 @@ const fn option(sharpness: Shown) -> (Section, Value) {
     (Section::Sharpness, Value::Sharpness(sharpness))
 }
 
-/// The options of the only column.
+/// The options of the only group.
 fn options(window: &Window) -> Vec<String> {
     let boxes = window.harness.query_all_by_role(Role::CheckBox);
     let labels = boxes.filter_map(|node| node.accesskit_node().label());
@@ -369,7 +369,7 @@ fn has(window: &Window, text: &str) -> bool {
     window.harness.query_by_label(text).is_some()
 }
 
-fn show_column(window: &mut Window) {
+fn show_group(window: &mut Window) {
     let settings = &mut window.app().settings;
     settings.filter_columns = vec![Section::Sharpness.title().to_owned()];
     settings.shows_filter = true;
@@ -382,7 +382,7 @@ const NOTE: &str = "Measured at the focus point. Slight blur can be missed.";
 fn blurred_photos_can_be_seen_alone_or_left_out() {
     let fixture = four();
     let mut window = fixture.loaded_window(4);
-    show_column(&mut window);
+    show_group(&mut window);
     assert!(has(&window, NOTE));
     window.until_text("Sharp (2)");
     window.until_text("Blurred (1)");
@@ -411,7 +411,7 @@ fn recorded_window(fixture: &Fixture) -> (Window, Recorder) {
     let recorder = Recorder::new();
     let mut config = fixture.window_config();
     config.library.decoder = recorder.decoder();
-    // Without a column for it.
+    // Without a group for it.
     config.settings.filter_columns = vec![Section::Camera.title().to_owned()];
     let mut window = fixture.window_with(config);
     window.until("the photos", |app| {
@@ -429,24 +429,32 @@ fn rest(window: &mut Window) {
 }
 
 #[test]
-fn only_an_open_column_or_a_check_has_photos_measured() {
+fn only_an_open_group_or_a_check_has_photos_measured() {
     let fixture = four();
     let (mut window, recorder) = recorded_window(&fixture);
     let before = recorder.requests(".jpg");
     window.app().settings.shows_filter = true;
     rest(&mut window);
-    assert_eq!(
-        recorder.requests(".jpg"),
-        before,
-        "the bar has no such column"
-    );
-    // And now the column is there, but the bar is closed.
+    assert_eq!(recorder.requests(".jpg"), before, "there is no such group");
+    // And now the group is there, but the section is closed.
     let settings = &mut window.app().settings;
     settings.shows_filter = false;
     settings.filter_columns = vec![Section::Sharpness.title().to_owned()];
     rest(&mut window);
     assert_eq!(recorder.requests(".jpg"), before);
-    // With a check, it goes on without the bar.
+    // Nor is it seen while it is folded, or while the left panel is hidden.
+    for is_folded in [true, false] {
+        let settings = &mut window.app().settings;
+        settings.shows_filter = true;
+        settings.shows_folders = is_folded;
+        settings.folded_filters = match is_folded {
+            true => vec![Section::Sharpness.title().to_owned()],
+            false => Vec::new(),
+        };
+        rest(&mut window);
+        assert_eq!(recorder.requests(".jpg"), before, "{is_folded}");
+    }
+    // With a check, it goes on without the section.
     window.filter_by(&[option(Shown::Blurred)]);
     window.until("the photo", |app| app.selection.visible().len() == 1);
     window.until("the others", |app| {
@@ -469,7 +477,7 @@ fn the_bar_measures_on_while_the_loupe_is_open() {
     let mut window = fixture.loaded_window(4);
     window.press(Key::ArrowRight);
     window.press(Key::Space);
-    show_column(&mut window);
+    show_group(&mut window);
     window.until("the answers", |app| answers(&app.library) == 4);
 }
 
@@ -481,7 +489,7 @@ fn photos_still_to_measure_are_counted_and_hidden_while_a_check_is_on() {
     config.library.decoder = gate.decoder();
     let mut window = fixture.window_with(config);
     window.until("the list", |app| app.selection.visible().len() == 4);
-    show_column(&mut window);
+    show_group(&mut window);
     window
         .harness
         .get_by_role_and_label(Role::Button, "Sharpness, 4 left");
@@ -543,8 +551,8 @@ fn an_answer_brings_photos_and_leaves_the_focus_where_it_is() {
     window.press(Key::ArrowRight);
     window.press(Key::ArrowRight);
     assert_eq!(window.selected(), ["b"]);
-    // Opening the column has the focused photo measured, without a check.
-    show_column(&mut window);
+    // Opening the group has the focused photo measured, without a check.
+    show_group(&mut window);
     window.until("the answers", |app| answers(&app.library) == 4);
     window.harness.run();
     assert_eq!(window.selected(), ["b"]);
@@ -600,7 +608,6 @@ fn frames() {
         window.until("the answers", |app| answers(&app.library) == 24);
         save(&mut window, &format!("sharpness-3-blurred-{name}"));
         window.filter_by(&[option(Shown::Sharp), option(Shown::NotSure)]);
-        window.app().settings.filter_height = Some(170.0);
         save(&mut window, &format!("sharpness-4-left-out-{name}"));
         window.app().settings.shows_filter = false;
         save(&mut window, &format!("sharpness-5-closed-{name}"));

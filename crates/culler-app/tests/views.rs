@@ -646,7 +646,7 @@ fn frames_of_the_filmstrip() {
             }
             window.app().settings.shows_filter = true;
             window.harness.run_steps(20);
-            save(&mut window, &name("strip-filter-bar"));
+            save(&mut window, &name("strip-more-filters"));
             window.app().settings.shows_filter = false;
         }
     }

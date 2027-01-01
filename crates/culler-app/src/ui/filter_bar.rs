@@ -1,30 +1,30 @@
 //! The filter: ratings and labels in the toolbar, always at hand, and all else in
-//! a bar above the path bar, over the whole width of the window.
+//! “More filters”, a section of the left panel below the folders.
 //!
 //! It is a place to click, not a mode. A click in it leaves the keyboard to the
 //! photos, and only the search fields take what is typed.
 
 mod button;
 mod choices;
-mod columns;
+mod groups;
 mod names;
 
 use std::collections::BTreeMap;
 
 use culler_core::{Filter, Name, Options, Section, Value};
 use eframe::egui::{
-    Color32, CornerRadius, CursorIcon, Frame, Margin, Painter, Panel, PointerButton, Pos2, Rect,
-    Response, Sense, Shape, Stroke, StrokeKind, Ui, vec2,
+    Color32, CornerRadius, CursorIcon, Painter, PointerButton, Pos2, Rangef, Rect, Response, Sense,
+    Shape, Stroke, StrokeKind, Ui, UiBuilder, vec2,
 };
 
 use super::marks;
 use crate::app::CullerApp;
-use crate::settings::FILTER_HEIGHTS;
+use crate::settings::Settings;
 use crate::theme;
 pub use button::{active, button};
 pub use choices::{Choices, HEIGHT as ROW_HEIGHT};
 
-/// What can be a column. The others are in the toolbar.
+/// What can be a group. The others are in the toolbar.
 pub const COLUMNS: [Section; 16] = [
     Section::Edits,
     Section::Sharpness,
@@ -44,39 +44,32 @@ pub const COLUMNS: [Section; 16] = [
     Section::ColorMode,
 ];
 
-/// The part of the lower edge that can be dragged.
+/// How many options a group shows until the user wants all.
+const FEW: usize = 8;
+/// The line above the section, which can be dragged.
 const HANDLE: f32 = 6.0;
-/// On the left and on the right.
-const MARGIN: i8 = 8;
-/// The path bar and the status bar.
-const OTHER_BARS: f32 = 62.0;
+/// Room for a group with three options.
+const LEAST: f32 = HANDLE + groups::TITLE + groups::HEADER + 3.0 * groups::ROW + 1.0;
+/// Room for three folders, below the tabs and what is above the favorites.
+const LEAST_FOLDERS: f32 = 156.0;
 
-/// What the bar lists. The numbers follow at once.
+/// What the section lists. The numbers follow at once.
 #[derive(Default)]
-pub struct BarState {
+pub struct SectionState {
     lists: BTreeMap<Section, List>,
-    /// A column was added, which may be out of view.
-    wants_last: bool,
-    /// How far the pointer is below the height that it drags.
+    /// A group to bring into view.
+    wants: Option<Section>,
+    /// Where the last group ended in the last frame.
+    end: Option<f32>,
+    /// How far the pointer is below the line that it drags.
     grip: f32,
-    /// As it was drawn last. 0 before that.
-    height: f32,
-    fit: Option<Fit>,
-    /// The height is another one now since photos have been read.
-    is_by_reading: bool,
+    /// The last click changed what is under the pointer, so the second half of a
+    /// double click is not for what is there now.
+    has_replaced: bool,
 }
 
-/// The height that the columns need, without their scroll bar, for when the user has
-/// not dragged the edge.
-struct Fit {
-    height: f32,
-    columns: Vec<Section>,
-    /// How many photos were read when it was found out, or 0 if some were not.
-    photos: usize,
-}
-
-/// The rows of one section. None may move away from under the pointer, so while
-/// it is on them, the same ones stay.
+/// The rows of one group. None may move away from under the pointer, so while it
+/// is on them or on a group below, the same ones stay.
 #[derive(Default)]
 struct List {
     options: Options,
@@ -91,15 +84,21 @@ struct List {
     /// Which of `options` have it. `None` if that has to be found out again:
     /// with thousands of them it is too slow for every frame.
     found: Option<Vec<bool>>,
-    wants_top: bool,
+    /// More than a few, if there are.
+    shows_all: bool,
+    /// Those that were shown last, if they were only a few of all.
+    few: Vec<Value>,
     /// Where the rows were in the last frame.
-    area: Option<Rect>,
+    place: Option<Rangef>,
+    /// The option that had the keyboard then. It stays also without its check,
+    /// or the next key would be for the photos.
+    focused: Option<Value>,
 }
 
 impl List {
     fn follow(&mut self, now: &Options, number: usize, is_held: bool) {
-        // One without any rows takes them at once.
-        let is_held = is_held && !self.options.values.is_empty();
+        let is_listed = |value: &Value| now.values.iter().any(|(other, _)| other == value);
+        let is_held = is_held || self.focused.as_ref().is_some_and(|value| !is_listed(value));
         if self.number == number && (is_held || !self.is_behind) {
             return;
         }
@@ -118,12 +117,18 @@ impl List {
     fn look_for(&mut self, search: String) {
         self.search = search;
         self.found = None;
-        self.wants_top = true;
+        self.few.clear();
     }
 
     /// The options that have what is searched for, and those that are checked,
-    /// since these can always be unchecked.
-    fn shown(&mut self, section: Section, filter: &Filter) -> Vec<&(Value, usize)> {
+    /// since these can always be unchecked, and the one with the keyboard. Only a
+    /// few, unless the user wants all. Also how many these are.
+    fn shown(
+        &mut self,
+        section: Section,
+        filter: &Filter,
+        is_held: bool,
+    ) -> (Vec<&(Value, usize)>, usize) {
         let search = self.search.trim();
         let found = self.found.get_or_insert_with(|| {
             let has_it = |(value, _): &(Value, usize)| match value {
@@ -134,128 +139,79 @@ impl List {
             self.options.values.iter().map(has_it).collect()
         });
         let options = self.options.values.iter().zip(found);
-        options
-            .filter(|((value, _), has_it)| **has_it || filter.is_checked(section, value))
+        let focused = self.focused.as_ref();
+        let stays = |option: &(Value, usize)| {
+            filter.is_checked(section, &option.0) || focused == Some(&option.0)
+        };
+        let all: Vec<_> = options
+            .filter(|(option, has_it)| **has_it || stays(option))
             .map(|(option, _)| option)
-            .collect()
+            .collect();
+        let count = all.len();
+        if self.shows_all || count <= FEW {
+            self.few.clear();
+            return (all, count);
+        }
+        if !is_held || self.few.is_empty() {
+            let staying = all.iter().filter(|option| stays(option)).count();
+            let mut room = FEW.saturating_sub(staying);
+            let few = all.iter().filter(|option| {
+                let has_room = !stays(option) && room > 0;
+                room -= usize::from(has_room);
+                has_room || stays(option)
+            });
+            self.few = few.map(|(value, _)| value.clone()).collect();
+        }
+        let is_shown = |option: &&(Value, usize)| self.few.contains(&option.0) || stays(option);
+        (all.into_iter().filter(is_shown).collect(), count)
     }
 }
 
-impl BarState {
-    /// For another folder. The height stays until its photos are read, so that it
-    /// changes only once.
-    pub fn for_next_folder(&mut self) {
-        let fit = self.fit.take().map(|fit| Fit { photos: 0, ..fit });
-        *self = Self {
-            fit,
-            ..Self::default()
-        };
-    }
-
-    /// To be called before the photos of the same folder are read again, when there
-    /// may be other ones.
-    pub fn read_again(&mut self) {
-        if let Some(fit) = &mut self.fit {
-            fit.photos = 0;
-        }
-    }
-
-    /// The height that fits. It changes only with the columns and when photos have
-    /// been read, and for the latter not while the pointer is about to click.
-    fn fitting(&mut self, ui: &Ui, app: &CullerApp) -> f32 {
-        let columns = app.filter_columns();
-        let width = ui.available_width() - 2.0 * f32::from(MARGIN);
-        let scroll_bar = columns::scroll_bar(ui, columns.len(), width);
-        let read = app.photos_if_read();
-        let old = self.fit.as_mut().filter(|fit| fit.columns == columns);
-        let old = old.map(|fit| {
-            // Fewer if some were moved away.
-            fit.photos = fit.photos.min(read.unwrap_or(fit.photos));
-            (fit.height, read.is_some_and(|read| read > fit.photos))
-        });
-        if let Some((height, is_due)) = old
-            && (!is_due || would_move(ui, app) || !CullerApp::is_at_rest(ui.ctx()))
-        {
-            return height + scroll_bar;
-        }
-        self.is_by_reading = old.is_some();
-        let height = columns::height(app, &columns) + HANDLE;
-        self.fit = Some(Fit {
-            height,
-            columns,
-            photos: read.unwrap_or(0),
-        });
-        height + scroll_bar
-    }
-
+impl SectionState {
     pub fn forget(&mut self, section: Section) {
         self.lists.remove(&section);
     }
 }
 
-/// Whether the pointer is on what another height of the bar would move, or on the
-/// bar. The photos are none of that, as they are scrolled by as much.
-fn would_move(ui: &Ui, app: &CullerApp) -> bool {
-    let pointer = ui.ctx().pointer_hover_pos();
-    pointer.is_some_and(|at| at.y >= ui.cursor().top()) && !points_at_photos(ui, app)
-}
-
-/// In the gallery. In the filmstrip, the large photo changes its size with the bar.
-fn points_at_photos(ui: &Ui, app: &CullerApp) -> bool {
-    let pointer = ui.ctx().pointer_hover_pos();
-    !app.is_strip() && pointer.is_some_and(|at| app.grid.is_at(at))
-}
-
-pub fn show(ui: &mut Ui, app: &mut CullerApp) {
-    if !app.shows_filter_bar() {
-        return;
+/// Divides the left panel. The section takes the lower part while it is shown.
+pub fn split(app: &CullerApp, panel: Rect) -> (Rect, Option<Rect>) {
+    if !app.shows_more_filters() {
+        return (panel, None);
     }
+    let height = height(app.settings.filter_share, panel.height());
+    let (folders, section) = panel.split_top_bottom_at_y(panel.bottom() - height);
+    (folders, Some(section))
+}
+
+/// Of the section, in a panel that is `room` high. Where there is not enough for
+/// both, each gives up its part.
+fn height(share: f32, room: f32) -> f32 {
+    let most = room - LEAST_FOLDERS;
+    let height = match most < LEAST {
+        true => room * LEAST / (LEAST + LEAST_FOLDERS),
+        false => (room * share).clamp(LEAST, most),
+    };
+    height.round()
+}
+
+/// The section at `area`, which is the lower part of `panel`.
+pub fn show(ui: &mut Ui, app: &mut CullerApp, panel: Rect, area: Rect) {
     let before = app.filter.clone();
-    // At most half of what is left for the photos, however small the window is. The
-    // filmstrip needs more for its two rows.
-    let most = if app.is_strip() { 0.4 } else { 0.5 };
-    let room = ((ui.available_height() - OTHER_BARS) * most).floor();
-    let greatest = room.clamp(*FILTER_HEIGHTS.start(), *FILTER_HEIGHTS.end());
+    let mut ui = ui.new_child(UiBuilder::new().id_salt("more filters").max_rect(area));
+    ui.shrink_clip_rect(area);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let (line, rest) = area.split_top_bottom_at_y(area.top() + HANDLE);
+    let title = area.with_max_y(rest.top() + groups::TITLE);
+    ui.painter()
+        .rect_filled(title, CornerRadius::ZERO, theme::GRID);
     // Changed below, and `app` with it.
     let mut state = std::mem::take(&mut app.filter_bar);
-    let height = match app.settings.filter_height {
-        Some(height) => height,
-        None => state.fitting(ui, app).max(*FILTER_HEIGHTS.start()),
-    };
-    let height = height.min(greatest);
-    let frame = Frame::new()
-        .fill(theme::PANEL)
-        .inner_margin(Margin::symmetric(MARGIN, 0));
-    let panel = Panel::top("filter")
-        .resizable(false)
-        .exact_size(height)
-        .frame(frame);
-    // The grid comes after the bar, so it is still as it was.
-    let before_it = std::mem::replace(&mut state.height, height);
-    if std::mem::take(&mut state.is_by_reading) && points_at_photos(ui, app) {
-        app.grid.scroll_by(height - before_it);
+    let change = groups::show(&mut ui, app, &mut state, rest);
+    move_line(&ui, app, &mut state, panel, line);
+    app.filter_bar = state;
+    if let Some(change) = change {
+        change.apply(app);
     }
-    if height > before_it {
-        app.hold_focus();
-    }
-    panel.show(ui, |ui| {
-        let all = ui.max_rect();
-        let (rest, handle) = all.split_top_bottom_at_y(all.bottom() - HANDLE);
-        let change = columns::show(ui, app, &mut state, rest);
-        resize(
-            ui,
-            app,
-            &mut state,
-            handle.expand2(vec2(8.0, 0.0)),
-            greatest,
-        );
-        app.filter_bar = state;
-        if let Some(change) = change {
-            change.apply(app);
-        }
-        // All of it is used, whatever was drawn.
-        ui.advance_cursor_after_rect(all);
-    });
     if app.filter != before {
         app.view_changed();
     }
@@ -271,24 +227,23 @@ pub(super) fn is_clicked(app: &CullerApp, response: &Response) -> bool {
     response.clicked()
 }
 
-/// The lower edge, which changes the height. A double click on it goes back to the
-/// one that fits.
-fn resize(ui: &Ui, app: &mut CullerApp, state: &mut BarState, edge: Rect, greatest: f32) {
+/// The line between the folders and the section. A double click on it goes back to
+/// half and half.
+fn move_line(ui: &Ui, app: &mut CullerApp, state: &mut SectionState, panel: Rect, line: Rect) {
     // Not reached with Tab.
-    let response = ui.interact(edge, ui.scope_id().with("edge"), Sense::DRAG);
+    let response = ui.interact(line, ui.scope_id().with("line"), Sense::DRAG);
     let pointer = response.interact_pointer_pos();
     if let Some(pointer) = pointer.filter(|_| response.dragged()) {
-        let below = pointer.y - (edge.bottom() - state.height);
         if response.drag_started() {
             let origin = ui.input(|input| input.pointer.press_origin());
-            state.grip = origin.map_or(0.0, |origin| origin.y - edge.bottom());
+            state.grip = origin.map_or(0.0, |origin| origin.y - line.top());
         }
-        // Pressing it is no change yet: the height that is remembered can be more
-        // than there is room for now.
+        // Pressing it is no change yet: there may be less room now than for the
+        // share that is remembered.
         if response.drag_delta().y != 0.0 {
-            let height = (below - state.grip).round();
-            let height = height.clamp(*FILTER_HEIGHTS.start(), greatest);
-            app.settings.filter_height = Some(height);
+            let wanted = panel.bottom() - (pointer.y - state.grip);
+            let room = panel.height();
+            app.settings.filter_share = height(wanted / room, room) / room;
         }
     }
     let is_double = ui.input(|input| {
@@ -296,15 +251,19 @@ fn resize(ui: &Ui, app: &mut CullerApp, state: &mut BarState, edge: Rect, greate
         pointer.button_double_clicked(PointerButton::Primary)
     });
     if is_double && response.contains_pointer() && !app.is_dismissing {
-        app.settings.filter_height = None;
-        state.fit = None;
+        app.settings.filter_share = Settings::default().filter_share;
     }
-    if response.hovered() || response.dragged() {
+    let is_active = response.hovered() || response.dragged();
+    if is_active {
         ui.set_cursor_icon(CursorIcon::ResizeVertical);
-        let y = edge.bottom() - 1.0;
-        ui.painter()
-            .hline(edge.x_range(), y, Stroke::new(2.0, theme::FAINT));
     }
+    let (width, color) = match is_active {
+        true => (2.0, theme::FAINT),
+        false => (1.0, theme::SELECTED),
+    };
+    let y = line.top() + width / 2.0;
+    ui.painter()
+        .hline(line.x_range(), y, Stroke::new(width, color));
 }
 
 fn hover_plate(ui: &Ui, rect: Rect, response: &Response) {
@@ -346,6 +305,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn both_parts_of_the_panel_stay_usable() {
+        assert_eq!(height(0.5, 600.0), 300.0);
+        assert_eq!(height(0.9, 449.0), 449.0 - LEAST_FOLDERS);
+        assert_eq!(height(0.1, 449.0), LEAST);
+        // Lower than any window is.
+        for room in [40.0, 150.0, 270.0] {
+            let part = height(0.5, room) / room;
+            assert!((0.4..0.5).contains(&part), "{room}: {part}");
+        }
+    }
+
+    #[test]
     fn a_search_is_done_again_only_for_other_text_or_options() {
         const CAMERA: Section = Section::Camera;
         let options = |names: &[&str]| Options {
@@ -358,7 +329,7 @@ mod tests {
         let mut list = List::default();
         list.follow(&options(&["R5", "R6", "X100"]), 1, false);
         let texts = |list: &mut List| -> Vec<String> {
-            let shown = list.shown(CAMERA, &Filter::default());
+            let (shown, _) = list.shown(CAMERA, &Filter::default(), false);
             shown.iter().map(|(v, _)| names::name(CAMERA, v)).collect()
         };
         assert_eq!(texts(&mut list), ["R5", "R6", "X100"]);

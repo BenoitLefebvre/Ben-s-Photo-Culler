@@ -17,7 +17,7 @@ use eframe::App as _;
 use eframe::egui::accesskit::Role;
 use eframe::egui::{
     CursorIcon, DroppedFile, Event, HoveredFile, Key, Modifiers, PointerButton, Pos2, RawInput,
-    Rect, pos2, vec2,
+    Rect, Vec2, pos2, vec2,
 };
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
@@ -565,6 +565,52 @@ fn the_list_scrolls_while_photos_are_held_at_its_edge() {
     assert_eq!(names(&desk.path("Many/F0")), ["b.jpg"]);
     let order = window.app().settings.favorites.clone();
     assert_eq!(order[0], desk.path("Many/F0"), "no favorite was moved");
+}
+
+#[test]
+fn photos_go_to_a_folder_that_was_scrolled_to_above_the_filters() {
+    to_a_folder_above_the_filters(vec2(1000.0, 700.0), false);
+}
+
+#[test]
+fn photos_of_tight_rows_go_to_a_folder_that_was_scrolled_to_above_the_filters() {
+    to_a_folder_above_the_filters(vec2(1000.0, 700.0), true);
+    to_a_folder_above_the_filters(vec2(900.0, 600.0), true);
+}
+
+fn to_a_folder_above_the_filters(size: Vec2, is_tight: bool) {
+    let desk = Desk::new();
+    let folders: Vec<_> = (0..60).map(|number| format!("Many/F{number}")).collect();
+    for folder in &folders {
+        fs::create_dir_all(desk.path(folder)).unwrap();
+    }
+    let mut window = desk.window();
+    window.harness.set_size(size);
+    window.app().settings.thumbnails_only = is_tight;
+    window.app().settings.favorites = folders.iter().map(|name| desk.path(name)).collect();
+    window.click("Favorites");
+    window.click("More filters");
+    window.harness.run_steps(12);
+    let section = window.harness.get_by_label("Add a group").rect().top() - 7.0;
+    let x = row(&window, "F0").x;
+    // On the section, nothing scrolls and nothing is hit.
+    drag(&mut window, "b", pos2(x, section + 12.0));
+    window.harness.run_steps(40);
+    assert!(has_row(&window, "F0") && !has_row(&window, "F59"));
+    // At the lower edge of the list, it goes to the end.
+    let edge = pos2(x, section - 8.0);
+    move_to(&mut window, edge);
+    window.harness.run_steps(60);
+    assert!(has_row(&window, "F59") && !has_row(&window, "F0"));
+    let last = row(&window, "F59");
+    assert!(last.y < section, "{last:?}");
+    move_to(&mut window, last);
+    assert!(has(&window, "Move 1 photo"));
+    drop_photos(&mut window, last);
+    until_done(&mut window);
+    assert_eq!(names(&desk.path("Many/F59")), ["b.jpg"]);
+    assert!(!desk.path("b.jpg").exists());
+    assert!(!window.app().filter.is_on());
 }
 
 #[test]

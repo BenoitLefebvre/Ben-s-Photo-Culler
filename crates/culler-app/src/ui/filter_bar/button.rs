@@ -22,7 +22,7 @@ fn right_end(ctx: &Context) -> f32 {
     others + stacks::room(ctx) + view::room(ctx)
 }
 
-/// The ratings and labels, the button that shows and hides the bar, and while
+/// The ratings and labels, the button that shows and hides the section, and while
 /// anything is checked, one to clear it.
 pub fn button(ui: &mut Ui, app: &mut CullerApp) {
     let start = ui.cursor().min;
@@ -35,11 +35,11 @@ pub fn button(ui: &mut Ui, app: &mut CullerApp) {
         let after = size_of(ui, 2).x + CLEAR + 3.0 * ui.spacing().item_spacing.x;
         choices::show(ui, app, end - start.x - after);
     }
-    let checks = in_bar(&app.filter).count();
-    let is_shown = app.shows_filter_bar();
+    let checks = in_section(&app.filter).count();
+    let is_shown = app.shows_more_filters();
     let button = ui.add_enabled_ui(is_grid, |ui| filter_button(ui, is_shown, checks));
     if is_clicked(app, &button.inner) {
-        app.toggle_filter_bar();
+        app.toggle_more_filters();
     }
     // “All keywords” is a check too, though it hides nothing by itself.
     if app.filter != Filter::default() {
@@ -74,8 +74,8 @@ fn clear_button(ui: &mut Ui, room: f32) -> Response {
     })
 }
 
-/// The checks of the bar, without those in the toolbar.
-fn in_bar(filter: &Filter) -> Filter {
+/// The checks of the section, without those in the toolbar.
+fn in_section(filter: &Filter) -> Filter {
     let mut filter = filter.clone();
     filter.clear(Section::Ratings);
     filter.clear(Section::Labels);
@@ -86,10 +86,10 @@ fn in_bar(filter: &Filter) -> Filter {
 pub fn active(ui: &mut Ui, app: &mut CullerApp) {
     app.filter_choices.right = Some(ui.ctx().content_rect().right() - ui.max_rect().right());
     let filter = match app.mode {
-        Mode::Grid => in_bar(&app.filter),
+        Mode::Grid => in_section(&app.filter),
         Mode::Loupe | Mode::Compare => app.filter.clone(),
     };
-    if filter.is_on() && !app.shows_filter_bar() && ui.available_width() >= SHORTEST {
+    if filter.is_on() && !app.shows_more_filters() && ui.available_width() >= SHORTEST {
         let mut text = names::summary(&filter);
         let left = app.left_to_measure();
         if left > 0 {
@@ -159,13 +159,13 @@ fn filter_button(ui: &mut Ui, is_shown: bool, checks: usize) -> Response {
     }
     marks::focus_ring(ui, rect, &response);
     let tip = match (is_shown, checks > 0) {
-        (true, _) => "Hide the filter bar. What is checked stays checked.",
+        (true, _) => "Hide these filters. What is checked stays checked.",
         (false, true) => "What is checked here may hide photos. Click to change it.",
         (false, false) => "Filter by camera, lens, keywords and more",
     };
     response
         .on_hover_text(tip)
-        .on_disabled_hover_text("The filter bar is shown with the thumbnails")
+        .on_disabled_hover_text("These filters are shown with the thumbnails")
 }
 
 fn funnel(painter: &Painter, center: Pos2, is_full: bool, color: Color32) {

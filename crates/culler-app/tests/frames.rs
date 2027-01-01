@@ -272,12 +272,12 @@ fn filter_bar() {
         window.filter_by(&checks);
         window.harness.get_by_label("Camera").hover();
         save(&mut window, &format!("53-many-checks-{name}"));
-        window.click("Camera");
-        save(&mut window, &format!("54-column-menu-{name}"));
+        window.click("Change the group Camera");
+        save(&mut window, &format!("54-group-menu-{name}"));
         window.press(Key::Escape);
         show_filter(&mut window, &Section::ALL[2..]);
         window.app().settings.shows_filter = true;
-        save(&mut window, &format!("55-all-columns-{name}"));
+        save(&mut window, &format!("55-all-groups-{name}"));
         window.app().settings.shows_filter = false;
         save(&mut window, &format!("56-hidden-with-checks-{name}"));
     }

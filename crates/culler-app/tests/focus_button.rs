@@ -217,14 +217,14 @@ fn nothing_in_the_row_moves_or_overlaps() {
         assert_eq!(toolbar(&window).len(), plain.len() + 1, "to clear it");
         check(&mut window, "with a filter");
         // Open already if the last window had time to save that.
-        if !window.app().shows_filter_bar() {
+        if !window.app().shows_more_filters() {
             window.click("More filters, 2 checked");
         }
-        assert!(window.app().shows_filter_bar());
-        check(&mut window, "with the filter bar");
+        assert!(window.app().shows_more_filters());
+        check(&mut window, "with the section");
         window.app().filter = Filter::default();
         window.harness.run();
-        check(&mut window, "with the bar only");
+        check(&mut window, "with the section only");
     }
 }
 

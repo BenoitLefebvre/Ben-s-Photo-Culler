@@ -7,6 +7,7 @@ mod window;
 use culler_app::app::Mode;
 use culler_app::library::{Look, Size};
 use culler_app::settings::View;
+use culler_core::Section;
 use eframe::egui::accesskit::Role;
 use eframe::egui::{
     Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Options, PointerButton, Popup, Pos2,
@@ -727,6 +728,136 @@ fn shapes_known_later_keep_the_place_in_the_strip() {
     );
 }
 
+const MORE: &str = "More filters";
+
+fn with_more_filters(window: &mut Window) {
+    window.app().settings.shows_folders = true;
+    window.app().settings.shows_filter = false;
+    window.app().settings.filter_columns = vec![Section::FileType.title().to_owned()];
+    window.harness.run_steps(12);
+}
+
+/// Somewhere in the middle, with the pointer on no photo.
+fn go_down(window: &mut Window) -> String {
+    for _ in 0..10 {
+        window.press(Key::ArrowDown);
+    }
+    for _ in 0..2 {
+        window.press(Key::ArrowUp);
+    }
+    window.harness.event(Event::PointerGone);
+    window.harness.run_steps(12);
+    window.selected().remove(0)
+}
+
+#[test]
+fn rows_change_with_the_panels_and_not_with_the_section_in_them() {
+    let fixture = mixed(200);
+    for size in [SMALL, LARGE] {
+        let mut window = opened(&fixture, size, 200);
+        with_more_filters(&mut window);
+        window.click_cell("p000.png", Modifiers::NONE);
+        let name = go_down(&mut window);
+        let (before, count) = (cells(&window), window.app().arranged());
+        for is_open in [true, false, true] {
+            window.click(MORE);
+            window.harness.event(Event::PointerGone);
+            window.harness.run_steps(12);
+            assert_eq!(window.app().shows_more_filters(), is_open);
+            assert_eq!(cells(&window), before, "{size:?} {is_open}");
+        }
+        assert_eq!(window.app().arranged(), count, "{size:?}");
+
+        // Without the panels there is more room, and back again.
+        let top = cell(&window, &name).top();
+        for is_hidden in [true, false] {
+            window.press(Key::P);
+            window.harness.run_steps(12);
+            let now = cell(&window, &name);
+            assert!((now.top() - top).abs() < 1.0, "{size:?} {now:?} {top}");
+            assert_eq!(window.selected(), [name.as_str()]);
+            let rows = rows(&window);
+            let right = rows[0].last().unwrap().right();
+            assert_eq!(rows[1].last().unwrap().right(), right);
+            assert_eq!(right > size.x - 30.0, is_hidden, "{size:?} {right}");
+            assert_eq!(window.app().shows_more_filters(), !is_hidden);
+        }
+        assert_eq!(cells(&window), before, "{size:?}");
+    }
+}
+
+/// The shape of a photo that a filter hides becomes known all the same.
+#[test]
+fn a_filter_that_is_checked_while_shapes_arrive_leaves_each_its_shape() {
+    for is_slow in [false, true] {
+        let gate = Gate::new();
+        let fixture = Fixture::new();
+        for n in 0..60 {
+            let end = ["png", "jpg"][n % 2];
+            let path = fixture.path(&format!("p{n:03}.{end}"));
+            picture(TALL, BLUE).save(path).unwrap();
+        }
+        let mut window = unread(&fixture, &gate, 60);
+        with_more_filters(&mut window);
+        window.click(MORE);
+        assert!(cell(&window, "p001").aspect_ratio() > 1.4);
+        if !is_slow {
+            gate.open();
+        }
+        window.click("PNG (30)");
+        assert_eq!(window.app().selection.visible().len(), 30);
+        if is_slow {
+            let now = cell(&window, "p002");
+            assert!(now.aspect_ratio() > 1.4);
+            gate.open();
+        }
+        window.until("the photos", |app| app.library.progress() == (60, 60));
+        settle(&mut window);
+        let is_tall = |(name, cell): &(String, Rect)| {
+            let shape = cell.aspect_ratio();
+            assert!(
+                (shape - 2.0 / 3.0).abs() < 0.03,
+                "{is_slow} {name}: {shape}"
+            );
+        };
+        cells(&window).iter().for_each(is_tall);
+        window.click("PNG (30)");
+        assert_eq!(window.app().selection.visible().len(), 60);
+        settle(&mut window);
+        assert!(find(&window, "p001").is_some());
+        cells(&window).iter().for_each(is_tall);
+    }
+}
+
+#[test]
+fn the_strip_stays_beside_the_section() {
+    let fixture = mixed(60);
+    for size in [SMALL, LARGE] {
+        let mut window = opened(&fixture, size, 60);
+        with_more_filters(&mut window);
+        show_strip(&mut window);
+        for _ in 0..20 {
+            window.press(Key::ArrowRight);
+        }
+        let before = cells(&window);
+        for _ in 0..2 {
+            window.click(MORE);
+            window.harness.run_steps(12);
+            assert_eq!(cells(&window), before, "{size:?}");
+        }
+        window.click(MORE);
+        window.click("PNG (60)");
+        window.harness.run_steps(12);
+        assert_eq!(cells(&window), before, "{size:?}");
+        // The keys are still for the photos.
+        window.press(Key::ArrowRight);
+        assert_eq!(window.selected(), ["p021"]);
+        let (now, strip) = (cell(&window, "p021"), cell(&window, "p020"));
+        assert!(now.left() > 220.0 && now.right() < size.x, "{now:?}");
+        assert_eq!(now.top(), strip.top());
+    }
+}
+
 /// Made-up pictures of many shapes with a sky and a ground, in many states, among them
 /// two bursts.
 fn scenery(count: u32) -> Fixture {
@@ -834,7 +965,14 @@ fn frames_of_pictures_close_together() {
             save(&mut window, &name("tight-small"));
             window.app().settings.thumbnail_size = 330.0;
             save(&mut window, &name("tight-large"));
+            window.app().settings.thumbnail_size = 200.0;
+            window.click(MORE);
+            window.harness.event(Event::PointerGone);
+            save(&mut window, &name("tight-more-filters"));
             window.click("Filmstrip");
+            window.harness.event(Event::PointerGone);
+            save(&mut window, &name("tight-strip-more-filters"));
+            window.click(MORE);
             window.harness.event(Event::PointerGone);
             save(&mut window, &name("tight-strip"));
         }

@@ -48,7 +48,6 @@ fn loaded(fixture: &Fixture) -> Window {
     let mut config: Config = fixture.window_config();
     config.library.journal = Some(fixture.config.path().join("file-work.jsonl"));
     config.settings.filter_columns = vec![Section::Keywords.title().to_owned()];
-    config.settings.filter_height = Some(300.0);
     config.settings.shows_filter = true;
     let mut window = Window::new(config, vec2(1200.0, 800.0), 1.0);
     window.app().open(fixture.folder.path().to_owned());

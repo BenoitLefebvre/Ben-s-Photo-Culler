@@ -1,4 +1,4 @@
-//! The filter bar, with folders of made-up photos.
+//! The filter in the toolbar and below the folders, with folders of made-up photos.
 
 mod support;
 #[path = "support/window.rs"]
@@ -32,7 +32,7 @@ fn five() -> Fixture {
     fixture
 }
 
-/// The window without the folders, once the last sorting is done.
+/// The window without the left panel, once the last sorting is done.
 fn wide(fixture: &Fixture, count: usize) -> Window {
     let mut window = fixture.loaded_window(count);
     window.app().settings.shows_folders = false;
@@ -45,19 +45,16 @@ fn has(window: &Window, text: &str) -> bool {
     window.harness.query_by_label(text).is_some()
 }
 
-/// The check boxes of the bar, from the left column to the right one, and from
-/// the top.
+/// The check boxes below the folders, from the top.
 fn options(window: &Window) -> Vec<String> {
     let bottom = quick(window, "rejected").bottom();
-    boxes(window, |rect| {
-        (rect.left().round() as i32, rect.top() > bottom)
-    })
+    boxes(window, |rect| rect.top() > bottom)
 }
 
 /// Those in the toolbar.
 fn in_toolbar(window: &Window) -> Vec<String> {
     let bottom = quick(window, "rejected").bottom();
-    boxes(window, |rect| (0, rect.top() < bottom))
+    boxes(window, |rect| rect.top() < bottom)
 }
 
 /// Where the button in the toolbar is whose name has `text`.
@@ -73,19 +70,15 @@ fn quick(window: &Window, text: &str) -> Rect {
     rect
 }
 
-/// The check boxes with a number, by column, if the second part says so.
-fn boxes(window: &Window, place: impl Fn(Rect) -> (i32, bool)) -> Vec<String> {
+/// The check boxes with a number that are where `is_wanted` says.
+fn boxes(window: &Window, is_wanted: impl Fn(Rect) -> bool) -> Vec<String> {
     let boxes = window.harness.query_all_by_role(Role::CheckBox);
     let mut boxes: Vec<_> = boxes
         .filter_map(|node| {
             let label = node.accesskit_node().label()?;
-            let (rect, (column, is_wanted)) = (node.rect(), place(node.rect()));
-            let is_option = is_wanted && label.ends_with(')');
-            let place = (
-                column,
-                rect.top().round() as i32,
-                rect.left().round() as i32,
-            );
+            let rect = node.rect();
+            let is_option = is_wanted(rect) && label.ends_with(')');
+            let place = (rect.top().round() as i32, rect.left().round() as i32);
             is_option.then(|| (place, label.to_owned()))
         })
         .collect();
@@ -93,24 +86,25 @@ fn boxes(window: &Window, place: impl Fn(Rect) -> (i32, bool)) -> Vec<String> {
     boxes.into_iter().map(|(_, label)| label).collect()
 }
 
-/// Shows the bar with these columns, high enough for all rows.
-fn show_columns(window: &mut Window, sections: &[Section]) {
+/// Shows these groups, with as much room as there can be.
+fn show_groups(window: &mut Window, sections: &[Section]) {
     let settings = &mut window.app().settings;
     let titles = sections.iter().map(|section| section.title().to_owned());
     settings.filter_columns = titles.collect();
-    settings.filter_height = Some(360.0);
+    settings.filter_share = 0.9;
     settings.shows_filter = true;
+    settings.shows_folders = true;
     window.harness.run();
 }
 
 /// The options of `sections`.
 fn options_of(window: &mut Window, sections: &[Section]) -> Vec<String> {
-    show_columns(window, sections);
+    show_groups(window, sections);
     options(window)
 }
 
 #[test]
-fn ratings_and_labels_are_one_click_away_with_and_without_the_bar() {
+fn ratings_and_labels_are_one_click_away_with_and_without_the_others() {
     let fixture = five();
     let mut window = wide(&fixture, 5);
     let expected = [
@@ -159,7 +153,7 @@ fn ratings_and_labels_are_one_click_away_with_and_without_the_bar() {
 }
 
 #[test]
-fn the_button_of_the_bar_counts_and_names_only_what_is_checked_there() {
+fn the_button_of_the_section_counts_and_names_only_what_is_checked_there() {
     let fixture = five();
     let mut window = wide(&fixture, 5);
     window.click("Show photos with 5 stars (1)");
@@ -171,7 +165,7 @@ fn the_button_of_the_bar_counts_and_names_only_what_is_checked_there() {
     assert!(options(&window).is_empty());
     window.harness.get_by_label("JPEG  ·  Not edited");
     window.click("More filters, 2 checked");
-    assert!(!has(&window, "JPEG  ·  Not edited"), "the bar shows it");
+    assert!(!has(&window, "JPEG  ·  Not edited"), "the section shows it");
     window.click("JPEG (5)");
     window.click("More filters, 1 checked");
 }
@@ -326,7 +320,7 @@ fn no_button_of_the_toolbar_moves_while_a_folder_is_read() {
 }
 
 #[test]
-fn a_column_and_the_toolbar_narrow_each_other() {
+fn a_group_and_the_toolbar_narrow_each_other() {
     let fixture = five();
     fs::copy(fixture.path("a.jpg"), fixture.path("f.jpeg")).unwrap();
     image::GrayImage::new(60, 40)
@@ -438,12 +432,12 @@ fn rows_do_not_move_under_the_pointer() {
     fixture.write("a.xmp", about(&["Cake", "Music"], "Someone"));
     fixture.write("b.xmp", about(&["Music"], ""));
     let mut window = wide(&fixture, 5);
-    show_columns(&mut window, &[Section::Keywords, Section::Copyright]);
+    show_groups(&mut window, &[Section::Keywords, Section::Copyright]);
     let row = window.harness.get_by_label("Music (2)").rect();
     window.harness.hover_at(row.center());
     window.harness.run();
     fixture.write("a.xmp", about(&["Dance", "Band", "Music"], "Another"));
-    // The other column is not under the pointer.
+    // The other group is below the pointer.
     window.until_text("Another (1)");
     let expected = [
         "Cake (0)",
@@ -493,7 +487,7 @@ fn another_folder_is_listed_at_once_and_in_its_place() {
         .unwrap();
     let mut window = wide(&fixture, 30);
     window.app().go_to(fixture.path("other"));
-    show_columns(&mut window, &[Section::DateModified]);
+    show_groups(&mut window, &[Section::DateModified]);
     window.until_text("1971-01-01 (1)");
     let row = window.harness.get_by_label("1971-01-01 (1)").rect();
     let on_rows = row.center() + vec2(0.0, 100.0);
@@ -533,12 +527,12 @@ fn rows_stay_in_place_while_a_folder_is_read() {
     let mut config = fixture.window_config();
     config.library.decoder = gate.decoder();
     config.settings.shows_filter = true;
+    config.settings.filter_share = 0.9;
     let mut window = fixture.window_with(config);
     window.until("the list", |app| app.selection.visible().len() == 30);
     let header = window.harness.get_by_label("Camera, 30 to read").rect();
-    window
-        .harness
-        .hover_at(header.center_bottom() + vec2(0.0, 60.0));
+    let at = header.center_bottom() + vec2(0.0, 60.0);
+    window.harness.hover_at(at);
     window.harness.run();
     gate.open();
     let start = Instant::now();
@@ -549,6 +543,10 @@ fn rows_stay_in_place_while_a_folder_is_read() {
         let cameras = |label: &String| label.starts_with("Camera ");
         let now: Vec<_> = options(&window).into_iter().filter(cameras).collect();
         assert!(now.starts_with(&seen), "{seen:?} became {now:?}");
+        if !now.is_empty() && seen.is_empty() {
+            let first = window.harness.get_by_label(&now[0]).rect();
+            assert!(first.top() < at.y && at.y < 760.0, "it is on the rows");
+        }
         seen = now;
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -557,7 +555,7 @@ fn rows_stay_in_place_while_a_folder_is_read() {
 }
 
 #[test]
-fn after_a_click_in_the_bar_the_keys_are_for_the_photos() {
+fn after_a_click_in_the_section_the_keys_are_for_the_photos() {
     let fixture = five();
     let mut window = wide(&fixture, 5);
     window.click("More filters");
@@ -589,15 +587,17 @@ fn after_a_click_in_the_bar_the_keys_are_for_the_photos() {
     window.press(Key::Space);
     assert_eq!(window.app().mode, Mode::Loupe);
     window.press(Key::Space);
-    window.harness.get_by_label("Camera").focus();
+    window
+        .harness
+        .get_by_label("Change the group Camera")
+        .focus();
     window.harness.run();
-    window.click("Camera");
-    window.click("Move right");
+    window.click("Change the group Camera");
+    window.click("Move down");
     window.press(Key::ArrowLeft);
     assert_eq!(window.selected(), ["d"]);
     window.harness.get_by_label("Camera").focus();
     window.harness.run();
-    window.click("Camera");
     window.click("Camera");
     window.press(Key::ArrowLeft);
     assert_eq!(window.selected(), ["c"]);
@@ -651,7 +651,7 @@ fn after_a_click_on_a_star_or_label_the_keys_are_for_the_photos() {
 }
 
 #[test]
-fn all_photos_can_be_selected_after_a_click_in_the_bar() {
+fn all_photos_can_be_selected_after_a_click_in_the_section() {
     let fixture = five();
     let mut window = wide(&fixture, 5);
     window.click("More filters");
@@ -710,12 +710,12 @@ fn a_key_together_with_a_check_is_for_the_photo_that_was_selected() {
 }
 
 #[test]
-fn no_key_changes_a_photo_while_a_menu_of_the_bar_is_open() {
+fn no_key_changes_a_photo_while_a_menu_of_the_section_is_open() {
     let fixture = five();
     let mut window = wide(&fixture, 5);
     window.press(Key::ArrowRight);
     window.click("More filters");
-    for menu in ["Camera", "Add a column"] {
+    for menu in ["Change the group Camera", "Add a group"] {
         window.click(menu);
         for key in [Key::Num1, Key::Num0, Key::X, Key::Num7] {
             window.press(key);
@@ -732,17 +732,21 @@ fn no_key_changes_a_photo_while_a_menu_of_the_bar_is_open() {
 fn tab_reaches_every_check_box() {
     let fixture = many_keywords();
     let mut window = wide(&fixture, 30);
-    show_columns(&mut window, &[Section::DateModified, Section::Keywords]);
-    window.app().settings.filter_height = Some(200.0);
-    window.harness.run();
+    show_groups(&mut window, &[Section::DateModified, Section::Keywords]);
+    for button in ["Show all 30", "Show all 300"] {
+        // The second one is out of view.
+        window.harness.get_by_label(button).click_accesskit();
+        window.harness.run();
+    }
     let mut reached = Vec::new();
-    for _ in 0..120 {
+    for _ in 0..140 {
         window.press(Key::Tab);
         let nodes = window.harness.query_all_by_role(Role::CheckBox);
         let focused = nodes.filter(|node| node.accesskit_node().is_focused());
         for node in focused {
-            let bottom = edge(&window).y;
-            assert!(node.rect().bottom() <= bottom, "it is in view");
+            let place = node.rect();
+            let is_below = place.left() < 220.0 && place.bottom() > 768.0;
+            assert!(!is_below, "in view: {place:?}");
             reached.extend(node.accesskit_node().label());
         }
     }
@@ -804,48 +808,8 @@ fn scroll(window: &mut Window, at: Pos2, by: f32) {
     window.harness.run();
 }
 
-/// Where the photos begin.
-fn grid_top(window: &Window) -> f32 {
-    let path = window
-        .harness
-        .get_by_label("Go to the parent folder (Cmd+Up)");
-    // The margin and the line below it.
-    path.rect().bottom() + 4.0
-}
-
 #[test]
-fn the_grid_stays_where_it_is_when_the_bar_opens_and_closes() {
-    let fixture = sixty();
-    let mut window = tall(&fixture);
-    let from_top = |window: &Window, name: &str| window.cell(name).rect().top() - grid_top(window);
-    scroll(&mut window, pos2(600.0, 600.0), -500.0);
-    let before = from_top(&window, "30.jpg");
-    let top = grid_top(&window);
-    window.click("More filters");
-    assert!(grid_top(&window) > top + 100.0);
-    assert_eq!(from_top(&window, "30.jpg"), before);
-    window.click("More filters");
-    assert_eq!(from_top(&window, "30.jpg"), before);
-
-    // The focused photo stays in view, even if it was at the lower end.
-    window.click_cell("26.jpg", Modifiers::NONE);
-    assert!(window.cell("26.jpg").rect().bottom() > 600.0);
-    for _ in 0..2 {
-        window.click("More filters");
-        assert_eq!(window.selected(), ["26"]);
-        let cell = window.cell("26.jpg").rect();
-        let is_whole = cell.top() > grid_top(&window) && cell.bottom() < 780.0;
-        assert!(is_whole, "{cell:?}");
-    }
-
-    // One that was out of view is not looked for.
-    scroll(&mut window, pos2(600.0, 600.0), 5000.0);
-    window.click("More filters");
-    window.cell("10.jpg");
-}
-
-#[test]
-fn scrolling_in_the_bar_does_not_move_the_photos() {
+fn scrolling_in_the_toolbar_or_the_section_does_not_move_the_photos() {
     let fixture = sixty();
     let mut window = tall(&fixture);
     window.click("More filters");
@@ -862,153 +826,15 @@ fn scrolling_in_the_bar_does_not_move_the_photos() {
     }
 }
 
-/// Between the bar and the photos.
-const PATH_BAR: f32 = 29.0;
-
-/// On the lower edge of the bar.
-fn edge(window: &Window) -> Pos2 {
-    pos2(300.0, grid_top(window) - PATH_BAR - 2.0)
-}
-
-fn press_at(window: &mut Window, pos: Pos2, pressed: bool) {
-    window.harness.event(Event::PointerButton {
-        pos,
-        button: PointerButton::Primary,
-        pressed,
-        modifiers: Modifiers::NONE,
-    });
-    window.harness.step();
-}
-
-/// Moves the lower edge in two steps, and calls `look` after each.
-fn drag_and_look(window: &mut Window, by: f32, mut look: impl FnMut(&Window)) {
-    let from = edge(window);
-    window.harness.run_steps(40);
-    window.harness.event(Event::PointerMoved(from));
-    window.harness.step();
-    press_at(window, from, true);
-    for part in [0.5, 1.0] {
-        let to = from + vec2(0.0, by * part);
-        window.harness.event(Event::PointerMoved(to));
-        window.harness.step();
-        look(window);
-    }
-    press_at(window, from + vec2(0.0, by), false);
-    window.harness.run();
-}
-
-fn drag(window: &mut Window, by: f32) {
-    drag_and_look(window, by, |_| {});
-}
-
-/// Whether all of the photo is on screen.
-fn is_whole(window: &Window, name: &str) -> bool {
-    let harness = &window.harness;
-    let cell = harness.query_by_role_and_label(Role::ListBoxOption, name);
-    cell.is_some_and(|cell| {
-        cell.rect().top() >= grid_top(window) - 1.0 && cell.rect().bottom() < 780.0
-    })
-}
-
 #[test]
-fn a_focused_photo_that_is_cut_off_does_not_go_out_of_view() {
-    let fixture = sixty();
-    let mut window = tall(&fixture);
-    scroll(&mut window, pos2(600.0, 600.0), -500.0);
-    window.click_cell("25.jpg", Modifiers::NONE);
-    assert_eq!(window.selected(), ["25"]);
-    let bottom = window.cell("25.jpg").rect().bottom();
-    // Only its upper half is on screen.
-    let by = 767.0 + window.cell("25.jpg").rect().height() / 2.0 - bottom;
-    scroll(&mut window, pos2(600.0, 600.0), by);
-    let middle = window.cell("25.jpg").rect().center().y;
-    assert!((middle - 767.0).abs() < 1.0, "{middle}");
-    window.click("More filters");
-    assert!(is_whole(&window, "25.jpg"));
-    window.press(Key::Num3);
-    assert_eq!(window.rating("25"), STARS(3));
-}
-
-#[test]
-fn dragging_the_edge_moves_the_photos_only_to_keep_the_focused_one_in_view() {
-    let fixture = sixty();
-    let mut window = tall(&fixture);
-    scroll(&mut window, pos2(600.0, 600.0), -500.0);
-    window.click("More filters");
-    let from_top = |window: &Window, name: &str| window.cell(name).rect().top() - grid_top(window);
-    let whole = |window: &Window| -> Vec<String> {
-        let names = (10..70).map(|number| format!("{number}.jpg"));
-        names.filter(|name| is_whole(window, name)).collect()
-    };
-    let first = whole(&window).remove(0);
-    let before = from_top(&window, &first);
-    for by in [60.0, -60.0] {
-        drag_and_look(&mut window, by, |window| {
-            assert_eq!(from_top(window, &first), before);
-        });
-    }
-    // In the lowest row that is on screen as a whole.
-    let last = whole(&window).pop().unwrap();
-    window.click_cell(&last, Modifiers::NONE);
-    drag_and_look(&mut window, 200.0, |window| {
-        assert!(is_whole(window, &last))
-    });
-    assert!(window.app().settings.filter_height > Some(300.0));
-    assert!(is_whole(&window, &last));
-
-    // One that was out of view is not looked for.
-    drag(&mut window, -200.0);
-    scroll(&mut window, pos2(600.0, 600.0), 5000.0);
-    drag(&mut window, 100.0);
-    window.cell("10.jpg");
-}
-
-#[test]
-fn the_height_can_be_dragged_within_limits() {
+fn groups_can_be_changed_moved_added_and_removed() {
     let fixture = five();
     let mut window = wide(&fixture, 5);
-    window.click("More filters");
-    let start = edge(&window).y;
-    drag(&mut window, 50.0);
-    assert!((edge(&window).y - start - 50.0).abs() < 1.5);
-    assert_eq!(window.app().settings.filter_height, Some(220.0));
-    drag(&mut window, -500.0);
-    assert_eq!(window.app().settings.filter_height, Some(170.0));
-    drag(&mut window, 700.0);
-    let height = window.app().settings.filter_height.unwrap();
-    let photos = 800.0 - 33.0 - grid_top(&window);
-    assert!((height - photos).abs() < 3.0, "{height}, photos {photos}");
-    drop(window);
-
-    // It is remembered, even if a small window has no room for it.
-    let mut window = Window::new(fixture.window_config(), vec2(900.0, 600.0), 1.0);
-    window.app().open(fixture.folder.path().to_owned());
-    window.until("the photos", |app| app.library.progress() == (5, 5));
-    window.harness.run();
-    assert_eq!(window.app().settings.filter_height, Some(height));
-    let photos = 600.0 - 33.0 - grid_top(&window);
-    // Less the name bar and the toolbar above it.
-    let bar = edge(&window).y - 44.0 - 45.0;
-    assert!(bar < photos + 3.0 && bar > 200.0, "{bar}, photos {photos}");
-    let below = edge(&window);
-    click_at(&mut window, below);
-    window.harness.run();
-    assert_eq!(
-        window.app().settings.filter_height,
-        Some(height),
-        "only a drag"
-    );
-}
-
-#[test]
-fn columns_can_be_changed_moved_added_and_removed() {
-    let fixture = five();
-    let mut window = wide(&fixture, 5);
-    let columns = |window: &Window| {
+    let groups = |window: &Window| {
         let titles = Section::ALL.map(Section::title);
         let nodes = titles.iter().filter_map(|title| {
             let node = window.harness.query_by_role_and_label(Role::Button, title);
-            Some((node?.rect().left() as i32, *title))
+            Some((node?.rect().top() as i32, *title))
         });
         let mut nodes: Vec<_> = nodes.collect();
         nodes.sort();
@@ -1019,62 +845,65 @@ fn columns_can_be_changed_moved_added_and_removed() {
     };
     window.click("More filters");
     assert_eq!(
-        columns(&window),
+        groups(&window),
         ["Edits", "Sharpness", "File type", "Camera", "Lens", "ISO"]
     );
-    window.click("Add a column");
+    window.app().settings.filter_share = 0.9;
+    window.click("Add a group");
     for title in ["Labels", "Ratings", "Camera"] {
         let offered = window.harness.query_all_by_label(title).count();
         assert_eq!(offered, usize::from(title == "Camera"), "{title}");
     }
     window.click("Orientation");
     for title in ["Edits", "Sharpness"] {
-        window.click(title);
-        window.click("Remove this column");
+        window.click(&format!("Change the group {title}"));
+        window.click("Remove this group");
     }
-    window.click("Camera");
-    window.click("Move left");
-    window.click("Lens");
+    window.click("Change the group Camera");
+    window.click("Move up");
+    window.click("Change the group Lens");
     window.click("Date modified");
     window.click("Landscape (5)");
     window.click("JPEG (5)");
-    window.click("ISO");
-    window.click("Remove this column");
+    window.click("Change the group ISO");
+    window.click("Remove this group");
     let expected = ["Camera", "File type", "Date modified", "Orientation"];
-    assert_eq!(columns(&window), expected);
+    assert_eq!(groups(&window), expected);
     assert_eq!(window.app().filter.count(), 2);
 
     // A check never stays behind.
-    window.click("Orientation");
-    window.click("Remove this column");
-    window.click("File type");
+    window.click("Change the group Orientation");
+    window.click("Remove this group");
+    window.click("Change the group File type");
     window.click("Keywords");
     assert!(!window.app().filter.is_on());
     assert_eq!(window.shown().len(), 5);
     window.click("All keywords");
-    window.click("Keywords");
-    window.click("Remove this column");
+    window.click("Change the group Keywords");
+    window.click("Remove this group");
     assert!(!window.app().filter.all_keywords);
-    assert_eq!(columns(&window), ["Camera", "Date modified"]);
+    assert_eq!(groups(&window), ["Camera", "Date modified"]);
     window.click("Keep the filter when another folder is opened");
     drop(window);
 
     let mut window = wide(&fixture, 5);
-    assert_eq!(columns(&window), ["Camera", "Date modified"], "still shown");
+    window.app().settings.shows_folders = true;
+    window.harness.run_steps(12);
+    assert_eq!(groups(&window), ["Camera", "Date modified"], "still shown");
     assert!(window.app().settings.pins_filter);
     for _ in 0..2 {
-        let title = columns(&window)[0];
-        window.click(title);
-        window.click("Remove this column");
+        let title = groups(&window)[0];
+        window.click(&format!("Change the group {title}"));
+        window.click("Remove this group");
     }
-    assert!(columns(&window).is_empty());
-    window.click("Add a column");
+    assert!(groups(&window).is_empty());
+    window.click("Add a group");
     window.click("ISO");
-    assert_eq!(columns(&window), ["ISO"]);
+    assert_eq!(groups(&window), ["ISO"]);
 }
 
 #[test]
-fn columns_of_a_later_version_are_kept_but_not_shown() {
+fn groups_of_a_later_version_are_kept_but_not_shown() {
     let fixture = five();
     let titles = ["Mood", "Camera", "Labels", "Camera", "ISO"].map(str::to_owned);
     let mut config = fixture.window_config();
@@ -1085,38 +914,16 @@ fn columns_of_a_later_version_are_kept_but_not_shown() {
     std::thread::sleep(Duration::from_millis(350));
     window.harness.run();
     assert!(has(&window, "Camera") && has(&window, "ISO") && !has(&window, "Mood"));
-    window.click("ISO");
-    window.click("Move left");
-    window.click("Camera");
+    window.click("Change the group ISO");
+    window.click("Move up");
+    window.click("Change the group Camera");
     window.click("Lens");
-    let columns = &window.app().settings.filter_columns;
-    assert_eq!(*columns, ["Mood", "ISO", "Labels", "Lens"]);
+    let groups = &window.app().settings.filter_columns;
+    assert_eq!(*groups, ["Mood", "ISO", "Labels", "Lens"]);
 }
 
 #[test]
-fn many_columns_scroll_sideways() {
-    let fixture = five();
-    let mut window = wide(&fixture, 5);
-    let all = Section::ALL.into_iter().skip(4);
-    show_columns(&mut window, &all.collect::<Vec<_>>());
-    let right = |window: &Window, name: &str| window.harness.get_by_label(name).rect().right();
-    assert!(right(&window, "ISO") > 1200.0);
-    window.harness.get_by_label("Add a column").focus();
-    window.harness.run();
-    assert!(
-        right(&window, "Add a column") <= 1200.0,
-        "Tab scrolls to it"
-    );
-    window.click("Add a column");
-    window.click("File type");
-    assert!(
-        right(&window, "File type") <= 1200.0,
-        "the new one is in view"
-    );
-}
-
-#[test]
-fn ratings_labels_and_the_bar_are_for_the_grid_only() {
+fn ratings_labels_and_the_section_are_for_the_grid_only() {
     let fixture = five();
     let mut window = wide(&fixture, 5);
     window.click("More filters");
@@ -1172,13 +979,14 @@ fn the_click_that_closes_a_menu_does_nothing_else() {
     window.press(Key::ArrowRight);
     assert_eq!(window.selected(), ["a"]);
     window.click("More filters");
-    window.app().settings.filter_height = Some(170.0);
     let is_open = |window: &Window| Popup::is_any_open(&window.harness.ctx);
     type Open<'a> = &'a dyn Fn(&mut Window);
     let menus: [(&str, Open<'_>); 6] = [
-        ("column", &|window: &mut Window| window.click("ISO")),
-        ("new column", &|window: &mut Window| {
-            window.click("Add a column")
+        ("group", &|window: &mut Window| {
+            window.click("Change the group Edits")
+        }),
+        ("new group", &|window: &mut Window| {
+            window.click("Add a group")
         }),
         ("sort", &|window: &mut Window| {
             window.harness.run_steps(40);
@@ -1251,7 +1059,7 @@ fn the_click_that_closes_a_menu_does_nothing_else() {
     window.click("Clear all filters");
 
     // Both halves of the click in one frame.
-    window.click("Camera");
+    window.click("Change the group Edits");
     window.harness.run_steps(40);
     let name = window.cell("d.jpg").rect().center();
     window.harness.hover_at(name);
@@ -1337,23 +1145,77 @@ fn photos_that_are_not_read_yet_wait_for_checks_that_need_it() {
     window.harness.get_by_label("No photos match the filter");
 }
 
-#[test]
-fn a_column_without_options_fills_under_the_pointer() {
+/// Two photos of which nothing is read until the gate opens.
+fn unread(gate: &Gate, sections: &[Section]) -> (Fixture, Window) {
     let fixture = Fixture::with(&["a.jpg", "b.jpg"]);
-    let gate = Gate::new();
     let mut config = fixture.window_config();
     config.library.decoder = gate.decoder();
     let mut window = fixture.window_with(config);
     window.until("the list", |app| app.selection.visible().len() == 2);
-    show_columns(&mut window, &[Section::Orientation]);
-    let header = window.harness.get_by_label("Orientation, 2 to read").rect();
-    window
-        .harness
-        .hover_at(header.center_bottom() + vec2(0.0, 12.0));
+    show_groups(&mut window, sections);
+    window.harness.run_steps(12);
+    (fixture, window)
+}
+
+#[test]
+fn a_group_without_options_fills_under_the_pointer() {
+    let sections = [Section::Orientation, Section::AspectRatio];
+    // On the title of the second one, below it, and on the first.
+    for (title, below) in [
+        ("Aspect ratio, 2 to read", 0.0),
+        ("Aspect ratio, 2 to read", 14.0),
+        ("Orientation, 2 to read", 14.0),
+    ] {
+        let gate = Gate::new();
+        let (_fixture, mut window) = unread(&gate, &sections);
+        let header = window.harness.get_by_label(title).rect();
+        let at = header.center() + vec2(0.0, below);
+        window.harness.hover_at(at);
+        window.harness.run();
+        gate.open();
+        window.until("the photos", |app| app.library.progress() == (2, 2));
+        window.until_text("Landscape (2)");
+        window.until_text("3:2 (2)");
+    }
+}
+
+#[test]
+fn an_empty_group_waits_while_rows_are_under_the_pointer() {
+    let gate = Gate::new();
+    let sections = [
+        Section::Orientation,
+        Section::AspectRatio,
+        Section::FileType,
+    ];
+    let (_fixture, mut window) = unread(&gate, &sections);
+    let row = window.harness.get_by_label("JPEG (2)").rect();
+    window.harness.hover_at(row.center());
     window.harness.run();
     gate.open();
     window.until("the photos", |app| app.library.progress() == (2, 2));
-    window.until_text("Landscape (2)");
+    window.until_text("Orientation, more to list");
+    window.harness.run_steps(20);
+    assert_eq!(window.harness.get_by_label("JPEG (2)").rect(), row);
+    assert!(!has(&window, "Landscape (2)"));
+    window.harness.hover_at(pos2(700.0, 500.0));
+    window.harness.run();
+    assert!(has(&window, "Landscape (2)") && has(&window, "3:2 (2)"));
+}
+
+/// This one is there also without keywords.
+#[test]
+fn all_keywords_does_not_move_under_the_pointer_when_groups_fill() {
+    let gate = Gate::new();
+    let sections = [Section::Orientation, Section::Keywords];
+    let (_fixture, mut window) = unread(&gate, &sections);
+    let row = window.harness.get_by_label("All keywords").rect();
+    window.harness.hover_at(row.center());
+    window.harness.run();
+    gate.open();
+    window.until("the photos", |app| app.library.progress() == (2, 2));
+    window.until_text("Orientation, more to list");
+    window.harness.run_steps(20);
+    assert_eq!(window.harness.get_by_label("All keywords").rect(), row);
 }
 
 #[test]
@@ -1449,14 +1311,15 @@ fn aperture_shutter_speed_and_focal_length_come_from_the_files() {
     window.click("More filters");
     // They are offered, but not shown at first.
     assert!(!has(&window, "Aperture"));
-    window.click("Add a column");
+    window.app().settings.filter_share = 0.9;
+    window.click("Add a group");
     for title in ["Aperture", "Shutter speed", "Focal length"] {
         assert!(has(&window, title), "{title}");
     }
     window.click("Aperture");
     assert!(has(&window, "F2.8 (2)"));
-    let columns = &window.app().settings.filter_columns;
-    assert_eq!(columns.last().unwrap(), "Aperture");
+    let groups = &window.app().settings.filter_columns;
+    assert_eq!(groups.last().unwrap(), "Aperture");
     let sections = [Section::Aperture, Section::Shutter, Section::Focal];
     let expected = [
         "F0.95 (1)",
@@ -1593,8 +1456,10 @@ fn one_of_many_options_is_easy_to_find() {
     let fixture = many_keywords();
     let mut window = wide(&fixture, 30);
     window.press(Key::ArrowRight);
-    show_columns(&mut window, &[Section::Keywords]);
-    assert!(options(&window).len() < 20, "only what is in view");
+    show_groups(&mut window, &[Section::Keywords]);
+    assert_eq!(options(&window).len(), 8);
+    window.click("Show all 300");
+    assert!(options(&window).len() < 30, "only what is in view");
     let first = window.harness.get_by_label("Guest 0 (1)").rect();
     scroll(&mut window, first.center(), -3000.0);
     assert!(!has(&window, "Guest 0 (1)"));
@@ -1643,7 +1508,7 @@ fn one_of_many_options_is_easy_to_find() {
     window.harness.get_by_label("Guest 0 (1)");
 
     // The days have a field too.
-    show_columns(&mut window, &[Section::DateModified]);
+    show_groups(&mut window, &[Section::DateModified]);
     let day = options(&window)[1].clone();
     window.harness.get_by_role(Role::TextInput).focus();
     window.harness.run();
