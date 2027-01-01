@@ -284,3 +284,66 @@ jobs:
             ~/.cargo/registry
             target
           key: ${{ steps.prepare.outputs.key }}
+
+  # Files of real cameras, which are public and come from elsewhere. They have to
+  # look as on a Mac, which has written down what it makes of them.
+  cameras:
+    needs: plan
+    if: needs.plan.outputs.tests == ''
+    strategy:
+      fail-fast: false
+      # One after the other, so that the second one finds the files of the
+      # first and the site is asked only once.
+      max-parallel: 1
+      matrix:
+        os: ${{ fromJSON(needs.plan.outputs.systems) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare
+        id: prepare
+        uses: ./.github/actions/prepare
+        with:
+          os: ${{ matrix.os }}
+          part: cameras
+
+      - name: Kept photos
+        id: photos
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: public-raws
+          key: public-raws-${{ hashFiles('crates/culler-develop/tests/public_raws/files.txt') }}
+          enableCrossOsArchive: true
+
+      # Checks those that are there as well.
+      - name: Photos
+        run: packaging/public-raws.sh public-raws
+
+      - name: Keep the photos
+        if: steps.photos.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: public-raws
+          key: ${{ steps.photos.outputs.cache-primary-key }}
+          enableCrossOsArchive: true
+
+      - name: Compare with a Mac
+        run: |
+          CULLER_PUBLIC_RAWS=$PWD/public-raws cargo test --locked -p culler-develop \
+            --test public_raws -- --ignored --nocapture
+
+      - name: Keep the packages
+        if: always() && steps.prepare.outputs.key != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ steps.prepare.outputs.key }}

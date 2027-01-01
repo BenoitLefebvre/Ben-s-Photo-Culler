@@ -1,0 +1,10 @@
+# RAW files that anyone may use, for checking that every system develops them alike.
+# They are fetched by packaging/public-raws.sh and never kept in the repository.
+# Each is from RawDB (https://rawdb.dnglab.org), which states for each that it is
+# CC0 1.0: https://creativecommons.org/publicdomain/zero/1.0/
+# Name, SHA-256, license, address.
+canon-eos-r5-mark-ii.cr3 d6e6aa3b493ea8936dff0efb0cc17c87471437e7317bce37c8c82ba08b9cab7b CC0-1.0 https://rawdb.dnglab.org/api/download/Canon/EOS%20R5%20Mark%20II/raw_modes/Canon%20EOS%20R5m2_RAW_ISO_640_nocrop.CR3
+fujifilm-gfx100s-ii.raf 208e35c31c16eceaf32ebeb4e4a9b19f33dd8f9975085d23b9545bdb9c699468 CC0-1.0 https://rawdb.dnglab.org/api/download/Fujifilm/GFX%20100S%20II/raw_modes/GFX100SII_14bit_lossless.RAF
+nikon-z6-iii.nef 17180e80555c149c5954a8a2f09459ede593b49731f1941f7094be105f3520e2 CC0-1.0 https://rawdb.dnglab.org/api/download/Nikon/Z%206%20III/raw_modes/Nikon_Z6_3_Lossless_compressed_FX.NEF
+sony-a7-iv.arw 20dec37f42c04fa7cc011b91f988d10d209256e323b73d17d932bafd064f72ba CC0-1.0 https://rawdb.dnglab.org/api/download/Sony/ILCE-7M4/raw_modes/ILCE-7M4_ISO_100_14bits_Lossless%20Compressed%20RAW.ARW
+leica-m10.dng 26be5e06dfb53a2938dab3ca8f06024533a9c0dd0c652938f39eb48bc325f95e CC0-1.0 https://rawdb.dnglab.org/api/download/Leica/M10/raw_modes/Leica_M10_16bi6_uncompressed_3x2.dng
