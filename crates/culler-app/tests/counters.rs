@@ -8,7 +8,7 @@ mod window;
 use culler_app::app::{CullerApp, Mode};
 use culler_core::{Section, SortKey, Value};
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Event, Key, Rect, Vec2, pos2, vec2};
+use eframe::egui::{Color32, Event, Key, Rect, Shape, Vec2, pos2, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::exif::Exif;
 use support::*;
@@ -309,6 +309,43 @@ fn the_menu_at_the_top_has_both_and_stays_open() {
         assert_eq!(said(&window), ["Photo 3 of 3 in this burst"]);
         assert_eq!(window.rating("c"), None);
     }
+}
+
+/// Whether the button in the bar at the top is painted on a ground of its own.
+fn has_ground(window: &Window) -> bool {
+    let button = window.harness.get_by_label("Counters").rect();
+    let is_ground = |shape: &Shape| match shape {
+        Shape::Rect(it) => {
+            it.fill != Color32::TRANSPARENT
+                && it.rect.contains_rect(button.shrink(2.0))
+                && it.rect.height() < 30.0
+        }
+        _ => false,
+    };
+    let shapes = &window.harness.output().shapes;
+    shapes.iter().any(|clipped| is_ground(&clipped.shape))
+}
+
+#[test]
+fn its_button_has_a_ground_only_under_the_pointer_or_with_its_menu_open() {
+    let fixture = two_bursts();
+    let mut window = opened(&fixture, LARGE, 7, "c", Way::Loupe);
+    let away = pos2(720.0, 500.0);
+    window.harness.hover_at(away);
+    window.harness.run();
+    assert!(!has_ground(&window));
+    let button = window.harness.get_by_label("Counters").rect();
+    window.harness.hover_at(button.center());
+    window.harness.run();
+    assert!(has_ground(&window));
+    window.click("Counters");
+    window.harness.hover_at(away);
+    window.harness.run();
+    assert!(window.harness.query_by_label(IN_BURST).is_some());
+    assert!(has_ground(&window));
+    window.press(Key::Escape);
+    assert!(!has_ground(&window));
+    assert_eq!(window.harness.get_by_label("Counters").rect(), button);
 }
 
 /// Opens that part of the menu of the photo. The bar at the top has one too.
