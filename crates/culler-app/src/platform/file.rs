@@ -487,8 +487,29 @@ mod sys {
     }
 
     /// Opens a file to flush it, for which Windows wants the right to write.
+    /// A file that is marked as read-only is not opened so, which a camera
+    /// does to the photos that it is told to protect. The mark is taken away
+    /// for the moment of the opening: what is open stays so with it.
     pub(crate) fn open_to_flush(path: &Path) -> io::Result<File> {
-        OpenOptions::new().write(true).open(path)
+        let open = || OpenOptions::new().write(true).open(path);
+        let refused = match open() {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => error,
+            opened => return opened,
+        };
+        let Ok(mut mark) = std::fs::metadata(path).map(|found| found.permissions()) else {
+            return Err(refused);
+        };
+        if !mark.readonly() {
+            return Err(refused);
+        }
+        // On Windows this is the mark alone, and opens the file to nobody else.
+        #[allow(clippy::permissions_set_readonly_false)]
+        mark.set_readonly(false);
+        std::fs::set_permissions(path, mark.clone())?;
+        let opened = open();
+        mark.set_readonly(true);
+        std::fs::set_permissions(path, mark)?;
+        opened
     }
 
     /// Windows does not say that a folder can be flushed, so the callers must
