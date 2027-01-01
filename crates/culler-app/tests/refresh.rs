@@ -62,7 +62,7 @@ fn refreshed(app: &mut App) -> Found {
 }
 
 fn set_mode(path: &Path, mode: u32) {
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    set_access(path, mode);
 }
 
 // What it finds

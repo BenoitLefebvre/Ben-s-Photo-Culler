@@ -1337,8 +1337,7 @@ fn undo_reaches_a_jpeg_whose_raw_has_come_since() {
 fn a_photo_that_is_gone_is_not_counted_as_changed() {
     let unreadable = |folder: &Path, is_so: bool| {
         let mode = if is_so { 0o000 } else { 0o644 };
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
-        fs::set_permissions(folder.join("0000.xmp"), mode).unwrap();
+        crate::access::set_access(folder.join("0000.xmp"), mode);
     };
     let mut by_hand = ByHand::with(2, |folder| {
         let text = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF

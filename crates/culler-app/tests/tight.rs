@@ -313,13 +313,8 @@ fn a_new_crop_gives_the_picture_another_place_without_distorting_it() {
 #[test]
 fn a_picture_of_another_shape_than_its_photo_gets_its_own_place() {
     let tools = tempfile::tempdir().unwrap();
-    let script = tools.path().join("decoder");
     // The size of the photo is said to be 800 x 1200, not 1200 x 800.
-    let swap = r#"$| = 1; while (sysread(STDIN, $_, 65536)) {
-        s/\xb0\x04\0\0\x20\x03\0\0/\x20\x03\0\0\xb0\x04\0\0/; print }"#;
-    let text = format!("#!/bin/sh\n'{DECODER}' | perl -e '{swap}'\n");
-    fs::write(&script, text).unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let script = stand_in(tools.path(), "swap", "");
     let fixture = Fixture::new();
     for n in 0..3 {
         let image = picture((1200, 800), BLUE);
@@ -671,13 +666,9 @@ fn a_photo_far_down_is_opened_with_a_double_click() {
 #[test]
 fn what_is_on_screen_is_read_first() {
     let tools = tempfile::tempdir().unwrap();
-    let (script, requests) = (tools.path().join("decoder"), tools.path().join("requests"));
-    let open = tools.path().join("open");
+    let (requests, open) = (tools.path().join("requests"), tools.path().join("open"));
     // Writes down what it is asked, once the test lets it.
-    let wait = format!("while [ ! -e '{}' ]; do sleep 0.02; done", open.display());
-    let write = format!("tee -a '{}' | '{DECODER}'", requests.display());
-    fs::write(&script, format!("#!/bin/sh\n{wait}\n{write}\n")).unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let script = stand_in(tools.path(), "record", "late");
 
     let fixture = mixed(300);
     let mut config = fixture.window_config();

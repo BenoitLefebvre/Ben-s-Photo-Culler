@@ -1,8 +1,12 @@
 //! What `culler-bench` measures, and that it leaves no trace.
 
+// Some of these tests compare what unix tells of a file.
+#![cfg_attr(not(unix), allow(unused_imports, dead_code))]
+
 mod support;
 
 use std::collections::BTreeMap;
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Output};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -27,6 +31,7 @@ fn turn() -> MutexGuard<'static, ()> {
 /// access is left out, since reading changes that.
 type Entry = (Option<Vec<u8>>, SystemTime, SystemTime, (i64, i64), u32);
 
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 fn everything_in(folder: &Path) -> BTreeMap<PathBuf, Entry> {
     let mut found = BTreeMap::new();
     let mut pending = vec![folder.to_owned()];
@@ -107,6 +112,7 @@ impl User {
     }
 }
 
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 #[test]
 fn nothing_is_written_anywhere() {
     let (fixture, user) = (shoot(60), User::new());
@@ -124,13 +130,14 @@ fn nothing_is_written_anywhere() {
     }
 }
 
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 #[test]
 fn a_read_only_folder_can_be_measured() {
     let (fixture, user) = (shoot(10), User::new());
     let folder = fixture.folder.path();
     let set = |file, all| {
         let set = |path: &Path, mode| {
-            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            set_access(path, mode);
         };
         for path in everything_in(folder).keys().rev() {
             set(path, if path.is_dir() { all } else { file });
@@ -238,10 +245,7 @@ fn a_folder_can_have_few_photos_or_none() {
 /// A decoder that takes a while to start.
 fn slow_decoder(seconds: u32) -> TempDir {
     let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("decoder");
-    let script = format!("#!/bin/sh\nsleep {seconds}\nexec '{DECODER}'\n");
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    stand_in(folder.path(), "slow", &seconds.to_string());
     folder
 }
 
@@ -285,6 +289,7 @@ fn it_stops_in_time_with_what_it_has() {
     assert!(report.to_string().contains("with 1 of 2 photos loaded"));
 }
 
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 /// Only reads the real photos in `CULLER_SAMPLES`.
 #[test]
 #[ignore = "needs CULLER_SAMPLES"]

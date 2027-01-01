@@ -25,6 +25,10 @@ const VOLUMES_WAIT: Duration = Duration::from_secs(2);
 
 pub const GONE: &str = "This folder is not available.";
 
+#[cfg(not(target_os = "macos"))]
+pub const PRIVACY_HINT: &str = "Your account may not be allowed to open it.";
+
+#[cfg(target_os = "macos")]
 pub const PRIVACY_HINT: &str = "macOS may be blocking access. You can allow it in \
     System Settings > Privacy & Security > Files and Folders.";
 
@@ -44,8 +48,9 @@ fn startup_disk() -> &'static Path {
     #[cfg(windows)]
     {
         static DISK: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
-            let drive = std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into());
-            PathBuf::from(drive).join(r"\")
+            let mut disk = std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into());
+            disk.push(r"\");
+            PathBuf::from(disk)
         });
         &DISK
     }
@@ -699,7 +704,6 @@ fn explain(error: &io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
 
     use super::*;
@@ -863,7 +867,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let secret = home.path().join("secret");
         fs::create_dir(&secret).unwrap();
-        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+        crate::access::set_access(&secret, 0o000);
         let mut tree = Tree::new(vec![root(&secret)], no_volumes(), Arc::new(|| {}));
         tree.set_open(&secret, true);
         let rows = until(
@@ -872,7 +876,7 @@ mod tests {
             &[],
             |rows| matches!(&rows[1], Row::Note { text, .. } if text != "Loading…"),
         );
-        fs::set_permissions(&secret, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::access::set_access(&secret, 0o700);
         assert!(names(&rows)[1].1.contains("Privacy & Security"));
         assert!(matches!(&rows[0], Row::Folder { absence: None, .. }));
     }

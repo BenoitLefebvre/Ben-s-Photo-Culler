@@ -978,4 +978,10 @@ pub(crate) fn folder(path: &Path) -> &Path {
 }
 
 #[cfg(test)]
+mod everywhere;
+// They make drives, links, attributes and errors as only unix has them.
+// These checks are written for the drives of the Mac: errors by their unix
+// numbers, links, tags and the numbers of files. `everywhere` has those that
+// every system must pass.
+#[cfg(all(test, unix))]
 mod tests;

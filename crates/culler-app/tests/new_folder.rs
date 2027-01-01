@@ -4,8 +4,6 @@ mod support;
 #[path = "support/window.rs"]
 mod window;
 
-use std::os::unix::fs::PermissionsExt;
-
 use culler_app::app::{Config, Mode};
 use culler_app::command::Command;
 use culler_app::files::{How, Order};
@@ -1043,8 +1041,7 @@ fn a_place_that_takes_none_says_why() {
     let gone = fixture.path("Gone");
     config.settings.favorites = vec![gone, fixture.path("Web")];
     config.settings.tab = Tab::Favorites;
-    let locked = fs::Permissions::from_mode(0o500);
-    fs::set_permissions(fixture.path("Web"), locked).unwrap();
+    set_access(fixture.path("Web"), 0o500);
     let mut window = loaded_with(&fixture, config);
     let missing = "Gone: This folder was not found.";
     until(&mut window, "the answer", |window| {
@@ -1069,8 +1066,7 @@ fn a_place_that_takes_none_says_why() {
         });
         window.press(Key::Escape);
     }
-    let open = fs::Permissions::from_mode(0o700);
-    fs::set_permissions(fixture.path("Web"), open).unwrap();
+    set_access(fixture.path("Web"), 0o700);
 }
 
 #[test]
@@ -1079,7 +1075,7 @@ fn a_folder_that_became_locked_says_so_after_the_click() {
     let mut window = loaded(&fixture);
     let at = row(&window, "Web").center();
     click(&mut window, at, PointerButton::Secondary);
-    let mode = |mode| fs::set_permissions(fixture.path("Web"), fs::Permissions::from_mode(mode));
+    let mode = |mode| try_set_access(fixture.path("Web"), mode);
     mode(0o500).unwrap();
     window.click("New folder");
     until(&mut window, "the reason", |window| {

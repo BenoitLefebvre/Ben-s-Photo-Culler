@@ -1320,6 +1320,7 @@ fn a_name_taken_meanwhile_is_told_before_anything_is_renamed() {
     assert_eq!(rename(&mut window).len(), 4);
 }
 
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 #[test]
 fn a_link_is_refused_and_the_others_can_go_on() {
     let fixture = four();

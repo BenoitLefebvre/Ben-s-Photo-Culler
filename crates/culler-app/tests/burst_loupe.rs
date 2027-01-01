@@ -1026,7 +1026,7 @@ fn a_note_on_the_sharpness_makes_room_for_the_count() {
     });
     let before = place_of(&window, "Photo 1 of 3 in this burst");
     // Every pixel is read only when zoomed in.
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    set_access(&path, 0o000);
     window.press(Key::Z);
     window.until_text("Not at full sharpness");
     let count = place_of(&window, "Photo 1 of 3 in this burst");

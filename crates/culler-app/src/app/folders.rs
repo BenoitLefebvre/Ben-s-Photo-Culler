@@ -262,6 +262,9 @@ impl CullerApp {
     }
 
     pub(super) fn take_tree_news(&mut self) {
+        if let Some(text) = crate::platform::take_notice() {
+            self.say(super::loupe::Said::Text(text));
+        }
         self.watch_favorites();
         for volume in self.tree.take_returned() {
             self.icons.refresh(&volume);

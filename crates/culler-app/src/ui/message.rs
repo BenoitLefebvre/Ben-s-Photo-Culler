@@ -131,7 +131,7 @@ fn zoom(ui: &Ui, app: &mut CullerApp, rect: Rect) {
         .fade_in(false)
         .show(ui.ctx(), |ui| {
             frame().show(ui, |ui| {
-                ui.add(Label::new(RichText::new(text).size(LARGE)).extend());
+                ui.add(Label::new(RichText::new(crate::words::said(&text)).size(LARGE)).extend());
             });
         });
 }

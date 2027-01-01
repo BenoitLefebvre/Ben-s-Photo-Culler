@@ -522,11 +522,10 @@ fn the_panel_learns_that_the_last_folder_is_gone() {
 
 #[test]
 fn a_folder_that_may_not_be_read_says_so() {
-    use std::os::unix::fs::PermissionsExt;
     let fixture = both();
     let mut window = both_loaded(&fixture);
     let locked = fixture.path("Shoot 10");
-    let allow = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+    let allow = |mode| set_access(&locked, mode);
     allow(0o000);
     window.click_cell("Shoot 10, folder", Modifiers::NONE);
     window.press(Key::Enter);
@@ -1484,10 +1483,9 @@ fn a_favorite_has_an_x_while_its_folder_is_not_there() {
 
 #[test]
 fn a_favorite_that_may_not_be_read_has_no_x() {
-    use std::os::unix::fs::PermissionsExt;
     let mut portable = Portable::new();
     let locked = portable.fixture.path("Shoot 2");
-    let allow = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+    let allow = |mode| set_access(&locked, mode);
     allow(0o000);
     let inside = locked.join("Selects");
     portable.window.app().settings.favorites.push(inside);

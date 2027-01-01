@@ -13,6 +13,7 @@ use super::{drag, folders, icon, marks, photo_menu};
 use crate::app::{CullerApp, Mode};
 use crate::theme;
 use crate::tree::Root;
+use crate::words::said;
 
 const HEIGHT: f32 = 22.0;
 /// Around the name of a part.
@@ -37,7 +38,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
         ui.spacing_mut().item_spacing.x = 0.0;
         let parent = app.parent();
         let clicked = ui.add_enabled_ui(parent.is_some(), |ui| {
-            let name = "Go to the parent folder (Cmd+Up)";
+            let name = &said("Go to the parent folder (Cmd+Up)");
             let size = vec2(BUTTON, HEIGHT);
             marks::button(ui, size, name, false, marks::up).clicked()
         });
@@ -66,7 +67,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
 
 /// Tab goes past it: there is a key for it.
 fn refresh(ui: &mut Ui, app: &mut CullerApp) {
-    let name = "Refresh (Cmd+R)";
+    let name = &said("Refresh (Cmd+R)");
     let (rect, response) = ui.allocate_exact_size(vec2(BUTTON, HEIGHT), Sense::CLICK);
     let turn = match app.library.is_reading_again() {
         true => {

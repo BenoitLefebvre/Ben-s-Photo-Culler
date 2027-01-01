@@ -110,7 +110,8 @@ impl Tiles {
                     ctx.request_repaint();
                     return false;
                 }
-                let pixels = tile(image, side, level, column, row);
+                let mut pixels = tile(image, side, level, column, row);
+                crate::platform::for_display(&mut pixels);
                 let texture = ctx.load_texture("part of a photo", pixels, TextureOptions::LINEAR);
                 set.tiles.insert((column, row), texture);
                 sent += 1;

@@ -1,4 +1,6 @@
 //! A drive of another kind than the Mac's own, made from a disk image.
+// The drives are made with a program of macOS, and told apart as unix does.
+#![cfg(unix)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

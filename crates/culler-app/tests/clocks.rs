@@ -384,19 +384,8 @@ fn compare_refused(window: &mut Window, pair: [&str; 2], reason: &str) {
 /// A decoder that gets no request about the photo `name` until `folder` has a
 /// file "open".
 fn stuck_at(name: &str, folder: &Path) -> PathBuf {
-    let folder_name = folder.display();
     // A test that failed takes the folder along.
-    let script = format!(
-        "#!/bin/sh\n\
-         perl -e '$| = 1; while (sysread STDIN, $_, 65536) {{\n\
-         if (/\\Q{name}\\E/) {{ select undef, undef, undef, 0.02\n\
-         while -d \"{folder_name}\" && ! -e \"{folder_name}/open\"; }}\n\
-         print; }}' | '{DECODER}'\n"
-    );
-    let path = folder.join("decoder");
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    path
+    stand_in(folder, "name", name)
 }
 
 #[test]

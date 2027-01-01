@@ -242,12 +242,12 @@ fn every_state_without_photos_has_its_message() {
 fn an_unreadable_folder_mentions_the_privacy_settings() {
     let fixture = five();
     let folder = fixture.folder.path();
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+    set_access(folder, 0o000);
     let mut window = fixture.window();
     window.until("the fault", |app| app.library.folder_fault().is_some());
     window.harness.run();
     window.harness.get_by_label_contains("Privacy & Security");
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    set_access(folder, 0o700);
 }
 
 #[test]
@@ -452,11 +452,11 @@ fn a_failed_save_is_shown_until_dismissed() {
     let fixture = five();
     let mut window = fixture.loaded_window(5);
     let folder = fixture.folder.path();
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+    set_access(folder, 0o500);
     window.press(Key::ArrowRight);
     window.press(Key::Num3);
     window.until("the error", |app| !app.library.errors().is_empty());
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    set_access(folder, 0o700);
     window.harness.run();
     assert_ne!(window.rating("a"), STARS(3));
     window.harness.get_by_label("Dismiss").click();
@@ -668,10 +668,10 @@ fn settings_that_cannot_be_saved_are_mentioned() {
     let mut window = fixture.loaded_window(5);
     let folder = fixture.config.path().join("config");
     fs::create_dir_all(&folder).unwrap();
-    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    set_access(&folder, 0o500);
     window.app().settings.thumbnail_size = 222.0;
     window.until_text("The settings could not be saved");
-    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    set_access(&folder, 0o700);
     window.app().settings.thumbnail_size = 223.0;
     let start = Instant::now();
     while window
@@ -779,11 +779,11 @@ fn each_problem_is_dismissed_on_its_own() {
         let mut window = fixture.window_with(listed_only(&fixture));
         window.until("the photos", |app| app.library.progress() == (5, 5));
         let folder = fixture.folder.path();
-        fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+        set_access(folder, 0o500);
         window.press(Key::ArrowRight);
         window.press(Key::Num3);
         window.until("the error", |app| !app.library.errors().is_empty());
-        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        set_access(folder, 0o700);
         window.press(Key::ArrowRight);
         window.press(Key::Num3);
         window.press_with(CMD, Key::Z);
@@ -835,10 +835,10 @@ impl Problems {
             window.press_with(Modifiers::SHIFT, Key::ArrowRight);
         }
         let folder = fixture.folder.path();
-        fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+        set_access(folder, 0o500);
         window.press(Key::Num3);
         window.until("the errors", |app| app.library.errors().len() == errors);
-        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        set_access(folder, 0o700);
         window.harness.run();
         Self {
             window,

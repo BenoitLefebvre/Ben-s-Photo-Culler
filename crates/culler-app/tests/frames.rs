@@ -530,7 +530,7 @@ fn all_problems(lost: &[String]) {
     window.until("the photos", |app| app.library.progress() == (12, 12));
     let folder = fixture.folder.path();
     let permissions = |mode| {
-        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+        set_access(folder, mode);
     };
     permissions(0o500);
     window.press(Key::ArrowRight);
@@ -777,7 +777,7 @@ fn folders_and_problems() {
     window.app().settings.thumbnail_size = 130.0;
     let folder = fixture.folder.path();
     let permissions = |mode| {
-        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+        set_access(folder, mode);
     };
     permissions(0o500);
     // Two folders and four photos come before the pair.

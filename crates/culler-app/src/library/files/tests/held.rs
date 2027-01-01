@@ -1,7 +1,7 @@
 //! Ratings given while photos are copied, or moved to another drive, which takes long:
 //! also when the app is killed meanwhile.
 
-use std::process::{self, Command};
+use std::process::Command;
 
 use culler_xmp::Label;
 
@@ -209,7 +209,7 @@ fn child() {
         }
         assert_eq!(library.pending_saves(), 4);
     }
-    process::abort();
+    crate::access::die();
 }
 
 /// Six photos, a to f, of which the app has rated all but the last with 4 stars, and
@@ -232,8 +232,7 @@ fn killed(work: &str) -> Desk {
         .env(WORK, work)
         .output()
         .unwrap();
-    let signal = std::os::unix::process::ExitStatusExt::signal(&output.status);
-    assert_eq!(signal, Some(6), "{output:?}");
+    assert!(crate::access::has_died(output.status), "{output:?}");
     desk
 }
 
@@ -1351,8 +1350,6 @@ fn what_the_user_has_dismissed_does_not_count_at_the_end() {
 /// the other is its twin b, which was never rated.
 #[test]
 fn a_twin_does_not_pass_for_a_photo_that_can_be_where_nobody_can_look() {
-    use std::os::unix::fs::PermissionsExt;
-
     for away in [".Trash", "unplugged"] {
         let place = format!("{away}/a.cr3");
         let rated = (place.as_str(), &["in/b.cr3"][..], 1, rate(4), 1);
@@ -1363,7 +1360,7 @@ fn a_twin_does_not_pass_for_a_photo_that_can_be_where_nobody_can_look() {
             fs::write(desk.path(&place), "photo a.cr3").unwrap();
             let file = fs::File::options().write(true).open(desk.path(&place));
             file.unwrap().set_modified(date(1)).unwrap();
-            fs::set_permissions(&trash, fs::Permissions::from_mode(0o000)).unwrap();
+            crate::access::set_access(&trash, 0o000);
         }
         desk.start_again("in");
         desk.listed(1);
@@ -1374,7 +1371,7 @@ fn a_twin_does_not_pass_for_a_photo_that_can_be_where_nobody_can_look() {
         });
         desk.quiet_now();
         if away == ".Trash" {
-            fs::set_permissions(&trash, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::access::set_access(&trash, 0o755);
         }
         assert_eq!(desk.stars_of("b"), None, "{away}");
         let told = (
@@ -1452,12 +1449,11 @@ fn a_note_that_is_outdated_when_it_is_read_does_not_stay() {
 /// tried again either, as both are told together.
 #[test]
 fn a_rating_of_a_crash_is_not_tried_again_at_the_end() {
-    use std::os::unix::fs::PermissionsExt;
     for has_label in [false, true] {
         let rated = ("in/a.cr3", &[][..], 1, rate(4), 1);
         let mut desk = left_behind(&[("in/a.cr3", "a", 1)], &[rated]);
         let folder = desk.path("in");
-        let allow = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+        let allow = |mode| crate::access::set_access(&folder, mode);
         allow(0o555);
         desk.start_again("in");
         desk.until(|library| (!library.errors().is_empty()).then_some(()));
@@ -1499,11 +1495,10 @@ fn a_rating_of_a_crash_is_not_tried_again_at_the_end() {
 /// Then nothing of the earlier run is left.
 #[test]
 fn a_rating_given_instead_of_that_of_a_crash_is_tried_again() {
-    use std::os::unix::fs::PermissionsExt;
     let rated = ("in/a.cr3", &[][..], 1, rate(4), 1);
     let mut desk = left_behind(&[("in/a.cr3", "a", 1)], &[rated]);
     let folder = desk.path("in");
-    let allow = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    let allow = |mode| crate::access::set_access(&folder, mode);
     allow(0o555);
     desk.start_again("in");
     desk.until(|library| (!library.errors().is_empty()).then_some(()));

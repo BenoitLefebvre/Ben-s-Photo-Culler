@@ -4,8 +4,6 @@ mod support;
 #[path = "support/window.rs"]
 mod window;
 
-use std::os::unix::fs::PermissionsExt;
-
 use culler_app::app::{CullerApp, Mode};
 use culler_core::{Section, SortKey, Value};
 use eframe::egui::accesskit::Role;
@@ -1242,7 +1240,7 @@ impl Tap {
         );
         let path = folder.path().join("decoder");
         fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        set_access(&path, 0o755);
         Self { folder }
     }
 

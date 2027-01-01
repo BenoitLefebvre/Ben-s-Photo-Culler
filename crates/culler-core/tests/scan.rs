@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
@@ -327,6 +328,7 @@ fn a_malformed_shared_sidecar_is_given_to_neither_file() {
     assert_shared_sidecar_refused(dir.path());
 }
 
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 #[test]
 fn an_unreadable_shared_sidecar_is_given_to_neither_file() {
     let dir = folder(&["A.CR3", "A.psd", "A.CR3.xmp"]);
@@ -339,6 +341,7 @@ fn an_unreadable_shared_sidecar_is_given_to_neither_file() {
     }
 }
 
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 #[test]
 fn a_file_that_cannot_be_examined_is_listed_with_the_reason() {
     let dir = folder(&["B.jpg"]);
@@ -392,6 +395,7 @@ fn no_two_photos_share_a_sidecar() {
     assert_eq!(sidecars.len(), photos.len());
 }
 
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 #[test]
 fn unreadable_subfolders_are_skipped() {
     let dir = folder(&["A.jpg", "locked/B.jpg"]);
@@ -411,6 +415,7 @@ fn missing_folder_is_an_error() {
     assert!(subfolders(&dir.path().join("gone")).is_err());
 }
 
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 #[test]
 fn symlinks_show_files_but_are_not_descended() {
     let elsewhere = folder(&["linked.jpg"]);
@@ -427,6 +432,7 @@ fn symlinks_show_files_but_are_not_descended() {
     assert_eq!(names, ["B.jpg", "A.jpg"]);
 }
 
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 #[test]
 fn subfolders_are_visible_folders_sorted_by_name() {
     let dir = folder(&["b/x", "C/x", "a/x", ".hidden/x", "file.jpg"]);

@@ -4,7 +4,7 @@
 //! times.
 
 use std::cell::{Cell, RefCell};
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -360,7 +360,7 @@ mod checks {
         let content: Vec<u8> = (0..3_000_000u32).map(|n| (n % 251) as u8).collect();
         old_file(&a, &content);
         xattr::set(&a, TAGS, b"Red").unwrap();
-        fs::set_permissions(&a, fs::Permissions::from_mode(0o640)).unwrap();
+        crate::access::set_access(&a, 0o640);
         // Later than the change, as after a copy by another app.
         let created = long_ago() + Duration::from_secs(1000);
         let times = with_created(fs::FileTimes::new().set_modified(long_ago()), created);
@@ -933,10 +933,10 @@ fn a_source_in_a_folder_that_cannot_be_written_stays_and_so_does_the_copy() {
     fs::create_dir(&shoot).unwrap();
     let (a, b) = (shoot.join("a.cr3"), folder.path().join("b.cr3"));
     old_file(&a, "photo");
-    fs::set_permissions(&shoot, fs::Permissions::from_mode(0o500)).unwrap();
+    crate::access::set_access(&shoot, 0o500);
     let result = placed(&a, &b).remove_source();
     let renamed = rename_new(&a, &folder.path().join("c.cr3"));
-    fs::set_permissions(&shoot, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::access::set_access(&shoot, 0o700);
     assert!(matches!(result, Err(Problem::Locked)));
     assert_eq!(renamed.unwrap_err().kind(), ErrorKind::PermissionDenied);
     assert_eq!((read(&a), read(&b)), ("photo".into(), "photo".into()));
@@ -1056,9 +1056,9 @@ fn a_missing_folder_counts_more_than_the_error() {
     let problem = || Problem::new(ErrorKind::PermissionDenied.into(), &[folder.path(), &path]);
     assert!(matches!(problem(), Problem::Locked));
     // There, but not to be looked into.
-    fs::set_permissions(&shoot, fs::Permissions::from_mode(0o000)).unwrap();
+    crate::access::set_access(&shoot, 0o000);
     let hidden = problem();
-    fs::set_permissions(&shoot, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::access::set_access(&shoot, 0o700);
     assert!(matches!(hidden, Problem::Locked), "{hidden:?}");
     fs::remove_dir_all(&shoot).unwrap();
     assert!(matches!(problem(), Problem::Gone));

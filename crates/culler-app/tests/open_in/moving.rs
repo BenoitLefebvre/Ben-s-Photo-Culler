@@ -459,10 +459,10 @@ fn with_messages(mac: &Mac, is_cut_off: bool, (width, height): (f32, f32), scale
     window.app().open(folder.clone());
     window.until("the photos", |app| app.library.progress() == (count, count));
     select(&mut window, &["IMG_2100", "IMG_2101"]);
-    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    set_access(&folder, 0o500);
     window.press(Key::Num3);
     window.until("the errors", |app| app.library.errors().len() >= 2);
-    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    set_access(&folder, 0o700);
     // The grid moves to make room.
     window.harness.run_steps(10);
     let names = ["IMG_2102", "IMG_2103"];

@@ -50,15 +50,16 @@ use windows as system;
 #[cfg(target_os = "macos")]
 pub use macos::{
     apps_for, ask_at_end, child_processes, choose_app, choose_folder, end_drag_input, fetch,
-    folders, icon, is_left_out, is_package, is_plain_folder, memory_of, modifiers, name_app,
-    open_in, open_page, pointer, prepare_window, show_in_finder, start_drag, tag_display_p3,
-    title_bar, trash, volumes,
+    folders, for_display, icon, is_left_out, is_package, is_plain_folder, memory_of, modifiers,
+    name_app, open_in, open_page, pointer, prepare_window, show_in_finder, start_drag,
+    tag_display_p3, take_notice, title_bar, trash, volumes,
 };
 
 #[cfg(not(target_os = "macos"))]
 pub use desktop::{
-    child_processes, choose_folder, end_drag_input, fetch, icon, is_package, memory_of, modifiers,
-    name_app, pointer, prepare_window, start_drag, tag_display_p3, title_bar,
+    child_processes, choose_folder, end_drag_input, fetch, for_display, icon, is_package,
+    memory_of, modifiers, name_app, pointer, prepare_window, start_drag, tag_display_p3,
+    take_notice, title_bar,
 };
 #[cfg(not(target_os = "macos"))]
 pub use system::{

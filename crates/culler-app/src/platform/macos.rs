@@ -198,6 +198,15 @@ fn redirect_quit(menu: &NSMenu, handler: &QuitHandler) {
     }
 }
 
+/// The colors of a photo stay as they are: macOS makes those of the display
+/// of them, see `tag_display_p3`.
+pub fn for_display(_: &mut ColorImage) {}
+
+/// The Mac always has its windows for choosing.
+pub fn take_notice() -> Option<String> {
+    None
+}
+
 /// Says that the colors in the window are Display P3, so that macOS converts
 /// them to those of the display. To be called in every frame, because wgpu says
 /// sRGB again whenever the window changes its size.

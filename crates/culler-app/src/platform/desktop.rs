@@ -33,8 +33,62 @@ pub fn prepare_window(
 ) {
 }
 
-/// These systems are not told which colors the window has. See the README.
+/// These systems are not told which colors the window has: see `for_display`.
 pub fn tag_display_p3(_: &eframe::Frame) {}
+
+/// Makes the Display P3 colors of a photo those of a usual display (sRGB),
+/// since these systems show the numbers as they are. What such a display
+/// cannot show becomes the nearest color that it can. The colors of the app
+/// itself stay as written.
+pub fn for_display(image: &mut ColorImage) {
+    use rayon::prelude::*;
+    let tables = &*TABLES;
+    image.pixels_mut().par_iter_mut().for_each(|pixel| {
+        let [r, g, b, a] = pixel.to_array();
+        let light = [r, g, b].map(|value| tables.light[usize::from(value)]);
+        let [r, g, b] = TO_SRGB.map(|row| {
+            let mixed = row[0] * light[0] + row[1] * light[1] + row[2] * light[2];
+            tables.coded[(mixed.clamp(0.0, 1.0) * STEPS as f32 + 0.5) as usize]
+        });
+        *pixel = eframe::egui::Color32::from_rgba_premultiplied(r, g, b, a);
+    });
+}
+
+/// Linear Display P3 to linear sRGB, which have the same white.
+const TO_SRGB: [[f32; 3]; 3] = [
+    [1.224_940_2, -0.224_940_4, 0.0],
+    [-0.042_056_9, 1.042_057_1, 0.0],
+    [-0.019_637_6, -0.078_636_1, 1.098_273_5],
+];
+/// How finely light is told apart before it is written as a number again.
+const STEPS: usize = 4095;
+
+/// Both kinds of colors are written with the same curve.
+struct Tables {
+    light: [f32; 256],
+    coded: Vec<u8>,
+}
+
+static TABLES: std::sync::LazyLock<Tables> = std::sync::LazyLock::new(|| {
+    let to_light = |coded: f32| match coded <= 0.040_45 {
+        true => coded / 12.92,
+        false => ((coded + 0.055) / 1.055).powf(2.4),
+    };
+    let to_coded = |light: f32| match light <= 0.003_130_8 {
+        true => light * 12.92,
+        false => 1.055 * light.powf(1.0 / 2.4) - 0.055,
+    };
+    let mut light = [0.0; 256];
+    for (value, light) in light.iter_mut().enumerate() {
+        *light = to_light(value as f32 / 255.0);
+    }
+    let coded =
+        (0..=STEPS).map(|step| (to_coded(step as f32 / STEPS as f32) * 255.0).round() as u8);
+    Tables {
+        light,
+        coded: coded.collect(),
+    }
+});
 
 /// Only macOS shows a folder as a single file.
 pub fn is_package(_: &Path) -> bool {
@@ -47,7 +101,34 @@ pub fn choose_folder(start: &Path, message: &str, chosen: Chosen) {
     let dialog = rfd::FileDialog::new()
         .set_title(message)
         .set_directory(start);
-    thread::spawn(move || chosen(dialog.pick_folder()));
+    thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let folder = dialog.pick_folder();
+        // Nobody calls a window off this quickly: it never opened. Windows
+        // always has one.
+        if cfg!(target_os = "linux") && folder.is_none() && start.elapsed() < NEVER_SHOWN {
+            *notice() = Some(NO_CHOOSER.to_owned());
+        }
+        chosen(folder);
+    });
+}
+
+/// A window of the system that is called off sooner than this was never there.
+const NEVER_SHOWN: std::time::Duration = std::time::Duration::from_millis(400);
+const NO_CHOOSER: &str = "The window for choosing a folder could not open. It needs \
+    xdg-desktop-portal with a part for files, such as xdg-desktop-portal-gtk, or zenity.";
+static NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn notice() -> std::sync::MutexGuard<'static, Option<String>> {
+    NOTICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What the system could not do since the last call, for the user to read. The
+/// window shows it when it is next drawn.
+pub fn take_notice() -> Option<String> {
+    notice().take()
 }
 
 /// Dragging photos to other apps is left out on these systems: no drag of the
@@ -214,6 +295,34 @@ mod tests {
             ("", false),
         ] {
             assert_eq!(is_github(address), expected, "{address}");
+        }
+    }
+
+    #[test]
+    fn the_colors_of_a_photo_become_those_of_a_usual_display() {
+        use eframe::egui::Color32;
+        let colors = [
+            // Grays stay, as both have the same white.
+            ([0, 0, 0], [0, 0, 0]),
+            ([128, 128, 128], [128, 128, 128]),
+            ([255, 255, 255], [255, 255, 255]),
+            // The reddest of Display P3 is beyond sRGB, and becomes its reddest.
+            ([255, 0, 0], [255, 0, 0]),
+            // The reddest of sRGB, as Display P3 writes it.
+            ([234, 51, 35], [255, 0, 0]),
+            ([200, 100, 50], [215, 93, 31]),
+        ];
+        let pixels = colors.map(|([r, g, b], _)| Color32::from_rgb(r, g, b));
+        let mut image = ColorImage::new([colors.len(), 1], pixels.to_vec());
+        for_display(&mut image);
+        for (pixel, (from, expected)) in image.pixels().iter().zip(colors) {
+            let [r, g, b, _] = pixel.to_array();
+            let near = |a: u8, b: u8| a.abs_diff(b) <= 2;
+            assert!(
+                near(r, expected[0]) && near(g, expected[1]) && near(b, expected[2]),
+                "{from:?} became {:?}, not {expected:?}",
+                [r, g, b]
+            );
         }
     }
 

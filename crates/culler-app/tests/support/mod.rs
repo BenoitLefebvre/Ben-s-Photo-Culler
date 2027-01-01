@@ -1,12 +1,12 @@
 //! Folders of made-up photos, and a stand-in for the window.
 #![allow(dead_code, unused_imports)]
 
+mod access;
 pub mod exif;
 pub mod sharp;
 
 pub use std::collections::HashMap;
 pub use std::fs;
-pub use std::os::unix::fs::PermissionsExt;
 pub use std::path::{Path, PathBuf};
 pub use std::sync::Arc;
 pub use std::time::{Duration, Instant};
@@ -24,6 +24,35 @@ pub use tempfile::TempDir;
 /// Far longer than anything here takes, so that a busy machine is no failure.
 pub const LIMIT: Duration = Duration::from_secs(60);
 pub const DECODER: &str = env!("CARGO_BIN_EXE_culler-decoder");
+pub use access::{die, has_died, set_access, try_set_access};
+
+/// Puts the decoder itself at `path`.
+pub fn put_decoder(path: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(DECODER, path).unwrap();
+    #[cfg(not(unix))]
+    fs::copy(DECODER, path).map(drop).unwrap();
+}
+
+/// What a stand-in for the decoder is called in its folder.
+pub const STAND_IN: &str = if cfg!(windows) {
+    "decoder.exe"
+} else {
+    "decoder"
+};
+
+/// Puts a program into `folder` that stands in for the decoder, see
+/// `src/bin/culler-stand-in.rs` for the ways it has.
+pub fn stand_in(folder: &Path, way: &str, what: &str) -> PathBuf {
+    let path = folder.join(STAND_IN);
+    fs::copy(env!("CARGO_BIN_EXE_culler-stand-in"), &path).unwrap();
+    fs::write(
+        folder.join("stand-in.txt"),
+        format!("{way}\n{DECODER}\n{what}\n"),
+    )
+    .unwrap();
+    path
+}
 pub const RED: [u8; 3] = [200, 40, 40];
 pub const BLUE: [u8; 3] = [40, 40, 200];
 pub const CROP: &str = r#"crs:HasCrop="True" crs:CropLeft="0" crs:CropTop="0" crs:CropRight="0.5" crs:CropBottom="1" crs:CropAngle="0""#;
@@ -96,14 +125,7 @@ pub struct Gate {
 
 impl Gate {
     pub fn new() -> Self {
-        let folder = tempfile::tempdir().unwrap();
-        let script = format!(
-            // A test that failed takes the folder along.
-            "#!/bin/sh\nwhile [ ! -e '{0}/open' ]; do [ -d '{0}' ] || exit; sleep 0.02; done\n\
-             exec '{DECODER}'\n",
-            folder.path().display()
-        );
-        Self::with_script(folder, &script)
+        Self::with_plan("start", "")
     }
 
     /// Only photos in full size wait at this gate.
@@ -122,29 +144,17 @@ impl Gate {
     }
 
     fn for_requests(what: u8) -> Self {
-        let folder = tempfile::tempdir().unwrap();
-        // A request is its length (u32), its number (u64) and then what is wanted.
-        let script = format!(
-            "#!/bin/sh\n\
-             perl -e '$| = 1; while (read(STDIN, $size, 4) == 4) {{\n\
-             read STDIN, $_, unpack(\"V\", $size);\n\
-             while (ord(substr $_, 8) == {what} && ! -e \"{0}/open\") {{\n\
-             exit unless -d \"{0}\"; select undef, undef, undef, 0.02 }}\n\
-             print $size, $_ }}' | '{DECODER}'\n",
-            folder.path().display()
-        );
-        Self::with_script(folder, &script)
+        Self::with_plan("kind", &what.to_string())
     }
 
-    fn with_script(folder: TempDir, script: &str) -> Self {
-        let path = folder.path().join("decoder");
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    fn with_plan(way: &str, what: &str) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        stand_in(folder.path(), way, what);
         Self { folder }
     }
 
     pub fn decoder(&self) -> PathBuf {
-        self.folder.path().join("decoder")
+        self.folder.path().join(STAND_IN)
     }
 
     pub fn open(&self) {
@@ -160,18 +170,12 @@ pub struct Recorder {
 impl Recorder {
     pub fn new() -> Self {
         let folder = tempfile::tempdir().unwrap();
-        let script = format!(
-            "#!/bin/sh\ntee -a '{}' | '{DECODER}'\n",
-            folder.path().join("requests").display()
-        );
-        let path = folder.path().join("decoder");
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        stand_in(folder.path(), "record", "");
         Self { folder }
     }
 
     pub fn decoder(&self) -> PathBuf {
-        self.folder.path().join("decoder")
+        self.folder.path().join(STAND_IN)
     }
 
     /// How often it was asked about files whose path contains `name`: for the

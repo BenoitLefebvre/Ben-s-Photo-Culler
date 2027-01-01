@@ -1,7 +1,12 @@
 //! The culling application, as a library so that its parts can be tested.
 
 #![deny(unsafe_code)]
+// Tests that are left out on Windows leave what they used behind.
+#![cfg_attr(all(test, not(unix)), allow(unused_imports, dead_code))]
 
+#[cfg(test)]
+#[path = "../tests/support/access.rs"]
+mod access;
 pub mod app;
 pub mod bench;
 mod cache;
@@ -34,4 +39,5 @@ pub mod unsaved;
 pub mod update;
 mod watch;
 mod wheel;
+pub mod words;
 pub mod zoom;

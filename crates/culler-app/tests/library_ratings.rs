@@ -53,8 +53,7 @@ fn a_failed_save_restores_the_rating_and_says_so() {
     app.until_on_disk(&sidecar_a, 3);
     app.until_on_disk(&fixture.path("b.xmp"), 3);
     let permissions = |mode| {
-        let mode = fs::Permissions::from_mode(mode);
-        fs::set_permissions(fixture.folder.path(), mode).unwrap();
+        set_access(fixture.folder.path(), mode);
     };
     permissions(0o555);
     app.library.mark(&ids[..1], rate(5));
@@ -511,7 +510,7 @@ fn undo_waits_for_a_decoder_to_say_what_was_there() {
     app.library.redo();
     app.library.redo();
 
-    std::os::unix::fs::symlink(DECODER, &decoder).unwrap();
+    put_decoder(&decoder);
     app.library.refocused();
     app.loaded(2);
     app.until("the metadata", |library| {
@@ -771,8 +770,7 @@ fn a_failed_change_that_is_saved_later_is_not_lost() {
     let mut app = fixture.open();
     let ids = app.loaded(1);
     let permissions = |mode| {
-        let mode = fs::Permissions::from_mode(mode);
-        fs::set_permissions(fixture.folder.path(), mode).unwrap();
+        set_access(fixture.folder.path(), mode);
     };
     permissions(0o555);
     let both = Change {
@@ -803,8 +801,7 @@ fn a_label_that_could_not_be_removed_is_named() {
         let mut app = fixture.open();
         let ids = app.loaded(1);
         let permissions = |mode| {
-            let mode = fs::Permissions::from_mode(mode);
-            fs::set_permissions(fixture.folder.path(), mode).unwrap();
+            set_access(fixture.folder.path(), mode);
         };
         permissions(0o555);
         app.library.mark(&ids, change.clone());

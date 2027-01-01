@@ -138,13 +138,13 @@ fn a_temporary_file_that_stays_keeps_the_journal() {
     let out = desk.output();
     let tools = tools(move |moment, _| {
         if moment == Moment::Copied {
-            fs::set_permissions(&out, fs::Permissions::from_mode(0o555)).unwrap();
+            crate::access::set_access(&out, 0o555);
             return Err(io::Error::other("failed"));
         }
         Ok(())
     });
     let (outcome, _) = desk.carry_out(&plan, &tools);
-    fs::set_permissions(desk.output(), fs::Permissions::from_mode(0o755)).unwrap();
+    crate::access::set_access(desk.output(), 0o755);
     assert_eq!(names(&desk.output()).len(), 1);
     assert!(outcome.needs_repair);
     let repaired = repair_with(&desk.journal(), &plain());
@@ -642,6 +642,7 @@ fn originals_that_somebody_else_removes_leave_no_empty_list() {
     assert_eq!(files(&desk.output()).len(), 3);
 }
 
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 /// The drive lists the old name in another form of accents than the new name,
 /// which the user has typed and with which the empty file was made.
 #[test]
@@ -908,6 +909,7 @@ fn a_rating_during_a_copy_that_the_drive_cut_off_blames_nothing() {
     }
 }
 
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 #[test]
 #[ignore = "attaches disk images"]
 fn a_rating_during_a_copy_to_a_drive_that_is_unplugged_blames_nothing() {

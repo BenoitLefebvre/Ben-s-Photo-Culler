@@ -476,8 +476,7 @@ fn sidecars_that_could_not_be_read_are_read_again_on_focus() {
     let fixture = Fixture::with(&["a.png"]);
     let sidecar_a = fixture.write("a.xmp", sidecar(r#"xmp:Rating="2""#));
     let permissions = |mode| {
-        let mode = fs::Permissions::from_mode(mode);
-        fs::set_permissions(&sidecar_a, mode).unwrap();
+        set_access(&sidecar_a, mode);
     };
     permissions(0o000);
     let mut app = fixture.open_with(LibraryConfig {
@@ -498,8 +497,7 @@ fn a_warning_about_a_sidecar_that_never_existed_goes_on_focus() {
     let mut app = fixture.open();
     let id = app.loaded(1)[0];
     let permissions = |mode| {
-        let mode = fs::Permissions::from_mode(mode);
-        fs::set_permissions(fixture.folder.path(), mode).unwrap();
+        set_access(fixture.folder.path(), mode);
     };
     permissions(0o555);
     app.library.mark(&[id], rate(5));
@@ -522,14 +520,7 @@ fn a_photo_on_which_the_decoder_fails_is_tried_once_more() {
     let gate = tempfile::tempdir().unwrap();
     let (broken, tries) = (gate.path().join("broken"), gate.path().join("tries"));
     fs::write(&broken, "").unwrap();
-    let decoder = gate.path().join("decoder");
-    let script = format!(
-        "#!/bin/sh\nif [ -e '{0}' ]; then echo >> '{1}'; head -c 18 | '{DECODER}'; head -c 1 > /dev/null; exit 1; fi\nexec '{DECODER}'\n",
-        broken.display(),
-        tries.display()
-    );
-    fs::write(&decoder, script).unwrap();
-    fs::set_permissions(&decoder, fs::Permissions::from_mode(0o755)).unwrap();
+    let decoder = stand_in(gate.path(), "broken", "");
     let mut app = fixture.open_with(LibraryConfig {
         decoder,
         workers: 1,
@@ -598,7 +589,7 @@ fn a_decoder_that_does_not_start_is_one_fault_of_the_app() {
         assert_eq!(app.photo(id).problem, None);
     }
     assert!(app.library.errors().is_empty());
-    std::os::unix::fs::symlink(DECODER, &decoder).unwrap();
+    put_decoder(&decoder);
     app.library.refocused();
     app.grid(ids[0]);
     app.loaded(2);

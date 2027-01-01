@@ -14,6 +14,7 @@ pub use crate::numbers::{count, plural};
 use crate::quit::{Left, Quit};
 use crate::theme;
 use crate::tree::PRIVACY_HINT;
+use crate::words::said;
 
 /// What work on files and the controls need of the bar. The numbers get the rest,
 /// but at least this part.
@@ -63,8 +64,9 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
                     }
                 };
             }
-            let text = RichText::new(text).color(theme::WEAK_TEXT);
-            ui.add(Label::new(text).truncate()).on_hover_text(tip);
+            let text = RichText::new(said(&text)).color(theme::WEAK_TEXT);
+            ui.add(Label::new(text).truncate())
+                .on_hover_text(said(&tip));
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             views::size(ui, app);
@@ -391,7 +393,8 @@ pub fn list(ui: &mut Ui, name: &str, lines: &[String], rows: usize) {
         .auto_shrink([false, true])
         .show_rows(ui, row, lines.len(), |ui, rows| {
             for line in &lines[rows] {
-                ui.add(Label::new(line).extend()).on_hover_text(line);
+                let line = said(line);
+                ui.add(Label::new(&line).extend()).on_hover_text(&line);
             }
         });
 }
@@ -407,8 +410,8 @@ pub fn quit_dialog(ui: &mut Ui, app: &mut CullerApp) {
     modal.show(ui.ctx(), |ui| {
         ui.set_width(380.0);
         let mut text = |title: &str, text: &str| {
-            ui.heading(title);
-            ui.add(Label::new(RichText::new(text).color(theme::WEAK_TEXT)).wrap());
+            ui.heading(said(title));
+            ui.add(Label::new(RichText::new(said(text)).color(theme::WEAK_TEXT)).wrap());
             ui.add_space(8.0);
         };
         match app.quit {

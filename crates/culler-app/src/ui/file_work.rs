@@ -12,6 +12,7 @@ use super::status::{self, count, plural};
 use crate::app::CullerApp;
 use crate::library::FileProgress;
 use crate::theme;
+use crate::words::said;
 
 const BAR: f32 = 72.0;
 /// More text about work that was cut off is scrolled.
@@ -50,9 +51,9 @@ fn going_on(ui: &mut Ui, app: &mut CullerApp, progress: &FileProgress) {
         ),
     };
     let text = if progress.is_stopping { now } else { "Stop" };
-    let button = Button::new(text).small();
+    let button = Button::new(said(text)).small();
     let button = ui.add_enabled(!progress.is_stopping, button);
-    if button.on_hover_text(tip).clicked() {
+    if button.on_hover_text(said(tip)).clicked() {
         app.library.stop_files();
     }
     let (done, all) = progress.photos;
@@ -75,7 +76,7 @@ fn going_on(ui: &mut Ui, app: &mut CullerApp, progress: &FileProgress) {
         ),
         _ => format!("{} of {}", count(done), count(all)),
     };
-    ui.label(text);
+    ui.label(said(&text));
     text_beside(ui, &progress.text);
 }
 
@@ -108,7 +109,7 @@ fn ended(ui: &mut Ui, app: &mut CullerApp, text: &str) {
         }
         let button = ui.add_enabled(left <= 0.0, Button::new("Undo").small());
         // The second click of a double-click is no answer to a question.
-        if status::is_clicked(&button.on_hover_text("Take this back (Cmd+Z)")) {
+        if status::is_clicked(&button.on_hover_text(said("Take this back (Cmd+Z)"))) {
             app.undo_file_work();
         }
     }
@@ -118,7 +119,7 @@ fn ended(ui: &mut Ui, app: &mut CullerApp, text: &str) {
 /// Takes what room is left.
 fn text_beside(ui: &mut Ui, text: &str) {
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        ui.add(Label::new(text).truncate());
+        ui.add(Label::new(said(text)).truncate());
     });
 }
 
@@ -140,7 +141,7 @@ pub fn leftover_buttons(ui: &mut Ui, app: &CullerApp, lines: &[String]) -> Optio
             decision = Some(Leftover::Repair);
         }
     }
-    let button = ui.button("Show in Finder");
+    let button = ui.button(said("Show in Finder"));
     if status::is_clicked(&button.on_hover_text("Show where the files are now")) {
         decision = Some(Leftover::Show);
     }
@@ -172,7 +173,7 @@ pub fn leftover(ui: &mut Ui, app: &CullerApp, lines: &[String]) {
     {
         text += &format!(" The note about it is kept in “{}”.", folder.display());
     }
-    ui.add(Label::new(RichText::new(text).color(theme::WEAK_TEXT)).wrap());
+    ui.add(Label::new(RichText::new(said(&text)).color(theme::WEAK_TEXT)).wrap());
 }
 
 /// Copies the names of all photos that the last work has not done: a line about

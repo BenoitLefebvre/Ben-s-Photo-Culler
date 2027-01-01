@@ -348,13 +348,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_folder_that_may_not_be_read_is_not_missing() {
-        use std::os::unix::fs::PermissionsExt;
         let volume = tempfile::tempdir().unwrap();
         let folder = volume.path().join("a");
         fs::create_dir_all(folder.join("b")).unwrap();
-        fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+        crate::access::set_access(&folder, 0o000);
         assert_eq!(look(&folder, volume.path()), Answer::There);
         assert_eq!(look(&folder.join("b"), volume.path()), Answer::Refused);
-        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::access::set_access(&folder, 0o755);
     }
 }

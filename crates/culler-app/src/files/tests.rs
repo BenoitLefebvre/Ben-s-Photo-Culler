@@ -3,6 +3,8 @@
 
 #[path = "../../tests/support/drive.rs"]
 pub(crate) mod drive;
+// It ends a process with a signal of unix.
+#[cfg(unix)]
 mod kill;
 mod left;
 mod probe;
@@ -10,7 +12,8 @@ mod probe;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{PermissionsExt, symlink};
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -718,6 +721,7 @@ fn a_panic_is_reported_and_loses_nothing() {
     assert_eq!(files(&desk.input()).len(), 9);
 }
 
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 #[test]
 fn what_cannot_work_is_found_while_preparing() {
     let desk = Desk::new(&["a", "b"]);
@@ -736,9 +740,9 @@ fn what_cannot_work_is_found_while_preparing() {
     let link = desk.path().join("link");
     symlink(desk.input(), &link).unwrap();
     assert!(problem(&link).contains("already in"));
-    fs::set_permissions(desk.output(), fs::Permissions::from_mode(0o555)).unwrap();
+    crate::access::set_access(desk.output(), 0o555);
     assert!(problem(&desk.output()).contains("locked"));
-    fs::set_permissions(desk.output(), fs::Permissions::from_mode(0o755)).unwrap();
+    crate::access::set_access(desk.output(), 0o755);
 
     let sidecar = desk.input().join("a.xmp");
     lock(&sidecar, true);

@@ -59,10 +59,8 @@ fn helpers_end_with_their_window_and_are_not_started_again_and_again() {
     // One that never works. Each photo asks for its metadata and images once,
     // however long the window shows it.
     let folder = tempfile::tempdir().unwrap();
-    let (program, starts) = (folder.path().join("decoder"), folder.path().join("starts"));
-    let script = format!("#!/bin/sh\necho >> '{}'\nexit 1\n", starts.display());
-    fs::write(&program, script).unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let starts = folder.path().join("starts");
+    let program = stand_in(folder.path(), "fail", "");
     let mut config = fixture.window_config();
     config.library.decoder = program;
     let mut window = fixture.window_with(config);

@@ -184,16 +184,7 @@ fn the_photos_shown_left_and_selected_can_be_read_beside_work_on_files() {
 /// A decoder that gets no request about the photo `name` while its folder is there.
 fn stuck_at(name: &str) -> (tempfile::TempDir, PathBuf) {
     let folder = tempfile::tempdir().unwrap();
-    let at = folder.path().display();
-    let script = format!(
-        "#!/bin/sh\n\
-         perl -e '$| = 1; while (sysread STDIN, $_, 65536) {{\n\
-         if (/\\Q{name}\\E/) {{ select undef, undef, undef, 0.02 while -d \"{at}\"; }}\n\
-         print; }}' | '{DECODER}'\n"
-    );
-    let path = folder.path().join("decoder");
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = stand_in(folder.path(), "name", name);
     (folder, path)
 }
 
@@ -256,7 +247,6 @@ fn work_that_was_stopped_before_its_first_photo_offers_no_undo() {
 
 #[test]
 fn work_in_which_all_failed_offers_no_undo() {
-    use std::os::unix::fs::PermissionsExt;
     let fixture = many(3);
     let mut window = loaded(&fixture, 3);
     let all = ids(&mut window);
@@ -264,10 +254,10 @@ fn work_in_which_all_failed_offers_no_undo() {
     until_done(&mut window);
     let folder = fixture.folder.path();
     let plan = plan(&mut window, &all, renaming_to_r(&all));
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o555)).unwrap();
+    set_access(folder, 0o555);
     window.app().library.run_files(plan);
     until_done(&mut window);
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+    set_access(folder, 0o755);
     assert!(has(&window, "0 of 3 photos renamed. 3 were not."));
     assert!(!has_undo(&window));
     assert_eq!(names(&fixture, "q"), 3);

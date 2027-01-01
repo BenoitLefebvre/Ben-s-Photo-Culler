@@ -10,6 +10,7 @@ use culler_app::files::{How, Order, Outcome, Prepared};
 use culler_app::library::UndoHint;
 use culler_core::Correction;
 use culler_core::files::OnClash;
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 use drive::Drive;
 use support::*;
 
@@ -807,6 +808,7 @@ fn an_undo_stopped_in_the_middle_can_go_on_and_be_redone() {
     assert_eq!(target.names().len(), COUNT);
 }
 
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 /// exFAT lists accented names in another form than they were given, and paths
 /// that differ in case only are the same there.
 #[test]
@@ -937,6 +939,7 @@ fn photos_that_move_get_the_clock_correction_of_their_folder() {
     assert_eq!(app.library.next_undo(), None);
 }
 
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 /// exFAT keeps only hundredths of a second, and lists the name in another form.
 /// The photo must be found in the list all the same.
 #[test]

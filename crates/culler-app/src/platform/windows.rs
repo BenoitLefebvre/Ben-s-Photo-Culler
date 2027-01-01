@@ -1,4 +1,5 @@
 //! Windows 10 and later.
+#![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -444,7 +445,12 @@ impl IFileOperationProgressSink_Impl for Watch_Impl {
         Ok(())
     }
 
-    /// The one place where a delete for good can still be stopped.
+    /// The one place where a delete for good can still be stopped. Microsoft
+    /// writes that an error here cancels the delete, and names the flag
+    /// "Recycle on file delete, if possible"; that the flag is missing when
+    /// there is no Recycle Bin is not written there. A test on the runner
+    /// shows it for a drive whose Recycle Bin is switched off, and the kind of
+    /// the drive is asked first for the rest.
     fn PreDeleteItem(&self, flags: u32, _: Ref<IShellItem>) -> windows::core::Result<()> {
         if flags & RECYCLE == 0 {
             self.refused.set(true);
@@ -566,21 +572,25 @@ pub fn trash(file: &Path) -> Result<PathBuf, String> {
 }
 
 fn is_on_fixed_drive(file: &Path) -> bool {
-    let Ok(file) = wide(file) else {
-        return false;
-    };
+    // SAFETY: the string ends with a zero.
+    root_of(file).is_some_and(|root| unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == FIXED)
+}
+
+/// Where the drive of `file` begins, with a zero at its end.
+fn root_of(file: &Path) -> Option<[u16; 512]> {
+    let file = wide(file).ok()?;
     let mut root = [0; 512];
     // SAFETY: the string ends with a zero, and the buffer is as long as
     // Windows is told.
-    unsafe {
-        GetVolumePathNameW(PCWSTR(file.as_ptr()), &mut root).is_ok()
-            && GetDriveTypeW(PCWSTR(root.as_ptr())) == FIXED
-    }
+    unsafe { GetVolumePathNameW(PCWSTR(file.as_ptr()), &mut root) }.ok()?;
+    Some(root)
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
+
+    use windows::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
 
     use super::*;
 
@@ -592,7 +602,7 @@ mod tests {
         let file = folder.path().join("made up for the test.cr3");
         fs::write(&file, "photo").unwrap();
         let answer = trash(&file);
-        if answer.as_deref() == Err(NO_TRASH) {
+        if answer.as_ref().is_err_and(|reason| reason == NO_TRASH) {
             // The folder for temporary files is on a drive without one.
             assert!(file.exists());
             return;
@@ -602,6 +612,58 @@ mod tests {
             Err("“made up for the test.cr3” is in the Recycle Bin.".to_owned())
         );
         assert!(!file.exists());
+    }
+
+    const BIN_OFF: &str = "CULLER_TEST_BIN_OFF";
+    const CHILD: &str = "platform::windows::tests::child";
+
+    /// "Don't move files to the Recycle Bin" in the settings of a drive. Only
+    /// on the runner, because it changes that setting for a moment; in a
+    /// process of its own, because the shell may read it only once.
+    #[test]
+    fn a_drive_whose_recycle_bin_is_off_keeps_its_file() {
+        if std::env::var_os("GITHUB_ACTIONS").is_none() {
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("made up for the test.cr3");
+        fs::write(&file, "photo").unwrap();
+        let root = root_of(&file).unwrap();
+        let mut name = [0; 64];
+        // SAFETY: the root ends with a zero, and the buffer is as long as
+        // Windows is told.
+        unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut name) }.unwrap();
+        let name = String::from_utf16_lossy(&name);
+        let id = &name[name.find('{').unwrap()..=name.find('}').unwrap()];
+        let key = format!(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{id}"
+        );
+        let set = |value: &str| {
+            let output = std::process::Command::new("reg")
+                .args(["add", &key, "/v", "NukeOnDelete", "/t", "REG_DWORD"])
+                .args(["/d", value, "/f"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        set("1");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CHILD, "--test-threads=1", "--nocapture"])
+            .env(BIN_OFF, &file)
+            .output()
+            .unwrap();
+        set("0");
+        assert!(file.exists(), "deleted for good: {output:?}");
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// Not a test of its own: the process of the test above.
+    #[test]
+    fn child() {
+        let Some(file) = std::env::var_os(BIN_OFF) else {
+            return;
+        };
+        assert_eq!(trash(Path::new(&file)), Err(NO_TRASH.to_owned()));
     }
 
     #[test]

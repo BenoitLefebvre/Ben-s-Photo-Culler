@@ -1004,7 +1004,7 @@ fn half_a_pair_from_the_trash_keeps_its_rating_in_the_filmstrip() {
             let (place, taken) = (desk.trash.clone(), AtomicUsize::new(0));
             config.library.trash = TrashCan::new(move |file| {
                 if taken.fetch_add(1, Ordering::SeqCst) == count {
-                    fs::set_permissions(&place, fs::Permissions::from_mode(0o500)).unwrap();
+                    set_access(&place, 0o500);
                     return Err("It is in use.".to_owned());
                 }
                 let to = place.join(file.file_name().unwrap());
@@ -1035,7 +1035,7 @@ fn half_a_pair_from_the_trash_keeps_its_rating_in_the_filmstrip() {
                     stars = 3;
                 }
             }
-            fs::set_permissions(&desk.trash, fs::Permissions::from_mode(0o700)).unwrap();
+            set_access(&desk.trash, 0o700);
             // It is noticed without a click, too.
             if window.app().library.leftover().is_some() {
                 window.app().library.repair_files();
@@ -1521,6 +1521,7 @@ fn a_rating_given_just_before_goes_along() {
     assert_eq!(rating, Some(Rating::Stars(3)));
 }
 
+#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
 #[test]
 fn the_photos_own_folder_is_no_destination_however_it_is_reached() {
     let desk = four();

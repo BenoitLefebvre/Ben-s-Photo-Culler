@@ -1,7 +1,5 @@
 //! Kills the work at every moment, in a process of its own, and repairs it.
 
-use std::process;
-
 use super::*;
 
 use super::drive::Drive;
@@ -17,7 +15,7 @@ fn deadly(moment: usize) -> Tools {
     let count = Arc::new(AtomicUsize::new(0));
     let tick = move || {
         if count.fetch_add(1, Ordering::Relaxed) == moment {
-            process::abort();
+            crate::access::die();
         }
     };
     let after_trash = tick.clone();
@@ -101,7 +99,7 @@ fn run_child(folder: &Path, work: &str, moment: usize) -> bool {
         .env(MOMENT, moment.to_string())
         .output()
         .unwrap();
-    let is_killed = std::os::unix::process::ExitStatusExt::signal(&output.status).is_some();
+    let is_killed = crate::access::has_died(output.status);
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(is_killed || output.status.success(), "{text}");
     assert!(is_killed || text.contains("1 passed"), "{text}");

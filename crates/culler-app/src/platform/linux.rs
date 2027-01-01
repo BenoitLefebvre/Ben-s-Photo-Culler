@@ -196,7 +196,7 @@ pub fn apps_for(files: &[PathBuf]) -> Vec<App> {
             }
         }
     }
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps.sort_by_key(|app| app.name.to_lowercase());
     apps.dedup_by(|a, b| a.name == b.name);
     apps
 }

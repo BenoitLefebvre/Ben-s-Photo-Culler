@@ -17,6 +17,8 @@ use crate::jobs::Finished;
 use crate::library::LibraryConfig;
 use crate::watch::Changes;
 
+// It locks folders by the permissions of unix.
+#[cfg(unix)]
 mod burst;
 mod edges;
 mod held;

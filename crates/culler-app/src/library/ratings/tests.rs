@@ -1,5 +1,4 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, unbounded};
@@ -74,12 +73,10 @@ fn an_outdated_result_is_what_a_failure_goes_back_to() {
     fixture.ratings.handle(loaded);
     fixture.rate(3);
     let first = [fixture.next(), fixture.next()];
-    let mode = fs::Permissions::from_mode(0o555);
-    fs::set_permissions(fixture.folder.path(), mode).unwrap();
+    crate::access::set_access(fixture.folder.path(), 0o555);
     fixture.rate(5);
     let failed = fixture.next();
-    let mode = fs::Permissions::from_mode(0o755);
-    fs::set_permissions(fixture.folder.path(), mode).unwrap();
+    crate::access::set_access(fixture.folder.path(), 0o755);
     for event in first {
         fixture.ratings.handle(event);
         assert_eq!(fixture.shown(), Some(Rating::Stars(5)));
@@ -580,7 +577,7 @@ fn a_photo_whose_rating_could_not_be_saved_can_move() {
     let mut fixture = listed(1);
     fixture.settle();
     let folder = fixture.folder.path().to_owned();
-    let allow = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    let allow = |mode| crate::access::set_access(&folder, mode);
     allow(0o555);
     fixture.rate(4);
     fixture.freeze();
@@ -747,8 +744,7 @@ fn what_was_given_for_two_files_is_not_tried_again() {
             let mut fixture = listed(1);
             fixture.settle();
             let folder = fixture.folder.path().to_owned();
-            let allow =
-                |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+            let allow = |mode| crate::access::set_access(&folder, mode);
             allow(0o555);
             fixture.rate(4);
             if is_settled {

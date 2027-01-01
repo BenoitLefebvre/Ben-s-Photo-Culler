@@ -216,10 +216,11 @@ impl Textures {
             return;
         }
         self.has_refined = true;
-        let pixels = match fine {
+        let mut pixels = match fine {
             Fine::Middle => middle(&image),
             Fine::Whole => color_image(&image, false),
         };
+        crate::platform::for_display(&mut pixels);
         self.uploaded += size_of_val(pixels.pixels());
         let entry = Entry {
             texture: ctx.load_texture("photo", pixels, TextureOptions::LINEAR),
@@ -289,7 +290,8 @@ impl Textures {
             ctx.request_repaint();
             return earlier;
         }
-        let pixels = color_image(&image, kind == Kind::Half);
+        let mut pixels = color_image(&image, kind == Kind::Half);
+        crate::platform::for_display(&mut pixels);
         self.uploaded += size_of_val(pixels.pixels());
         let texture = ctx.load_texture("photo", pixels, TextureOptions::LINEAR);
         let entry = Entry {

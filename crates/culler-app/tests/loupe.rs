@@ -709,10 +709,10 @@ fn the_percentage_does_not_cover_what_was_not_saved() {
     window.press(Key::F);
     window.harness.set_size(vec2(600.0, 500.0));
     let folder = fixture.folder.path();
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+    set_access(folder, 0o500);
     window.press(Key::Num3);
     window.until("the error", |app| !app.library.errors().is_empty());
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    set_access(folder, 0o700);
     let at = view(&mut window).rect().center();
     window.harness.hover_at(at);
     window.harness.run_steps(8);
@@ -1056,10 +1056,10 @@ fn a_rating_that_is_not_saved_is_mentioned_in_full_screen() {
     let mut window = opened(&fixture, 5);
     window.press(Key::F);
     let folder = fixture.folder.path();
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+    set_access(folder, 0o500);
     window.press(Key::Num3);
     window.until("the error", |app| !app.library.errors().is_empty());
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    set_access(folder, 0o700);
     window.harness.run_steps(2);
     window
         .harness
@@ -1451,10 +1451,10 @@ fn messages_do_not_cover_each_other() {
     window.press(Key::ArrowRight);
     window.press(Key::F);
     let folder = fixture.folder.path();
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+    set_access(folder, 0o500);
     window.press(Key::Num3);
     window.until("the error", |app| !app.library.errors().is_empty());
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    set_access(folder, 0o700);
     // Narrow, as with a long name in a wider window.
     window.harness.set_size(vec2(700.0, 500.0));
     window.press(Key::ArrowRight);
@@ -1525,7 +1525,7 @@ fn full_screen_tells_that_the_settings_are_not_saved() {
     let file = fixture.settings_file();
     let folder = file.parent().unwrap();
     fs::create_dir_all(folder).unwrap();
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+    set_access(folder, 0o500);
     window.app().settings.keeps_zoom = true;
     let start = Instant::now();
     while window.harness.query_by_label_contains("settings").is_none() {
@@ -1536,7 +1536,7 @@ fn full_screen_tells_that_the_settings_are_not_saved() {
         window.harness.run_steps(1);
         std::thread::sleep(Duration::from_millis(20));
     }
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    set_access(folder, 0o700);
 }
 
 // To look at, and to measure
@@ -1655,10 +1655,10 @@ fn frames_of_real_photos() {
         save(&mut window, "09-full-screen-bar");
         window.harness.hover_at(pos2(size.x / 2.0, size.y / 2.0));
         let folder = fixture.folder.path();
-        fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+        set_access(folder, 0o500);
         window.press(Key::Num5);
         window.until("the error", |app| !app.library.errors().is_empty());
-        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        set_access(folder, 0o700);
         window.press(Key::Num4);
         window.press(Key::ArrowLeft);
         settled(&mut window);

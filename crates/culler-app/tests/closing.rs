@@ -102,12 +102,12 @@ fn ratings_lost_on_the_way_out_are_reported_at_the_next_start() {
     let mut window = fixture.loaded_window(2);
     window.press(Key::ArrowRight);
     let folder = fixture.folder.path();
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+    set_access(folder, 0o500);
     // The app is ended before the window hears that this fails.
     window.harness.key_press(Key::Num3);
     window.harness.step();
     window.app().on_exit();
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    set_access(folder, 0o700);
     drop(window);
 
     let mut window = fixture.window();
@@ -129,7 +129,7 @@ fn the_note_names_every_photo_and_what_it_lost() {
     let fixture = Fixture::with(&["a.jpg", "b.jpg"]);
     let mut window = fixture.loaded_window(2);
     let folder = fixture.folder.path();
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+    set_access(folder, 0o500);
     window.press(Key::ArrowRight);
     window.press(Key::Num3);
     window.until("the error", |app| !app.library.errors().is_empty());
@@ -138,7 +138,7 @@ fn the_note_names_every_photo_and_what_it_lost() {
     window.harness.key_press(Key::Num6);
     window.harness.step();
     window.app().on_exit();
-    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    set_access(folder, 0o700);
     let note = fs::read_to_string(fixture.config.path().join("unsaved.txt")).unwrap();
     let lines: Vec<_> = note.lines().collect();
     assert_eq!(lines.len(), 2, "{note}");
@@ -338,7 +338,7 @@ fn a_rating_left_behind_on_the_way_out_is_told_at_the_next_start() {
 
 fn allow(folder: &Path, is_allowed: bool) {
     let mode = if is_allowed { 0o700 } else { 0o500 };
-    fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+    set_access(folder, mode);
 }
 
 /// What was asked at the end.
@@ -497,7 +497,7 @@ fn the_note_of_an_earlier_run_outlives_one_that_cannot_be_written() {
         let fixture = Fixture::with(&["a.jpg"]);
         let file = fixture.config.path().join("unsaved.txt");
         fs::write(&file, "of an earlier run").unwrap();
-        let mode = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        let mode = |mode| set_access(&file, mode);
         mode(if is_readable { 0o600 } else { 0o000 });
         // There is room for a new one the second time, but not without the old one.
         let (window, asked) = with_lost(&fixture, |number, _, notes| match number {

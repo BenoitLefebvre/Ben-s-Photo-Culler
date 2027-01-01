@@ -11,7 +11,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::os::unix::fs::PermissionsExt;
 use std::time::SystemTime;
 
 use culler_xmp::Label;
@@ -301,7 +300,7 @@ impl Burst {
 
     fn open_trash(&self) {
         let trash = self.desk.path(".Trash");
-        let _ = fs::set_permissions(trash, fs::Permissions::from_mode(0o755));
+        let _ = crate::access::try_set_access(trash, 0o755);
     }
 
     fn is_trash_closed(&self) -> bool {
@@ -332,8 +331,7 @@ impl Burst {
         }
         if self.desk.path(".Trash").exists() && self.is_wrong(3) {
             self.log("the Trash is closed");
-            let closed = fs::Permissions::from_mode(0o000);
-            fs::set_permissions(self.desk.path(".Trash"), closed).unwrap();
+            crate::access::set_access(self.desk.path(".Trash"), 0o000);
         }
         false
     }

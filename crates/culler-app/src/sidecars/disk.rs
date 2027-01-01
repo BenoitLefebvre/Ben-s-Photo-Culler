@@ -528,6 +528,7 @@ mod tests {
     use culler_xmp::{Label, Rating};
 
     use super::*;
+    #[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
     use crate::files::tests::drive::Drive;
 
     const FIVE: Change = Change {
@@ -884,6 +885,7 @@ mod tests {
         assert_eq!(count(folder.path()), 6);
     }
 
+    #[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
     /// The drive lists one form of accents, whatever the file was named with.
     #[test]
     #[ignore = "attaches a disk image"]
@@ -1081,11 +1083,10 @@ mod tests {
 
     #[test]
     fn a_photo_that_cannot_be_looked_for_is_not_gone() {
-        use std::os::unix::fs::PermissionsExt;
         let folder = tempfile::tempdir().unwrap();
         let closed = folder.path().join("closed");
         fs::create_dir(&closed).unwrap();
-        let allow = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+        let allow = |mode| crate::access::set_access(&closed, mode);
         allow(0o000);
         let owner = Owner {
             photo: closed.join("A.CR3"),
