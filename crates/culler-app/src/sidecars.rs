@@ -3,6 +3,7 @@
 mod disk;
 
 use std::collections::{HashMap, VecDeque};
+use std::fs::File;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -745,6 +746,11 @@ fn merged(older: &Change, newer: &Change) -> Change {
 /// would end and later saves would wait forever.
 fn guarded<T>(work: impl FnOnce() -> Result<T, Problem>) -> Result<T, Problem> {
     catch_unwind(AssertUnwindSafe(work)).unwrap_or(Err(Problem::Internal))
+}
+
+/// The bytes of a sidecar, if they can be read and are not too many for one.
+pub(crate) fn bytes_of(path: &Path) -> Option<Vec<u8>> {
+    disk::read_all(&File::open(path).ok()?).ok()
 }
 
 fn message(before: &str, path: &Path, after: &str, problem: &Problem) -> String {

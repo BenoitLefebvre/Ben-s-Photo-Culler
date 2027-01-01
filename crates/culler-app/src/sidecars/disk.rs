@@ -25,6 +25,9 @@ const ATTEMPTS: u32 = 5;
 /// stay under half a second, since other sidecars wait meanwhile.
 const PAUSE: Duration = Duration::from_millis(40);
 
+/// In bytes. What has more than this is no sidecar.
+const LARGEST: u64 = 64 * 1024 * 1024;
+
 /// Temporary files are named `.NAME.xmp.RANDOM.culler-tmp`, so that two
 /// writers never touch each other's.
 const SUFFIX: &str = ".culler-tmp";
@@ -52,6 +55,8 @@ pub(super) enum Problem {
     Io(io::Error),
     Link,
     NotAFile,
+    /// It has more than [`LARGEST`].
+    TooLarge,
     /// The file changed during every attempt.
     Busy,
     /// The file has no content, but had some a moment ago or is about to.
@@ -92,6 +97,7 @@ impl Problem {
             }
             Self::Link => "it is a link to another file",
             Self::NotAFile => "it is not a regular file",
+            Self::TooLarge => "the file is too large for a sidecar",
             Self::Busy => "another app keeps changing the file",
             Self::Emptied => "the file was just emptied, and another app may be saving it",
             Self::Foreign => "it belongs to another photo",
@@ -160,7 +166,20 @@ fn read_version(path: &Path) -> Result<Version, Problem> {
     if !fs::metadata(path)?.is_file() {
         return Err(Problem::NotAFile);
     }
-    Ok(Version::read(&File::open(path)?)?)
+    Version::read(&File::open(path)?)
+}
+
+/// What is in `file`, unless that is too much for a sidecar.
+pub(super) fn read_all(file: &File) -> Result<Vec<u8>, Problem> {
+    let mut bytes = Vec::new();
+    // It can grow while it is read.
+    if file.metadata()?.len() <= LARGEST {
+        file.take(LARGEST + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 <= LARGEST {
+            return Ok(bytes);
+        }
+    }
+    Err(Problem::TooLarge)
 }
 
 /// Applies `change` to the sidecar at `path`, and returns its new content. Also what
@@ -241,6 +260,9 @@ fn try_save(
             }
             Err(problem) => return Err(problem),
         };
+        if new.len() as u64 > LARGEST {
+            return Err(Problem::TooLarge);
+        }
         let data = parse(&new)?;
         let temporary = write_temporary(path, &new, existing.as_ref())?;
         // The name it gets changes neither. Later, the file may be another one.
@@ -340,11 +362,10 @@ struct Version {
 }
 
 impl Version {
-    fn read(mut file: &File) -> io::Result<Self> {
+    fn read(file: &File) -> Result<Self, Problem> {
         // Taken before reading, so that a change while reading shows.
         let stamp = Stamp::new(&file.metadata()?);
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        let bytes = read_all(file)?;
         Ok(Self { stamp, bytes })
     }
 
@@ -371,10 +392,15 @@ impl Version {
         if Stamp::of(path)?.as_ref() != Some(&self.stamp) {
             return Ok(false);
         }
-        match fs::read(path) {
+        match File::open(path)
+            .map_err(Problem::from)
+            .and_then(|file| read_all(&file))
+        {
             Ok(bytes) => Ok(bytes == self.bytes),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
+            // It has grown.
+            Err(Problem::TooLarge) => Ok(false),
+            Err(Problem::Io(error)) if error.kind() != ErrorKind::NotFound => Err(error),
+            Err(_) => Ok(false),
         }
     }
 }
@@ -808,6 +834,35 @@ mod tests {
         ));
         assert!(save_five(&path, Step::BeforeApply, || {}).0.is_err());
         assert_eq!(fs::read(&path).unwrap(), b" \n");
+    }
+
+    /// Reading it would take the memory that the photos need.
+    #[test]
+    fn a_file_too_large_for_a_sidecar_is_left_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = sidecar(folder.path());
+        let file = File::create(&path).unwrap();
+        file.set_len(LARGEST + 1).unwrap();
+        let result = load(&path, AGE, &|_| {});
+        assert!(matches!(result, Err(Problem::TooLarge)), "{result:?}");
+        let (result, commits) = save_five(&path, Step::BeforeApply, || {});
+        assert!(matches!(result, Err(Problem::TooLarge)), "{result:?}");
+        assert_eq!(commits, 0);
+        assert_eq!(fs::metadata(&path).unwrap().len(), LARGEST + 1);
+        assert_eq!(count(folder.path()), 1);
+
+        file.set_len(LARGEST).unwrap();
+        let version = Version::read(&File::open(&path).unwrap()).unwrap();
+        assert_eq!(version.bytes.len() as u64, LARGEST);
+    }
+
+    /// It says another size than it gives, as one that grows while it is read.
+    #[cfg(unix)]
+    #[test]
+    fn no_more_is_read_than_a_sidecar_may_have() {
+        let endless = File::open("/dev/zero").unwrap();
+        let result = read_all(&endless);
+        assert!(matches!(result, Err(Problem::TooLarge)), "{result:?}");
     }
 
     #[test]

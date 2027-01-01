@@ -95,6 +95,27 @@ fn many_ratings_are_saved_before_the_app_ends() {
 }
 
 #[test]
+fn a_sidecar_that_is_too_large_is_told_and_never_replaced() {
+    let fixture = Fixture::with(&["a.png"]);
+    let large = fixture.write("a.xmp", "<x:xmpmeta");
+    let size = 65 * 1024 * 1024;
+    let file = fs::File::options().write(true).open(&large).unwrap();
+    file.set_len(size).unwrap();
+    let mut app = fixture.open();
+    let id = app.loaded(1)[0];
+    let problem = app.photo(id).sidecar_problem.clone().unwrap();
+    let said = "“a.xmp” could not be read: the file is too large for a sidecar.";
+    assert_eq!(problem, said);
+
+    app.library.mark(&[id], rate(4));
+    app.until("the refusal", |library| {
+        (!library.errors().is_empty()).then_some(())
+    });
+    assert_eq!(app.rating(id), None);
+    assert_eq!(fs::metadata(&large).unwrap().len(), size);
+}
+
+#[test]
 fn a_damaged_sidecar_refuses_ratings_but_not_the_image() {
     let fixture = Fixture::with(&["a.png"]);
     let sidecar_a = fixture.write("a.xmp", "<x:xmpmeta");

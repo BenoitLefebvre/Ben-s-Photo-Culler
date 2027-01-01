@@ -15,6 +15,7 @@ use rustix::fs::statvfs;
 
 use super::disk::{self, Problem, folder};
 use super::{CHANGED, CHANGED_ELSEWHERE, How, Order, Prepared, Rejected, Seen, is_copy, name};
+use crate::sidecars::bytes_of;
 
 /// What `order` would do to `photos` now.
 pub(super) fn prepare(photos: &[Photo], order: &Order, on_clash: OnClash) -> Prepared {
@@ -433,7 +434,7 @@ fn named(
     };
     let sidecars = files.iter().filter(is_sidecar).filter(|file| !is_old(file));
     let read = |file: &Entry| {
-        let data = culler_xmp::parse(&fs::read(&file.path).ok()?).ok()?;
+        let data = culler_xmp::parse(&bytes_of(&file.path)?).ok()?;
         Some((file.path.clone(), data.sidecar_for_extension))
     };
     sidecars.filter_map(read).collect()
