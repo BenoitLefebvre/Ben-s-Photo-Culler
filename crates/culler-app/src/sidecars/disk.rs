@@ -7,7 +7,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -25,8 +25,7 @@ const ATTEMPTS: u32 = 5;
 /// stay under half a second, since other sidecars wait meanwhile.
 const PAUSE: Duration = Duration::from_millis(40);
 
-/// In bytes. What has more than this is no sidecar.
-const LARGEST: u64 = 64 * 1024 * 1024;
+const LARGEST: u64 = culler_core::LARGEST_SIDECAR;
 
 /// Temporary files are named `.NAME.xmp.RANDOM.culler-tmp`, so that two
 /// writers never touch each other's.
@@ -57,6 +56,9 @@ pub(super) enum Problem {
     NotAFile,
     /// It has more than [`LARGEST`].
     TooLarge,
+    /// The photo has no sidecar of its own, and this one that may be its cannot be
+    /// used for the reason given.
+    Shared(PathBuf, Box<Problem>),
     /// The file changed during every attempt.
     Busy,
     /// The file has no content, but had some a moment ago or is about to.
@@ -98,6 +100,7 @@ impl Problem {
             Self::Link => "it is a link to another file",
             Self::NotAFile => "it is not a regular file",
             Self::TooLarge => "the file is too large for a sidecar",
+            Self::Shared(_, problem) => problem.reason(),
             Self::Busy => "another app keeps changing the file",
             Self::Emptied => "the file was just emptied, and another app may be saving it",
             Self::Foreign => "it belongs to another photo",
@@ -217,6 +220,9 @@ fn try_save(
     for attempt in 0..ATTEMPTS {
         thread::sleep(PAUSE * attempt);
         let existing = Existing::open(path)?;
+        if let (None, Some(shared)) = (&existing, &owner.unreadable) {
+            check_shared(shared, empty_age)?;
+        }
         hook(Step::BeforeApply);
         let content = existing.as_ref().map(|e| e.version.content(empty_age));
         let bytes = match content.transpose() {
@@ -294,6 +300,23 @@ fn try_save(
         }
     }
     Err(problem)
+}
+
+/// Nothing is saved beside a sidecar that can be the photo's own and that nobody
+/// could read: it may have a rating. Once it can be read, the next scan says whose
+/// it is.
+fn check_shared(path: &Path, empty_age: Duration) -> Result<(), Problem> {
+    let problem = match read_version(path) {
+        Err(Problem::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(problem) => problem,
+        Ok(version) => match version.content(empty_age) {
+            // An empty one has no rating.
+            Ok(None) => return Ok(()),
+            Ok(Some(bytes)) => parse(bytes).err().map_or(Problem::Busy, Problem::from),
+            Err(problem) => problem,
+        },
+    };
+    Err(Problem::Shared(path.to_owned(), Box::new(problem)))
 }
 
 /// What is in the sidecar, if it is the photo's own.
@@ -557,7 +580,6 @@ fn folder(path: &Path) -> &Path {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
-    use std::path::PathBuf;
     use std::time::Instant;
 
     use culler_xmp::{Label, Rating};
@@ -579,6 +601,7 @@ mod tests {
             photo: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into(),
             extension: "CR3".into(),
             accepted: Vec::new(),
+            unreadable: None,
         }
     }
 
@@ -854,6 +877,32 @@ mod tests {
         file.set_len(LARGEST).unwrap();
         let version = Version::read(&File::open(&path).unwrap()).unwrap();
         assert_eq!(version.bytes.len() as u64, LARGEST);
+    }
+
+    #[test]
+    fn nothing_is_saved_beside_a_shared_file_unless_it_is_empty_or_gone() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = sidecar(folder.path());
+        let shared = folder.path().join("shared.xmp");
+        let owner = Owner {
+            unreadable: Some(shared.clone()),
+            ..owner()
+        };
+        let save = |age| save(&path, &owner, &FIVE, age, &|_| {});
+        let good = labelled("Mine");
+        for content in [&b"<x:xmpmeta"[..], &good, b""] {
+            fs::write(&shared, content).unwrap();
+            let result = save(AGE);
+            assert!(matches!(result, Err(Problem::Shared(..))), "{result:?}");
+            assert!(!path.exists());
+        }
+        save(Duration::ZERO).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&shared).unwrap();
+        save(AGE).unwrap();
+        // It has its own now.
+        fs::write(&shared, "<x:xmpmeta").unwrap();
+        save(AGE).unwrap();
     }
 
     /// It says another size than it gives, as one that grows while it is read.

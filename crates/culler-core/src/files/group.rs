@@ -243,10 +243,10 @@ fn own_sidecars<'a>(
     if in_use.is_some_and(|e| e.path == shared.path) {
         return Ok((own, None));
     }
-    match photo.shared_sidecar {
+    match &photo.shared_sidecar {
         // New since the scan, so nobody has read whose it is.
         SharedSidecar::None => Err(CHANGED.to_owned()),
         SharedSidecar::Known => Ok((own, None)),
-        SharedSidecar::Unclear => Ok((own, Some(shared))),
+        SharedSidecar::Unclear | SharedSidecar::Unreadable(_) => Ok((own, Some(shared))),
     }
 }

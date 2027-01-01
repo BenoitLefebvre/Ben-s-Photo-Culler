@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, DirEntry};
-use std::io;
+use std::fs::{self, DirEntry, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -9,6 +9,9 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::view::name_key;
 use crate::{FileKind, Photo, PhotoId, SharedSidecar, SidecarPath, kind_of};
+
+/// In bytes. What has more than this is no sidecar.
+pub const LARGEST_SIDECAR: u64 = 64 * 1024 * 1024;
 
 /// Lists the photos in `folder`, sorted by path, with `xmp` left at its
 /// default. Symbolic links to folders are not descended, so a recursive scan
@@ -140,6 +143,20 @@ fn visible_entries(folder: &Path) -> io::Result<Vec<DirEntry>> {
         .collect()
 }
 
+/// What is in a sidecar, unless that is too much for one.
+fn read_sidecar(path: &Path) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    // It can grow while it is read.
+    if file.metadata()?.len() <= LARGEST_SIDECAR {
+        file.take(LARGEST_SIDECAR + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 <= LARGEST_SIDECAR {
+            return Ok(bytes);
+        }
+    }
+    Err(io::Error::other("the file is too large for a sidecar"))
+}
+
 /// Adds the photos directly inside `folder` and returns its subfolders.
 fn scan_folder(folder: &Path, photos: &mut Vec<Photo>) -> io::Result<Vec<PathBuf>> {
     let mut subfolders = Vec::new();
@@ -172,7 +189,7 @@ fn scan_folder(folder: &Path, photos: &mut Vec<Photo>) -> io::Result<Vec<PathBuf
             }
         }
     }
-    photos.append(&mut arrange(files, sidecars, |path| fs::read(path)));
+    photos.append(&mut arrange(files, sidecars, read_sidecar));
     Ok(subfolders)
 }
 
@@ -235,11 +252,11 @@ pub(crate) fn arrange(
                     }
                     found
                 }
-                Err(reason) => {
+                Err((path, reason)) => {
                     for photo in &mut group {
                         photo.sidecar_problem =
                             Some(format!("the shared sidecar could not be read: {reason}"));
-                        photo.shared_sidecar = SharedSidecar::Unclear;
+                        photo.shared_sidecar = SharedSidecar::Unreadable(path.clone());
                     }
                     (None, None)
                 }
@@ -359,14 +376,14 @@ fn pair(group: Vec<Photo>) -> Vec<Photo> {
 }
 
 /// The `NAME.xmp` of `group`, if there is one, and the index of the photo it
-/// belongs to: the one it names, or else the RAW, or else the first. `Err` says
-/// why the owner cannot be known.
+/// belongs to: the one it names, or else the RAW, or else the first. `Err` has
+/// the file whose owner cannot be known, and says why.
 fn shared_sidecar(
     group: &[Photo],
     candidates: &[PathBuf],
     long_sidecars: &[PathBuf],
     read: impl Fn(&Path) -> io::Result<Vec<u8>>,
-) -> Result<(Option<PathBuf>, Option<usize>), String> {
+) -> Result<(Option<PathBuf>, Option<usize>), (PathBuf, String)> {
     let raw = group.iter().position(|p| p.kind == FileKind::Raw);
     let wanted = group[raw.unwrap_or(0)].primary.with_extension("xmp");
     let mut shared = candidates
@@ -380,13 +397,13 @@ fn shared_sidecar(
         match read(path) {
             Ok(bytes) => {
                 named = culler_xmp::parse(&bytes)
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| (path.clone(), e.to_string()))?
                     .sidecar_for_extension
                     .filter(|extension| !extension.is_empty());
             }
             // Gone since it was listed.
             Err(e) if e.kind() == io::ErrorKind::NotFound => shared = None,
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err((path.clone(), e.to_string())),
         }
     }
     let eligible = |photo: &Photo| match &named {

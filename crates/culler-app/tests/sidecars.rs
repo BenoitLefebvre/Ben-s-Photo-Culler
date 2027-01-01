@@ -71,6 +71,7 @@ impl Fixture {
             photo: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into(),
             extension: "cr3".to_owned(),
             accepted: vec!["cr3".to_owned()],
+            unreadable: None,
         };
         self.store.save(ID, path.to_owned(), owner, change)
     }
@@ -294,6 +295,7 @@ fn saves_nothing_for_a_photo_that_is_gone() {
             photo: f.path("A.CR3"),
             extension: "cr3".to_owned(),
             accepted: vec!["cr3".to_owned()],
+            unreadable: None,
         };
         f.store.save(ID, path.clone(), owner, rate(5));
         let (message, data) = f.failed();
