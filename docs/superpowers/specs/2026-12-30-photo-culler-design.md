@@ -23,7 +23,7 @@ Reference workload: one shoot with about 6,450 RAW files (6,246 Canon EOS R5 Mar
 
 ## Non-goals for version one
 
-Creating or changing develop edits, cloud sync, AI picking, a catalog to import into, Windows and Linux builds, exact matching of Adobe rendering, printing, video playback.
+Creating or changing develop edits, cloud sync, AI picking, a catalog to import into, exact matching of Adobe rendering, printing, video playback. Windows and Linux were on this list at first; the user has asked for them since, with the first public release.
 
 ## Anti-goals
 
@@ -35,7 +35,7 @@ Creating or changing develop edits, cloud sync, AI picking, a catalog to import 
 
 - No library supports every camera. LibRaw has the broadest coverage. An unsupported RAW still appears, using its embedded preview if it has one, otherwise a placeholder with the reason.
 - Adobe's color processing is private, so develop edits are approximated.
-- macOS on Apple silicon first. The core stays free of macOS-only code outside a small platform module.
+- macOS on Apple silicon first, then Windows and Linux. The core stays free of macOS-only code outside a small platform module.
 
 ## Approaches
 
@@ -64,7 +64,7 @@ Creating or changing develop edits, cloud sync, AI picking, a catalog to import 
 
 **Check for updates** (requested by the user): when the app opens, it looks once whether a newer version has been released, and if so offers to open the download page in the browser. It can be turned off. Calls:
 
-- The check asks the releases of the app on GitHub for the latest one (drafts and early versions do not count) and compares the numbers in its tag, "v0.21", with the app's own. The address stands in one place in the code. The repository becomes public with version 1.0.0 (decided by the user); until then the check finds nothing and stays silent.
+- The check asks the releases of the app on GitHub for the latest one (drafts and early versions do not count) and compares the numbers in its tag, "v0.21", with the app's own. The address stands in one place in the code. The repository becomes public with the first release, 1.0.23 (decided by the user: the number of 0.23 goes on); until then the check finds nothing and stays silent. If the repository gets another name, GitHub sends the request on to the new address. The app follows that, but only to https on `api.github.com` and nowhere else.
 - It runs in the background and never delays or blocks anything. Without internet, without an answer within 10 seconds, or with an answer that makes no sense, nothing is shown.
 - It sends nothing about the user, the Mac or the photos: only the request itself, with "BenPhotoCuller" as the name of the program. It leaves no cookies and no cache on the disk. It is the only thing for which the app uses the internet.
 - With a newer version, a button "Update to v0.21" stands in the black bar, left of the "?" button. No window opens and no key is taken. A click opens the page of that release in the browser; the app downloads and installs nothing by itself. Only a page of the app's own releases is ever opened.
@@ -219,12 +219,23 @@ Requested by the user from a list of suggestions. The details are the builder's 
 | `A`, `Shift+A`, `W` | focus point, zoom to it, highlight and shadow warnings |
 | `N`, Cmd+F, Shift+Cmd+C | next photo not reviewed, search by name, copy names |
 | `O`, `P` | switch between camera original and edited look; hide or show both side panels |
-| Cmd+Z, Shift+Cmd+Z | undo and redo rating, label and reject changes |
+| Shift+Cmd+R, Cmd+Backspace | rename the selected photos; move them to the Trash, after a question |
+| Cmd+R | read the open folder again |
+| Cmd+Z, Shift+Cmd+Z | undo and redo rating, label and reject changes, and work on files |
 
 In the grid, a rating applies to the whole selection. An option (off by default) advances to the next photo after rating a single one.
 
 ### Finishing
 Copy or move the selected or filtered photos to a chosen folder, with sidecars and paired files. A copy is checked by size and content hash; a move across volumes deletes the source only after that check. Name collisions are resolved up front by a choice of skip or add a suffix; never overwrite. "Move rejects to Trash" names the count and folder and asks for confirmation. There is no permanent delete.
+
+How it is done (builder's calls):
+
+- **What goes along with a photo:** its sidecar, the paired file, and the companions named after it: `NAME.acr`, `.thm`, `.wav` and `.aae`, and `NAME.EXT.dop` and `.pp3`. If several photos share the base name, it is not clear whose such a `NAME` file is, so it stays. The `.MOV` of a Live Photo stays behind: moving a video that the user did not pick would be worse.
+- **A new name must be free** for all files of a photo, not only for the photo: a name that a sidecar or companion of another photo is made from counts as taken. So no photo gets the sidecar of another. With a number added, all files of a photo get the same one.
+- **One photo at a time, whole or not at all.** A copy is written under a temporary name, read back and compared, and only then gets its name.
+- **The journal:** before anything is touched, the app writes down beside its settings what it is about to do, and removes that note at the end. If it finds one at the start, work was cut off: it says so and offers a repair, which brings the files of each photo together in one place. What it cannot decide, it names, so that the user can look.
+- **The Trash** is the one of macOS. A drive without one is refused, never replaced by deleting. "Put Back" in the Finder is not promised, as it may not know the old place; undo in the app brings photos back.
+- A moved or copied file keeps its dates and extended attributes where the drive can store them. Access control lists are not kept.
 
 ### Working with files and other apps
 Requested by the user: open photos in other apps, drag them out, create folders, and drag photos between folders. The rest of this section is the builder's call.
@@ -257,7 +268,7 @@ Requested by the user: open photos in other apps, drag them out, create folders,
 - Write: only rating, label and `xmp:MetadataDate`. Reject is `xmp:Rating="-1"`, as Bridge does. Labels are written as Red, Yellow, Green and Blue, Lightroom Classic's default names, because all 358 edited reference sidecars were saved by Lightroom Classic 16.0.1 (call); Bridge's default names are recognized on reading, and unknown label text is preserved and shown in gray.
 - Everything else in the file, including unknown namespaces, must survive a write unchanged.
 - Saves happen immediately on a background thread, by writing a temporary file in the same folder and renaming it over the old one. Before writing, the app re-reads a sidecar that changed on disk and applies its change to the new content.
-- A malformed sidecar is never overwritten: the photo shows a warning and rating it is refused with the reason. A failed save (read-only or full disk) shows a persistent error and restores the previous rating on screen.
+- A malformed sidecar, or one of more than 64 MB, is never overwritten: the photo shows a warning and rating it is refused with the reason. A failed save (read-only or full disk) shows a persistent error and restores the previous rating on screen.
 - Originals are never modified. Consequence: Adobe apps normally keep metadata for JPEG, DNG, TIFF and PSD inside the file, so ratings written to a sidecar for those formats may not carry over. The help text says so.
 - Folder watching picks up sidecars changed by other apps.
 - **Refresh button** (requested by the user): a round arrow at the left end of the path bar, between the button to the parent folder and the path (requested by the user), also Cmd+R, for what watching misses, as on network drives. It reads the open folder again: new, changed and missing photos, all sidecars, photos that could not be read before, the folders in the tree that are open, and which drives and favorites are there. Calls: what has not changed on the disk keeps its picture, so nothing flickers; the highlighted and selected photos, filters, sorting, stacks and place in the list stay; ratings that wait to be saved are never lost or replaced by older ones from the disk; the arrow turns while it works, and a second click then does nothing; at the end the status bar says "Folder refreshed" with what was found, such as "2 new, 1 changed, 1 gone", or "Folder refreshed. Nothing has changed."; if the folder cannot be read, the usual message for that appears and the photos shown stay.
@@ -266,7 +277,7 @@ Requested by the user: open photos in other apps, drag them out, create folders,
 
 1. **Stage 0:** cached result if valid.
 2. **Stage 1:** embedded preview, oriented and cropped, with edits approximated on it. For photos without edits this is the final result, unless there is no usable preview, in which case the RAW is decoded.
-3. **Stage 2:** for edited RAWs, LibRaw decodes to linear sensor color at the resolution needed, then a develop pass on the graphics chip through `wgpu` applies the edits. The result replaces stage 1.
+3. **Stage 2:** for edited RAWs of cameras with measured color values, LibRaw decodes to linear sensor color at the resolution needed, then a develop pass applies the edits. The result replaces stage 1. Those cameras are the Canon EOS R5 Mark II and the Fujifilm GFX100S II; for others, the result was hardly better than stage 1, so their photos stay there. A camera is added with a few measured values and exports to compare with. The pass runs on the processor, not on the graphics chip as first planned: reading the RAW takes most of the time, and nothing is done again for each frame.
 
 Work order: the photo being viewed (for an edited RAW first its large developed image, then, when zoomed in, the pieces on screen with every pixel; the full-size image only for photos without pieces), then visible cells, then the next and previous photos and what lies around the zoomed view, then the rest of the folder. Work that is no longer wanted is cancelled or dropped. The number of simultaneous RAW decodes is limited by available memory, since GFX files are very large.
 
@@ -280,7 +291,7 @@ Exposure, contrast, highlights, shadows, whites, blacks (the `2012` fields); tem
 **Sharpening** (decided with the user, who compared both with their exports and prefers the export "because it's sharper"): RAW photos rendered by this app are sharpened as their sidecar asks, with amount, radius, detail and masking; without a sidecar, with Adobe's usual values for RAW (40, 1.0, 25, 0). The measure is the export at 100%: the same crispness to the eye, without bright or dark outlines that the export does not have. Pictures from the camera's own JPEG are already sharpened and stay as they are.
 
 ### Edits not applied
-Masks, healing, lens corrections, perspective, texture, clarity, dehaze, grain, vignette, color grading, luminance noise reduction, creative looks and AI edits. Details lists the active ones by name. Lens corrections are on in every edited file in the reference shoot, so they appear in Details only and do not change the badge.
+Masks, healing, distortion of the lens, perspective, texture, clarity, dehaze, grain, vignette, color grading, luminance noise reduction, creative looks and AI edits. Details lists the active ones by name. Lens corrections are on in every edited file in the reference shoot, so they appear in Details only and do not change the badge. At stage 2, three things are done all the same, because without them the picture is clearly further from Lightroom's: the corners become brighter for lenses whose loss of light was measured, the colored edges that a lens draws are measured in each photo and taken away, and color noise is smoothed, as Lightroom does by default.
 
 ### Badge
 Any photo shown with develop edits has an "Edited (approx.)" badge. If masks, healing, a creative look or AI edits are active, it reads "Edited (partial)". Adobe's default profiles, such as the "Adobe Color" look in the reference sidecars, do not count as a creative look: the baseline rendering is tuned to resemble Adobe Color.
@@ -293,7 +304,7 @@ Images are color managed: embedded profiles (sRGB, Adobe RGB, Display P3 and oth
 
 Thumbnails and larger previews are kept compressed in memory, beside the smaller set of decoded images on screen. Limits: 1 GB compressed and 1.5 GB decoded, least recently used removed first; a removed image is made again when needed. While a larger RAW picture is being developed, which needs much memory itself, the decoded images are kept to 0.6 GB, but the photo being viewed and those on screen always stay. The key covers file path, size, modification time, the develop fields of the sidecar, renderer version and output size. A rating change must not invalidate an image. Returning to a folder within one run is fast; after a restart, its thumbnails are made again, visible ones first.
 
-The only files the app writes are sidecars, its settings, and a short note if ratings could not be saved at exit.
+The only files the app writes by itself are sidecars, its settings, a short note if ratings could not be saved at exit, and the note about file work that is going on (see Finishing).
 
 ## Structure
 
@@ -301,15 +312,15 @@ A Cargo workspace:
 
 | Crate | Responsibility |
 |---|---|
-| `culler-core` | photo model, folder scan, pairing, sort and filter, undo, file operations |
+| `culler-core` | photo model, folder scan, pairing, sort and filter, undo, the plan of file operations |
 | `culler-xmp` | read sidecars and edit them without loss |
 | `culler-image` | format detection, previews, decoding, metadata; LibRaw behind a safe interface |
-| `culler-develop` | edit parameters to pixels, with a CPU reference version used in tests |
-| `culler-app` | egui interface, job scheduling, cache, settings |
+| `culler-develop` | edit parameters to pixels, on the processor |
+| `culler-app` | egui interface, job scheduling, cache, settings, carrying out file operations |
 
-Only `culler-image` contains unsafe code. A crash in LibRaw on a corrupt file would end the app, so RAW decoding runs in a helper process that can be restarted; the file is then marked unreadable.
+Only `culler-image` and the platform module of `culler-app` contain unsafe code. A crash in LibRaw on a corrupt file would end the app, so RAW decoding runs in a helper process that can be restarted; the file is then marked unreadable.
 
-LibRaw is bundled with the app, not expected on the machine. The deliverable is a `.app` that runs locally; signing and notarization for distribution are out of scope.
+LibRaw is bundled with the app, not expected on the machine. The deliverable is an app to download from the releases page on GitHub. It is not notarized by Apple; the README says how to open it.
 
 ## Success criteria
 
@@ -326,7 +337,7 @@ Targets on this Mac with the reference shoot (calls, to be measured, not yet dem
 ## Testing
 
 - Sidecars: round-trip tests on copies of real files, comparing everything except the changed fields; malformed, attribute-form, element-form and externally changed files.
-- Develop: CPU reference tests for each edit, GPU against CPU within a tolerance, and image comparison against Lightroom exports if the user supplies some. With exports, tuning to them is an early milestone; without them, the first version uses untuned standard math and the user's review comes later.
+- Develop: tests for each edit, and image comparison against Lightroom exports if the user supplies some. With exports, tuning to them is an early milestone; without them, the first version uses untuned standard math and the user's review comes later.
 - Decoding: at least one real file for each main format, plus truncated files.
 - File operations: collisions, cross-volume moves, full disk, read-only folders.
 - Tests that need real photos find them through a local setting that is never committed. The builder may read the reference shoot and copy a small sample to a temporary folder. Sample photos and sidecars are never committed or uploaded.
