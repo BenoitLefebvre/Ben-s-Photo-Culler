@@ -839,7 +839,7 @@ fn what_could_not_be_repaired_is_told_at_each_start_until_it_is_dismissed() {
         }
     };
     let told = desk.until(|library| library.leftover().map(<[String]>::to_vec));
-    assert!(told[0].contains("out/a."), "{told:?}");
+    assert!(told[0].replace('\\', "/").contains("out/a."), "{told:?}");
     assert!(desk.library.errors().contains(&told[0]));
     desk.library.forget_leftover();
     desk.until(|library| library.leftover().is_none().then_some(()));

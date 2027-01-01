@@ -133,6 +133,7 @@ fn a_move_is_finished_when_the_drive_is_back() {
 }
 
 /// The user stopped it, and the drive refuses to delete what was begun.
+#[cfg(not(windows))] // there the rule of access set in the middle did not keep the open file from going
 #[test]
 fn a_temporary_file_that_stays_keeps_the_journal() {
     let desk = Desk::new(&["a"]);

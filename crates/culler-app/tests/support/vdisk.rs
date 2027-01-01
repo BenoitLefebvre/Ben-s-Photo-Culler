@@ -31,9 +31,7 @@ impl Drive {
     pub fn new(megabytes: u32) -> Option<Self> {
         std::env::var_os(ASKED).filter(|asked| !asked.is_empty())?;
         let folder = tempfile::tempdir().unwrap();
-        // One at a time, over all programs of tests: they choose a letter.
-        let turn = File::create(std::env::temp_dir().join("culler-test-drives.lock")).unwrap();
-        turn.lock().unwrap();
+        let _turn = turn();
         let letter = ('G'..='Y')
             .rev()
             .find(|letter| !Path::new(&format!(r"{letter}:\")).exists())
@@ -44,7 +42,7 @@ impl Drive {
             is_attached: false,
         };
         let image = drive.image();
-        let made = diskpart(&[
+        let made = diskpart_in_turn(&[
             &format!("create vdisk file=\"{image}\" maximum={megabytes} type=expandable"),
             &format!("select vdisk file=\"{image}\""),
             "attach vdisk",
@@ -115,9 +113,22 @@ impl Drop for Drive {
     }
 }
 
+/// One at a time, over all programs of tests: they choose a letter, and
+/// `diskpart` fails while another one of it works.
+fn turn() -> File {
+    let turn = File::create(std::env::temp_dir().join("culler-test-drives.lock")).unwrap();
+    turn.lock().unwrap();
+    turn
+}
+
+fn diskpart(lines: &[&str]) -> Result<String, String> {
+    let _turn = turn();
+    diskpart_in_turn(lines)
+}
+
 /// Runs the lines as a script of `diskpart`. Returns what it printed, as an
 /// error if it failed.
-fn diskpart(lines: &[&str]) -> Result<String, String> {
+fn diskpart_in_turn(lines: &[&str]) -> Result<String, String> {
     let folder = tempfile::tempdir().unwrap();
     let script = folder.path().join("script.txt");
     fs::write(&script, lines.join("\r\n") + "\r\n").unwrap();

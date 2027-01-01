@@ -227,7 +227,9 @@ fn check_places(
             let own = ratings.iter().filter(|(_, owners)| owners == &[*name]);
             let own: Vec<&String> = own.map(|(rating, _)| rating).collect();
             for (path, content) in &files {
-                let path = desk.path().join(path).display().to_string().to_lowercase();
+                // Spelled as the system does, as the lines are.
+                let path: PathBuf = desk.path().join(path).components().collect();
+                let path = path.display().to_string().to_lowercase();
                 if own.contains(&content) {
                     assert!(places.contains(&path), "{path} is not named, {}", at());
                 }

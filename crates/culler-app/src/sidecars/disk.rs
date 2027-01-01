@@ -749,10 +749,10 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), written);
         assert_eq!(count(folder.path()), 1);
 
-        // Opened when the new content is ready, for reading by others, but
-        // not to be replaced.
+        // Opened when the new content is ready, for reading and writing by
+        // others, as the save itself has it open then, but not to be replaced.
         let late = Cell::new(None);
-        let (result, commits) = save_five(&path, Step::BeforeCommit, || late.set(Some(hold(1))));
+        let (result, commits) = save_five(&path, Step::BeforeCommit, || late.set(Some(hold(3))));
         assert!(matches!(result, Err(Problem::InUse)));
         assert_eq!(commits, 1);
         drop(late);

@@ -317,16 +317,18 @@ fn a_second_name_of_the_same_file_counts_as_taken() {
     write(&a, "photo");
     fs::hard_link(&a, &b).unwrap();
     let mut renames = vec![rename_new(&a, &b), rename_in_two_steps(&a, &b, NO_HOOK)];
-    // Where this is the name that the file has, in another case.
-    if !cfg!(target_os = "linux") {
+    // Where this is the name that the file has, in another case. Not on
+    // Windows, where a rename changes the one name also if there is a second.
+    if cfg!(target_os = "macos") {
         renames.push(rename_in_two_steps(
             &a,
             &folder.path().join("A.CR3"),
             NO_HOOK,
         ));
     }
-    for rename in renames {
-        assert_eq!(rename.unwrap_err().kind(), ErrorKind::AlreadyExists);
+    for (nth, rename) in renames.into_iter().enumerate() {
+        let kind = rename.map_err(|error| error.kind());
+        assert_eq!(kind, Err(ErrorKind::AlreadyExists), "{nth}");
     }
     assert!(copy_now(&a, &b, NO_HOOK).is_err());
     assert_eq!(names(folder.path()), ["a.cr3", "b.cr3"]);
