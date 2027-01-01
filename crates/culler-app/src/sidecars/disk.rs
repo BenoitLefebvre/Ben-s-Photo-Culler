@@ -532,6 +532,13 @@ fn replace(temporary: TempPath, path: &Path, expected: &Version) -> io::Result<b
     if !expected.is_current(path)? {
         return Ok(false);
     }
+    // On Windows only the rename of the standard library replaces a file that
+    // someone has open for reading at this moment, as every system else does.
+    #[cfg(windows)]
+    fs::rename(&temporary, path)?;
+    #[cfg(windows)]
+    let _ = temporary.keep();
+    #[cfg(not(windows))]
     temporary.persist(path).map_err(|e| e.error)?;
     Ok(true)
 }
@@ -1193,6 +1200,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)] // Windows lets everyone look through a folder that they may not list
     #[test]
     fn a_photo_that_cannot_be_looked_for_is_not_gone() {
         let folder = tempfile::tempdir().unwrap();

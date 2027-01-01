@@ -1105,7 +1105,7 @@ fn lock(path: &Path) -> io::Result<Option<File>> {
         .truncate(false)
         .write(true)
         .open(path)?;
-    Ok(match file.try_lock() {
+    Ok(match crate::platform::file::try_lock(&file) {
         Err(fs::TryLockError::WouldBlock) => None,
         // A drive without locks.
         Ok(()) | Err(fs::TryLockError::Error(_)) => Some(file),

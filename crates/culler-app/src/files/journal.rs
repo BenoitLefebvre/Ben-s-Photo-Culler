@@ -243,7 +243,7 @@ fn is_at(file: &File, path: &Path) -> io::Result<bool> {
 
 /// Whether the lock could be had. Drives without locks count as if it was.
 fn lock(file: &File) -> io::Result<bool> {
-    match file.try_lock() {
+    match crate::platform::file::try_lock(file) {
         Ok(()) => Ok(true),
         Err(fs::TryLockError::WouldBlock) => Ok(false),
         Err(fs::TryLockError::Error(_)) => Ok(true),

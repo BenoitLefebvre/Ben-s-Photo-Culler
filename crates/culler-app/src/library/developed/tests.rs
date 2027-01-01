@@ -391,6 +391,9 @@ impl Bench {
         let held = Arc::new(Held::default());
         let trashed = journal.path().to_owned();
         let config = LibraryConfig {
+            // Some tests count the helpers, and a computer with few processors
+            // would have only two.
+            workers: 8,
             journal: Some(journal.path().join("moves.jsonl")),
             trash: TrashCan::new(move |file| {
                 let place = trashed.join(file.file_name().unwrap());

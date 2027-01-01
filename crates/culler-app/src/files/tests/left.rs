@@ -578,7 +578,7 @@ fn a_journal_that_is_locked_for_a_moment_is_found() {
     crash(&desk, &plan, Moment::BeforeName, "out/a.cr3");
     let locked = || {
         let file = fs::File::open(desk.journal()).unwrap();
-        file.try_lock().unwrap();
+        crate::platform::file::try_lock(&file).unwrap();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
             drop(file);

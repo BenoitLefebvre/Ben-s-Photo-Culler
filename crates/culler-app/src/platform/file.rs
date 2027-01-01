@@ -34,7 +34,7 @@ impl Identity {
 pub(crate) use sys::{
     can_change, copy_attributes, free_space, identity, identity_behind, identity_of, is_in_trash,
     is_in_use, is_locked, is_no_flush, is_not_offered, keep_out_of_cache, name_problem,
-    open_folder, open_to_flush, refusal, rename_unless_taken, second_flush, with_created,
+    open_folder, open_to_flush, refusal, rename_unless_taken, second_flush, try_lock, with_created,
 };
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -183,6 +183,11 @@ mod sys {
         None
     }
 
+    /// The lock by which one instance of the app keeps another from a note.
+    pub(crate) fn try_lock(file: &File) -> Result<(), std::fs::TryLockError> {
+        file.try_lock()
+    }
+
     /// Whether the user has locked the file or folder in the Finder: it can then
     /// be neither renamed nor deleted. Linux has such a mark only for the
     /// administrator, and refuses the rename itself.
@@ -243,13 +248,15 @@ mod sys {
     use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
 
-    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
     use windows::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FileBasicInfo, GetDiskFreeSpaceExW,
         GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumeInformationW,
-        GetVolumePathNameW, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        GetVolumePathNameW, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+        MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
+    use windows::Win32::System::IO::OVERLAPPED;
     use windows::core::PCWSTR;
 
     use super::*;
@@ -274,6 +281,20 @@ mod sys {
         wide.extend_from_slice(rest);
         wide.push(0);
         Ok(wide)
+    }
+
+    /// The error with the number that Windows gave it, by which the rest of
+    /// the app knows a taken name or a file in use. The crate for Windows hands
+    /// it on wrapped in another number.
+    fn as_told(error: windows::core::Error) -> io::Error {
+        const FROM_WINDOWS: u32 = 0x8007_0000;
+        let code = error.code().0 as u32;
+        let number = if code & 0xffff_0000 == FROM_WINDOWS {
+            code & 0xffff
+        } else {
+            code
+        };
+        io::Error::from_raw_os_error(number as i32)
     }
 
     fn handle(file: &File) -> HANDLE {
@@ -311,13 +332,14 @@ mod sys {
         // SAFETY: the handle is open as long as `file` is borrowed, and both
         // structs are of the kind and size that is named.
         unsafe {
-            GetFileInformationByHandle(handle(file), &mut found)?;
+            GetFileInformationByHandle(handle(file), &mut found).map_err(as_told)?;
             GetFileInformationByHandleEx(
                 handle(file),
                 FileBasicInfo,
                 (&raw mut times).cast(),
                 size_of::<FILE_BASIC_INFO>() as u32,
-            )?;
+            )
+            .map_err(as_told)?;
         }
         /// Windows counts in steps of 100 nanoseconds.
         const STEPS: i64 = 10_000_000;
@@ -350,7 +372,8 @@ mod sys {
                 PCWSTR(from.as_ptr()),
                 PCWSTR(to.as_ptr()),
                 MOVEFILE_WRITE_THROUGH,
-            )?;
+            )
+            .map_err(as_told)?;
         }
         Ok(())
     }
@@ -449,6 +472,27 @@ mod sys {
             Some("Windows takes none of \\ * ? \" < > | in a name.")
         } else {
             None
+        }
+    }
+
+    /// The lock by which one instance of the app keeps another from a note. A
+    /// lock of Windows keeps everyone else from reading what it covers, this
+    /// app with another handle too; so it covers a place far behind the end
+    /// of any note, and the note stays readable.
+    pub(crate) fn try_lock(file: &File) -> Result<(), std::fs::TryLockError> {
+        const FAR: u64 = 0x7fff_ffff_0000_0000;
+        let mut place = OVERLAPPED::default();
+        place.Anonymous.Anonymous.Offset = FAR as u32;
+        place.Anonymous.Anonymous.OffsetHigh = (FAR >> 32) as u32;
+        let flags = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY;
+        // SAFETY: the handle is open, and `place` lives until the call is over,
+        // which does not go on in the background for a file opened like this.
+        match unsafe { LockFileEx(handle(file), flags, None, 1, 0, &mut place) } {
+            Ok(()) => Ok(()),
+            Err(error) if error.code() == ERROR_LOCK_VIOLATION.to_hresult() => {
+                Err(std::fs::TryLockError::WouldBlock)
+            }
+            Err(error) => Err(std::fs::TryLockError::Error(as_told(error))),
         }
     }
 
