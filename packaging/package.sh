@@ -33,6 +33,22 @@ x86_64-unknown-linux-gnu) system=linux ;;
 *) fail "there is no package for $triple" ;;
 esac
 
+# --- Licenses of the Rust packages, before what takes long ---
+
+texts=$target/downloads
+mkdir -p "$texts"
+while read -r sum url; do
+    [ -f "$texts/$sum" ] || curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
+        -o "$texts/$sum" "$url" || fail "cannot fetch $url"
+    [ "$(sha256sum "$texts/$sum" | cut -d ' ' -f 1)" = "$sum" ] ||
+        fail "$url is not the file that was expected"
+done < <(sed -n 's/^text: //p' packaging/crate-licenses.txt)
+# It asks cargo about packages that only tests use, too, and may not fetch them.
+cargo fetch --locked --target "$triple"
+perl packaging/crate-licenses.pl packaging/crate-licenses.txt "$texts" "$triple" \
+    >"$target/Crates.txt" ||
+    fail "the licenses of the Rust packages are not complete: see packaging/crate-licenses.txt"
+
 # --- Programs ---
 
 # Messages of the programs name source files; without this, by their place in
@@ -72,7 +88,7 @@ fi
 
 # --- Licenses ---
 
-cp LICENSE LICENSING.md "$licenses/"
+cp LICENSE LICENSING.md "$target/Crates.txt" "$licenses/"
 for part in "$native"/licenses/*/; do
     mkdir -p "$licenses/$(basename "$part")"
     cp "$part"/* "$licenses/$(basename "$part")/"
@@ -104,18 +120,6 @@ about() {
 repository=$(sed -n 's/^const REPOSITORY: &str = "\(.*\)";$/\1/p' crates/culler-app/src/update.rs)
 [ -n "$repository" ] || fail "update.rs does not name the repository"
 sed "s|REPOSITORY|https://github.com/$repository|" packaging/$system/sources.txt >"$licenses/Sources.txt"
-
-texts=$target/downloads
-mkdir -p "$texts"
-while read -r sum url; do
-    [ -f "$texts/$sum" ] || curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
-        -o "$texts/$sum" "$url" || fail "cannot fetch $url"
-    [ "$(sha256sum "$texts/$sum" | cut -d ' ' -f 1)" = "$sum" ] ||
-        fail "$url is not the file that was expected"
-done < <(sed -n 's/^text: //p' packaging/crate-licenses.txt)
-perl packaging/crate-licenses.pl packaging/crate-licenses.txt "$texts" "$triple" \
-    >"$licenses/Crates.txt" ||
-    fail "the licenses of the Rust packages are not complete: see packaging/crate-licenses.txt"
 
 # Rust's own library is in both programs.
 notices=$(find "$(rustc --print sysroot)/share/doc" -name COPYRIGHT-library.html | head -1)

@@ -110,15 +110,6 @@ jobs:
       - name: Tests
         run: cargo test --locked --no-fail-fast $PARTS
 
-      - name: Keep the packages
-        if: always() && steps.packages.outcome == 'success' && steps.packages.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            target
-          key: ${{ steps.packages.outputs.cache-primary-key }}
-
       - name: Package
         if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         id: package
@@ -134,9 +125,6 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then
             python -m zipfile -e *.zip "$place"
             helper=$(ls "$place"/Bens*/culler-decoder.exe)
-            # The tests have been built, and need the libraries; the package does not.
-            mv "$CULLER_NATIVE/bin" "$CULLER_NATIVE/bin-away"
-            cp "$CULLER_NATIVE"/bin-away/*.dll ../debug/deps/
           else
             tar -xzf *.tar.gz -C "$place"
             helper=$place/helper.sh
@@ -170,6 +158,8 @@ jobs:
         if: ${{ !cancelled() && steps.package.outcome == 'success' && runner.os == 'Windows' }}
         shell: pwsh
         run: |
+          # The package has to do without these.
+          Rename-Item native\bin bin-away
           $place = "$env:RUNNER_TEMP\a place é"
           $env:CULLER_CONFIG_DIR = "$place\config"
           New-Item -ItemType Directory -Force $env:CULLER_CONFIG_DIR | Out-Null
@@ -201,3 +191,12 @@ jobs:
             target/package/*.tar.gz
             target/window-*.png
           retention-days: 14
+
+      - name: Keep the packages
+        if: always() && steps.packages.outcome == 'success' && steps.packages.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ steps.packages.outputs.cache-primary-key }}
