@@ -110,6 +110,8 @@ pub struct Settings {
     pub last_pattern: String,
     /// The apps that photos were opened in last, the newest first.
     pub recent_apps: Vec<PathBuf>,
+    /// Ask for a newer version when the app opens.
+    pub check_for_updates: bool,
 }
 
 impl Default for Settings {
@@ -162,6 +164,7 @@ impl Default for Settings {
             rename_patterns: vec![PATTERN.to_owned()],
             last_pattern: PATTERN.to_owned(),
             recent_apps: Vec::new(),
+            check_for_updates: true,
         }
     }
 }
@@ -412,6 +415,7 @@ mod tests {
             rename_patterns: vec!["{name}".into(), "{counter:01}".into()],
             last_pattern: "{counter:01}".into(),
             recent_apps: vec!["/Applications/B.app".into(), "/Applications/A.app".into()],
+            check_for_updates: false,
         };
         file.save(&Settings::default());
         file.save(&changed);
@@ -511,6 +515,7 @@ mod tests {
         assert!(settings.shows_burst_number && !settings.shows_folder_number);
         assert!(!settings.shows_focus && !settings.shows_warnings);
         assert!(settings.stacks);
+        assert!(settings.check_for_updates);
         assert_eq!(settings.stack_gap, 0.5);
         assert_eq!(settings.clocks, Clocks::default());
         assert_eq!(settings.last_pattern, "{date}_{time}_{name}");

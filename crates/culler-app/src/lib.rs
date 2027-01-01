@@ -27,6 +27,7 @@ mod tiles;
 pub mod tree;
 mod ui;
 pub mod unsaved;
+pub mod update;
 mod watch;
 mod wheel;
 pub mod zoom;
