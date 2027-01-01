@@ -159,12 +159,23 @@ const SEEN: Rect = Rect {
 /// Whether all pixels that are seen of a photo are there: as pieces of an edited RAW,
 /// else in an image with all of them.
 fn is_sharp(library: &mut Library, id: PhotoId, look: Look, seen: Rect) -> bool {
+    is_sharp_and_settled(library, id, look, seen).0
+}
+
+/// The same, and whether it is time for the neighbors.
+fn is_sharp_and_settled(
+    library: &mut Library,
+    id: PhotoId,
+    look: Look,
+    seen: Rect,
+) -> (bool, bool) {
     if !library.has_pieces(id, look) {
-        return is_there(library, id, Size::Full, look);
+        let is_there = is_there(library, id, Size::Full, look);
+        return (is_there, is_there);
     }
     let close = library.pieces(id, seen, 1, true);
     assert_eq!(close.shortcoming, None);
-    close.is_complete
+    (close.is_complete, close.is_settled)
 }
 
 /// Whether the window would hold back the large images of others for this one.
@@ -276,8 +287,8 @@ fn look_closely(full: &mut Full, at: usize, look: Look, waits: bool) {
         for &id in &full.strip {
             is_ready &= is_there(library, id, Size::Grid, fitted);
         }
-        let is_sharp = is_sharp(library, id, look, SEEN);
-        if is_ready && is_sharp {
+        let (is_sharp, is_settled) = is_sharp_and_settled(library, id, look, SEEN);
+        if is_ready && is_settled {
             for id in near {
                 is_ready &= match library.has_pieces(id, look) {
                     true => library.pieces_ahead(id, SEEN, 1),
@@ -285,8 +296,29 @@ fn look_closely(full: &mut Full, at: usize, look: Look, waits: bool) {
                 };
             }
         }
-        is_sharp && (is_ready || !waits)
+        is_sharp && (is_ready && is_settled || !waits)
     });
+}
+
+/// Goes to the photo after the next one as soon as the next one is being unpacked.
+fn jumping(full: &mut Full) {
+    for at in [1, 3, 5] {
+        look_closely(full, at, Look::Edited, false);
+        let (id, next) = (full.largest[at], full.largest[at + 1]);
+        let near = [next, full.largest[at - 1]];
+        let mut has_begun = false;
+        until(&mut full.library, |library| {
+            library.set_priority(Some(id), &[], &near);
+            for id in [near[0], near[1], id] {
+                is_there(library, id, Size::Large, Look::Developed);
+            }
+            let (_, is_settled) = is_sharp_and_settled(library, id, Look::Edited, SEEN);
+            let is_made = is_settled && library.pieces_ahead(next, SEEN, 1);
+            has_begun |= library.tools.closeups.has_ahead();
+            is_made || has_begun
+        });
+        assert!(has_begun, "the next photo was not begun ahead");
+    }
 }
 
 fn zoomed(full: &mut Full, waits: bool) {
@@ -474,6 +506,7 @@ limits! {
     back_to_the_grid: back;
     a_hidden_window: hidden;
     moving_over_an_edited_photo: panning;
+    jumping_over_a_neighbor: jumping;
     comparing_four: |full| comparing(full, &[Look::Edited]);
     comparing_four_while_the_sharpness_is_measured: comparing_and_measuring;
     switching_the_look_of_four: |full| {

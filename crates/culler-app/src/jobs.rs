@@ -27,7 +27,8 @@ pub(crate) use estimate::{FOR_PIECES, FULL_RAW, MOSAIC};
 #[cfg(test)]
 pub(crate) use pieces::Pixels;
 pub(crate) use pieces::{
-    AT_REST, Area, Closeup, Closeups, Kept, Piece, PieceKey, SIDE as PIECE, Trouble, Wish,
+    AT_REST, Area, Closeup, Closeups, Kept, Piece, PieceKey, SHORT_OF_MEMORY, SIDE as PIECE,
+    Trouble, Wish,
 };
 pub(crate) use queue::{MOST_FOR_FULL, Place, Queue};
 pub(crate) use render::{Decoder, Tools, work};

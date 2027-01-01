@@ -5,14 +5,16 @@
 //! together with the one of the same edits. See `jobs::pieces` for how they are made.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use culler_core::PhotoId;
 use culler_image::FileStamp;
 use eframe::egui::Rect;
 
 use super::{Library, Look, Size};
-use crate::jobs::{AT_REST, Area, Closeup, Job, MOSAIC, Piece, Problem, Task, Trouble, Wish};
+use crate::jobs::{
+    AT_REST, Area, Closeup, Job, MOSAIC, Piece, Problem, SHORT_OF_MEMORY, Task, Trouble, Wish,
+};
 
 /// Under which the library notes that no pieces can be made.
 const PIECES: (Size, Look) = (Size::Full, Look::Developed);
@@ -29,6 +31,8 @@ pub(crate) struct Close {
     pub pieces: Vec<Arc<Piece>>,
     /// All of them are, and as the photo is now.
     pub is_complete: bool,
+    /// So is all around it that can be, and the view rests: the neighbors are next.
+    pub is_settled: bool,
     /// Only they are missing: the large image is there.
     pub is_next: bool,
     /// Why there are none for now.
@@ -149,10 +153,12 @@ impl Library {
         {
             is_ring_due = false;
         }
-        if is_ring_due {
+        if close.is_complete {
             let left = AT_REST.saturating_sub(closeup.rest());
-            is_ring_due = left.is_zero();
-            if !is_ring_due {
+            let rests = left.is_zero();
+            close.is_settled = rests && !is_ring_due;
+            is_ring_due &= rests;
+            if !rests {
                 close.again = left;
             }
         }
@@ -164,8 +170,8 @@ impl Library {
 
     /// Makes the same view of the next or the previous photo, before anybody asks for
     /// it, and then ends its helper. Whether it is there. One at a time, and only if
-    /// there is room; to be called in each frame in which the photo on screen has all
-    /// of its own.
+    /// there is room; to be called in each frame in which the photo on screen is
+    /// settled.
     pub(crate) fn pieces_ahead(&mut self, id: PhotoId, visible: Rect, by: u32) -> bool {
         let (Some(state), Some(&index)) = (self.states.get(&id), self.index.get(&id)) else {
             return false;
@@ -205,7 +211,7 @@ impl Library {
         let closeup = match found {
             Some(closeup) => closeup,
             None => {
-                if self.tools.closeups.has_ahead() {
+                if self.tools.closeups.has_ahead() || self.lacks_room_ahead(id, &wish) {
                     return false;
                 }
                 // Never more than two unpacked photos: this one, and that on screen.
@@ -220,8 +226,10 @@ impl Library {
                 }
             }
         };
-        // Then it ends by itself, and is tried again after that.
         if closeup.lacks_memory_for(&wish) || !closeup.has_room_around(&wish) {
+            // Other work has taken the room. Unpacked, it would only take more.
+            self.tools.closeups.end(id);
+            self.no_room_ahead = Some((id, wish, Instant::now()));
             return false;
         }
         closeup.ask_ahead(wish);
@@ -231,6 +239,14 @@ impl Library {
         };
         self.request(id, index, task, true);
         false
+    }
+
+    /// Whether there was no room a moment ago for this view of a neighbor. Else the
+    /// neighbor would be unpacked again and again, as the room comes and goes.
+    fn lacks_room_ahead(&self, id: PhotoId, wish: &Wish) -> bool {
+        self.no_room_ahead.is_some_and(|(photo, of, since)| {
+            (photo, of) == (id, *wish) && since.elapsed() < SHORT_OF_MEMORY
+        })
     }
 
     /// The user has zoomed out: the neighbors need nothing more.

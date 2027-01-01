@@ -30,7 +30,7 @@ pub(crate) const SIDE: u32 = 512;
 /// and in again takes no time.
 const IDLE: Duration = Duration::from_secs(2);
 /// How long nothing is tried for a view for which the system had no memory.
-const SHORT_OF_MEMORY: Duration = Duration::from_secs(5);
+pub(crate) const SHORT_OF_MEMORY: Duration = Duration::from_secs(5);
 /// How long the view rests before anything is made around it.
 pub(crate) const AT_REST: Duration = Duration::from_millis(150);
 
@@ -460,6 +460,9 @@ impl Tools {
         bytes: usize,
     ) -> Arc<Closeup> {
         self.closeups.end(photo);
+        // Never more than two: this one, and the one left last. Compared photos are
+        // all on screen.
+        self.closeups.end_ahead(&[]);
         self.closeups.end_left();
         let now = Instant::now();
         let closeup = Arc::new(Closeup {
