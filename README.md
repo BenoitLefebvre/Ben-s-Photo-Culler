@@ -189,3 +189,9 @@ folder nor any photo.
 
 `cargo test --workspace` runs the tests. The design is in
 [docs/superpowers/specs](docs/superpowers/specs).
+
+## License
+
+Ben's Photo Culler is free software under version 3 of the
+[GNU General Public License](LICENSE). [LICENSING.md](LICENSING.md) says in short
+what that means, and how to get other terms.
