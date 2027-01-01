@@ -80,7 +80,13 @@ fn main() {
         }
         // Requests that name a photo wait.
         "name" => {
-            let name = what.as_bytes();
+            // Windows is told paths in its own wide letters.
+            let name: Vec<u8> = if cfg!(windows) {
+                what.encode_utf16().flat_map(u16::to_le_bytes).collect()
+            } else {
+                what.clone().into_bytes()
+            };
+            let name = name.as_slice();
             hand_on(&decoder, |input, output| {
                 let mut part = vec![0; 65536];
                 loop {

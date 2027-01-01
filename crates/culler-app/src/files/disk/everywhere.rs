@@ -189,3 +189,22 @@ fn windows_is_not_given_a_name_that_it_keeps_for_itself() {
     assert_eq!(refused.kind(), ErrorKind::InvalidFilename);
     assert_eq!(names(folder.path()), ["a.cr3"]);
 }
+
+/// Why the test photos are dated by hand: Linux stamps files with a clock that
+/// ticks every few thousandths of a second. Two files written one after the
+/// other get one date there, and on the Mac they never do.
+#[cfg(target_os = "linux")]
+#[test]
+fn files_written_one_after_the_other_can_have_one_date() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut same = 0;
+    for number in 0..200 {
+        let paths = ["a", "b"].map(|name| folder.path().join(format!("{name}{number}")));
+        let dates = paths.each_ref().map(|path| {
+            fs::write(path, "photo").unwrap();
+            fs::metadata(path).unwrap().modified().unwrap()
+        });
+        same += usize::from(dates[0] == dates[1]);
+    }
+    assert!(same > 0, "no two of 200 pairs had one date");
+}

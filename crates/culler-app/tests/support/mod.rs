@@ -183,7 +183,12 @@ impl Recorder {
     /// metadata or an image.
     pub fn requests(&self, name: &str) -> usize {
         let all = fs::read(self.folder.path().join("requests")).unwrap();
-        let name = name.as_bytes();
+        // Windows is told paths in its own wide letters.
+        let name: Vec<u8> = if cfg!(windows) {
+            name.encode_utf16().flat_map(u16::to_le_bytes).collect()
+        } else {
+            name.into()
+        };
         all.windows(name.len()).filter(|part| *part == name).count()
     }
 }

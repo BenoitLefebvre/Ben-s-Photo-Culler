@@ -689,8 +689,14 @@ fn what_is_on_screen_is_read_first() {
     window.until("the photos", |app| app.library.progress() == (300, 300));
     let requests = fs::read(&requests).unwrap();
     let first = |name: &str| {
+        // Windows is told paths in its own wide letters.
+        let name: Vec<u8> = if cfg!(windows) {
+            name.encode_utf16().flat_map(u16::to_le_bytes).collect()
+        } else {
+            name.into()
+        };
         let mut parts = requests.windows(name.len());
-        parts.position(|part| part == name.as_bytes()).unwrap()
+        parts.position(|part| part == name).unwrap()
     };
     // Those at the start may have been on their way already.
     let far = ["p045.png", "p298.png"]
