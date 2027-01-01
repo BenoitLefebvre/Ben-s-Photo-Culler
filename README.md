@@ -1,8 +1,23 @@
+<div align="center">
+
+<img src="crates/culler-app/assets/icon-128.png" width="96" alt="">
+
 # Ben's Photo Culler
 
-A free app for choosing the best photos of a shoot. Open a folder, look through
-the photos, and give them stars, color labels or a reject mark from the
-keyboard. There is nothing to import first.
+A free app for choosing the best photos of a shoot.
+
+<a href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/download/v1.0.23/Bens-Photo-Culler-1.0.23-macOS-arm64.zip"><img src="docs/images/download-mac.svg" height="56" alt="Download for Mac"></a>
+
+Version 1.0.23, free, for Macs with Apple silicon
+
+[How to open it the first time](#mac) · [All versions](https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases) · [First steps](#first-steps)
+
+<img src="docs/images/screenshot.jpg" alt="The app with a folder of photos: folders and filters at the left, thumbnails with stars and labels in the middle, details of the photo at the right">
+
+</div>
+
+Open a folder, look through the photos, and give them stars, color labels or a
+reject mark from the keyboard. There is nothing to import first.
 
 - It shows RAW files from most cameras, and JPEG, HEIC, AVIF, PNG, TIFF, WebP,
   GIF, BMP and Photoshop files.
@@ -34,8 +49,16 @@ later; it was tried on macOS 27 only.
    Security, and click "Open Anyway". The button is there for about an hour after
    you tried to open the app. Confirm with your password.
 
-This is needed once for each version. Do it only if you have the app from the
-releases page above. Apple explains it in
+**Or with one command:** instead of steps 3 and 4, open the Terminal app, paste this
+line, and press Return. It takes away the mark that macOS puts on downloads
+("quarantine"), and the app then opens like any other.
+
+```sh
+xattr -dr com.apple.quarantine "/Applications/Ben's Photo Culler.app"
+```
+
+Either way is needed once for each version. Do it only if you have the app from the
+releases page above, because macOS then no longer warns you about it. Apple explains the first way in
 [Open an app by overriding security settings](https://support.apple.com/guide/mac-help/mh40617/mac).
 
 macOS asks for access when you first open a folder on an external or network
