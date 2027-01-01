@@ -929,9 +929,10 @@ impl Note {
     fn give_up(&mut self, error: &io::Error, due: &[Held]) {
         if self.written.iter().any(|held| !due.contains(held)) {
             let doubtful = self.doubtful();
-            let is_aside = fs::rename(&self.file, &doubtful).is_ok();
-            self.has_doubtful |= is_aside;
-            if is_aside || fs::remove_file(&self.file).is_ok() {
+            // If not even that can be done, the file stays: it says too much then, which
+            // the next start tells, but nothing is lost.
+            if fs::rename(&self.file, &doubtful).is_ok() {
+                self.has_doubtful = true;
                 self.written.clear();
             }
         }

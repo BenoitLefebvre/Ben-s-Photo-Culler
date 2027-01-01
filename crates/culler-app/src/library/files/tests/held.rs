@@ -1437,3 +1437,94 @@ fn a_note_that_is_outdated_when_it_is_read_does_not_stay() {
     assert_eq!(desk.stars_of("b"), rate(5).rating);
     assert_eq!(desk.errors_with("b.cr3"), 1, "{:?}", desk.library.errors());
 }
+
+/// The app is started before the last one has quite ended. A repair moves the photo of
+/// its note before the note is read: it was called b and is now c.
+#[test]
+fn a_repair_before_the_note_is_read_counts_for_what_it_has() {
+    let rated = ("in/b.cr3", &[][..], 1, rate(4), 1);
+    let mut desk = left_behind(&[("in/c.cr3", "b", 1)], &[rated]);
+    let lock = locked(&desk);
+    desk.start_again("in");
+    desk.listed(1);
+    let step = (desk.path("in/b.cr3"), desk.path("in/c.cr3"));
+    desk.library.repair_held(&[step]);
+    assert!(!desk.is_note_read(), "too slow for this test");
+    drop(lock);
+    let sidecar = desk.path("in/c.xmp");
+    desk.until(|library| {
+        let is_told = !library.unsaved().is_empty() || !library.missing_ratings().is_empty();
+        (is_told || sidecar.exists()).then_some(())
+    });
+    desk.quiet_now();
+    assert_eq!(rating_in(&sidecar), rate(4).rating);
+    assert_eq!(desk.library.unsaved(), []);
+}
+
+/// The same for unfinished work that the user leaves as it is before the note is read.
+/// The photo of the note can be at two places then, so its rating is told and not saved.
+#[test]
+fn work_left_as_it_is_before_the_note_is_read_counts_for_what_it_has() {
+    for is_left in [false, true] {
+        let rated = ("in/a.cr3", &["in/b.cr3"][..], 1, rate(4), 1);
+        let mut desk = left_behind(&[("in/b.cr3", "a", 1)], &[rated]);
+        let lock = locked(&desk);
+        desk.start_again("in");
+        desk.listed(1);
+        if is_left {
+            desk.library.files.leftover_photos = vec![desk.path("in/a.cr3")];
+            desk.library.give_up_held();
+        }
+        assert!(!desk.is_note_read(), "too slow for this test");
+        drop(lock);
+        let sidecar = desk.path("in/b.xmp");
+        desk.until(|library| (!library.unsaved().is_empty() || sidecar.exists()).then_some(()));
+        desk.quiet_now();
+        assert_eq!(sidecar.exists(), !is_left);
+        assert_eq!(desk.library.unsaved().len(), usize::from(is_left));
+    }
+}
+
+/// a was copied to another drive and rated when the app was cut off. The other drive is
+/// away at the next start. The original is certain all the same.
+#[test]
+fn the_original_of_a_copy_gets_its_rating_while_the_other_drive_is_away() {
+    let rated = ("in/a.cr3", &["unplugged/a.cr3"][..], 1, rate(4), 1);
+    let mut desk = left_behind(&[("in/a.cr3", "a", 1)], &[rated]);
+    let note = desk.note();
+    let copied = note.replace("\"is_copied\": false", "\"is_copied\": true");
+    assert_ne!(copied, note);
+    fs::write(desk.path(NOTE), copied).unwrap();
+    desk.start_again("in");
+    desk.listed(1);
+    let sidecar = desk.path("in/a.xmp");
+    desk.until(|library| {
+        let is_told = !library.unsaved().is_empty() || !library.missing_ratings().is_empty();
+        (is_told || sidecar.exists()).then_some(())
+    });
+    desk.quiet_now();
+    assert_eq!(rating_in(&sidecar), rate(4).rating);
+    assert_eq!(desk.library.missing_ratings(), [""; 0]);
+}
+
+/// The disk is full, and the note cannot be put aside either. Then it stays: the next
+/// start tells what it has, which is more than it should, but nothing is lost.
+#[test]
+fn a_note_that_cannot_be_put_aside_is_not_removed() {
+    let rated = ("unplugged/b.cr3", &[][..], 1, rate(4), 1);
+    let mut desk = left_behind(&[("in/a.cr3", "a", 1)], &[rated]);
+    desk.start_again("in");
+    desk.until(|library| (!library.missing_ratings().is_empty()).then_some(()));
+    // Nothing can get this name.
+    let doubtful = desk.path("held-ratings.doubtful.json");
+    fs::create_dir(&doubtful).unwrap();
+    fs::write(doubtful.join("in the way"), "").unwrap();
+    fs::write(desk.path("disk is full"), "").unwrap();
+    // What is noted changes, here by a repair that can have moved the photo.
+    let step = (desk.path("unplugged/b.cr3"), desk.path("unplugged/c.cr3"));
+    desk.library.repair_held(&[step]);
+    desk.library.note_held();
+    desk.until(|library| (!library.errors().is_empty()).then_some(()));
+    desk.wait_a_little();
+    assert!(desk.note().contains("b.cr3"), "{}", desk.note());
+}
