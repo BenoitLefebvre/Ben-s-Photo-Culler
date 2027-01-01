@@ -46,7 +46,13 @@ struct Desk {
 impl Desk {
     fn new(fixture: Fixture) -> Self {
         let others = tempfile::tempdir().unwrap();
-        let (out, trash) = (others.path().join("out"), others.path().join(".Trash"));
+        // The app knows a Trash by its name, which is another one on Windows.
+        let trash = if cfg!(windows) {
+            "$Recycle.Bin"
+        } else {
+            ".Trash"
+        };
+        let (out, trash) = (others.path().join("out"), others.path().join(trash));
         fs::create_dir(&out).unwrap();
         fs::create_dir(&trash).unwrap();
         Self {

@@ -11,6 +11,26 @@ use eframe::egui::Key;
 use support::*;
 
 /// The running helpers that this program has started.
+#[cfg(windows)]
+fn helpers() -> usize {
+    let ask = format!(
+        "@(Get-CimInstance Win32_Process -Filter 'ParentProcessId={}' | \
+         Where-Object Name -like '*decoder*').Count",
+        std::process::id()
+    );
+    let answer = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &ask])
+        .output()
+        .unwrap();
+    let count = String::from_utf8_lossy(&answer.stdout);
+    count
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("{answer:?}"))
+}
+
+/// The running helpers that this program has started.
+#[cfg(unix)]
 fn helpers() -> usize {
     let list = Command::new("/bin/ps")
         .args(["-axo", "ppid=,command="])

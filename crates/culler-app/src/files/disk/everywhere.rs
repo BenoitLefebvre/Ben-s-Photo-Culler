@@ -229,7 +229,15 @@ fn a_file_that_another_app_keeps_open_stays_with_the_reason() {
 fn windows_is_not_given_a_name_that_it_keeps_for_itself() {
     use crate::platform::file::name_problem;
     for name in [
-        "CON", "nul.cr3", "COM1.xmp", "a.", "a ", "a?.cr3", "a\\b", "conin$", "CONOUT$.cr3",
+        "CON",
+        "nul.cr3",
+        "COM1.xmp",
+        "a.",
+        "a ",
+        "a?.cr3",
+        "a\\b",
+        "conin$",
+        "CONOUT$.cr3",
     ] {
         assert!(name_problem(name).is_some(), "{name}");
     }
@@ -308,13 +316,14 @@ fn a_second_name_of_the_same_file_counts_as_taken() {
     let (a, b) = (folder.path().join("a.cr3"), folder.path().join("b.cr3"));
     write(&a, "photo");
     fs::hard_link(&a, &b).unwrap();
-    let mut renames = vec![
-        rename_new(&a, &b),
-        rename_in_two_steps(&a, &b, NO_HOOK),
-    ];
+    let mut renames = vec![rename_new(&a, &b), rename_in_two_steps(&a, &b, NO_HOOK)];
     // Where this is the name that the file has, in another case.
     if !cfg!(target_os = "linux") {
-        renames.push(rename_in_two_steps(&a, &folder.path().join("A.CR3"), NO_HOOK));
+        renames.push(rename_in_two_steps(
+            &a,
+            &folder.path().join("A.CR3"),
+            NO_HOOK,
+        ));
     }
     for rename in renames {
         assert_eq!(rename.unwrap_err().kind(), ErrorKind::AlreadyExists);
@@ -390,7 +399,10 @@ fn every_problem_has_a_reason_without_a_path() {
     ] {
         assert_eq!(problem.ends_all(), ends_all, "{problem:?}");
         let reason = problem.reason();
-        assert!(!reason.is_empty() && !reason.contains(['/', '\\']), "{reason}");
+        assert!(
+            !reason.is_empty() && !reason.contains(['/', '\\']),
+            "{reason}"
+        );
     }
 }
 

@@ -46,7 +46,9 @@ fn check(window: &Window, at: &str) -> String {
     for text in &texts {
         let mut own = text.clone();
         for name in PHOTOS {
-            own = own.replace(name, "").replace(name.trim_end_matches(".jpg"), "");
+            own = own
+                .replace(name, "")
+                .replace(name.trim_end_matches(".jpg"), "");
         }
         for word in FOREIGN {
             let is_there = own.match_indices(word).any(|(start, _)| {
@@ -115,7 +117,10 @@ fn every_text_has_the_words_of_this_system_and_names_stay() {
     window.press_with(CMD, Key::Backspace);
     window.harness.run_steps(3);
     let said = check(&window, "nothing selected");
-    assert!(said.contains(&format!("move them to the {trash}.")), "{said}");
+    assert!(
+        said.contains(&format!("move them to the {trash}.")),
+        "{said}"
+    );
 
     // The question, with the names of the photos.
     window.press_with(CMD, Key::A);
@@ -133,7 +138,10 @@ fn every_text_has_the_words_of_this_system_and_names_stay() {
     });
     window.harness.run_steps(6);
     let said = check(&window, "no Trash");
-    assert!(said.contains(&format!("This drive has no {trash}.")), "{said}");
+    assert!(
+        said.contains(&format!("This drive has no {trash}.")),
+        "{said}"
+    );
 
     has_trash.store(true, Ordering::SeqCst);
     window.press_with(CMD, Key::A);

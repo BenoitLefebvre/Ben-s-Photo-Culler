@@ -1105,7 +1105,8 @@ impl Desk {
         });
         // For when undo brings it back, or for the next start.
         let note = || fs::read_to_string(self.path("held-ratings.json")).unwrap_or_default();
-        let is_noted = || note().contains(".Trash/a.cr3") && note().contains(r#""stars": 4"#);
+        let trashed = noted(".Trash/a.cr3");
+        let is_noted = || note().contains(&trashed) && note().contains(r#""stars": 4"#);
         let start = Instant::now();
         while self.library.photos().is_empty()
             && !is_in_trash

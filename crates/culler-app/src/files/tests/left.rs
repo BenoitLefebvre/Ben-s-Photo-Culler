@@ -24,6 +24,8 @@ fn names(folder: &Path) -> Vec<String> {
     files(folder).into_keys().collect()
 }
 
+#[cfg(not(windows))]
+// a drive that goes away is played by renaming its folder, which Windows refuses while a file in it is open
 #[test]
 fn what_is_left_on_a_drive_that_went_away_is_put_right_when_it_is_back() {
     let cases = [
@@ -873,6 +875,8 @@ fn a_rated_copy_is_not_put_in_the_trash() {
 
 /// The drive goes away while a photo is copied to it, its sidecar is copied by
 /// then, and the photo is rated.
+#[cfg(not(windows))]
+// a drive that goes away is played by renaming its folder, which Windows refuses while a file in it is open
 #[test]
 fn a_rating_during_a_copy_that_the_drive_cut_off_blames_nothing() {
     let cases = [
@@ -946,6 +950,110 @@ fn a_rating_during_a_copy_to_a_drive_that_is_unplugged_blames_nothing() {
         assert_eq!(repaired.lines, Vec::<String>::new());
         assert_eq!(files(&desk.input()), before);
         assert_eq!(names(&out), Vec::<String>::new());
+    }
+}
+
+/// The same on Windows, with a virtual disk that is taken away while the app
+/// has files open on it. Does nothing unless the tests with such a disk are
+/// asked for, see `vdisk`.
+#[cfg(windows)]
+#[test]
+fn a_move_to_a_drive_that_is_pulled_out_loses_nothing_and_is_repaired() {
+    for moment in [Moment::Copied, Moment::BeforeName] {
+        let Some(drive) = vdisk::Drive::new(64) else {
+            return;
+        };
+        let drive = Arc::new(Mutex::new(drive));
+        let out = drive.lock().unwrap().path().join("out");
+        fs::create_dir(&out).unwrap();
+        let desk = Desk::new(&["a"]);
+        let order = Order::Transfer {
+            to: out.clone(),
+            how: How::Move,
+        };
+        let plan = desk.plan(&order);
+        assert_eq!(plan.work, Work::CopyThenRemove);
+        let before = files(&desk.input());
+        let unplugged = Arc::clone(&drive);
+        let is_out = AtomicBool::new(false);
+        let tools = tools(move |now, path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let is_it = name.starts_with(".a.cr3.") || now == Moment::BeforeName;
+            if now == moment && is_it && !is_out.swap(true, Ordering::SeqCst) {
+                unplugged.lock().unwrap().detach();
+            }
+            Ok(())
+        });
+        let (outcome, _) = desk.carry_out(&plan, &tools);
+        assert_eq!(outcome.done.len(), 0, "{moment:?}");
+        assert!(outcome.needs_repair, "{moment:?}: {:?}", outcome.failed);
+        // Every original is where it was, untouched.
+        assert_eq!(files(&desk.input()), before, "{moment:?}");
+        assert!(!repair_with(&desk.journal(), &plain()).is_over);
+        assert_eq!(files(&desk.input()), before, "{moment:?}");
+        // The drive is back.
+        drive.lock().unwrap().attach();
+        let repaired = repair_with(&desk.journal(), &plain());
+        assert!(repaired.is_over, "{moment:?}: {repaired:?}");
+        assert_eq!(repaired.lines, Vec::<String>::new());
+        assert_eq!(files(&desk.input()), before, "{moment:?}");
+        assert_eq!(names(&out), Vec::<String>::new());
+    }
+}
+
+/// The photos are on the drive that is pulled out, and go to the computer.
+#[cfg(windows)]
+#[test]
+fn a_move_from_a_drive_that_is_pulled_out_loses_nothing_and_is_repaired() {
+    for moment in [Moment::Copied, Moment::BeforeName] {
+        let Some(drive) = vdisk::Drive::new(64) else {
+            return;
+        };
+        let shoot = drive.path().join("shoot");
+        fs::create_dir(&shoot).unwrap();
+        fs::create_dir(shoot.join("in")).unwrap();
+        let photos = vec![make(&shoot.join("in"), 0, "a")];
+        let before = files(&shoot);
+        assert_eq!(before.len(), 3);
+        let here = tempfile::tempdir().unwrap();
+        let (out, journal) = (here.path().join("out"), here.path().join("journal"));
+        fs::create_dir(&out).unwrap();
+        let order = Order::Transfer {
+            to: out.clone(),
+            how: How::Move,
+        };
+        let prepared = prepare(&photos, &order, OnClash::Skip);
+        assert_eq!(prepared.problem, None);
+        let plan = prepared.plan;
+        assert_eq!(plan.work, Work::CopyThenRemove);
+        let drive = Arc::new(Mutex::new(drive));
+        let unplugged = Arc::clone(&drive);
+        let is_out = AtomicBool::new(false);
+        let tools = tools(move |now, path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let is_it = name.starts_with(".a.cr3.") || now == Moment::BeforeName;
+            if now == moment && is_it && !is_out.swap(true, Ordering::SeqCst) {
+                unplugged.lock().unwrap().detach();
+            }
+            Ok(())
+        });
+        let (outcome, _) = carry_out(&plan, &photos, &journal, &tools);
+        assert_eq!(outcome.done.len(), 0, "{moment:?}");
+        assert!(!outcome.failed.is_empty(), "{moment:?}");
+        // The drive is back, with every original as it was.
+        drive.lock().unwrap().attach();
+        assert_eq!(files(&shoot), before, "{moment:?}");
+        if outcome.needs_repair {
+            let repaired = repair_with(&journal, &plain());
+            assert!(repaired.is_over, "{moment:?}: {repaired:?}");
+        }
+        assert_eq!(files(&shoot), before, "{moment:?}");
+        // No half copy has the name of a photo.
+        let copies = names(&out);
+        assert!(
+            copies.iter().all(|name| name.starts_with('.')) || copies.len() == before.len(),
+            "{moment:?}: {copies:?}"
+        );
     }
 }
 

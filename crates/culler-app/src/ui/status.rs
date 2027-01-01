@@ -64,8 +64,7 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
                 };
             }
             let text = RichText::new(text).color(theme::WEAK_TEXT);
-            ui.add(Label::new(text).truncate())
-                .on_hover_text(tip);
+            ui.add(Label::new(text).truncate()).on_hover_text(tip);
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             views::size(ui, app);

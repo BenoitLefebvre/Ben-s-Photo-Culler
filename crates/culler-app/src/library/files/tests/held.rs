@@ -340,6 +340,8 @@ fn a_rating_of_a_crash_waits_for_its_drive() {
 }
 
 /// The target drive goes away while a photo on its way there has a new rating.
+#[cfg(not(windows))]
+// a drive that goes away is played by renaming its folder, which Windows refuses while a file in it is open
 #[test]
 fn a_rating_outlives_that_the_other_drive_goes_away_during_a_move() {
     let (hook, stop) = waits_at(Moment::Copied);
@@ -585,7 +587,7 @@ fn a_rating_of_a_crash_follows_its_photo_to_the_trash_and_back() {
             desk.quiet_now();
             // It would stay there.
             assert!(!desk.path(".Trash/c.xmp").exists());
-            assert!(desk.note().contains(".Trash/c.cr3"));
+            assert!(desk.note().contains(&noted(".Trash/c.cr3")));
         }
         desk.undo();
         stop.open();
@@ -743,10 +745,7 @@ impl Desk {
         let note = self.path(NOTE);
         self.until(|_| {
             let text = fs::read_to_string(&note).unwrap_or_default();
-            // The note has the path as the system writes it, and in JSON.
-            let name = name.replace('/', std::path::MAIN_SEPARATOR_STR);
-            let name = serde_json::to_string(&name).unwrap();
-            text.contains(name.trim_matches('"')).then_some(())
+            text.contains(&noted(name)).then_some(())
         });
     }
 }

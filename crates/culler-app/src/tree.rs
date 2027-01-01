@@ -739,12 +739,19 @@ mod tests {
     #[test]
     fn the_drive_of_a_path_is_its_letter_or_its_share() {
         let system = std::env::var("SystemDrive").unwrap();
-        let other = if system.eq_ignore_ascii_case("Q:") { "R:" } else { "Q:" };
+        let other = if system.eq_ignore_ascii_case("Q:") {
+            "R:"
+        } else {
+            "Q:"
+        };
         let here = format!(r"{system}\Users\u\Pictures");
         assert_eq!(drive_of(Path::new(&here)), startup_disk());
         assert!(!is_on_other_volume(Path::new(&here)));
         let there = format!(r"{other}\2027\a.cr3");
-        assert_eq!(drive_of(Path::new(&there)), Path::new(&format!(r"{other}\")));
+        assert_eq!(
+            drive_of(Path::new(&there)),
+            Path::new(&format!(r"{other}\"))
+        );
         assert!(is_on_other_volume(Path::new(&there)));
         let shared = Path::new(r"\\server\photos\2027\a.cr3");
         assert_eq!(drive_of(shared), Path::new(r"\\server\photos\"));

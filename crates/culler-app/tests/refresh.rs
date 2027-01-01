@@ -835,7 +835,8 @@ fn beside_the_way_up(window: &Window) -> Rect {
 #[test]
 fn the_button_stays_between_the_way_up_and_the_path() {
     let fixture = Fixture::with(&["a.png"]);
-    let long = fixture.path(&"long name ".repeat(12));
+    // Without a space at its end, which Windows would drop.
+    let long = fixture.path("long name ".repeat(12).trim_end());
     fs::create_dir(&long).unwrap();
     for name in ["a.png", "b.png"] {
         fs::copy(fixture.path("a.png"), long.join(name)).unwrap();

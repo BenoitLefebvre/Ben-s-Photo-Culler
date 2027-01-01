@@ -616,10 +616,17 @@ mod tests {
             .collect()
     }
 
+    /// One test switches the Recycle Bin of the drive off for a moment, which
+    /// the others must not meet.
+    static BIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The runner has a Recycle Bin like a computer of one's own. The file is
     /// made up, and stays in the Recycle Bin of the runner.
     #[test]
     fn a_file_goes_to_the_recycle_bin_and_is_not_said_to_be_somewhere() {
+        let _bin = BIN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("made up for the test.cr3");
         let content = format!("made up at {:?}", std::time::SystemTime::now());
@@ -628,8 +635,12 @@ mod tests {
         if answer.as_ref().is_err_and(|kept| kept.reason() == NO_TRASH) {
             // The folder for temporary files is on a drive without one, which
             // the runner does not have.
-            assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
             assert!(file.exists());
+            let is_fixed = is_on_fixed_drive(&file);
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "no Recycle Bin on the runner for {file:?}, on a fixed drive: {is_fixed}"
+            );
             return;
         }
         assert_eq!(
@@ -653,6 +664,9 @@ mod tests {
         if std::env::var_os("GITHUB_ACTIONS").is_none() {
             return;
         }
+        let _bin = BIN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("made up for the test.cr3");
         fs::write(&file, "photo").unwrap();

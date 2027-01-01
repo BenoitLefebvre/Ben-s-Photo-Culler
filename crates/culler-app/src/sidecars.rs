@@ -1072,6 +1072,8 @@ mod tests {
     }
 
     /// Otherwise the screen would go back to the time before the rating.
+    #[cfg(not(windows))]
+    // a drive that goes away is played by renaming its folder, which Windows refuses while a file in it is open
     #[test]
     fn a_saved_rating_is_reported_before_a_failure_without_content() {
         let root = tempfile::tempdir().unwrap();

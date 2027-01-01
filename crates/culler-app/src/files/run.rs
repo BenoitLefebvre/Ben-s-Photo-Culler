@@ -21,8 +21,7 @@ use super::prepare::{
 };
 use super::{
     CHANGED, FileEvent, HAS_NO_TRASH, INTERNAL, Lot, Mover, Moves, NO_TRASH, NOT_REJECTED,
-    NotTrashed, Order,
-    Outcome, Rejected, STOPPED, Tools, is_copy, name, repair,
+    NotTrashed, Order, Outcome, Rejected, STOPPED, Tools, is_copy, name, repair,
 };
 use crate::platform::file::open_folder;
 

@@ -722,9 +722,21 @@ mod tests {
         let path = sidecar(folder.path());
         let written = with_two_stars(&labelled("one"));
         fs::write(&path, &written).unwrap();
+        // A new file can be open for a moment by the guard against viruses of
+        // the computer, which is the very case: Windows answers 32 then.
         let hold = |shared: u32| {
-            let mut options = OpenOptions::new();
-            options.read(true).share_mode(shared).open(&path).unwrap()
+            let start = Instant::now();
+            loop {
+                let mut options = OpenOptions::new();
+                match options.read(true).share_mode(shared).open(&path) {
+                    Ok(file) => return file,
+                    Err(error) if start.elapsed() < Duration::from_secs(10) => {
+                        assert_eq!(error.raw_os_error(), Some(32));
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            }
         };
         // The whole time, shared with nobody.
         let held = hold(0);
@@ -757,6 +769,75 @@ mod tests {
         letting_go.join().unwrap();
         assert_eq!(result.unwrap().rating, Some(Rating::Stars(5)));
         assert_eq!(count(folder.path()), 1);
+    }
+
+    /// A card or drive that is pulled out while a rating is being saved: the
+    /// save fails and says so, the sidecar has what it had, and the next save
+    /// works when the drive is back. With a virtual disk, and only where such
+    /// tests are asked for, see `vdisk`.
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_pulled_out_during_a_save_keeps_the_rating_that_was_there() {
+        use crate::files::tests::vdisk;
+        for has_sidecar in [true, false] {
+            let Some(drive) = vdisk::Drive::new(64) else {
+                return;
+            };
+            let shoot = drive.path().join("shoot");
+            fs::create_dir(&shoot).unwrap();
+            let path = sidecar(&shoot);
+            let written = with_two_stars(&labelled("one"));
+            if has_sidecar {
+                fs::write(&path, &written).unwrap();
+            }
+            let drive = RefCell::new(drive);
+            let (result, _) = save_five(&path, Step::BeforeCommit, || {
+                drive.borrow_mut().detach();
+            });
+            let problem = result.expect_err("saved to a drive that is away");
+            assert!(!problem.reason().is_empty());
+            drive.borrow_mut().attach();
+            match has_sidecar {
+                true => assert_eq!(fs::read(&path).unwrap(), written),
+                false => assert!(!path.exists()),
+            }
+            let (result, _) = save_five(&path, Step::BeforeApply, || {});
+            assert_eq!(result.unwrap().rating, Some(Rating::Stars(5)));
+            assert_eq!(read(&path, AGE).unwrap().rating, Some(Rating::Stars(5)));
+        }
+    }
+
+    /// Why the tests that play a drive going away by renaming its folder are
+    /// left to the other systems: a save that waits keeps the sidecar open
+    /// that it is about to replace, and Windows renames no folder while a file
+    /// in it is open. Without a sidecar there, nothing is open and the folder
+    /// goes.
+    #[cfg(windows)]
+    #[test]
+    fn a_waiting_save_keeps_the_folder_of_its_sidecar_in_place() {
+        for has_sidecar in [true, false] {
+            let folder = tempfile::tempdir().unwrap();
+            let (shoot, moved) = (folder.path().join("shoot"), folder.path().join("moved"));
+            fs::create_dir(&shoot).unwrap();
+            let path = sidecar(&shoot);
+            if has_sidecar {
+                fs::write(&path, with_two_stars(&labelled("one"))).unwrap();
+            }
+            let renamed = Cell::new(None);
+            let (result, _) = save_five(&path, Step::BeforeCommit, || {
+                renamed.set(Some(
+                    fs::rename(&shoot, &moved).map_err(|e| e.raw_os_error()),
+                ));
+            });
+            const ACCESS_DENIED: i32 = 5;
+            match has_sidecar {
+                true => assert_eq!(renamed.take(), Some(Err(Some(ACCESS_DENIED)))),
+                false => {
+                    assert_eq!(renamed.take(), Some(Ok(())));
+                    assert!(result.is_err());
+                }
+            }
+        }
     }
 
     /// Saves five stars to a sidecar that is expected to have no rating, running `act`

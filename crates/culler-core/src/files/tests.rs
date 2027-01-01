@@ -909,7 +909,12 @@ fn done(names: &[&str], plan: &FilePlan) -> (Vec<Done>, Vec<(PathBuf, String)>) 
 fn undone_after(names: &[&str], plan: &FilePlan, changes: &[(&str, Option<&str>)]) -> FilePlan {
     let (done, mut disk) = done(names, plan);
     for (name, content) in changes {
-        let path = Path::new("/p").join(name);
+        // Spelled as the plan spells it: the folder as the test names it, and
+        // the name joined as the system does.
+        let path = match name.rsplit_once('/') {
+            Some((folder, file)) => Path::new(&format!("/p/{folder}")).join(file),
+            None => Path::new("/p").join(name),
+        };
         disk.retain(|(p, _)| *p != path);
         disk.extend(content.map(|c| (path, c.to_owned())));
     }
@@ -994,7 +999,7 @@ fn undoing_trash_needs_the_places_there() {
     done[1].unit.steps[0].to = None;
     let undo = plan_undo(Work::Trash, &done, &folders(&done, vec![]));
     assert_eq!(undo.work, Work::Move);
-    let places: Vec<_> = disk[..2].iter().map(|(p, _)| p.display()).collect();
+    let places: Vec<_> = disk[..2].iter().map(|(p, _)| short(p)).collect();
     assert_eq!(
         all_steps(&undo),
         [[
@@ -1002,10 +1007,7 @@ fn undoing_trash_needs_the_places_there() {
             format!("{} > A.CR3", places[0])
         ]]
     );
-    assert_eq!(
-        reasons(&undo.skipped),
-        [("B.CR3".into(), UNKNOWN_PLACE)]
-    );
+    assert_eq!(reasons(&undo.skipped), [("B.CR3".into(), UNKNOWN_PLACE)]);
 }
 
 #[test]

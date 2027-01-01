@@ -753,6 +753,8 @@ fn the_tab_and_the_order_of_the_favorites_come_back() {
     assert_eq!(window.app().settings.tab, Tab::Volumes);
 }
 
+#[cfg(not(windows))]
+// a drive that goes away is played by renaming its folder, which Windows refuses while a file in it is open
 #[test]
 fn a_favorite_on_a_missing_drive_stays_and_recovers() {
     let fixture = both();

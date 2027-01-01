@@ -35,9 +35,26 @@ struct Desk {
 
 type Hook = dyn Fn(Moment, &Path) -> io::Result<()> + Send + Sync;
 
+/// What the Trash of the tests is called: the app knows a Trash by its name,
+/// which is another one on Windows.
+const TRASH: &str = if cfg!(windows) {
+    "$Recycle.Bin"
+} else {
+    ".Trash"
+};
+
+/// A path as the app writes it into a note: as the system spells it, and as
+/// JSON has it.
+fn noted(name: &str) -> String {
+    let name = name.replace(".Trash", TRASH);
+    let name = name.replace('/', std::path::MAIN_SEPARATOR_STR);
+    let text = serde_json::to_string(&name).unwrap();
+    text.trim_matches('"').to_owned()
+}
+
 /// A Trash beside the folders.
 fn trash(path: &Path) -> Result<PathBuf, String> {
-    let trash = path.parent().unwrap().parent().unwrap().join(".Trash");
+    let trash = path.parent().unwrap().parent().unwrap().join(TRASH);
     fs::create_dir_all(&trash).unwrap();
     let mut to = trash.join(path.file_name().unwrap());
     while to.exists() {
@@ -113,8 +130,14 @@ impl Desk {
         desk
     }
 
+    /// A path in the folder of the test, which names it as unix does and
+    /// calls the Trash `.Trash`. Spelled as the system does it, since the app
+    /// shows paths so.
     fn path(&self, name: &str) -> PathBuf {
-        self.folder.path().join(name)
+        let parts = name.split('/').filter(|part| !part.is_empty());
+        parts.fold(self.folder.path().to_owned(), |path, part| {
+            path.join(if part == ".Trash" { TRASH } else { part })
+        })
     }
 
     #[track_caller]

@@ -85,13 +85,26 @@ Leave the files of the folder together: the app needs them.
 
 This page describes the Mac version. What is different on Windows and Linux:
 
-- Ctrl takes the place of Cmd. Windows has the Recycle Bin for the Trash.
+- Ctrl takes the place of Cmd, and Alt that of Option. Windows has the Recycle Bin
+  for the Trash.
 - On FAT and exFAT drives, such as most memory cards, the app does not move, rename
   or trash photos, or copy any to them, because files cannot be told apart safely
-  there. Ratings work.
+  there. Ratings work. The same goes for ReFS drives on Windows, and on Linux for
+  drives that a helper program attaches (FUSE), as some systems do for exFAT and
+  NTFS.
 - On Windows, Ctrl + Z does not bring photos back from the Recycle Bin. Restore them
-  in File Explorer.
-- Photos cannot be dragged into other apps.
+  in File Explorer. If Windows deletes a file for good instead of recycling it, the
+  app says so and stops the work.
+- On Windows, a photo that is marked as read-only is moved, renamed and sent to the
+  Recycle Bin like any other, as File Explorer does it. The question before the
+  Recycle Bin says how many such photos there are.
+- Photos cannot be dragged into other apps. On Linux, a folder can be dragged in
+  from the file manager only in an X11 session, not under Wayland; use the list of
+  folders or "Places" there.
+- When ratings could be neither saved nor noted as the app closes, the Mac asks
+  what to do. Windows asks only when the window is closed, not at a logout. Linux
+  asks if zenity or kdialog is installed, and otherwise says nothing more at the
+  end; each rating that was refused has been told when it happened.
 - Colors are made for an ordinary (sRGB) display. On a display with more colors,
   photos may look too strong.
 - The settings are in `%APPDATA%\BenPhotoCuller` on Windows and in

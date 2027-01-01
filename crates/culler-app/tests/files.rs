@@ -86,7 +86,13 @@ fn only_sidecars_and_settings_are_written() {
 
     let written = files_below(user.path());
     let names: Vec<_> = written.iter().filter_map(|path| path.file_name()).collect();
-    assert_eq!(names, ["settings.json", "0.culler-image"], "{written:?}");
+    // Windows asks the system where the settings go, and no variable changes
+    // the answer: there they are written in the folder of the account that
+    // runs the test, and only the old file is found here.
+    match cfg!(windows) {
+        true => assert_eq!(names, ["0.culler-image"], "{written:?}"),
+        false => assert_eq!(names, ["settings.json", "0.culler-image"], "{written:?}"),
+    }
     assert_eq!(fs::read(&old).unwrap(), b"old");
     let mut expected = before;
     expected.push(fixture.path("a.xmp"));

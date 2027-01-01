@@ -451,7 +451,10 @@ fn a_name_that_cannot_be_is_explained_in_place() {
     type_name(&mut window, "x");
     assert!(!has(&window, "There is already"));
     window.press(Key::Enter);
-    until_named(&mut window, &fixture.path("Selects").join(format!("{file}x")));
+    until_named(
+        &mut window,
+        &fixture.path("Selects").join(format!("{file}x")),
+    );
     assert_eq!(window.app().library.errors().len(), 0);
 }
 
@@ -489,8 +492,10 @@ fn a_click_elsewhere_keeps_the_name_typed_so_far() {
     type_name(&mut window, again);
     window.click_cell("c.jpg", Modifiers::NONE);
     until(&mut window, "the reason", |window| {
-        has(window, &format!("There is already something named “{again}”."))
-            && has(window, "The new folder is called “New folder”.")
+        has(
+            window,
+            &format!("There is already something named “{again}”."),
+        ) && has(window, "The new folder is called “New folder”.")
     });
     assert!(fixture.path("Web/New folder").is_dir());
     window.until("the end", |app| !app.is_naming_folder());

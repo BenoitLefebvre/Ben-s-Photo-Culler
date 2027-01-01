@@ -66,7 +66,14 @@ fn ask_with(folder: Option<&Path>, question: &Question) -> Answer {
     let ways: [(&str, Vec<&str>); 2] = [
         (
             "zenity",
-            vec!["--question", "--no-markup", "--title", title, "--text", &text],
+            vec![
+                "--question",
+                "--no-markup",
+                "--title",
+                title,
+                "--text",
+                &text,
+            ],
         ),
         ("kdialog", vec!["--title", title, "--warningyesno", &text]),
     ];
@@ -538,7 +545,11 @@ mod tests {
         assert_eq!(pictures_in(named, home), Some(home.join("Images")));
         let elsewhere = "XDG_PICTURES_DIR=\"/data/Bilder\"\n";
         assert_eq!(pictures_in(elsewhere, home), Some("/data/Bilder".into()));
-        for none in ["", "XDG_PICTURES_DIR=\"$HOME/\"\n", "XDG_PICTURES_DIR=\"a\"\n"] {
+        for none in [
+            "",
+            "XDG_PICTURES_DIR=\"$HOME/\"\n",
+            "XDG_PICTURES_DIR=\"a\"\n",
+        ] {
             assert_eq!(pictures_in(none, home), None, "{none}");
         }
     }
@@ -568,7 +579,10 @@ mod tests {
         program("kdialog", 1);
         assert_eq!(ask_with(Some(folder.path()), &question), Answer::Quit);
         let said = fs::read_to_string(&asked).unwrap();
-        assert!(said.contains("Not saved\n") && said.contains("“a.cr3”: 4 stars"), "{said}");
+        assert!(
+            said.contains("Not saved\n") && said.contains("“a.cr3”: 4 stars"),
+            "{said}"
+        );
         // The first one that can show its window answers.
         program("zenity", 0);
         assert_eq!(ask_with(Some(folder.path()), &question), Answer::TryAgain);

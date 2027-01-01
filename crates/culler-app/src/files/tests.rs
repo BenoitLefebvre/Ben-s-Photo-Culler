@@ -3,6 +3,8 @@
 
 #[path = "../../tests/support/drive.rs"]
 pub(crate) mod drive;
+#[path = "../../tests/support/vdisk.rs"]
+pub(crate) mod vdisk;
 // It ends a process with a signal of unix.
 #[cfg(unix)]
 mod kill;
@@ -32,7 +34,12 @@ use super::*;
 use crate::jobs::{Finished, Outbox};
 use crate::moved::Shared;
 
-const TRASH: &str = ".Trash";
+/// The app knows a Trash by its name, which is another one on Windows.
+const TRASH: &str = if cfg!(windows) {
+    "$Recycle.Bin"
+} else {
+    ".Trash"
+};
 
 /// A folder with photos, and everything a worker needs beside it.
 struct Desk {
@@ -1022,6 +1029,24 @@ fn an_error_of_the_trash_does_not_hide_that_the_file_is_there() {
     assert_eq!(reasons(&outcome), [("b.cr3".to_owned(), "It was refused")]);
     let names: Vec<String> = files(&desk.input()).into_keys().collect();
     assert_eq!(names, ["b.cr3", "b.cr3.dop", "b.xmp"]);
+}
+
+/// Windows recycles them like the others, so the question has to name them.
+#[test]
+fn photos_marked_as_read_only_are_counted_for_the_question_on_windows() {
+    let desk = Desk::new(&["a", "b", "c"]);
+    for name in ["a.cr3", "a.xmp", "c.cr3.dop"] {
+        let file = desk.input().join(name);
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions).unwrap();
+    }
+    let prepared = prepare(&desk.photos, &Order::Trash, OnClash::Skip);
+    assert_eq!(prepared.problem, None);
+    assert_eq!(prepared.plan.units.len(), 3);
+    assert_eq!(prepared.protected, if cfg!(windows) { 2 } else { 0 });
+    let moved = prepare(&desk.photos, &desk.transfer(How::Move), OnClash::Skip);
+    assert_eq!(moved.protected, 0);
 }
 
 /// As Windows can do it, in spite of all that it was told.

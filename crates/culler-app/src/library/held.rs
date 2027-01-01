@@ -1511,7 +1511,8 @@ impl Library {
             };
             let is_certain = held.places.is_empty() && held.is_still_at(&held.photo);
             let Some(photo) = known.iter().find(is_it).filter(|_| is_certain) else {
-                self.ratings.refuse(&held.photo, &held.change(), crate::words::own(ON_ITS_WAY));
+                self.ratings
+                    .refuse(&held.photo, &held.change(), crate::words::own(ON_ITS_WAY));
                 continue;
             };
             let id = self.id_of(&photo.primary);
@@ -1529,7 +1530,8 @@ impl Library {
         };
         let rest: Vec<Left> = note.left.extract_if(.., |left| left.is_new).collect();
         for Left { held, .. } in &rest {
-            self.ratings.refuse(&held.photo, &held.change(), crate::words::own(ON_ITS_WAY));
+            self.ratings
+                .refuse(&held.photo, &held.change(), crate::words::own(ON_ITS_WAY));
         }
         self.apply_sidecar_news();
     }
