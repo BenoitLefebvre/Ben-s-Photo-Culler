@@ -9,7 +9,7 @@ use eframe::egui::{
 };
 
 use super::status::{count, plural};
-use super::{clocks, compare, files, marks, rename};
+use super::{burst, clocks, compare, files, marks, rename};
 use crate::app::CullerApp;
 use crate::app::open_in::App;
 use crate::command::Command;
@@ -29,7 +29,19 @@ pub fn on_right_click(
     if response.secondary_clicked() {
         app.begin_photo_menu(photos(app));
     }
-    show(Popup::context_menu(response), app);
+    show(Popup::context_menu(response), app, false);
+}
+
+/// The same on the large photo, where the numbers on it can be chosen too.
+pub fn on_large_photo(
+    response: &Response,
+    app: &mut CullerApp,
+    photos: impl FnOnce(&CullerApp) -> Vec<PhotoId>,
+) {
+    if response.secondary_clicked() {
+        app.begin_photo_menu(photos(app));
+    }
+    show(Popup::context_menu(response), app, true);
 }
 
 /// The button with the same menu, for the photo that is shown, for all that are
@@ -44,10 +56,10 @@ pub fn button(ui: &mut Ui, app: &mut CullerApp) {
         button.surrender_focus();
         app.begin_photo_menu(app.photos_for_menu());
     }
-    show(Popup::menu(&button), app);
+    show(Popup::menu(&button), app, false);
 }
 
-fn show(popup: Popup<'_>, app: &mut CullerApp) {
+fn show(popup: Popup<'_>, app: &mut CullerApp, has_counters: bool) {
     let (id, ctx) = (popup.get_id(), popup.ctx().clone());
     let shown = popup.show(|ui| {
         app.update_photo_menu();
@@ -55,7 +67,7 @@ fn show(popup: Popup<'_>, app: &mut CullerApp) {
         if menu.photos.is_empty() && !menu.is_without {
             return ui.close();
         }
-        contents(ui, app);
+        contents(ui, app, has_counters);
     });
     let is_closed = shown.is_some() && !Popup::is_id_open(&ctx, id);
     // A click beside it is dealt with already.
@@ -64,7 +76,7 @@ fn show(popup: Popup<'_>, app: &mut CullerApp) {
     }
 }
 
-fn contents(ui: &mut Ui, app: &mut CullerApp) {
+fn contents(ui: &mut Ui, app: &mut CullerApp, has_counters: bool) {
     let photos = app.open_in.menu.photos.clone();
     let left_out = app.left_out(&photos);
     let text = match photos.len() {
@@ -74,9 +86,8 @@ fn contents(ui: &mut Ui, app: &mut CullerApp) {
     ui.add(Label::new(RichText::new(text).small().color(theme::WEAK_TEXT)).extend());
 
     ui.add_enabled_ui(!photos.is_empty(), |ui| {
-        let config = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
         SubMenuButton::new("Open in")
-            .config(config)
+            .config(stays_open())
             .ui(ui, |ui| apps(ui, app));
         if ui.button("Show in Finder").clicked() {
             app.show_in_finder();
@@ -88,8 +99,19 @@ fn contents(ui: &mut Ui, app: &mut CullerApp) {
         rename::entry(ui, app, &photos);
         clocks::same_moment(ui, app, &photos);
     });
+    if has_counters {
+        ui.separator();
+        SubMenuButton::new("Counters")
+            .config(stays_open())
+            .ui(ui, |ui| burst::options(ui, app));
+    }
     ui.separator();
     files::entries(ui, app, &photos);
+}
+
+/// For menus in which more than one thing may be clicked.
+pub fn stays_open() -> MenuConfig {
+    MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside)
 }
 
 /// The apps that open the photos.

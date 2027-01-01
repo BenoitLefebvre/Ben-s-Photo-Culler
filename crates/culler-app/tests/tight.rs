@@ -935,12 +935,24 @@ fn with_more_filters(window: &mut Window) {
     window.harness.run_steps(12);
 }
 
-/// Opens the section with a click on its title, or drags it down to that.
-fn open_or_lower(window: &mut Window, is_open: bool) {
-    if is_open {
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fold {
+    /// A click on the title, which opens it too.
+    Title,
+    /// The line above it is dragged down.
+    Line,
+}
+
+/// Each way to lower the section, and back again, from an open one.
+const FOLDS: [Fold; 4] = [Fold::Title, Fold::Title, Fold::Line, Fold::Title];
+
+/// Opens the section or leaves only its title.
+fn fold(window: &mut Window, how: Fold) {
+    let was_open = window.app().shows_more_filters();
+    window.harness.run_steps(30);
+    if how == Fold::Title {
         window.click(MORE);
     } else {
-        window.harness.run_steps(30);
         let line = window.harness.get_by_label("Add a group").rect().top() - 4.0;
         let bottom = window.harness.get_by_label("Filmstrip").rect().top();
         button(window, Pos2::new(60.0, line), true);
@@ -953,7 +965,7 @@ fn open_or_lower(window: &mut Window, is_open: bool) {
     }
     window.harness.event(Event::PointerGone);
     window.harness.run_steps(12);
-    assert_eq!(window.app().shows_more_filters(), is_open);
+    assert_eq!(window.app().shows_more_filters(), !was_open, "{how:?}");
 }
 
 /// Somewhere in the middle, with the pointer on no photo.
@@ -978,9 +990,9 @@ fn rows_change_with_the_panels_and_not_with_the_section_in_them() {
         window.click_cell("p000.png", Modifiers::NONE);
         let name = go_down(&mut window);
         let (before, count) = (cells(&window), window.app().arranged());
-        for is_open in [false, true, false] {
-            open_or_lower(&mut window, is_open);
-            assert_eq!(cells(&window), before, "{size:?} {is_open}");
+        for how in FOLDS {
+            fold(&mut window, how);
+            assert_eq!(cells(&window), before, "{size:?} {how:?}");
         }
         assert_eq!(window.app().arranged(), count, "{size:?}");
 
@@ -1059,9 +1071,9 @@ fn the_strip_stays_beside_the_section() {
             window.press(Key::ArrowRight);
         }
         let before = cells(&window);
-        for is_open in [false, true] {
-            open_or_lower(&mut window, is_open);
-            assert_eq!(cells(&window), before, "{size:?}");
+        for how in FOLDS {
+            fold(&mut window, how);
+            assert_eq!(cells(&window), before, "{size:?} {how:?}");
         }
         window.click("PNG (60)");
         window.harness.run_steps(12);
@@ -1073,6 +1085,120 @@ fn the_strip_stays_beside_the_section() {
         assert!(now.left() > 220.0 && now.right() < size.x, "{now:?}");
         assert_eq!(now.top(), strip.top());
     }
+}
+
+/// Where the large photo is.
+fn large(window: &Window) -> Rect {
+    let images = window.harness.query_all_by_role(Role::Image);
+    let mut photos = images.filter(|it| {
+        let label = it.accesskit_node().label();
+        label.is_some_and(|label| label.starts_with("Photo "))
+    });
+    photos.next().expect("a large photo").rect()
+}
+
+/// The numbers on it, and where they are.
+fn counters(window: &Window) -> Vec<(String, Rect)> {
+    let labels = window.harness.query_all_by_role(Role::Label);
+    let counters = labels.filter_map(|label| {
+        let node = label.accesskit_node();
+        let text = node.label().or(node.value())?;
+        let is_one = text.starts_with("Photo ") && text.contains(" of ");
+        is_one.then(|| (text, label.rect()))
+    });
+    counters.collect()
+}
+
+/// With and without the panels, whose place the photos take.
+#[test]
+fn every_view_fits_into_the_smallest_window_with_both_counters() {
+    let fixture = Fixture::new();
+    for n in 0..60 {
+        let exif = Exif::at(n / 3 * 5000 + n % 3 * 200).bytes();
+        let bytes = jpeg(&picture((90, 60), BLUE), Some(exif));
+        fixture.write(&format!("p{n:03}.jpg"), bytes);
+    }
+    for is_tight in [false, true] {
+        for is_strip in [false, true] {
+            let mut config = fixture.window_config();
+            config.settings.thumbnails_only = is_tight;
+            config.settings.shows_folder_number = true;
+            // Not that of the window before.
+            config.settings.view = View::Gallery;
+            let mut window = Window::new(config, SMALL, 1.0);
+            window.app().open(fixture.folder.path().to_owned());
+            window.until("the photos", |app| {
+                app.library.progress() == (60, 60) && app.selection.visible().len() == 20
+            });
+            settle(&mut window);
+            let what = format!("tight {is_tight}, strip {is_strip}");
+            let first = window.harness.get_by_label_contains("p000.jpg, ").rect();
+            window.harness.event(Event::PointerMoved(first.center()));
+            button(&mut window, first.center(), true);
+            button(&mut window, first.center(), false);
+            if is_strip {
+                show_strip(&mut window);
+            }
+            for _ in 0..7 {
+                window.press(Key::ArrowRight);
+            }
+            window.harness.event(Event::PointerGone);
+            window.harness.run_steps(12);
+            let name = window.selected().remove(0);
+            // Between the path and the bar at the bottom.
+            let top = window.harness.get_by_label("Places").rect().top();
+            let bottom = window.harness.get_by_label("Filmstrip").rect().top();
+            let fits = |place: Rect| place.top() >= top - 10.0 && place.bottom() <= bottom;
+            let before = (cells(&window), cell(&window, &name));
+            for _ in 0..2 {
+                window.press(Key::P);
+                window.harness.run_steps(12);
+                assert_eq!(window.selected(), [name.as_str()], "{what}");
+                let place = cell(&window, &name);
+                assert!(fits(place), "{what}: {place:?}");
+                if is_strip {
+                    check_counters(&window, &["Photo 2 of 3 in this burst", "Photo 8 of 60"]);
+                    let photo = large(&window);
+                    assert!(fits(photo) && photo.bottom() <= place.top(), "{photo:?}");
+                    assert!(photo.height() > 180.0, "{what}: {photo:?}");
+                }
+            }
+            if is_strip {
+                assert_eq!(cells(&window), before.0, "{what}");
+                continue;
+            }
+            // So near to the start of the list, it may be scrolled less far than before.
+            let (now, before) = (cell(&window, &name), before.1);
+            assert_eq!((now.left(), now.size()), (before.left(), before.size()));
+            window.press(Key::Space);
+            assert_eq!(window.app().mode, Mode::Loupe);
+            let photo = large(&window);
+            for is_hidden in [false, true, false] {
+                window.harness.run_steps(12);
+                check_counters(&window, &["Photo 1 of 3 in this burst", "Photo 22 of 60"]);
+                let now = large(&window);
+                assert!(now.height() > 340.0 && now.bottom() < SMALL.y, "{now:?}");
+                match is_hidden {
+                    true => assert_eq!(now.width(), SMALL.x),
+                    false => assert_eq!(now, photo),
+                }
+                window.press(Key::P);
+            }
+            // The next window has the panels too.
+            window.press(Key::P);
+        }
+    }
+}
+
+/// Beside each other, both on the photo.
+#[track_caller]
+fn check_counters(window: &Window, expected: &[&str]) {
+    let counters = counters(window);
+    let texts: Vec<_> = counters.iter().map(|(text, _)| text.as_str()).collect();
+    assert_eq!(texts, expected);
+    let photo = large(window);
+    assert!(counters.iter().all(|(_, at)| photo.contains_rect(*at)));
+    assert!(counters[0].1.right() < counters[1].1.left());
 }
 
 /// Made-up pictures of many shapes with a sky and a ground, in many states, among them
@@ -1193,6 +1319,12 @@ fn frames_of_pictures_close_together() {
             window.app().settings.folds_more_filters = true;
             window.harness.event(Event::PointerGone);
             save(&mut window, &name("tight-strip"));
+            window.app().settings.shows_folder_number = true;
+            window.press(Key::ArrowRight);
+            window.press(Key::ArrowRight);
+            window.press(Key::ArrowRight);
+            window.press(Key::Space);
+            save(&mut window, &name("tight-loupe"));
         }
     }
 }

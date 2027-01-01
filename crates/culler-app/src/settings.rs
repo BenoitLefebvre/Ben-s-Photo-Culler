@@ -79,12 +79,18 @@ pub struct Settings {
     pub knows_edits_column: bool,
     /// The same for the sharpness.
     pub knows_sharpness_column: bool,
+    /// False in a file from before that group began folded.
+    pub knows_folded_sharpness: bool,
     /// How far a click on a photo zooms in.
     pub default_zoom: DefaultZoom,
     /// Keep the zoom and the position when going to another photo.
     pub keeps_zoom: bool,
     /// Space opens a photo in full screen at once.
     pub opens_full_screen: bool,
+    /// On the large photo: which one of its burst it is.
+    pub shows_burst_number: bool,
+    /// And which one of all that are shown.
+    pub shows_folder_number: bool,
     /// Mark where the camera focused.
     pub shows_focus: bool,
     /// Mark what is pure white or pure black.
@@ -136,12 +142,17 @@ impl Default for Settings {
             ]
             .map(|section| section.title().to_owned())
             .into(),
-            folded_filters: Vec::new(),
+            // The section is always there, and measuring every folder that is opened
+            // would take minutes.
+            folded_filters: vec![Section::Sharpness.title().to_owned()],
             knows_edits_column: true,
             knows_sharpness_column: true,
+            knows_folded_sharpness: true,
             default_zoom: DefaultZoom::default(),
             keeps_zoom: false,
             opens_full_screen: false,
+            shows_burst_number: true,
+            shows_folder_number: false,
             shows_focus: false,
             shows_warnings: false,
             stacks: true,
@@ -206,6 +217,7 @@ impl Settings {
             (Section::Edits, has_no("knows_edits_column")),
             (Section::Sharpness, has_no("knows_sharpness_column")),
         ];
+        let folds_sharpness = has_no("knows_folded_sharpness");
         let mut good = Map::new();
         for (name, value) in fields {
             good.insert(name.clone(), value);
@@ -223,6 +235,11 @@ impl Settings {
                 let next = place(Section::Edits).map_or(0, |edits| edits + 1);
                 columns.insert(next, section.title().to_owned());
             }
+        }
+        let folded = &mut settings.folded_filters;
+        let sharpness = Section::Sharpness.title();
+        if folds_sharpness && !folded.iter().any(|title| title == sharpness) {
+            folded.push(sharpness.to_owned());
         }
         settings
     }
@@ -368,9 +385,12 @@ mod tests {
             folded_filters: vec!["Something new".into(), "Lens".into()],
             knows_edits_column: true,
             knows_sharpness_column: true,
+            knows_folded_sharpness: true,
             default_zoom: DefaultZoom::Fill,
             keeps_zoom: true,
             opens_full_screen: true,
+            shows_burst_number: false,
+            shows_folder_number: true,
             shows_focus: true,
             shows_warnings: true,
             stacks: false,
@@ -488,6 +508,7 @@ mod tests {
         );
         assert_eq!(settings.default_zoom, DefaultZoom::Actual);
         assert!(!settings.keeps_zoom && !settings.opens_full_screen);
+        assert!(settings.shows_burst_number && !settings.shows_folder_number);
         assert!(!settings.shows_focus && !settings.shows_warnings);
         assert!(settings.stacks);
         assert_eq!(settings.stack_gap, 0.5);
@@ -540,6 +561,30 @@ mod tests {
             let text = std::fs::read_to_string(&path).unwrap();
             assert!(!text.contains("filter_height") && !text.contains("shows_filter"));
         }
+    }
+
+    #[test]
+    fn sharpness_is_folded_once_and_then_as_the_user_leaves_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("settings.json");
+        let read = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            Settings::read(&file)
+        };
+        assert_eq!(Settings::default().folded_filters, ["Sharpness"]);
+        assert_eq!(
+            read(r#"{"shows_filter": false}"#).folded_filters,
+            ["Sharpness"]
+        );
+        let old = r#"{"folded_filters": ["Lens"], "knows_sharpness_column": true}"#;
+        let mut settings = read(old);
+        assert_eq!(settings.folded_filters, ["Lens", "Sharpness"]);
+        let old = r#"{"folded_filters": ["Sharpness", "Lens"]}"#;
+        assert_eq!(read(old).folded_filters, ["Sharpness", "Lens"]);
+        // Unfolded by the user.
+        settings.folded_filters.pop();
+        settings.write(&file).unwrap();
+        assert_eq!(Settings::read(&file).folded_filters, ["Lens"]);
     }
 
     #[test]

@@ -51,6 +51,9 @@ favorites included.
 
 ## Finding your way
 
+- **Black bar:** drag it to move the window, or double-click it for what System
+  Settings say, as with the title bar of any other app. At the right are the list
+  of shortcuts and the version of the app.
 - **Left:** folders, in three tabs. Favorites are folders you choose yourself,
   Places are your home and Pictures folders, and Volumes are your drives. Click
   the star on a folder to make it a favorite. Below the folders is
@@ -59,8 +62,9 @@ favorites included.
   the three dots beside it move, change or remove it. "+" adds a group, and the
   pin keeps the filter when you open another folder. Drag the line above the
   section to give it more or less room, or all the way down to leave only its
-  title; a click on the title opens it again. A double click on the line makes
-  both parts equal.
+  title; a click on the title does the same, and opens it again. A double click
+  on the line makes both parts equal. "Sharpness" is folded at first, because the
+  app measures every photo in the folder while it is open.
 - **Above the photos:** the path of the open folder. Click a part of it to go
   there.
 - **Middle:** the folders inside the open one, then its photos. "Include
@@ -75,6 +79,9 @@ favorites included.
   is pure white or pure black, and the last one shows the photos without their
   edits. In a narrow window these two are in the small menu beside the first.
   Only the edits are always back when the app is opened again.
+- **On the large photo:** "5 of 29" with the icon of a stack is its place in its
+  burst. "Counters", above the photo and in its right-click menu, turns this off
+  or on, and also "47 of 253", its place among all photos shown.
 - **Bottom:** the size of the thumbnails; two views, "Gallery" and "Filmstrip",
   which shows the highlighted photo large above one row of thumbnails, with every
   photo of a stack in it; "Thumbnails only", which leaves out the

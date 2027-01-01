@@ -1,7 +1,9 @@
 //! The ratings and labels in the toolbar, and beside them what the filter is set to.
 
 use culler_core::{Filter, Section};
-use eframe::egui::{Align2, Context, Label, Rect, Response, RichText, Stroke, Ui, pos2, vec2};
+use eframe::egui::{
+    Align2, Context, Label, Rect, Response, RichText, Sense, Stroke, Ui, pos2, vec2,
+};
 
 use super::super::{marks, stacks, status, view};
 use super::{Badge, choices, is_clicked, names};
@@ -36,8 +38,21 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
     // “All keywords” is a check too, though it hides nothing by itself.
     if app.filter != Filter::default() {
         let room = end - ui.cursor().left();
-        let checks = in_section(&app.filter).count();
-        if is_clicked(app, &clear_button(ui, room, checks)) {
+        let (checks, tip) = match is_grid {
+            true => {
+                let checks = in_section(&app.filter).count();
+                (
+                    checks,
+                    format!("{} checked in “More filters”", status::count(checks)),
+                )
+            }
+            // The stars and labels are not in view there either.
+            false => {
+                let checks = app.filter.count();
+                (checks, format!("{} checked", status::count(checks)))
+            }
+        };
+        if is_clicked(app, &clear_button(ui, room, checks, tip)) {
             app.filter = Filter::default();
         }
     }
@@ -46,8 +61,8 @@ pub fn show(ui: &mut Ui, app: &mut CullerApp) {
 
 /// A cross in a circle, since a plain one stands for rejected photos. With its
 /// word where there is room, and the number of checks that the toolbar does not
-/// show.
-fn clear_button(ui: &mut Ui, room: f32, checks: usize) -> Response {
+/// show. `tip` says what that is.
+fn clear_button(ui: &mut Ui, room: f32, checks: usize, tip: String) -> Response {
     const WORD: &str = "Clear";
     let word = ui
         .painter()
@@ -59,7 +74,8 @@ fn clear_button(ui: &mut Ui, room: f32, checks: usize) -> Response {
     let word = if has_word { word } else { 0.0 };
     let size = vec2(CLEAR + word + number, 22.0);
     let name = "Clear all filters";
-    let button = marks::button(ui, size, name, false, |painter, center, color| {
+    let (rect, button) = ui.allocate_exact_size(size, Sense::click());
+    marks::finish_button(ui, rect, &button, name, false, |painter, center, color| {
         let left = center.x - size.x / 2.0;
         let mark = pos2(left + CLEAR / 2.0, center.y);
         painter.circle_stroke(mark, 7.0, Stroke::new(1.2, color));
@@ -74,11 +90,12 @@ fn clear_button(ui: &mut Ui, room: f32, checks: usize) -> Response {
             badge.show(painter, at);
         }
     });
-    if checks > 0 {
-        let text = format!("{} checked in “More filters”", status::count(checks));
-        ui.ctx()
-            .accesskit_node_builder(button.id, |node| node.set_description(text));
+    if checks == 0 {
+        return button.on_hover_text(name);
     }
+    let button = button.on_hover_text(format!("{name}. {tip}."));
+    ui.ctx()
+        .accesskit_node_builder(button.id, |node| node.set_description(tip));
     button
 }
 

@@ -111,9 +111,10 @@ fn count(window: &Window) -> Option<String> {
         let node = label.accesskit_node();
         node.label().or(node.value())
     });
-    labels.find(|label| {
-        let numbers = label.split_once(" of ");
-        numbers.is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok())
+    labels.find_map(|label| {
+        let numbers = label.strip_prefix("Photo ")?;
+        let numbers = numbers.strip_suffix(" in this burst")?;
+        Some(numbers.to_owned())
     })
 }
 
@@ -979,7 +980,7 @@ fn the_count_is_at_the_bottom_and_covers_nothing() {
         until_loaded(&mut window, 7);
         select(&mut window, "b");
         window.press(key);
-        let count = place_of(&window, "1 of 3");
+        let count = place_of(&window, "Photo 1 of 3 in this burst");
         let photo = place_of(&window, "Photo b.jpg");
         assert!((count.center().x - photo.center().x).abs() < 1.0);
         assert!(count.bottom() < photo.bottom() && count.bottom() > photo.bottom() - 40.0);
@@ -987,12 +988,12 @@ fn the_count_is_at_the_bottom_and_covers_nothing() {
         window.harness.key_press(Key::Num3);
         window.harness.step();
         window.harness.step();
-        assert_eq!(place_of(&window, "1 of 3"), count);
+        assert_eq!(place_of(&window, "Photo 1 of 3 in this burst"), count);
         assert!(place_of(&window, "Now 3 stars").bottom() < count.top());
         window.harness.key_press(Key::Z);
         window.harness.step();
         window.harness.step();
-        assert_eq!(place_of(&window, "1 of 3"), count);
+        assert_eq!(place_of(&window, "Photo 1 of 3 in this burst"), count);
         let texts = window.harness.query_all_by_label("100%");
         let zoom = texts.map(|text| text.rect()).find(|it| it.height() > 28.0);
         assert!(zoom.expect("the zoom").bottom() < count.top());
@@ -1023,12 +1024,12 @@ fn a_note_on_the_sharpness_makes_room_for_the_count() {
         let image = app.library.current_image(b, Size::Large, Look::Edited);
         image.is_some()
     });
-    let before = place_of(&window, "1 of 3");
+    let before = place_of(&window, "Photo 1 of 3 in this burst");
     // Every pixel is read only when zoomed in.
     fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
     window.press(Key::Z);
     window.until_text("Not at full sharpness");
-    let count = place_of(&window, "1 of 3");
+    let count = place_of(&window, "Photo 1 of 3 in this burst");
     let note = window.harness.get_by_label_contains("Not at full");
     let note = note.rect();
     assert_eq!(count, before);

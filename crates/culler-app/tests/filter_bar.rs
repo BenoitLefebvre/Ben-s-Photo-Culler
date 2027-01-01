@@ -1032,8 +1032,8 @@ fn the_click_that_closes_a_menu_does_nothing_else() {
         open(&mut window);
         window.harness.run_steps(40);
         let folder = window.cell("sub, folder").rect().center();
-        // Its own menu can cover a part of it.
-        click_at(&mut window, folder - vec2(40.0, 40.0));
+        // The menus can cover the rest of it.
+        click_at(&mut window, folder + vec2(60.0, -40.0));
         window.harness.run();
         assert_eq!(window.focused_tile(), None, "{name}");
         assert_eq!(window.selected(), ["a"], "{name}");
@@ -1595,9 +1595,6 @@ fn only_the_pin_keeps_the_checks_in_another_folder() {
             listed,
             [
                 "Not edited (1)",
-                "Sharp (0)",
-                "Blurred (0)",
-                "Not sure (1)",
                 "JPEG (1)",
                 "Unknown (1)",
                 "Unknown (1)",

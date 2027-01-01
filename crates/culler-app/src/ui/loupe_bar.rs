@@ -1,12 +1,13 @@
 //! The bar over the photo: zoom, look and full screen.
 
 use culler_develop::{Badge, badge};
+use eframe::egui::containers::menu::MenuButton;
 use eframe::egui::{
     Align, Area, ComboBox, Frame, Id, Label, Layout, Margin, Order, Popup, Rect, RichText, Role,
     Sense, Stroke, Ui, WidgetInfo, vec2,
 };
 
-use super::{marks, photo_menu, rating};
+use super::{burst, marks, photo_menu, rating};
 use crate::app::{CullerApp, Mode};
 use crate::command::Command;
 use crate::library::Look;
@@ -44,7 +45,12 @@ pub fn show_at_edge(ui: &Ui, app: &mut CullerApp, rect: Rect) {
     let height: f32 = ui.data(|data| data.get_temp(id)).unwrap_or(0.0);
     let pointer = ui.ctx().pointer_hover_pos();
     let is_open = height > 0.0;
-    let reach = if is_open { STAY.max(height) } else { EDGE };
+    // The system's own bar comes at the same time, above it.
+    let covers = app.title_bar.covers;
+    let reach = match is_open {
+        true => covers + STAY.max(height),
+        false => EDGE,
+    };
     // Moving the photo up there is no wish for the bar.
     let is_dragging = !is_open && ui.input(|input| input.pointer.any_down());
     let is_near = !is_dragging && pointer.is_some_and(|at| at.y < rect.top() + reach);
@@ -57,7 +63,7 @@ pub fn show_at_edge(ui: &Ui, app: &mut CullerApp, rect: Rect) {
         .order(Order::Middle)
         .movable(false)
         .sense(Sense::hover())
-        .fixed_pos(rect.min)
+        .fixed_pos(rect.min + vec2(0.0, covers))
         .fade_in(false)
         .show(ui.ctx(), |ui| {
             let frame = Frame::new()
@@ -92,6 +98,7 @@ fn controls(ui: &mut Ui, app: &mut CullerApp) {
     look(ui, app);
     ui.separator();
     inspection(ui, app);
+    counters(ui, app);
     ui.separator();
     full_screen(ui, app);
     photo_menu::button(ui, app);
@@ -189,6 +196,21 @@ fn inspection(ui: &mut Ui, app: &mut CullerApp) {
             }
         }
     });
+}
+
+/// The menu for the numbers on the photo.
+fn counters(ui: &mut Ui, app: &mut CullerApp) {
+    if app.mode == Mode::Compare {
+        // There are none.
+        return;
+    }
+    let (button, _) = MenuButton::new("Counters")
+        .config(photo_menu::stays_open())
+        .ui(ui, |ui| burst::options(ui, app));
+    // After a click, a key is for the photos again.
+    if button.clicked() {
+        button.surrender_focus();
+    }
 }
 
 /// What the mark of an edited photo says.
