@@ -116,7 +116,7 @@ if [ -n "$windows" ]; then
     zlib=$(cd "$out/lib" && ls libz*.lib) jpeg=jpeg-static.lib
     # LLVM's OpenMP library, as elsewhere. Microsoft's could not be passed on.
     llvm=$(cygpath -m "$PROGRAMFILES/LLVM")
-    options=(-DCMAKE_CXX_COMPILER="$llvm/bin/clang-cl.exe" -DOpenMP_CXX_FLAGS=-options
+    options=(-DCMAKE_CXX_COMPILER="$llvm/bin/clang-cl.exe" -DOpenMP_CXX_FLAGS=-openmp
         -DOpenMP_CXX_LIB_NAMES=libomp -DOpenMP_libomp_LIBRARY="$llvm/lib/libomp.lib"
         -DCMAKE_CXX_FLAGS_RELEASE="-O2 -clang:-O2 -DNDEBUG")
     mkdir -p "$out/bin"
