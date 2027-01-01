@@ -12,7 +12,7 @@ use culler_core::files::{Begun, Found, Repair, Role, Step, Work, related, repair
 
 use super::disk::{self, Moment, Problem, folder};
 use super::journal::{Known, Left, Record, Started};
-use super::prepare::{is_in_trash, photos_in, sidecar_names};
+use super::prepare::{is_in_trash, new_sidecars_at, photos_in, sidecar_names};
 use super::run::{flush_folders, is_gone, remove_sources, rename};
 use super::{Tools, is_copy, name};
 
@@ -936,13 +936,41 @@ fn carry_out(
                     }
                 }
                 result = result.and_then(|()| back(step, tools));
-                if let Err(problem) = result {
+                // Another app can have written one since `check_sidecars`. With
+                // the photo back beside it, the next repair sees it there.
+                let is_moved = result.is_ok() && step.role == Role::Photo;
+                let new = step.to.as_ref().filter(|_| is_moved).and_then(|to| {
+                    let to_come = steps[number + 1..].iter().chain(along.iter().map(|a| &a.1));
+                    let brought = steps[..=number].iter().chain(moved.iter().copied());
+                    let known = to_come.map(|step| &step.from);
+                    let known = known.chain(brought.filter_map(|step| step.to.as_ref()));
+                    let new = new_sidecars_at(&step.from, known.chain(&begun.unit.beside));
+                    let new = new.into_iter().next()?;
+                    let stamp = disk::stamp(to).map_err(|e| Problem::new(e, &[to]));
+                    let is_back = stamp.and_then(|stamp| rename(to, &step.from, &stamp, tools));
+                    Some((new, is_back))
+                });
+                if result.is_err() || new.is_some() {
                     for (sidecar, to) in moved.iter().filter_map(|s| Some((s, s.to.as_ref()?))) {
                         if let Ok(stamp) = disk::stamp(to) {
                             let _ = rename(to, &sidecar.from, &stamp, tools);
                         }
                     }
-                    return Err(failed(&step.from, problem, steps.len() - number));
+                }
+                let left = steps.len() - number;
+                match (result, new) {
+                    (Err(problem), _) => return Err(failed(&step.from, problem, left)),
+                    (Ok(()), Some((new, is_back))) => {
+                        // If even that failed, the files are looked for.
+                        let left = (is_back.is_ok() && !is_copy).then_some(left);
+                        return Err(format!(
+                            "{photo}: {} was written while the photo beside it was put back, so \
+                             that was stopped. {}",
+                            new.display(),
+                            whereabouts(started, left, known)
+                        ));
+                    }
+                    (Ok(()), None) => {}
                 }
                 if step.role != Role::Sidecar {
                     taken_back.push(step.clone());

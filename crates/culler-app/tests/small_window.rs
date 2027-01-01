@@ -599,3 +599,95 @@ fn all_that_is_said_over_a_photo_fits_the_least_window() {
         }
     }
 }
+
+/// The longest things that are said when another app writes a sidecar while photos get
+/// other names.
+#[test]
+fn what_a_refused_rename_says_can_be_read_in_the_least_window() {
+    let fixture = photos();
+    let mut small = Small::new(&fixture, 1.0);
+    let (new, old) = ("IMG_4203.xmp", "20260102_120001-0500_IMG_4203.xmp");
+    let keep = format!("Keep the one you want as {old} and move the other away, then");
+    let refused = format!(
+        "“IMG_4202.jpg” was not renamed: {new} was just written for the photo that is now \
+         20260102_120001-0500_IMG_4203.jpg, which has {old} already; {} try again.",
+        keep.replacen('K', "k", 1)
+    );
+    let place = |name: &str| fixture.path(name).display().to_string();
+    let left = format!(
+        "{} was written after the work was cut off, so nothing of IMG_4203.jpg was changed. It is \
+         for the photo that is now IMG_4203.jpg (before: 20260102_120001-0500_IMG_4203.jpg). \
+         There is a {old} already. {keep} choose Repair. Its files are: {}, {}.",
+        place(new),
+        place("IMG_4203.jpg"),
+        place(old)
+    );
+    let screen = Rect::from_min_size(Pos2::ZERO, LEAST_WINDOW);
+    let place_of = |small: &Small, start: &str| {
+        let all = texts(&small.window);
+        let found = all.iter().find(|(text, _)| text.starts_with(start));
+        found.unwrap_or_else(|| panic!("no {start} in {all:?}")).1
+    };
+    let buttons = ["Show in Finder", "Dismiss", "Copy list"];
+    let is_readable = |small: &Small, place: Rect| {
+        assert!(screen.contains_rect(place), "{place:?}");
+        let all = controls(&small.window).into_iter();
+        for (name, there) in all.filter(|(name, _)| buttons.contains(&name.as_str())) {
+            assert!(screen.contains_rect(there), "{name} at {there:?}");
+            assert!(!place.intersect(there).is_positive(), "{place:?}, {name}");
+        }
+    };
+
+    let library = &mut small.window.app().library;
+    library.pretend_refused(refused.clone(), None);
+    small.window.harness.run_steps(12);
+    small.save("refused");
+    is_readable(&small, place_of(&small, "“IMG_4202.jpg” was not renamed"));
+    let cells = small.window.harness.query_all_by_role(Role::ListBoxOption);
+    let lowest = place_of(&small, "“IMG_4202.jpg” was not renamed").top();
+    let photos = cells.filter(|cell| {
+        let label = cell.accesskit_node().label();
+        label.is_some_and(|label| label.starts_with("IMG_")) && cell.rect().bottom() <= lowest
+    });
+    assert!(photos.count() > 0, "no whole photo is left");
+
+    // With work that was cut off. That text scrolls.
+    let library = &mut small.window.app().library;
+    library.dismiss_errors();
+    library.pretend_refused(refused.clone(), Some(vec![left.clone()]));
+    small.window.harness.run_steps(12);
+    small.save("refused and cut off");
+    is_readable(&small, place_of(&small, "“IMG_4202.jpg” was not renamed"));
+    let text = place_of(&small, &place(new));
+    assert!(
+        text.left() >= 0.0 && text.right() <= screen.right(),
+        "{text:?}"
+    );
+    let all = controls(&small.window);
+    for name in buttons {
+        assert!(all.iter().any(|(it, _)| it == name), "{name}");
+    }
+
+    // There, it is only said that there is something to read.
+    let library = &mut small.window.app().library;
+    library.pretend_refused(String::new(), None);
+    library.dismiss_errors();
+    small.window.press(Key::ArrowRight);
+    small.window.press(Key::F);
+    small.window.harness.run_steps(4);
+    let library = &mut small.window.app().library;
+    library.pretend_refused(refused, Some(vec![left]));
+    small.window.harness.run_steps(4);
+    small.save("refused in full screen");
+    is_readable(
+        &small,
+        place_of(&small, "1 problem with files. Esc shows more."),
+    );
+    is_readable(
+        &small,
+        place_of(&small, "Work on files was cut off. Esc shows"),
+    );
+    small.window.press(Key::Escape);
+    small.window.until_text("was not renamed");
+    is_readable(&small, place_of(&small, "“IMG_4202.jpg” was not renamed"));
+}

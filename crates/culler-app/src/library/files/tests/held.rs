@@ -36,20 +36,28 @@ impl Desk {
     /// The search for the photos of the note finds each, but nobody hears of it until
     /// that is opened.
     fn start_again_held(&mut self, folder: &str) -> Stop {
+        self.start_again_held_on(folder, Box::new(|_, _| Ok(())))
+    }
+
+    /// The same on a disk of this kind.
+    fn start_again_held_on(&mut self, folder: &str, hook: Box<Hook>) -> Stop {
         let stop = Stop::default();
         self.stops.push(stop.clone());
-        self.start_again_with(folder, Some(stop.clone()));
+        self.start_again_on(folder, Some(stop.clone()), hook);
         self.until(|_| stop.is_reached().then_some(()));
         self.until(|library| library.leftover().is_none().then_some(()));
         stop
     }
 
     fn start_again_with(&mut self, folder: &str, stop: Option<Stop>) {
+        self.start_again_on(folder, stop, Box::new(|_, _| Ok(())));
+    }
+
+    fn start_again_on(&mut self, folder: &str, stop: Option<Stop>, hook: Box<Hook>) {
         self.library.shutdown();
         self.library.unsaved_are_noted();
         let config = LibraryConfig::new("/does/not/exist".into());
         self.library = Library::new(config, Arc::new(|| {}));
-        let hook = Box::new(|_, _: &Path| Ok(()));
         self.library.work_with(self.path("journal"), tools(hook));
         if let Some(stop) = stop {
             let note = self.library.files.held_note.as_mut().unwrap();
@@ -1717,4 +1725,51 @@ fn a_refresh_counts_the_change_that_was_faster_than_a_rating_of_a_crash() {
         assert_eq!(desk.library.unsaved().len(), usize::from(is_faster));
         assert_eq!(found.changed, usize::from(is_faster));
     }
+}
+
+/// Another app rates a photo at the moment in which it gets another name, so it keeps
+/// the old one. The app has not read that rating: a refresh ordered meanwhile does, and
+/// what a run before this one has left does not go over it.
+#[test]
+fn a_rating_that_stops_a_rename_is_found_by_a_refresh_and_stays() {
+    let rated = ("in/a.cr3", &[][..], 1, rate(4), 1);
+    let mut desk = left_behind(&[("in/a.cr3", "a", 1)], &[rated]);
+    let sidecar = desk.path("in/a.xmp");
+    let moving = Stop::default();
+    desk.stops.push(moving.clone());
+    let (by_another_app, stop) = (sidecar.clone(), moving.clone());
+    let hook = move |moment, path: &Path| {
+        if moment == Moment::Step && path.ends_with("in/a.cr3") {
+            fs::write(&by_another_app, super::edges::sidecar(2, "CR3"))?;
+            stop.wait();
+        }
+        Ok(())
+    };
+    let search = desk.start_again_held_on("in", Box::new(hook));
+    let id = desk.listed(1)[0];
+    assert_eq!(desk.library.photos()[0].xmp.rating, None);
+    desk.start(&[id], Order::Rename(vec![(id, "n".to_owned())]), false);
+    desk.until(|_| moving.is_reached().then_some(()));
+    assert!(desk.library.read_again());
+    moving.open();
+    let outcome = desk.until(Library::take_outcome);
+    assert_eq!(outcome.failed.len(), 1, "{outcome:?}");
+    assert!(!outcome.needs_repair);
+    assert_eq!(desk.names("in"), ["a.cr3", "a.xmp"]);
+    let found = desk.until(Library::take_found);
+    assert_eq!((found.new, found.changed, found.gone), (0, 1, 0));
+    assert_eq!(desk.library.photos()[0].xmp.rating, rate(2).rating);
+    // Nothing more comes of it, also not by the folder watch.
+    assert!(desk.library.read_again());
+    assert_eq!(desk.until(Library::take_found).changed, 0);
+
+    search.open();
+    desk.note_is_gone();
+    desk.quiet_now();
+    assert_eq!(rating_in(&sidecar), rate(2).rating);
+    let photo = &desk.library.photos()[0];
+    assert_eq!((photo.id, photo.xmp.rating), (id, rate(2).rating));
+    let unsaved = desk.library.unsaved();
+    assert_eq!(unsaved.len(), 1, "{unsaved:?}");
+    assert_eq!(unsaved[0].change, rate(4));
 }

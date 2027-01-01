@@ -237,15 +237,11 @@ impl Burst {
     /// earlier run waits: for a search that is held, or for a drive. Nothing tells the
     /// app. It is newer than what waits, so that must not replace it without a word.
     /// Not while the app saves something of this run: then nobody knows which was first.
-    /// Nor while files are left in the middle of a move: then a sidecar can be beside
-    /// another photo than the one that it is for.
+    /// Files can be left in the middle of a move then: the repair has to see what is new.
     fn write_as_other_app(&mut self, count: usize) {
         let library = &self.desk.library;
         let is_waiting = self.held.is_some() || !library.missing_ratings().is_empty();
-        let is_busy = library.pending_saves() > 0
-            || library.is_working_on_files()
-            || library.leftover().is_some()
-            || !library.files.is_repair_over();
+        let is_busy = library.pending_saves() > 0 || library.is_working_on_files();
         let Some(dice) = self.other_app.as_mut().filter(|_| is_waiting && !is_busy) else {
             return;
         };
@@ -962,9 +958,10 @@ fn whatever_happens_to_a_burst_each_photo_keeps_its_own_ratings() {
     // be written (1006, 1247) or was read late (1104, 1247). With 1837, one waited for good,
     // as a place in the Trash was noted that its photo never had. With 3250, a note that
     // was outdated when it was read stayed for the next start. With 100245, a label of a
-    // run that was cut off replaced one that another app had given since.
+    // run that was cut off replaced one that another app had given since. With 100128, a
+    // repair moved a photo away from a sidecar that another app had written for it.
     for seed in [
-        0, 1, 2, 23, 104, 137, 152, 207, 744, 1006, 1104, 1247, 1837, 3250, 100_245,
+        0, 1, 2, 23, 104, 137, 152, 207, 744, 1006, 1104, 1247, 1837, 3250, 100_128, 100_245,
     ] {
         run(seed);
     }

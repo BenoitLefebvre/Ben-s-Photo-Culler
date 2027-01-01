@@ -515,6 +515,14 @@ impl Library {
         self.files.leftover.as_deref()
     }
 
+    /// As if file work had ended with this error, and with what is left of it. For
+    /// tests of what the window makes of long texts.
+    #[doc(hidden)]
+    pub fn pretend_refused(&mut self, error: String, leftover: Option<Vec<String>>) {
+        self.errors.push(error);
+        self.files.leftover = leftover;
+    }
+
     /// Where the photos of `leftover` can be: each at its place before the work or
     /// at the one after.
     pub fn leftover_photos(&self) -> &[PathBuf] {
