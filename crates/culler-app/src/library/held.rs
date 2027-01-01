@@ -1017,7 +1017,7 @@ fn read(file: &Path) -> io::Result<Vec<Held>> {
 }
 
 /// For a message.
-fn reason(error: &io::Error) -> String {
+pub(crate) fn reason(error: &io::Error) -> String {
     match error.kind() {
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "the disk is full".to_owned(),
         ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
@@ -1508,7 +1508,7 @@ impl Library {
         !rest.is_empty()
     }
 
-    fn id_of(&mut self, primary: &Path) -> PhotoId {
+    pub(super) fn id_of(&mut self, primary: &Path) -> PhotoId {
         let next_id = &mut self.next_id;
         *self.ids.entry(primary.to_owned()).or_insert_with(|| {
             *next_id += 1;

@@ -70,7 +70,7 @@ pub(super) struct Ratings {
     /// The app is about to end, so failed loads are tried again at once.
     is_closing: bool,
     /// By photo, what was given up and why, until the user has read it.
-    lost: BTreeMap<PathBuf, (Change, String)>,
+    lost: BTreeMap<PathBuf, Lost>,
     /// What photos that are not listed yet were a part of.
     inherited: HashMap<PathBuf, Vec<Before>>,
     /// Photos with other marks than before, and what to say about them.
@@ -78,6 +78,16 @@ pub(super) struct Ratings {
     /// Some track may have `noted` or `left`.
     has_waiting: bool,
     news: News,
+}
+
+/// A change that was given up.
+#[derive(Default)]
+struct Lost {
+    change: Change,
+    reason: String,
+    /// Some of it must not be saved as it is: its sidecar has something newer, or it
+    /// is not certain whose it is.
+    is_final: bool,
 }
 
 /// What is different since the last time it was taken.
@@ -510,7 +520,7 @@ impl Ratings {
                 if is_newest {
                     let asked = std::mem::take(&mut track.sent);
                     track.update_shown();
-                    if let Some((lost, _)) = self.lost.get_mut(&primary) {
+                    if let Some(Lost { change: lost, .. }) = self.lost.get_mut(&primary) {
                         // Of `asked`, an earlier part may have failed.
                         let mut missing = asked.clone();
                         if let Some(on_disk) = &track.confirmed {
@@ -547,7 +557,7 @@ impl Ratings {
                     if let Some(on_disk) = &on_disk {
                         remove_settled(&mut change, on_disk);
                     }
-                    lose(&mut self.lost, &primary, &change, &message);
+                    lose(&mut self.lost, &primary, &change, &message, false);
                     track.problem = Some(message);
                 }
                 if is_newest {
@@ -590,7 +600,7 @@ impl Ratings {
                         track.update_shown();
                         self.news.refused.push(primary.clone());
                         let error = format!("The change was not saved. {message}");
-                        lose(&mut self.lost, &primary, &change, &error);
+                        lose(&mut self.lost, &primary, &change, &error, false);
                         self.news.errors.push(error_line(&primary, &error));
                     }
                     Retry::Scheduled(_) | Retry::Used => {}
@@ -656,12 +666,7 @@ impl Ratings {
     pub fn take_back(&mut self, id: PhotoId, photo: &Photo, mut left: Held) {
         let primary = &photo.primary;
         left.follow(photo);
-        if !self.by_photo.contains_key(primary) {
-            self.list(id, photo);
-            if let Some(track) = self.by_photo.get_mut(primary) {
-                track.is_listed = false;
-            }
-        }
+        self.list_unlisted(id, photo);
         let Some(track) = self.by_photo.get_mut(primary) else {
             return;
         };
@@ -719,12 +724,7 @@ impl Ratings {
     /// put it. What was given since then is newer.
     pub fn give_back(&mut self, id: PhotoId, photo: &Photo, held: &Held) {
         let primary = &photo.primary;
-        if !self.by_photo.contains_key(primary) {
-            self.list(id, photo);
-            if let Some(track) = self.by_photo.get_mut(primary) {
-                track.is_listed = false;
-            }
-        }
+        self.list_unlisted(id, photo);
         let Some(track) = self.by_photo.get_mut(primary) else {
             return;
         };
@@ -819,7 +819,7 @@ impl Ratings {
             let marks = crate::unsaved::marks_of(change);
             let line = error_line(primary, &format!("{marks}. {reason}"));
             self.news.errors.push(line);
-            lose(&mut self.lost, primary, change, reason);
+            lose(&mut self.lost, primary, change, reason, true);
         }
     }
 
@@ -900,9 +900,9 @@ impl Ratings {
     /// What is not on disk: changes given up, until `forget_lost`, and those
     /// still to be saved. Sorted by photo, each of which is in it once.
     pub fn unsaved(&self) -> Vec<UnsavedChange> {
-        let lost = self.lost.iter().map(|(photo, (change, reason))| {
-            let reason = Some(reason.clone());
-            (photo, (change.clone(), reason))
+        let lost = self.lost.iter().map(|(photo, lost)| {
+            let reason = Some(lost.reason.clone());
+            (photo, (lost.change.clone(), reason))
         });
         let mut all: BTreeMap<_, _> = lost.collect();
         for (photo, track) in self.by_photo.iter().filter(|(_, t)| t.is_pending()) {
@@ -923,6 +923,39 @@ impl Ratings {
     /// The user has read what was lost.
     pub fn forget_lost(&mut self) {
         self.lost.clear();
+    }
+
+    /// The photos with a change that was given up and can be tried again, and whether
+    /// each is known here.
+    pub fn lost(&self) -> Vec<(PathBuf, bool)> {
+        let lost = self.lost.iter().filter(|(_, lost)| !lost.is_final);
+        lost.map(|(primary, _)| (primary.clone(), self.by_photo.contains_key(primary)))
+            .collect()
+    }
+
+    /// Adds a photo only for what is to be saved for it.
+    pub fn list_unlisted(&mut self, id: PhotoId, photo: &Photo) {
+        if !self.by_photo.contains_key(&photo.primary) {
+            self.list(id, photo);
+            if let Some(track) = self.by_photo.get_mut(&photo.primary) {
+                track.is_listed = false;
+            }
+        }
+    }
+
+    /// Saves again what was given up, as if the user had given it once more. What was
+    /// given since then stays.
+    pub fn save_lost(&mut self, primary: &Path) {
+        let Some(track) = self.by_photo.get(primary) else {
+            return;
+        };
+        let newer = track.pending();
+        let Some(Lost { mut change, .. }) = self.lost.remove(primary) else {
+            return;
+        };
+        change.rating = change.rating.filter(|_| newer.rating.is_none());
+        change.label = change.label.filter(|_| newer.label.is_none());
+        self.add_change(primary, &change);
     }
 
     /// Makes the last attempts now, for changes that wait for something.
@@ -961,15 +994,17 @@ fn error_line(primary: &Path, message: &str) -> String {
 }
 
 fn lose(
-    lost: &mut BTreeMap<PathBuf, (Change, String)>,
+    lost: &mut BTreeMap<PathBuf, Lost>,
     photo: &Path,
     change: &Change,
     reason: &str,
+    is_final: bool,
 ) {
     if *change != Change::default() {
-        let (before, why) = lost.entry(photo.to_owned()).or_default();
-        add(before, change);
-        reason.clone_into(why);
+        let lost = lost.entry(photo.to_owned()).or_default();
+        add(&mut lost.change, change);
+        reason.clone_into(&mut lost.reason);
+        lost.is_final |= is_final;
     }
 }
 

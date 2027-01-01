@@ -88,6 +88,7 @@ impl Fixture {
             drag: no_drag(),
             problem: None,
             unsaved: Unsaved::open(self.config.path().join("unsaved.txt")),
+            ask_at_end: Arc::new(|question| panic!("the end asked: {question:?}")),
         }
     }
 

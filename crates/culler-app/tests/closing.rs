@@ -7,11 +7,13 @@ mod window;
 use culler_app::files::{How, Order};
 use culler_app::moved::Mover;
 use culler_app::quit::Quit;
+use culler_app::unsaved::{Answer, Question};
 use culler_core::files::OnClash;
 use eframe::App as _;
 use eframe::egui::{Key, Modifiers, ViewportCommand, ViewportEvent, ViewportId};
 use egui_kittest::kittest::Queryable;
 use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 use support::*;
 use window::Window;
 
@@ -332,4 +334,212 @@ fn a_rating_left_behind_on_the_way_out_is_told_at_the_next_start() {
 
     let mut window = fixture.window();
     window.until_text("still to be found in “a.xmp”");
+}
+
+fn allow(folder: &Path, is_allowed: bool) {
+    let mode = if is_allowed { 0o700 } else { 0o500 };
+    fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// What was asked at the end.
+type Asked = Arc<Mutex<Vec<Question>>>;
+
+/// A window whose first photo has just got three stars, which cannot be saved. Nor can
+/// that be noted. At the end, `answer` is asked in place of the user, with the number of
+/// the question and the folders of the photos and of the note.
+fn with_lost(
+    fixture: &Fixture,
+    answer: impl Fn(usize, &Path, &Path) -> Answer + Send + Sync + 'static,
+) -> (Window, Asked) {
+    let asked = Asked::default();
+    let mut config = fixture.window_config();
+    let (questions, photos) = (Arc::clone(&asked), fixture.folder.path().to_owned());
+    let notes = fixture.config.path().to_owned();
+    config.ask_at_end = Arc::new(move |question| {
+        let mut questions = questions.lock().unwrap();
+        questions.push(question.clone());
+        answer(questions.len(), &photos, &notes)
+    });
+    let mut window = fixture.window_with(config);
+    window.until("the photos", |app| {
+        let (done, all) = app.library.progress();
+        done == all && all > 0
+    });
+    allow(fixture.folder.path(), false);
+    allow(fixture.config.path(), false);
+    window.press(Key::ArrowRight);
+    window.press(Key::Num3);
+    window.until("the error", |app| !app.library.errors().is_empty());
+    (window, asked)
+}
+
+fn note(fixture: &Fixture) -> Option<String> {
+    fs::read_to_string(fixture.config.path().join("unsaved.txt")).ok()
+}
+
+/// Ends the app, and lets the folders be written to again. Returns the questions.
+fn end(fixture: &Fixture, mut window: Window, asked: &Asked) -> Vec<Question> {
+    window.app().on_exit();
+    drop(window);
+    allow(fixture.folder.path(), true);
+    allow(fixture.config.path(), true);
+    std::mem::take(&mut asked.lock().unwrap())
+}
+
+#[test]
+fn ratings_that_cannot_even_be_noted_are_told_before_the_app_ends() {
+    let fixture = Fixture::with(&["a.jpg", "b.jpg"]);
+    let (window, asked) = with_lost(&fixture, |_, _, _| Answer::Quit);
+    let questions = end(&fixture, window, &asked);
+    let [Question { title, text }] = &questions[..] else {
+        panic!("{questions:?}");
+    };
+    assert_eq!(title, "Some ratings could not be saved");
+    assert!(text.contains("\na.jpg: 3 stars\n"), "{text}");
+    assert!(!text.contains("b.jpg"), "{text}");
+    assert!(text.contains("is read-only or locked. The list"), "{text}");
+    assert!(
+        text.ends_with("either: the app may not write there."),
+        "{text}"
+    );
+    assert_eq!(note(&fixture), None);
+    assert!(!fixture.path("a.xmp").exists());
+}
+
+#[test]
+fn trying_again_at_the_end_saves_the_ratings() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let (window, asked) = with_lost(&fixture, |_, photos, _| {
+        allow(photos, true);
+        Answer::TryAgain
+    });
+    assert_eq!(end(&fixture, window, &asked).len(), 1);
+    assert_eq!(rating_in(&fixture.path("a.xmp")), Some(Rating::Stars(3)));
+    assert_eq!(note(&fixture), None, "nothing is lost");
+}
+
+#[test]
+fn trying_again_at_the_end_notes_what_still_cannot_be_saved() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let (window, asked) = with_lost(&fixture, |_, _, notes| {
+        allow(notes, true);
+        Answer::TryAgain
+    });
+    assert_eq!(end(&fixture, window, &asked).len(), 1);
+    assert!(!fixture.path("a.xmp").exists());
+    let note = note(&fixture).unwrap();
+    assert_eq!(note.matches("a.jpg: 3 stars").count(), 1, "{note}");
+}
+
+#[test]
+fn trying_again_in_vain_asks_the_same_again() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let (window, asked) = with_lost(&fixture, |number, _, _| match number {
+        3 => Answer::Quit,
+        _ => Answer::TryAgain,
+    });
+    let questions = end(&fixture, window, &asked);
+    assert_eq!(questions.len(), 3);
+    assert!(questions.iter().all(|question| *question == questions[0]));
+}
+
+#[test]
+fn without_an_answer_the_app_ends_after_a_last_attempt_at_the_note() {
+    for has_room in [false, true] {
+        let fixture = Fixture::with(&["a.jpg"]);
+        let (window, asked) = with_lost(&fixture, move |_, _, notes| {
+            allow(notes, has_room);
+            Answer::Nothing
+        });
+        assert_eq!(end(&fixture, window, &asked).len(), 1);
+        assert_eq!(note(&fixture).is_some(), has_room);
+    }
+}
+
+/// The app does not know that photo any more.
+#[test]
+fn trying_again_finds_a_photo_of_a_folder_that_was_open_before() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let other = tempfile::tempdir().unwrap();
+    let (mut window, asked) = with_lost(&fixture, |_, photos, _| {
+        allow(photos, true);
+        Answer::TryAgain
+    });
+    window.app().open(other.path().to_owned());
+    window.until("the other folder", |app| {
+        app.library.is_listed() && app.library.photos().is_empty()
+    });
+    assert_eq!(end(&fixture, window, &asked).len(), 1);
+    assert_eq!(rating_in(&fixture.path("a.xmp")), Some(Rating::Stars(3)));
+    assert_eq!(note(&fixture), None);
+}
+
+#[test]
+fn a_photo_that_is_gone_is_still_told_when_tried_again() {
+    let fixture = Fixture::with(&["a.jpg"]);
+    let (window, asked) = with_lost(&fixture, |number, photos, _| {
+        allow(photos, true);
+        let _ = fs::remove_file(photos.join("a.jpg"));
+        match number {
+            1 => Answer::TryAgain,
+            _ => Answer::Quit,
+        }
+    });
+    let questions = end(&fixture, window, &asked);
+    assert_eq!(questions.len(), 2);
+    let text = &questions[1].text;
+    assert!(text.contains("a.jpg: 3 stars"), "{text}");
+    assert!(text.contains("moved, renamed or deleted"), "{text}");
+    assert!(!fixture.path("a.xmp").exists(), "a sidecar of nothing");
+}
+
+#[test]
+fn the_note_of_an_earlier_run_outlives_one_that_cannot_be_written() {
+    for is_readable in [true, false] {
+        let fixture = Fixture::with(&["a.jpg"]);
+        let file = fixture.config.path().join("unsaved.txt");
+        fs::write(&file, "of an earlier run").unwrap();
+        let mode = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        mode(if is_readable { 0o600 } else { 0o000 });
+        // There is room for a new one the second time, but not without the old one.
+        let (window, asked) = with_lost(&fixture, |number, _, notes| match number {
+            1 => {
+                allow(notes, true);
+                Answer::TryAgain
+            }
+            _ => Answer::Quit,
+        });
+        let questions = end(&fixture, window, &asked);
+        mode(0o600);
+        let note = note(&fixture).unwrap();
+        assert!(note.starts_with("of an earlier run"), "{note}");
+        assert_eq!(questions.len(), if is_readable { 1 } else { 2 });
+        assert_eq!(note.contains("a.jpg: 3 stars"), is_readable, "{note}");
+    }
+}
+
+#[test]
+fn the_question_before_says_if_the_ratings_cannot_be_noted() {
+    let said = "The app cannot list them at the next start either: the app may not write there.";
+    for can_note in [false, true] {
+        let fixture = Fixture::with(&["a.jpg", "b.jpg"]);
+        let gate = Gate::new();
+        let mut window = with_pending(&fixture, &gate, 1);
+        allow(fixture.folder.path(), false);
+        allow(fixture.config.path(), can_note);
+        ask_to_close(&mut window);
+        gate.open();
+        window.until("the question", |app| app.quit == Quit::AskFailed);
+        if can_note {
+            window.harness.run_steps(20);
+            assert!(window.harness.query_by_label_contains(said).is_none());
+        } else {
+            window.until_text(said);
+        }
+        window
+            .harness
+            .get_by_label_contains("If you quit, they are lost.");
+        allow(fixture.folder.path(), true);
+        allow(fixture.config.path(), true);
+    }
 }

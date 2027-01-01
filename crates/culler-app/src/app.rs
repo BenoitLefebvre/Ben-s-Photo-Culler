@@ -24,8 +24,8 @@ mod views;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use culler_core::{Filter, Options, Photo, PhotoId, Section, Selection, Sort, visible};
@@ -46,7 +46,7 @@ use crate::ui;
 use crate::ui::filter_bar::{BarState, Choices};
 use crate::ui::folders::PanelState;
 use crate::ui::grid::GridState;
-use crate::unsaved::{self, Unsaved};
+use crate::unsaved::{self, Answer, Ask, Unsaved};
 pub(crate) use clocks::{AROUND, Cameras, ClockWindow, Draft, Moment};
 use compare::CompareState;
 pub(crate) use compare::Pane;
@@ -90,6 +90,8 @@ pub struct Config {
     /// What is wrong with the app as installed.
     pub problem: Option<String>,
     pub unsaved: Unsaved,
+    /// For ratings that can neither be saved nor noted at the end.
+    pub ask_at_end: Ask,
 }
 
 impl Config {
@@ -121,6 +123,7 @@ impl Config {
         }
         Self {
             unsaved: Unsaved::open(config_folder.join("unsaved.txt")),
+            ask_at_end: Arc::new(platform::ask_at_end),
             problem: missing_decoder(&decoder),
             library: LibraryConfig {
                 journal: Some(config_folder.join("file-work.jsonl")),
@@ -234,6 +237,10 @@ pub struct CullerApp {
     pub(crate) problem: Option<String>,
     settings_file: SettingsFile,
     pub(crate) unsaved: Unsaved,
+    ask_at_end: Ask,
+    /// Why unsaved ratings cannot be noted for the next start, once that is known. While
+    /// the user is asked whether to quit with some.
+    pub(crate) note_fault: Option<Arc<OnceLock<Option<String>>>>,
     /// Something is not saved yet, for those who may end the app.
     /// Also while files are being moved.
     pub(crate) is_unsaved: Arc<AtomicBool>,
@@ -348,6 +355,8 @@ impl CullerApp {
             problem: config.problem,
             settings_file: config.settings_file,
             unsaved: config.unsaved,
+            ask_at_end: config.ask_at_end,
+            note_fault: None,
             is_unsaved: Arc::default(),
             is_handing_over: Arc::default(),
             is_logout: Arc::default(),
@@ -985,6 +994,14 @@ impl CullerApp {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
+        if matches!(self.quit, Quit::AskUnsaved { .. } | Quit::AskFailed) {
+            self.note_fault.get_or_insert_with(|| {
+                let lost = self.library.unsaved();
+                self.unsaved.check(lost.iter().map(unsaved::line).collect())
+            });
+        } else {
+            self.note_fault = None;
+        }
         if self.quit.is_open() {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
@@ -1137,20 +1154,34 @@ impl eframe::App for CullerApp {
     }
 
     /// Usually everything is saved by now. If not, this waits for it, and the
-    /// next start tells what was lost.
+    /// next start tells what was lost. If even that cannot be noted, the user is asked.
     fn on_exit(&mut self) {
         self.settings_file.save(&self.settings);
         self.settings_file.close();
-        let is_saved = self.library.shutdown();
-        // Also what failed before, unless dismissed: it may have been on screen
-        // for no more than a moment.
-        let lost = self.library.unsaved();
-        let lines = lost.iter().map(unsaved::line);
-        let told = self.library.told_at_end().iter().cloned();
-        let lines: Vec<_> = lines.chain(told).collect();
-        let lost = (!is_saved || !lines.is_empty()).then_some(&lines[..]);
-        if self.unsaved.close(lost) {
-            self.library.unsaved_are_noted();
+        let mut is_saved = self.library.shutdown();
+        let mut is_last = false;
+        loop {
+            // Also what failed before, unless dismissed: it may have been on screen
+            // for no more than a moment.
+            let lost = self.library.unsaved();
+            let told = self.library.told_at_end();
+            let lines = lost.iter().map(unsaved::line);
+            let lines: Vec<_> = lines.chain(told.iter().cloned()).collect();
+            let all = (!is_saved || !lines.is_empty()).then_some(&lines[..]);
+            let Err(error) = self.unsaved.close(all) else {
+                self.library.unsaved_are_noted();
+                return;
+            };
+            eprintln!("Ratings were not saved, and no note could be left: {error}");
+            if is_last {
+                return;
+            }
+            match (self.ask_at_end)(&unsaved::question(&lost, told, &error)) {
+                Answer::TryAgain => is_saved = self.library.save_again(),
+                Answer::Quit => return,
+                // There may be room by now.
+                Answer::Nothing => is_last = true,
+            }
         }
     }
 
@@ -1237,6 +1268,7 @@ pub(crate) mod tests {
             drag: drag::system(),
             problem: None,
             unsaved: Unsaved::open(path("unsaved.txt")),
+            ask_at_end: Arc::new(|question| panic!("the end asked: {question:?}")),
         }
     }
 

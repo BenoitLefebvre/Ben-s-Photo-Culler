@@ -576,3 +576,22 @@ fn a_retry_waits_until_the_photo_has_moved() {
     let track = fixture.ratings.get(&photo).unwrap();
     assert_eq!(track.problem, None);
 }
+
+/// Else it would take the place of something newer, or be given to the wrong photo.
+#[test]
+fn what_was_refused_is_not_tried_again() {
+    let mut fixture = listed(2);
+    let change = Change {
+        rating: Some(Rating::Stars(3)),
+        label: None,
+    };
+    let [failed, refused] = [0, 1].map(|n| fixture.photos[n].clone());
+    lose(&mut fixture.ratings.lost, &failed, &change, "Why.", false);
+    assert_eq!(fixture.ratings.lost(), [(failed.clone(), true)]);
+    fixture.ratings.refuse(&refused, &change, "Why.");
+    assert_eq!(fixture.ratings.lost(), [(failed.clone(), true)]);
+    // Of both, nobody can tell what to save.
+    fixture.ratings.refuse(&failed, &change, "Why.");
+    assert_eq!(fixture.ratings.lost(), []);
+    assert_eq!(fixture.ratings.unsaved().len(), 2);
+}

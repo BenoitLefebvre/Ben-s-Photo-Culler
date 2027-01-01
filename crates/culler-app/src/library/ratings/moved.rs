@@ -101,8 +101,14 @@ impl Ratings {
             .collect();
         for (Moved { from, to }, (track, lost)) in moved.iter().zip(taken) {
             let now = to.as_ref().map_or(from, |to| &to.primary);
-            if let Some((change, reason)) = lost {
-                lose(&mut self.lost, now, &change, &reason);
+            if let Some(lost) = lost {
+                lose(
+                    &mut self.lost,
+                    now,
+                    &lost.change,
+                    &lost.reason,
+                    lost.is_final,
+                );
             }
             match (track, to) {
                 (Some(mut track), Some(to)) => {
@@ -248,7 +254,7 @@ impl Ratings {
         add(&mut change, &track.pending());
         if change != Change::default() {
             let reason = "The change was not saved, because the photo is not where it was.";
-            lose(&mut self.lost, primary, &change, reason);
+            lose(&mut self.lost, primary, &change, reason, true);
             self.news.errors.push(error_line(primary, reason));
             self.news.refused.push(primary.to_owned());
         }
@@ -380,10 +386,7 @@ pub(crate) fn places_of_marks(
     for number in (0..listed.len()).filter(|number| is_marked(*number)) {
         let label = Some(Some(Label::Other(number.to_string())));
         let is_saved = marked.iter().any(|(saved, ..)| *saved == number);
-        let is_refused = ratings
-            .lost
-            .values()
-            .any(|(change, _)| change.label == label);
+        let is_refused = ratings.lost.values().any(|lost| lost.change.label == label);
         assert!(is_saved != is_refused, "{number}: {is_saved}, {is_refused}");
     }
     assert!(ratings.news.errors.len() >= ratings.lost.len());
