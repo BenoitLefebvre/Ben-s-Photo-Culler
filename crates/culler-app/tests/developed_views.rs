@@ -109,46 +109,22 @@ fn the_filmstrip_changes_from_the_quick_to_the_developed_picture_without_a_jump(
     assert!(window.app().library.is_developed(ids[2], LARGE));
 }
 
-/// Every pixel of the large photo comes first, then the developed images, then every
-/// pixel of its neighbors.
+/// The large images come first, in the order in which they are seen, then the pieces.
 #[test]
-fn with_the_zoom_kept_in_the_filmstrip_developing_is_in_nobodys_way() {
+fn with_the_zoom_kept_in_the_filmstrip_each_photo_gets_its_pieces() {
     let fixture = edited(4, WIDE);
     let mut window = strip(&fixture, 4);
     let ids = NAMES.map(|name| window.id(name));
-    window.until("the developed image", |app| {
-        app.library.is_developed(ids[0], LARGE)
-    });
     window.app().settings.keeps_zoom = true;
     window.press(Key::Z);
+    window.until("the first", |app| app.has_all_pieces(ids[0]));
     let factor = view(&mut window).factor();
     for at in 1..3 {
-        let waiting = |window: &mut Window| {
-            let library = &window.app().library;
-            ids.map(|id| library.is_on_its_way(id, LARGE, DEVELOPED))
-        };
-        // What had begun may go on.
-        let mut before = waiting(&mut window);
         window.press(Key::ArrowRight);
-        let start = Instant::now();
-        while !window.app().library.has_image(ids[at], Size::Full, EDITED) {
-            let now = waiting(&mut window);
-            for (is, was) in now.into_iter().zip(before) {
-                assert!(was || !is, "it holds up the pixels");
-            }
-            before = now;
-            window.harness.step();
-            assert!(start.elapsed() < LIMIT);
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        window.until("its pieces", |app| app.has_all_pieces(ids[at]));
         let near = &ids[at - 1..=at + 1];
         window.until("the developed images", |app| {
             all_developed(app, near, LARGE)
-        });
-        window.until("every pixel of the neighbors", |app| {
-            let library = &mut app.library;
-            near.iter()
-                .all(|&id| library.has_image(id, Size::Full, EDITED))
         });
         assert_eq!(view(&mut window).factor(), factor);
     }
@@ -174,9 +150,8 @@ fn the_zoomed_filmstrip_comes_to_rest() {
             assert_eq!(window.selected(), ["b"]);
         }
         window.until("everything", |app| {
-            let library = &mut app.library;
-            let mut all = ids.iter();
-            all.all(|&id| library.has_image(id, Size::Full, EDITED))
+            let focused = app.selection.focused();
+            focused.is_some_and(|id| app.has_all_pieces(id))
                 && all_developed(app, &ids, LARGE)
                 && !app.library.is_busy()
         });

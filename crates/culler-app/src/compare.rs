@@ -25,27 +25,21 @@ pub fn image_area(place: Rect) -> Rect {
     Rect::from_min_max(inside.min, pos2(inside.right(), bottom))
 }
 
-/// Which photos of these `sizes` get all of their pixels: as many as there is
-/// memory for, the focused one first, and that one always. `room` is what may be
-/// held of images, and `most` what they may take together with the work of decoding
-/// one of them, which is `each` byte for each of its pixels.
-pub fn sharp(
-    sizes: &[Vec2],
-    focused: Option<usize>,
-    room: f32,
-    (most, each): (f32, f32),
-) -> Vec<bool> {
-    let pixels = |size: Vec2| size.x * size.y;
-    let mut order: Vec<_> = (0..sizes.len()).collect();
+/// Which photos get all of their pixels: as many as there is memory for, the focused
+/// one first, and that one always. `needs` has the bytes that are held of each, and
+/// those that making them takes besides. `room` is what may be held of images, and
+/// `most` what they may take together with the work for one of them.
+pub fn sharp(needs: &[(f32, f32)], focused: Option<usize>, room: f32, most: f32) -> Vec<bool> {
+    let mut order: Vec<_> = (0..needs.len()).collect();
     order.sort_by_key(|&at| Some(at) != focused);
-    let mut is_sharp = vec![false; sizes.len()];
+    let mut is_sharp = vec![false; needs.len()];
     let (mut held, mut largest) = (0.0, 0.0_f32);
     for at in order {
-        held += pixels(sizes[at]) * 3.0;
-        largest = largest.max(pixels(sizes[at]));
-        // The largest may be the last to be decoded.
-        let with_work = held + largest * (each - 3.0);
-        is_sharp[at] = (held <= room && with_work <= most) || Some(at) == focused;
+        let (bytes, work) = needs[at];
+        held += bytes;
+        // The largest may be the last to be made.
+        largest = largest.max(work);
+        is_sharp[at] = (held <= room && held + largest <= most) || Some(at) == focused;
     }
     is_sharp
 }
@@ -303,10 +297,10 @@ mod tests {
     /// The app keeps below 4 GB with this.
     #[test]
     fn as_many_photos_are_sharp_as_there_is_memory_to_decode() {
-        let work = (MOST_FOR_FULL as f32, FULL_RAW as f32);
         let count = |width: f32, height: f32, count| {
-            let sizes = vec![vec2(width, height); count];
-            let is_sharp = sharp(&sizes, Some(count - 1), 1.37e9, work);
+            let pixels = width * height;
+            let needs = vec![(pixels * 3.0, pixels * (FULL_RAW as f32 - 3.0)); count];
+            let is_sharp = sharp(&needs, Some(count - 1), 1.37e9, MOST_FOR_FULL as f32);
             assert!(is_sharp[count - 1]);
             is_sharp.iter().filter(|is| **is).count()
         };

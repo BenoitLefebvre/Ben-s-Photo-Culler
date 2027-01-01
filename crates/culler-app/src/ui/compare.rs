@@ -12,7 +12,7 @@ use super::{inspect, loupe_bar, marks, photo_menu, status};
 use crate::app::{Around, CullerApp, Pane};
 use crate::command::Command;
 use crate::compare::{COUNTS, FRAME, Widths, arrange, fit_line, image_area, sharp};
-use crate::jobs::{FULL_RAW, MOST_FOR_FULL};
+use crate::jobs::{FOR_PIECES, FULL_RAW, MOSAIC, MOST_FOR_FULL};
 use crate::library::Size;
 use crate::theme;
 use crate::zoom::View;
@@ -144,9 +144,17 @@ fn show_panes(ui: &mut Ui, app: &mut CullerApp, area: Rect, panes: &mut [Pane]) 
     }
 
     limit_full_images(app, panes, focused, &shown);
+    let has_pieces = |pane: &Pane| app.library.has_pieces(pane.id, app.look);
+    // Nobody's pieces hold up the large image that another one waits for.
+    let are_developed = panes
+        .iter()
+        .all(|pane| !has_pieces(pane) || app.library.is_developed(pane.id, Size::Large));
     let awaits = panes.iter().zip(&shown).any(|(pane, shown)| {
         let view = pane.view.as_ref().filter(|_| pane.has_room);
-        view.is_some_and(|view| loupe::awaits_full(app, pane.id, &shown.images, view))
+        let is_next = !has_pieces(pane) || are_developed;
+        view.is_some_and(|view| {
+            is_next && loupe::awaits_full(app, pane.id, &shown.images, view, &pane.pieces)
+        })
     });
     if app.library.await_full(awaits) {
         ui.ctx().request_repaint();
@@ -241,6 +249,16 @@ fn limit_full_images(
     shown: &[Shown],
 ) {
     let bytes = |size: Vec2| size.x * size.y * 3.0;
+    let needs: Vec<_> = (panes.iter().zip(shown))
+        .map(|(pane, shown)| {
+            let pixels = shown.size.map_or(0.0, |(size, _)| size.x * size.y);
+            if !app.library.has_pieces(pane.id, app.look) {
+                return (pixels * 3.0, pixels * (FULL_RAW as f32 - 3.0));
+            }
+            let seen = pane.view.map_or(0.0, |view| view.visible().area());
+            (pixels * (MOSAIC + 3.0 * seen), FOR_PIECES as f32)
+        })
+        .collect();
     let sizes: Vec<_> = (shown.iter())
         .map(|shown| shown.size.map_or(Vec2::ZERO, |(size, _)| size))
         .collect();
@@ -250,8 +268,7 @@ fn limit_full_images(
     let larges = sizes.iter().map(large).sum::<f32>();
     let room = app.library.memory_limit() as f32 * 0.95 - larges;
     let focused = panes.iter().position(|pane| Some(pane.id) == focused);
-    let work = (MOST_FOR_FULL as f32 - larges, FULL_RAW as f32);
-    let is_sharp = sharp(&sizes, focused, room, work);
+    let is_sharp = sharp(&needs, focused, room, MOST_FOR_FULL as f32 - larges);
     for (pane, is_sharp) in panes.iter_mut().zip(is_sharp) {
         pane.has_room = is_sharp;
     }
@@ -267,6 +284,7 @@ fn photo(ui: &mut Ui, app: &mut CullerApp, pane: &mut Pane, shown: &Shown) {
     let mut swap = |app: &mut CullerApp| {
         std::mem::swap(&mut app.loupe.large, &mut pane.large);
         std::mem::swap(&mut app.loupe.full, &mut pane.full);
+        std::mem::swap(&mut app.loupe.pieces, &mut pane.pieces);
         std::mem::swap(&mut app.loupe.waiting, &mut pane.waiting);
     };
     swap(app);

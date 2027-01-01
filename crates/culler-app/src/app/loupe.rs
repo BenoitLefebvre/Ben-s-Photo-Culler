@@ -6,6 +6,7 @@ use culler_xmp::{Label, Rating};
 use eframe::egui::{self, MouseWheelSource, Pos2, Rect, TouchPhase, Vec2, ViewportCommand};
 
 use super::{CullerApp, Mode};
+use crate::pieces::Pieces;
 use crate::theme;
 use crate::tiles::Tiles;
 use crate::wheel::Wheel;
@@ -55,7 +56,9 @@ pub(crate) struct LoupeState {
     /// The large image and the one with every pixel.
     pub large: Tiles,
     pub full: Tiles,
-    /// The latter is drawn.
+    /// Instead of the latter for an edited RAW.
+    pub pieces: Pieces,
+    /// One of these two is drawn.
     pub shows_full: bool,
     /// Since when a sharper image is awaited.
     pub waiting: Option<f64>,
@@ -85,7 +88,7 @@ struct WindowState {
 
 impl LoupeState {
     pub fn texture_bytes(&self) -> usize {
-        self.large.bytes() + self.full.bytes()
+        self.large.bytes() + self.full.bytes() + self.pieces.bytes()
     }
 
     /// Another photo is shown from now on.
@@ -136,6 +139,7 @@ impl LoupeState {
         self.waiting = None;
         self.large.clear();
         self.full.clear();
+        self.pieces.clear();
         self.shows_full = false;
     }
 }
@@ -185,7 +189,16 @@ impl CullerApp {
     /// How many textures the loupe holds, for tests.
     #[doc(hidden)]
     pub fn loupe_textures(&self) -> usize {
-        self.loupe.large.count() + self.loupe.full.count()
+        self.loupe.large.count() + self.loupe.full.count() + self.loupe.pieces.count()
+    }
+
+    /// Whether all pieces on screen of an edited RAW are there, for tests.
+    #[doc(hidden)]
+    pub fn has_all_pieces(&self, id: PhotoId) -> bool {
+        let panes = self.compare.panes.iter();
+        let pieces = panes.map(|pane| (Some(pane.id), &pane.pieces));
+        let mut all = pieces.chain([(self.loupe.photo, &self.loupe.pieces)]);
+        all.any(|(shown, pieces)| shown == Some(id) && pieces.is_shown() && pieces.is_done())
     }
 
     pub(super) fn open_loupe(&mut self) {
@@ -257,7 +270,10 @@ impl CullerApp {
         // it is drawn, and the details, which are drawn before it, ask for images.
         let is_alone = self.has_large_photo() && self.mode != Mode::Compare;
         let is_next = is_alone && self.loupe.photo != self.selection.focused();
-        if is_next && self.settings.keeps_zoom && !self.loupe.zoom.is_fit() {
+        // Pieces need its large image first, which this would hold up.
+        let next = self.selection.focused();
+        let has_pieces = next.is_some_and(|id| self.library.has_pieces(id, self.look));
+        if is_next && self.settings.keeps_zoom && !self.loupe.zoom.is_fit() && !has_pieces {
             self.library.await_full(true);
         }
         // There may be no photo left to show.
@@ -267,6 +283,7 @@ impl CullerApp {
         }
         if !self.has_large_photo() {
             self.library.await_full(false);
+            self.library.end_closeups();
             if self.loupe.photo.is_some() {
                 self.loupe.leave(self.settings.keeps_zoom);
             }

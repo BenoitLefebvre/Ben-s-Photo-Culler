@@ -5,6 +5,7 @@ use culler_core::{PhotoId, Selection};
 
 use super::{CullerApp, Mode, Said};
 use crate::compare::{COUNTS, Shared};
+use crate::pieces::Pieces;
 use crate::tiles::Tiles;
 use crate::zoom::View;
 
@@ -16,6 +17,7 @@ pub(crate) struct Pane {
     /// a sharper one is awaited.
     pub large: Tiles,
     pub full: Tiles,
+    pub pieces: Pieces,
     pub waiting: Option<f64>,
     /// There is memory for the one with every pixel.
     pub has_room: bool,
@@ -38,7 +40,7 @@ impl CompareState {
     pub fn texture_bytes(&self) -> usize {
         let panes = self.panes.iter();
         panes
-            .map(|pane| pane.large.bytes() + pane.full.bytes())
+            .map(|pane| pane.large.bytes() + pane.full.bytes() + pane.pieces.bytes())
             .sum()
     }
 }
@@ -78,6 +80,7 @@ impl CullerApp {
             view: None,
             large: Tiles::default(),
             full: Tiles::default(),
+            pieces: Pieces::default(),
             waiting: None,
             has_room: true,
         };
@@ -191,6 +194,7 @@ impl CullerApp {
             for pane in &mut self.compare.panes {
                 pane.large.clear();
                 pane.full.clear();
+                pane.pieces.clear();
             }
         } else if !is_open && !self.compare.panes.is_empty() {
             self.compare = CompareState::default();

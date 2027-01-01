@@ -101,67 +101,71 @@ fn the_loupe_says_what_it_shows_and_nothing_moves() {
     assert!(!has(&window, "Developed from RAW") && !has(&window, "Quick preview"));
 }
 
-/// Every pixel comes first, then the developed images, then every pixel of the
-/// next photos.
-#[test]
-fn with_the_zoom_kept_developing_is_in_nobodys_way() {
-    let fixture = edited(3);
-    let mut window = opened(&fixture, 3);
-    let ids = ["a", "b", "c"].map(|name| window.id(name));
-    window.until("the developed image", |app| {
-        app.library.is_developed(ids[0], LARGE)
-    });
-    window.app().settings.keeps_zoom = true;
-    window.press(Key::Z);
-    let factor = view(&mut window).factor();
-    let mut zoomed = None;
-    for id in [ids[1], ids[2]] {
-        let on_their_way = |window: &mut Window, size, look| {
-            let library = &window.app().library;
-            ids.map(|id| library.is_on_its_way(id, size, look))
-        };
-        // Whether something is that was not.
-        let is_new = |now: [bool; 3], begun: [bool; 3]| {
-            let mut both = now.into_iter().zip(begun);
-            both.any(|(now, begun)| now && !begun)
-        };
-        // What had begun may go on.
-        let developing = on_their_way(&mut window, LARGE, Look::Developed);
-        let decoding = on_their_way(&mut window, Size::Full, EDITED);
-        window.press(Key::ArrowRight);
-        let start = Instant::now();
-        loop {
-            window.harness.step();
-            let has_full = |id: &PhotoId| window.app().library.has_image(*id, Size::Full, EDITED);
-            let full = ids.each_ref().map(has_full);
-            let is_developed = |id: &PhotoId| window.app().library.is_developed(*id, LARGE);
-            let developed = ids.each_ref().map(is_developed);
-            // The first one is not next to the last one.
-            let near = if id == ids[2] { 1..3 } else { 0..3 };
-            if full[near.clone()].iter().all(|is| *is) {
-                break;
-            }
-            let at = ids.iter().position(|other| *other == id).unwrap();
-            if !full[at] {
-                let now = on_their_way(&mut window, LARGE, Look::Developed);
-                assert!(!is_new(now, developing), "it holds up the pixels");
-            }
-            if !developed[near].iter().all(|is| *is) {
-                let mut now = on_their_way(&mut window, Size::Full, EDITED);
-                now[at] = false;
-                assert!(!is_new(now, decoding), "they would have to go again");
-            }
-            assert!(start.elapsed() < LIMIT);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let now = view(&mut window);
-        assert_eq!(now.factor(), factor);
-        assert!(zoomed.replace(now).is_none_or(|before| before == now));
+/// The quick image of `Size::Full` is for photos that cannot be developed.
+fn assert_no_full(window: &mut Window, ids: &[PhotoId]) {
+    let library = &mut window.app().library;
+    for &id in ids {
+        assert!(!library.has_image(id, Size::Full, EDITED));
+        assert!(!library.is_on_its_way(id, Size::Full, EDITED));
     }
 }
 
 #[test]
-fn compared_photos_are_sharp_before_they_are_developed() {
+fn zoomed_in_an_edited_photo_gets_pieces_with_its_edits() {
+    let fixture = edited(1);
+    let mut window = opened(&fixture, 1);
+    let id = window.id("a");
+    window.press(Key::Z);
+    // First the large image, whose brightness they have.
+    window.until("the pieces", |app| {
+        let has_pieces = app.has_all_pieces(id);
+        assert!(!has_pieces || app.library.is_developed(id, LARGE));
+        has_pieces
+    });
+    assert_no_full(&mut window, &[id]);
+    window.harness.run_steps(4);
+    assert!(!has(&window, "Loading") && !has(&window, "Not at full sharpness"));
+    assert!(has(&window, "Developed from RAW, with edits"));
+    let zoomed = view(&mut window).zoom();
+
+    // The original has no pieces.
+    window.press(Key::O);
+    window.until("every pixel of the original", |app| {
+        app.library.has_image(id, Size::Full, Look::Original)
+    });
+    window.harness.run_steps(2);
+    assert!(!window.app().has_all_pieces(id));
+    assert_eq!(view(&mut window).zoom(), zoomed);
+    window.press(Key::O);
+    window.until("the pieces again", |app| app.has_all_pieces(id));
+    assert_eq!(view(&mut window).zoom(), zoomed);
+
+    // Nothing of it stays on the graphics chip with the whole photo.
+    window.press(Key::Z);
+    window.harness.run_steps(2);
+    assert!(!window.app().has_all_pieces(id));
+}
+
+#[test]
+fn with_the_zoom_kept_each_photo_gets_its_pieces() {
+    let fixture = edited(3);
+    let mut window = opened(&fixture, 3);
+    let ids = ["a", "b", "c"].map(|name| window.id(name));
+    window.app().settings.keeps_zoom = true;
+    window.press(Key::Z);
+    window.until("the first", |app| app.has_all_pieces(ids[0]));
+    let before = view(&mut window);
+    for id in [ids[1], ids[2]] {
+        window.press(Key::ArrowRight);
+        assert!(!window.app().has_all_pieces(id), "those of the last one");
+        window.until("its pieces", |app| app.has_all_pieces(id));
+        assert_eq!(view(&mut window), before);
+    }
+    assert_no_full(&mut window, &ids);
+}
+
+#[test]
+fn compared_photos_all_get_their_pieces() {
     let fixture = edited(2);
     let mut window = fixture.window();
     window.until("the list", |app| app.selection.visible().len() == 2);
@@ -169,28 +173,18 @@ fn compared_photos_are_sharp_before_they_are_developed() {
     window.press_with(CMD, Key::A);
     window.press(Key::C);
     let ids = ["a", "b"].map(|name| window.id(name));
-    window.until("something to develop", |app| {
-        ids.iter()
-            .all(|&id| app.library.is_on_its_way(id, LARGE, Look::Developed))
-    });
     window.press(Key::Z);
-    let start = Instant::now();
-    let has_all = |window: &mut Window| {
-        let library = &mut window.app().library;
-        ids.iter()
-            .all(|&id| library.has_image(id, Size::Full, EDITED))
-    };
-    while !has_all(&mut window) {
-        let library = &window.app().library;
-        let is_so = |id: &&PhotoId| library.is_on_its_way(**id, LARGE, Look::Developed);
-        assert!(ids.iter().filter(is_so).count() < 2, "only what had begun");
-        window.harness.step();
-        assert!(start.elapsed() < LIMIT);
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    // Each takes its time.
+    window.until("one of them", |app| {
+        ids.iter().any(|&id| app.has_all_pieces(id))
+    });
     window.until("the developed images", |app| {
         ids.iter().all(|&id| app.library.is_developed(id, LARGE))
     });
+    window.until("the pieces of both", |app| {
+        ids.iter().all(|&id| app.has_all_pieces(id))
+    });
+    assert_no_full(&mut window, &ids);
 }
 
 #[test]
@@ -332,6 +326,12 @@ fn frames_of(fixture: &Fixture, prefix: &str) {
         window.harness.run_steps(8);
         save(&mut window, &format!("{name}-3-warnings"));
         window.press(Key::W);
+        window.press(Key::Z);
+        window.until("its pieces", move |app| app.has_all_pieces(first));
+        // Until they have faded in.
+        window.harness.run_steps(12);
+        save(&mut window, &format!("{name}-5-zoomed"));
+        window.press(Key::Z);
         window.press(Key::Escape);
         window.press_with(CMD, Key::A);
         window.press(Key::C);
