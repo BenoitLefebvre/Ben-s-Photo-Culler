@@ -758,6 +758,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(target_os = "macos")] // where the drives are is that of the Mac
     #[test]
     fn only_folders_on_an_unknown_drive_wait_for_the_volumes() {
         let (gate, closed) = unbounded::<()>();
@@ -862,6 +863,7 @@ mod tests {
         assert_eq!(Vec::from_iter(parents), [Some("a"), None, Some("c")]);
     }
 
+    #[cfg(target_os = "macos")] // the hint names its settings
     #[test]
     fn a_folder_that_cannot_be_read_says_why() {
         let home = tempfile::tempdir().unwrap();
@@ -1003,6 +1005,7 @@ mod tests {
         drop(gate);
     }
 
+    #[cfg(target_os = "macos")] // where the drives are is that of the Mac
     #[test]
     fn a_path_starts_at_its_volume() {
         let list = [("/", "Startup"), ("/Volumes/Drive", "Drive")].map(|(path, name)| Root {
@@ -1038,6 +1041,7 @@ mod tests {
         assert!(matches!(&rows[1], Row::Folder { absence: None, .. }));
     }
 
+    #[cfg(target_os = "macos")] // only its drives take both forms of an accent as one name
     #[test]
     fn dropped_folders_are_told_from_files_and_named_as_on_disk() {
         let home = tempfile::tempdir().unwrap();

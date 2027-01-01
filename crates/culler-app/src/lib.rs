@@ -2,7 +2,7 @@
 
 #![deny(unsafe_code)]
 // Tests that are left out on Windows leave what they used behind.
-#![cfg_attr(all(test, not(unix)), allow(unused_imports, dead_code))]
+#![cfg_attr(all(test, not(target_os = "macos")), allow(unused_imports, dead_code))]
 
 #[cfg(test)]
 #[path = "../tests/support/access.rs"]

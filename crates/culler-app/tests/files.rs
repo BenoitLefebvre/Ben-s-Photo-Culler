@@ -79,6 +79,7 @@ fn only_sidecars_and_settings_are_written() {
         .env("HOME", &home)
         .env("TMPDIR", &temporary)
         .env_remove("CULLER_CONFIG_DIR")
+        .env_remove("XDG_CONFIG_HOME")
         .output()
         .unwrap();
     assert!(app.status.success(), "{app:?}");

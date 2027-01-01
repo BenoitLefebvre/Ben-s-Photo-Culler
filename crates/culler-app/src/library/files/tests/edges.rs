@@ -304,6 +304,7 @@ fn a_raw_that_comes_with_another_rating_than_its_jpeg_says_so() {
 }
 
 /// A drive can list accents in another form than the note about the work has.
+#[cfg(target_os = "macos")] // only its drives take both forms of an accent as one name
 #[test]
 fn a_repair_finds_the_rated_photo_under_a_name_in_another_form() {
     let (composed, decomposed) = ("\u{e9}", "e\u{301}");

@@ -94,7 +94,9 @@ impl Desk {
             fs::create_dir(folder.path().join(sub)).unwrap();
         }
         for name in names {
-            fs::write(folder.path().join("in").join(name), format!("photo {name}")).unwrap();
+            let path = folder.path().join("in").join(name);
+            fs::write(&path, format!("photo {name}")).unwrap();
+            crate::access::date_now(path);
         }
         let config = LibraryConfig::new("/does/not/exist".into());
         let mut library = Library::new(config, Arc::new(|| {}));

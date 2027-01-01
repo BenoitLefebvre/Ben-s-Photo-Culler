@@ -238,6 +238,7 @@ fn every_state_without_photos_has_its_message() {
     assert_eq!(window.shown().len(), 5);
 }
 
+#[cfg(target_os = "macos")] // the hint names its settings
 #[test]
 fn an_unreadable_folder_mentions_the_privacy_settings() {
     let fixture = five();

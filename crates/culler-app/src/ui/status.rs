@@ -564,6 +564,7 @@ mod tests {
         assert_eq!(plural(1000, "photo"), "1,000 photos");
     }
 
+    #[cfg(target_os = "macos")] // the hint names its settings
     #[test]
     fn a_refused_folder_mentions_the_privacy_settings() {
         for code in [libc_code::EACCES, libc_code::EPERM] {

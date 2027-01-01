@@ -24,7 +24,7 @@ pub use tempfile::TempDir;
 /// Far longer than anything here takes, so that a busy machine is no failure.
 pub const LIMIT: Duration = Duration::from_secs(60);
 pub const DECODER: &str = env!("CARGO_BIN_EXE_culler-decoder");
-pub use access::{die, has_died, set_access, try_set_access};
+pub use access::{date_now, die, has_died, set_access, try_set_access};
 
 /// Puts the decoder itself at `path`.
 pub fn put_decoder(path: &Path) {
@@ -95,6 +95,7 @@ impl Fixture {
         RgbImage::from_pixel(60, 40, Rgb(color))
             .save(&path)
             .unwrap();
+        date_now(&path);
         path
     }
 

@@ -54,6 +54,15 @@ pub fn try_set_access(path: impl AsRef<Path>, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Gives the file the date of this moment. The Mac stamps a file to the
+/// billionth of a second; the clock that Linux stamps with ticks every few
+/// thousandths, so files written one after the other could have one date, and
+/// a photo is told from another of its size by the date.
+pub fn date_now(path: impl AsRef<Path>) {
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(std::time::SystemTime::now()).unwrap();
+}
+
 /// Ends this process at once, as a kill or a power cut would: nothing is
 /// flushed and nothing tidied up.
 #[cfg(unix)]

@@ -624,6 +624,7 @@ fn a_move_across_drives_removes_the_originals() {
     assert_eq!(now.sidecar.path, desk.output().join("a.xmp"));
 }
 
+#[cfg(target_os = "macos")] // locks a file with a flag of the Mac
 #[test]
 fn a_source_that_cannot_be_removed_counts_as_copied() {
     let desk = Desk::new(&["a", "b"]);
@@ -721,7 +722,7 @@ fn a_panic_is_reported_and_loses_nothing() {
     assert_eq!(files(&desk.input()).len(), 9);
 }
 
-#[cfg(unix)] // needs permissions, links, signals or attributes as unix has them
+#[cfg(target_os = "macos")] // locks a file with a flag of the Mac
 #[test]
 fn what_cannot_work_is_found_while_preparing() {
     let desk = Desk::new(&["a", "b"]);
@@ -1039,7 +1040,8 @@ fn a_new_folder_gets_a_free_name_and_one_undo_removes_it() {
             name,
         },
     );
-    assert!(taken.problem.is_some());
+    // On Linux, names that differ only in case are two names.
+    assert_eq!(taken.problem.is_some(), cfg!(not(target_os = "linux")));
     let name = "Best".to_owned();
     let named = office.run(&[], Order::NameFolder { folder, name });
     let best = desk.output().join("Best");

@@ -16,7 +16,10 @@ const PAUSE: Duration = Duration::from_millis(20);
 fn main() {
     let own = std::env::current_exe().expect("the path of the program");
     let folder = own.parent().expect("its folder");
-    let plan = fs::read_to_string(folder.join("stand-in.txt")).expect("what to do");
+    // A test that is over has taken the folder along.
+    let Ok(plan) = fs::read_to_string(folder.join("stand-in.txt")) else {
+        exit(0);
+    };
     let mut lines = plan.lines();
     let mut next = || lines.next().unwrap_or_default().to_owned();
     let (way, decoder, what) = (next(), next(), next());

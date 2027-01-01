@@ -983,5 +983,5 @@ mod everywhere;
 // These checks are written for the drives of the Mac: errors by their unix
 // numbers, links, tags and the numbers of files. `everywhere` has those that
 // every system must pass.
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "macos"))]
 mod tests;

@@ -219,9 +219,12 @@ fn every_figure_is_measured() {
     // The first photo of all is the damaged one.
     assert_eq!(report.loupe_ahead.unwrap().photos, 5);
     assert_eq!(report.loupe_not_ahead.unwrap().photos, 4);
-    let memory = report.memory.unwrap();
-    assert!(memory.app > 0 && memory.helpers > 0);
-    assert_eq!(memory.total, memory.app + memory.helpers);
+    // The memory of the processes is only asked on the Mac.
+    if cfg!(target_os = "macos") {
+        let memory = report.memory.unwrap();
+        assert!(memory.app > 0 && memory.helpers > 0);
+        assert_eq!(memory.total, memory.app + memory.helpers);
+    }
     assert!(!report.stopped_early);
 }
 

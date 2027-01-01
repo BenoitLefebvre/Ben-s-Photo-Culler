@@ -231,6 +231,7 @@ fn a_folder_is_named_above_the_open_filters() {
     assert!(!window.app().filter.is_on());
 }
 
+#[cfg(not(target_os = "linux"))] // there, names that differ only in case are two names
 #[test]
 fn a_taken_name_is_numbered_and_escape_keeps_it() {
     let fixture = shoot();
@@ -408,6 +409,7 @@ fn undo_takes_the_tile_away_and_leaves_a_folder_that_is_gone() {
     assert_eq!(window.tiles(), ["Selects", "Web"]);
 }
 
+#[cfg(not(target_os = "linux"))] // there, names that differ only in case are two names
 #[test]
 fn a_name_that_cannot_be_is_explained_in_place() {
     let fixture = shoot();
@@ -456,6 +458,7 @@ fn another_letter_case_is_another_name() {
     assert_eq!(names, ["NEW Folder"]);
 }
 
+#[cfg(not(target_os = "linux"))] // there, names that differ only in case are two names
 #[test]
 fn a_click_elsewhere_keeps_the_name_typed_so_far() {
     let fixture = shoot();
@@ -534,6 +537,7 @@ fn button(window: &mut Window, at: Pos2, pressed: bool) {
     window.harness.step();
 }
 
+#[cfg(not(target_os = "linux"))] // there, names that differ only in case are two names
 #[test]
 fn opening_another_folder_does_not_hide_why_a_name_was_refused() {
     for (name, problem) in [
