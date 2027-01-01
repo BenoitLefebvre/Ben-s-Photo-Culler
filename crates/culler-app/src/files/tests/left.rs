@@ -244,6 +244,14 @@ fn a_sidecar_made_before_the_repair_stays_with_a_photo() {
     assert_eq!(desk.files(), before);
     assert!(repaired.lines[0].contains("a.cr3.xmp"), "{repaired:?}");
     assert!(repaired.lines[0].contains("a.cr3.dop"), "{repaired:?}");
+    // With the folders, as the names are the same.
+    let way_out = format!(
+        "It is for the photo that is now {} (before: {}). Move it to {} or away, then choose Repair.",
+        desk.output().join("a.cr3").display(),
+        desk.input().join("a.cr3").display(),
+        desk.input().join("a.cr3.xmp").display()
+    );
+    assert!(repaired.lines[0].contains(&way_out), "{repaired:?}");
     // The note stays, so the repair goes on once the user has dealt with it.
     assert!(!repaired.is_over);
     assert!(desk.journal().exists());
@@ -1290,6 +1298,110 @@ fn a_sidecar_written_as_its_photo_is_put_back_keeps_the_photo_there() {
     assert_eq!(after["b.cr3"], "photo b");
     assert_eq!(after["b.xmp"], "rating");
     assert_eq!(after["a.cr3"], "photo a");
+}
+
+/// Both spellings are one name on most drives: a rename would change nothing.
+#[test]
+fn for_a_change_of_case_only_the_repair_does_not_say_to_rename_the_sidecar() {
+    let desk = bare(&["a"]);
+    let plan = desk.plan(&desk.rename(&["A"]));
+    let dop = desk.input().join("a.cr3.dop");
+    let is_last = move |now, path: &Path| now == Moment::Step && path == dop;
+    assert!(crash_when(&desk, &plan, is_last));
+    fs::write(desk.input().join("A.xmp"), "rating").unwrap();
+    let repaired = repair_with(&desk.journal(), &plain());
+    assert!(!repaired.is_over);
+    let line = &repaired.lines[0];
+    assert!(!line.contains("Rename"), "{line}");
+    assert!(
+        line.contains("Move it away, choose Repair, and put it back"),
+        "{line}"
+    );
+}
+
+/// Does what a line of the repair says about a new sidecar. Returns what is to
+/// be put back once the repair is done: from where, and to where.
+fn follow(line: &str) -> Option<(PathBuf, PathBuf)> {
+    let sidecar = PathBuf::from(line.split(" was written after").next().unwrap());
+    assert!(sidecar.exists(), "{line}");
+    // Not beside the photos: there it would be one more file named like them.
+    let mut aside = sidecar
+        .parent()
+        .unwrap()
+        .with_file_name(sidecar.file_name().unwrap());
+    while aside.exists() {
+        aside.as_mut_os_string().push(" 2");
+    }
+    let rename = line.split("Rename it to ").nth(1);
+    if let Some(to) = rename.and_then(|rest| rest.split(" or move it away").next()) {
+        let to = sidecar.with_file_name(to);
+        assert!(!to.exists(), "{line}");
+        fs::rename(&sidecar, to).unwrap();
+        return None;
+    }
+    let back = line.split("put it back when that is done").nth(1);
+    let back = back.unwrap_or_else(|| panic!("{line}"));
+    let to = match back.strip_prefix(", as ") {
+        Some(rest) => sidecar.with_file_name(rest.split(". ").next().unwrap()),
+        None => sidecar.clone(),
+    };
+    fs::rename(&sidecar, &aside).unwrap();
+    Some((aside, to))
+}
+
+/// Wherever an exchange or a ring is cut off, and whichever photo another app
+/// rates then: who does what the repair says has each rating beside its photo.
+#[test]
+fn what_the_repair_says_about_a_new_sidecar_puts_it_beside_its_own_photo() {
+    for new in [&["b", "a"][..], &["b", "c", "a"]] {
+        let old = &["a", "b", "c"][..new.len()];
+        for step in 0.. {
+            let desk = bare(old);
+            let plan = desk.plan(&desk.rename(new));
+            let count = AtomicUsize::new(0);
+            let is_it = move |moment, _: &Path| {
+                moment == Moment::Step && count.fetch_add(1, Ordering::Relaxed) == step
+            };
+            if !crash_when(&desk, &plan, is_it) {
+                assert!(step > 2 * new.len(), "{new:?}");
+                break;
+            }
+            // For each photo that is there, under the name that it has now.
+            let mut written = 0;
+            for (file, content) in files(&desk.input()) {
+                if let Some(photo) = content.strip_prefix("photo ") {
+                    let sidecar = desk.input().join(file).with_extension("xmp");
+                    fs::write(sidecar, format!("rating of {photo}")).unwrap();
+                    written += 1;
+                }
+            }
+            assert_eq!(written, new.len());
+            let mut later = Vec::new();
+            let mut is_over = false;
+            for _ in 0..4 * new.len() {
+                let repaired = repair_with(&desk.journal(), &plain());
+                is_over = repaired.is_over;
+                if is_over {
+                    break;
+                }
+                assert_eq!(repaired.lines.len(), 1, "{new:?}, {step}: {repaired:?}");
+                later.extend(follow(&repaired.lines[0]));
+            }
+            assert!(is_over, "{new:?}, {step}: {:?}", desk.files());
+            for (from, to) in later {
+                assert!(!to.exists(), "{new:?}, {step}: {to:?}");
+                fs::rename(from, to).unwrap();
+            }
+            let after = files(&desk.input());
+            for name in old {
+                let at = |kind: &str| after.get(&format!("{name}.{kind}")).cloned();
+                let told = format!("{new:?}, {step}: {after:?}");
+                assert_eq!(at("cr3"), Some(format!("photo {name}")), "{told}");
+                assert_eq!(at("xmp"), Some(format!("rating of {name}")), "{told}");
+            }
+            assert_eq!(after.len(), 3 * new.len(), "{new:?}, {step}");
+        }
+    }
 }
 
 /// The sidecar is that of the RAW and the JPEG: both stay beside it, whichever

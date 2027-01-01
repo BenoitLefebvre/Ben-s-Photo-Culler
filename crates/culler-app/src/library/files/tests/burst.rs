@@ -242,10 +242,15 @@ impl Burst {
     /// app. It is newer than what waits, so that must not replace it without a word.
     /// Not while the app saves something of this run: then nobody knows which was first.
     /// Files can be left in the middle of a move then: the repair has to see what is new.
+    /// But not while the repair is at them: what is written for a file that it has just
+    /// moved away, nobody can put right.
     fn write_as_other_app(&mut self, count: usize) {
         let library = &self.desk.library;
         let is_waiting = self.held.is_some() || !library.missing_ratings().is_empty();
-        let is_busy = library.pending_saves() > 0 || library.is_working_on_files();
+        let is_busy = library.pending_saves() > 0
+            || library.is_working_on_files()
+            || library.is_repairing_files()
+            || !library.files.is_repair_over();
         let Some(dice) = self.other_app.as_mut().filter(|_| is_waiting && !is_busy) else {
             return;
         };

@@ -480,13 +480,20 @@ impl<'a> Runner<'a> {
                 let now = now.as_ref().filter(|_| *unit_of != index);
                 let named = now.and_then(|now| Some((now, sidecar_beside(new, to, now)?)));
                 let reason = named.map_or(CHANGED.to_owned(), |(now, fitting)| {
-                    format!(
-                        "{} was just written for the photo that is now {}; rename it to {}, then \
-                         try again",
-                        name(new),
-                        name(now),
-                        name(&fitting)
-                    )
+                    // Never a word that leads to one sidecar replacing another.
+                    let is_taken = fs::symlink_metadata(&fitting).is_ok();
+                    let (new, now, fitting) = (name(new), name(now), name(&fitting));
+                    match is_taken {
+                        true => format!(
+                            "{new} was just written for the photo that is now {now}, which has \
+                             {fitting} already; keep the one you want under that name and move \
+                             the other away, then try again"
+                        ),
+                        false => format!(
+                            "{new} was just written for the photo that is now {now}; rename it \
+                             to {fitting}, then try again"
+                        ),
+                    }
                 });
                 failed = Some(Failure::new(reason, false));
                 break;

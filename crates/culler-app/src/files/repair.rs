@@ -290,7 +290,7 @@ fn look_again(record: &Record, failed: &HashSet<usize>) -> Option<(Vec<usize>, V
             }
         };
         let was_alone = started.known.as_ref().is_some_and(|known| known.was_alone)
-            || check_sidecars(&started.begun, true, &places).is_ok();
+            || check_sidecars(&started.begun, &[], true, &places).is_ok();
         let known = Known {
             unit: started.begun.index,
             done,
@@ -385,8 +385,14 @@ fn key(path: &Path) -> PathBuf {
 
 /// Fails if a photo of the unit has got a sidecar since the work was cut off, at
 /// the end of the steps or at their start: moving or removing the photo would
-/// part it from what was written there.
-fn check_sidecars(begun: &Begun, at_end: bool, known: &Places) -> Result<(), String> {
+/// part it from what was written there. `back` are the steps that the repair
+/// would take, for what the user is told to do.
+fn check_sidecars(
+    begun: &Begun,
+    back: &[Step],
+    at_end: bool,
+    known: &Places,
+) -> Result<(), String> {
     let photos = begun.unit.steps.iter().filter(|s| s.role == Role::Photo);
     let places = photos.filter_map(|step| match at_end {
         true => step.to.as_deref(),
@@ -411,36 +417,65 @@ fn check_sidecars(begun: &Begun, at_end: bool, known: &Places) -> Result<(), Str
         "{} was written after the work was cut off, so nothing of {so} was changed.",
         new.display()
     );
-    Err(match at_end {
-        true => format!(
-            "{start} {} Its files are: {files}.",
-            way_out(begun, &new, photo)
-        ),
-        false => format!("{start} Its files must be put together by hand: {files}."),
-    })
+    let way_out = at_end.then_some(back);
+    Err(
+        match way_out.and_then(|back| way_out_of(&new, photo, back)) {
+            Some(way_out) => format!("{start} {way_out} Its files are: {files}."),
+            None => format!("{start} Its files must be put together by hand: {files}."),
+        },
+    )
 }
 
 /// Whose the sidecar `new` is that was written beside the photo file at `photo`,
-/// and the least that the user has to do before the repair can go on.
-fn way_out(begun: &Begun, new: &Path, photo: &Path) -> String {
-    // Where the file was before the work.
+/// and the least that the user has to do before the repair can go on. `back` are
+/// the steps that the repair has still to take: only they say which photo it is.
+/// `None` if that is not certain: better no advice than a wrong one.
+fn way_out_of(new: &Path, photo: &Path, back: &[Step]) -> Option<String> {
+    let is_there = |path: &Path| fs::symlink_metadata(path).is_ok();
+    // Where the repair will put the file, as `end` in `new_sidecars`.
     let mut before = photo;
-    for step in begun.unit.steps.iter().rev() {
-        if step.to.as_deref() == Some(before) {
-            before = &step.from;
+    for step in back.iter().filter(|step| step.role == Role::Photo) {
+        if step.from == before {
+            // A copy that is not needed goes to the Trash.
+            before = step.to.as_deref()?;
         }
     }
-    let fitting = sidecar_beside(new, photo, before);
-    let to = fitting.map_or(String::new(), |to| match folder(&to) == folder(new) {
-        true => format!("Rename it to {} or move it away", name(&to)),
-        false => format!("Move it to {} or away", to.display()),
-    });
-    let to = if to.is_empty() { "Move it away" } else { &to };
-    format!(
-        "It is for the photo that is now {} (before: {}). {to}, then choose Repair.",
-        name(photo),
-        name(before)
-    )
+    const AWAY: &str = "Move it away, choose Repair, and put it back when that is done";
+    if before == photo {
+        return Some(format!("It is for {}. {AWAY}.", name(photo)));
+    }
+    let to = sidecar_beside(new, photo, before)?;
+    // With the folders, if it is not the same one.
+    let is_near = folder(before) == folder(photo);
+    let told = |path: &Path| match is_near {
+        true => name(path),
+        false => path.display().to_string(),
+    };
+    let whose = format!(
+        "It is for the photo that is now {} (before: {}).",
+        told(photo),
+        told(before)
+    );
+    let to_name = told(&to);
+    let what = if key(&to) == key(new) {
+        // Only the case differs, and that is one name on most drives.
+        format!("{AWAY}.")
+    } else if is_there(before) {
+        // Another photo has that name for now, and would be taken for its owner.
+        // A sidecar that is there is that one's, too.
+        format!("{AWAY}, as {to_name}.")
+    } else if is_there(&to) {
+        // Never a word that leads to one sidecar replacing another.
+        format!(
+            "{to_name} is there already. Keep the one you want under that name and move the \
+             other away, then choose Repair."
+        )
+    } else if is_near {
+        format!("Rename it to {to_name} or move it away, then choose Repair.")
+    } else {
+        format!("Move it to {to_name} or away, then choose Repair.")
+    };
+    Some(format!("{whose} {what}"))
 }
 
 /// What is there of the last lot.
@@ -931,7 +966,7 @@ fn carry_out(
                 return Err(unclear(started, &ends.flatten().collect::<Vec<_>>(), known));
             }
             let was_alone = started.known.as_ref().is_some_and(|k| k.was_alone);
-            let along = match check_sidecars(begun, true, known) {
+            let along = match check_sidecars(begun, steps, true, known) {
                 Ok(()) => Vec::new(),
                 Err(line) if !was_alone => return Err(line),
                 Err(line) => new_sidecars(begun, claims, steps, known).ok_or(line)?,
@@ -1008,11 +1043,14 @@ fn carry_out(
                     (Ok(()), Some((new, is_back))) => {
                         // If even that failed, the files are looked for.
                         let left = (is_back.is_ok() && !is_copy).then_some(left);
+                        // Only with the photo beside it again it is certain whose it is.
+                        let back = is_back.is_ok().then_some(&steps[number..]);
+                        let way_out = back.and_then(|back| way_out_of(&new, &step.from, back));
                         return Err(format!(
                             "{photo}: {} was written while the photo beside it was put back, so \
-                             that was stopped. {} {}{}",
+                             that was stopped. {}{}{}",
                             new.display(),
-                            way_out(begun, &new, &step.from),
+                            way_out.map_or(String::new(), |way_out| way_out + " "),
                             whereabouts(started, left, known),
                             parted.concat()
                         ));
@@ -1026,7 +1064,7 @@ fn carry_out(
             Ok(())
         }
         Repair::InBothPlaces { to_compare } => {
-            check_sidecars(begun, false, known)?;
+            check_sidecars(begun, &[], false, known)?;
             finish_move(&photo, to_compare, tools)
                 .map_err(|line| format!("{line} {}", whereabouts(started, None, known)))?;
             let photos = begun.unit.steps.iter();

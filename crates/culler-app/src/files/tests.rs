@@ -1431,6 +1431,25 @@ fn a_sidecar_written_at_a_name_that_is_free_for_a_moment_keeps_the_next_photo_aw
     }
 }
 
+/// The photo that it was written for has a sidecar under its new name. Nothing
+/// that is said may lead to one of them replacing the other.
+#[test]
+fn a_sidecar_written_for_a_photo_that_has_one_is_not_to_be_renamed_over_it() {
+    let mut desk = Desk::new(&["a", "b"]);
+    fs::remove_file(desk.input().join("a.xmp")).unwrap();
+    desk.photos[0] = photo(0, &desk.input().join("a.cr3"));
+    let plan = desk.plan(&desk.rename(&["b", "c"]));
+    let (b, sidecar) = (desk.input().join("b.cr3"), desk.input().join("b.xmp"));
+    let (outcome, _) = desk.carry_out(&plan, &writing_after(sidecar, b));
+    let why = "b.xmp was just written for the photo that is now c.cr3, which has c.xmp already; \
+               keep the one you want under that name and move the other away, then try again";
+    assert_eq!(reasons(&outcome), [("a.cr3".to_owned(), why)]);
+    let files = files(&desk.input());
+    assert_eq!(files["c.xmp"], "sidecar of b");
+    assert_eq!(files["b.xmp"], "rating");
+    assert_eq!(files["a.cr3"], "photo a");
+}
+
 /// Writes `file` once, right before the first file is moved after the one at `at`
 /// was there, and is not any more.
 fn writing_after(file: PathBuf, at: PathBuf) -> Tools {
