@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use culler_core::files::{FilePlan, OnClash, Skipped, Step, Work};
+use culler_core::files::{FilePlan, OnClash, Skipped, Step, Work, left_behind};
 use culler_core::{Photo, PhotoId, composed_path, kind_of, scan};
 
 use super::disk::{Moment, folder, stamp};
@@ -487,7 +487,11 @@ impl Thread {
             let photos = std::mem::take(&mut runner.photos);
             self.held = runner.mover.take().map(|mover| (mover, photos));
         }
-        runner.outcome
+        let mut outcome = runner.outcome;
+        if matches!(plan.work, Work::Move | Work::CopyThenRemove) {
+            outcome.left = left_behind(&now, outcome.done.iter().map(|done| &done.unit));
+        }
+        outcome
     }
 }
 

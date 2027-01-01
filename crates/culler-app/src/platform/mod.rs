@@ -40,16 +40,8 @@ pub use macos::{end_drag_input, modifiers, start_drag};
 pub use other::{end_drag_input, modifiers, start_drag};
 
 #[cfg(target_os = "macos")]
-#[allow(
-    unused_imports,
-    reason = "for the work on files, which is still to come"
-)]
 pub use macos::{apps_for, choose_app, open_in, show_in_finder, trash};
 #[cfg(not(target_os = "macos"))]
-#[allow(
-    unused_imports,
-    reason = "for the work on files, which is still to come"
-)]
 pub use other::{apps_for, choose_app, open_in, show_in_finder, trash};
 
 #[cfg(target_os = "macos")]

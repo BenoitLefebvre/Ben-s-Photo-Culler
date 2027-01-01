@@ -555,9 +555,15 @@ fn neighbors_in_the_filmstrip_are_developed_large_too() {
     };
     let on_their_way =
         |library: &Library| ids.map(|id| library.is_on_its_way(id, LARGE, Look::Developed));
+    // `a` is being read before `b` is asked for. One that has begun stays on its way.
+    bench.until("the first", |library| {
+        step(library, 0);
+        library.image(ids[0], LARGE, Look::Edited);
+        held.read() == ["a"]
+    });
     bench.until("the first two", |library| {
         look(library, 0);
-        on_their_way(library)[..2] == [true; 2] && !held.read().is_empty()
+        on_their_way(library)[..2] == [true; 2]
     });
     bench.until("the next", |library| {
         look(library, 1);

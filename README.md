@@ -46,9 +46,9 @@ and Folders.
 
 ### Windows and Linux
 
-These versions are new. They pass the app's tests on GitHub's computers, but nobody
-has used them for a shoot yet. They are not signed, so the system cannot tell who
-made them. Get them only from the releases page above.
+These versions are new, and nobody has used them for a shoot yet. They are not
+signed, so the system cannot tell who made them. Get them only from the releases
+page above.
 
 - **Windows 10 or later, 64-bit:** download the file with `windows` in its name and
   unpack all of it into a folder of its own. Open "Ben's Photo Culler" there. If

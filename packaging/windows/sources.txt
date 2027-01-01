@@ -2,6 +2,7 @@ SOURCE CODE
 
 Ben's Photo Culler: REPOSITORY
 The libraries, which are the .dll files: the addresses are in Libraries.txt.
+packaging/native.sh in the source of the app builds them from those.
 The Rust packages in Crates.txt: https://crates.io, by name and version.
 
 

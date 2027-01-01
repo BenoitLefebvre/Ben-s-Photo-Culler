@@ -102,6 +102,8 @@ pub(super) struct Track {
     pub extension: String,
     /// Of all its files.
     pub extensions: Vec<String>,
+    /// See `Owner::unreadable`.
+    pub unreadable: Option<PathBuf>,
     /// The sidecar according to the folder scan.
     pub scanned: PathBuf,
     /// The sidecar in use, which is another one if `scanned` turned out to
@@ -223,6 +225,7 @@ impl Track {
             is_gone: false,
             extension,
             extensions,
+            unreadable: None,
             scanned,
             path: PathBuf::new(),
             exists: false,
@@ -449,6 +452,7 @@ impl Track {
             } else {
                 Vec::new()
             },
+            unreadable: self.unreadable.clone(),
         }
     }
 

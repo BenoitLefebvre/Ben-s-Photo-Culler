@@ -67,6 +67,12 @@ for library in "$contents"/Frameworks/*; do
     }
     check_code "$library"
 done
+# The number above is only what a file claims.
+newer=$("$here/newer.sh" "$minimum" "$contents"/MacOS/* "$contents"/Frameworks/*.dylib) ||
+    fault "cannot tell whether the app needs a newer macOS than $minimum"
+while IFS= read -r line; do
+    [ -z "$line" ] || fault "for macOS $minimum: $line"
+done <<<"$newer"
 
 # --- Licenses ---
 

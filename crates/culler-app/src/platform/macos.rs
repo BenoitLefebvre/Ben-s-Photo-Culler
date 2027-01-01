@@ -1,10 +1,8 @@
 //! The parts that only macOS has.
 #![allow(unsafe_code)]
 
-#[allow(dead_code, reason = "for the work on files, which is still to come")]
 mod apps;
 mod ask;
-#[allow(dead_code, reason = "for the work on files, which is still to come")]
 mod chooser;
 mod drag;
 mod fetch;
@@ -256,7 +254,6 @@ pub fn volumes() -> Vec<Root> {
 }
 
 /// What a message calls `file`.
-#[allow(dead_code, reason = "for the work on files, which is still to come")]
 fn file_name(file: &Path) -> String {
     let name = file.file_name().unwrap_or(file.as_os_str());
     name.to_string_lossy().into_owned()

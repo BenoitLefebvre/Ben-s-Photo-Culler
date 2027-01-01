@@ -670,7 +670,7 @@ fn settings_that_cannot_be_saved_are_mentioned() {
     fs::create_dir_all(&folder).unwrap();
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
     window.app().settings.thumbnail_size = 222.0;
-    window.until_text("The settings could not be saved");
+    window.until_text("The settings could not be saved: the app may not write there.");
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
     window.app().settings.thumbnail_size = 223.0;
     let start = Instant::now();

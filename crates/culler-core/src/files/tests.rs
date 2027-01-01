@@ -202,6 +202,27 @@ fn companions_of_two_photos_stay_and_the_plan_says_so() {
 }
 
 #[test]
+fn what_a_move_left_behind_is_told_once_and_only_of_photos_that_moved() {
+    let names = [
+        "A.HEIC", "A.MOV", "B.JPG", "B.PSD", "B.acr", "C.jpg", "C.mov", "D.CR3", "D.JPG", "D.MOV",
+        "E.PNG", "E.MOV",
+    ];
+    let plan = moved(&names, &[], OnClash::Skip);
+    let of = |names: &[&str]| -> Vec<String> {
+        let is_one = |unit: &&Unit| names.contains(&name_of(&unit.steps[0].from));
+        let units = plan.units.iter().filter(is_one);
+        let left = left_behind(&plan, units);
+        left.iter().map(|path| name_of(path).to_owned()).collect()
+    };
+    assert_eq!(of(&["A.HEIC"]), ["A.MOV"]);
+    assert_eq!(of(&["B.JPG", "B.PSD"]), ["B.acr"]);
+    assert_eq!(of(&["B.PSD", "C.jpg"]), ["B.acr", "C.mov"]);
+    // A film made beside a RAW or a drawing is no part of a photo.
+    assert!(of(&["D.CR3", "E.PNG"]).is_empty());
+    assert!(of(&[]).is_empty());
+}
+
+#[test]
 fn a_sidecar_of_another_photo_stays() {
     let names = ["A.CR3", "A.PSD", "A.xmp", "A.PSD.xmp"];
     let groups = all_groups(&names);
