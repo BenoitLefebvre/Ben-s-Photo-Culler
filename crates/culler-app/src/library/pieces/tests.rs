@@ -955,7 +955,8 @@ fn jumping_over_a_neighbor_leaves_two_photos_unpacked() {
     let mut bench = opened(&["a", "b", "c", "d"]);
     let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| bench.id(name));
     let held = Arc::clone(&bench.held);
-    complete(&mut bench, a, CORNER);
+    // With what is around it: read under the hold, that would keep the neighbor waiting.
+    bench.until("the view", |library| step(library, a, &[], CORNER).1);
     held.hold_helpers(true);
     bench.until("its neighbor", |library| {
         step(library, a, &[b], CORNER);
