@@ -213,7 +213,8 @@ jobs:
         run: |
           cd target/package
           for file in *.zip *.tar.gz; do
-            [ -f "$file" ] && echo "$file $(wc -c <"$file") bytes sha256 $(sha256sum "$file" | cut -d' ' -f1)"
+            [ -f "$file" ] || continue
+            echo "$file $(wc -c <"$file") bytes sha256 $(sha256sum "$file" | cut -d' ' -f1)"
           done
 
       - name: Keep the result
