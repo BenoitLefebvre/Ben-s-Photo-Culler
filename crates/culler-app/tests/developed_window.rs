@@ -228,7 +228,15 @@ fn a_file_being_opened_has_a_number_that_rises_and_waits() {
     numbers.dedup();
     assert!(numbers.len() > 8, "{numbers:?}");
     // Only a look at the photo once a second.
-    assert!(next_frame(&window) > Duration::from_millis(500));
+    let rest = next_frame(&window);
+    window.harness.step();
+    let asked = window.harness.ctx.repaint_causes();
+    let asked: Vec<_> = asked.iter().map(ToString::to_string).collect();
+    assert!(
+        rest > Duration::from_millis(500),
+        "{rest:?}, then {:?}, asked by {asked:?}",
+        next_frame(&window)
+    );
     let known = window.app().known_loading_times();
     gate.open();
     window.until("the pieces", |app| app.has_all_pieces(id));

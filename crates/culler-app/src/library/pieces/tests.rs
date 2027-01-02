@@ -219,7 +219,11 @@ fn a_photo_is_kept_for_a_moment_after_it_was_left() {
     let ended = |bench: &Bench| bench.held.ended.lock().unwrap().clone();
     look_at(&mut bench.library, b);
     assert!(ended(&bench).is_empty());
-    bench.until("end", |library| library.tools.closeups.get(a).is_none());
+    // The closeup counts as ended an instant before its helper is told.
+    let held = bench.held.clone();
+    bench.until("end", |library| {
+        library.tools.closeups.get(a).is_none() && !held.ended.lock().unwrap().is_empty()
+    });
     assert_eq!(ended(&bench)[0], 0);
     assert!(!bench.library.has_pieces(a, Look::Original));
 }

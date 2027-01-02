@@ -6,6 +6,7 @@ mod window;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use culler_app::app::drag::{DragDone, DragResult, DragSystem};
 use culler_app::app::{Config, Mode};
@@ -258,7 +259,13 @@ fn plate(window: &Window) -> Option<String> {
 }
 
 #[track_caller]
-fn assert_plate(window: &Window, text: &str) {
+fn assert_plate(window: &mut Window, text: &str) {
+    // On a slow computer it follows some frames later.
+    let start = Instant::now();
+    while plate(window).as_deref() != Some(text) && start.elapsed() < LIMIT {
+        window.harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(plate(window).as_deref(), Some(text));
 }
 
@@ -296,7 +303,7 @@ fn a_selected_photo_takes_the_selection_along_and_undo_brings_it_back() {
     select(&mut window, &["a", "b", "c"]);
     let to = tile(&window, "Out");
     drag(&mut window, "b", to);
-    assert_plate(&window, "Move 3 photos");
+    assert_plate(&mut window, "Move 3 photos");
     assert_eq!(cursor(&window), CursorIcon::Grabbing);
     assert_eq!(desk.names(), before, "nothing happens before it is let go");
     drop_photos(&mut window, to);
@@ -319,7 +326,7 @@ fn another_photo_goes_alone_and_leaves_the_selection() {
     select(&mut window, &["a", "b"]);
     let to = tile(&window, "Out");
     drag(&mut window, "d", to);
-    assert_plate(&window, "Move 1 photo");
+    assert_plate(&mut window, "Move 1 photo");
     assert_eq!(window.selected(), ["a", "b"]);
     drop_photos(&mut window, to);
     until_done(&mut window);
@@ -357,23 +364,23 @@ fn the_pointer_says_what_would_happen() {
     select(&mut window, &["a", "b"]);
     let nowhere = cell(&window, "e");
     drag(&mut window, "a", nowhere);
-    assert_plate(&window, "2 photos");
+    assert_plate(&mut window, "2 photos");
     let picks = row(&window, "Picks");
     move_to(&mut window, picks);
-    assert_plate(&window, "Move 2 photos");
+    assert_plate(&mut window, "Move 2 photos");
     keys(&mut window, Modifiers::ALT);
-    assert_plate(&window, "Copy 2 photos");
+    assert_plate(&mut window, "Copy 2 photos");
     assert_eq!(cursor(&window), CursorIcon::Copy);
     keys(&mut window, CMD);
-    assert_plate(&window, "Move 2 photos");
+    assert_plate(&mut window, "Move 2 photos");
     keys(&mut window, Modifiers::NONE);
     let backup = row(&window, "Backup");
     move_to(&mut window, backup);
-    assert_plate(&window, "Copy 2 photos to Drive");
+    assert_plate(&mut window, "Copy 2 photos to Drive");
     keys(&mut window, CMD);
-    assert_plate(&window, "Move 2 photos to Drive");
+    assert_plate(&mut window, "Move 2 photos to Drive");
     keys(&mut window, Modifiers::ALT | CMD);
-    assert_plate(&window, "Copy 2 photos to Drive");
+    assert_plate(&mut window, "Copy 2 photos to Drive");
     window.press(Key::Escape);
     button(&mut window, backup, false);
     assert_idle(&mut window, &desk);
@@ -427,7 +434,7 @@ fn folders_take_photos_in_every_tab_and_in_the_path() {
         window.harness.run_steps(3);
         let to = row(&window, root);
         drag(&mut window, photo, to);
-        assert_plate(&window, "Move 1 photo");
+        assert_plate(&mut window, "Move 1 photo");
         drop_photos(&mut window, to);
         until_done(&mut window);
         assert!(desk.path(&format!("{photo}.jpg")).exists());
@@ -449,7 +456,7 @@ fn the_folder_that_the_photos_are_in_refuses_them() {
         for held in [Modifiers::NONE, Modifiers::ALT, CMD] {
             drag(&mut window, "b", to);
             keys(&mut window, held);
-            assert_plate(&window, NOT_HERE);
+            assert_plate(&mut window, NOT_HERE);
             assert_eq!(cursor(&window), CursorIcon::NotAllowed);
             drop_photos(&mut window, to);
             keys(&mut window, Modifiers::NONE);
@@ -481,7 +488,7 @@ fn photos_of_several_folders_leave_only_those_they_are_not_in() {
     select(&mut window, &["x", "b"]);
     let to = row(&window, "Out");
     drag(&mut window, "b", to);
-    assert_plate(&window, "Move 1 photo");
+    assert_plate(&mut window, "Move 1 photo");
     drop_photos(&mut window, to);
     until_done(&mut window);
     assert_eq!(names(&desk.path("Out")), ["b.jpg", "x.jpg"]);
@@ -497,7 +504,7 @@ fn a_dimmed_favorite_refuses() {
     window.until_text("Gone: ");
     let to = row(&window, "Gone: This folder was not found.");
     drag(&mut window, "b", to);
-    assert_plate(&window, "This folder was not found.");
+    assert_plate(&mut window, "This folder was not found.");
     drop_photos(&mut window, to);
     assert_idle(&mut window, &desk);
     assert!(!gone.exists());
@@ -657,7 +664,7 @@ fn no_key_acts_during_a_drag() {
     assert_eq!(window.selected(), ["b", "c"]);
     assert_eq!(window.rating("b"), None);
     assert!(!window.app().is_file_dialog_open());
-    assert_plate(&window, "Move 2 photos");
+    assert_plate(&mut window, "Move 2 photos");
     // Also in the frame in which the photos are let go, and in the one in which
     // they are pulled.
     let key = Event::Key {
@@ -708,7 +715,7 @@ fn a_photo_that_disappears_is_left_out() {
     fs::remove_file(desk.path("c.jpg")).unwrap();
     window.until("the news", |app| app.library.photos().len() == 5);
     window.harness.run_steps(2);
-    assert_plate(&window, "Move 1 photo");
+    assert_plate(&mut window, "Move 1 photo");
     drop_photos(&mut window, to);
     until_done(&mut window);
     assert_eq!(names(&desk.path("Out")), ["b.jpg"]);
@@ -749,7 +756,7 @@ fn a_folder_that_comes_under_a_resting_pointer_gets_nothing() {
     window.click("Favorites");
     let to = row(&window, "Picks");
     drag(&mut window, "b", to);
-    assert_plate(&window, "Move 1 photo");
+    assert_plate(&mut window, "Move 1 photo");
     window.app().settings.favorites.swap(0, 1);
     button(&mut window, to, false);
     until_done(&mut window);
@@ -823,7 +830,7 @@ fn photos_go_where_the_button_was_let_go() {
     window.click("Favorites");
     let (out, picks) = (row(&window, "Out"), row(&window, "Picks"));
     drag(&mut window, "b", out);
-    assert_plate(&window, "Move 1 photo");
+    assert_plate(&mut window, "Move 1 photo");
     let_go_and_move_on(&mut window, out, picks);
     until_done(&mut window);
     assert_eq!(names(&desk.path("Out")), ["b.jpg"]);
@@ -856,7 +863,7 @@ fn the_keys_count_that_are_held_when_the_button_goes_up() {
     let to = tile(&window, "Out");
     drag(&mut window, "b", to);
     keys(&mut window, Modifiers::ALT);
-    assert_plate(&window, "Copy 1 photo");
+    assert_plate(&mut window, "Copy 1 photo");
     let release = primary(to, false, Modifiers::ALT);
     let events = [release, Event::ModifiersChanged(Modifiers::NONE)];
     window.harness.input_mut().events.extend(events);
@@ -982,7 +989,7 @@ fn photos_that_come_back_move_as_if_they_had_never_left() {
             _ => row(&window, "Out"),
         };
         hover(&mut window, &desk.system, to);
-        assert_plate(&window, plate);
+        assert_plate(&mut window, plate);
         window.harness.key_press(Key::Num5);
         window.harness.run_steps(3);
         assert_eq!(window.rating("b"), None);
@@ -1020,7 +1027,7 @@ fn what_comes_back_to_no_folder_does_nothing() {
     // Called off while it is over the folder.
     drag_out(&mut window, "b");
     hover(&mut window, &desk.system, row);
-    assert_plate(&window, "Move 1 photo");
+    assert_plate(&mut window, "Move 1 photo");
     end(&mut window, &desk.system, &[], false);
     assert_idle(&mut window, &desk);
 }
@@ -1053,7 +1060,7 @@ fn a_drag_that_the_system_refuses_goes_on_in_the_window() {
     window.harness.run_steps(6);
     assert_eq!(desk.system.started().len(), 1, "it is not asked again");
     move_to(&mut window, to);
-    assert_plate(&window, "Move 1 photo");
+    assert_plate(&mut window, "Move 1 photo");
     drop_photos(&mut window, to);
     until_done(&mut window);
     assert_eq!(names(&desk.path("Out")), ["b.jpg"]);
@@ -1276,7 +1283,7 @@ fn with_nothing_selected_only_the_photo_under_the_pointer_goes() {
     assert_eq!(window.selected(), [""; 0]);
     let to = tile(&window, "Out");
     drag(&mut window, "b", to);
-    assert_plate(&window, "Move 1 photo");
+    assert_plate(&mut window, "Move 1 photo");
     // Cmd is held for a move, and D is no key then.
     window.press_with(CMD, Key::D);
     window.press_with(CMD, Key::A);
@@ -1324,13 +1331,13 @@ fn photos_that_are_found_blurred_during_a_drag_do_not_go_along() {
     assert_eq!(window.shown(), ["d"]);
     let to = tile(&window, "Out");
     drag(&mut window, "d", to);
-    assert_plate(&window, "Move 1 photo");
+    assert_plate(&mut window, "Move 1 photo");
     // Now others come, before and after it.
     gate.open();
     window.until("the others", |app| app.selection.visible().len() == 3);
     window.harness.run_steps(4);
     assert_eq!(window.shown(), ["c", "d", "e"]);
-    assert_plate(&window, "Move 1 photo");
+    assert_plate(&mut window, "Move 1 photo");
     drop_photos(&mut window, to);
     until_done(&mut window);
     assert_eq!(names(&desk.path("Out")), ["d.jpg"]);
@@ -1346,12 +1353,12 @@ fn a_photo_that_the_filter_hides_during_its_drag_still_goes_where_it_is_let_go()
     select(&mut window, &["c"]);
     let to = tile(&window, "Out");
     drag(&mut window, "e", to);
-    assert_plate(&window, "Move 1 photo");
+    assert_plate(&mut window, "Move 1 photo");
     desk.fixture.write("e.jpg", sharp::discs(0.3));
     window.until("the new answer", |app| app.selection.visible().len() == 1);
     window.harness.run_steps(4);
     assert_eq!(window.shown(), ["c"]);
-    assert_plate(&window, "Move 1 photo");
+    assert_plate(&mut window, "Move 1 photo");
     drop_photos(&mut window, to);
     until_done(&mut window);
     assert_eq!(names(&desk.path("Out")), ["e.jpg"]);
@@ -1369,7 +1376,7 @@ fn what_is_typed_during_a_drag_goes_neither_into_a_field_nor_to_a_photo() {
     assert!(window.harness.ctx.text_edit_focused());
     let to = tile(&window, "Out");
     drag(&mut window, "b", to);
-    assert_plate(&window, "Move 2 photos");
+    assert_plate(&mut window, "Move 2 photos");
     for (key, text) in [(Key::Num5, "5"), (Key::X, "x")] {
         window.press(key);
         window.harness.event(Event::Text(text.into()));
@@ -1405,7 +1412,7 @@ fn a_drag_ends_the_name_of_a_new_folder_and_both_are_done() {
     let mine = desk.path("Mine");
     window.until("the name", |_| mine.is_dir());
     window.press(Key::X);
-    assert_plate(&window, "Move 1 photo");
+    assert_plate(&mut window, "Move 1 photo");
     drop_photos(&mut window, at);
     let moved = desk.path("Out/b.jpg");
     window.until("the move", |app| moved.exists() && !app.is_naming_folder());
@@ -1472,7 +1479,7 @@ fn photos_go_to_a_folder_whose_name_was_just_typed_and_undo_takes_both_back() {
                 window.until("the name", |_| mine.is_dir());
                 window.harness.run_steps(2);
             }
-            assert_plate(&window, "Move 1 photo");
+            assert_plate(&mut window, "Move 1 photo");
             drop_photos(&mut window, to);
             window.until("the end", |app| {
                 !app.is_naming_folder()

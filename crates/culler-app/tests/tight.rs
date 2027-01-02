@@ -990,8 +990,9 @@ fn an_edited_raw_becomes_sharp_as_developed_and_stays_so() {
         std::thread::sleep(Duration::from_millis(10));
     }
     // Sharp, and what they were made from is let go.
-    assert_eq!(window.app().held_textures().1, 3);
     let ids = ["p000", "p001", "p002"].map(|name| window.id(name));
+    let told = window.app().told_textures();
+    assert_eq!(window.app().held_textures().1, 3, "{ids:?}: {told:?}");
     let library = &mut window.app().library;
     let kept = ids.into_iter();
     let kept = kept.filter(|&id| library.has_image(id, Size::Large, Look::Edited));

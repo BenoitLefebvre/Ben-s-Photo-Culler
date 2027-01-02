@@ -1062,6 +1062,11 @@ fn half_a_pair_from_the_trash_keeps_its_rating_in_the_filmstrip() {
             );
             assert_eq!(desk.names(), before, "{count}");
             window.until("the list", |app| app.selection.visible().len() == 4);
+            // The disk has it already. The window follows.
+            window.until("the rating", |app| {
+                let mut photos = app.library.photos().iter();
+                photos.any(|photo| photo.xmp.rating == Some(Rating::Stars(stars)))
+            });
             window.harness.run_steps(6);
             assert_eq!(window.rating("a"), Some(Rating::Stars(stars)));
             for name in ["b", "c", "d"] {

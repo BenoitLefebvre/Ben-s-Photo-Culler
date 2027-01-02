@@ -165,6 +165,12 @@ impl CullerApp {
         self.textures.held()
     }
 
+    /// What each texture is of. For tests.
+    #[doc(hidden)]
+    pub fn told_textures(&self) -> Vec<String> {
+        self.textures.told()
+    }
+
     fn shape_now(&self, id: PhotoId) -> Option<f32> {
         let size = self.library.shown_size(id);
         if let Some((_, shape)) = (self.grid.shapes.drawn.get(&id)).filter(|(of, _)| *of == size) {

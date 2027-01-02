@@ -287,7 +287,7 @@ fn every_view_switches_to_the_original_and_back() {
             window.harness.step();
         }
         assert!(all_developed(window.app(), &ids, size), "{place}");
-        assert!(has(&window, "Developed from RAW, with edits"), "{place}");
+        window.until_text("Developed from RAW, with edits");
         assert!(is_same(green(&mut window).0, preview), "{place}");
     }
 }

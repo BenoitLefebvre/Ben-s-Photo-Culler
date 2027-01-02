@@ -246,6 +246,17 @@ impl Textures {
         (bytes.sum(), middle.count())
     }
 
+    /// For tests.
+    #[doc(hidden)]
+    pub fn told(&self) -> Vec<String> {
+        let told = |(key, entry): (&(PhotoId, Kind, Look), &Entry)| {
+            format!("{key:?} {:?} {}", entry.revision, entry.is_developed)
+        };
+        let mut all: Vec<_> = self.entries.iter().map(told).collect();
+        all.sort();
+        all
+    }
+
     fn get_kind(
         &mut self,
         ctx: &egui::Context,

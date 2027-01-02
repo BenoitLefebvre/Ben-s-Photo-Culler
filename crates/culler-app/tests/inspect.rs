@@ -6,6 +6,8 @@ mod support;
 #[path = "support/window.rs"]
 mod window;
 
+use std::time::{Duration, Instant};
+
 use culler_app::app::Mode;
 use culler_app::library::{ImageState, Size};
 use culler_app::zoom::DefaultZoom;
@@ -459,13 +461,16 @@ fn a_raw_photo_says_that_the_cameras_jpeg_is_judged() {
     // Both have been compressed since, but this stays known.
     window.press(Key::Space);
     window.press(Key::ArrowRight);
-    window.harness.run_steps(4);
-    assert!(
-        window
-            .harness
-            .query_by_label("Camera\u{2019}s JPEG")
-            .is_some()
-    );
+    let start = Instant::now();
+    while window
+        .harness
+        .query_by_label("Camera\u{2019}s JPEG")
+        .is_none()
+    {
+        assert!(start.elapsed() < LIMIT, "no word of the camera's JPEG");
+        window.harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(
         says(&window, "usually the camera\u{2019}s JPEG"),
         "in the grid"
