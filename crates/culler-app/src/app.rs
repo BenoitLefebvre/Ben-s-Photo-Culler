@@ -1311,21 +1311,74 @@ impl eframe::App for CullerApp {
 /// What the user knows the app as.
 pub const TITLE: &str = "Ben's Photo Culler";
 
+/// What Linux knows the window by: the name of the entry that `add-to-menu.sh`
+/// makes, so that the window goes with that entry and has its icon.
+pub const APP_ID: &str = "app.benphotoculler";
+
 fn window_options() -> eframe::NativeOptions {
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(TITLE)
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([900.0, 600.0])
+        // The black bar takes the place of the title bar. The window keeps its
+        // title for the Window menu and for VoiceOver.
+        .with_fullsize_content_view(true)
+        .with_titlebar_shown(false)
+        .with_title_shown(false)
+        .with_icon(window_icon());
+    #[cfg(target_os = "linux")]
+    let viewport = viewport.with_app_id(APP_ID);
     eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(TITLE)
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([900.0, 600.0])
-            // The black bar takes the place of the title bar. The window keeps its
-            // title for the Window menu and for VoiceOver.
-            .with_fullsize_content_view(true)
-            .with_titlebar_shown(false)
-            .with_title_shown(false)
-            // Empty, so that the Dock keeps the icon of the bundle. Without this,
-            // eframe would show its own.
-            .with_icon(egui::IconData::default()),
+        viewport,
         ..Default::default()
+    }
+}
+
+/// Empty, so that the Dock keeps the icon of the bundle. Without this, eframe
+/// would show its own.
+#[cfg(target_os = "macos")]
+fn window_icon() -> egui::IconData {
+    egui::IconData::default()
+}
+
+/// The icon of the app, for the bar of the window and the list of open windows.
+#[cfg(not(target_os = "macos"))]
+fn window_icon() -> egui::IconData {
+    const ICON_PNG: &[u8] = include_bytes!("../assets/icon-128.png");
+    let Ok(icon) = image::load_from_memory_with_format(ICON_PNG, image::ImageFormat::Png) else {
+        return egui::IconData::default();
+    };
+    let icon = icon.into_rgba8();
+    egui::IconData {
+        width: icon.width(),
+        height: icon.height(),
+        rgba: icon.into_raw(),
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_window_has_the_icon_of_the_app() {
+        let icon = window_icon();
+        assert_eq!((icon.width, icon.height), (128, 128));
+        assert_eq!(icon.rgba.len(), 128 * 128 * 4);
+        // Not an empty picture.
+        assert!(icon.rgba.chunks(4).any(|pixel| pixel[3] == 255));
+    }
+
+    #[test]
+    fn the_entry_in_the_menu_of_linux_is_named_like_the_window() {
+        let script = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../packaging/linux/add-to-menu.sh"
+        );
+        let script = std::fs::read_to_string(script).unwrap();
+        assert!(script.contains(&format!("/{APP_ID}.desktop\"")));
+        assert!(script.contains(&format!("StartupWMClass={APP_ID}\n")));
     }
 }
 

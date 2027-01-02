@@ -18,6 +18,7 @@ Name=Ben's Photo Culler
 Comment=Choose the best photos of a shoot
 Exec="$folder/culler-app"
 Icon=$folder/icon.svg
+StartupWMClass=app.benphotoculler
 Categories=Graphics;Photography;
 Terminal=false
 END

@@ -712,8 +712,10 @@ fn many_unsolved_photos_leave_room_and_can_all_be_read() {
     }
 }
 
+/// The folder comes with it: it is deleted when it is dropped, and the question about
+/// a photo closes once its file is gone.
 #[track_caller]
-fn refused_over_many_messages(count: usize, other: &Path) -> Window {
+fn refused_over_many_messages(count: usize, other: &Path) -> (Fixture, Window) {
     let fixture = leave_many_unsolved(count, other);
     let mut window = loaded(&fixture, count);
     window.until("the message", |app| app.library.leftover().is_some());
@@ -721,14 +723,14 @@ fn refused_over_many_messages(count: usize, other: &Path) -> Window {
     window.press_with(CMD, Key::Backspace);
     window.until_text("Earlier file work has to be put right first.");
     window.harness.run_ok();
-    window
+    (fixture, window)
 }
 
 #[test]
 fn a_refusal_fits_however_much_was_cut_off() {
     for count in [1, 3, 40] {
         let other = tempfile::tempdir().unwrap();
-        let mut window = refused_over_many_messages(count, other.path());
+        let (_fixture, mut window) = refused_over_many_messages(count, other.path());
         let screen = window.harness.ctx.content_rect();
         let below = match count {
             1 => "See the message below.".to_owned(),
@@ -746,7 +748,7 @@ fn a_refusal_fits_however_much_was_cut_off() {
 
 /// There, the messages are not below, and not on screen at all.
 #[track_caller]
-fn refused_in_full_screen(other: &Path, size: Vec2, scale: f32) -> Window {
+fn refused_in_full_screen(other: &Path, size: Vec2, scale: f32) -> (Fixture, Window) {
     let fixture = leave_many_unsolved(3, other);
     let mut window = Window::new(working(&fixture), size, scale);
     window.app().open(fixture.folder.path().to_owned());
@@ -758,13 +760,13 @@ fn refused_in_full_screen(other: &Path, size: Vec2, scale: f32) -> Window {
     window.press_with(CMD, Key::Backspace);
     window.until_text("Earlier file work has to be put right first.");
     window.harness.run_ok();
-    window
+    (fixture, window)
 }
 
 #[test]
 fn a_refusal_in_full_screen_says_where_to_look() {
     let other = tempfile::tempdir().unwrap();
-    let mut window = refused_in_full_screen(other.path(), vec2(900.0, 600.0), 1.0);
+    let (_fixture, mut window) = refused_in_full_screen(other.path(), vec2(900.0, 600.0), 1.0);
     assert!(window.app().is_full_screen());
     let problem =
         "Earlier file work has to be put right first. Leave full screen to see what to do.";
@@ -1002,7 +1004,7 @@ fn frames() {
         save(&mut window, "21-refused-over-many");
 
         let other = tempfile::tempdir().unwrap();
-        let mut window = refused_in_full_screen(other.path(), size, scale);
+        let (_fixture, mut window) = refused_in_full_screen(other.path(), size, scale);
         save(&mut window, "23-refused-in-full-screen");
 
         let other = tempfile::tempdir().unwrap();
