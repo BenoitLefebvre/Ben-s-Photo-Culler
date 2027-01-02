@@ -991,7 +991,7 @@ fn an_edited_raw_becomes_sharp_as_developed_and_stays_so() {
     }
     // Sharp, and what they were made from is let go.
     let ids = ["p000", "p001", "p002"].map(|name| window.id(name));
-    let told = window.app().told_textures();
+    let told = window.app().told_textures(&ids);
     assert_eq!(window.app().held_textures().1, 3, "{ids:?}: {told:?}");
     let library = &mut window.app().library;
     let kept = ids.into_iter();

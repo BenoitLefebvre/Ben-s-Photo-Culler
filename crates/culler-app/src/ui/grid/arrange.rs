@@ -11,7 +11,7 @@ use eframe::egui::{Context, Popup};
 use super::Layout;
 use super::rows::{Rows, USUAL};
 use crate::app::{Cell, CullerApp};
-use crate::library::Size;
+use crate::library::{Look, Size};
 
 /// How much a picture may differ from the shape its photo should have, as cameras round
 /// the size of previews.
@@ -167,8 +167,25 @@ impl CullerApp {
 
     /// What each texture is of. For tests.
     #[doc(hidden)]
-    pub fn told_textures(&self) -> Vec<String> {
-        self.textures.told()
+    pub fn told_textures(&self, ids: &[PhotoId]) -> Vec<String> {
+        let library = &self.library;
+        let large = Size::Large;
+        let of = |&id: &PhotoId| {
+            format!(
+                "{id:?} awaits {} put off {} failed {} {} developed {} {} busy {}",
+                library.awaits_developed(id, large),
+                library.is_put_off(id),
+                library.has_failed(id, large, Look::Edited),
+                library.has_failed(id, large, Look::Developed),
+                library.is_developed(id, large),
+                library.is_developed(id, Size::Grid),
+                library.is_busy(),
+            )
+        };
+        let mut told = self.textures.told();
+        told.extend(ids.iter().map(of));
+        told.extend(library.errors().iter().map(|error| format!("{error:?}")));
+        told
     }
 
     fn shape_now(&self, id: PhotoId) -> Option<f32> {

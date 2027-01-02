@@ -191,6 +191,28 @@ fn next_frame(window: &Window) -> Duration {
     all.map(|viewport| viewport.repaint_delay).min().unwrap()
 }
 
+/// No frame is asked for within half a second. The app may first count down to
+/// one that it has planned, like the next sorting of the list: a fast computer
+/// is here before that. One that went on asking would still be found.
+#[track_caller]
+fn assert_at_rest(window: &mut Window) {
+    let start = Instant::now();
+    while next_frame(window) <= Duration::from_millis(500)
+        && start.elapsed() < Duration::from_secs(1)
+    {
+        window.harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let rest = next_frame(window);
+    window.harness.step();
+    let asked = window.harness.ctx.repaint_causes();
+    let asked: Vec<_> = asked.iter().map(ToString::to_string).collect();
+    assert!(
+        rest > Duration::from_millis(500),
+        "{rest:?}, asked by {asked:?}"
+    );
+}
+
 /// Zoomed in on the first photo, which cannot be opened while the gate is shut.
 fn waiting(fixture: &Fixture, gate: &Gate, slowness: f64) -> (Window, PhotoId) {
     zoomed(gated(fixture, gate, 1), slowness)
@@ -228,21 +250,13 @@ fn a_file_being_opened_has_a_number_that_rises_and_waits() {
     numbers.dedup();
     assert!(numbers.len() > 8, "{numbers:?}");
     // Only a look at the photo once a second.
-    let rest = next_frame(&window);
-    window.harness.step();
-    let asked = window.harness.ctx.repaint_causes();
-    let asked: Vec<_> = asked.iter().map(ToString::to_string).collect();
-    assert!(
-        rest > Duration::from_millis(500),
-        "{rest:?}, then {:?}, asked by {asked:?}",
-        next_frame(&window)
-    );
+    assert_at_rest(&mut window);
     let known = window.app().known_loading_times();
     gate.open();
     window.until("the pieces", |app| app.has_all_pieces(id));
     window.harness.run_steps(8);
     assert_eq!(marks(&window), []);
-    assert!(next_frame(&window) > Duration::from_millis(500));
+    assert_at_rest(&mut window);
     assert_eq!(window.app().known_loading_times(), known + 2);
 }
 
