@@ -157,7 +157,12 @@ mod tests {
                         break;
                     }
                     let is_comment = line.trim_start().starts_with("//");
-                    let written = line.split_once('"').map_or("", |(_, written)| written);
+                    // A text goes on from the line above.
+                    let is_continued = before.trim_end().ends_with('\\');
+                    let written = match is_continued {
+                        true => line,
+                        false => line.split_once('"').map_or("", |(_, written)| written),
+                    };
                     if !is_comment && has_word(written) {
                         let is_known = KNOWN
                             .iter()
