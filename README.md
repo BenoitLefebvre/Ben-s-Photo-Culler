@@ -6,11 +6,14 @@
 
 A free app for choosing the best photos of a shoot.
 
-<a href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/download/v1.0.23/Bens-Photo-Culler-1.0.23-macOS-arm64.zip"><img src="docs/images/download-mac.svg" height="56" alt="Download for Mac"></a>
+<a href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/download/v1.0.24/Bens-Photo-Culler-1.0.24-macOS-arm64.zip"><img src="docs/images/download-mac.svg" height="48" alt="Download for Mac"></a>
+<a href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/download/v1.0.24/Bens-Photo-Culler-1.0.24-windows-x86_64.zip"><img src="docs/images/download-windows.svg" height="48" alt="Download for Windows"></a>
+<a href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/download/v1.0.24/Bens-Photo-Culler-1.0.24-linux-x86_64.tar.gz"><img src="docs/images/download-linux.svg" height="48" alt="Download for Linux"></a>
 
-Version 1.0.23, free, for Macs with Apple silicon
+Version 1.0.24, free. For Macs with Apple silicon, Windows 10 or later, and Linux (64-bit).
+The versions for Windows and Linux are new.
 
-[How to open it the first time](#mac) · [All versions](https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases) · [First steps](#first-steps)
+How to open it the first time: [Mac](#mac), [Windows and Linux](#windows-and-linux) · [All versions](https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases) · [First steps](#first-steps)
 
 <img src="docs/images/screenshot.jpg" alt="The app with a folder of photos: folders and filters at the left, thumbnails with stars and labels in the middle, details of the photo at the right">
 

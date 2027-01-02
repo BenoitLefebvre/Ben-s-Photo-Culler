@@ -3,19 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ben's Photo Culler: free photo culling app for Mac</title>
-<meta name="description" content="Choose the best photos of a shoot, fast. A free, open source photo culling app for Mac that shows RAW files and saves ratings in XMP sidecars for Lightroom Classic, Camera Raw and Bridge.">
+<title>Ben's Photo Culler: free photo culling app for Mac, Windows and Linux</title>
+<meta name="description" content="Choose the best photos of a shoot, fast. A free, open source photo culling app for Mac, Windows and Linux that shows RAW files and saves ratings in XMP sidecars for Lightroom Classic, Camera Raw and Bridge.">
 <link rel="canonical" href="https://benoitlefebvre.github.io/Ben-s-Photo-Culler/">
 <link rel="icon" href="images/icon.png">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Ben's Photo Culler">
-<meta property="og:description" content="Choose the best photos of a shoot, fast. Free and open source, for Mac.">
+<meta property="og:description" content="Choose the best photos of a shoot, fast. Free and open source, for Mac, Windows and Linux.">
 <meta property="og:url" content="https://benoitlefebvre.github.io/Ben-s-Photo-Culler/">
 <meta property="og:image" content="https://benoitlefebvre.github.io/Ben-s-Photo-Culler/images/screenshot.jpg">
 <meta property="og:image:alt" content="The app with a folder of speed skating photos, stars and color labels">
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Ben's Photo Culler","operatingSystem":"macOS 14 or later","applicationCategory":"MultimediaApplication","softwareVersion":"1.0.23","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"license":"https://www.gnu.org/licenses/gpl-3.0.html","url":"https://benoitlefebvre.github.io/Ben-s-Photo-Culler/","downloadUrl":"https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/latest"}
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Ben's Photo Culler","operatingSystem":"macOS 14 or later, Windows 10 or later, Linux","applicationCategory":"MultimediaApplication","softwareVersion":"1.0.24","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"license":"https://www.gnu.org/licenses/gpl-3.0.html","url":"https://benoitlefebvre.github.io/Ben-s-Photo-Culler/","downloadUrl":"https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/latest"}
 </script>
 <style>
 :root {
@@ -45,10 +45,12 @@ p { margin: 0; max-width: 62ch; }
 
 .hero { padding-block: clamp(2rem, 6vw, 4.5rem) 2.5rem; display: grid; gap: 1.5rem; }
 .hero p { font-size: 1.25rem; color: var(--slate); }
-.get { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.5rem; }
+.get { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
 .button { background: var(--boards); color: #fff; text-decoration: none; font-weight: 600; font-size: 1.2rem; padding: .85rem 1.6rem; border-radius: .6rem; }
 .button:hover { background: #171c5c; }
-.get small { font-size: .95rem; color: var(--slate); }
+.button.other { background: none; color: var(--boards); box-shadow: inset 0 0 0 2px var(--boards); }
+.button.other:hover { background: var(--snow); }
+.get small { flex-basis: 100%; max-width: 68ch; font-size: .95rem; color: var(--slate); }
 
 .bench { background: var(--boards); color: #fff; padding-block: 2.25rem; }
 .bench :focus-visible { outline-color: #fff; }
@@ -73,7 +75,8 @@ p { margin: 0; max-width: 62ch; }
 .facts h2 { font-size: 1.6rem; }
 .first { background: var(--snow); padding-block: 3.5rem; }
 .first h2 { margin-bottom: 1.25rem; }
-.first ol { padding-left: 1.3rem; margin: 0 0 1.5rem; max-width: 62ch; }
+.first h3 { font-size: 1.2rem; margin: 2rem 0 .35rem; }
+.first ol { padding-left: 1.3rem; margin: 1rem 0 1.5rem; max-width: 62ch; }
 .first li { margin-bottom: .5rem; }
 pre { overflow-x: auto; background: var(--ink); color: #fff; padding: 1rem 1.2rem; border-radius: .4rem; font-size: .95rem; margin: 1rem 0; max-width: 44rem; }
 footer { padding-block: 2.5rem 3.5rem; color: var(--slate); }
@@ -90,10 +93,12 @@ footer p + p { margin-top: .5rem; }
   <div class="top"><img src="images/icon.png" alt=""> Ben's Photo Culler <a href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler">Source on GitHub</a></div>
   <div class="hero">
     <h1>Six thousand photos. Keep the good ones.</h1>
-    <p>Ben's Photo Culler is a free Mac app for going through a shoot and choosing. Open a folder and start rating. There is nothing to import.</p>
+    <p>Ben's Photo Culler is a free app for going through a shoot and choosing. Open a folder and start rating. There is nothing to import.</p>
     <div class="get">
-      <a class="button" href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/download/v1.0.23/Bens-Photo-Culler-1.0.23-macOS-arm64.zip">Download for Mac</a>
-      <small>Version 1.0.23, for Apple silicon and macOS 14 or later.<br><a href="#first">Read this before you open it the first time</a></small>
+      <a class="button" data-system="mac" href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/download/v1.0.24/Bens-Photo-Culler-1.0.24-macOS-arm64.zip">Download for Mac</a>
+      <a class="button" data-system="windows" href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/download/v1.0.24/Bens-Photo-Culler-1.0.24-windows-x86_64.zip">Download for Windows</a>
+      <a class="button" data-system="linux" href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/releases/download/v1.0.24/Bens-Photo-Culler-1.0.24-linux-x86_64.tar.gz">Download for Linux</a>
+      <small>Version 1.0.24. Mac: Apple silicon and macOS 14 or later. Windows: 10 or later. Linux: as new as Ubuntu 22.04. The versions for Windows and Linux are new.<br><a href="#first">Read this before you open it the first time</a></small>
     </div>
   </div>
 </header>
@@ -127,7 +132,8 @@ footer p + p { margin-top: .5rem; }
   <section class="first" id="first">
     <div class="wrap">
       <h2>Opening it the first time</h2>
-      <p>Apple has not checked this app, so macOS refuses to open it at first.</p><br>
+      <h3>Mac</h3>
+      <p>Apple has not checked this app, so macOS refuses to open it at first.</p>
       <ol>
         <li>Unpack the download and drag "Ben's Photo Culler" into Applications.</li>
         <li>Open it once, and close the message from macOS.</li>
@@ -135,15 +141,26 @@ footer p + p { margin-top: .5rem; }
       </ol>
       <p>Or paste this line into Terminal instead of steps 2 and 3:</p>
       <pre tabindex="0"><code>xattr -dr com.apple.quarantine "/Applications/Ben's Photo Culler.app"</code></pre>
-      <p>Try it with a copy of a few photos before you rely on it for a whole shoot. The app was tried on macOS 27 only so far. <a href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler#readme">Read the full guide</a></p>
+      <h3>Windows</h3>
+      <p>Unpack all of the download into a folder of its own and open "Ben's Photo Culler" there. If "Windows protected your PC" appears, choose "More info", then "Run anyway".</p>
+      <h3>Linux</h3>
+      <p>Unpack the download and start <code>culler-app</code>. <code>add-to-menu.sh</code> beside it adds the app to the menu.</p>
+      <h3>On every system</h3>
+      <p>Try it with a copy of a few photos before you rely on it for a whole shoot. On the Mac, the app was tried on macOS 27 only so far. The versions for Windows and Linux passed the automatic tests, but nobody has used them for a shoot yet, and some things work differently there. <a href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler#windows-and-linux">What is different there</a>. <a href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler#readme">Read the full guide</a></p>
     </div>
   </section>
 </main>
 <footer class="wrap">
-  <p>Versions for Windows and Linux are in preparation. Found a problem? <a href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/issues">Report it on GitHub</a>.</p>
+  <p>Found a problem? <a href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/issues">Report it on GitHub</a>.</p>
   <p>Free software under the <a href="https://github.com/BenoitLefebvre/Ben-s-Photo-Culler/blob/main/LICENSE">GNU General Public License, version 3</a>. Lightroom and Photoshop are trademarks of Adobe, which has nothing to do with this app.</p>
 </footer>
 <script>
+// The download for the visitor's own computer stands out.
+const own = /Android|iPhone|iPad/.test(navigator.userAgent) ? null : ['Mac', 'Windows', 'Linux'].find(name => navigator.userAgent.includes(name));
+if (own) for (const button of document.querySelectorAll('[data-system]')) {
+  if (button.dataset.system === own.toLowerCase()) button.parentNode.prepend(button);
+  else button.classList.add('other');
+}
 const spots = [[349,230],[696,230],[1042,230],[1389,230],[349,573],[696,573],[1042,573],[1389,573]];
 const colors = {6: ['#dc4438','Red'], 7: ['#e5c02b','Yellow'], 8: ['#3aa04c','Green'], 9: ['#3b73dc','Blue']};
 const strip = document.getElementById('strip'), said = document.getElementById('said');
