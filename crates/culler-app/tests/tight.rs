@@ -970,13 +970,17 @@ fn an_edited_raw_becomes_sharp_as_developed_and_stays_so() {
     };
     let places = ["p000", "p001", "p002"].map(|name| middle(&window, name));
     let is_red = |[red, _, blue]: [u8; 3]| red / 2 > blue;
+    let ids = ["p000", "p001", "p002"].map(|name| window.id(name));
     let mut developed = [false; 3];
+    let mut is_sharp = false;
     let start = Instant::now();
     let mut quiet = Instant::now();
-    while developed != [true; 3] || quiet.elapsed() < Duration::from_millis(1500) {
+    // Also for the sharp ones: the library can be at rest before the last is made.
+    while !is_sharp || quiet.elapsed() < Duration::from_millis(1500) {
         assert!(
             start.elapsed() < LIMIT,
-            "not all are developed: {developed:?}"
+            "not all are developed: {developed:?} {:?}",
+            window.app().told_textures(&ids)
         );
         window.harness.step();
         for (place, was) in places.iter().zip(&mut developed) {
@@ -984,15 +988,14 @@ fn an_edited_raw_becomes_sharp_as_developed_and_stays_so() {
             assert!(!(*was && is_camera), "the camera's picture is back");
             *was |= !is_camera;
         }
-        if developed != [true; 3] || window.app().library.is_busy() {
+        is_sharp = developed == [true; 3] && window.app().held_textures().1 == 3;
+        if !is_sharp || window.app().library.is_busy() {
             quiet = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     // Sharp, and what they were made from is let go.
-    let ids = ["p000", "p001", "p002"].map(|name| window.id(name));
-    let told = window.app().told_textures(&ids);
-    assert_eq!(window.app().held_textures().1, 3, "{ids:?}: {told:?}");
+    assert_eq!(window.app().held_textures().1, 3);
     let library = &mut window.app().library;
     let kept = ids.into_iter();
     let kept = kept.filter(|&id| library.has_image(id, Size::Large, Look::Edited));
