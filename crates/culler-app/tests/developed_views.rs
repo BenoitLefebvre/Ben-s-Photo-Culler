@@ -96,8 +96,8 @@ fn the_filmstrip_changes_from_the_quick_to_the_developed_picture_without_a_jump(
     }
     assert_eq!(first, Some(1), "the large one comes first");
     window.harness.run_steps(10);
+    window.until_text("Developed from RAW, with edits");
     assert_eq!(view(&mut window), before);
-    assert!(has(&window, "Developed from RAW, with edits"));
     for text in ["Quick preview", "developing", "Loading"] {
         assert!(!has(&window, text), "{text}");
     }

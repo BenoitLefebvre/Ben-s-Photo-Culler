@@ -1363,7 +1363,7 @@ mod window_tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn the_window_has_the_icon_of_the_app() {
-        let icon = window_icon();
+        let icon = window_options().viewport.icon.expect("no icon");
         assert_eq!((icon.width, icon.height), (128, 128));
         assert_eq!(icon.rgba.len(), 128 * 128 * 4);
         // Not an empty picture.
@@ -1421,6 +1421,7 @@ pub(crate) mod tests {
         assert_eq!(title.as_deref(), Some("Ben's Photo Culler"));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_icon_of_the_bundle_stays_in_the_dock() {
         let icon = window_options().viewport.icon;
