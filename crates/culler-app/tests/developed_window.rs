@@ -83,6 +83,9 @@ fn the_loupe_says_what_it_shows_and_nothing_moves() {
         assert_eq!(view(&mut window), before);
         assert!(!has(&window, "Loading"));
     }
+    // What the picture was made from is told a little after it is there.
+    window.until_text("Developed from RAW, with edits");
+    assert_eq!(view(&mut window), before);
     for text in [
         "Developed from RAW",
         "Developed from RAW, with edits",
@@ -125,8 +128,8 @@ fn zoomed_in_an_edited_photo_gets_pieces_with_its_edits() {
     });
     assert_no_full(&mut window, &[id]);
     window.harness.run_steps(4);
+    window.until_text("Developed from RAW, with edits");
     assert!(!has(&window, "Loading") && !has(&window, "Not at full sharpness"));
-    assert!(has(&window, "Developed from RAW, with edits"));
     let zoomed = view(&mut window).zoom();
 
     // The original has no pieces.
@@ -395,8 +398,8 @@ fn compared_photos_stay_where_they_are_when_they_are_developed() {
         std::thread::sleep(Duration::from_millis(5));
     }
     window.harness.run_steps(4);
+    window.until_text("Developed from RAW, with edits");
     assert_eq!(window.app().compared(), before);
-    assert!(has(&window, "Developed from RAW, with edits"));
 }
 
 // To look at, and to compare

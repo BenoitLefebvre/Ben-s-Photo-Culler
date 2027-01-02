@@ -176,6 +176,34 @@ jobs:
           @{ last_folder = "$place\photos"; check_for_updates = $false } | ConvertTo-Json |
             Set-Content -Encoding utf8NoBOM "$env:CULLER_CONFIG_DIR\settings.json"
           $program = (Get-Item "$place\Bens*\Ben's*.exe").FullName
+          # The program holds its icon in all sizes, and its version.
+          Add-Type -AssemblyName System.Drawing
+          Add-Type -Namespace Own -Name Resources -MemberDefinition @'
+          [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+          public static extern IntPtr LoadLibraryEx(string name, IntPtr file, uint flags);
+          [DllImport("kernel32.dll", SetLastError = true)]
+          public static extern IntPtr FindResource(IntPtr module, IntPtr name, IntPtr kind);
+          [DllImport("kernel32.dll", SetLastError = true)]
+          public static extern uint SizeofResource(IntPtr module, IntPtr found);
+          '@
+          # As data only.
+          $module = [Own.Resources]::LoadLibraryEx($program, [IntPtr]::Zero, 2)
+          if ($module -eq [IntPtr]::Zero) { throw "the program cannot be read" }
+          $group = [Own.Resources]::FindResource($module, [IntPtr]1, [IntPtr]14)
+          if ($group -eq [IntPtr]::Zero) { throw "the program has no icon" }
+          # Six bytes, and fourteen for each size.
+          $sizes = ([Own.Resources]::SizeofResource($module, $group) - 6) / 14
+          if ($sizes -ne 8) { throw "the icon has $sizes sizes" }
+          foreach ($id in 1..8) {
+            $one = [Own.Resources]::FindResource($module, [IntPtr]$id, [IntPtr]3)
+            if ($one -eq [IntPtr]::Zero) { throw "size $id of the icon is missing" }
+          }
+          $wanted = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"$').Matches[0].Groups[1].Value
+          $told = (Get-Item $program).VersionInfo
+          "Version in the program: $($told.ProductVersion), $($told.FileVersionRaw), $($told.ProductName)"
+          if ($told.ProductVersion -ne $wanted) { throw "the program says version $($told.ProductVersion)" }
+          if ($told.ProductName -ne "Ben's Photo Culler") { throw "the program is named $($told.ProductName)" }
+          [System.Drawing.Icon]::ExtractAssociatedIcon($program).ToBitmap().Save("$pwd\target\icon-windows.png")
           $said = "$place\said.txt"
           $app = Start-Process -PassThru $program -RedirectStandardError $said
           Start-Sleep 20
@@ -226,6 +254,7 @@ jobs:
             target/package/*.zip
             target/package/*.tar.gz
             target/window-*.png
+            target/icon-*.png
           retention-days: 3
 
       - name: Keep the packages
