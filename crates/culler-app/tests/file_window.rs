@@ -1051,7 +1051,15 @@ fn half_a_pair_from_the_trash_keeps_its_rating_in_the_filmstrip() {
             });
             let data = fs::read(desk.fixture.path("a.xmp")).unwrap();
             let on_disk = culler_xmp::parse(&data).unwrap().rating;
-            assert_eq!(on_disk, Some(Rating::Stars(stars)), "{count}");
+            let told = window.app().library.errors().to_vec();
+            assert_eq!(
+                on_disk,
+                Some(Rating::Stars(stars)),
+                "{count} {is_rated_again} {is_half}: left {left:?}, now {:?}, told {told:?}, \
+                 unsaved {:?}",
+                desk.names(),
+                window.app().library.unsaved().len()
+            );
             assert_eq!(desk.names(), before, "{count}");
             window.until("the list", |app| app.selection.visible().len() == 4);
             window.harness.run_steps(6);

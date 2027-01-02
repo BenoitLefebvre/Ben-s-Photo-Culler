@@ -163,10 +163,22 @@ fn marks(window: &Window) -> Vec<(u32, Rect)> {
 }
 
 fn gated(fixture: &Fixture, gate: &Gate, count: usize) -> Window {
+    gated_for(fixture, gate, count, false)
+}
+
+/// `with_files` is for work on files, which needs a place for its notes.
+fn gated_for(fixture: &Fixture, gate: &Gate, count: usize, with_files: bool) -> Window {
     let mut config = fixture.window_config();
     config.library.decoder = gate.decoder();
-    // For the one test that works on files.
-    config.library.journal = Some(fixture.config.path().join("file-work.jsonl"));
+    if with_files {
+        config.library.journal = Some(fixture.config.path().join("file-work.jsonl"));
+        // The Recycle Bin itself, only for a made-up photo on a computer of
+        // GitHub; elsewhere the stand-in stays, which lets no test use the
+        // Trash of a person.
+        if cfg!(windows) && std::env::var_os("GITHUB_ACTIONS").is_some() {
+            config.library.trash = TrashCan::default();
+        }
+    }
     let mut window = Window::new(config, (1440.0, 900.0).into(), 1.0);
     window.app().open(fixture.folder.path().to_owned());
     window.until("the list", |app| app.selection.visible().len() == count);
@@ -181,7 +193,10 @@ fn next_frame(window: &Window) -> Duration {
 
 /// Zoomed in on the first photo, which cannot be opened while the gate is shut.
 fn waiting(fixture: &Fixture, gate: &Gate, slowness: f64) -> (Window, PhotoId) {
-    let mut window = gated(fixture, gate, 1);
+    zoomed(gated(fixture, gate, 1), slowness)
+}
+
+fn zoomed(mut window: Window, slowness: f64) -> (Window, PhotoId) {
     window.app().expect_slow_loading(slowness);
     window.press(Key::ArrowRight);
     window.press(Key::Space);
@@ -698,7 +713,7 @@ fn work_on(window: &mut Window, id: PhotoId, order: culler_app::files::Order) {
 fn a_raw_photo_seen_closely_can_be_renamed_and_put_in_the_trash() {
     use culler_app::files::Order;
     let (fixture, gate) = (edited(1), Gate::for_unpacking());
-    let (mut window, id) = waiting(&fixture, &gate, 1.0);
+    let (mut window, id) = zoomed(gated_for(&fixture, &gate, 1, true), 1.0);
     gate.open();
     window.until("the pieces", |app| app.has_all_pieces(id));
     work_on(&mut window, id, Order::Rename(vec![(id, "named".into())]));
