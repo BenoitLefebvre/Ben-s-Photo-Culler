@@ -34,6 +34,21 @@ pub use worker::FileWorker;
 pub(crate) use disk::{Moment, flush, remove, stamp};
 pub(crate) use run::follow_steps;
 
+/// The reason with a capital and a full stop. Kept, since there are only a few.
+#[cfg(not(target_os = "macos"))]
+fn as_sentence(reason: &'static str) -> &'static str {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, PoisonError};
+    static KNOWN: Mutex<BTreeMap<&'static str, &'static str>> = Mutex::new(BTreeMap::new());
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    known.entry(reason).or_insert_with(|| {
+        let mut letters = reason.chars();
+        let first = letters.next().map(|first| first.to_uppercase().to_string());
+        let sentence = format!("{}{}.", first.unwrap_or_default(), letters.as_str());
+        Box::leak(sentence.into_boxed_str())
+    })
+}
+
 /// Why no folder can be made in `folder`, as a sentence. Reads the disk.
 pub(crate) fn why_not_writable(folder: &Path) -> Option<&'static str> {
     use disk::Problem;
@@ -41,10 +56,14 @@ pub(crate) fn why_not_writable(folder: &Path) -> Option<&'static str> {
     Some(match problem {
         Problem::Locked => "This folder is read-only or locked.",
         Problem::ReadOnly => "This drive is read-only.",
+        #[cfg(target_os = "macos")]
         Problem::Unfit(_) => {
             "Nothing is moved, renamed or made on a FAT or exFAT drive: the system does not \
              keep the numbers that files are told apart by."
         }
+        // There are more kinds of such drives there, each with its reason.
+        #[cfg(not(target_os = "macos"))]
+        Problem::Unfit(reason) => as_sentence(reason),
         Problem::Gone => "This folder was not found.",
         _ => "This drive reported an error, or was disconnected.",
     })

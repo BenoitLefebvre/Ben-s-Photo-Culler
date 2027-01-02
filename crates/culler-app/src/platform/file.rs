@@ -47,12 +47,16 @@ pub(in crate::platform) use sys::home_trash;
 pub(crate) fn put_in_place(new: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
     let (file, new) = new.into_parts();
     drop(file);
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
+        // A file made as a temporary one is marked so, and Windows is in less of a
+        // hurry to write such a file to the drive.
+        sys::unmark(&new)?;
         std::fs::rename(&new, path)?;
         let _ = new.keep();
-    } else {
-        new.persist(path).map_err(|failed| failed.error)?;
     }
+    #[cfg(not(windows))]
+    new.persist(path).map_err(|failed| failed.error)?;
     Ok(())
 }
 
@@ -70,10 +74,21 @@ mod tests {
         let reader = File::open(&path).unwrap();
         let mut new = tempfile::NamedTempFile::new_in(folder.path()).unwrap();
         new.write_all(b"new").unwrap();
+        #[cfg(windows)]
+        assert!(is_marked_temporary(new.path()), "else this shows nothing");
         put_in_place(new, &path).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        #[cfg(windows)]
+        assert!(!is_marked_temporary(&path));
         drop(reader);
         assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    fn is_marked_temporary(path: &Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        const TEMPORARY: u32 = 0x100;
+        std::fs::metadata(path).unwrap().file_attributes() & TEMPORARY != 0
     }
 
     #[cfg(windows)]
@@ -330,16 +345,24 @@ mod sys {
 
     use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
     use windows::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FileBasicInfo, GetDiskFreeSpaceExW,
-        GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumeInformationW,
-        GetVolumePathNameW, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-        MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FileBasicInfo,
+        GetDiskFreeSpaceExW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        GetVolumeInformationW, GetVolumePathNameW, LOCKFILE_EXCLUSIVE_LOCK,
+        LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        SetFileAttributesW,
     };
     use windows::Win32::System::IO::OVERLAPPED;
     use windows::core::PCWSTR;
 
     use super::*;
+
+    /// Takes away the mark of a temporary file, and every other mark.
+    pub(super) fn unmark(path: &Path) -> io::Result<()> {
+        let path = wide(path)?;
+        // SAFETY: a string that ends with a zero and lives to the end of the call.
+        unsafe { SetFileAttributesW(PCWSTR(path.as_ptr()), FILE_ATTRIBUTE_NORMAL).map_err(as_told) }
+    }
 
     /// The path as Windows takes it without a limit on its length.
     pub(in crate::platform) fn wide(path: &Path) -> io::Result<Vec<u16>> {

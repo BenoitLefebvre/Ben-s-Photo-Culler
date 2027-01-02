@@ -607,9 +607,10 @@ fn unclear(started: &Started, places: &[PathBuf], known: &Places) -> String {
     let places: Vec<String> = places.iter().map(|p| p.display().to_string()).collect();
     format!(
         "{} must be looked at by hand, since files are missing or not as expected: {}. \
-         Look in the Trash, too. {}",
+         Look in the {}, too. {}",
         photo_of(&started.begun),
         places.join(", "),
+        crate::words::trash(),
         whereabouts(started, None, known)
     )
 }

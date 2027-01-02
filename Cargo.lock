@@ -842,7 +842,7 @@ dependencies = [
 
 [[package]]
 name = "culler-app"
-version = "1.0.23"
+version = "1.0.24"
 dependencies = [
  "blake3",
  "block2 0.6.2",
@@ -882,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "culler-core"
-version = "1.0.23"
+version = "1.0.24"
 dependencies = [
  "culler-xmp",
  "tempfile",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "culler-develop"
-version = "1.0.23"
+version = "1.0.24"
 dependencies = [
  "bytemuck",
  "culler-image",
@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "culler-image"
-version = "1.0.23"
+version = "1.0.24"
 dependencies = [
  "cc",
  "culler-xmp",
@@ -924,7 +924,7 @@ dependencies = [
 
 [[package]]
 name = "culler-xmp"
-version = "1.0.23"
+version = "1.0.24"
 dependencies = [
  "quick-xml 0.43.0",
 ]

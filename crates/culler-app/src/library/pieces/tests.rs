@@ -1096,11 +1096,35 @@ fn a_pane_without_room_holds_nothing() {
 
 #[test]
 fn neighbors_give_way_to_the_view() {
+    neighbors_give_way(false);
+}
+
+/// On a slow computer, what is around the view is still being read when the room goes.
+#[test]
+fn neighbors_give_way_to_the_view_while_more_of_it_is_read() {
+    neighbors_give_way(true);
+}
+
+fn neighbors_give_way(is_being_read: bool) {
     let mut bench = opened(&["a", "b"]);
     let (a, b) = (bench.id("a"), bench.id("b"));
     let held = Arc::clone(&bench.held);
     // Without room, no helper is begun.
-    complete(&mut bench, a, CORNER);
+    let close = complete(&mut bench, a, CORNER);
+    if is_being_read {
+        bench.until("rest", |library| {
+            look_beside(library, a, &[], CORNER).is_settled
+        });
+        let on_screen = places(&close);
+        held.hold_parts(true);
+        bench.library.change_images(|images| {
+            images.retain_pieces(|key| on_screen.contains(&(key.column, key.row)));
+        });
+        bench.until("the read around the view", |library| {
+            look_beside(library, a, &[], CORNER);
+            held.hanging() == 1
+        });
+    }
     bench
         .library
         .change_images(|images| images.reserve(99, 1 << 40));
@@ -1117,6 +1141,12 @@ fn neighbors_give_way_to_the_view() {
             .iter()
             .all(|(one, _)| *one == 0)
     );
+    // What is around the view is made or was refused, and nothing of it is under way:
+    // with room again, it would be read while the helpers are held below.
+    held.hold_parts(false);
+    bench.until("the end of the work around the view", |library| {
+        look_beside(library, a, &[b], CORNER).is_settled && !library.is_busy()
+    });
     bench.library.change_images(|images| images.release(99));
     // What is unpacked while the user moves on in the photo goes no further.
     held.hold_helpers(true);
